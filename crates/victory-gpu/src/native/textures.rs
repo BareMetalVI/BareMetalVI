@@ -2473,6 +2473,21 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // a time budget so world streaming (thousands of blank textures) never stalls submissions;
         // the ones that changed lately first, then the blank ones.
         let started = std::time::Instant::now();
+        // VICTORY_PROBE_PER_FRAME=1: the probes' time is a budget per presented frame (two of
+        // `PROBE_BUDGET`, one per round) instead of per submission: a world frame makes ~17
+        // submissions, and the probes under the host lock cost about 55 ms of it. A submission
+        // after the frame's budget is spent probes only the `MIN_SYNC_HOT` minimum.
+        // shortcut: a texture write is noticed up to a frame late (the scanner may catch it first).
+        let budget = match budget {
+            Some(b) if env_set!("VICTORY_PROBE_PER_FRAME") => {
+                let frame = crate::frame::current();
+                if self.probe_frame.0 != frame {
+                    self.probe_frame = (frame, std::time::Duration::ZERO);
+                }
+                Some(b.saturating_sub(self.probe_frame.1 / 2))
+            }
+            b => b,
+        };
         let until = budget.map(|budget| started + budget);
         probe_round(&pools, &mut self.textures, &mut self.hot_keys, &mut self.hot_cursor, until, Some(self.sync_serial), &mut self.probe_buf, &mut dirty);
         // The blank ones get a budget of their own: a busy movie must not starve its next planes.
@@ -2480,6 +2495,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let until = budget.map(|budget| hot + budget);
         probe_round(&pools, &mut self.textures, &mut self.blank_keys, &mut self.blank_cursor, until, None, &mut self.probe_buf, &mut dirty);
         sync_phase(lock_traced(), 3, started);
+        self.probe_frame.1 += started.elapsed();
         if env_set!("VICTORY_TRACE_TEXTURE_SYNC") {
             SyncCost { probe: [hot - started, hot.elapsed()], hot: self.hot_keys.len() as u64, ..Default::default() }.log(self.shared.len());
         }
