@@ -1467,7 +1467,7 @@ buffer SRVs/UAVs and for 4-, 8-, and 16-byte structured buffer SRVs/UAVs (guess,
 4-dword 32-bit data format, so shaders may access the same descriptor with both
 `buffer_store_format_*` / `buffer_load_format_*` and `buffer_store_dword*` / `buffer_load_dword*`).
 `Binding::of` scans the module's DXIL symbol and constant tables once
-(`victory_backend::dxil::dxil_uses_typed_buffers`) to flag shaders that use `bufferLoad`, `bufferStore`, or
+(`list::analyze_dxil`, whose bitcode reader is `victory_backend::dxil`'s) to flag shaders that use `bufferLoad`, `bufferStore`, or
 `TypedBuffer` `getDimensions`. At draw/dispatch submission, `NativeHost::materialize_typed_buffers`
 is a no-op unless a bound stage sets `typed_buffers`; when set, it calls `Metal::write_typed_buffer`
 only for pending bits inside the draw or dispatch's bound `Root::Table` ranges (plus explicit
@@ -1483,16 +1483,16 @@ present in D3DMetal 4.0b3's copy, not in Apple's public header). Without it (the
 load or store indexes the texture buffer from its aligned start, the elements before the view's
 (checked on the GPU: with the offset in the metadata, with or without the typed bit 63, the
 shader still read and wrote the elements from the aligned start). `Msc` turns it on for the
-modules that use typed buffers (`victory_backend::dxil::dxil_uses_typed_buffers`, the scan
-`Binding` uses) when the converter has it; those get a library cache key of their own
+modules that use typed buffers (`victory_backend::dxil::dxil_uses_typed_buffers`, which finds
+the same typed buffer use as `Binding`; `heap_tests` checks they agree) when the converter has it; those get a library cache key of their own
 (`unaligned typed buffers`), so their cached libraries convert again once, and the others keep
 theirs. `VICTORY_MSC_UNALIGNED_TYPED=0` leaves it off (the A/B). Only a view that starts inside an element (or more than 255 elements in) still
 falls back to `write_buffer`. Both are counted by format and byte past the aligned start and
 logged with the running count at the 1st, 2nd, 4th, ... and every 4096th view of each (info when
 taken, warn when it falls back; the message starts `typed buffer view offset is not aligned`).
 Before (27 November), every such view fell back to a raw entry with no texture
-(word 1 = 0), so its typed loads read 0 and its typed stores were lost: r190 had `Rg32Float` at
-`0x83aee88`, r195 `R16Uint` at `0x84c1dd2` (`typed_views_that_start_inside_a_16_byte_unit_read_and_write_the_titles_elements`,
+(word 1 = 0), so its typed loads read 0 and its typed stores were lost: world runs had an `Rg32Float`
+view 8 bytes into a unit and an `R16Uint` view 2 bytes into one (`typed_views_that_start_inside_a_16_byte_unit_read_and_write_the_titles_elements`,
 which read 0 and lost the stores before the change; `buffer_atomic_*` went through word 0 and
 worked). They need no `ShaderAtomic` usage on the texture buffer either (Metal leaves a texture
 If `Binding`'s DXIL scan ever missed a `TypedBuffer` operation (or a view fell
@@ -1508,6 +1508,8 @@ texture unit unpacks/packs by the view's `MTLPixelFormat` with no sub-32-bit ext
 `native::tests::heap_tests::formatted_buffer_stores_and_loads_through_structured_and_typed_uavs`,
 `native::tests::heap_tests::wrong_typed_buffer_scan_reads_zero_without_crashing`, and
 `victory-metal` `gfx::heap_set_tests::a_heaps_set_follows_its_entries`.
+**Out-of-range indices on a view that starts inside a 16-byte unit.** The converter (`IRCompilerSupportUnAlignedTypedBuffers`) adds the view's element offset to the index in 32 bits before the texture buffer's bounds check, so index 0xffffffff (-1, "past the end" on the console) of a view `skip` elements into its unit would become element `skip - 1`: inside the bounds, the element just before the view, another object's bytes. A store there would overwrite them and a load would read them, where the console drops the store and reads 0. The translator therefore holds every typed buffer load and store index of 2^31 and up at 2^31 - 1 (`Lower::typed_index`, one compare and select per access), still past the end of any view (the host's are at most 2^26 elements). Test: `heap_tests::typed_views_of_every_format_and_offset_keep_to_their_own_elements`.
+
 The "native draws so far" line counts the promotions so far as `typed_views`
 (an entry mirrored again and promoted again counts twice) and the title's
 resource heaps as `resource_heaps`, to weigh what the typed views and the
