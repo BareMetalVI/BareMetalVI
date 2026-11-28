@@ -43,22 +43,15 @@ rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_6
 
 ## Claim it before you start
 
-The issue tracker is the task queue. Two people have fixed the same thing on the same day more than once, so every piece of work is booked on an issue first.
+Tasks are the issues of this repository, and each has one assignee.
 
-1. **Check that it is free.** The issue has no assignee and no `claimed` label, and no open pull request mentions it:
+1. **Take one.** Work on the issue you are assigned, or assign an open, unassigned issue to yourself (or comment on it that you want it). No issue for it yet? Open one, with what is wrong and what you plan to do.
+2. **Open a draft pull request early**, from a branch off `dev` and against `dev`, with `Refs #<issue>` in its description, at your first commit.
+3. **Labels show the state:** `in progress` while you work on it, `needs owner` when it waits on the owner.
 
-   ```bash
-   gh pr list --state open --search "<issue number> in:title,body"
-   ```
+Then the loop is: develop, test, push, take the next issue.
 
-2. **No issue for it yet?** Open one, with what is wrong and what you plan to do.
-3. **Claim it.** Comment `/claim` on the issue. That assigns it to you and adds the `claimed` label. If someone else holds it, you are told so; pick another, or ask them in the thread.
-4. **Open a draft pull request early**, with `Refs #<issue>` in its description, as soon as you have a first commit. The draft is what tells everyone the work is real.
-5. **Claims expire.** With no pull request that mentions the issue after 24 hours, or no activity on that pull request for 72 hours, the claim is removed and the issue is free again. Comment `/release` to give one up sooner.
-
-Then the loop is: develop, test, push, pick the next task, check that it is free, claim it, start.
-
-One issue is one task. If an issue covers several pieces of work (a tracking issue), say in your `/claim` comment which piece you are taking, or open a smaller issue for it and claim that.
+One issue is one task. If an issue covers several pieces of work (a tracking issue), say which piece you are taking, or open a smaller issue for it.
 
 ## How the code is laid out
 
@@ -86,6 +79,7 @@ Every diagnostic is an environment variable, documented in [docs/native-host.md]
 
 ## Pull requests
 
+- Branch from `dev` and open the pull request against `dev`.
 - Keep each pull request to one change, with a test where it is testable without the game.
 - Run the tests and the clippy gate above.
 - Gate new diagnostics behind a `VICTORY_*` variable and document them in docs/native-host.md.
