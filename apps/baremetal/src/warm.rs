@@ -27,7 +27,10 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
     let Some(cache) = baremetal_gpu::shader_cache::use_native_cache(dir.clone()) else {
         anyhow::bail!("no native shader cache in {}", dir.display());
     };
-    let files = shaders::kept();
+    // The containers the prewarm before the title takes (the last runs'), not every kept one: each
+    // change to how the host puts containers together leaves a set no run asks for again.
+    let first = first_binds();
+    let files = select(dated(), &first.lines().map(str::trim).collect::<Vec<_>>());
     anyhow::ensure!(
         !files.is_empty(),
         "no containers kept in {} yet: run the title once, then warm up after the translator changes",
@@ -183,12 +186,9 @@ pub fn before_title() {
         tracing::info!("no prewarm before the title (BAREMETAL_PREWARM_FIRST=0)");
         return;
     }
-    let dated = shaders::kept()
-        .into_iter()
-        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)));
     let first = first_binds();
     let first: Vec<&str> = first.lines().map(str::trim).collect();
-    let files = select(dated.map(|(t, p)| (p, t)).collect(), &first);
+    let files = select(dated(), &first);
     if files.is_empty() {
         return;
     }
@@ -306,6 +306,15 @@ impl Bound {
     fn take(self) -> Vec<(String, HostShader)> {
         self.0.into_inner().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// The kept containers with the time a run last used each (`prewarm::keep` dates them).
+fn dated() -> Vec<(PathBuf, SystemTime)> {
+    shaders::kept()
+        .into_iter()
+        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .map(|(t, p)| (p, t))
+        .collect()
 }
 
 fn first_binds() -> String {
