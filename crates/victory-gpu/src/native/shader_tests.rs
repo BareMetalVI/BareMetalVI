@@ -273,6 +273,143 @@ fn known_16bit_halves_draw_across_mix_pack_joins_and_odd_compressed_exports() {
         t.host.backend.read_texture(&color, 0, 0, &mut raw, 8 * 4, 0);
         for px in raw.chunks_exact(4) {
             assert_eq!(px, want, "s0={s0}");
+fn a_2d_compute_sample_selects_the_mip_from_both_quad_gradients() {
+    check_compute_gradient_mips([4, 4, 2], false);
+    check_compute_gradient_mips([8, 4, 1], false);
+    check_compute_gradient_mips([8, 8, 1], true);
+}
+
+fn check_compute_gradient_mips(threads: [u32; 3], wave64: bool) {
+    use super::addr_tests::{Fixture, VA_A, halves};
+    use crate::native::list::NativeList;
+    use victory_backend::resources::{HeapKind, ResourceBackend};
+    use victory_shader::native::{ComputeIo, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    use victory_shader::{Container, io, ir, resource, structure};
+
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    const OUTPUT: usize = 0x6_0000; // Fixture's CPU offset for VA_A + 0x4_0000.
+    let vop1 = |op: u32, dst: u32, src: u32| 0x7e00_0000 | dst << 17 | op << 9 | src;
+    let vop2 = |op: u32, dst: u32, src0: u32, src1: u32| op << 25 | dst << 17 | src1 << 9 | src0;
+    let object = crate::resource::test_texture_at(
+        VA_A,
+        (64, 64),
+        3,
+        41,
+        victory_formats::texture::Swizzle::LINEAR.0,
+        0,
+    );
+    let key = object as usize;
+    t.texture_created(key, crate::resource::texture_info(object).unwrap());
+    let tex = t.texture_of(key).unwrap();
+    let mip_values = [0.25f32, 0.5, 0.75];
+    for (level, value) in mip_values.into_iter().enumerate() {
+        let width = 64 >> level;
+        t.host.backend.upload_texture(
+            &tex,
+            level,
+            0,
+            &value.to_le_bytes().repeat(width * width),
+            width * 4,
+            0,
+        );
+    }
+
+    let code = [
+        0xbe8a_0304, 0xbe8b_0380, // resource table at s[10:11]
+        0xf408_0405, 0xfa00_0000, // output buffer descriptor at s[16:19]
+        0xf40c_0605, 0xfa00_0020, // input texture descriptor at s[24:31]
+        0xbe8c_0305, 0xbe8d_0380, // sampler table at s[12:13]
+        0xf408_0806, 0xfa00_0000, // sampler at s[32:35]
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        vop2(0x1a, 8, 0x82, 2),  // v8 = z * 4 (z is zero for the 2D groups)
+        vop2(0x25, 8, 0x101, 8), // v8 = z * 4 + y
+        vop2(0x1a, 8, 0x80 + threads[0].ilog2(), 8),
+        vop2(0x25, 8, 0x100, 8), // v8 = (z * 4 + y) * width + x
+        vop2(0x1a, 8, 0x84, 8),  // byte offset for float4
+        vop1(6, 9, 0x100),       // float(x)
+        vop1(6, 10, 0x101),      // float(y)
+        vop2(8, 9, 0, 9),        // x * s0
+        vop2(8, 10, 1, 10),      // y * s1
+        0xf080_0108, 0x0106_0409, // image_sample v4, v[9:10], s[24:31], s[32:35]
+        0xbf8c_3f70, // s_waitcnt vmcnt(0)
+        0xe070_1000, 0x8004_0408, // buffer_store_dword v4, v8, s[16:19], 0 offen
+        0xbf81_0000,
+    ];
+    let param = |root, user_data, sgprs, slot| RootParam {
+        root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot,
+    };
+    let used = |kind, table_offset_dwords, dwords, user_data, slot| UsedResource {
+        kind, root: RootType::Table, table_offset_dwords, lower_bound: 0, stride: 0,
+        dwords, user_data, slot,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs: 16,
+        layout: vec![
+            param(RootType::Constants, 0, 4, 0),
+            param(RootType::Table, 4, 1, 1),
+            param(RootType::Table, 5, 1, 2),
+        ],
+        used: vec![
+            used(ResourceType::Uav, 0, 4, 4, 1),
+            used(ResourceType::Srv, 8, 8, 4, 1),
+            used(ResourceType::Sampler, 0, 4, 5, 2),
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: 6 << 1 | 2 << 11, threads }),
+        code: code.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+    let ir = ir::build(&native.code, wave64, native.vgprs).unwrap();
+    let structured = structure::structure(&ir).unwrap();
+    let resources = resource::track(&ir, &native.layout, native.stage, Some(&structured)).unwrap();
+    let io = io::raise(&ir, &native).unwrap();
+    let container = Container { digest: [0; 16], version: (1, 0), parts: vec![] };
+    let shader = victory_shader::emit::emit_with(
+        &container, &native, &ir, &structured, &io, &resources, shaders::options(),
+    ).unwrap();
+
+    let slots = [0u32; 16];
+    let handle = slots.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, handle, 2).unwrap();
+    let mut buffer = [0u32; 14];
+    buffer[0] = 1;
+    let mut uav = [0u32; 16];
+    (uav[1], uav[4], uav[8]) = (1, 64 * 4, 1);
+    [uav[10], uav[11]] = halves(VA_A + 0x4_0000);
+    crate::descriptor::create_placed_uav(std::ptr::null(), &buffer, &uav, handle);
+    let srv = [41, 4, 5768, 0, 0, 3, 0, 0, 0, 0];
+    crate::descriptor::create_srv(std::ptr::null(), object, &srv, handle + 32);
+    assert!(t.host.mirror(handle).unwrap());
+    assert!(t.host.mirror(handle + 32).unwrap());
+
+    let samplers = [0u32; 4];
+    let sampler_handle = samplers.as_ptr() as u64;
+    let sampler_heap = t.host.heap(HeapKind::Sampler, sampler_handle, 1).unwrap();
+    let mut sampler = [0u32; 27];
+    sampler[3] = 1; // point mip filter
+    sampler[6..9].fill(3); // clamp xyz
+    sampler[10] = 2.0f32.to_bits();
+    crate::descriptor::create_sampler_x(std::ptr::null(), &sampler, sampler_handle);
+    assert!(t.host.mirror(sampler_handle).unwrap());
+
+    let Pipe::Compute(pso) = t.compute_pipe(&shader, "compute gradient mips") else {
+        panic!("{:?}", t.shaders)
+    };
+    let lanes = threads.into_iter().product::<u32>() as usize;
+    for (x, y, mip) in [(1.0f32, 1.0f32, 0), (1.0, 2.0, 1), (4.0, 1.0, 2), (1.0, 4.0, 2)] {
+        f.put(OUTPUT, &[0u32; 64 * 4]);
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), Some(&sampler_heap));
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_constants(0, &[x / 64.0, y / 64.0, 0.0, 0.0].map(f32::to_bits));
+        list.set_compute_root_table(1, &heap, 0);
+        list.set_compute_root_table(2, &sampler_heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&list]);
+        let want = mip_values[mip];
+        for (lane, bits) in f.get(OUTPUT, lanes * 4).into_iter().step_by(4).enumerate() {
+            assert_eq!(f32::from_bits(bits), want, "lane {lane}, scales {x}, {y}");
         }
     }
 }
