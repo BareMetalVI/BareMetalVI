@@ -606,3 +606,7 @@ test of the real container, 39 ms in the game. In the game source and destinatio
 the steady state half of the dispatches find a huge dword there (a value like a finished node's child pointer
 where a count is expected). What gives the console a count there is not known; skipping the program
 (`BAREMETAL_SKIP_PIPELINES`) brings GPU time back to 114 ms a frame.
+
+## Switches
+
+- `BAREMETAL_MIRROR_DEFER=1`: on macOS, the mirrors of descriptor copies into view and sampler heaps made while another thread holds the host lock are queued and made by the next holder, first, instead of waiting; a view's creation is never queued. Off by default; see [Host-lock second pass](host-lock-second-pass.md).

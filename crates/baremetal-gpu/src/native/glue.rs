@@ -104,17 +104,25 @@ fn lock() -> TitleGuard {
     guard
 }
 
-/// `BAREMETAL_MIRROR_DEFER` (on by default; `=0` turns it off): a title thread that mirrors a
-/// descriptor while another holds
-/// `TITLE` (a submission holds it for most of a world frame) queues it in [`DEFERRED`] and goes
-/// on, instead of waiting; whoever takes `TITLE` next mirrors the queue first, in order, before
-/// anything else it does under the lock. So every submission, sync and release still sees every
-/// descriptor the title wrote before it; only GPU work already submitted could see a slot later
-/// than before, which the title cannot order against its own CPU writes anyway.
-/// Measured before: title threads spent ~420 ms a world frame (summed) in mirrors, ~29 ms of it
-/// mirroring and the rest waiting for the lock. A/B on an M5 Max (Series S, alternating runs,
-/// world seconds 20 to 60): 377 -> 274 ms a frame (median of 4 each); settled world, with
-/// `BAREMETAL_FOLLOW_CHANGED`, 306 -> 257 ms.
+/// Whether every handle is in a view or sampler heap ([`HEAPS`]): those are released through
+/// `heap_released`, which takes the lock and so drains the queue first. Render target and depth
+/// heaps are not, so their mirrors are never queued.
+fn deferrable(handles: impl IntoIterator<Item = u64>) -> bool {
+    let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    handles.into_iter().all(|h| heaps.iter().any(|&(start, end, ..)| (start..end).contains(&h)))
+}
+
+/// `BAREMETAL_MIRROR_DEFER=1` (off by default): a title thread that copies descriptors into a
+/// view or sampler heap (`CopyDescriptors`) while another holds `TITLE` (a submission holds it
+/// for most of a world frame) queues the mirrors in [`DEFERRED`] and goes on, instead of
+/// waiting; whoever takes `TITLE` next mirrors the queue first, in order, before anything else it
+/// does under the lock. So every submission, sync and heap release still sees every descriptor
+/// copied before it; only GPU work already submitted could see a slot later than before, which
+/// the title cannot order against its own CPU writes anyway. A view's creation is never queued
+/// (see [`mirror`]), nor a mirror into a heap that is not a view or sampler heap ([`deferrable`]).
+/// Measured on dev, M5 Max (Series S, alternating runs): title threads waited ~1.5 s a world
+/// frame (summed) in mirrors, ~15 to 34 ms with the queue; early world (seconds 20 to 60)
+/// 484 -> 425 ms a frame, settled about equal (472 -> 469 ms).
 fn mirror_defer() -> bool {
     // Tests free their records as soon as they are done, without releasing a heap (which takes the
     // lock, and so drains the queue first): a mirror queued for one could read freed memory. Only
@@ -126,7 +134,7 @@ fn mirror_defer() -> bool {
     #[cfg(not(test))]
     {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_DEFER").as_deref() != Ok("0"))
+        *ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_DEFER").as_deref() == Ok("1"))
     }
 }
 
@@ -921,37 +929,64 @@ fn records_in(buffers: &std::collections::BTreeSet<(u64, u64)>, executions: &std
 
 #[cfg(test)]
 #[test]
-fn a_mirror_while_another_thread_holds_the_title_is_queued_and_made_first_at_the_next_hold() {
+fn a_copy_mirrored_while_the_title_is_held_is_made_at_the_next_hold_and_a_creation_is_never_queued() {
     if with_title(|_| ()).is_none() {
         return;
     }
     TEST_DEFER.with(|d| d.set(true));
+    // A view heap of four slots in memory of our own: slot 0 the staging slot, slot 1 the copy.
+    let slots = Box::new([0u32; 8 * 4]);
+    let start = slots.as_ptr() as u64;
+    heap_created(start, false, 4, false);
+    // The host makes its heap when a table first binds it (`heap_of`), as a submission would.
+    with_title(|t| heap_of(t, start)).flatten().expect("a host heap");
+    let (s, d) = (start, start + 32);
+    let record = |h: u64| -> [u8; 12] {
+        // SAFETY: inside `slots`, alive until the end of the test.
+        unsafe { std::ptr::read_unaligned(h as *const [u8; 12]) }
+    };
+    // View A in the staging slot, made now (nobody holds the lock).
+    crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 256, 0], s);
+    mirror(s, true);
+    let a = record(s);
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let holder = std::thread::spawn(move || {
         with_title(|_| {
             held_tx.send(()).unwrap();
-            // Held until the other thread's mirror has returned (or a generous timeout).
             let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
         });
     });
     held_rx.recv().unwrap();
-    // A zeroed record in no heap: mirroring it changes nothing, but it is queued like any other.
-    let record = Box::new([0u32; 8]);
-    let handle = record.as_ptr() as u64;
+    // CopyDescriptors s -> d: the bytes now, the mirror queued (it returns at once).
+    // SAFETY: two slots of `slots`.
+    unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, 32) };
     let asked = std::time::Instant::now();
-    mirror(handle, false);
-    let took = asked.elapsed();
-    let queued = DEFERRED.lock().unwrap().iter().any(|&(h, _)| h == handle);
+    mirror_ranges(&[(d, 1, 32)]);
+    assert!(asked.elapsed() < std::time::Duration::from_secs(5), "the copy's mirror waited for the lock");
+    assert!(DEFERRED.lock().unwrap().iter().any(|&(h, _)| h == d), "the copy's mirror was not queued");
+    // The staging slot reused for view B: a creation is not queued, it waits for the lock.
+    let creator = std::thread::spawn(move || {
+        TEST_DEFER.with(|d| d.set(true));
+        crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 512, 0], s);
+        mirror(s, true);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!DEFERRED.lock().unwrap().iter().any(|&(h, _)| h == s), "a view's creation was queued");
     done_tx.send(()).unwrap();
     holder.join().unwrap();
-    assert!(took < std::time::Duration::from_secs(5), "the mirror waited for the lock ({took:?})");
-    assert!(queued, "the mirror was not queued");
-    // The next holder mirrors the queue before anything else.
-    with_title(|_| ());
-    assert!(!DEFERRED.lock().unwrap().iter().any(|&(h, _)| h == handle), "the queue was not drained");
+    creator.join().unwrap();
+    let b = record(s);
+    assert_ne!(a, b);
+    // The next holder made the queued copy first: d shows A, s shows B.
+    with_title(|t| {
+        assert_eq!(t.host.mirrored_record(d), Some(a), "the copy shows view A");
+        assert_eq!(t.host.mirrored_record(s), Some(b), "the staging slot shows view B");
+    });
+    assert!(DEFERRED.lock().unwrap().iter().all(|&(h, _)| h != d), "the queue was not drained");
+    heap_released(start);
     TEST_DEFER.with(|d| d.set(false));
-    drop(record);
+    drop(slots);
 }
 
 #[cfg(test)]
@@ -1416,7 +1451,10 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
 /// The title created a view (`placement`) or copied an existing descriptor to `handle`.
 pub(crate) fn mirror(handle: u64, placement: bool) {
     let _mirror = Timer::counted(Metric::DeviceMirror, Metric::DeviceMirrors);
-    if mirror_defer() {
+    // A view's creation (`placement`) is never queued: its mirror places the texture it names,
+    // and a queued mirror reads the slot when it is drained, by which time the title may have
+    // reused it for another view.
+    if mirror_defer() && !placement && deferrable([handle]) {
         match try_lock() {
             Some(mut guard) if guard.is_some() => {
                 mirror_in(&mut guard.as_mut().expect("checked").0, handle, placement);
@@ -1431,7 +1469,9 @@ pub(crate) fn mirror(handle: u64, placement: bool) {
 }
 
 /// One acquisition for every destination of one CopyDescriptors call. Byte copies themselves
-/// need no host state; mirrors cannot be deferred because heap-indexing shaders can observe them.
+/// need no host state. With `BAREMETAL_MIRROR_DEFER=1` the mirrors of copies into view and
+/// sampler heaps may be queued while another thread holds the lock: a heap-indexing shader sees
+/// them all the same, since every submission drains the queue before it reads a heap.
 pub(crate) fn mirror_ranges(ranges: &[(u64, u32, u64)]) {
     if ranges.iter().all(|r| r.1 == 0) { return; }
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1445,7 +1485,7 @@ pub(crate) fn mirror_ranges(ranges: &[(u64, u32, u64)]) {
     frame_time::count(Metric::DeviceMirrors, ranges.iter().map(|r| u64::from(r.1)).sum());
     frame_time::count(Metric::MirrorBatches, 1);
     let each = || ranges.iter().flat_map(|&(start, count, step)| (0..u64::from(count)).map(move |i| (start + i * step, false)));
-    if mirror_defer() {
+    if mirror_defer() && deferrable(ranges.iter().map(|&(start, count, step)| start + u64::from(count.saturating_sub(1)) * step).chain(ranges.iter().map(|r| r.0))) {
         match try_lock() {
             Some(mut guard) if guard.is_some() => {
                 let t = &mut guard.as_mut().expect("checked").0;
