@@ -1445,3 +1445,118 @@ fn a_two_wave_meshlet_draws_each_primitive_below_its_count_not_culled() {
     }
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
+
+/// The title's own mesh programs over Metal's mesh output limit, linked and fitted as the host
+/// does (`crate::pipeline::link`), then made into pipelines by the converter and Metal: the
+/// measure of Metal's count (`victory_shader::emit::mesh_footprint`) is checked on the title's
+/// programs, not only on ours. Needs your own dump of the title's containers (nothing of the
+/// title is in the repository): `VICTORY_TITLE_SHADERS=<folder>` of the `<stage>_<hash>.bin`
+/// files `VICTORY_DUMP_ALL_SHADERS=1 VICTORY_DUMP_REFUSED=<folder>` writes. Skipped without it,
+/// without a pair's containers or without the converter.
+mod title_pairs {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use victory_shader::emit::{Fitted, METAL_MESH_OUTPUT_BYTES, metal_mesh_bytes};
+    use victory_shader::{Container, FourCC};
+
+    /// The interior walls of the first story scene (issue #3), mesh and pixel container hashes:
+    /// as linked their outputs take 38,400, 36,864, 33,792 and 33,792 bytes, and Metal refused
+    /// them ("Total mesh size (36864) exceeds the maximum mesh size allowed (32768)"), so the
+    /// walls had holes. `VICTORY_TITLE_MESH_PAIRS=<file>` checks other pairs instead: one
+    /// `mesh pixel` pair of hashes a line, `-` for no pixel program.
+    const WALLS: [(&str, &str); 4] = [
+        ("1c451759513efb4c", "43fba4644854c38e"),
+        ("1c451759513efb4c", "64d9a8c65c927eaf"),
+        ("a9184e594aae6932", "7d0f14ce44746d7e"),
+        ("b68376181e9c8b2f", "d20282109da0cc14"),
+    ];
+
+    fn folder() -> Option<PathBuf> {
+        let dir = std::env::var_os("VICTORY_TITLE_SHADERS").map(PathBuf::from);
+        if dir.is_none() {
+            eprintln!("skipped: VICTORY_TITLE_SHADERS is not set");
+        }
+        dir
+    }
+
+    fn pairs() -> Vec<(String, String)> {
+        let Some(file) = std::env::var_os("VICTORY_TITLE_MESH_PAIRS") else {
+            return WALLS.iter().map(|&(m, p)| (m.to_owned(), p.to_owned())).collect();
+        };
+        let text = std::fs::read_to_string(&file).expect("VICTORY_TITLE_MESH_PAIRS: a file of pairs");
+        let hash = |w: &str| w.trim_start_matches("mesh_").trim_start_matches("pixel_").trim_end_matches(".bin").to_owned();
+        text.lines()
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                Some((hash(words.next()?), hash(words.next()?)))
+            })
+            .collect()
+    }
+
+    fn container(dir: &Path, stage: &str, hash: &str) -> Option<Vec<u8>> {
+        let name = format!("{stage}_{hash}.bin");
+        std::fs::read(dir.join(&name)).map_err(|e| eprintln!("skipped: {name}: {e}")).ok()
+    }
+
+    /// The channels of a translated mesh program's clip distance outputs (`OSG1`, system value 2).
+    fn clip_channels(dxil: &[u8]) -> u32 {
+        let c = Container::parse(dxil).unwrap();
+        let d = c.part(FourCC::OSG1).unwrap().data;
+        let w = |at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+        (0..w(0) as usize).map(|i| 8 + 32 * i).filter(|&at| w(at + 12) == 2).map(|at| d[at + 24].count_ones()).sum()
+    }
+
+    /// A target for each of the pixel program's outputs: float outputs a float target, integer
+    /// ones an integer target (Metal refuses a pipeline whose output type is not its target's).
+    fn colors(ps: Option<&HostShader>) -> Vec<Format> {
+        let Some(ps) = ps else { return Vec::new() };
+        let c = Container::parse(&ps.dxil).unwrap();
+        let d = c.part(FourCC::OSG1).map_or(&[][..], |p| p.data);
+        let w = |at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+        let mut targets: Vec<(u32, u32)> =
+            (0..w(0) as usize).map(|i| 8 + 32 * i).filter(|&at| w(at + 12) == 64).map(|at| (w(at + 8), w(at + 16))).collect();
+        targets.sort();
+        targets.iter().map(|t| if t.1 == 3 { Format::Rgba16Float } else { Format::Rgba32Uint }).collect()
+    }
+
+    /// Each pair's mesh program is fitted within the limit (every pass by the measure), keeps
+    /// its clip distances (the walls clip by four: without them a mesh draws past what they
+    /// bound), and Metal builds its pipeline with every pass. A pair over the limit as linked is
+    /// not left as linked.
+    #[test]
+    fn the_titles_mesh_programs_over_metals_limit_are_built_once_fitted() {
+        let Some(dir) = folder() else { return };
+        let Some(mut t) = title() else { return };
+        let mut built = 0;
+        for (mesh, pixel) in pairs() {
+            let Some(ms) = container(&dir, "mesh", &mesh) else { continue };
+            let ps = match pixel.as_str() {
+                "-" => None,
+                p => match container(&dir, "pixel", p) {
+                    Some(ps) => Some(ps),
+                    None => continue,
+                },
+            };
+            let as_linked = crate::pipeline::link(&ms, ps.as_deref(), false).unwrap();
+            let from = metal_mesh_bytes(&as_linked.passes[0].dxil).unwrap();
+            let fitted = crate::pipeline::link(&ms, ps.as_deref(), true).unwrap();
+            assert_eq!(from > METAL_MESH_OUTPUT_BYTES, fitted.fit != Fitted::AsLinked, "{mesh} {pixel}: {from} bytes, {:?}", fitted.fit);
+            let clip = clip_channels(&as_linked.passes[0].dxil);
+            for pass in &fitted.passes {
+                let bytes = metal_mesh_bytes(&pass.dxil).unwrap();
+                assert!(bytes <= METAL_MESH_OUTPUT_BYTES, "{mesh} {pixel}: a pass of {bytes} bytes");
+                assert_eq!(clip_channels(&pass.dxil), clip, "{mesh} {pixel}: the clip distances are kept");
+            }
+            let state = Graphics::guess_base().for_draw(colors(fitted.pixel.as_deref()), Some(Format::D32Float), vec![], &[], false);
+            let more: Vec<&HostShader> = fitted.passes[1..].iter().map(|p| &**p).collect();
+            match t.render_pipe_passes(&fitted.passes[0], &more, fitted.pixel.as_deref(), &state, &format!("mesh {mesh}")) {
+                Pipe::Render(pso, _) => assert_eq!(pso.mesh_passes(), fitted.passes.len(), "{mesh} {pixel}"),
+                _ => panic!("{mesh} {pixel}: {from} bytes as linked, {:?}: not built: {:?}", fitted.fit, t.shaders.refused),
+            }
+            eprintln!("{mesh} {pixel}: {from} bytes as linked, {} clip distances, {:?}: built", clip, fitted.fit);
+            built += 1;
+        }
+        eprintln!("{built} pairs built");
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    }
+}
