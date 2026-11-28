@@ -1218,3 +1218,30 @@ What it showed on the path with console compute pipelines (`BAREMETAL_CONSOLE_CO
 ## Switches
 
 - `BAREMETAL_MIRROR_DEFER=1`: on macOS, the mirrors of descriptor copies into view and sampler heaps made while another thread holds the host lock are queued and made by the next holder, first, instead of waiting; a view's creation is never queued. Off by default; see [Host-lock second pass](host-lock-second-pass.md).
+
+## A command list's upload memory is graphics memory (#54, #23)
+
+Command list method 0x4a0 (`list::allocate_upload`) hands the title memory the CPU writes and the GPU reads at
+the same address. The title's ray-tracing structure builder puts its geometry descriptions there (32 bytes a
+geometry: vertex and index buffer addresses, stride, format), and its update pass, compute `5062bc7a48e842f8`,
+reads them through a root view. On macOS that memory was a `Vec` of the host heap: at `0x7f…`, above 2^40 and in
+no pool, where the native host's GPU reads zeros (a root view's view pair falls back to the null view, with no
+count or log). So every update pass computed from zeros: it left each structure's primitive count at 3 and its
+box empty, nothing rebuilt it (0 rebuilds in a run where 32 structures were followed pass by pass), and the
+builder's later programs (3df629ff, 5552dac6, f6e47efa, b0fc38d3) wrote over neighbouring structures from those
+counts. The copy program `c42a31951201f9a0` then read a node's child pointer as its count and ran every lane to
+the loop limit: 81 % of the GPU's time with `BAREMETAL_BVH_BUILDER=1`, and the title's access violations on
+pointers overwritten with floats came only in that mode (3 of 25 runs, none of 48 without it).
+
+Upload memory now comes from small graphics blocks (`hle::modules::xmem_blocks`, registered with
+`resource::use_graphics_blocks`): size classes over 64 MiB chunks of `xmem::graphics_alloc`, below 2^40 and
+pool-backed; blocks over 1 MiB get graphics memory of their own; free lists are kept outside the blocks. A list's
+reset or release gives its blocks to the command allocator it recorded with, and that allocator's reset or
+release frees them, as D3D12 frees a list's memory (the title resets an allocator only once the GPU has run what
+was recorded with it). Freed at the list's own reset, a block was reused while held work still read it, and a
+late write into it broke the free list (a host segmentation fault in the first world frame). Without graphics
+blocks (no runtime registered them, or graphics memory ran out) upload memory is a host-heap `Vec` as before.
+
+Measured on an M5 Pro, Series S, builder on, nothing skipped: world frame 614 ms to 266 ms, GPU 530 ms to 119 ms a
+frame, `c42a31951201f9a0` out of the twelve longest passes, no GPU error. Tests:
+`list::tests::upload_memory_is_a_graphics_block_and_is_zeroed`, `xmem_blocks::tests`.
