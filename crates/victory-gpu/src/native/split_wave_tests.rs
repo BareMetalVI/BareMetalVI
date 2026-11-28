@@ -2991,3 +2991,52 @@ fn a_first_lane_read_in_a_branch_some_lanes_skip_is_the_console_waves() {
     assert_eq!(got[..40], [0; 40]);
     assert_eq!(got[40..], [CANARY; 24]);
 }
+
+/// A guarded write (`v_cmpx` leaves lane 0 on) whose other lanes keep a join of a per-lane branch:
+/// `v1` is 7 in lanes below 16 and 5 above, and lane 0 writes 2. Read after EXEC is restored,
+/// the lanes outside the guard read the join (#5). A 32-lane wave, one a group.
+fn guarded_write_keeping_a_join(above_16: &[u32]) -> Vec<u32> {
+    let mut w = above_16.to_vec();
+    w.extend([
+        0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+        0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+        0xBF88_0001, // s_cbranch_execz 1
+        0x7E02_0287, // v_mov_b32 v1, 7
+        0x887E_067E, // s_or_b32 exec_lo, exec_lo, s6
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0x7E02_0282, // v_mov_b32 v1, 2
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xDC70_8000,
+        0x0002_0103, // global_store_dword v3, v1, s[2:3]
+        S_ENDPGM,
+    ]);
+    w
+}
+
+/// What the lanes outside a guarded write keep is the value they held, through a join: 7 and 5,
+/// not 0.
+#[test]
+fn a_guarded_write_keeps_a_join_in_the_lanes_outside_it() {
+    let w = guarded_write_keeping_a_join(&[0x7E02_0285]); // v_mov_b32 v1, 5
+    assert_eq!(refusal32(&w), None);
+    let got = run32(&w, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[0], 2);
+    assert_eq!(got[1..16], [7; 15]);
+    assert_eq!(got[16..], [5; 16]);
+}
+
+/// The same with lanes 16 and up holding a timestamp, which has no DXIL form: they read it at the
+/// store, so the program is refused. It translated with 0 stored in those lanes (#5).
+#[test]
+fn a_guarded_write_keeping_a_value_with_no_form_read_outside_it_is_refused() {
+    let w = guarded_write_keeping_a_join(&[
+        0xF490_0200,
+        0x0000_0000, // s_memtime s[8:9]
+        0x7E02_0208, // v_mov_b32 v1, s8
+    ]);
+    assert!(refusal32(&w).is_some(), "a kept timestamp read outside the guard translated");
+}

@@ -436,6 +436,19 @@ struct Lower<'a> {
     /// Phis that code reads. Left a std set: [`Lower::live_edges`] starts
     /// its walk in this set's iteration order, and few phis are read.
     read_phis: HashSet<Value>,
+    /// A guarded VGPR write's result ([`Lower::write_placed`]): the old value the lanes outside
+    /// its guard keep, and the writing instruction's EXEC dwords. Reading the result reads the
+    /// old value in those lanes ([`Lower::read_kept`]).
+    kept: Map<Value, (Value, Option<Value>, Option<Value>)>,
+    /// A guarded write whose kept old value has no DXIL form: why.
+    kept_missing: Map<Value, Why>,
+    /// The EXEC dwords of the instruction being lowered when it is a VALU instruction that reads
+    /// no other lane ([`exec_reader`]): its read of a guarded write made under the same EXEC sees
+    /// only lanes the guard holds.
+    reading_exec: Option<(Option<Value>, Option<Value>)>,
+    /// Set while a guarded write reads the old value it keeps, which is no read of that value's
+    /// own kept values.
+    keeping: bool,
     params: Map<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
@@ -1342,6 +1355,10 @@ impl<'a> Lower<'a> {
             spill_phis: Map::default(),
             pending_spills: Vec::new(),
             read_phis: HashSet::new(),
+            kept: Map::default(),
+            kept_missing: Map::default(),
+            reading_exec: None,
+            keeping: false,
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
@@ -2440,13 +2457,16 @@ impl<'a> Lower<'a> {
                         self.s.m.mark_order_fence(self.cur);
                     }
                 }
-                if self.synchronized {
-                    self.predicate_inst(b, i)?;
+                self.reading_exec = exec_reader(&p.blocks[b].insts[i]);
+                let lowered = if self.synchronized {
+                    self.predicate_inst(b, i)
                 } else if self.paired {
-                    self.paired_inst(b, i)?;
+                    self.paired_inst(b, i)
                 } else {
-                    self.inst(b, i)?;
-                }
+                    self.inst(b, i)
+                };
+                self.reading_exec = None;
+                lowered?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
@@ -3029,6 +3049,9 @@ impl<'a> Lower<'a> {
     fn get(&mut self, v: Value) -> Result<Val, Why> {
         if self.phi_at.contains_key(&v) {
             self.read_phis.insert(v);
+        }
+        if !self.keeping && self.kept.contains_key(&v) {
+            self.read_kept(v)?;
         }
         let found = self.vals.get(&v).copied();
         // Most values have a DXIL form, which is the answer whatever they
@@ -5613,21 +5636,99 @@ impl<'a> Lower<'a> {
             (Some(g), Reg::V(_)) => {
                 let o = inst.read(reg);
                 let read = o.is_some_and(|o| self.read_phis.contains(&o));
-                let old = match o.map(|o| self.i32_of(o)) {
+                let was = std::mem::replace(&mut self.keeping, true);
+                let old = o.map(|o| self.i32_of(o));
+                self.keeping = was;
+                let old = match old {
                     Some(Ok(o)) => o,
-                    // The validator refuses reads of undef.
-                    _ => self.s.m.i32(0),
+                    // The validator refuses reads of undef. What lanes keep
+                    // has no DXIL form: a read of the result refuses
+                    // (`read_kept`), so this zero is never read.
+                    Some(Err(why)) => {
+                        self.kept_missing.insert(new, why);
+                        self.s.m.i32(0)
+                    }
+                    None => self.s.m.i32(0),
                 };
-                // What lanes keep is zero where it has no DXIL form (as
-                // above), so keeping a phi does not make it live.
-                if let Some(o) = o.filter(|_| !read) {
-                    self.read_phis.remove(&o);
+                // Keeping a phi makes it live only once the result is read
+                // in a lane outside the guard (`read_kept`, `live_edges`):
+                // until then it may be dead (#5).
+                if let Some(o) = o {
+                    if !read {
+                        self.read_phis.remove(&o);
+                    }
+                    let e = |r| inst.read(Reg::S(r));
+                    self.kept.insert(new, (o, e(EXEC), e(EXEC + 1)));
                 }
                 self.s.m.select(self.cur, g, x, old)
             }
             _ => x,
         };
         self.vals.insert(new, Val::I32(x));
+    }
+
+    /// A read of `v`, a guarded write's result, by the instruction being lowered: the lanes
+    /// outside the write's guard read the old value it kept, and through it whatever that kept
+    /// in turn. The phis on that chain are read, and one with no DXIL form refuses (#5): its
+    /// lanes would read 0. The chain is followed only as far as some lane that reads goes:
+    /// an instruction that reads a VGPR in EXEC's lanes alone ([`exec_reader`]) reads past a
+    /// write only in its lanes outside every guard up to there (two writes under complementary
+    /// guards, an if/else made straight, keep nothing for it).
+    fn read_kept(&mut self, v: Value) -> Result<(), Why> {
+        let st = self.x.st;
+        let bit = |x: Option<Value>| x.and_then(|x| st.masks.get(&x).copied());
+        // The reading lanes, then the lanes outside each guard on the way.
+        let mut outside: Vec<(Bool, bool)> = Vec::new();
+        let reader = self.reading_exec;
+        if let Some(e) = reader {
+            if let Some(&(_, lo, hi)) = self.kept.get(&v)
+                && e == (lo, hi)
+            {
+                return Ok(());
+            }
+            if let Some(r) = bit(e.0) {
+                outside.push((r, true));
+            }
+        }
+        let mut cur = v;
+        // A chain is as long as the writes of one register in a row; a loop's phi ends it.
+        for _ in 0..256 {
+            let Some(&(old, lo, _)) = self.kept.get(&cur) else { break };
+            if let Some(g) = bit(lo) {
+                outside.push((g, false));
+            }
+            if reader.is_some() && !st.bools.meet(&outside) {
+                return Ok(());
+            }
+            if let Some(&why) = self.kept_missing.get(&cur) {
+                return Err(why);
+            }
+            if self.phi_at.contains_key(&old) {
+                self.read_phis.insert(old);
+                break;
+            }
+            cur = old;
+        }
+        Ok(())
+    }
+
+    /// The phis the chain of guarded writes from `v` keeps, and why one link's kept value has
+    /// no DXIL form, if one has none.
+    fn kept_chain(&self, mut v: Value) -> (Vec<Value>, Option<Why>) {
+        let mut phis = Vec::new();
+        // A chain is as long as the writes of one register in a row; a loop's phi ends it.
+        for _ in 0..256 {
+            if let Some(&why) = self.kept_missing.get(&v) {
+                return (phis, Some(why));
+            }
+            let Some(&(old, _, _)) = self.kept.get(&v) else { break };
+            if self.phi_at.contains_key(&old) {
+                phis.push(old);
+                break;
+            }
+            v = old;
+        }
+        (phis, None)
     }
 
     /// The SDWA destination selection: a byte or word, and what the other
@@ -17190,6 +17291,12 @@ impl<'a> Lower<'a> {
                 let arg = p.blocks[b].phis[i].args[n];
                 if self.phi_at.contains_key(&arg) {
                     work.push((arg, k));
+                } else {
+                    // A guarded write's result: its lanes outside the guard bring the phis it
+                    // kept (#5).
+                    for kept in self.kept_chain(arg).0 {
+                        work.push((kept, k.clone()));
+                    }
                 }
             }
         }
@@ -17376,6 +17483,17 @@ impl<'a> Lower<'a> {
                 let arg = phi.args[n];
                 let read = live.contains(&(phi.value, n));
                 let x = match (self.vals.get(&arg).copied(), bit) {
+                    // A guarded write whose lanes outside the guard keep a value with no DXIL
+                    // form, read past the join (#5).
+                    (Some(Val::I32(_)), false)
+                        if read
+                            && let Some(why) = self.kept_chain(arg).1
+                            && !self.never_taken(q, b)
+                            && !self.dead_on_edge(b, n, phi.reg) =>
+                    {
+                        retry.push((phi.value, why));
+                        continue 'phi;
+                    }
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     // No lane from this edge reads it, or no lane comes
                     // along it at all: any value will do.
@@ -17872,6 +17990,26 @@ fn barrier_phases(p: &Program) -> Vec<Option<u64>> {
             return entry;
         }
     }
+}
+
+/// The EXEC dwords `i` reads when it reads a VGPR only in the lanes EXEC holds: a VALU
+/// instruction that reads no other lane (no DPP, `v_readlane`, `v_writelane` or permute; a
+/// compare's bit and `v_readfirstlane`'s lane are EXEC's), a memory access or an export. Its
+/// reads in the lanes outside EXEC do not matter ([`Lower::read_kept`]).
+fn exec_reader(i: &Inst) -> Option<(Option<Value>, Option<Value>)> {
+    let n = i.name();
+    let lanes_own = match &i.fields {
+        Fields::Valu(v) => {
+            v.dpp.is_none()
+                && !n.starts_with("v_readlane")
+                && !n.starts_with("v_writelane")
+                && !n.starts_with("v_permlane")
+        }
+        Fields::Ds { .. } => !n.contains("permute") && !n.starts_with("ds_swizzle"),
+        Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. } | Fields::Exp { .. } => true,
+        _ => false,
+    };
+    lanes_own.then(|| (i.read(Reg::S(EXEC)), i.read(Reg::S(EXEC + 1))))
 }
 
 /// SCC values that can differ between the host waves of one console wave:
@@ -19422,6 +19560,66 @@ mod tests {
             S_ENDPGM,
         ];
         assert_eq!(refusal(&kept), None);
+    }
+
+    #[test]
+    fn a_guarded_writes_kept_value_read_outside_the_guard_is_read() {
+        // v1 holds the timestamp where s0 == 0 (no DXIL form) and 0 elsewhere. Lane 0 then
+        // writes 2 to it under `v_cmpx`; the other lanes keep it. Read after EXEC is restored,
+        // the other lanes of s0 == 0 read the timestamp: refused (#5; they read 0, the shortcut
+        // of a7fc47af). Read under the write's own EXEC (copied to v2 there), only lane 0 reads
+        // it: translated.
+        let refusal = |code: &[u32]| match lowers(code, 1 << 7) {
+            Ok(()) => None,
+            Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
+            Err(error) => panic!("{error}"),
+        };
+        let program = |inside: u32, read: u32| {
+            [
+                0xF490_0180,
+                0,           // s_memtime s[6:7]
+                0x7E02_0206, // v_mov_b32 v1, s6
+                0x7E04_0280, // v_mov_b32 v2, 0
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0 (s0 = group id X)
+                0xBF85_0001, // s_cbranch_scc1: s0 == 0 keeps the timestamp
+                0x7E02_0280, // v_mov_b32 v1, 0
+                0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+                0x7E02_0282, // v_mov_b32 v1, 2 (the other lanes keep v1)
+                inside,      // under the same EXEC
+                0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+                read,        // v_cmp_eq_u32 vcc_lo, 0, v1 or v2
+                0xBF87_0001, // s_cbranch_vccnz
+                0xBE83_0380, // s_mov_b32 s3, 0
+                S_ENDPGM,
+            ]
+        };
+        let outside = refusal(&program(0xBF80_0000, 0x7D84_0280)); // s_nop 0; v1
+        assert!(outside.is_some(), "a kept timestamp read outside the guard translated");
+        // v_mov_b32 v2, v1; v2
+        assert_eq!(refusal(&program(0x7E04_0301, 0x7D84_0480)), None);
+        // Two writes under complementary guards (an if/else made straight): every lane that
+        // reads after EXEC is restored was written, so the timestamp they kept is not read.
+        let both = [
+            0xF490_0180,
+            0,           // s_memtime s[6:7]
+            0x7E02_0206, // v_mov_b32 v1, s6
+            0xBE8A_037E, // s_mov_b32 s10, exec_lo
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0x877E_6A0A, // s_and_b32 exec_lo, s10, vcc_lo
+            0x7E02_0282, // v_mov_b32 v1, 2
+            0x8A7E_6A0A, // s_andn2_b32 exec_lo, s10, vcc_lo
+            0x7E02_0283, // v_mov_b32 v1, 3
+            0xBEFE_030A, // s_mov_b32 exec_lo, s10
+            0x7D84_0280, // v_cmp_eq_u32 vcc_lo, 0, v1
+            0xBF87_0001, // s_cbranch_vccnz
+            0xBE83_0380, // s_mov_b32 s3, 0
+            S_ENDPGM,
+        ];
+        assert_eq!(refusal(&both), None);
+        // Only the first of them: the lanes from 16 up read the timestamp.
+        let mut one = both;
+        one[8] = 0xBF80_0000; // s_nop 0
+        assert!(refusal(&one).is_some(), "a kept timestamp read outside the guard translated");
     }
 
     #[test]
