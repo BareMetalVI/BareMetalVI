@@ -4055,6 +4055,7 @@ impl Metal {
         set_on_queue: bool,
         pipe: u32,
     ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
+        let _gate = Timer::counted(Metric::EncGate, Metric::Gates);
         let out = self
             .dev
             .newBufferWithLength_options(
