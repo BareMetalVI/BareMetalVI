@@ -60,6 +60,7 @@ pub mod queue;
 mod ranges;
 pub mod resource;
 pub mod root;
+pub mod root_trace;
 mod rootser;
 mod sampler;
 #[cfg(any(windows, target_os = "macos"))]
