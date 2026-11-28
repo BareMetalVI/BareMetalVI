@@ -557,6 +557,11 @@ A mesh program's halves are limited by room (16 elements for 128 vertices), so t
 
 ## Bring-up diagnostics (native path)
 
+`BAREMETAL_TRACE_FORMATS=1` logs each DXGI format the title uses that the native host's format
+table (`native::descriptors::format`) does not map, with its count (at 1, 10, 100 ...). A shader
+view in such a format falls back to its texture's own format, which is how a stencil view once
+read depth, so this list should be empty or explained.
+
 Off by default, environment variables of the host process. The native host's switches that draws and submissions check are read once, at their first check (`env_set!`, and `BAREMETAL_TRACE_CONTENT`'s options), so setting one after the process started has no effect:
 
 - `BAREMETAL_COUNT_GREEN=1`: each presented frame has nine pixels copied out after it is drawn (`baremetal_metal::present`); a frame whose pixels are mostly pure green (zero YCbCr planes, a movie frame sampled blank) is counted. Once a second stderr gets `present pacing t=<s> presents=<n> longest_ms=<gap> green=<n> partly_green=<n> green_total=<n>`: presents in that second, the longest gap between two, and green frames. Costs one small blit a frame.

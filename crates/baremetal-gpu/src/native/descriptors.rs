@@ -202,8 +202,40 @@ pub fn format(dxgi: u32) -> Option<Format> {
         86 => Format::Bgr5a1Unorm,
         // B4G4R4A4: its title bytes are converted at upload (`textures::to_host`).
         115 => Format::Abgr4Unorm,
-        _ => return None,
+        other => {
+            note_unmapped(dxgi, other);
+            return None;
+        }
     })
+}
+
+/// `BAREMETAL_TRACE_FORMATS=1`: logs each DXGI format the title uses that [`format`] does not
+/// map, once, with how often it was asked for at counts 1, 10, 100 and so on. An unmapped view
+/// format falls back to its texture's own format (a stencil view once read depth that way).
+fn note_unmapped(dxgi: u32, pc: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_FORMATS").is_some_and(|v| v != "0")) {
+        return;
+    }
+    static SEEN: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let n = match seen.iter_mut().find(|(f, _)| *f == dxgi) {
+        Some((_, n)) => {
+            *n += 1;
+            *n
+        }
+        None => {
+            seen.push((dxgi, 1));
+            1
+        }
+    };
+    let mut m = n;
+    while m >= 10 && m.is_multiple_of(10) {
+        m /= 10;
+    }
+    if m == 1 {
+        tracing::info!(dxgi, pc, count = n, "a DXGI format the native host does not map");
+    }
 }
 
 /// The view-stride table's dword for `view` (`baremetal_shader::emit`, "Buffer views at computed
