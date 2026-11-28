@@ -1138,19 +1138,23 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
     assert_eq!(p.root.0, (table.ptr() as u64).to_le_bytes());
     assert!(Rc::ptr_eq(&p.bufs[0], &table.buf), "the submission retains the address table");
-    // SAFETY: the table owns at least eight dwords and no backend work reads or writes it.
-    let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 8).to_vec() };
-    assert_eq!(words(), [0, 0xC000_0000, 0x0007_C00F, 0x9000_0FAC, 0x3450_0000, 0x12, 0, 0]);
+    // SAFETY: the table owns two 32-byte entries and no backend work reads or writes it.
+    let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 16).to_vec() };
+    // #545's entries: the texture's address (placed at 0) and texture bit, size and array fields;
+    // the buffer's address, stride and record count and dword 3 (`descriptors::buffer_words`).
+    assert_eq!(words()[..8], [0, 0xC000_0001, 0x0007_C00F, 0x9000_0FAC, 0, 4 << 20, 0, 0]);
+    assert_eq!(words()[8..], [0x3450_0000, 0x12, 256, 0x3101_6FAC, 0, 0, 0, 0]);
     view[11] = 0x23;
     h.memory.mapped(0x23_3450_0000, 65536, &PoolInfo {
         id: 1, base: 0x1000_0000, len: 65536, memory_entry: None,
     }, 0);
     crate::descriptor::create_placed_srv(std::ptr::null(), &buffer, &view, start + 32);
     assert!(h.mirror(start + 32).unwrap());
-    assert_eq!(&words()[4..], [0x3450_0000, 0x23, 0, 0]);
+    assert_eq!(&words()[8..], [0x3450_0000, 0x23, 256, 0x3101_6FAC, 0, 0, 0, 0]);
     crate::descriptor::create_cbv(std::ptr::null(), &[0, 0, 256, 0], start + 32);
     assert!(h.mirror(start + 32).unwrap());
-    assert_eq!(&words()[4..], [0; 4]);
+    // A null view reads all 0 (#545).
+    assert_eq!(&words()[8..], [0; 8]);
 }
 
 /// Native registrations accept opaque keys, including placed hashes, not just Resource objects.
@@ -1168,7 +1172,8 @@ fn view_addresses_never_dereference_native_resource_keys() {
     (srv[0], srv[1], srv[5]) = (28, 4, 1);
     let mut placed = [0u32; 16];
     placed[..10].copy_from_slice(&srv);
-    // #545's entry of a 64 x 32 texture at title address `at`, one level.
+    // An image entry (#545): the view's address (placed at 0 here), then its texture bit in
+    // dword 1 with the address's high bits, its size and array fields.
     let image = |at: u64, unordered: bool| {
         [at as u32, ((at >> 32) as u32 & 0x7FFF) << 1 | 1 | 3 << 30, 0x0007_C00F, 0x9000_0FAC, 0, u32::from(unordered) | 4 << 20, 0, 0]
     };
@@ -1198,6 +1203,7 @@ fn view_addresses_never_dereference_native_resource_keys() {
                 assert_eq!(words(), [0; 8], "an opaque key has no Resource description");
                 crate::descriptor::record(start, View::Placed(false, resource, placed));
                 let _ = h.mirror(start); // No native texture registered for this placed record.
+                eprintln!("DBG placed w={} -> {:x?}", resource[4], words());
                 assert_eq!(words(), image_words, "placed records supply their own description");
                 crate::descriptor::record(start, view);
                 let _ = h.mirror(start);
@@ -1208,7 +1214,6 @@ fn view_addresses_never_dereference_native_resource_keys() {
         assert_eq!(h.address_words(Some(&View::Shader(key, None))), [0; 8], "stale record");
         h.register_buffer(key, 0x23_3450_0000, 256);
         for view in [View::Shader(key, None), View::Unordered(key, 0, None)] {
-            // A raw view's size in bytes and dword 3 (`descriptors::buffer_words`).
             assert_eq!(h.address_words(Some(&view)), [0x3450_0000, 0x23, 256, 0x3101_6FAC, 0, 0, 0, 0]);
         }
         h.forget_resource(key);
@@ -1630,8 +1635,8 @@ fn compare_replayed_view(h: &mut NativeHost<Recording>, kind: HeapKind, view: cr
             }
         }
         if let Some(addresses) = &*heap.addresses.borrow() {
-            // SAFETY: same live table, four words per entry.
-            tables[1..5].copy_from_slice(unsafe { std::slice::from_raw_parts(addresses.ptr().cast::<u32>().add(index * 4), 4) });
+            // SAFETY: same live table, eight words per entry.
+            tables[1..5].copy_from_slice(unsafe { std::slice::from_raw_parts(addresses.ptr().cast::<u32>().add(index * 8), 4) });
         }
         h.materialize_typed_buffers(&[Some(Root::Table(heap.clone(), index))], None, Some(&heap));
         let result = (raw, h.backend.capture_descriptor(&heap.heap, index), tracking, tables);

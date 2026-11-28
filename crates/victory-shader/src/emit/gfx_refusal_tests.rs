@@ -1064,13 +1064,16 @@ fn a_size_query_of_a_view_at_a_descriptor_index_reads_the_table() {
         let shader = translate_with(&program(&read, true), Options::default());
         assert!(shader.as_ref().is_ok_and(|s| s.view_addresses), "{read:x?}: {:?}", shader.err());
     }
-    // A reader the table cannot feed keeps the refusal, and so does a load of the second half
-    // of the descriptor (dwords 1-4): the kind of view is not known.
+    // Other readers keep the buffer reading, whose stride and record count the table holds
+    // (`descriptors::buffer_words`, merged with #545): a buffer's dword 1 bits 0-29 and dword 2.
+    for (read, scaled) in [(and(25, 0x1FFF_FFFF), true), (and(25, 0x3FFF_FFFF), true), (and(26, 0x3FFF_FFFF), false)] {
+        let shader = translate_with(&program(&read, scaled), Options::default());
+        assert!(shader.as_ref().is_ok_and(|s| s.view_addresses), "{read:x?}: {:?}", shader.err());
+    }
+    // A reader the table cannot feed keeps the refusal: dword 1's top bits (a buffer's swizzle).
     let prefix = "a view address field the table gives as 0: ";
     for (read, scaled, why) in [
-        (and(25, 0x1FFF_FFFF), true, "a buffer's stride or swizzle"),
-        (and(25, 0x3FFF_FFFF), true, "a buffer's stride or swizzle"),
-        (and(26, 0x3FFF_FFFF), false, "a buffer's record count or format"),
+        (and(25, 0xC000_FFFF), true, "a buffer's swizzle (or a texture's dword 1, #407)"),
     ] {
         let err = translate_with(&program(&read, scaled), Options::default()).err();
         assert!(

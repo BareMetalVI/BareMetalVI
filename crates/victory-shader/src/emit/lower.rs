@@ -8638,8 +8638,8 @@ impl<'a> Lower<'a> {
                 Some(_) if word == 1 && count == 8 && written.is_some_and(|v| self.width_bits_or_null_test(v)) => {
                     let index = self.heap_index(site, k as u8, false)?;
                     let c = self.cur;
-                    let four = self.s.m.i32(4);
-                    let at = self.s.m.bin(c, Bin::Shl, index, four);
+                    let five = self.s.m.i32(5);
+                    let at = self.s.m.bin(c, Bin::Shl, index, five);
                     let d1 = self.s.m.i32(4);
                     let d1 = self.s.m.bin(c, Bin::Add, at, d1);
                     let d1 = self.raw_dword(views, d1);
@@ -8662,8 +8662,8 @@ impl<'a> Lower<'a> {
                 Some(_) => {
                     let index = self.heap_index(site, k as u8, false)?;
                     let c = self.cur;
-                    let four = self.s.m.i32(4);
-                    let at = self.s.m.bin(c, Bin::Shl, index, four);
+                    let five = self.s.m.i32(5);
+                    let at = self.s.m.bin(c, Bin::Shl, index, five);
                     let w = self.s.m.i32(4 * word);
                     let at = self.s.m.bin(c, Bin::Add, at, w);
                     Val::I32(self.raw_dword(views, at))
@@ -18995,10 +18995,11 @@ mod tests {
         lower_with(&[&SPILLED_WITH_NO_VALUE[..], &[S_ENDPGM]].concat(), layout, used).unwrap();
     }
 
-    /// The same with the VGPR also read per lane (`v_mov_b32 v8, v7`): lane 0 would give its
-    /// old value for the dword, so the spill stays refused.
+    /// The same with the VGPR also read per lane (`v_mov_b32 v8, v7`): an image's dword 5 has a
+    /// host value (the array's fields, `descriptor_data`), so every lane reads the same and the
+    /// spill lowers.
     #[test]
-    fn a_descriptor_dword_with_no_host_value_spilled_and_read_per_lane_stays_refused() {
+    fn a_descriptor_dword_with_a_host_value_spilled_and_read_per_lane_lowers() {
         let more = [
             0x7E10_0307, // v_mov_b32 v8, v7
             0xD834_0000,
@@ -19006,10 +19007,44 @@ mod tests {
             S_ENDPGM,
         ];
         let (layout, used) = texture_tables();
-        let Err(err) = lower_with(&[&SPILLED_WITH_NO_VALUE[..], &more].concat(), layout, used) else {
+        lower_with(&[&SPILLED_WITH_NO_VALUE[..], &more].concat(), layout, used).unwrap();
+    }
+
+    /// A dword the host has no value for (a buffer's dword 3, its format and type) spilled to a
+    /// lane and read per lane: lane 0 would give its old value, so the spill stays refused.
+    #[test]
+    fn a_descriptor_dword_with_no_host_value_spilled_and_read_per_lane_stays_refused() {
+        const BUFFER_FORMAT_READ_PER_LANE: [u32; 21] = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0xD761_0007,
+            0x0001_000B, // v_writelane_b32 v7, s11, 0 (dword 3)
+            0xBF06_8001, // s_cmp_eq_u32 s1, 0
+            0xBF85_0002, // s_cbranch_scc1 RELOAD
+            0xD761_0007,
+            0x0001_0201, // v_writelane_b32 v7, s1, 1
+            0x7E10_0307, // RELOAD: v_mov_b32 v8, v7
+            0xE030_2000,
+            0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 idxen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xD834_0000,
+            0x0000_0800, // ds_write_b32 v0, v8
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let (layout, used) = two_buffers();
+        let Err(err) = lower_with(&BUFFER_FORMAT_READ_PER_LANE, layout, used) else {
             panic!("lowered");
         };
-        assert!(format!("{err:?}").contains("dwords 5 to 7"), "{err:?}");
+        assert!(
+            format!("{err:?}").contains("a buffer's dword 3 (format and type)"),
+            "{err:?}"
+        );
     }
 
     #[test]

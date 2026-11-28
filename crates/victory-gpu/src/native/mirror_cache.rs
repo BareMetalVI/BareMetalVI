@@ -106,7 +106,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.observe_cache_record(record);
         self.backend.write_descriptor(&heap.heap, index, &c.entry);
         if let Some(pages) = &*heap.addresses.borrow() {
-            pages.write_at(4 * index, &c.address);
+            pages.write_at(8 * index, &c.address);
         }
         if let Some(pages) = &*heap.strides.borrow() {
             Self::write_stride_words(pages, index, c.stride, c.min_lod);
