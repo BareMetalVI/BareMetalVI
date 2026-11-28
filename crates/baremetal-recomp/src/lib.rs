@@ -597,30 +597,64 @@ pub fn coverage(img: &Image) -> Result<Coverage> {
     Ok(cov)
 }
 
-/// Shapes of the instruction windows before every `jmp reg` that has no recovered table
-/// (mnemonic + first operand kind of the previous 6 instructions), most common first.
-pub fn unresolved_jmp_shapes(img: &Image) -> Result<Vec<(String, u64)>> {
-    use iced_x86::Code;
+/// Where the target of every `jmp reg` with no recovered table comes from, by kind, most common first, with one
+/// example RVA each. The register is traced back through plain copies (`mov r, r2`) within its block to the write that
+/// made it; `epilogue` means the stack was popped between that write and the jump (a tail call).
+pub fn unresolved_jmp_shapes(img: &Image) -> Result<Vec<(String, u64, u32)>> {
+    use iced_x86::{Code, FlowControl as FC, InstructionInfoFactory, Mnemonic as M, OpAccess, OpKind, Register};
     let funcs: Vec<Func> = discover::discover(img)?.into_iter().filter(|f| !f.chained).collect();
-    let mut m: BTreeMap<String, u64> = BTreeMap::new();
+    let base = img.info.image_base;
+    let mut m: BTreeMap<String, (u64, u32)> = BTreeMap::new();
+    let mut facts = InstructionInfoFactory::new();
     for f in &funcs {
         let (ins, _) = analyze::decode_function(img, f);
         let tables = tables_for(img, f, &ins);
+        let labels: HashSet<u64> = ins
+            .iter()
+            .filter(|i| matches!(i.flow_control(), FC::ConditionalBranch | FC::UnconditionalBranch) && i.op0_kind() == OpKind::NearBranch64)
+            .map(|i| i.near_branch_target())
+            .collect();
         for (n, j) in ins.iter().enumerate() {
-            if j.code() != Code::Jmp_rm64 || j.op0_kind() != iced_x86::OpKind::Register {
+            if j.code() != Code::Jmp_rm64 || j.op0_kind() != OpKind::Register || tables.contains_key(&j.ip()) {
                 continue;
             }
-            if tables.contains_key(&j.ip()) {
-                continue;
+            let mut r = j.op0_register().full_register();
+            let mut epi = false;
+            let mut kind = String::from("set before the block (a join or the entry: an argument)");
+            for k in (0..n).rev() {
+                let i = &ins[k];
+                if matches!(i.mnemonic(), M::Pop | M::Leave) || (i.mnemonic() == M::Add && i.op0_register() == Register::RSP) {
+                    epi = true;
+                }
+                let writes = facts.info(i).used_registers().iter().any(|u| {
+                    u.register().full_register() == r && !matches!(u.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess)
+                });
+                if writes {
+                    if i.mnemonic() == M::Mov && i.op1_kind() == OpKind::Register {
+                        r = i.op1_register().full_register();
+                        continue;
+                    }
+                    kind = match (i.mnemonic(), i.op1_kind()) {
+                        (M::Mov, OpKind::Memory) if i.is_ip_rel_memory_operand() => "load of a global [rip+x]".into(),
+                        (M::Mov, OpKind::Memory) if i.memory_index() != Register::None => {
+                            format!("indexed load [b+{}*i] (table-shaped)", i.memory_index_scale())
+                        }
+                        (M::Mov, OpKind::Memory) => "load of a field [b+d] (vtable / function pointer)".into(),
+                        (M::Lea, _) if i.is_ip_rel_memory_operand() => "lea rip (a known address)".into(),
+                        (M::Add, OpKind::Register) => "add of two registers (offset table?)".into(),
+                        (mn, _) => format!("other: {mn:?}"),
+                    };
+                    break;
+                }
+                if labels.contains(&i.ip()) || matches!(i.flow_control(), FC::UnconditionalBranch | FC::Return | FC::IndirectBranch) {
+                    break;
+                }
             }
-            let sig: Vec<String> = ins[n.saturating_sub(6)..n]
-                .iter()
-                .map(|i| format!("{:?}", i.mnemonic()))
-                .collect();
-            *m.entry(sig.join(" ")).or_default() += 1;
+            let e = m.entry(format!("{}{kind}", if epi { "epilogue, " } else { "" })).or_insert((0, (j.ip() - base) as u32));
+            e.0 += 1;
         }
     }
-    let mut v: Vec<_> = m.into_iter().collect();
+    let mut v: Vec<_> = m.into_iter().map(|(k, (n, ex))| (k, n, ex)).collect();
     v.sort_by_key(|a| std::cmp::Reverse(a.1));
     Ok(v)
 }

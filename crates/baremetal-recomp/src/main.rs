@@ -173,8 +173,8 @@ fn main() -> Result<()> {
             }
         }
         "jmpshapes" => {
-            for (k, v) in baremetal_recomp::unresolved_jmp_shapes(&img)?.iter().take(25) {
-                println!("{v:>6}  {k}");
+            for (k, v, ex) in baremetal_recomp::unresolved_jmp_shapes(&img)? {
+                println!("{v:>6}  {k}  (e.g. {ex:#x})");
             }
         }
         "lift" => {
