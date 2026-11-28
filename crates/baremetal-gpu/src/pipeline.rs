@@ -1903,8 +1903,9 @@ mod pieces_tests {
     }
 
     /// On the native host's path (the container made from the title's pieces, translated with
-    /// the host's options), a buffer descriptor's dword that is no size, read as data, is refused
-    /// naming the dword; that text is what the refusal log line shows.
+    /// the host's options), a buffer descriptor's address and dword 1 read as data translate
+    /// (#545); dword 3 (format and type) is still refused, and that text is what the refusal log
+    /// line shows.
     #[test]
     fn the_host_refuses_a_descriptor_dword_read_as_data_naming_it() {
         // A table at user data 4 (`s4`): a raw UAV at dword 0, the buffer read at dword 8.
@@ -1937,14 +1938,20 @@ mod pieces_tests {
             container_of(&code, &[table(3, 0), table(0, 8)])
         };
         let prefix = "a descriptor's address or format read as data: ";
+        // The address and dword 1 translate (#545); dword 3 is still refused, naming it.
         for (read, why) in [
             (0x7E04_020C, "a buffer's base address (dword 0)"),
             (0x7E04_020D, "a buffer's dword 1 (address high bits, stride, swizzle)"),
-            (0x7E04_020F, "a buffer's dword 3 (format and type)"),
         ] {
-            let err = crate::native::shaders::translate(&program(read)).err().expect("refused");
-            assert!(err.ends_with(&format!("{prefix}{why} is not supported")), "{err}");
+            assert!(crate::native::shaders::translate(&program(read)).is_ok(), "{why}");
         }
+        let err = crate::native::shaders::translate(&program(0x7E04_020F))
+            .err()
+            .expect("a buffer's dword 3 is still refused");
+        assert!(
+            err.ends_with(&format!("{prefix}a buffer's dword 3 (format and type) is not supported")),
+            "{err}"
+        );
     }
 
     /// A dispatch of thread counts needs a second translation, after the first let the container go:

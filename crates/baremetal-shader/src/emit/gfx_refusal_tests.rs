@@ -78,7 +78,8 @@ fn joins_without_a_value_are_found_in_one_pass() {
     };
     for joins in [1, 32] {
         translate_with(&program(joins), Options::default()).unwrap();
-        assert_eq!(lower::PASSES.get(), 2, "{joins} joins");
+        // The dword's value is a table read, so the joins need no further pass.
+        assert_eq!(lower::PASSES.get(), 1, "{joins} joins");
     }
 }
 
@@ -862,8 +863,9 @@ fn refusal1_console_layout_dependent_masks_remain_refused() {
 // Refusal #2: "a pixel system input the signature lacks"
 // =========================================================================
 
-/// A buffer descriptor's dword that is no size, read as data, is refused naming it: the host
-/// has no value for the base address, the high address bits and stride, or the format.
+/// A descriptor's dword that is no size, read as data, is refused naming it: the host has no
+/// value for the high address bits and stride, or the format (dword 0 is the view's address in
+/// title memory and is served).
 #[test]
 fn descriptor_dwords_read_as_data_say_which() {
     use crate::native::tests::{fspx, fspx_resource};
@@ -890,18 +892,19 @@ fn descriptor_dwords_read_as_data_say_which() {
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
     let prefix = "a descriptor's address or format read as data: ";
-    for (read, why) in [
-        (0x7E04_020C, "a buffer's base address (dword 0)"),
-        (0x7E04_020D, "a buffer's dword 1 (address high bits, stride, swizzle)"),
-        (0x7E04_020F, "a buffer's dword 3 (format and type)"),
-    ] {
-        let err = translate_with(&program(read), Options::default()).err();
-        assert!(
-            matches!(err, Some(ShaderError::Unsupported { what, .. })
-                if what.strip_prefix(prefix) == Some(why)),
-            "{err:?}"
-        );
+    // Dwords 0 and 1 are the view's address in memory, which the table holds and the
+    // translator's binding completes: both are served.
+    for read in [0x7E04_020C, 0x7E04_020D] {
+        let ok = translate_with(&program(read), Options::default());
+        assert!(ok.as_ref().is_ok_and(|s| s.view_addresses), "{read:x}: {:?}", ok.err());
     }
+    // Its dword 3 (format and type) is not.
+    let err = translate_with(&program(0x7E04_020F), Options::default()).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. })
+            if what.strip_prefix(prefix) == Some("a buffer's dword 3 (format and type)")),
+        "{err:?}"
+    );
 }
 
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a
@@ -944,7 +947,9 @@ fn view_address_fields_the_table_gives_as_0_are_refused() {
     let register_mask = |mask: u32| vec![0xBE95_03FF, mask, 0x8714_150D];
     let extract = |src: u32, offset: u32, width: u32| vec![0x9394_FF00 | src, width << 16 | offset];
     let accepted = [
+        // Both kinds' dword 0 is the view's address in title memory.
         (false, mov(12)),
+        (true, mov(12)),
         (false, and(13, 0xFFFF)),
         (false, shifted(0xFF)),
         (false, register_mask(0xFFFF)),
@@ -974,12 +979,10 @@ fn view_address_fields_the_table_gives_as_0_are_refused() {
         );
     }
     let prefix = "a view address field the table gives as 0: ";
-    let dword_1 = "an image's base address, minimum level or format (dword 1)";
+    let dword_1 = "an image's minimum level or format (dword 1)";
     let refused = [
         (false, mov(13), "a buffer's swizzle (or a texture's dword 1, #407)"),
         (false, and(13, 0xC000_FFFF), "a buffer's swizzle (or a texture's dword 1, #407)"),
-
-        (true, mov(12), "an image's base address"),
         (true, and(13, 0xFF), dword_1),
         (true, and(13, 0x1FF0_0000), dword_1),
         (true, vec![0x9014_9D0D], dword_1), // one bit beyond width
@@ -998,6 +1001,285 @@ fn view_address_fields_the_table_gives_as_0_are_refused() {
                 if what.strip_prefix(prefix) == Some(why)),
             "{read:x?}: {err:?}"
         );
+    }
+}
+
+#[test]
+fn a_size_query_of_a_view_at_a_descriptor_index_reads_the_table() {
+    use crate::native::tests::{fspx, fspx_resource};
+    // The view addresses at table dword 8 (`s[8:11]`, a buffer's four dwords in a table at
+    // s[4:5]). A size query scales a descriptor index to whole descriptors into s12 and adds it
+    // to the table, loading dwords 0-3 into s[24:27]; `read` leaves what it keeps in s20, which
+    // is stored.
+    let code_of = |read: &[u32], scaled: bool| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0 (the table's high half)
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xBE8C_0381, // s_mov_b32 s12, 1 (the descriptor index)
+        ];
+        code.extend_from_slice(if scaled {
+            &[0x8F0C_850C] // s_lshl_b32 s12, s12, 5
+        } else {
+            &[0xBE8C_03FF, 0x0000_0004] // s_mov_b32 s12, 4 (a dword into the descriptor)
+        });
+        code.extend_from_slice(&[
+            0x8006_040C, // s_add_u32 s6, s4, s12
+            0x8007_FDFF,
+            0x0000_0000, // s_add_u32 s7, scc, 0
+            0xF408_0603,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[6:7], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        ]);
+        code.extend_from_slice(read);
+        code.extend_from_slice(&[
+            0x7E02_0214, // v_mov_b32 v1, s20
+            0xE070_0000,
+            0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        code
+    };
+    let program = |read: &[u32], scaled: bool| {
+        let resources = [
+            fspx_resource(3, 3, 0, 0, 4, 0),
+            fspx_resource(0, 3, 8, 0, 4, 0),
+        ];
+        let part = fspx(&bytes_of(&code_of(read, scaled)), 5 << 1, [32, 1, 1], true, &resources);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    let and = |src: u32, mask: u32| vec![0x8714_FF00 | src, mask]; // s_and_b32 s20, s<src>, mask
+    // A size query's readers: dword 1's width bits, dword 2's width and height, dword 3's
+    // levels, and the null test of dword 1 against 0 that decides whether to size at all.
+    let accepted = [
+        // Dword 1's low bits are a buffer's, the table gives them as 0: the buffer reading.
+        and(25, 0xFF),
+        and(25, 0xC000_0000),
+        and(26, 0x3FFF_FFFF),
+        and(27, 0xF00F_FFFF),
+        vec![0xBF00_8019, 0x8514_8081], // s_cmp_eq_i32 s25, 0; s_cselect_b32 s20, 1, 0
+        vec![0xBF00_8019, 0x8714_FF1A, 0x3FFF_FFFF], // null test, then the height of dword 2
+    ];
+    for read in accepted {
+        let shader = translate_with(&program(&read, true), Options::default());
+        assert!(shader.as_ref().is_ok_and(|s| s.view_addresses), "{read:x?}: {:?}", shader.err());
+    }
+    // Other readers keep the buffer reading, whose stride and record count the table holds
+    // (`descriptors::buffer_words`, merged with #545): a buffer's dword 1 bits 0-29 and dword 2.
+    for (read, scaled) in [(and(25, 0x1FFF_FFFF), true), (and(25, 0x3FFF_FFFF), true), (and(26, 0x3FFF_FFFF), false)] {
+        let shader = translate_with(&program(&read, scaled), Options::default());
+        assert!(shader.as_ref().is_ok_and(|s| s.view_addresses), "{read:x?}: {:?}", shader.err());
+    }
+    // A reader the table cannot feed keeps the refusal: dword 1's top bits (a buffer's swizzle).
+    let prefix = "a view address field the table gives as 0: ";
+    let (read, why) = (and(25, 0xC000_FFFF), "a buffer's swizzle (or a texture's dword 1, #407)");
+    let err = translate_with(&program(&read, true), Options::default()).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. })
+            if what.strip_prefix(prefix) == Some(why)),
+        "{read:x?}: {err:?}"
+    );
+}
+
+/// The tail dwords of an image descriptor the program also samples from (a whole eight-dword
+/// load used by `image_load`) are built from the view beside its size fields: dword 5 carries
+/// the array pitch, the last level and the tuning value, dwords 6 and 7 the compression fields
+/// (0 here). The console compiler re-loads a descriptor it samples with to size from it, so a
+/// program that reads those dwords as data used to be refused.
+#[test]
+fn an_image_descriptors_tail_dwords_read_as_data_translate() {
+    use crate::native::tests::{fspx, fspx_resource};
+    // The view at table dword 8, whole: dwords 0-7 into s[24:31], then sampled and dword 5
+    // read as data to s20, which is stored.
+    let code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the result UAV)
+        0xBE8C_0388, // s_mov_b32 s12, 8 (the descriptor's byte offset)
+        0x8006_040C, // s_add_u32 s6, s4, s12
+        0x8007_FDFF,
+        0x0000_0000, // s_add_u32 s7, scc, 0
+        0xF40C_0603,
+        0xFA00_0000, // s_load_dwordx8 s[24:31], s[6:7], 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E00_0281, // v_mov_b32 v0, 0
+        0x7E02_0282, // v_mov_b32 v1, 0
+        0xF000_1F08,
+        0x0006_0200, // image_load v[2:5], v[0:1], s[24:31] dmask:0xf dim:2D unorm
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E02_021D, // v_mov_b32 v1, s29 (dword 5)
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    let resources = [
+        fspx_resource(3, 3, 0, 0, 4, 0),
+        fspx_resource(0, 3, 8, 0, 4, 0),
+    ];
+    let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+    let program = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    let shader = translate_with(&program, Options::default());
+    assert!(shader.is_ok(), "{:?}", shader.err());
+}
+
+// `memory_tests`' descriptor-word dispatches (#545) run only on Windows (WARP), so their
+// programs live here and translate on every host too. Each scales the descriptor index of root
+// constant s0 to whole descriptors and adds it to the table at s[4:5], whose high half is the
+// inline constant 0 (source 0x80: 0x00 would copy s0, a high half the tracer cannot follow)
+// carried through SCC, then loads the entry and stores what it reads through the result UAV.
+const INDEXED_ENTRY: [u32; 7] = [
+    0xBE85_0380, // s_mov_b32 s5, 0
+    0xF408_0202,
+    0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the result UAV, table dword 0)
+    0x8F02_8500, // s_lshl_b32 s2, s0, 5
+    0x8002_0402, // s_add_u32 s2, s4, s2
+    0x8003_FDFF,
+    0x0000_0000, // s_add_u32 s3, scc, 0
+];
+
+/// A size query: dwords 0-3 of the entry, dword 1 null-tested, then only the size fields of
+/// dwords 1-3 the table holds (a whole dword would show bits it gives as 0, which is refused).
+pub(super) fn size_query_at_an_index() -> Vec<u32> {
+    let mut w = INDEXED_ENTRY.to_vec();
+    w.extend([
+        0xF408_0401,
+        0xFA00_0000, // s_load_dwordx4 s[16:19], s[2:3], 0
+        0xBF8C_0000, // s_waitcnt 0
+        0xBF00_8011, // s_cmp_eq_i32 s17, 0
+        0x8714_FF11,
+        0xC000_0001, // s_and_b32 s20, s17, 0xc0000001 (width low bits, texture marker)
+        0x8712_FF12,
+        0x3FFF_FFFF, // s_and_b32 s18, s18, 0x3fffffff
+        0x8713_FF13,
+        0xF00F_FFFF, // s_and_b32 s19, s19, 0xf00fffff (all but tiling)
+        0x7E02_0214, // v_mov_b32 v1, s20
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0x7E02_0212, // v_mov_b32 v1, s18
+        0xE070_0004,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:4
+        0x7E02_0213, // v_mov_b32 v1, s19
+        0xE070_0008,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:8
+        0xBF81_0000, // s_endpgm
+    ]);
+    w
+}
+
+/// A buffer's address words: dwords 0-1 of the entry, stored without dword 1's swizzle (bits
+/// 30-31, which the table gives as 0).
+pub(super) fn buffer_address_at_an_index() -> Vec<u32> {
+    let mut w = INDEXED_ENTRY.to_vec();
+    w.extend([
+        0xF404_0401,
+        0xFA00_0000, // s_load_dwordx2 s[16:17], s[2:3], 0
+        0xBF8C_0000, // s_waitcnt 0
+        0x8711_FF11,
+        0x3FFF_FFFF, // s_and_b32 s17, s17, 0x3fffffff (address high, stride)
+        0x7E02_0210, // v_mov_b32 v1, s16
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0x7E02_0211, // v_mov_b32 v1, s17
+        0xE070_0004,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:4
+        0xBF81_0000, // s_endpgm
+    ]);
+    w
+}
+
+/// An image's tail dwords: the whole entry, read by an `image_load`, then dwords 5-7 stored.
+pub(super) fn tail_dwords_at_an_index() -> Vec<u32> {
+    let mut w = INDEXED_ENTRY.to_vec();
+    w.extend([
+        0xF40C_0301,
+        0xFA00_0000, // s_load_dwordx8 s[12:19], s[2:3], 0
+        0xBF8C_0000, // s_waitcnt 0
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xF000_1F08,
+        0x0003_0200, // image_load v[2:5], v[0:1], s[12:19] dmask:0xf dim:2D unorm
+        0xBF8C_0000, // s_waitcnt 0
+        0x7E02_0211, // v_mov_b32 v1, s17
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0x7E02_0212, // v_mov_b32 v1, s18
+        0xE070_0004,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:4
+        0x7E02_0213, // v_mov_b32 v1, s19
+        0xE070_0008,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:8
+        0xBF81_0000, // s_endpgm
+    ]);
+    w
+}
+
+/// The layout of those programs: the index as a root constant (user data 0), the table at user
+/// data 4 with the result UAV at its dword 0 and the entry's view (`kind`, `stride`, `dwords`)
+/// at dword 32.
+pub(super) fn indexed_entry_layout(
+    kind: ResourceType,
+    stride: u32,
+    dwords: u8,
+) -> (Vec<RootParam>, Vec<UsedResource>) {
+    let table = RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data: 4,
+        slot: 1,
+    };
+    let view = |kind, table_offset_dwords, stride, dwords| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride,
+        dwords,
+        user_data: 4,
+        slot: 1,
+    };
+    (
+        vec![root_const(0, 1), table],
+        vec![view(ResourceType::Uav, 0, 0, 4), view(kind, 32, stride, dwords)],
+    )
+}
+
+/// Those programs track (the table's address and its SCC carry) and lower, reading the view
+/// addresses: `memory_tests` dispatches them only on Windows.
+#[test]
+fn descriptor_words_at_an_index_translate() {
+    let programs = [
+        ("size query", size_query_at_an_index(), ResourceType::Srv, 0, 4),
+        ("buffer address", buffer_address_at_an_index(), ResourceType::Srv, 16, 4),
+        ("tail dwords, SRV", tail_dwords_at_an_index(), ResourceType::Srv, 0, 8),
+        ("tail dwords, UAV", tail_dwords_at_an_index(), ResourceType::Uav, 0, 8),
+    ];
+    for (label, words, kind, stride, dwords) in programs {
+        let (layout, used) = indexed_entry_layout(kind, stride, dwords);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [1, 1, 1] }),
+            code: bytes_of(&words),
+        };
+        let p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .unwrap_or_else(|e| panic!("{label}: track: {e:?}"));
+        let io = io::raise(&p, &native).unwrap();
+        let l = lower::lower(&Parts {
+            native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
+            atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
+            wave32_host: false, zero_copy_memory: false, view_marks: false,
+            rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
+        })
+        .unwrap_or_else(|e| panic!("{label}: lower: {e:?}"));
+        assert!(l.view_addresses, "{label}");
     }
 }
 
