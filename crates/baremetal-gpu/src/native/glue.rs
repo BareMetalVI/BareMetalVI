@@ -3961,6 +3961,7 @@ pub(crate) fn vertex_buffers(this: This, start: u32, count: u32, views: &[Vertex
 fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool, one: bool) -> Pipe<Metal> {
     let key = (l.strides.clone(), rect);
     if let Some(p) = g.made.borrow().get(&key) {
+        super::list_local::publish_guessed_pipe(t, l.pipeline, &l.targets, &l.strides, rect, one, p);
         return p.clone();
     }
     // As in `pipe`: past the frame's budget, a translation not made yet goes to a worker and the

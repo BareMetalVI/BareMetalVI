@@ -98,12 +98,13 @@ pub(crate) struct TitleOwned<T> {
     retire: fn(Rc<T>),
 }
 
-// SAFETY: `inner` is private and only accessed when a `&Title<P>` witness proves `TITLE` is held.
-// Outside `TITLE`, threads only clone/drop `Arc<TitleOwned<T>>`; `Drop` moves `Rc<T>` by value to
-// `RETIRED` without touching `Rc`'s refcount or `T`.
+// SAFETY: `inner` is private and only accessed through `new`/`get`, which by convention on the
+// native host are called only while holding `TITLE` (`PUBLISHED_*` never stores standalone test or
+// `offline` `Title` instances). Outside `TITLE`, worker threads only clone/drop `Arc<TitleOwned<T>>`;
+// `Drop` moves `Rc<T>` by value to `RETIRED` without touching `Rc`'s refcount or `T`.
 unsafe impl<T> Send for TitleOwned<T> {}
-// SAFETY: Shared references `&TitleOwned<T>` only expose `inner` when `&Title<P>` proves `TITLE`
-// is held on the calling thread, preventing concurrent access across threads.
+// SAFETY: Shared references `&TitleOwned<T>` only expose `inner` when the caller follows the
+// `TITLE`-held convention above, serialising all `Rc` accesses onto the `TITLE` holder.
 unsafe impl<T> Sync for TitleOwned<T> {}
 
 impl<T> TitleOwned<T> {
@@ -737,15 +738,15 @@ pub(super) fn dematerialize_state(t: &MetalTitle, l: &mut MetalList) {
         return;
     }
     let (res, samp) = l.list.take_heaps();
-    if res.is_some() || samp.is_some() {
-        let r_slot = res.map(|rc| l.fast.intern_heap_rc(t, rc));
-        let s_slot = samp.map(|rc| l.fast.intern_heap_rc(t, rc));
-        l.fast.bound_heaps = Some((r_slot, s_slot));
-    }
+    let r_slot = res.map(|rc| l.fast.intern_heap_rc(t, rc));
+    let s_slot = samp.map(|rc| l.fast.intern_heap_rc(t, rc));
+    l.fast.bound_heaps = Some((r_slot, s_slot));
+    l.fast.compute_tables.clear();
     for (slot, rc, idx) in l.list.take_all_root_tables(true) {
         let h_slot = l.fast.intern_heap_rc(t, rc);
         l.fast.set_table(true, slot, Some((h_slot, idx)));
     }
+    l.fast.graphics_tables.clear();
     for (slot, rc, idx) in l.list.take_all_root_tables(false) {
         let h_slot = l.fast.intern_heap_rc(t, rc);
         l.fast.set_table(false, slot, Some((h_slot, idx)));
@@ -1364,93 +1365,221 @@ pub(super) fn try_indirect_draw(
 mod tests {
     use super::*;
     use crate::native::title::Wait;
-    use std::sync::Barrier;
+    use crate::object::slot;
+    use baremetal_formats::texture::Swizzle;
+    use baremetal_shader::native::HwStage;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const VS_POINT: &[u32] = &[
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0A_02F2, // v_mov_b32 v5, 1.0
+        0xF800_08CF, 0x0504_0302, // exp pos0 v2, v3, v4, v5 done
+        0xBF81_0000, // s_endpgm
+    ];
+
+    const PS_SOLID: &[u32] = &[
+        0x7E00_02F2, // v_mov_b32 v0, 1.0
+        0x7E02_02F0, // v_mov_b32 v1, 0.5
+        0xF800_180F, 0x0001_0100, // exp mrt0 v0, v1, v1, v0 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+
+    fn translate(stage: HwStage, words: &[u32]) -> baremetal_shader::emit::HostShader {
+        let mut meta = [0u8; 0x10];
+        meta[12] = 0x40;
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let c = baremetal_shader::emit::graphics::container(stage, &bytes, &meta).unwrap();
+        crate::native::shaders::translate(&c).unwrap()
+    }
+
+    /// Runs `f` on a worker thread while another thread holds `TITLE`. Reports completion over a
+    /// channel with `recv_timeout` and releases `TITLE` before panicking so a lock-taking
+    /// regression fails promptly rather than hanging the test binary.
+    fn run_while_title_held<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = glue::lock_for_test();
+            ready_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("holder acquired TITLE");
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let _ = done_tx.send(res);
+        });
+        let outcome = done_rx.recv_timeout(Duration::from_secs(5));
+        let _ = release_tx.send(());
+        holder.join().expect("TITLE holder exited cleanly");
+        let res = match outcome {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = worker.join();
+                panic!("worker blocked on TITLE while it was held ({err})");
+            }
+        };
+        worker.join().expect("worker thread joined");
+        match res {
+            Ok(val) => val,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
 
     #[test]
     fn root_table_reset_and_interleaved_commands_record_while_title_is_held() {
         let Some(_) = glue::with_title(|_| ()) else {
             return;
         };
-        let heap_mem = vec![0u8; 32 * 16];
-        let heap_start = heap_mem.as_ptr() as u64;
-        glue::heap_created(heap_start, false, 16, true);
-        let realize_ok = glue::with_title(|t| glue::realize_heap_for_test(t, heap_start)).flatten();
-        assert!(realize_ok.is_some(), "shader-visible heap realized and published");
+        let srv_heap = crate::descriptor::test_heap(false, 16);
+        let samp_heap = crate::descriptor::test_heap(true, 8);
+        let srv_start = slot::<extern "system" fn(This) -> u64>(srv_heap, 0x48)(srv_heap);
+        let samp_start = slot::<extern "system" fn(This) -> u64>(samp_heap, 0x48)(samp_heap);
+        assert!(
+            glue::with_title(|t| glue::realize_heap_for_test(t, srv_start)).flatten().is_some(),
+            "shader-visible view heap realized and published"
+        );
+        assert!(
+            glue::with_title(|t| glue::realize_heap_for_test(t, samp_start)).flatten().is_some(),
+            "shader-visible sampler heap realized and published"
+        );
 
         let dxil_path =
             format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
+        let dxil = std::fs::read(&dxil_path).expect("read affine.dxil");
         let pso_obj = crate::pipeline::test_compute(b"list_local test compute");
         let pso_key = pso_obj as usize;
-        let has_pso = std::fs::read(&dxil_path)
-            .ok()
-            .and_then(|dxil| glue::install_compute_pipeline(pso_key, &dxil, [64, 1, 1]).ok())
-            .is_some();
+        glue::install_compute_pipeline(pso_key, &dxil, [64, 1, 1])
+            .expect("install compute pipeline on macOS");
 
-        // Allocate two real title command lists through the device/list API.
+        let (vs, ps) = (translate(HwStage::Vs, VS_POINT), translate(HwStage::Ps, PS_SOLID));
+        let gfx_state = crate::native::state::Graphics::guess_base()
+            .for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+        let gfx_pso = match glue::with_title(|t| t.render_pipe(&vs, Some(&ps), &gfx_state, "list_local draw")).unwrap() {
+            Pipe::Render(pso, _) => pso,
+            other => panic!("expected render pipeline, got {}", match other {
+                Pipe::Refused(w) => w,
+                _ => "non-render",
+            }),
+        };
+        let gfx_key = 0xDEAD_BEEF_1270usize;
+        glue::install_test_render_pipeline(gfx_key, gfx_pso);
+
+        let rtv_heap = crate::descriptor::test_heap(false, 4);
+        let rtv_handle = slot::<extern "system" fn(This) -> u64>(rtv_heap, 0x48)(rtv_heap);
+        let rt_mem = vec![0u8; 64 * 1024];
+        let rt = crate::resource::test_texture_at(
+            rt_mem.as_ptr() as u64,
+            (16, 16),
+            1,
+            28,
+            Swizzle::SW_64KB_R_X.0,
+            1,
+        );
+        crate::descriptor::create_rtv(std::ptr::null(), rt, std::ptr::null(), rtv_handle);
+
         let list_a = crate::list::new_for_native_test();
         let list_b = crate::list::new_for_native_test();
 
-        // Put an `Rc`-bearing table onto `list_b` and materialize it so `reset_list(list_b)`
-        // retires a populated list while another thread holds `TITLE`.
-        glue::root_table(list_b, true, 0, heap_start + 64);
+        // Bind render targets via `OMSetRenderTargets` before locking `TITLE`, and populate
+        // `list_b` so `reset_list(list_b)` retires an `Rc`-bearing list while `TITLE` is held.
+        glue::targets(list_a, &[rtv_handle], 0);
+        glue::root_table(list_b, true, 0, srv_start + 64);
         glue::with_list(list_b, |_, _| {});
-
-        let ready = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let ready_bg = ready.clone();
-        let release_bg = release.clone();
-
-        // Hold `TITLE` on a background thread while this thread records root tables, constants,
-        // buffer copies, cached dispatches, waits, and `Reset` without blocking on `TITLE`.
-        let holder = std::thread::spawn(move || {
-            let _guard = glue::lock_for_test();
-            ready_bg.wait();
-            release_bg.wait();
-        });
-        ready.wait();
 
         let addr_a = list_a as usize;
         let addr_b = list_b as usize;
-        let worker_done = std::thread::spawn(move || {
+        let srv_addr = srv_heap as usize;
+        let samp_addr = samp_heap as usize;
+        run_while_title_held(move || {
             let la = addr_a as This;
             let lb = addr_b as This;
+            let heaps = [srv_addr as This, samp_addr as This];
+            glue::set_heaps(la, &heaps);
             glue::set_pipeline(la, pso_key as This);
             glue::copy_memory(la, 0x2000, 0x1000, 64);
-            glue::root_table(la, true, 0, heap_start + 32 * 3);
-            glue::root_table(la, true, 1, heap_start + 32 * 5);
+            glue::root_table(la, true, 0, srv_start + 32 * 3);
+            glue::root_table(la, true, 1, srv_start + 32 * 5);
             // Overwriting slot 1 with constants must clear the pending table without `TITLE`.
             glue::root_constants(la, true, 1, 0, &[0xdead_beef]);
-            if has_pso {
-                glue::dispatch(la, 4, 1, 1);
-            }
+            glue::dispatch(la, 4, 1, 1);
             glue::wait_value(
                 la,
                 Wait { address: 0x3000, bytes: 4, comparison: 3, reference: 1, mask: u64::MAX },
             );
-            if has_pso {
-                assert!(glue::execute_indirect(
-                    la,
-                    crate::signature::Command::Dispatch,
-                    12,
-                    2,
-                    0x5000,
-                    None,
-                ));
-            }
+            assert!(glue::execute_indirect(
+                la,
+                crate::signature::Command::Dispatch,
+                12,
+                2,
+                0x5000,
+                None,
+            ));
+            glue::set_pipeline(la, gfx_key as This);
+            glue::topology(la, 4);
+            glue::index_buffer(la, Some((0x6000, 64, false)));
+            glue::root_table(la, false, 0, srv_start + 32 * 2);
+            glue::draw(la, 3, 1, 0, 0);
+            assert!(glue::execute_indirect(
+                la,
+                crate::signature::Command::DrawIndexed,
+                20,
+                2,
+                0x7000,
+                None,
+            ));
             glue::copy_memory(la, 0x4000, 0x3000, 32);
             glue::reset_list(lb);
         });
-        worker_done.join().expect("recording and Reset completed while TITLE was held");
 
-        release.wait();
-        holder.join().expect("TITLE holder exited cleanly");
+        // Verify `build_segments` (used by `submit`) before `with_list` mutates `list_a`, then
+        // verify `with_list` materialization as well.
+        let built_kinds = glue::with_title(|t| {
+            glue::with_plain_list_inner(list_a, |l| {
+                let segs = build_segments(t, l);
+                assert_eq!(segs.len(), 2);
+                let kind_of = |c: &Cmd<Metal>| match c {
+                    Cmd::Copy { .. } => "copy",
+                    Cmd::Dispatch { indirect: None, groups: [4, 1, 1], root, heaps, .. } => {
+                        assert!(matches!(root.first().and_then(|r| r.as_ref()), Some(Root::Table(_, 3))));
+                        assert_eq!(heaps.0.as_ref().map(|h| h.start), Some(srv_start));
+                        assert_eq!(heaps.1.as_ref().map(|h| h.start), Some(samp_start));
+                        "dispatch"
+                    }
+                    Cmd::Dispatch { indirect: Some(0x5000), records: (12, 2), .. } => "indirect-dispatch",
+                    Cmd::Draw { indirect: None, targets, root, heaps, call: DrawCall::Arrays { vertex_count: 3, .. }, .. } => {
+                        assert_eq!(targets.color.len(), 1, "draw inherited OMSetRenderTargets RTV");
+                        assert!(matches!(root.first().and_then(|r| r.as_ref()), Some(Root::Table(_, 2))));
+                        assert_eq!(heaps.0.as_ref().map(|h| h.start), Some(srv_start));
+                        assert_eq!(heaps.1.as_ref().map(|h| h.start), Some(samp_start));
+                        "draw"
+                    }
+                    Cmd::Draw { indirect: Some(0x7000), targets, records: (20, 2), call: DrawCall::Indexed { .. }, .. } => {
+                        assert_eq!(targets.color.len(), 1, "indirect draw inherited RTV");
+                        "indirect-draw"
+                    }
+                    _ => "other",
+                };
+                let k0: Vec<_> = segs[0].0.cmds.iter().map(kind_of).collect();
+                let k1: Vec<_> = segs[1].0.cmds.iter().map(kind_of).collect();
+                (k0, k1)
+            })
+        })
+        .flatten()
+        .expect("build_segments inspected");
+        assert_eq!(built_kinds.0, vec!["copy", "dispatch"]);
+        assert_eq!(built_kinds.1, vec!["indirect-dispatch", "draw", "indirect-draw", "copy"]);
 
-        // Next `TITLE` acquisition drains `list_b`'s retired state and materializes `list_a`.
-        let (cuts, slot0_idx, slot1_const, seg0_kinds, seg1_kinds) = glue::with_list(list_a, |t, l| {
-            let segs = l.segments(t);
+        let (cuts, slot0_idx, slot1_const, gfx0_idx, bound_res) = glue::with_list(list_a, |_, l| {
             let slot0 = match l.list.compute_args().first().and_then(|r| r.as_ref()) {
                 Some(Root::Table(h, idx)) => {
-                    assert_eq!(h.start, heap_start);
+                    assert_eq!(h.start, srv_start);
                     Some(*idx)
                 }
                 _ => None,
@@ -1459,38 +1588,139 @@ mod tests {
                 Some(Root::Constants(words)) => Some(words.clone()),
                 _ => None,
             };
-            let kind_of = |c: &Cmd<Metal>| match c {
-                Cmd::Copy { .. } => "copy",
-                Cmd::Dispatch { indirect: None, groups: [4, 1, 1], root, .. } => {
-                    assert!(matches!(root.first().and_then(|r| r.as_ref()), Some(Root::Table(_, 3))));
-                    "dispatch"
+            let gfx0 = match l.list.graphics_args().0.first().and_then(|r| r.as_ref()) {
+                Some(Root::Table(h, idx)) => {
+                    assert_eq!(h.start, srv_start);
+                    Some(*idx)
                 }
-                Cmd::Dispatch { indirect: Some(0x5000), records: (12, 2), .. } => "indirect",
-                _ => "other",
+                _ => None,
             };
-            let k0: Vec<_> = segs[0].0.cmds.iter().map(kind_of).collect();
-            let k1: Vec<_> = segs[1].0.cmds.iter().map(kind_of).collect();
-            (l.cuts, slot0, slot1, k0, k1)
+            (l.cuts, slot0, slot1, gfx0, l.list.resource_heap().map(|h| h.start))
         })
         .expect("materialized list_a");
 
         assert_eq!(cuts, 1, "wait after fast dispatch cut segment 0");
-        assert_eq!(slot0_idx, Some(3), "root table resolved to entry 3");
+        assert_eq!(slot0_idx, Some(3), "compute root table resolved to entry 3");
         assert_eq!(slot1_const, Some(vec![0xdead_beef]), "constants overwrote slot 1 table");
-        if has_pso {
-            assert_eq!(seg0_kinds, vec!["copy", "dispatch"]);
-            assert_eq!(seg1_kinds, vec!["indirect", "copy"]);
-            glue::pipeline_released(pso_key as This);
-        } else {
-            assert_eq!(seg0_kinds, vec!["copy"]);
-            assert_eq!(seg1_kinds, vec!["copy"]);
-        }
+        assert_eq!(gfx0_idx, Some(2), "graphics root table resolved to entry 2");
+        assert_eq!(bound_res, Some(srv_start), "try_set_heaps bound resource heap");
 
         let b_empty = glue::with_list(list_b, |_, l| l.list.is_empty() && l.cuts == 0).unwrap();
         assert!(b_empty, "list_b was reset while TITLE was held");
 
+        glue::pipeline_released(pso_key as This);
+        glue::pipeline_released(gfx_key as This);
         crate::list::free_for_native_test(list_a);
         crate::list::free_for_native_test(list_b);
-        glue::heap_released(heap_start);
+        slot::<extern "system" fn(This) -> u32>(rt, 0x10)(rt);
+        slot::<extern "system" fn(This) -> u32>(rtv_heap, 0x10)(rtv_heap);
+        slot::<extern "system" fn(This) -> u32>(samp_heap, 0x10)(samp_heap);
+        slot::<extern "system" fn(This) -> u32>(srv_heap, 0x10)(srv_heap);
+    }
+
+    #[test]
+    fn dematerialize_state_clears_stale_fast_heaps_when_slow_path_binds_none() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let srv_heap = crate::descriptor::test_heap(false, 8);
+        let srv_start = slot::<extern "system" fn(This) -> u64>(srv_heap, 0x48)(srv_heap);
+        assert!(
+            glue::with_title(|t| glue::realize_heap_for_test(t, srv_start)).flatten().is_some(),
+            "realized view heap"
+        );
+        let dxil_path =
+            format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
+        let dxil = std::fs::read(&dxil_path).expect("read affine.dxil");
+        let pso_obj = crate::pipeline::test_compute(b"list_local stale heap compute");
+        let pso_key = pso_obj as usize;
+        glue::install_compute_pipeline(pso_key, &dxil, [64, 1, 1])
+            .expect("install compute pipeline");
+
+        let list = crate::list::new_for_native_test();
+        glue::set_heaps(list, &[srv_heap]);
+        // Simulate a slow `set_heaps` path binding `(None, None)` (e.g. `heap_of` failing for all
+        // passed heaps); `dematerialize_state` must overwrite `fast.bound_heaps` with `(None, None)`.
+        glue::with_list(list, |_, l| {
+            l.list.set_heaps(None, None);
+        });
+
+        let list_addr = list as usize;
+        run_while_title_held(move || {
+            let l = list_addr as This;
+            glue::set_pipeline(l, pso_key as This);
+            glue::dispatch(l, 2, 1, 1);
+        });
+
+        let (cmd_heaps_none, state_heap_none) = glue::with_list(list, |t, l| {
+            let segs = l.segments(t);
+            let cmd_none = match segs[0].0.cmds.first() {
+                Some(Cmd::Dispatch { heaps, .. }) => heaps.0.is_none() && heaps.1.is_none(),
+                _ => false,
+            };
+            (cmd_none, l.list.resource_heap().is_none())
+        })
+        .expect("inspected list");
+        assert!(cmd_heaps_none, "fast dispatch must not inherit stale bound_heaps after slow (None, None)");
+        assert!(state_heap_none, "materialized state must keep (None, None) heaps");
+
+        glue::pipeline_released(pso_key as This);
+        crate::list::free_for_native_test(list);
+        slot::<extern "system" fn(This) -> u32>(srv_heap, 0x10)(srv_heap);
+    }
+
+    #[test]
+    fn fast_table_bind_and_warm_dispatch_race_heap_and_pipeline_release() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let dxil_path =
+            format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
+        let dxil = std::fs::read(&dxil_path).expect("read affine.dxil");
+        let pso_obj = crate::pipeline::test_compute(b"list_local race compute");
+        let pso_key = pso_obj as usize;
+        let heap_mem = vec![0u8; 32 * 8];
+        let heap_start = heap_mem.as_ptr() as u64;
+
+        let list = crate::list::new_for_native_test();
+        let list_addr = list as usize;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_worker = stop.clone();
+
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let l = list_addr as This;
+            let mut iters = 0usize;
+            while !stop_worker.load(Ordering::Relaxed) {
+                glue::set_pipeline(l, pso_key as This);
+                glue::root_table(l, true, 0, heap_start + 32);
+                glue::dispatch(l, 1, 1, 1);
+                glue::reset_list(l);
+                iters += 1;
+                std::thread::yield_now();
+            }
+            let _ = worker_tx.send(iters);
+        });
+
+        for _ in 0..24 {
+            glue::heap_created(heap_start, false, 8, true);
+            let _ = glue::with_title(|t| glue::realize_heap_for_test(t, heap_start));
+            glue::install_compute_pipeline(pso_key, &dxil, [64, 1, 1])
+                .expect("install compute pipeline");
+            std::thread::yield_now();
+            glue::heap_released(heap_start);
+            glue::pipeline_released(pso_key as This);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let iters = worker_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("race worker finished without deadlocking");
+        worker.join().expect("race worker joined cleanly");
+        assert!(iters > 0);
+
+        // Drain any remaining retired `Rc`s under `TITLE`.
+        glue::with_title(|_| {});
+        crate::list::free_for_native_test(list);
     }
 }

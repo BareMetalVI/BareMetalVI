@@ -1606,21 +1606,34 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     #[cfg(target_os = "macos")]
+    fn clone_scalar_roots(roots: &[Option<Root<B>>]) -> Vec<Option<Root<B>>> {
+        roots
+            .iter()
+            .map(|r| match r {
+                None => None,
+                Some(Root::Constants(w)) => Some(Root::Constants(w.clone())),
+                Some(Root::View(a)) => Some(Root::View(*a)),
+                Some(Root::Table(..)) => {
+                    unreachable!("Root::Table must be dematerialized before off-lock snapshot")
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
     pub(super) fn snapshot_compute_roots(&self) -> Vec<Option<Root<B>>> {
-        debug_assert!(self.state.compute_root.iter().all(|r| !matches!(r, Some(Root::Table(..)))));
-        self.state.compute_root.clone()
+        Self::clone_scalar_roots(&self.state.compute_root)
     }
 
     #[cfg(target_os = "macos")]
     pub(super) fn snapshot_draw_state(&self, mesh: bool) -> DrawStateSnap<B> {
-        debug_assert!(self.state.graphics_root.iter().all(|r| !matches!(r, Some(Root::Table(..)))));
         let vertex = if mesh {
             Vec::new()
         } else {
             self.state.vertex.iter().map(|(&slot, &(addr, size))| (slot, addr, size)).collect()
         };
         let index = if mesh { None } else { self.state.index };
-        (self.state.graphics_root.clone(), vertex, index, self.state.draw)
+        (Self::clone_scalar_roots(&self.state.graphics_root), vertex, index, self.state.draw)
     }
 
     #[cfg(target_os = "macos")]

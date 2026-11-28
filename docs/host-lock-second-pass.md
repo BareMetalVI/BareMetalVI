@@ -80,10 +80,13 @@ whole duration including its one wait. Byte copies already run without `TITLE`.
 Mirrors remain eager: heap-indexing shaders and auxiliary heap tables can observe
 entries outside bound tables, so deferring arbitrary writes is not justified.
 
-Pipeline/topology/viewport/scissor/blend/stencil/index/vertex setters, scalar root
-updates, plain buffer-copy/value-write/memory-wait recording, `SetDescriptorHeaps`,
-`Set*RootDescriptorTable`, list `Reset`, and warm-cache draw/dispatch/indirect
-pipeline hits (`BAREMETAL_LIST_BINDS_LOCAL`, on unless `0`) use the list mutex alone.
+Pipeline/topology/viewport/scissor/blend/stencil/index/vertex setters (including
+`IASetIndexBuffer`), non-table scalar root updates, and plain
+buffer-copy/value-write/memory-wait (`Wait*ValueX`) recording use the list mutex
+alone under `BAREMETAL_LIST_LOCAL`. On top of that, `BAREMETAL_LIST_BINDS_LOCAL`
+(on unless `0`, and off when `BAREMETAL_LIST_LOCAL=0`) keeps `SetDescriptorHeaps`,
+`Set*RootDescriptorTable`, scalar root overwrites of pending tables, list `Reset`,
+and warm-cache draw/dispatch/indirect pipeline hits on the list mutex as well.
 `list_local` counts these calls. Published heaps and pipelines wrap their `Title`-owned
 `Rc` handles inside `Arc<TitleOwned<T>>` so worker threads only touch atomic `Arc`
 refcounts; overwritten root tables, reset lists, and last-dropped wrappers move onto
@@ -124,8 +127,8 @@ All changes default on. Each switch below set to `0` restores its reference path
 | `BAREMETAL_BUFFER_FAST` | Original pool lookup, raw-buffer snapshots, Metal entry ownership path |
 | `BAREMETAL_TABLE_CLEAN` | Scan every bound table at every remirror |
 | `BAREMETAL_MIRROR_BATCH` | One acquisition per copied descriptor |
-| `BAREMETAL_LIST_LOCAL` | All list recording takes `TITLE` |
-| `BAREMETAL_LIST_BINDS_LOCAL` | Root-table/heap binds, list reset, and pipeline cache hits take `TITLE` |
+| `BAREMETAL_LIST_LOCAL` | All list recording (including `IASetIndexBuffer` and `Wait*ValueX`) takes `TITLE` |
+| `BAREMETAL_LIST_BINDS_LOCAL` | Root-table/heap binds, scalar overwrites of tables, list reset, and pipeline cache hits take `TITLE` (`IASetIndexBuffer`/`Wait*ValueX` still follow `BAREMETAL_LIST_LOCAL`, and the `Guessed::made` tuple key, `execute_indirect` diagnostic gating, `with_list_raw` target/clear/copy paths, single-pass `build_segments`, and batched `DREW` updates stay active) |
 | `BAREMETAL_SYNC_PROBES_OFFLOCK` | Probe reads under `TITLE` |
 | `BAREMETAL_TIMER_IDLE` | Every timer tick acquires `TITLE` |
 | `BAREMETAL_MIRROR_CACHE` | Disable decoded snapshot replay, including typed snapshots |
