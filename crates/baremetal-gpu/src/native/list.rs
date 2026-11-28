@@ -174,6 +174,9 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// Unmaterialized `texture_buffer` entry bits set by `NativeHost::mirror` and promoted lazily
     /// at draw or dispatch when a bound shader uses DXIL `TypedBuffer` operations.
     pub typed_pending: std::cell::RefCell<PendingTyped>,
+    /// Non-zero sub-alignment element offsets of materialized `texture_buffer` views in this heap
+    /// (`VIEW_ELEMENT_OFFSET_*` in `VIEW_STRIDES`).
+    pub typed_offsets: std::cell::RefCell<std::collections::HashMap<usize, u32>>,
     /// Whether the title's records of this heap can be read with plain loads
     /// (`NativeHost::records_readable`).
     pub records: std::cell::Cell<Records>,

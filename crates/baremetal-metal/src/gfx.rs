@@ -1509,11 +1509,25 @@ impl ResourceBackend for Metal {
         format: Format,
         writable: bool,
     ) -> bool {
+        self.write_typed_buffer_offset(heap, index, buffer, title, size, format, writable)
+            .is_some()
+    }
+
+    fn write_typed_buffer_offset(
+        &self,
+        heap: &Heap,
+        index: usize,
+        buffer: &Buffer,
+        title: *const u8,
+        size: u32,
+        format: Format,
+        writable: bool,
+    ) -> Option<u32> {
         debug_assert_eq!(heap.kind, HeapKind::Resource);
         let (bw, elem_bytes) = format.block();
         if bw != 1 || format.is_depth() || size == 0 {
             self.write_buffer(heap, index, buffer, title, size);
-            return false;
+            return None;
         }
         let pf = pixel_format(format);
         let align = self
@@ -1521,36 +1535,42 @@ impl ResourceBackend for Metal {
             .minimumTextureBufferAlignmentForPixelFormat(pf)
             .max(elem_bytes);
         let offset = title as usize - buffer.base as usize;
-        let max_elems = (buffer.buf.length().saturating_sub(offset)) / elem_bytes;
-        let width = ((size as usize) / elem_bytes).min(max_elems).min(1 << 26);
-        if width == 0 {
-            self.write_buffer(heap, index, buffer, title, size);
-            return false;
-        }
-        if !offset.is_multiple_of(align) {
+        let lead = offset % align;
+        let elem_offset = lead / elem_bytes;
+        if !lead.is_multiple_of(elem_bytes) || elem_offset > 0xFF {
             static WARNED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::warn!(
                     offset = format!("{offset:#x}"),
                     align,
+                    elem_bytes,
                     ?format,
                     size,
-                    "typed buffer view offset is not aligned for MTLTextureTypeTextureBuffer; falling back to raw buffer entry (first time)"
+                    "typed buffer view offset is not element-aligned for MTLTextureTypeTextureBuffer; falling back to raw buffer entry (first time)"
                 );
             } else {
                 tracing::debug!(
                     offset = format!("{offset:#x}"),
                     align,
+                    elem_bytes,
                     ?format,
                     size,
-                    "typed buffer view offset is not aligned for MTLTextureTypeTextureBuffer"
+                    "typed buffer view offset is not element-aligned for MTLTextureTypeTextureBuffer"
                 );
             }
             self.write_buffer(heap, index, buffer, title, size);
-            return false;
+            return None;
         }
-        let key = (offset, width, pf.0, writable);
+        let aligned_offset = offset - lead;
+        let max_elems = (buffer.buf.length().saturating_sub(aligned_offset)) / elem_bytes;
+        let elems = ((size as usize) / elem_bytes).min(max_elems.saturating_sub(elem_offset));
+        let width = (elem_offset + elems).min(1 << 26);
+        if width <= elem_offset {
+            self.write_buffer(heap, index, buffer, title, size);
+            return None;
+        }
+        let key = (aligned_offset, width, pf.0, writable);
         let mut views = buffer.views.borrow_mut();
         let tex = if let Some(tex) = views.get(&key) {
             frame_time::count(Metric::TexbufCached, 1);
@@ -1571,10 +1591,10 @@ impl ResourceBackend for Metal {
             td.setUsage(usage);
             let Some(tex) = buffer
                 .buf
-                .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, width * elem_bytes)
+                .newTextureWithDescriptor_offset_bytesPerRow(&td, aligned_offset, width * elem_bytes)
             else {
                 self.write_buffer(heap, index, buffer, title, size);
-                return false;
+                return None;
             };
             frame_time::count(Metric::TexbufMade, 1);
             if views.len() >= BUFFER_VIEWS {
@@ -1595,7 +1615,7 @@ impl ResourceBackend for Metal {
             Metric::MirrorTyped,
             true,
         );
-        true
+        Some(elem_offset as u32)
     }
 
     fn write_texture(&self, heap: &Heap, index: usize, t: &Texture, min_lod: f32) {
@@ -6692,10 +6712,24 @@ mod heap_set_tests {
         assert!(m.write_typed_buffer(&heap, 1, &buf, second, 1024, Format::Rgba32Float, true));
         assert_eq!(m.heap_typed_views(&heap), 2);
         assert!(!m.write_typed_buffer(&heap, 2, &buf, unaligned, 1024, Format::Rgba32Float, true));
-        assert_eq!(m.heap_typed_views(&heap), 2, "unaligned fallback holds no typed view");
+        assert_eq!(m.heap_typed_views(&heap), 2, "sub-element misaligned fallback holds no typed view");
         assert_ne!(entry_words(2)[0], 0, "unaligned fallback preserves gpuVA in word 0");
         assert_eq!(entry_words(2)[1], 0, "unaligned fallback leaves textureViewID null");
         assert_eq!(entry_words(2)[2], 1024);
+        let r16_off2 = unsafe { arena.primary.add(2) };
+        let rg32_off8 = unsafe { arena.primary.add(8) };
+        assert_eq!(
+            m.write_typed_buffer_offset(&heap, 2, &buf, r16_off2, 294_914, Format::R16Uint, false),
+            Some(1),
+            "element-aligned R16Uint at +2 aligns down and reports 1-element offset"
+        );
+        assert_ne!(entry_words(2)[1], 0, "element-aligned R16Uint writes textureViewID");
+        assert_eq!(
+            m.write_typed_buffer_offset(&heap, 2, &buf, rg32_off8, 1024, Format::Rg32Float, false),
+            Some(1),
+            "element-aligned Rg32Float at +8 aligns down and reports 1-element offset"
+        );
+        m.write_buffer(&heap, 2, &buf, unaligned, 1024);
         assert_eq!(held(), 2, "typed buffer views over one pool add only the pool allocation");
         assert_eq!(
             set.allocatedSize(),

@@ -1709,6 +1709,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             depth_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             used: Default::default(),
             typed_pending: Default::default(),
+            typed_offsets: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
         });
         self.heaps.borrow_mut().push(heap.clone());
@@ -1903,6 +1904,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.pending_mirror.borrow_mut().remove(&index);
                 }
                 heap.typed_pending.borrow_mut().set(index, false, false);
+                {
+                    let mut offsets = heap.typed_offsets.borrow_mut();
+                    if !offsets.is_empty() { offsets.remove(&index); }
+                }
                 self.backend.clear_entry(&heap.heap, index);
                 self.cleared.set(self.cleared.get() + 1);
             }
@@ -2107,6 +2112,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             let mut unmapped = heap.unmapped.borrow_mut();
             if !unmapped.is_empty() { unmapped.remove(&index); }
+        }
+        {
+            let mut offsets = heap.typed_offsets.borrow_mut();
+            if !offsets.is_empty() { offsets.remove(&index); }
         }
         heap.twin_uavs.borrow_mut().remove(&index);
         heap.twin_srvs.borrow_mut().remove(&index);
@@ -2802,13 +2811,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             else {
                 return;
             };
+            let base_stride = super::descriptors::stride_word(&view, &resources);
             drop(resources);
             let resolved = self
                 .resolve(addr, u64::from(size))
                 .ok()
                 .or_else(|| self.title_alias(addr, u64::from(size)).map(|(b, p, _)| (b, p)));
             if let Some((buf, ptr)) = resolved {
-                let typed = self.backend.write_typed_buffer(
+                let elem_offset = self.backend.write_typed_buffer_offset(
                     &h.heap,
                     index,
                     &buf,
@@ -2817,8 +2827,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     format,
                     writable,
                 );
-                self.typed_views.set(self.typed_views.get() + u64::from(typed));
-                self.cache_typed(h, index, record, typed);
+                self.set_typed_offset(h, index, base_stride, elem_offset);
+                self.typed_views
+                    .set(self.typed_views.get() + u64::from(elem_offset.is_some()));
+                self.cache_typed(h, index, record, elem_offset);
             }
         };
         let mut indices = Vec::new();
@@ -2951,6 +2963,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
         view.map_or(0, |v| super::descriptors::stride_word(v, &self.resources.borrow()))
     }
 
+    /// Updates the sub-alignment element offset of materialized `texture_buffer` entry `index` in
+    /// `heap.typed_offsets` and, if already built, in `heap.strides`.
+    pub(super) fn set_typed_offset(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        base_stride: u32,
+        elem_offset: Option<u32>,
+    ) {
+        use baremetal_shader::emit::{
+            HEAP_VIEWS, VIEW_ELEMENT_OFFSET_MASK, VIEW_ELEMENT_OFFSET_SHIFT,
+        };
+        let off = elem_offset.unwrap_or(0) & VIEW_ELEMENT_OFFSET_MASK;
+        if off != 0 {
+            heap.typed_offsets.borrow_mut().insert(index, off);
+        } else {
+            let mut offsets = heap.typed_offsets.borrow_mut();
+            if !offsets.is_empty() {
+                offsets.remove(&index);
+            }
+        }
+        if index < HEAP_VIEWS as usize
+            && let Some(pages) = &*heap.strides.borrow()
+        {
+            let clear = !(VIEW_ELEMENT_OFFSET_MASK << VIEW_ELEMENT_OFFSET_SHIFT);
+            let word = (base_stride & clear) | (off << VIEW_ELEMENT_OFFSET_SHIFT);
+            pages.write_at(index, &[word]);
+        }
+    }
+
     /// Writes entry `index`'s dwords of the view-stride table: its stride, and past the first
     /// `HEAP_VIEWS` its minimum LOD clamp ([`super::descriptors::min_lod_word`]).
     fn write_strides(&self, pages: &Pages<B>, index: usize, view: Option<&crate::descriptor::View>) {
@@ -2985,12 +3027,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // A stride, then a LOD clamp, for every index a shader can compute.
         let pages = Rc::new(Pages::new(&self.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8)?);
         let step = Self::step(heap.kind);
+        let offsets = heap.typed_offsets.borrow();
         for index in 0..heap.count {
             let view = crate::descriptor::view(heap.start + index as u64 * step);
             if view.is_some() {
-                self.write_strides(&pages, index, view.as_ref());
+                let mut stride = self.stride_word(view.as_ref());
+                if let Some(&off) = offsets.get(&index) {
+                    use baremetal_shader::emit::{VIEW_ELEMENT_OFFSET_MASK, VIEW_ELEMENT_OFFSET_SHIFT};
+                    let clear = !(VIEW_ELEMENT_OFFSET_MASK << VIEW_ELEMENT_OFFSET_SHIFT);
+                    stride = (stride & clear) | (off << VIEW_ELEMENT_OFFSET_SHIFT);
+                }
+                let lod = view.as_ref().map_or(0, |v| {
+                    super::descriptors::min_lod_word(v, &self.resources.borrow())
+                });
+                Self::write_stride_words(&pages, index, stride, lod);
             }
         }
+        drop(offsets);
         *heap.strides.borrow_mut() = Some(pages.clone());
         Ok(pages)
     }
@@ -3199,6 +3252,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             depth_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             used: Default::default(),
             typed_pending: Default::default(),
+            typed_offsets: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
         });
         self.contract.borrow_mut().heap = Some(heap.clone());

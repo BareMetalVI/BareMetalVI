@@ -13,7 +13,8 @@ use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
 use super::container::SigElement;
 use super::graphics;
 use super::shader::{
-    Shader, VIEW_INTEGER, VIEW_MIN_LOD_STEPS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, flags,
+    Shader, VIEW_ELEMENT_OFFSET_MASK, VIEW_ELEMENT_OFFSET_SHIFT, VIEW_INTEGER, VIEW_MIN_LOD_STEPS,
+    VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, flags,
 };
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
@@ -2687,20 +2688,25 @@ impl<'a> Lower<'a> {
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => {
-                // Guess (RADV's reading of TG_SIZE): bits 0-5 the group's
-                // wave count, 6-11 this wave's index in it; the rest 0.
+                // Guess (RADV's reading of TG_SIZE, plus GFX10 wave32): bits
+                // 0-5 the group's wave count, 6-11 this wave's index in it,
+                // and 20-24 this wave's index too (what wave32 compute shaders
+                // extract with `s_bfe_u32 sN, sN, (5 << 16 | 20)`); the rest 0.
                 let f = if self.console_lanes { self.console_flat() } else { self.mesh_thread() };
                 let lanes: u32 = self.s.threads.expect("compute").iter().product();
                 let wave = self.wave();
                 let e = self.s.entry;
-                let (shift, k6, n) = (
+                let (shift, k6, k20, n) = (
                     self.s.m.i32(wave.trailing_zeros()),
                     self.s.m.i32(6),
+                    self.s.m.i32(20),
                     self.s.m.i32(lanes.div_ceil(wave)),
                 );
                 let w = self.s.m.bin(e, Bin::LShr, f, shift);
-                let w = self.s.m.bin(e, Bin::Shl, w, k6);
-                return Val::I32(self.s.m.bin(e, Bin::Or, w, n));
+                let w6 = self.s.m.bin(e, Bin::Shl, w, k6);
+                let w20 = self.s.m.bin(e, Bin::Shl, w, k20);
+                let lo = self.s.m.bin(e, Bin::Or, w6, n);
+                return Val::I32(self.s.m.bin(e, Bin::Or, w20, lo));
             }
             Input::MeshGroup => {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
@@ -8117,7 +8123,15 @@ impl<'a> Lower<'a> {
                 v
             }
             None => {
-                let mut v = vec![(2, field(self, 0))];
+                let mut w = field(self, 0);
+                if props.0 & 0xFF == 10
+                    && let Some(off) = self.typed_element_offset(h)
+                {
+                    let (zero, gt) = (self.s.m.i32(0), self.s.m.cmp(c, pred::UGT, w, off));
+                    let sub = self.s.m.bin(c, Bin::Sub, w, off);
+                    w = self.s.m.select(c, gt, sub, zero);
+                }
+                let mut v = vec![(2, w)];
                 v.extend(words);
                 v
             }
@@ -8537,6 +8551,31 @@ impl<'a> Lower<'a> {
             self.s.m.cmp(c, pred::NE, x, zero)
         });
         Some((int, signed))
+    }
+
+    /// Sub-alignment element offset of the typed buffer view `h` names, from
+    /// the view-stride table (`0` when aligned or on hosts that need none).
+    fn typed_element_offset(&mut self, h: V) -> Option<V> {
+        let index = *self.s.view_index.get(&h)?;
+        let word = self.view_word(index);
+        let c = self.cur;
+        let shift = self.s.m.i32(VIEW_ELEMENT_OFFSET_SHIFT);
+        let mask = self.s.m.i32(VIEW_ELEMENT_OFFSET_MASK);
+        let shifted = self.s.m.bin(c, Bin::LShr, word, shift);
+        Some(self.s.m.bin(c, Bin::And, shifted, mask))
+    }
+
+    /// `element` shifted by the typed buffer view's sub-alignment element
+    /// offset when `element >= 0`, keeping negative indices out of bounds.
+    fn typed_buffer_index(&mut self, h: V, element: V) -> V {
+        let Some(off) = self.typed_element_offset(h) else {
+            return element;
+        };
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let non_neg = self.s.m.cmp(c, pred::SGE, element, zero);
+        let shifted = self.s.m.bin(c, Bin::Add, element, off);
+        self.s.m.select(c, non_neg, shifted, element)
     }
 
     /// Title memory at a raw GPU address (decision 0005: the unified-memory
@@ -16027,8 +16066,9 @@ impl<'a> Lower<'a> {
                 }
                 let h = typed_h.ok_or("a typed buffer store")?;
                 let element = index.unwrap_or(self.s.m.i32(0));
+                let tex_elem = self.typed_buffer_index(h, element);
                 args.push(h);
-                args.extend([element, iu]);
+                args.extend([tex_elem, iu]);
                 for &x in &vals {
                     args.push(self.as_float(x));
                 }
@@ -16171,6 +16211,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (10 | u, 0x409))?;
             typed_h = Some(h);
             let index = index.unwrap_or(self.s.m.i32(0));
+            let index = self.typed_buffer_index(h, index);
             self.s.op(
                 c,
                 "bufferLoad.f32",

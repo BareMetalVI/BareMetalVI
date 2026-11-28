@@ -3009,3 +3009,180 @@ fn per_encoder_residency_10k_textures_benchmark() {
     );
     drop((records, f));
 }
+
+/// Element-aligned buffer views whose byte offset is not a multiple of Metal's 16-byte
+/// `MTLTextureTypeTextureBuffer` alignment (such as `R16_UINT` at `+2` and `R32_UINT` at `+12`)
+/// align their `texture_buffer` view down and carry their sub-alignment element offset in
+/// `VIEW_STRIDES` (`#67`), preserving formatted loads, byte unpacking, stores, `getDimensions`,
+/// and raw `gpuVA` accesses on the same heap slot.
+#[test]
+fn unaligned_typed_buffer_srvs_and_uavs_offset_elements_and_dimensions() {
+    // Entry 0 (SRV): typed buffer view; entry 1 (UAV): raw output buffer.
+    // Lane 0 loads element 2 of entry 0 via `buffer_load_format_x v6, v0, s[12:15], 0 idxen`,
+    // unpacks bytes 0 and 1 via `v_cvt_f32_ubyte0` / `v_cvt_f32_ubyte1`, also loads OOB element -1
+    // into `v10`, and writes `[v6, ubyte0, ubyte1, getDimensions, v10]` to entry 1.
+    const CS_R16_LOAD: &[u32] = &[
+        0xBE8A_0304, // s_mov_b32 s10, s4
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+        0xF408_0405, 0xFA00_0020, // s_load_dwordx4 s[16:19], s[10:11], 0x20
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E00_0282, // v_mov_b32 v0, 2 (element index 2)
+        0x7E02_02C1, // v_mov_b32 v1, -1 (negative OOB element index)
+        0xE000_2000, 0x8003_0600, // buffer_load_format_x v6, v0, s[12:15], 0 idxen
+        0xE000_2000, 0x8003_0A01, // buffer_load_format_x v10, v1, s[12:15], 0 idxen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x7E0E_2306, // v_cvt_f32_ubyte0_e32 v7, v6
+        0x7E10_2506, // v_cvt_f32_ubyte1_e32 v8, v6
+        0x7E12_020E, // v_mov_b32 v9, s14 (getDimensions)
+        0xE078_0000, 0x8004_0600, // buffer_store_dwordx4 v[6:9], off, s[16:19], 0
+        0xE070_0010, 0x8004_0A00, // buffer_store_dword v10, off, s[16:19], 0 offset:16
+        0xBF81_0000, // s_endpgm
+    ];
+    // Entry 0 (UAV): RW typed buffer view; stores `v1` to element 1, loads element 1 back, and
+    // queries `getDimensions`.
+    const CS_R32_UAV: &[u32] = &[
+        0xBE8A_0304, // s_mov_b32 s10, s4
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+        0xF408_0405, 0xFA00_0020, // s_load_dwordx4 s[16:19], s[10:11], 0x20
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E00_0281, // v_mov_b32 v0, 1 (element index 1)
+        0xE030_0800, 0x8004_0100, // buffer_load_dword v1, off, s[16:19], 0 offset:2048
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE010_2000, 0x8003_0100, // buffer_store_format_x v1, v0, s[12:15], 0 idxen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE000_2000, 0x8003_0600, // buffer_load_format_x v6, v0, s[12:15], 0 idxen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x7E0E_020E, // v_mov_b32 v7, s14 (getDimensions)
+        0xE074_0000, 0x8004_0600, // buffer_store_dwordx2 v[6:7], off, s[16:19], 0
+        0xE070_0008, 0x8003_0100, // buffer_store_dword v1, off, s[12:15], 0 offset:8
+        0xBF81_0000, // s_endpgm
+    ];
+
+    let mut srv0 = [0u8; 32];
+    srv0[0] = 0x41;
+    srv0[4..6].copy_from_slice(&[1, 3]);
+    srv0[16] = 1;
+    srv0[20..23].copy_from_slice(&[4, 4, 0]);
+    let mut uav0 = srv0;
+    uav0[4] = 3;
+    let mut uav1 = uav0;
+    uav1[8] = 8;
+    let cs_srv = shaders::translate(&crate::pipeline::test_compute_container(
+        CS_R16_LOAD,
+        &[srv0, uav1],
+        7,
+    ))
+    .unwrap();
+    let cs_uav = shaders::translate(&crate::pipeline::test_compute_container(
+        CS_R32_UAV,
+        &[uav0, uav1],
+        7,
+    ))
+    .unwrap();
+    assert_eq!(cs_srv.root_srvs, [baremetal_shader::emit::VIEW_STRIDES]);
+    assert_eq!(cs_uav.root_srvs, [baremetal_shader::emit::VIEW_STRIDES]);
+
+    let Some(mut t) = title() else { return };
+    let f = super::addr_tests::Fixture::new(&t);
+    let records = vec![0u32; 8 * 4];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1; // BUFFER
+
+    let mut raw_out = [0u32; 16];
+    (raw_out[1], raw_out[4], raw_out[8]) = (1, 1024, 1);
+    [raw_out[10], raw_out[11]] = super::addr_tests::halves(super::addr_tests::VA_A + 0x1000);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &raw_out, start + 32);
+    assert!(t.host.mirror(start + 32).unwrap());
+
+    let Pipe::Compute(pso_srv) = t.compute_pipe(&cs_srv, "r16 srv") else {
+        panic!("{:?}", t.shaders)
+    };
+    let Pipe::Compute(pso_uav) = t.compute_pipe(&cs_uav, "r32 uav") else {
+        panic!("{:?}", t.shaders)
+    };
+
+    // 8 u16 elements at VA_A: [0x1100, 0x2201, 0xAB3C, 0x4403, 0x5504, 0xDE7F, 0x7706, 0x8807].
+    f.put(
+        0x2_0000,
+        &[0x2201_1100u32, 0x4403_AB3C, 0xDE7F_5504, 0x8807_7706],
+    );
+
+    // 1. Unaligned R16_UINT SRV FIRST (before `heap.strides` exists!) at VA_A + 2 (`offset % 16 == 2`,
+    // 7 elements): element 2 is u16[3] = 0x4403, `getDimensions` is 7, negative index -1 reads 0.
+    f.put(0x2_1000, &[0xDEAD_BEEFu32; 5]);
+    let mut srv_unaligned = [0u32; 16];
+    (srv_unaligned[0], srv_unaligned[1], srv_unaligned[6]) = (57, 1, 7);
+    [srv_unaligned[10], srv_unaligned[11]] = super::addr_tests::halves(super::addr_tests::VA_A + 2);
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &srv_unaligned, start);
+    assert!(t.host.mirror(start).unwrap());
+
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&heap), None);
+    l.set_compute_pipeline(&pso_srv);
+    l.set_compute_root_table(0, &heap, 0);
+    l.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&l]);
+    assert_eq!(
+        f.get(0x2_1000, 5),
+        [0x0000_4403, (0x03u32 as f32).to_bits(), (0x44u32 as f32).to_bits(), 7, 0],
+        "unaligned R16_UINT SRV (+2) before strides init"
+    );
+
+    // 2. Overwriting slot 0 with an aligned R16_UINT SRV at VA_A resets the element offset to 0.
+    f.put(0x2_1000, &[0xDEAD_BEEFu32; 5]);
+    let mut srv_aligned = srv_unaligned;
+    [srv_aligned[10], srv_aligned[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &srv_aligned, start);
+    assert!(t.host.mirror(start).unwrap());
+    super::run(&t.host, &[&l]);
+    assert_eq!(
+        f.get(0x2_1000, 5),
+        [0x0000_AB3C, (0x3Cu32 as f32).to_bits(), (0xABu32 as f32).to_bits(), 7, 0],
+        "aligned R16_UINT SRV (+0) after unaligned slot overwrite"
+    );
+
+    // 3. Replaying the cached unaligned R16_UINT SRV record restores its 1-element offset.
+    f.put(0x2_1000, &[0xDEAD_BEEFu32; 5]);
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &srv_unaligned, start);
+    assert!(t.host.mirror(start).unwrap());
+    super::run(&t.host, &[&l]);
+    assert_eq!(
+        f.get(0x2_1000, 5),
+        [0x0000_4403, (0x03u32 as f32).to_bits(), (0x44u32 as f32).to_bits(), 7, 0],
+        "cached unaligned R16_UINT SRV (+2) replay"
+    );
+
+    // 4. Unaligned R32_UINT UAV at VA_A + 12 (`offset % 16 == 12`, `elem_offset == 3`, 9 elements):
+    // formatted store to element 1 writes word 4 (`VA_A + 16`), raw store at `offset:8` writes
+    // word 5 (`VA_A + 20`), leaving words 0..4 untouched, and `getDimensions` reports 9.
+    f.put(0x2_0000, &[0xCAFE_0000u32, 0xCAFE_0001, 0xCAFE_0002, 0xCAFE_0003, 0, 0, 0, 0]);
+    f.put(0x2_1000, &[0u32; 4]);
+    f.put(0x2_1800, &[0xBEEF_7788u32]);
+    let mut uav_unaligned = [0u32; 16];
+    (uav_unaligned[0], uav_unaligned[1], uav_unaligned[4]) = (42, 1, 9); // R32_UINT, BUFFER, 9 elems
+    [uav_unaligned[10], uav_unaligned[11]] = super::addr_tests::halves(super::addr_tests::VA_A + 12);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &uav_unaligned, start);
+    assert!(t.host.mirror(start).unwrap());
+
+    let mut l_uav = NativeList::default();
+    l_uav.set_heaps(Some(&heap), None);
+    l_uav.set_compute_pipeline(&pso_uav);
+    l_uav.set_compute_root_table(0, &heap, 0);
+    l_uav.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&l_uav]);
+    assert_eq!(
+        f.get(0x2_0000, 6),
+        [0xCAFE_0000, 0xCAFE_0001, 0xCAFE_0002, 0xCAFE_0003, 0xBEEF_7788, 0xBEEF_7788],
+        "unaligned R32_UINT UAV (+12) formatted store at elem 1 and raw store at +8"
+    );
+    assert_eq!(
+        f.get(0x2_1000, 2),
+        [0xBEEF_7788, 9],
+        "unaligned R32_UINT UAV (+12) formatted load and getDimensions"
+    );
+    drop((records, f));
+}

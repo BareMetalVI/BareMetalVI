@@ -318,6 +318,23 @@ pub trait ResourceBackend: ComputeBackend {
         self.write_buffer(heap, index, buffer, title, size);
         false
     }
+    /// [`Self::write_typed_buffer`], returning the sub-alignment element offset (`0..=255`) between
+    /// the aligned `texture_buffer` view's start and `title` (`None` when falling back to
+    /// [`Self::write_buffer`]).
+    #[allow(clippy::too_many_arguments)]
+    fn write_typed_buffer_offset(
+        &self,
+        heap: &Self::Heap,
+        index: usize,
+        buffer: &Self::Buffer,
+        title: *const u8,
+        size: u32,
+        format: Format,
+        writable: bool,
+    ) -> Option<u32> {
+        self.write_typed_buffer(heap, index, buffer, title, size, format, writable)
+            .then_some(0)
+    }
     /// A texture SRV or UAV.
     fn write_texture(&self, heap: &Self::Heap, index: usize, tex: &Self::Texture, min_lod: f32);
     fn write_sampler(&self, heap: &Self::Heap, index: usize, s: &Self::Sampler, lod_bias: f32);

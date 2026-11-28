@@ -59,7 +59,7 @@ pub(super) struct CachedMirror<E> {
     stamp: Rc<MirrorStamp>,
     kind: HeapKind,
     entry: E,
-    typed: Option<(E, bool)>,
+    typed: Option<(E, Option<u32>)>,
     pending: (bool, bool),
     span: Option<SpanRef>,
     title: Option<super::super::list::TitleView>,
@@ -210,17 +210,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut cache = self.mirror_cache.borrow_mut();
         let Some(c) = cache.get_mut(&record) else { return false };
         if !self.stamp_current(&c.stamp, memory, epoch) { return false; }
-        let Some((entry, typed)) = &c.typed else { return false };
+        let Some((entry, elem_offset)) = &c.typed else { return false };
         self.backend.write_descriptor(&heap.heap, index, entry);
-        self.typed_views.set(self.typed_views.get() + u64::from(*typed));
+        let elem_offset = *elem_offset;
+        let stride = c.stride;
+        drop(cache);
+        self.set_typed_offset(heap, index, stride, elem_offset);
+        self.typed_views.set(self.typed_views.get() + u64::from(elem_offset.is_some()));
         #[cfg(target_os = "macos")]
         if self.trace_mirrors { frame_time::count(Metric::MirrorCached, 1); }
         true
     }
 
-    pub(super) fn cache_typed(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], typed: bool) {
+    pub(super) fn cache_typed(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], elem_offset: Option<u32>) {
         if self.cache_mirrors && let Some(c) = self.mirror_cache.borrow_mut().get_mut(&record) {
-            c.typed = Some((self.backend.capture_descriptor(&heap.heap, index), typed));
+            c.typed = Some((self.backend.capture_descriptor(&heap.heap, index), elem_offset));
         }
     }
 }

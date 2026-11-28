@@ -14,14 +14,23 @@ pub const SAMPLER_SPACE: u32 = 0;
 pub const ROOT_CBV_SPACE: u32 = 1;
 /// The root SRV slot (`t255` in [`ROOT_CBV_SPACE`], past every title root
 /// parameter) of the view-stride table: dword `i` is the byte stride of
-/// the buffer view at view-heap index `i` ([`VIEW_STRIDE_BITS`]), with
-/// [`VIEW_INTEGER`] and [`VIEW_SIGNED`] for typed views of integer formats.
+/// the buffer view at view-heap index `i` ([`VIEW_STRIDE_BITS`]), its
+/// sub-alignment element offset (`VIEW_ELEMENT_OFFSET_*`), and
+/// [`VIEW_INTEGER`] / [`VIEW_SIGNED`] for typed views of integer formats.
 /// Dword [`HEAP_VIEWS`]` + i` is the minimum LOD clamp of the texture shader
 /// view at index `i`, in 256ths of a mip ([`VIEW_MIN_LOD_STEPS`]; 0 for
 /// none).
 pub const VIEW_STRIDES: u8 = 255;
-/// The bits of a view-stride table dword holding the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// The bits of a view-stride table dword holding the stride (RDNA2 buffer
+/// strides are 14 bits, up to 16,383).
+pub const VIEW_STRIDE_BITS: u32 = (1 << 22) - 1;
+/// Bit shift of a typed buffer view's sub-alignment element offset in its
+/// view-stride table dword (`0..=255` elements before the title view's first
+/// element when the host aligns a `texture_buffer` view down).
+pub const VIEW_ELEMENT_OFFSET_SHIFT: u32 = 22;
+/// Mask (after shifting right by [`VIEW_ELEMENT_OFFSET_SHIFT`]) of a typed
+/// buffer view's sub-alignment element offset.
+pub const VIEW_ELEMENT_OFFSET_MASK: u32 = 0xFF;
 /// Steps of a mip in a minimum LOD clamp of the view-stride table.
 pub const VIEW_MIN_LOD_STEPS: u32 = 256;
 /// In a view-stride table dword: a typed buffer view of an integer format
