@@ -204,7 +204,8 @@ fn translate_root_view(words: &[u32], kind: ResourceType) -> HostShader {
     try_translate_native(&native, shaders::options()).expect("emit")
 }
 
-fn try_translate_native(
+/// [`try_translate_wave`] of a program built by the caller (its own root layout and resources).
+pub(super) fn try_translate_native(
     native: &NativeProgram,
     options: victory_shader::emit::Options,
 ) -> Result<HostShader, victory_shader::ShaderError> {
