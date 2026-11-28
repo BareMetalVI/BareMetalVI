@@ -17,7 +17,7 @@ When more than one agent (or human) works on this repository at the same time, f
 ## Shared-machine etiquette (one Mac, several agents)
 
 - Run one game at a time, serialised with a lock:
-  `/usr/bin/lockf -k /tmp/victory-game.lock timeout 150 nice <run command>` (AGENTS.md).
+  `/usr/bin/lockf -k /tmp/baremetal-game.lock timeout 150 nice <run command>` (AGENTS.md).
 - Keep builds polite: `-j6` or fewer, under `nice`.
 - Logs, dumps, traces and image dumps go to a folder outside the repository; `cargo xtask policy` blocks anything game-derived from being committed.
 
@@ -26,7 +26,7 @@ When more than one agent (or human) works on this repository at the same time, f
 - Nothing from the game goes in the repo, and no game bytes to any external service or model.
 - No AI attribution lines (`Co-Authored-By`, "Generated with ...") in commits or PRs.
 - Guesses about undocumented console behaviour are marked in the code and in `docs/native-host.md`.
-- New diagnostics are off by default, behind a `VICTORY_*` environment variable, and documented in `docs/native-host.md`.
+- New diagnostics are off by default, behind a `BAREMETAL_*` environment variable, and documented in `docs/native-host.md`.
 - When the status changes, update `docs/native-host.md`, and `docs/ROADMAP.md` and the README if the roadmap moved.
 
 ## Before pushing a PR
@@ -34,7 +34,7 @@ When more than one agent (or human) works on this repository at the same time, f
 Run what CI runs:
 
 ```bash
-cargo test -p victory-hle -p victory -p victory-gpu -p xtask   # on the host
+cargo test -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask   # on the host
 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings
 cargo xtask policy
 ```
