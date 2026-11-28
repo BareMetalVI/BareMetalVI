@@ -3153,3 +3153,46 @@ fn a_loop_of_whole_wave_double_sums_matches_the_console_in_lockstep() {
     assert_eq!(got[..40], [80f32.to_bits(); 40]);
     assert_eq!(got[40..], [CANARY; 24]);
 }
+
+#[test]
+fn a_barrier_loop_of_two_trips_unrolled_sums_its_vote_twice_on_the_gpu() {
+    // Two console waves. Twice (`s33` from 0 to 2), the lanes below 40 add a whole-wave vote
+    // (the 34 of them above 5) to LDS word 0, then the group meets at a barrier. The vote in
+    // divergent code takes the scheduled form, which refused the barrier in the loop; the loop
+    // is now unrolled (`unroll.rs`). Wave 0 adds 40 * 34 a trip, wave 1 nothing: 2,720.
+    let w = [
+        0xBEA1_0380, // s_mov_b32 s33, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xD834_0000,
+        0x0000_0101, // ds_write_b32 v1, v1
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        // loop:
+        0xBE9C_047E, // s_mov_b64 s[28:29], exec
+        0x7DA8_00A8, // v_cmpx_gt_u32 exec, 40, v0
+        0xBF88_0005, // s_cbranch_execz over the add
+        0x7D82_0085, // v_cmp_lt_u32 vcc, 5, v0
+        0xBE86_106A, // s_bcnt1_i32_b64 s6, vcc
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0xD800_0000,
+        0x0000_0201, // ds_add_u32 v1, v2
+        0xBEFE_041C, // s_mov_b64 exec, s[28:29]
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x8121_8121, // s_add_i32 s33, s33, 1
+        0xBF06_8221, // s_cmp_eq_u32 s33, 2
+        0xBF84_FFF2, // s_cbranch_scc0 loop
+        0xD8D8_0000,
+        0x0200_0001, // ds_read_b32 v2, v1
+        S_WAITCNT_LGKM,
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run_io(&w, 1 << 15, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, [2720; 128]);
+}
