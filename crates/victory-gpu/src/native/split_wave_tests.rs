@@ -3040,3 +3040,86 @@ fn a_guarded_write_keeping_a_value_with_no_form_read_outside_it_is_refused() {
     ]);
     assert!(refusal32(&w).is_some(), "a kept timestamp read outside the guard translated");
 }
+
+/// A loop lane `l` leaves after `max(1, l & 7)` passes (#5). In it `s8` gathers the lanes that
+/// left (`s_or` of VCC each pass) and `s9` is `~EXEC`, both rewritten each pass; `read` takes
+/// one of them after the loop, which every lane reaches. The console holds what the wave's last
+/// pass left: `s8` all lanes, `s9` every lane but those of the last pass (`l & 7 == 7`). A lane
+/// that left early has its own last pass's: a ballot of fewer lanes, and its bit of `~EXEC` 0.
+/// A 32-lane wave.
+fn loop_lanes_leave_apart32(read: &[u32]) -> Vec<u32> {
+    let mut w = vec![
+        0xBE88_0380, // s_mov_b32 s8, 0
+        0x3608_0087, // v_and_b32 v4, 7, v0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+        0x7D8C_0905, // v_cmp_ge_u32 vcc_lo, v5, v4
+        0x8808_6A08, // s_or_b32 s8, s8, vcc_lo
+        0xBE89_077E, // s_not_b32 s9, exec_lo
+        0x8A7E_6A7E, // s_andn2_b32 exec_lo, exec_lo, vcc_lo
+        0xBF89_FFFA, // s_cbranch_execnz loop
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+    ];
+    w.extend(read);
+    w.extend([0x3406_0082, 0xDC70_8000, 0x0002_0103, S_ENDPGM]); // v_lshlrev_b32 v3, 2, v0; global_store_dword v3, v1, s[2:3]
+    w
+}
+
+/// [`loop_lanes_leave_apart32`] in a wave64 group of one console wave: `s[8:9]`, `s[10:11]`.
+fn loop_lanes_leave_apart64(read: &[u32]) -> Vec<u32> {
+    let mut w = vec![
+        0xBE88_0480, // s_mov_b64 s[8:9], 0
+        0x3608_0087, // v_and_b32 v4, 7, v0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+        0x7D8C_0905, // v_cmp_ge_u32 vcc, v5, v4
+        0x8888_6A08, // s_or_b64 s[8:9], s[8:9], vcc
+        0xBE8A_087E, // s_not_b64 s[10:11], exec
+        0x8AFE_6A7E, // s_andn2_b64 exec, exec, vcc
+        0xBF89_FFFA, // s_cbranch_execnz loop
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+    ];
+    w.extend(read);
+    w.extend([0x3406_0082, 0xDC70_8000, 0x0002_0103, S_ENDPGM]);
+    w
+}
+
+const V_MOV_V1_S8: u32 = 0x7E02_0208;
+
+/// The mask read as data (the lanes that left) and a lane's own bit of `~EXEC` after the loop:
+/// refused in a 32-lane wave (Metal gave a ballot of the lanes still looping at each lane's last
+/// pass, and 0 for every lane's bit of `~EXEC`: lane 0 read 0 where the console has 1).
+#[test]
+fn a_mask_a_loop_lanes_leave_apart_writes_read_after_it_is_refused() {
+    let data = loop_lanes_leave_apart32(&[V_MOV_V1_S8]);
+    let why = refusal32(&data).expect("a ballot after the loop translated");
+    assert!(why.contains("a lane mask read after a loop its lanes leave at different passes"), "{why}");
+    let bit = loop_lanes_leave_apart32(&[0xD501_0001, 0x0025_0280]); // v_cndmask_b32 v1, 0, 1, s9
+    let why = refusal32(&bit).expect("a lane's bit after the loop translated");
+    assert!(why.contains("a lane mask read after a loop its lanes leave at different passes"), "{why}");
+    // A lane's own bit of the gathered exits is the one its last pass set, which later passes
+    // keep: translated, every lane reads 1.
+    let gathered = loop_lanes_leave_apart32(&[0xD501_0001, 0x0021_0280]); // v_cndmask_b32 v1, 0, 1, s8
+    assert_eq!(refusal32(&gathered), None);
+    let got = run32(&gathered, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, vec![1; 32]);
+}
+
+/// The same in a wave64 group of one console wave: retried with console flow, which leaves the
+/// loop wave-wide, so every lane reads the console's register.
+#[test]
+fn a_mask_a_loop_lanes_leave_apart_writes_is_the_waves_after_it_in_console_flow() {
+    let data = loop_lanes_leave_apart64(&[V_MOV_V1_S8]);
+    let got = run(&data, 0, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, vec![u32::MAX; 64]);
+    let bit = loop_lanes_leave_apart64(&[0xD501_0001, 0x0029_0280]); // v_cndmask_b32 v1, 0, 1, s[10:11]
+    let got = run(&bit, 0, 0);
+    let want: Vec<u32> = (0..64).map(|l| u32::from(l & 7 != 7)).collect();
+    assert_eq!(got, want);
+}

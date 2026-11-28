@@ -428,6 +428,8 @@ struct Lower<'a> {
     unneeded: std::cell::OnceCell<Set<(Value, usize)>>,
     /// [`Lower::load_use`], made at the first descriptor load read as data.
     load_uses: std::cell::OnceCell<Map<Site, (Site, u8)>>,
+    /// The bodies of the loops lanes leave at different passes ([`Lower::lane_loops`]).
+    lane_loops: std::cell::OnceCell<Vec<Set<usize>>>,
     data_phis: Vec<(V, usize, usize)>,
     /// [`Lower::spill_slot`]: the phi made for lane `.1` of VGPR phi `.0`, and those whose
     /// incoming values are still to fill (block, phi index, lane).
@@ -1351,6 +1353,7 @@ impl<'a> Lower<'a> {
             pending_masks: Vec::new(),
             unneeded: std::cell::OnceCell::new(),
             load_uses: std::cell::OnceCell::new(),
+            lane_loops: std::cell::OnceCell::new(),
             data_phis: Vec::new(),
             spill_phis: Map::default(),
             pending_spills: Vec::new(),
@@ -3060,6 +3063,10 @@ impl<'a> Lower<'a> {
             return Ok(val);
         }
         if self.mask_ok && (self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v)) {
+            let lo = self.x.st.highs.get(&v).copied().unwrap_or(v);
+            if let Some(&m) = self.x.st.masks.get(&lo) {
+                self.left_loop_mask(m, lo, true)?;
+            }
             return self.mask_dword(v).map(Val::I32);
         }
         if found.is_none() && self.predication.is_some() && self.phi_at.contains_key(&v) {
@@ -3399,6 +3406,187 @@ impl<'a> Lower<'a> {
             }
         };
         Ok(if high { y } else { x })
+    }
+
+    /// Refuses a read, in the block being lowered, of lane mask `m` (the mask value `v`) that
+    /// depends on what a loop the lanes leave at different passes writes, from outside that
+    /// loop (#5). Each lane leaves the loop with the mask as its own last pass had it: a
+    /// ballot there holds the lanes still looping then, and a lane's bit is what that pass
+    /// gave it. The console's register holds what the wave's last pass left in every lane.
+    /// Console flow and lockstep leave such loops wave-wide (none of these loops there).
+    ///
+    /// Read as data, a mask the loop writes (its ballot taken there, over the lanes still
+    /// looping). Read as data after the loop (every lane's bit) or a lane's own bit: only when
+    /// a later pass can change a bit in a lane that has left ([`Lower::kept_after_leaving`]).
+    /// The compiler's lane masks (gathered exits, masks merged under EXEC) keep it, so the
+    /// lane's last pass has it right.
+    fn left_loop_mask(&self, m: Bool, v: Value, data: bool) -> Result<(), Why> {
+        if self.console_cf {
+            return Ok(());
+        }
+        let loops = self.lane_loops();
+        if loops.is_empty() {
+            return Ok(());
+        }
+        let defs: Vec<usize> = self
+            .x
+            .st
+            .bools
+            .support(m)
+            .into_iter()
+            .filter_map(|a| match a {
+                Atom::Lane(x) | Atom::Uniform(x) | Atom::Phi(x) | Atom::Quad(x) | Atom::Opaque(x) => Some(x),
+                Atom::Constant(_) => None,
+            })
+            .chain([v])
+            .filter_map(|x| self.def_block.get(&x).copied())
+            .collect();
+        let at = self.def_block.get(&v).copied();
+        let left = loops.iter().any(|body| {
+            !body.contains(&self.cur_ir)
+                && defs.iter().any(|d| body.contains(d))
+                // A ballot in the loop holds the lanes still looping; one after it, every
+                // lane's own bit, right where each lane's is.
+                && (data && at.is_some_and(|b| body.contains(&b)) || !self.kept_after_leaving(v, body, 0))
+        });
+        if left { Err(LEFT_LOOP_MASK) } else { Ok(()) }
+    }
+
+    /// Whether lane mask `v`, read after the loop `body`, holds in each lane the bit that lane's
+    /// last pass gave it: every mask the loop writes that `v` is made of keeps a lane's bit
+    /// once the lane has left ([`LeftBit::Kept`]).
+    fn kept_after_leaving(&self, v: Value, body: &Set<usize>, depth: u32) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        let Some(&b) = self.def_block.get(&v) else { return true };
+        if body.contains(&b) {
+            return self.left_bit(v, v, body, 0) == LeftBit::Kept;
+        }
+        // Made after the loop: of what it reads.
+        match self.def_inst(v) {
+            Some(i) if matches!(i.fields, Fields::Sop { .. }) => i
+                .reads
+                .iter()
+                .all(|&(r, x)| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) || self.kept_after_leaving(x, body, depth + 1)),
+            _ => true,
+        }
+    }
+
+    /// The bit of lane mask `v`, made in the loop `body`, in a lane that has left the loop, as a
+    /// later pass leaves it: EXEC and VALU results (compares, carries) are 0 there, and the
+    /// header's join of `root` is the bit the lane had. Scalar operations combine these.
+    fn left_bit(&self, v: Value, root: Value, body: &Set<usize>, depth: u32) -> LeftBit {
+        use LeftBit::{Kept, One, Unknown, Zero};
+        if depth > 32 {
+            return Unknown;
+        }
+        let Some(&b) = self.def_block.get(&v) else { return Unknown };
+        if !body.contains(&b) {
+            return Unknown;
+        }
+        let p = self.x.p;
+        let Some(inst) = self.def_inst(v) else {
+            let Some(phi) = p.blocks[b].phis.iter().find(|ph| ph.value == v) else { return Unknown };
+            let back = |n: usize| body.contains(&p.blocks[b].preds[n]) && self.rpo[p.blocks[b].preds[n]] >= self.rpo[b];
+            let header = (0..phi.args.len()).any(back);
+            if header {
+                // What the back edges bring is `root` itself: the bit the lane left with.
+                let loops_root = (0..phi.args.len()).filter(|&n| back(n)).all(|n| phi.args[n] == root);
+                return if loops_root { Kept } else { Unknown };
+            }
+            // A join inside the loop: the same on every edge, or not known.
+            let mut bits = phi.args.iter().map(|&a| self.left_bit(a, root, body, depth + 1));
+            let first = bits.next().unwrap_or(Unknown);
+            return if bits.all(|x| x == first) { first } else { Unknown };
+        };
+        let operand = |o: Option<&Operand>| -> LeftBit {
+            match o {
+                Some(&Operand::Scalar { code, .. }) if code == EXEC || code == EXEC + 1 => Zero,
+                Some(&Operand::Scalar { code, .. }) => match inst.read(Reg::S(code)) {
+                    Some(x) => self.left_bit(x, root, body, depth + 1),
+                    None => Unknown,
+                },
+                Some(&Operand::Const(k)) => match crate::resource::inline(k) {
+                    Some(0) => Zero,
+                    Some(u32::MAX) => One,
+                    _ => Unknown,
+                },
+                Some(&Operand::Literal(0)) => Zero,
+                Some(&Operand::Literal(u32::MAX)) => One,
+                _ => Unknown,
+            }
+        };
+        match &inst.fields {
+            // A VALU result's bit is 0 in lanes outside EXEC.
+            Fields::Valu(_) => Zero,
+            Fields::Sop { src, .. } => {
+                let name = inst.name();
+                let op = name.trim_end_matches("_b32").trim_end_matches("_b64");
+                let (a, c) = (operand(src.first()), operand(src.get(1)));
+                match op {
+                    "s_mov" => a,
+                    "s_not" => a.not(),
+                    "s_and" => a.and(c),
+                    "s_or" => a.or(c),
+                    "s_xor" => a.xor(c),
+                    "s_andn2" => a.and(c.not()),
+                    "s_orn2" => a.or(c.not()),
+                    "s_nand" => a.and(c).not(),
+                    "s_nor" => a.or(c).not(),
+                    "s_xnor" => a.xor(c).not(),
+                    _ => Unknown,
+                }
+            }
+            _ => Unknown,
+        }
+    }
+
+    /// The bodies of the loops that lanes can leave at different passes: a loop (the blocks
+    /// from its header back to the sources of its back edges) with a per-lane branch out of it,
+    /// one whose condition is not uniform (an EXEC or VCC test).
+    fn lane_loops(&self) -> &Vec<Set<usize>> {
+        self.lane_loops.get_or_init(|| {
+            let (p, st) = (self.x.p, self.x.st);
+            let reached = |b: usize| self.rpo[b] != usize::MAX;
+            let mut bodies: Map<usize, Set<usize>> = Map::default();
+            for q in 0..p.blocks.len() {
+                if !reached(q) {
+                    continue;
+                }
+                let succs: Vec<usize> = match st.exits[q] {
+                    LaneExit::Jump(t) => vec![t],
+                    LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+                    _ => Vec::new(),
+                };
+                for h in succs {
+                    if !reached(h) || self.rpo[h] > self.rpo[q] {
+                        continue;
+                    }
+                    // A back edge q -> h: the blocks that reach q without passing h.
+                    let body = bodies.entry(h).or_default();
+                    body.insert(h);
+                    let mut work = vec![q];
+                    while let Some(b) = work.pop() {
+                        if body.insert(b) {
+                            work.extend(p.blocks[b].preds.iter().copied().filter(|&x| reached(x)));
+                        }
+                    }
+                }
+            }
+            bodies
+                .into_values()
+                .filter(|body| {
+                    body.iter().any(|&b| match st.exits[b] {
+                        LaneExit::Branch { when, taken, not_taken } => {
+                            (!body.contains(&taken) || !body.contains(&not_taken))
+                                && st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(_)))
+                        }
+                        _ => false,
+                    })
+                })
+                .collect()
+        })
     }
 
     /// Both dwords of a mask holding lanes that do not reach the block
@@ -10991,6 +11179,9 @@ impl<'a> Lower<'a> {
                                     .copied()
                             })
                             .ok_or("a select on an untracked mask")?;
+                        if let Some(mv) = inst.read(Reg::S(code)) {
+                            self.left_loop_mask(m, mv, false)?;
+                        }
                         self.boolean(m, c)?
                     }
                     Some(&Operand::Const(k)) => {
@@ -11088,9 +11279,10 @@ impl<'a> Lower<'a> {
                         Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
                         _ => None,
                     };
-                    let m = m
-                        .and_then(|m| self.x.st.masks.get(&m).copied())
+                    let (mv, m) = m
+                        .and_then(|mv| Some((mv, self.x.st.masks.get(&mv).copied()?)))
                         .ok_or("a carry-in from an untracked mask")?;
+                    self.left_loop_mask(m, mv, false)?;
                     Some(self.boolean(m, c)?)
                 } else {
                     None
@@ -17779,11 +17971,60 @@ pub(crate) const PAIRED_THREAD_COUNTS: &str =
 
 /// The refusal of LDS a split console wave shares in divergent code.
 pub(crate) const SPLIT_LDS: &str = "LDS shared in a wave the host splits, in divergent code";
+/// A lane mask's bit in a lane that has left a loop, after a later pass ([`Lower::left_bit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftBit {
+    Zero,
+    One,
+    /// The bit the lane had when it left.
+    Kept,
+    Unknown,
+}
+
+impl LeftBit {
+    fn not(self) -> Self {
+        match self {
+            Self::Zero => Self::One,
+            Self::One => Self::Zero,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn and(self, o: Self) -> Self {
+        match (self, o) {
+            (Self::Zero, _) | (_, Self::Zero) => Self::Zero,
+            (Self::One, x) | (x, Self::One) => x,
+            (Self::Kept, Self::Kept) => Self::Kept,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn or(self, o: Self) -> Self {
+        match (self, o) {
+            (Self::One, _) | (_, Self::One) => Self::One,
+            (Self::Zero, x) | (x, Self::Zero) => x,
+            (Self::Kept, Self::Kept) => Self::Kept,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn xor(self, o: Self) -> Self {
+        match (self, o) {
+            (Self::Zero, x) | (x, Self::Zero) => x,
+            (Self::One, x) | (x, Self::One) => x.not(),
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// A first lane read of a value that can differ between the halves of a console wave, in a
 /// program lowered without the console's lanes: lowered again with them (`lower_program`), so
 /// the halves can exchange it (#5).
 pub(crate) const FIRST_LANE_ACROSS_HALVES: &str =
     "a first lane read across the two host waves of a console wave, without the console's lanes";
+/// The refusal of a lane mask read after a loop its lanes leave at different passes (#5);
+/// console flow, which leaves loops wave-wide, retries it (`console::retry_reason`).
+pub(crate) const LEFT_LOOP_MASK: &str = "a lane mask read after a loop its lanes leave at different passes";
 /// The refusal of a cross-lane operation between host waves in divergent code.
 pub(crate) const DIVERGENT_EXCHANGE: &str = "a cross-lane operation between host waves in divergent code";
 /// A scheduled title barrier must occur once on every original exit path.
@@ -19560,6 +19801,82 @@ mod tests {
             S_ENDPGM,
         ];
         assert_eq!(refusal(&kept), None);
+    }
+
+    #[test]
+    fn a_mask_read_after_a_loop_its_lanes_leave_apart_is_refused() {
+        // Lane l leaves the loop after max(1, l & 7) passes; s8 gathers the lanes that left
+        // (VCC each pass). After the loop each lane holds s8 as its own last pass had it: a
+        // ballot there misses the lanes still looping (#5). Refused, read as data.
+        let refusal = |code: &[u32]| match lowers(code, 1 << 7) {
+            Ok(()) => None,
+            Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
+            Err(error) => panic!("{error}"),
+        };
+        let per_lane = |after: u32| {
+            [
+                0xBE88_0380, // s_mov_b32 s8, 0
+                0x3608_0087, // v_and_b32 v4, 7, v0
+                0x7E0A_0280, // v_mov_b32 v5, 0
+                0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+                0x7D8C_0905, // v_cmp_ge_u32 vcc_lo, v5, v4
+                0x8808_6A08, // s_or_b32 s8, s8, vcc_lo
+                0x8A7E_6A7E, // s_andn2_b32 exec_lo, exec_lo, vcc_lo
+                0xBF89_FFFB, // s_cbranch_execnz loop
+                after,       // EXEC back
+                0x7E02_0208, // v_mov_b32 v1, s8
+                0x7D84_0280, // v_cmp_eq_u32 vcc_lo, 0, v1
+                0xBF87_0001, // s_cbranch_vccnz
+                0xBE83_0380, // s_mov_b32 s3, 0
+                S_ENDPGM,
+            ]
+        };
+        assert_eq!(refusal(&per_lane(0xBEFE_03C1)), Some(super::LEFT_LOOP_MASK)); // s_mov_b32 exec_lo, -1
+        // Copied after the loop, its ballot is taken where every lane is, of each lane's own
+        // bit, which the loop keeps once the lane has left (each gathers only its own exit):
+        // the console's number.
+        let copied = [
+            0xBE88_0380, // s_mov_b32 s8, 0
+            0x3608_0087, // v_and_b32 v4, 7, v0
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+            0x7D8C_0905, // v_cmp_ge_u32 vcc_lo, v5, v4
+            0x8808_6A08, // s_or_b32 s8, s8, vcc_lo
+            0x8A7E_6A7E, // s_andn2_b32 exec_lo, exec_lo, vcc_lo
+            0xBF89_FFFB, // s_cbranch_execnz loop
+            0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+            0xBE8A_0308, // s_mov_b32 s10, s8
+            0x7E02_020A, // v_mov_b32 v1, s10
+            0x7D84_0280, // v_cmp_eq_u32 vcc_lo, 0, v1
+            0xBF87_0001, // s_cbranch_vccnz
+            0xBE83_0380, // s_mov_b32 s3, 0
+            S_ENDPGM,
+        ];
+        assert_eq!(refusal(&copied), None);
+        // EXEC put back from the gathered mask is the structuriser's, not a read of it: the
+        // same loop with the mask used only that way translates.
+        let mut restore = per_lane(0x887E_087E); // s_or_b32 exec_lo, exec_lo, s8
+        restore[9] = 0x7E02_0205; // v_mov_b32 v1, v5
+        assert_eq!(refusal(&restore), None);
+        // Left on a uniform condition, every lane takes the wave's last pass: its number.
+        let uniform = [
+            0xBE88_0380, // s_mov_b32 s8, 0
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0x3608_0087, // v_and_b32 v4, 7, v0
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+            0x7D8C_0905, // v_cmp_ge_u32 vcc_lo, v5, v4
+            0x8808_6A08, // s_or_b32 s8, s8, vcc_lo
+            0x8007_8107, // s_add_u32 s7, s7, 1
+            0xBF0A_8307, // s_cmp_lt_u32 s7, 3
+            0xBF85_FFFA, // s_cbranch_scc1 loop
+            0x7E02_0208, // v_mov_b32 v1, s8
+            0x7D84_0280, // v_cmp_eq_u32 vcc_lo, 0, v1
+            0xBF87_0001, // s_cbranch_vccnz
+            0xBE83_0380, // s_mov_b32 s3, 0
+            S_ENDPGM,
+        ];
+        assert_eq!(refusal(&uniform), None);
     }
 
     #[test]
