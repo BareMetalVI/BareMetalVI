@@ -1122,6 +1122,56 @@ fn an_image_descriptors_tail_dwords_read_as_data_translate() {
     assert!(shader.is_ok(), "{:?}", shader.err());
 }
 
+/// A whole view descriptor (table dword 8) loaded into s[24:31], used by `image` (two words), and
+/// its dword 5 read as data and stored, as in `an_image_descriptors_tail_dwords_read_as_data_translate`.
+fn loaded_view_used_by(image: [u32; 2]) -> Result<super::HostShader, String> {
+    use crate::native::tests::{fspx, fspx_resource};
+    let code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the result UAV)
+        0xBE8C_0388, // s_mov_b32 s12, 8 (the descriptor's byte offset)
+        0x8006_040C, // s_add_u32 s6, s4, s12
+        0x8007_FDFF,
+        0x0000_0000, // s_add_u32 s7, scc, 0
+        0xF40C_0603,
+        0xFA00_0000, // s_load_dwordx8 s[24:31], s[6:7], 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E00_0281, // v_mov_b32 v0, 0
+        0x7E02_0282, // v_mov_b32 v1, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        image[0],
+        image[1],
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E02_021D, // v_mov_b32 v1, s29 (dword 5)
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    let resources = [
+        fspx_resource(3, 3, 0, 0, 4, 0),
+        fspx_resource(0, 3, 8, 0, 4, 0),
+    ];
+    let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+    let program = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    translate_with(&program, Options::default()).map_err(|e| format!("{e:?}"))
+}
+
+/// A cube view whose descriptor the program loads and also reads as data (#102): every one of
+/// the 97 programs a world corpus refused as "an image dimension (cube or MSAA)" sampled such a
+/// cube. Its kind is the plain path's for a cube sampled or sized (TextureCube); a cube load and
+/// MSAA stay refused there and here.
+#[test]
+fn a_cube_view_loaded_as_data_takes_the_cube_kind() {
+    // image_get_resinfo v[2:5], v0, s[24:31] dmask:0xf dim:CUBE unorm
+    let sized = loaded_view_used_by([0xF038_1F18, 0x0006_0200]);
+    assert!(sized.is_ok(), "{:?}", sized.err());
+    // image_load v[2:5], v[0:2], s[24:31] dmask:0xf dim:2D_MSAA unorm
+    let msaa = loaded_view_used_by([0xF000_1F30, 0x0006_0200]);
+    let err = msaa.expect_err("an MSAA view loaded as data stays refused");
+    assert!(err.contains("MSAA"), "{err}");
+}
+
 // `memory_tests`' descriptor-word dispatches (#545) run only on Windows (WARP), so their
 // programs live here and translate on every host too. Each scales the descriptor index of root
 // constant s0 to whole descriptors and adds it to the table at s[4:5], whose high half is the

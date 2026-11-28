@@ -7956,7 +7956,11 @@ impl<'a> Lower<'a> {
                     2 => 4,
                     4 => 6,
                     5 => 7,
-                    _ => return Err("an image dimension (cube or MSAA)"),
+                    // A cube sampled (or sized), as on the plain path: the sample's face
+                    // coordinates become a direction there (`cube_direction`). Every one of the
+                    // 97 programs a world corpus refused here was a cube sample (#102).
+                    3 if un.starts_with("image_sample") || un.starts_with("image_gather") || un == "image_get_resinfo" => 5,
+                    _ => return Err("an image dimension (cube loads or MSAA)"),
                 };
                 ((kind | u, 0x409), Some(kind))
             }
