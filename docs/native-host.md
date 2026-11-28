@@ -1774,6 +1774,70 @@ there).
   height and descriptor height - 1, the query fix alone `[16, 8, 16383]`, and both fixes
   `[16, 8, 7]`. **Not tested:** a game run; the shadow edges themselves.
 
+#### Stencil-plane views read the stencil, in green
+
+A shader-resource view of a depth-stencil texture in a stencil format (DXGI 22
+`X32_TYPELESS_G8X24_UINT`, 47 `X24_TYPELESS_G8_UINT`, the console's 120, which `pc_format`
+renames to 22) had no host format: `descriptors::format` returned `None`, `twin_plane` gave up, and
+the heap entry showed the `Depth32Float_Stencil8` texture itself, so a shader reading the stencil
+read the depth there (0.5, the cleared depth, in the test below). It is now `Format::X32Stencil8`, a
+Metal `X32_Stencil8` view of the depth texture whose swizzle puts the stencil in green, where D3D
+and the console give it (`victory-metal` `create_texture_view`). shortcut: a texture with a
+writable twin (`native/twin.rs`) still shows its own stencil plane to these views, not the twin's;
+upgrade if a title writes the stencil through unordered access and reads it back through a stencil
+view.
+
+What it changed in the prologue (28 November, Series S, windowed): the screen-probe temporal resolve
+(compute `34fb51b8a0312e82`) takes a material class from the stencil of the scene depth (bits 0-2
+and 6) and rejects its history where the class differs from the one it stored. With depth bits in
+place of the stencil, the stored class was spatially random (27% of pixels shared their right
+neighbour's class, 28% by chance alone), the accumulation counter stayed at 1 on 38% to 88% of the
+pixels, and the indirect light showed as grain over the whole picture. Same build and trace window
+(`VICTORY_TRACE_PASSES=<dir>,80,2`) before and after: pixels whose history was thrown away
+(counter 1) went from 68% and 88% to 22% and 17% on the two history textures, pixels with eight or
+more frames accumulated from 0% to about 40%, and the stored class agrees with its neighbour on 97%
+of the pixels (51% by chance); the windowed shots of the prologue lost their grain. Test:
+`stencil_view_tests::a_stencil_view_reads_the_stencil_in_green` (a synthetic GFX10 program reads
+green through views of formats 120 and 22 of a texture cleared to stencil 0x5A).
+
+#### A loop left lane by lane before a null export is no discard
+
+The GPU hang at the first world frame of the prologue came from the light-proxy draw (vertex
+`022926508d7aa8ba`, pixel `c3f65a5eb6b8cbb3`): with that pixel shader skipped
+(`VICTORY_SKIP_PIPELINES`) no command buffer failed, and with `VICTORY_SHADER_LOOP_LIMIT=64` (a
+`diagnostics` build) none failed either, but the world ran at 0.5 to 0.7 fps. So a loop was running to
+its limit. The program walks depth slices in two loops of at most 32 passes, each lane its own count:
+the lanes that are done leave EXEC with `v_cmpx` and the mask of lanes left with
+`s_andn2_b64 left, left, exec`, and `s_cbranch_scc1` goes back while some are left. The second loop
+falls through into `exp null … done vm; s_endpgm`.
+
+The structurisation took that loop end for a pixel's discard (`s_andn2 live, live, exec`, then an
+exit to a null export once no lane is live: `structure.rs`, `kill_exit` and `discard_def`). Read
+that way, the lanes done were discarded, and the exit was never taken by a lane (a discard's exit
+needs a wave with no lane live). On the host, a discarded lane runs on as a helper, so every lane went
+round the loop to `LOOP_LIMIT` (16384 passes, each with up to five atomic ORs into the light-tile
+masks), and Metal ended the command buffer. The Metal IR of the translation showed it:
+`irconverter_discard(done)` in the loop, with no branch out.
+
+A discard's exit is taken once no lane is live, while the live lanes go on forward: the console
+compiler puts its early exit in a block of its own at the end of the program, reached by
+`s_cbranch_scc0`. A branch back to the code before it while lanes are left is a loop, so a branch
+whose way on is backwards is no longer read as a discard. Tests: `structure::tests::
+a_loop_left_lane_by_lane_before_a_null_export_is_no_discard` (one discard found before), and
+`loop_exit_tests::pixels_that_leave_a_loop_through_a_null_export_write_depth` on Metal (a pixel
+program with this loop and a null export writes depth; before, every pixel was discarded and a red
+triangle drawn behind it covered the 8x8 target).
+
+Measured (28 November, Series S, windowed, 300 s, cold shader cache): with the draw on, the run that
+hung at its first world frame every time now binds the program at that frame and goes on to the end
+(frame 1910) with no GPU error, at 3.2 fps over its last 40 s, against 3.1 for a run with the program
+skipped and 2.0 for the `LOOP_LIMIT=64` run. Of 19,103 shaders of a world run, only this one's
+translation changed.
+
+What it is not, ruled out on the way: the number of passes (a NaN bound gives 0 passes on Metal, as
+on the console), the bounds of the image writes, the loop in compute or in a pixel program that
+exports colour after it (`loop_exit_tests`, both pass before and after).
+
 #### Texture formats the host lacked
 
 The title's texture formats are DXGI numbers (`resource::pc_format` only renames the console's depth views 118 to 120). The first warnings ("a title texture format the host does not represent") named ten of them; once those were mapped, the run reached more textures and named fifteen more. All of them but two now map to a Metal format of the same element size (`descriptors::format`, tested against `resource::element` in `host_formats_have_the_title_formats_element_size`):
