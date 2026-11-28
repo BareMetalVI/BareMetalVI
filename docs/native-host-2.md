@@ -578,3 +578,31 @@ compute pass's records are still gated one by one, each just before its dispatch
 pass may write a later one's record. A world frame gates about 4,700 records, nearly all of them mesh draws;
 while each had a buffer and a dispatch of its own, the gates were 13.3 ms of a frame's 25.2 ms of encoding
 under the host lock (2.8 us a record, most of it the buffer); they are 1.0 ms of 12.0 ms now.
+
+## GPU time by program, and a named program's compute root (#23, #54)
+
+Two diagnostics of the native host, off by default.
+
+`BAREMETAL_PASS_TIMING_BY_PROGRAM=1`, with `BAREMETAL_PASS_TIMING=1` (docs/native-host.md): a compute pass
+ends where the program changes (`NativeHost::execute`), so each compute key of the `pass timing` line is one
+program's consecutive dispatches and the line ranks programs. A world frame's twelve longest passes were all
+compute passes of up to 1,241 dispatches of two dozen programs, which a pass's time does not tell apart. It
+makes more passes, each ordered after the one before by the queue's fence: read the ranking and not the frame
+rate of such a run (GPU busy went from 89 to 107 ms a frame with it).
+
+`BAREMETAL_TRACE_ROOT_MEMORY=<hash>,...` (docs/native-host.md) also logs the compute root of the first 400
+direct dispatches of those programs (`compute root`, a line a parameter): constants, a table's first entry,
+and for a root view its title address, whether a pool maps it and its first eight dwords as title memory
+holds them when the dispatch is recorded (the GPU reads them later). The ray-tracing structure builder's
+programs take title addresses in root views and name no table view, so the pass trace lists nothing for them.
+
+What they found on an M5 Pro (Series S, 28 November). In the base mode no program stands out: about 1,500
+program runs a frame, the longest 6.5 ms, the first three 16 ms of 90. With `BAREMETAL_BVH_BUILDER=1` a frame
+goes from 248 to 614 ms and GPU time from 107 to 530 ms, 81 % of it in the 12 to 16 `dispatch[128,1,1]` a frame
+of one 61-instruction program, compute `c42a31951201f9a0`: a strided copy of `(dword at source + 4) * 64 + 64`
+bytes from root view 0 to root view 1, each lane looping. With a count it copies exactly and costs microseconds;
+where that dword is huge every lane runs to the loop limit (`LOOP_LIMIT`, 2^14 passes): 22 ms a dispatch in a
+test of the real container, 39 ms in the game. In the game source and destination are the same buffer, and in
+the steady state half of the dispatches find a huge dword there (a value like a finished node's child pointer
+where a count is expected). What gives the console a count there is not known; skipping the program
+(`BAREMETAL_SKIP_PIPELINES`) brings GPU time back to 114 ms a frame.
