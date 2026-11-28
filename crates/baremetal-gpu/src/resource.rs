@@ -132,6 +132,14 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// `BAREMETAL_TRACE_KIT`: a texture layout with a bank rotation (bits 12-15) or of class 2 or 3
+/// (D3D12's 64 KiB undefined and standard swizzles, used for tiled resources), which we refuse.
+pub fn kit_layout(layout: u32) {
+    if layout & 0xf000 != 0 || matches!(layout, 2 | 3) {
+        crate::kit::note("texture layout:", || format!("{layout:#x}"));
+    }
+}
+
 /// A texture's layout in console memory, as the console's layout library
 /// gives it (`baremetal-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
@@ -147,6 +155,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         TEXTURE_3D => Dimension::Tex3d,
         _ => return None,
     };
+    kit_layout(desc.layout);
     let swizzle = match desc.layout {
         0 if dimension == Dimension::Tex1d => Swizzle::LINEAR,
         0 if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
@@ -2181,7 +2190,7 @@ pub(crate) extern "system" fn create_at_address(
         creation_nodes: 1,
         visible_nodes: 1,
     };
-    hand_out_resource(
+    let hr = hand_out_resource(
         desc,
         DEFAULT,
         0,
@@ -2190,7 +2199,14 @@ pub(crate) extern "system" fn create_at_address(
         clear,
         iid,
         out,
-    )
+    );
+    // Made in layout `UNDEFINED`: its memory holds nothing yet, the GPU writes it first.
+    #[cfg(target_os = "macos")]
+    if hr == S_OK && layout == u32::MAX && desc.dimension != BUFFER && !out.is_null() && crate::native::textures::barrier_ownership() {
+        // SAFETY: handed out just now.
+        crate::native::glue::created_gpu_owned(unsafe { *out });
+    }
+    hr
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -2326,14 +2342,45 @@ extern "system" fn resource_release(this: This) -> u32 {
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
-extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    #[cfg(not(target_os = "macos"))]
+    let _ = read;
     if !out.is_null() {
+        #[cfg(target_os = "macos")]
+        if !this.is_null() && crate::native::textures::barrier_ownership() {
+            let r = resource(this);
+            const READBACK_HEAP: u32 = 3;
+            if r.desc.dimension != BUFFER && r.heap.kind != READBACK_HEAP && !read.is_null() {
+                // SAFETY: `pReadRange` is a `D3D12_RANGE { Begin: u64, End: u64 }`.
+                let [begin, end] = unsafe { read.cast::<[u64; 2]>().read_unaligned() };
+                if begin == end {
+                    crate::native::glue::texture_cpu_written(this, false);
+                }
+            }
+        }
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
     }
     S_OK
 }
-extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
+extern "system" fn unmap(this: This, _sub: u32, written: *const c_void) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = (this, written);
+    #[cfg(target_os = "macos")]
+    if !this.is_null() && crate::native::textures::barrier_ownership() {
+        let r = resource(this);
+        if r.desc.dimension != BUFFER {
+            let cpu_wrote = written.is_null() || {
+                // SAFETY: `pWrittenRange` is a `D3D12_RANGE { Begin: u64, End: u64 }`.
+                let [begin, end] = unsafe { written.cast::<[u64; 2]>().read_unaligned() };
+                end > begin
+            };
+            if cpu_wrote {
+                crate::native::glue::texture_cpu_written(this, true);
+            }
+        }
+    }
+}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -2481,12 +2528,36 @@ pub(crate) fn test_volume_at(address: u64, [width, height, depth]: [u32; 3], mip
 
 #[cfg(all(test, target_os = "macos"))]
 fn test_texture_desc_at(address: u64, desc: &ResourceDesc) -> This {
+    test_texture_desc_at_layout(address, desc, 0)
+}
+
+/// A title 2D texture made by `create_at_address` in initial barrier layout `layout`.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn test_texture_at_layout(address: u64, (width, height): (u64, u32), format: u32, flags: u32, layout: u32) -> This {
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0x100 | baremetal_formats::texture::Swizzle::LINEAR.0,
+        flags,
+    };
+    test_texture_desc_at_layout(address, &desc, layout)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn test_texture_desc_at_layout(address: u64, desc: &ResourceDesc, layout: u32) -> This {
     let mut out = std::ptr::null();
     let hr = create_at_address(
         std::ptr::null(),
         address,
         desc,
-        0,
+        layout,
         std::ptr::null(),
         &RESOURCE_IIDS[0],
         &mut out,

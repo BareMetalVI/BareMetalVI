@@ -396,6 +396,9 @@ fn half_shift(width: u32) -> u32 {
 /// parameter and byte offset.
 type EntryAddress = (usize, u32);
 
+/// A value's readers: phi results, and instructions by block and index ([`Lower::users`]).
+type Users = (Vec<Value>, Vec<(usize, usize)>);
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -468,6 +471,10 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    /// Who reads each value ([`Lower::users`]), made at its first use.
+    users: std::cell::OnceCell<Map<Value, Users>>,
+    /// Where each value an instruction writes is written (block, index), for [`Lower::def_inst`].
+    defs: std::cell::OnceCell<Map<Value, (usize, usize)>>,
     /// [`Lowered::heap`], [`Lowered::heap_writes`].
     heap: [bool; 2],
     /// src0 of the current instruction as DPP fetched it.
@@ -1363,6 +1370,8 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            users: Default::default(),
+            defs: Default::default(),
             heap: [false; 2],
             src0: None,
             console_lanes,
@@ -3100,6 +3109,27 @@ impl<'a> Lower<'a> {
         Err("a value defined after its use")
     }
 
+    /// Who reads each value of the program: the phis it is an argument of, and the instructions
+    /// (block, index) that read it.
+    fn users(&self) -> &Map<Value, Users> {
+        self.users.get_or_init(|| {
+            let mut users: Map<Value, Users> = Map::default();
+            for (b, block) in self.x.p.blocks.iter().enumerate() {
+                for ph in &block.phis {
+                    for &a in &ph.args {
+                        users.entry(a).or_default().0.push(ph.value);
+                    }
+                }
+                for (i, inst) in block.insts.iter().enumerate() {
+                    for r in &inst.reads {
+                        users.entry(r.1).or_default().1.push((b, i));
+                    }
+                }
+            }
+            users
+        })
+    }
+
     /// Whether lane `lane` of VGPR value `r` (just written by `v_writelane_b32` of an SGPR with
     /// no host value) is read only by `v_readlane_b32` that the tracer restores to an SGPR
     /// (`restored`) on every way on: through joins and lane writes of other lanes, the VGPR
@@ -3111,9 +3141,12 @@ impl<'a> Lower<'a> {
             if !seen.insert(v) {
                 continue;
             }
-            for b in &p.blocks {
-                work.extend(b.phis.iter().filter(|ph| ph.args.contains(&v)).map(|ph| ph.value));
-                for i in b.insts.iter().filter(|i| i.reads.iter().any(|r| r.1 == v)) {
+            // Through the index, not a walk of the program per value: a compute program of
+            // 170 KB spills hundreds of such SGPRs, and its translation took minutes.
+            if let Some((phis, insts)) = self.users().get(&v) {
+                work.extend(phis);
+                for &(b, i) in insts {
+                    let i = &p.blocks[b].insts[i];
                     let Fields::Valu(w) = &i.fields else { return false };
                     if w.sdwa.is_some() || w.dpp.is_some() {
                         return false;
@@ -8359,7 +8392,6 @@ impl<'a> Lower<'a> {
     /// instruction's descriptor, and passes it through no join.
     fn width_bits_or_null_test(&self, v: Value) -> bool {
         let p = self.x.p;
-        let reads = |i: &&Inst| i.reads.iter().any(|r| r.1 == v);
         let allowed = |i: &Inst| {
             // An image instruction's descriptor operand: the view, which the host binds itself.
             if matches!(i.fields, Fields::Image { .. }) {
@@ -8375,9 +8407,9 @@ impl<'a> Lower<'a> {
                 _ => false,
             }
         };
-        p.blocks.iter().all(|b| {
-            b.phis.iter().all(|phi| !phi.args.contains(&v)) && b.insts.iter().filter(reads).all(allowed)
-        }) && p.blocks.iter().flat_map(|b| &b.insts).filter(reads).any(|i| i.name().starts_with("s_cmp_"))
+        let Some((phis, insts)) = self.users().get(&v) else { return false };
+        let mut insts = insts.iter().map(|&(b, i)| &p.blocks[b].insts[i]);
+        phis.is_empty() && insts.clone().all(allowed) && insts.any(|i| i.name().starts_with("s_cmp_"))
     }
 
     /// A descriptor load from a table or heap whose dwords the program only
@@ -17003,11 +17035,19 @@ impl<'a> Lower<'a> {
     /// The instruction writing `v`.
     fn def_inst(&self, v: Value) -> Option<&'a Inst> {
         let b = *self.def_block.get(&v)?;
-        let p = self.x.p;
-        p.blocks[b]
-            .insts
-            .iter()
-            .find(|i| i.writes.iter().any(|w| w.1 == v))
+        // Through an index: a block of thousands of instructions was walked for every value.
+        let defs = self.defs.get_or_init(|| {
+            let mut defs: Map<Value, (usize, usize)> = Map::default();
+            for (b, block) in self.x.p.blocks.iter().enumerate() {
+                for (i, inst) in block.insts.iter().enumerate() {
+                    for w in &inst.writes {
+                        defs.entry(w.1).or_insert((b, i));
+                    }
+                }
+            }
+            defs
+        });
+        defs.get(&v).filter(|d| d.0 == b).map(|&(b, i)| &self.x.p.blocks[b].insts[i])
     }
 
     /// The constant `v` holds, `env` giving phi values: moves of constants.

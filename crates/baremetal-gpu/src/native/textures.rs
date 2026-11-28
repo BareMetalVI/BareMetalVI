@@ -61,11 +61,15 @@ pub(super) mod switch {
     /// `BAREMETAL_REMIRROR=1`: a texture made again is shown again by every entry that showed it
     /// ([`super::Title::realize`]).
     pub const REMIRROR: u32 = 8;
-    const NAMES: [(&str, u32); 4] = [
+    /// `BAREMETAL_BARRIER_OWNERSHIP=1`: enhanced texture barriers from `UNDEFINED` or with
+    /// `DISCARD` mark the texture GPU-owned so `Watch` and `unloaded` do not upload stale title memory.
+    pub const BARRIER_OWNERSHIP: u32 = 16;
+    const NAMES: [(&str, u32); 5] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
+        ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
     ];
 
     #[cfg(test)]
@@ -785,6 +789,79 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn barrier_ownership() -> bool {
+    switch::on(switch::BARRIER_OWNERSHIP)
+}
+
+fn trace_watch() -> bool {
+    env_set!("BAREMETAL_TRACE_WATCH")
+}
+
+#[derive(Default)]
+struct WatchTraceStats {
+    f26_853x480_watch_dirty: u64,
+    f26_853x480_unloaded: u64,
+    total_uploads: u64,
+    by_kind: HashMap<(u32, u32, u32, bool, bool, &'static str), u64>,
+    last_log: Option<std::time::Instant>,
+}
+
+static WATCH_TRACE: std::sync::Mutex<Option<WatchTraceStats>> = std::sync::Mutex::new(None);
+
+fn record_watch_upload(key: usize, info: &TextureInfo, uploads: u64, blank: bool, reason: &'static str) {
+    let mut guard = WATCH_TRACE.lock().unwrap_or_else(|e| e.into_inner());
+    let stats = guard.get_or_insert_with(WatchTraceStats::default);
+    stats.total_uploads += 1;
+    let rt = info.render_target();
+    let uav = info.flags & UNORDERED_ACCESS != 0;
+    *stats.by_kind.entry((info.format, info.width, info.height, rt, uav, reason)).or_insert(0) += 1;
+    if info.dimension == Dimension::Tex2d && info.format == 26 && info.width == 853 && info.height == 480 {
+        if reason == "watch-dirty" {
+            stats.f26_853x480_watch_dirty += 1;
+            tracing::info!(
+                "watch-trace: f26 853x480 watch-dirty key={key:#x} va={:#x} rt={rt} uav={uav} uploads={uploads} blank={blank} count={}",
+                info.memory as usize,
+                stats.f26_853x480_watch_dirty
+            );
+        } else {
+            stats.f26_853x480_unloaded += 1;
+        }
+    }
+    if stats.last_log.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+        log_watch_summary(stats);
+    }
+}
+
+fn log_watch_summary(stats: &mut WatchTraceStats) {
+    stats.last_log = Some(std::time::Instant::now());
+    let mut top: Vec<_> = stats.by_kind.iter().map(|(&k, &v)| (k, v)).collect();
+    top.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+    let kinds: Vec<String> = top
+        .iter()
+        .take(16)
+        .map(|&((fmt, w, h, rt, uav, reason), count)| format!("f{fmt}:{w}x{h}:rt={rt}:uav={uav}:{reason}={count}"))
+        .collect();
+    tracing::info!(
+        "watch-trace: summary f26_853x480_watch_dirty={} f26_853x480_unloaded={} total_uploads={} top_kinds={kinds:?}",
+        stats.f26_853x480_watch_dirty,
+        stats.f26_853x480_unloaded,
+        stats.total_uploads
+    );
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn maybe_log_watch_trace(force: bool) {
+    if !trace_watch() {
+        return;
+    }
+    let mut guard = WATCH_TRACE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(stats) = guard.as_mut() else { return };
+    if force || stats.last_log.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+        log_watch_summary(stats);
+    }
+}
+
 /// Textures whose memory the scanner thread watches, and those it found changed.
 ///
 /// Hashing every sampled texture's memory on every submission (150 ms at 170 MiB, under the
@@ -972,6 +1049,9 @@ pub struct Tracked<B: ResourceBackend> {
     /// The GPU wrote it (a copy, draw, clear or dispatch): its host texture holds what title
     /// memory does not, and is never filled from that memory again.
     gpu_written: bool,
+    /// Marked GPU-owned by an enhanced barrier (`UNDEFINED` or `DISCARD`): never uploaded from
+    /// title memory (including `unloaded` on `rt=false` with `uploads == 0`) unless CPU writes it.
+    barrier_owned: bool,
     /// The submission ([`Budget::serial`]) it was last named or shown at: the texture budget gives
     /// up the least recently used first.
     used: u64,
@@ -979,9 +1059,10 @@ pub struct Tracked<B: ResourceBackend> {
 
 impl<B: ResourceBackend> Tracked<B> {
     /// Whether the host texture is no longer filled from title memory: the GPU wrote it
-    /// ([`Title::gpu_written`]). One never uploaded and not a render target takes its first upload.
+    /// ([`Title::gpu_written`]) or an enhanced barrier took ownership (`barrier_owned`).
+    /// Otherwise one never uploaded and not a render target takes its first upload.
     fn kept_from_memory(&self) -> bool {
-        self.gpu_written && (self.uploads > 0 || self.info.render_target())
+        self.barrier_owned || (self.gpu_written && (self.uploads > 0 || self.info.render_target()))
     }
 }
 
@@ -1478,6 +1559,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// first names it (most of a title's textures are never used), and filled from title memory
     /// when work next goes to the GPU.
     pub fn texture_created(&mut self, key: usize, info: TextureInfo) {
+        self.barrier_owned.remove(&key);
         // An object made at memory a placed view already names ([`Self::alias_placed_late`]).
         let placed = (!is_placed_key(key) && info.format == 42)
             .then(|| self.placed.get(&(info.memory as u64)).map(|&(k, _)| k))
@@ -1515,7 +1597,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.host.is_evicted(key) {
             BUDGET_TRACE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if let Some(owner) = self.identical_copy(&info) {
+        let owned = switch::on(switch::BARRIER_OWNERSHIP) && self.barrier_owned.contains(&key);
+        if !owned
+            && let Some(owner) = self.identical_copy(&info)
+        {
             let tex = self.textures[&owner].texture.clone();
             self.host.register_texture(key, &tex);
             self.host.register_depth(key, &tex, &desc);
@@ -1552,7 +1637,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Depth-stencil textures are GPU-written depth targets whose CPU tile layout (e.g.
         // 4-byte or 2-byte plane 0) does not match Metal's combined depth-stencil texel layout,
         // so watching or uploading CPU memory cannot produce valid replaceRegion transfers.
-        if !desc.format.is_depth() {
+        if !desc.format.is_depth() && !owned {
             start_scanner();
             if info.render_target() {
                 // Render targets are not read at first submission (`unloaded`), so the scanner
@@ -1602,7 +1687,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 blank: false,
                 #[cfg(target_os = "macos")]
                 target_views: Vec::new(),
-                gpu_written: false,
+                gpu_written: owned,
+                barrier_owned: owned,
                 used: self.budget.serial,
             },
         );
@@ -1751,6 +1837,91 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if first {
             // A placed view at its memory with a copy of its own shows this texture from now on.
             self.share_late(key);
+        }
+    }
+
+    /// Marks `key` GPU-owned because an enhanced barrier transitioned it from `UNDEFINED` or
+    /// with `DISCARD` (`BAREMETAL_BARRIER_OWNERSHIP=1`). Even an `rt=false` texture with
+    /// `uploads == 0` stays out of `unloaded` and `Watch` unless the CPU writes it later.
+    pub fn gpu_owned_by_barrier(&mut self, key: usize) {
+        self.barrier_owned.insert(key);
+        self.barrier_mapped.remove(&key);
+        let target = self.sharing_object(self.owner_of(key)).unwrap_or_else(|| self.owner_of(key));
+        self.barrier_mapped.remove(&target);
+        self.unloaded.remove(&key);
+        self.unloaded.remove(&target);
+        let mut first = false;
+        if let Some(t) = self.textures.get_mut(&target) {
+            first = !t.gpu_written;
+            t.gpu_written = true;
+            t.barrier_owned = true;
+            (t.hot_until, t.blank) = (0, false);
+            watch(|w| w.released(target));
+        }
+        if first {
+            self.share_late(target);
+        }
+    }
+
+    /// Re-enables title-memory watching after a CPU `Map` (pre-write, `unmapped == false`) or
+    /// `Unmap` (post-write, `unmapped == true`) on a barrier-owned texture.
+    pub fn cpu_wrote_texture(&mut self, key: usize, unmapped: bool) {
+        self.barrier_owned.remove(&key);
+        let target = self.sharing_object(self.owner_of(key)).unwrap_or_else(|| self.owner_of(key));
+        self.barrier_owned.remove(&target);
+        let mapped_barrier = if unmapped {
+            self.barrier_mapped.remove(&target)
+        } else {
+            false
+        };
+        let Some(t) = self.textures.get_mut(&target) else { return };
+        if !t.barrier_owned && !mapped_barrier {
+            return;
+        }
+        t.barrier_owned = false;
+        if unmapped {
+            t.gpu_written = false;
+            (t.last, t.probe) = (None, None);
+            if t.info.desc().is_none_or(|d| d.format.is_depth()) {
+                return;
+            }
+            if !t.info.render_target() {
+                self.unloaded.insert(target);
+                watch(|w| w.released(target));
+            } else {
+                let pools = self.host.memory();
+                let entry = (t.info.memory as usize, t.info.size, true, t.serial);
+                start_scanner();
+                watch(|w| {
+                    w.released(target);
+                    w.entries.insert(target, entry);
+                    w.pools.insert(target, pools);
+                    w.dirty.insert(target);
+                });
+            }
+            return;
+        }
+        self.barrier_mapped.insert(target);
+        if !t.info.render_target() {
+            self.follow_memory(target);
+        } else if !t.info.desc().is_none_or(|d| d.format.is_depth()) {
+            let pools = self.host.memory();
+            let mut tiled = vec![0u8; t.info.size];
+            t.partial = read_into(Some(&pools), t.info.memory as usize, &mut tiled, t.partial);
+            let hash = crate::native::content_hash::hash(&tiled);
+            (t.gpu_written, t.last, t.probe) = (false, Some(hash), None);
+            let entry = (t.info.memory as usize, t.info.size, true, t.serial);
+            let partial = t.partial;
+            start_scanner();
+            watch(|w| {
+                w.released(target);
+                w.entries.insert(target, entry);
+                w.pools.insert(target, pools);
+                w.seen.insert(target, hash);
+                if partial {
+                    w.partial.insert(target);
+                }
+            });
         }
     }
 
@@ -1984,6 +2155,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     pub fn texture_released(&mut self, key: usize) {
+        self.barrier_owned.remove(&key);
+        self.barrier_mapped.remove(&key);
         let share = switch::on(switch::SHARE);
         let was_sharer = self.copies_of.remove(&key).map(|(owner, _)| owner);
         self.covered.remove(&key);
@@ -2683,6 +2856,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let Title {
             host,
             textures,
+            barrier_mapped,
             sync_serial,
             hot_keys,
             blank_keys,
@@ -2751,7 +2925,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if super::pass_on() && (t.info.render_target() || t.info.flags & UNORDERED_ACCESS != 0) {
                 eprintln!("PASSUPLOAD key={key:#x} fmt={} {}x{} at={:#x} rt={} uav={} uploads={} blank={} unreadable={}", t.info.format, t.info.width, t.info.height, t.info.memory as usize, t.info.render_target(), t.info.flags & UNORDERED_ACCESS != 0, t.uploads, r.blank, r.unreadable);
             }
+            if trace_watch() {
+                let reason = if !t.info.render_target() && t.uploads == 0 {
+                    "unloaded"
+                } else {
+                    "watch-dirty"
+                };
+                record_watch_upload(key, &t.info, t.uploads, r.blank, reason);
+            }
             upload_levels(&host.backend, &t.texture, &levels);
+            barrier_mapped.remove(&key);
             t.last = Some(r.hash);
             match detiled {
                 Ok(()) => {
@@ -4352,6 +4535,7 @@ mod tests {
             blank: false,
             target_views: Vec::new(),
             gpu_written: false,
+            barrier_owned: false,
         };
 
         // 1. Explicit trace removing entries after wraparound (`cursor = 4` on 6 entries `[0..6]`,
@@ -4505,6 +4689,7 @@ mod tests {
                         blank: false,
                         target_views: Vec::new(),
                         gpu_written: false,
+                        barrier_owned: false,
                     },
                 )
             })
@@ -4617,7 +4802,7 @@ mod offlock_probe_tests {
             unchanged_whole: 0, skipped: 0, partial: false, blank: false,
             #[cfg(target_os = "macos")]
             target_views: Vec::new(),
-            gpu_written: false, used: 0,
+            gpu_written: false, barrier_owned: false, used: 0,
         }
     }
 
@@ -4695,5 +4880,97 @@ mod offlock_probe_tests {
         assert!(t.blank_keys.is_empty());
         assert!(t.hot_cursor < t.hot_keys.len());
         assert_eq!(t.blank_cursor, 0);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod barrier_ownership_tests {
+    use super::*;
+    use crate::native::host::mirror_tests::Recording;
+    use baremetal_formats::texture::{Desc, Swizzle};
+
+    #[test]
+    fn barrier_ownership_stops_unloaded_and_watch_uploads_until_cpu_write() {
+        let _guard = switch::force(switch::BARRIER_OWNERSHIP);
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 4,
+            height: 4,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        let mut mem_rt = vec![0x11u8; size];
+        let mut mem_uav = vec![0x22u8; size];
+        let mut mem_late = vec![0x33u8; size];
+        let make_info = |ptr: *const u8, flags: u32| TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 26,
+            width: 4,
+            height: 4,
+            depth_or_layers: 1,
+            flags,
+            layout: layout.clone(),
+            memory: ptr,
+            size,
+        };
+
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.texture_created(1, make_info(mem_rt.as_ptr(), RENDER_TARGET | UNORDERED_ACCESS));
+        t.texture_created(2, make_info(mem_uav.as_ptr(), UNORDERED_ACCESS));
+        t.texture_created(3, make_info(mem_late.as_ptr(), UNORDERED_ACCESS));
+
+        assert!(t.realize(1));
+        assert!(t.realize(2));
+        t.gpu_owned_by_barrier(1);
+        t.gpu_owned_by_barrier(2);
+        t.gpu_owned_by_barrier(3);
+        assert!(t.realize(3));
+
+        mem_rt.fill(0xaa);
+        mem_uav.fill(0xbb);
+        mem_late.fill(0xcc);
+        t.sync_dirty_without_probe_deadline();
+
+        for key in [1, 2, 3] {
+            assert_eq!(t.uploads_of(key), 0, "texture {key} should not upload once barrier-owned");
+            assert!(t.jobs(vec![key]).is_empty(), "texture {key} should have no sync jobs");
+        }
+
+        // A CPU write restores watching and uploads subsequent changes.
+        t.cpu_wrote_texture(2, false);
+        let before = t.uploads_of(2);
+        mem_uav.fill(0xdd);
+        let jobs = t.jobs(vec![2]);
+        assert_eq!(jobs.len(), 1);
+        t.sync(jobs);
+        assert_eq!(t.uploads_of(2), before + 1);
+
+        // Post-write `Unmap` (`unmapped = true`) uploads without a prior pre-write `Map`.
+        mem_late.fill(0xee);
+        t.cpu_wrote_texture(3, true);
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(3), 1, "Unmap-only CPU write must upload");
+
+        // A barrier-owned texture sharing memory/shape with an existing non-RT texture skips
+        // `identical_copy` so it is not aliased to the memory-watched owner.
+        t.texture_created(4, make_info(mem_rt.as_ptr(), UNORDERED_ACCESS));
+        assert!(t.realize(4));
+        mem_rt.fill(0xf1);
+        t.texture_created(5, make_info(mem_rt.as_ptr(), UNORDERED_ACCESS));
+        t.gpu_owned_by_barrier(5);
+        assert!(t.realize(5));
+        mem_rt.fill(0xf2);
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(
+            t.uploads_of(5),
+            0,
+            "pre-realize barrier-owned texture must not share identical_copy"
+        );
     }
 }

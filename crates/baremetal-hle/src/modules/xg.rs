@@ -143,6 +143,7 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
         TEXTURE_3D => Dimension::Tex3d,
         _ => return None,
     };
+    baremetal_gpu::resource::kit_layout(desc.layout);
     let swizzle = match desc.layout {
         0 => suggested(desc),
         ROW_MAJOR => Swizzle::LINEAR,
