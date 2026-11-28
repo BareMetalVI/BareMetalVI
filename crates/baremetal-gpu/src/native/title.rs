@@ -323,7 +323,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn new(backend: B, memory: Arc<PoolTable>) -> Self {
         let host = NativeHost::with_memory(backend, memory);
-        host.collect_written(std::env::var("BAREMETAL_TEXTURE_BACK").as_deref() == Ok("1"));
+        host.collect_written(super::cpu_kind::back() != super::cpu_kind::Back::Off);
         Title {
             host,
             pipelines: HashMap::new(),

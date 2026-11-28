@@ -1379,6 +1379,8 @@ fn a_table_running_into_an_unreadable_page_is_noted_without_a_fault() {
     t.host.memory().pool_created(&info);
     t.host.memory().mapped(mem.alias as usize, mem.len, &info, 0);
     let pool = Pool { mem };
+    // Memory the title asked to be CPU-cached: what the copy-back copies by default (#22).
+    crate::native::cpu_kind::record(pool.va(0), pool.mem.len as u64, crate::native::cpu_kind::Kind::Cached);
     t.set_texture_back(true);
     let res = crate::resource::test_texture_at(pool.va(0), (u64::from(W), W), 1, 28, Swizzle::LINEAR.0, 4);
     let info = crate::resource::texture_info(res).unwrap();
@@ -1444,6 +1446,8 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
     t.host.memory().pool_created(&info);
     t.host.memory().mapped(mem.alias as usize, mem.len, &info, 0);
     let pool = Pool { mem };
+    // Memory the title asked to be CPU-cached: what the copy-back copies by default (#22).
+    crate::native::cpu_kind::record(pool.va(0), pool.mem.len as u64, crate::native::cpu_kind::Kind::Cached);
     t.set_texture_back(true);
     for (n, swizzle) in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_D_X].into_iter().enumerate() {
         // Flags 4: unordered access. DXGI 28: RGBA8.
