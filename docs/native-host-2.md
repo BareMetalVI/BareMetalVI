@@ -628,3 +628,32 @@ so the rebuilt handle (generation + 1) is never found. Since the hang watchdog i
   `thread_get_state`. `run-summary.sh` names the first spinner under "how it ended", and
   `--compare` has a "spinning threads" row. Tests: `native::dump::tests::a_spinner_is_reported_once_per_stay_in_its_site`,
   `a_thread_spinning_in_a_site_is_found_and_a_waiting_one_is_not`.
+- **The pool probe** (with `BAREMETAL_TRACE_SPIN`): for a spinner, its registers and top 256
+  stack words are searched for a handle and a pool descriptor that agree, read from runs (#9) and
+  not documented anywhere: the handle's slot in bits 0 to 16, pool id in 17 to 21, generation from
+  22; the descriptor's slots at +0, slot stride at +8, and a pointer to 32-bit generation words at
+  +0x28, one a slot, whose generation is from bit 17 and whose low 17 bits are all set for a live
+  slot and a free-list link for a freed one. The probe logs `spin: thread <id> pool probe: handle
+  ... the slot's generation word ... descriptor ... object ...`, and the image offsets of qwords that
+  hold the descriptor's address or the generation words' address (what `BAREMETAL_WATCH_POOL`
+  takes). Numbers and addresses only. Test: `native::dump::tests::the_probe_pairs_a_handle_with_the_descriptor_whose_generation_word_agrees`.
+- **`BAREMETAL_WATCH_POOL=<d|p|g><hex rva>[,<hex bytes>]`** (off by default; on macOS): an exact
+  write watch on a pool's generation words (`native::pool_watch`). `d<rva>`: a descriptor at
+  image+rva; `p<rva>`: an image qword pointing at a descriptor; `g<rva>`: an image qword pointing at
+  the generation words; bytes default 0x20000. Every half second the address is read again and the
+  watch moved if it changed (`BAREMETAL_WATCH_POOL: watching <start>..<end>`). The pages are kept
+  read-only. A write to them faults; the signal handler (`seh::signal::on_signal`, before
+  anything else) records the writer's registers, 448 words from its stack pointer and the 32-bit
+  word before the store, opens the page and sets the trap flag; after the store the single-step trap
+  reads the new value, closes the page and puts the trap flag back as it was. So every store into the
+  range is seen, but for those another thread makes in the one instruction the page is open. Rosetta
+  delivers trap-flag traps (checked on an M5 Max, macOS 26.5), but sometimes before the faulting
+  store has run again; such a trap is told by `rip` still being at the store and waited past
+  (counted as early traps). A reader thread unwinds each write over its copied stack and keeps the
+  last six writes of each word. With `BAREMETAL_TRACE_SPIN` on, a spinner's probed generation word
+  gets its history logged: `pool watch:   <s> s before: thread port <port> wrote <old> -> <new>
+  (generation a -> b, live | free, link ...) from image+ [...]`. Cost: a fault and a trap per store
+  to those pages (other data on them too); a masked store into them would hang Rosetta
+  (`docs/macos.md`, EmulateForward), so a new kind of hang in a watched run is the watch's. Tests:
+  `native::pool_watch::tests` (stores from two threads on a page of the test's, before and after
+  values, the page closed after each, the spec's three forms).
