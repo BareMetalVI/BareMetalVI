@@ -1,4 +1,4 @@
-//! The window of the native macOS host: an `NSWindow` (1920x1080 content, "VIctory") whose view
+//! The window of the native macOS host: an `NSWindow` (1920x1080 content, "baremetal") whose view
 //! is the `CAMetalLayer` the GPU presents into, driven by an AppKit event loop on the process
 //! main thread while the title runs on its own threads. Closing the window ends the process.
 //!
@@ -78,7 +78,7 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
         let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
         let quit: Retained<AnyObject> = msg_send![
             msg_send![class!(NSMenuItem), alloc],
-            initWithTitle: &*NSString::from_str("Quit VIctory"),
+            initWithTitle: &*NSString::from_str("Quit baremetal"),
             action: objc2::sel!(terminate:),
             keyEquivalent: &*NSString::from_str("q")
         ];
@@ -98,7 +98,7 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
             backing: 2usize,
             defer: Bool::NO
         ];
-        let _: () = msg_send![&*window, setTitle: &*NSString::from_str("VIctory")];
+        let _: () = msg_send![&*window, setTitle: &*NSString::from_str("baremetal")];
         // The view hosts our layer: set the layer first, then ask for layers.
         let view: *mut AnyObject = msg_send![&*window, contentView];
         let layer = layer.cast::<AnyObject>();
@@ -399,9 +399,42 @@ unsafe fn poll_controller() {
     }
 }
 
+/// The window title's frame rate and frame times, refreshed twice a second.
+#[derive(Default)]
+struct TitleStats {
+    since: Option<(std::time::Instant, u64)>,
+}
+
+impl TitleStats {
+    fn update(&mut self) -> Option<String> {
+        let now = std::time::Instant::now();
+        let (frames, worst_ms) = victory_gpu::native::frame_stats();
+        let Some((then, before)) = self.since else {
+            self.since = Some((now, frames));
+            return None;
+        };
+        let secs = now.duration_since(then).as_secs_f64();
+        if secs < 0.5 {
+            return None;
+        }
+        self.since = Some((now, frames));
+        Some(title_text(frames - before, secs, worst_ms))
+    }
+}
+
+/// "baremetal  |  2.9 fps  |  345 ms avg  |  610 ms worst" (no times before the first frame).
+fn title_text(frames: u64, secs: f64, worst_ms: f64) -> String {
+    if frames == 0 {
+        return "baremetal  |  0 fps".into();
+    }
+    let fps = frames as f64 / secs;
+    format!("baremetal  |  {fps:.1} fps  |  {:.1} ms avg  |  {worst_ms:.1} ms worst", 1000.0 / fps)
+}
+
 /// Runs the loop until `finished`, or the window is gone.
 unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
+    let mut stats = TitleStats::default();
     loop {
         let go_on = autoreleasepool(|_| {
             // SAFETY: AppKit calls on the main thread.
@@ -433,6 +466,9 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                 // NSWindowOcclusionStateVisible (1 << 1): some of the window can be seen.
                 let occlusion: usize = msg_send![window, occlusionState];
                 victory_gpu::set_window_hidden(minimized.as_bool() || occlusion & 2 == 0);
+                if let Some(title) = stats.update() {
+                    let _: () = msg_send![window, setTitle: &*NSString::from_str(&title)];
+                }
                 (shown.as_bool() || minimized.as_bool()) && !finished()
             }
         });
@@ -455,6 +491,12 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn title_shows_fps_and_frame_times() {
+        assert_eq!(super::title_text(30, 1.0, 50.0), "baremetal  |  30.0 fps  |  33.3 ms avg  |  50.0 ms worst");
+        assert_eq!(super::title_text(0, 0.5, 0.0), "baremetal  |  0 fps");
+    }
+
     use super::*;
 
     #[test]

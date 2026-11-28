@@ -964,6 +964,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         trace_present(resource, planes);
     }
     PRESENTS.fetch_add(1, Ordering::Relaxed);
+    note_present_gap();
     pass_present(resource);
     let shown = with_title(|t| {
         let _ = t.ensure_queue(queue as usize);
@@ -979,6 +980,26 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     drop(present);
     frame_time::report();
+}
+
+/// Nanoseconds since the first present, at the last present.
+static LAST_PRESENT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The longest gap between two presents since [`frame_stats`] last read it.
+static WORST_GAP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_present_gap() {
+    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+    let now = ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64;
+    let last = LAST_PRESENT_NS.swap(now, Ordering::Relaxed);
+    if last != 0 {
+        WORST_GAP_NS.fetch_max(now - last, Ordering::Relaxed);
+    }
+}
+
+/// For the window title: frames the title has presented so far, and the longest frame time
+/// (ms) since the last call. Lock-free, so the main thread never waits on the GPU thread.
+pub fn frame_stats() -> (u64, f64) {
+    (PRESENTS.load(Ordering::Relaxed), WORST_GAP_NS.swap(0, Ordering::Relaxed) as f64 / 1e6)
 }
 
 /// Frames presented to the layer so far.
