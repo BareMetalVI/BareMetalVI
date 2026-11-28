@@ -63,10 +63,10 @@ enum Quick {
     /// A kind only the general path writes (images, samplers, null and typed buffer views).
     General,
     /// No view, or one that decodes to nothing now: the entry keeps what it shows.
-    Nothing { kind: Nothing, words: Option<([u32; 4], u32)> },
+    Nothing { kind: Nothing, words: Option<([u32; 8], u32)> },
     /// A plain buffer view (constant buffer or raw / structured view that needs no typed view):
     /// its title range, the resource its stamp follows, and its address and stride words.
-    Buffer { addr: u64, size: u32, key: Option<usize>, constant: bool, words: Option<([u32; 4], u32)> },
+    Buffer { addr: u64, size: u32, key: Option<usize>, constant: bool, words: Option<([u32; 8], u32)> },
 }
 
 /// Why a record decodes to nothing (the kinds of `miss_unknown` before the third pass).
@@ -2152,14 +2152,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> Quick {
         let view = match view {
             Ok(view) => view,
-            Err(e) => return Quick::Nothing { kind: Nothing::of(e), words: Some(([0; 4], 0)) },
+            Err(e) => return Quick::Nothing { kind: Nothing::of(e), words: Some(([0; 8], 0)) },
         };
         match decode(view, resources) {
             // Its address words may be a texture's, read from the title's object: left to
             // `mirror_quick`, outside the lock.
             None => Quick::Nothing { kind: Nothing::undecoded(view, resources), words: None },
             Some(Decoded::Buffer { addr, size }) if addr != 0 && typed_buffer(view, resources).is_none() => {
-                let words = Some(([addr as u32, (addr >> 32) as u32 & 0xFFFF, 0, 0], super::descriptors::stride_word(view, resources)));
+                let words = Some((super::descriptors::buffer_words(view, resources).map_or([0; 8], |w| [w[0], w[1], w[2], w[3], 0, 0, 0, 0]), super::descriptors::stride_word(view, resources)));
                 use crate::descriptor::View;
                 // As `stamp_of`: a view of a buffer object follows that object's version.
                 let key = match view {
@@ -2179,14 +2179,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// a record with a cached snapshot).
     fn mirror_quick(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], quick: Quick, memory: u64, epoch: u64) -> Option<Result<bool, String>> {
         // The heap's address and stride tables, if made, as the general path writes them.
-        let tables = |words: Option<([u32; 4], u32)>| {
+        let tables = |words: Option<([u32; 8], u32)>| {
             let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
             if addresses.is_none() && strides.is_none() { return; }
             let (address, stride) = words.unwrap_or_else(|| {
                 let view = crate::descriptor::view_record(record);
                 (self.address_words(view.as_ref()), self.stride_word(view.as_ref()))
             });
-            if let Some(pages) = &*addresses { pages.write_at(4 * index, &address); }
+            if let Some(pages) = &*addresses { pages.write_at(8 * index, &address); }
             // No texture view takes this path: no minimum LOD clamp.
             if let Some(pages) = &*strides { Self::write_stride_words(pages, index, stride, 0); }
         };

@@ -70,7 +70,7 @@ pub(super) struct CachedMirror<E> {
     stride: u32,
     /// The view-stride table's minimum LOD clamp word (`descriptors::min_lod_word`).
     min_lod: u32,
-    address: [u32; 4],
+    address: [u32; 8],
 }
 
 impl<E> CachedMirror<E> {

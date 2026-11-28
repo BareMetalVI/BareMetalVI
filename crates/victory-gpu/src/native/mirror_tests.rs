@@ -1168,7 +1168,11 @@ fn view_addresses_never_dereference_native_resource_keys() {
     (srv[0], srv[1], srv[5]) = (28, 4, 1);
     let mut placed = [0u32; 16];
     placed[..10].copy_from_slice(&srv);
-    let image_words = [0, 0xC000_0000, 0x0007_C00F, 0x9000_0FAC];
+    // #545's entry of a 64 x 32 texture at title address `at`, one level.
+    let image = |at: u64, unordered: bool| {
+        [at as u32, ((at >> 32) as u32 & 0x7FFF) << 1 | 1 | 3 << 30, 0x0007_C00F, 0x9000_0FAC, 0, u32::from(unordered) | 4 << 20, 0, 0]
+    };
+    let image_words = image(0, false);
     let pso = Rc::new(ComputePso {
         pso: (), threads: [1; 3],
         binding: Some(Binding { view_addresses: true, ..Binding::default() }),
@@ -1189,22 +1193,23 @@ fn view_addresses_never_dereference_native_resource_keys() {
                 let prepared = h.prep(&list.cmds[0], &mut Vec::new()).unwrap();
                 let table = heap.addresses.borrow().as_ref().unwrap().clone();
                 assert_eq!(prepared.root.0, (table.ptr() as u64).to_le_bytes());
-                // SAFETY: the CPU backend owns four initialized dwords; no GPU work is run.
-                let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 4).to_vec() };
-                assert_eq!(words(), [0; 4], "an opaque key has no Resource description");
+                // SAFETY: the CPU backend owns eight initialized dwords; no GPU work is run.
+                let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 8).to_vec() };
+                assert_eq!(words(), [0; 8], "an opaque key has no Resource description");
                 crate::descriptor::record(start, View::Placed(false, resource, placed));
                 let _ = h.mirror(start); // No native texture registered for this placed record.
                 assert_eq!(words(), image_words, "placed records supply their own description");
                 crate::descriptor::record(start, view);
                 let _ = h.mirror(start);
-                assert_eq!(words(), [0; 4], "mirrored writes use the same guard");
+                assert_eq!(words(), [0; 8], "mirrored writes use the same guard");
             }
         }
         h.forget_resource(key);
-        assert_eq!(h.address_words(Some(&View::Shader(key, None))), [0; 4], "stale record");
+        assert_eq!(h.address_words(Some(&View::Shader(key, None))), [0; 8], "stale record");
         h.register_buffer(key, 0x23_3450_0000, 256);
         for view in [View::Shader(key, None), View::Unordered(key, 0, None)] {
-            assert_eq!(h.address_words(Some(&view)), [0x3450_0000, 0x23, 0, 0]);
+            // A raw view's size in bytes and dword 3 (`descriptors::buffer_words`).
+            assert_eq!(h.address_words(Some(&view)), [0x3450_0000, 0x23, 256, 0x3101_6FAC, 0, 0, 0, 0]);
         }
         h.forget_resource(key);
         crate::descriptor::forget(key);
@@ -1213,9 +1218,9 @@ fn view_addresses_never_dereference_native_resource_keys() {
     let pixels = [0u32; 64 * 32];
     let object = crate::resource::test_texture_at(pixels.as_ptr() as u64, (64, 32), 1, 28, 0, 0);
     assert!(crate::resource::is_resource(object));
-    for view in [View::Shader(object as usize, Some(srv)), View::Unordered(object as usize, 0, None)] {
-        assert_eq!(h.address_words(Some(&view)), image_words);
-    }
+    let at = pixels.as_ptr() as u64;
+    assert_eq!(h.address_words(Some(&View::Shader(object as usize, Some(srv)))), image(at, false));
+    assert_eq!(h.address_words(Some(&View::Unordered(object as usize, 0, None))), image(at, true));
     let release: extern "system" fn(crate::object::This) -> u32 = crate::object::slot(object, 0x10);
     assert_eq!(release(object), 0);
 }
