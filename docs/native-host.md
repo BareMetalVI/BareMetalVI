@@ -1641,12 +1641,12 @@ Texture uploads, the background scanner and submit-time probes first try one Mac
 
 `upload_texture` and `read_texture` compute what the mip needs from the texture's format (blocks wide times bytes per block, rows, slice pitch) and skip the Metal call, with a warning naming the format, region, pitches and buffer length (and a backtrace the first time), when the row pitch, slice pitch or buffer is too small. Metal's `AGX: Texture read/write assertion failed: bytes_per_row >= used_bytes_per_row` was seen 0.6-2 s before a burst of title-heap corruption, so a short pitch is suspected to let the driver run past the buffer; the check keeps that out of host memory (hypothesis, not yet proven).
 
-#### Rectangle-list corners and the Brightness logo (open)
+#### Rectangle-list corners and the Brightness logo (resolved, #16)
 
 * The right-angle corner is no longer assumed to be v1: the first two-channel-or-wider float fetch (the position) picks it as the corner opposite the longest side, and the strip is p, r, p + q - r, q (r the right angle). With the title's data (top-left, bottom-left, bottom-right) this is the old rule. A value two corners share is copied to the fourth exactly, not through float arithmetic (packed or NaN bits survive).
 * At this point, described rectangle-list draws still lacked their fourth corner. They now replay the vertex program and complete its outputs; see "Described pipeline rectangle-list draws complete their outputs" below.
 * `BAREMETAL_TRACE_RECTS=1` logs the first three rectangle-list draws of each pipeline with the first three vertices as floats.
-* The Brightness logo (half a rectangle, the cut along one diagonal) is a guessed pipeline (`vertex 511484f3`: float3 position, unorm8x4 colour at 12, float2 uv at 16, 24-byte vertices) drawing one rectangle at (+-0.2, +-0.325) with corners top-left, bottom-left, bottom-right, which is the order the rule expects. Its matrices flip y, so the visible half is the strip's first triangle (which holds the computed corner), and the second triangle is lost. Both triangles wind alike, so culling does not explain it; the next suspects are the guessed depth state (less-equal with writes, `BAREMETAL_DEBUG_NO_DEPTH`) and the pixel shader on the second triangle. Not settled: the game runs needed were stopped.
+* **Checked in game (28 November, M5 Pro 48 GB, Series S, #16).** The title saves completed setup choices via `XGameSave` under `<data>/7952987A/saves` (next to `storage`), so a fresh `BAREMETAL_DATA_DIR` is needed to re-enter the setup flow (`58:Down,60:Enter,68:Enter,71:Down,73:Enter` after `"PLAYER (A)"`). On the Brightness screen, the calibration box and publisher logo are drawn into the 1920x1080 UI plane by described stage-in rectangle-list pipeline `vertex f272259e344bd8d9` / `pixel 87141c47c3443436` (`rect_strip=true`, `depth=Some((true, Less))`, 24-byte vertices at `(+-0.2, +-0.325)` with corners top-left, bottom-left, bottom-right). With stage-in rectangle strip expansion, both triangles draw identically on `BAREMETAL_CONSOLE_PIPELINES=1` and `BAREMETAL_CONSOLE_PIPELINES=0` (100 % box coverage across all four quadrants and both diagonals).
 
 #### Raster, depth, stencil and write mask from the register image
 
@@ -1864,6 +1864,10 @@ Integer render targets never blend (Metal refuses a pipeline that blends one), w
 A render target view whose host texture cannot be made keeps its attachment slot: `glue::targets` binds nothing for that pass and refuses the draws that follow, instead of moving the later targets into earlier slots.
 
 A render target view's format says how its writes are stored, so a view that names the other format of its texture's sRGB pair (R8G8B8A8 or B8G8R8A8, UNORM against UNORM_SRGB) is drawn and cleared through a host view of the texture in that format (`Title::target_of`). The title draws its boot movie through a plain view (28) of an sRGB texture (29): drawn into the texture itself, the picture was encoded a second time and shown too bright. A described single-sampled 1D or 2D view selects one mip and one array slice. Both the draw binding and the clear use a cached Metal view narrowed to that subresource, so the render pass uses the selected mip's size and distinct attachments do not merge into one pass. Invalid ranges, nonzero planes, and unsupported explicit layered 1D/2D or multisampled views are refused. A null description or a 3D view based at mip 0 and W slice 0 keeps the existing base attachment. Rectangles in a clear remain unsupported.
+
+#### Cube, cube-array, 3D and 1D texture views, UAV mip words and heap samplers (#16)
+
+Moved to [`native-host-2.md`](native-host-2.md) ("Cube, cube-array, 3D and 1D texture views, UAV mip words and heap samplers (#16)").
 
 ### Scaled byte vertex fetches
 
@@ -2966,8 +2970,8 @@ guessed pipeline's rectangles get them, through the vertex descriptor
   as the vertex-ID path does: a rectangle the title drew through a guessed pipeline stored top
   left, bottom left, bottom right ("Rectangle-list corners" above), the tiled lighting's are top
   left, bottom left, top right, and the corner opposite the longest side gives the rectangle's
-  own fourth corner for both. Which order these pipelines' vertex buffers hold has not been
-  read in a run.
+  own fourth corner for both. In game, the Brightness calibration logo (`vertex f272259e344bd8d9`)
+  stores top left, bottom left, bottom right (`(-0.2, 0.325)`, `(-0.2, -0.325)`, `(0.2, -0.325)`).
 - The host draws them as it draws a guessed pipeline's rectangles: `Binding::rect_strip` (set
   in `Title::make_render` from the vertex shader's inputs) makes `glue::graphics_inner` choose
   `Topology::TriangleStrip`, a direct draw is `(4, vertices / 3, 0, first / 3)`, and an indirect
