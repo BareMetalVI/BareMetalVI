@@ -416,7 +416,9 @@ fn a_count_buffer_limits_the_indirect_draws_that_run() {
         (quad.indirect, quad.count) = (record(6144), counted(0));
         let mut tri = s.draw(0.75, none, 512, false);
         (tri.indirect, tri.count) = (record(6164), counted(1));
+        let gated = m.gate_dispatches();
         s.submit(&[s.pass(vec![quad, tri], [0.0, 0.0, 0.0, 1.0])]);
+        assert_eq!(m.gate_dispatches() - gated, 1, "one dispatch gates both records of the pass");
         let p = s.pixels();
         let green = if count > 0 {
             [0, 255, 0, 255]
