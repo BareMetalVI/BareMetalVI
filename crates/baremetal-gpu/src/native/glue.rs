@@ -99,7 +99,86 @@ fn lock() -> TitleGuard {
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     let held = waiting.map(frame_time::lock_acquired);
-    TitleGuard { guard, held, kind: Metric::HoldOther }
+    let mut guard = TitleGuard { guard, held, kind: Metric::HoldOther };
+    drain_deferred(&mut guard);
+    guard
+}
+
+/// Whether every handle is in a view or sampler heap ([`HEAPS`]): those are released through
+/// `heap_released`, which takes the lock and so drains the queue first. Render target and depth
+/// heaps are not, so their mirrors are never queued.
+fn deferrable(handles: impl IntoIterator<Item = u64>) -> bool {
+    let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    handles.into_iter().all(|h| heaps.iter().any(|&(start, end, ..)| (start..end).contains(&h)))
+}
+
+/// `BAREMETAL_MIRROR_DEFER=1` (off by default): a title thread that copies descriptors into a
+/// view or sampler heap (`CopyDescriptors`) while another holds `TITLE` (a submission holds it
+/// for most of a world frame) queues the mirrors in [`DEFERRED`] and goes on, instead of
+/// waiting; whoever takes `TITLE` next mirrors the queue first, in order, before anything else it
+/// does under the lock. So every submission, sync and heap release still sees every descriptor
+/// copied before it; only GPU work already submitted could see a slot later than before, which
+/// the title cannot order against its own CPU writes anyway. A view's creation is never queued
+/// (see [`mirror`]), nor a mirror into a heap that is not a view or sampler heap ([`deferrable`]).
+/// Measured on dev, M5 Max (Series S, alternating runs): title threads waited ~1.5 s a world
+/// frame (summed) in mirrors, ~15 to 34 ms with the queue; early world (seconds 20 to 60)
+/// 484 -> 425 ms a frame, settled about equal (472 -> 469 ms).
+fn mirror_defer() -> bool {
+    // Tests free their records as soon as they are done, without releasing a heap (which takes the
+    // lock, and so drains the queue first): a mirror queued for one could read freed memory. Only
+    // the test of the queue itself defers, on its own thread.
+    #[cfg(test)]
+    {
+        TEST_DEFER.with(|d| d.get())
+    }
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_DEFER").as_deref() == Ok("1"))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DEFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mirrors queued by [`mirror_defer`]: (handle, placement), in the order the title wrote them.
+static DEFERRED: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+static DEFERRED_ANY: AtomicBool = AtomicBool::new(false);
+
+fn defer_mirrors(items: impl IntoIterator<Item = (u64, bool)>) {
+    let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    let before = q.len();
+    q.extend(items);
+    frame_time::count(Metric::MirrorsDeferred, (q.len() - before) as u64);
+    DEFERRED_ANY.store(true, Ordering::Release);
+}
+
+fn drain_deferred(guard: &mut TitleGuard) {
+    if !DEFERRED_ANY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let queued = std::mem::take(&mut *DEFERRED.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(t) = guard.guard.as_mut() {
+        for (handle, placement) in queued {
+            mirror_in(&mut t.0, handle, placement);
+        }
+    }
+}
+
+/// `TITLE` if no other thread holds it (with the deferred mirrors drained), else `None`.
+fn try_lock() -> Option<TitleGuard> {
+    let waiting = frame_time::start();
+    let guard = match TITLE.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let held = waiting.map(frame_time::lock_acquired);
+    let mut guard = TitleGuard { guard, held, kind: Metric::HoldMirror };
+    drain_deferred(&mut guard);
+    Some(guard)
 }
 
 use super::textures::{lock_traced, SYNC_PHASES};
@@ -333,6 +412,88 @@ fn with_plain_list<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option
 
 // --- queues and fences ---
 
+/// The worker thread of `BAREMETAL_PROBES_ASYNC=1`: one round of probe reads at a time.
+struct ProbeWorker {
+    jobs: Mutex<std::sync::mpsc::Sender<super::textures::ProbeJobs>>,
+    results: Mutex<std::sync::mpsc::Receiver<super::textures::ProbeResults>>,
+    busy: AtomicBool,
+}
+
+impl ProbeWorker {
+    /// The results of the round the worker finished, if any (never waits).
+    fn take_finished(&self) -> Option<super::textures::ProbeResults> {
+        let r = self.results.lock().unwrap_or_else(|e| e.into_inner()).try_recv().ok();
+        if r.is_some() {
+            self.busy.store(false, Ordering::Release);
+        }
+        r
+    }
+
+    fn idle(&self) -> bool {
+        !self.busy.load(Ordering::Acquire)
+    }
+
+    fn hand_over(&self, jobs: super::textures::ProbeJobs) {
+        self.busy.store(true, Ordering::Release);
+        if self.jobs.lock().unwrap_or_else(|e| e.into_inner()).send(jobs).is_err() {
+            self.busy.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn probe_worker() -> Option<&'static ProbeWorker> {
+    static WORKER: OnceLock<Option<ProbeWorker>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            if cfg!(test) || std::env::var("BAREMETAL_PROBES_ASYNC").as_deref() != Ok("1") {
+                return None;
+            }
+            ProbeWorker::spawn()
+        })
+        .as_ref()
+}
+
+impl ProbeWorker {
+    fn spawn() -> Option<ProbeWorker> {
+            let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<super::textures::ProbeJobs>();
+            let (results_tx, results_rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("baremetal probes".into())
+                .spawn(move || {
+                    for jobs in jobs_rx {
+                        let timer = Timer::new(Metric::SyncProbe);
+                        let results = super::textures::read_probes(jobs);
+                        drop(timer);
+                        if results_tx.send(results).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+            Some(ProbeWorker { jobs: Mutex::new(jobs_tx), results: Mutex::new(results_rx), busy: AtomicBool::new(false) })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() {
+    let w = ProbeWorker::spawn().expect("worker thread");
+    assert!(w.idle());
+    assert!(w.take_finished().is_none(), "nothing handed over yet");
+    w.hand_over(super::textures::ProbeJobs::empty(pools().clone(), 7));
+    assert!(!w.idle(), "busy until its results are taken");
+    let started = std::time::Instant::now();
+    let results = loop {
+        if let Some(r) = w.take_finished() {
+            break r;
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "no results");
+        std::thread::yield_now();
+    };
+    assert_eq!(results.serial_for_tests(), 7);
+    assert!(w.idle(), "idle again once the results are taken");
+}
+
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
@@ -364,6 +525,12 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         static OFFLOCK_PROBES: OnceLock<bool> = OnceLock::new();
         let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| std::env::var("BAREMETAL_SYNC_PROBES_OFFLOCK").as_deref() != Ok("0"));
         let mut probes = None;
+        // BAREMETAL_PROBES_ASYNC=1: the probe reads run on a worker thread ([`ProbeWorker`]);
+        // a submission applies what the worker finished since the last one and hands it the next
+        // round only when it is idle, so the title's submitting thread never waits for the reads.
+        let worker = offlock_probes.then(probe_worker).flatten();
+        let finished = worker.and_then(ProbeWorker::take_finished);
+        let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             if super::textures::barrier_ownership() {
                 drain_barrier_owned(t);
@@ -374,13 +541,30 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             if t.names_wanted() {
                 named = t.keep_named(segments(t).iter().map(|(l, _)| l));
             }
-            if offlock_probes {
+            if let Some(w) = worker {
+                let mut jobs = Vec::new();
+                if let Some(results) = finished {
+                    jobs.extend(t.apply_probes(results));
+                }
+                if hand_over {
+                    let (initial, snapshot) = t.probe_jobs();
+                    w.hand_over(snapshot);
+                    jobs.extend(initial);
+                } else {
+                    jobs.extend(t.dirty_jobs());
+                }
+                jobs
+            } else if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();
                 probes = Some(snapshot);
                 jobs
             } else { t.sync_jobs() }
         })
         .unwrap_or_default();
+        if worker.is_some() {
+            let mut keys = std::collections::HashSet::new();
+            jobs.retain(|j| keys.insert(j.key));
+        }
         if let Some(probes) = probes {
             let timer = Timer::new(Metric::SyncProbe);
             let results = super::textures::read_probes(probes);
@@ -850,6 +1034,68 @@ fn records_in(buffers: &std::collections::BTreeSet<(u64, u64)>, executions: &std
 
 #[cfg(test)]
 #[test]
+fn a_copy_mirrored_while_the_title_is_held_is_made_at_the_next_hold_and_a_creation_is_never_queued() {
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+    TEST_DEFER.with(|d| d.set(true));
+    // A view heap of four slots in memory of our own: slot 0 the staging slot, slot 1 the copy.
+    let slots = Box::new([0u32; 8 * 4]);
+    let start = slots.as_ptr() as u64;
+    heap_created(start, false, 4, false);
+    // The host makes its heap when a table first binds it (`heap_of`), as a submission would.
+    with_title(|t| heap_of(t, start)).flatten().expect("a host heap");
+    let (s, d) = (start, start + 32);
+    let record = |h: u64| -> [u8; 12] {
+        // SAFETY: inside `slots`, alive until the end of the test.
+        unsafe { std::ptr::read_unaligned(h as *const [u8; 12]) }
+    };
+    // View A in the staging slot, made now (nobody holds the lock).
+    crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 256, 0], s);
+    mirror(s, true);
+    let a = record(s);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        with_title(|_| {
+            held_tx.send(()).unwrap();
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+    });
+    held_rx.recv().unwrap();
+    // CopyDescriptors s -> d: the bytes now, the mirror queued (it returns at once).
+    // SAFETY: two slots of `slots`.
+    unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, 32) };
+    let asked = std::time::Instant::now();
+    mirror_ranges(&[(d, 1, 32)]);
+    assert!(asked.elapsed() < std::time::Duration::from_secs(5), "the copy's mirror waited for the lock");
+    assert!(DEFERRED.lock().unwrap().iter().any(|&(h, _)| h == d), "the copy's mirror was not queued");
+    // The staging slot reused for view B: a creation is not queued, it waits for the lock.
+    let creator = std::thread::spawn(move || {
+        TEST_DEFER.with(|d| d.set(true));
+        crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 512, 0], s);
+        mirror(s, true);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!DEFERRED.lock().unwrap().iter().any(|&(h, _)| h == s), "a view's creation was queued");
+    done_tx.send(()).unwrap();
+    holder.join().unwrap();
+    creator.join().unwrap();
+    let b = record(s);
+    assert_ne!(a, b);
+    // The next holder made the queued copy first: d shows A, s shows B.
+    with_title(|t| {
+        assert_eq!(t.host.mirrored_record(d), Some(a), "the copy shows view A");
+        assert_eq!(t.host.mirrored_record(s), Some(b), "the staging slot shows view B");
+    });
+    assert!(DEFERRED.lock().unwrap().iter().all(|&(h, _)| h != d), "the queue was not drained");
+    heap_released(start);
+    TEST_DEFER.with(|d| d.set(false));
+    drop(slots);
+}
+
+#[cfg(test)]
+#[test]
 fn records_are_counted_for_the_buffers_that_hold_their_first_record() {
     let executions = [(0x1000, [4, 4]), (0x1ff4, [2, 1]), (0x2000, [8, 0])].into_iter().collect();
     assert_eq!(records_in(&[(0x1000, 0x1000)].into_iter().collect(), &executions), [6, 5]);
@@ -1311,11 +1557,27 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
 /// The title created a view (`placement`) or copied an existing descriptor to `handle`.
 pub(crate) fn mirror(handle: u64, placement: bool) {
     let _mirror = Timer::counted(Metric::DeviceMirror, Metric::DeviceMirrors);
+    // A view's creation (`placement`) is never queued: its mirror places the texture it names,
+    // and a queued mirror reads the slot when it is drained, by which time the title may have
+    // reused it for another view.
+    if mirror_defer() && !placement && deferrable([handle]) {
+        match try_lock() {
+            Some(mut guard) if guard.is_some() => {
+                mirror_in(&mut guard.as_mut().expect("checked").0, handle, placement);
+                return;
+            }
+            // Not made yet: the usual path makes it.
+            Some(guard) => drop(guard),
+            None => return defer_mirrors([(handle, placement)]),
+        }
+    }
     with_title_kind(Metric::HoldMirror, |t| mirror_in(t, handle, placement));
 }
 
 /// One acquisition for every destination of one CopyDescriptors call. Byte copies themselves
-/// need no host state; mirrors cannot be deferred because heap-indexing shaders can observe them.
+/// need no host state. With `BAREMETAL_MIRROR_DEFER=1` the mirrors of copies into view and
+/// sampler heaps may be queued while another thread holds the lock: a heap-indexing shader sees
+/// them all the same, since every submission drains the queue before it reads a heap.
 pub(crate) fn mirror_ranges(ranges: &[(u64, u32, u64)]) {
     if ranges.iter().all(|r| r.1 == 0) { return; }
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1328,6 +1590,20 @@ pub(crate) fn mirror_ranges(ranges: &[(u64, u32, u64)]) {
     let _mirror = Timer::new(Metric::DeviceMirror);
     frame_time::count(Metric::DeviceMirrors, ranges.iter().map(|r| u64::from(r.1)).sum());
     frame_time::count(Metric::MirrorBatches, 1);
+    let each = || ranges.iter().flat_map(|&(start, count, step)| (0..u64::from(count)).map(move |i| (start + i * step, false)));
+    if mirror_defer() && deferrable(ranges.iter().map(|&(start, count, step)| start + u64::from(count.saturating_sub(1)) * step).chain(ranges.iter().map(|r| r.0))) {
+        match try_lock() {
+            Some(mut guard) if guard.is_some() => {
+                let t = &mut guard.as_mut().expect("checked").0;
+                for (handle, placement) in each() {
+                    mirror_in(t, handle, placement);
+                }
+                return;
+            }
+            Some(guard) => drop(guard),
+            None => return defer_mirrors(each()),
+        }
+    }
     with_title_kind(Metric::HoldMirror, |t| {
         for &(start, count, step) in ranges {
             for i in 0..u64::from(count) { mirror_in(t, start + i * step, false); }
