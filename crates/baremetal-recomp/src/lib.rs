@@ -63,13 +63,27 @@ pub fn group_chained(img: &Image, all: Vec<Func>) -> Vec<(Func, Vec<Func>)> {
 
 /// Decodes a function and its merged parts into one instruction list (parent first).
 fn decode_group(img: &Image, f: &Func, parts: &[Func]) -> (Vec<iced_x86::Instruction>, bool) {
-    let (mut ins, mut bad) = analyze::decode_function(img, f);
-    for p in parts {
-        let (i2, b2) = analyze::decode_function(img, p);
-        ins.extend(i2);
-        bad |= b2;
+    let once = |data: &[(u64, u64)]| {
+        let (mut ins, mut bad) = analyze::decode_function_ext(img, f, data);
+        for p in parts {
+            let (i2, b2) = analyze::decode_function_ext(img, p, data);
+            ins.extend(i2);
+            bad |= b2;
+        }
+        (ins, bad)
+    };
+    let first = once(&[]);
+    if parts.is_empty() {
+        return first;
     }
-    (ins, bad)
+    // A part's tables can sit in another part: decode again with every table of the group known to be data.
+    let base = img.info.image_base;
+    let data: Vec<(u64, u64)> = analyze::find_jump_tables(img, f, &first.0)
+        .iter()
+        .filter(|t| t.bounded)
+        .map(|t| (base + t.table_rva as u64, base + t.table_rva as u64 + (t.targets.len() as u32 * t.entry_size) as u64))
+        .collect();
+    if data.is_empty() { first } else { once(&data) }
 }
 
 fn extra_ranges(img: &Image, parts: &[Func]) -> Vec<(u64, u64)> {
@@ -81,10 +95,58 @@ fn landing_pads(img: &Image, f: &Func) -> Vec<u64> {
     img.landing_pads(f).iter().map(|&r| img.info.image_base + r as u64).collect()
 }
 
+/// What code reachable from the functions' own starts jumps to, calls or takes the address of, and the bases of the
+/// jump tables (data, though `lea rcx, [table]` takes their address: clang keeps tables in .text after other functions).
+fn reachable_targets(img: &Image, groups: &[(Func, Vec<Func>)]) -> (HashSet<u64>, HashSet<u64>) {
+    let base = img.info.image_base;
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = groups
+            .chunks(groups.len().div_ceil(threads).max(1))
+            .map(|part| {
+                sc.spawn(move || {
+                    let (mut targeted, mut bases) = (HashSet::new(), HashSet::new());
+                    for (f, parts) in part {
+                        let (ins, _) = decode_group(img, f, parts);
+                        bases.extend(analyze::find_jump_tables(img, f, &ins).iter().map(|t| base + t.table_rva as u64));
+                        let fin = lift::FuncIn {
+                            begin_va: base + f.begin as u64,
+                            end_va: base + f.end as u64,
+                            ins: &ins,
+                            tables: tables_for(img, f, &ins),
+                            extra: extra_ranges(img, parts),
+                            landing_pads: landing_pads(img, f),
+                            entries: vec![],
+                        };
+                        let seen = lift::reachable(&fin);
+                        for i in ins.iter().filter(|i| seen.contains(&i.ip())) {
+                            if i.op0_kind() == iced_x86::OpKind::NearBranch64 {
+                                targeted.insert(i.near_branch_target());
+                            } else if i.mnemonic() == iced_x86::Mnemonic::Lea && i.is_ip_rel_memory_operand() {
+                                targeted.insert(i.ip_rel_memory_address());
+                            }
+                        }
+                    }
+                    (targeted, bases)
+                })
+            })
+            .collect();
+        let (mut t, mut b) = (HashSet::new(), HashSet::new());
+        for h in hs {
+            let (t2, b2) = h.join().unwrap();
+            t.extend(t2);
+            b.extend(b2);
+        }
+        (t, b)
+    })
+}
+
 /// The direct call, jump and branch targets (and executable `lea [rip + x]` addresses) in each function that land
 /// inside another one, not at its start: hand-written CRT routines share their tails, and a jump into the middle of
 /// one went to the dispatcher, which has no function there. Keyed by the begin of the function they are in (VAs),
 /// for those of its instructions; not for functions with landing pads.
+/// A target that gets no entry (its function has landing pads, or it is inside an instruction) stays with the
+/// dispatcher; reachable code jumping there is a hard finding of [`check_image`].
 pub fn inner_entries(img: &Image, groups: &[(Func, Vec<Func>)]) -> HashMap<u32, Vec<u64>> {
     let base = img.info.image_base;
     // Every extent (a function and its chained parts) with the group it belongs to, by begin.
@@ -115,35 +177,99 @@ pub fn inner_entries(img: &Image, groups: &[(Func, Vec<Func>)]) -> HashMap<u32, 
             }
         }
     }
+    // The sweep decodes junk too: keep the targets that reachable code names, and no table base.
+    let (targeted, table_bases) = reachable_targets(img, groups);
+    for ts in wanted.values_mut() {
+        ts.retain(|&t| {
+            let va = base + t as u64;
+            targeted.contains(&va) && !table_bases.contains(&va)
+        });
+    }
     let mut out = HashMap::new();
-    let (mut padded, mut split) = (vec![], vec![]);
     for (g, ts) in wanted {
         let (f, parts) = &groups[g];
         if !landing_pads(img, f).is_empty() {
-            padded.extend(ts);
             continue;
         }
         let (ins, _) = decode_group(img, f, parts);
         let ips: HashSet<u64> = ins.iter().map(|i| i.ip()).collect();
-        let (at, off): (Vec<u64>, Vec<u64>) = ts.into_iter().map(|t| base + t as u64).partition(|va| ips.contains(va));
-        split.extend(off.iter().map(|va| (va - base) as u32));
+        let at: Vec<u64> = ts.into_iter().map(|t| base + t as u64).filter(|va| ips.contains(va)).collect();
         if !at.is_empty() {
             out.insert(f.begin, at);
         }
     }
-    // Left to the dispatcher (a jump there still finds no function): say which.
-    for t in padded.iter().take(20) {
-        eprintln!("not an entry (its function has landing pads): {t:#x}");
-    }
-    for t in split.iter().take(20) {
-        eprintln!("not an entry (inside an instruction of its function): {t:#x}");
-    }
     out
 }
 
+/// The functions to lift, grouped with their chained parts: [`discover::discover_with`] closed over the code the lifter
+/// reaches. Discovery walks each function from its start and stops at a `jmp reg`, so the tail calls in the cases of a
+/// switch (reached through its table) were never seen, and a direct jump there went to the dispatcher with no function
+/// at the target. Each round adds the direct targets of reachable instructions that lie in no extent, until none is left.
+pub fn groups(img: &Image, extra: &[u32]) -> Result<Vec<(Func, Vec<Func>)>> {
+    let base = img.info.image_base;
+    let mut seeds = extra.to_vec();
+    for _ in 0..8 {
+        let groups = group_chained(img, discover::discover_with(img, &seeds)?);
+        let mut extents: Vec<(u32, u32)> = groups.iter().flat_map(|(f, p)| std::iter::once((f.begin, f.end)).chain(p.iter().map(|p| (p.begin, p.end)))).collect();
+        extents.sort_unstable();
+        let covered = |t: u32| {
+            let k = extents.partition_point(|e| e.0 <= t);
+            k > 0 && t < extents[k - 1].1
+        };
+        let starts: HashSet<u64> = groups.iter().map(|(f, _)| base + f.begin as u64).collect();
+        let is_func = |va: u64| starts.contains(&va);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let found: BTreeSet<u32> = std::thread::scope(|sc| {
+            let hs: Vec<_> = groups
+                .chunks(groups.len().div_ceil(threads).max(1))
+                .map(|part| {
+                    sc.spawn(move || {
+                        let mut out = BTreeSet::new();
+                        for (f, parts) in part {
+                            let (ins, _) = decode_group(img, f, parts);
+                            let fin = lift::FuncIn {
+                                begin_va: base + f.begin as u64,
+                                end_va: base + f.end as u64,
+                                ins: &ins,
+                                tables: tables_for(img, f, &ins),
+                                extra: extra_ranges(img, parts),
+                                landing_pads: landing_pads(img, f),
+                                entries: vec![],
+                            };
+                            let seen = lift::reachable(&fin);
+                            for i in ins.iter().filter(|i| seen.contains(&i.ip())) {
+                                if matches!(i.flow_control(), iced_x86::FlowControl::Call | iced_x86::FlowControl::UnconditionalBranch | iced_x86::FlowControl::ConditionalBranch)
+                                    && i.op0_kind() == iced_x86::OpKind::NearBranch64
+                                {
+                                    let t = i.near_branch_target();
+                                    let r = t.wrapping_sub(base) as u32;
+                                    if !is_func(t) && !fin.contains(t) && img.is_exec(r) && !covered(r) {
+                                        out.insert(r);
+                                    }
+                                }
+                                }
+                            }
+                        }
+                        out
+                    })
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        if found.is_empty() {
+            return Ok(groups);
+        }
+        seeds.extend(found);
+    }
+    anyhow::bail!("function discovery did not close in 8 rounds")
+}
+
+/// A stubbed function: its RVA and why it did not lift.
+pub type Stub = (u32, String);
+
 /// Lifts every non-chained `.pdata` function of `img` into one C unit.
 pub fn lift_image(img: &Image) -> Result<lift::Unit> {
-    let funcs = group_chained(img, discover::discover(img)?);
+    let funcs = groups(img, &[])?;
     let base = img.info.image_base;
     let starts: HashSet<u64> = funcs.iter().map(|(f, _)| base + f.begin as u64).collect();
     let decoded: Vec<_> = funcs
@@ -201,15 +327,15 @@ pub fn lift_image_split(
     dir: &std::path::Path,
     per_unit: usize,
     extra: &[u32],
-) -> Result<(usize, usize, usize, usize)> {
+) -> Result<(usize, usize, Vec<Stub>, usize)> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    let funcs = group_chained(img, discover::discover_with(img, extra)?);
+    let funcs = groups(img, extra)?;
     // Functions only the extra seeds found go into units of their own (`tu_x*.c`), so adding seeds to a built title
     // does not move the others between units.
     let plain: HashSet<u32> = if extra.is_empty() {
         HashSet::new()
     } else {
-        group_chained(img, discover::discover(img)?).iter().map(|(f, _)| f.begin).collect()
+        groups(img, &[])?.iter().map(|(f, _)| f.begin).collect()
     };
     let base = img.info.image_base;
     let entries = inner_entries(img, &funcs);
@@ -242,8 +368,8 @@ pub fn lift_image_split(
     // Units are `per_unit` functions, further cut so no unit holds more than UNIT_BYTES of x86 code
     // (a few giant functions would otherwise make one unit take far longer than the rest).
     let (old, new): (Vec<_>, Vec<_>) = funcs.iter().cloned().partition(|(f, _)| extra.is_empty() || plain.contains(&f.begin));
-    #[allow(clippy::type_complexity)]
-    let mut chunks: Vec<(String, &[(Func, Vec<Func>)])> = vec![];
+    type Chunk<'a> = (String, &'a [(Func, Vec<Func>)]);
+    let mut chunks: Vec<Chunk> = vec![];
     let (mut n_old, mut n_new) = (0, 0);
     for (list, ext) in [(&old, false), (&new, true)] {
     for part in list.chunks(per_unit) {
@@ -260,7 +386,7 @@ pub fn lift_image_split(
     }
     }
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let (next, lifted, stubbed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let (next, lifted, stubbed) = (AtomicUsize::new(0), AtomicUsize::new(0), std::sync::Mutex::new(vec![]));
     std::thread::scope(|sc| -> Result<()> {
         let hs: Vec<_> = (0..threads)
             .map(|_| {
@@ -292,7 +418,7 @@ pub fn lift_image_split(
                             .collect();
                         let u = lift::lift_part(&ctx, &fins);
                         lifted.fetch_add(u.lifted.len(), Relaxed);
-                        stubbed.fetch_add(u.failed.len(), Relaxed);
+                        stubbed.lock().unwrap().extend(u.failed.iter().map(|(va, e)| ((va - base) as u32, e.clone())));
                         write_if_changed(&dir.join(format!("{name}.c")), u.c)?;
                     }
                 })
@@ -303,7 +429,9 @@ pub fn lift_image_split(
         }
         Ok(())
     })?;
-    Ok((funcs.len(), lifted.into_inner(), stubbed.into_inner(), chunks.len()))
+    let mut stubbed = stubbed.into_inner().unwrap();
+    stubbed.sort();
+    Ok((funcs.len(), lifted.into_inner(), stubbed, chunks.len()))
 }
 
 /// How much of an image the current lifter handles, by first blocking reason.
@@ -323,7 +451,7 @@ pub struct Coverage {
 }
 
 pub fn coverage(img: &Image) -> Result<Coverage> {
-    let funcs = group_chained(img, discover::discover(img)?);
+    let funcs = groups(img, &[])?;
     let base = img.info.image_base;
     let starts: HashSet<u64> = funcs.iter().map(|(f, _)| base + f.begin as u64).collect();
     let is_func = |va: u64| starts.contains(&va);
@@ -444,111 +572,122 @@ pub fn unresolved_jmp_shapes(img: &Image) -> Result<Vec<(String, u64)>> {
 #[derive(Default, Debug)]
 pub struct CheckReport {
     pub functions: usize,
-    /// Pairs of functions whose extents overlap (a hard error: some code would be lifted twice).
-    pub overlaps: Vec<(u32, u32)>,
-    /// Functions whose decode hit an invalid instruction (a hard error).
+    /// Functions whose linear decode stopped at bytes that are no instruction (data after the code, as a rule); only
+    /// a reachable instruction running into them is an error, and that is in `hard` as a fall-off.
     pub undecodable: Vec<u32>,
-    /// Jump tables recovered, and those with a case that is not an instruction start of the function.
+    /// Jump tables recovered, and how many had their size from a range check (the rest ran as far as their entries
+    /// stayed in code).
     pub tables: usize,
-    pub tables_with_bad_cases: Vec<(u32, usize)>,
-    /// Tables whose size came from a range check (the rest ran as far as their entries stayed in code).
     pub bounded_tables: usize,
-    /// `jmp reg` with no recovered table (a tail call or an unrecovered switch: routed through the dispatcher).
+    /// `jmp reg` with no recovered table (a tail call or an unrecovered switch: routed through the dispatcher, which
+    /// cannot be decided statically).
     pub untabled_jumps: usize,
-    /// Direct calls and jumps whose target is in no function and not a label of the caller (routed through the dispatcher).
-    pub unresolved_direct: usize,
-    /// Functions whose last instruction does not end the flow: they fall into whatever follows.
-    pub falls_through: Vec<u32>,
+    /// What traps at run time if it is reached: (RVA, what). The RVA is the key of the known list.
+    pub hard: Vec<(u32, String)>,
 }
 
 impl CheckReport {
-    /// Errors that must stop a lift.
-    pub fn hard_errors(&self) -> usize {
-        self.overlaps.len() + self.undecodable.len()
+    /// Hard findings whose RVA is not in `known`.
+    pub fn hard_errors(&self, known: &HashSet<u32>) -> usize {
+        self.hard.iter().filter(|(r, _)| !known.contains(r)).count()
     }
 
-    pub fn render(&self) -> String {
+    /// `limit` lines per list.
+    pub fn render(&self, limit: usize, known: &HashSet<u32>) -> String {
         use std::fmt::Write as _;
         let mut s = String::new();
         let _ = writeln!(s, "functions                         {}", self.functions);
-        let _ = writeln!(s, "overlapping extents (hard)        {}", self.overlaps.len());
-        let _ = writeln!(s, "undecodable functions (hard)      {}", self.undecodable.len());
+        let _ = writeln!(s, "decode stopped at invalid bytes   {} (an error only where code runs into them)", self.undecodable.len());
         let _ = writeln!(s, "jump tables                       {} ({} bounded by a range check)", self.tables, self.bounded_tables);
-        let _ = writeln!(s, "  with a case on no instruction   {}", self.tables_with_bad_cases.len());
-        let _ = writeln!(s, "jmp reg with no table             {}", self.untabled_jumps);
-        let _ = writeln!(s, "direct targets in no function     {}", self.unresolved_direct);
-        let _ = writeln!(s, "functions that fall through       {}", self.falls_through.len());
-        let mut worst = self.tables_with_bad_cases.clone();
-        worst.sort_by_key(|x| std::cmp::Reverse(x.1));
-        for (f, n) in worst.iter().take(5) {
-            let _ = writeln!(s, "  worst table with bad cases: function {f:#x}: {n}");
+        let _ = writeln!(s, "jmp reg with no table             {} (dispatcher; not decidable statically)", self.untabled_jumps);
+        let mut kinds: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        for (r, w) in &self.hard {
+            let e = kinds.entry(w.split(':').next().unwrap_or(w)).or_default();
+            e.0 += 1;
+            e.1 += usize::from(known.contains(r));
         }
-        for (a, b) in self.overlaps.iter().take(5) {
-            let _ = writeln!(s, "  overlap: {a:#x} and {b:#x}");
+        for (k, (n, kn)) in &kinds {
+            let _ = writeln!(s, "hard: {k:<40} {n} ({kn} known)");
         }
-        for f in self.undecodable.iter().take(5) {
-            let _ = writeln!(s, "  undecodable: {f:#x}");
+        for f in self.undecodable.iter().take(limit) {
+            let _ = writeln!(s, "  decode stopped: function {f:#x}");
         }
-        for f in self.falls_through.iter().take(5) {
-            let _ = writeln!(s, "  falls through: {f:#x}");
+        for (r, w) in self.hard.iter().filter(|(r, _)| !known.contains(r)).take(limit) {
+            let _ = writeln!(s, "  {r:#x} {w}");
         }
         s
     }
 }
 
-/// Static checks over every function of an image, as the lifter will see them: extents that overlap, code that does not
-/// decode, jump-table cases that land on no instruction, indirect and direct transfers the dispatcher has to resolve,
-/// and functions that fall off their end.
-pub fn check_image(img: &Image) -> Result<CheckReport> {
-    use iced_x86::{FlowControl as FC, Mnemonic};
-    let all = discover::discover(img)?;
-    let funcs: Vec<Func> = all.iter().filter(|f| !f.chained).copied().collect();
-    let mut r = CheckReport { functions: funcs.len(), ..Default::default() };
+/// Static checks over every function of an image, as `lift-split` (with the same extra seeds) will lift it: overlapping
+/// extents, code that runs into bytes that are no instruction or off its function, jump-table cases that land on no
+/// instruction, direct transfers to an address with no function or label, jumps into the middle of a function that
+/// gets no entry there. Each of these traps at run time if it is reached, so each is a hard finding.
+pub fn check_image(img: &Image, extra: &[u32]) -> Result<CheckReport> {
+    use iced_x86::FlowControl as FC;
+    let groups = groups(img, extra)?;
+    let mut r = CheckReport { functions: groups.len(), ..Default::default() };
     let base = img.info.image_base;
-    let starts: HashSet<u64> = funcs.iter().map(|f| base + f.begin as u64).collect();
-    for w in funcs.windows(2) {
-        if w[0].end > w[1].begin {
-            r.overlaps.push((w[0].begin, w[1].begin));
+    // The targets that get no entry come from a linear sweep (junk included); the ones reachable code jumps to are
+    // found below as direct targets with no function.
+    let entries = inner_entries(img, &groups);
+    let starts: HashSet<u64> = groups
+        .iter()
+        .map(|(f, _)| base + f.begin as u64)
+        .chain(entries.values().flatten().copied())
+        .collect();
+    let is_func = |va: u64| starts.contains(&va);
+    let ctx = lift::Ctx { image_base: base, is_func: &is_func };
+    let mut extents: Vec<(u32, u32)> = groups.iter().flat_map(|(f, p)| std::iter::once((f.begin, f.end)).chain(p.iter().map(|p| (p.begin, p.end)))).collect();
+    extents.sort_unstable();
+    for w in extents.windows(2) {
+        if w[0].1 > w[1].0 {
+            r.hard.push((w[1].0, format!("overlap: extents {:#x} and {:#x}", w[0].0, w[1].0)));
         }
     }
-    for f in &funcs {
-        let (ins, bad) = analyze::decode_function(img, f);
+    for (f, parts) in &groups {
+        let (ins, bad) = decode_group(img, f, parts);
         if bad {
             r.undecodable.push(f.begin);
         }
+        let tables = tables_for(img, f, &ins);
+        let fin = lift::FuncIn {
+            begin_va: base + f.begin as u64,
+            end_va: base + f.end as u64,
+            ins: &ins,
+            tables: tables.clone(),
+            extra: extra_ranges(img, parts),
+            landing_pads: landing_pads(img, f),
+            entries: entries.get(&f.begin).cloned().unwrap_or_default(),
+        };
         let ips: HashSet<u64> = ins.iter().map(|i| i.ip()).collect();
-        let tables = analyze::find_jump_tables(img, f, &ins);
-        let tabled: HashSet<u64> = tables.iter().map(|t| base + t.jmp_rva as u64).collect();
         r.tables += tables.len();
-        r.bounded_tables += tables.iter().filter(|t| t.bounded).count();
-        let bad_cases: usize = tables
-            .iter()
-            .map(|t| t.targets.iter().filter(|&&x| (f.begin..f.end).contains(&x) && !ips.contains(&(base + x as u64))).count())
-            .sum();
-        if bad_cases > 0 {
-            r.tables_with_bad_cases.push((f.begin, bad_cases));
+        r.bounded_tables += analyze::find_jump_tables(img, f, &ins).iter().filter(|t| t.bounded).count();
+        for (j, ts) in &tables {
+            // The lifter drops a case inside the function on no instruction; taking it traps.
+            for t in ts.iter().filter(|&&t| fin.contains(t) && !ips.contains(&t)) {
+                r.hard.push(((t - base) as u32, format!("table case on no instruction: jmp {:#x}", j - base)));
+            }
         }
-        for i in &ins {
+        // Into `int3` padding (after a call that does not return, as a rule) traps on x86 as well.
+        for t in lift::fall_offs(&ctx, &fin).into_iter().filter(|&t| img.bytes((t - base) as u32, 1) != Some(&[0xcc][..])) {
+            let why = if fin.contains(t) { "undecoded bytes" } else { "the end of the function" };
+            r.hard.push(((t - base) as u32, format!("falls off: into {why}, function {:#x}", f.begin)));
+        }
+        let seen = lift::reachable(&fin);
+        for i in ins.iter().filter(|i| seen.contains(&i.ip())) {
             match i.flow_control() {
-                FC::IndirectBranch if i.op0_kind() == iced_x86::OpKind::Register && !tabled.contains(&i.ip()) => r.untabled_jumps += 1,
+                FC::IndirectBranch if i.op0_kind() == iced_x86::OpKind::Register && !tables.contains_key(&i.ip()) => r.untabled_jumps += 1,
                 FC::Call | FC::UnconditionalBranch | FC::ConditionalBranch if i.op0_kind() == iced_x86::OpKind::NearBranch64 => {
                     let t = i.near_branch_target();
-                    if !starts.contains(&t) && !ips.contains(&t) {
-                        r.unresolved_direct += 1;
+                    if !is_func(t) && !ips.contains(&t) {
+                        r.hard.push(((t - base) as u32, format!("direct target with no function or entry: from {:#x}", i.ip() - base)));
                     }
                 }
                 _ => {}
             }
         }
-        if let Some(last) = ins.last() {
-            let ends = matches!(last.flow_control(), FC::Return | FC::UnconditionalBranch | FC::IndirectBranch)
-                || matches!(last.mnemonic(), Mnemonic::Int3 | Mnemonic::Ud2 | Mnemonic::Hlt)
-                // A call that never returns (`__fastfail`, a noreturn helper) ends functions as well.
-                || last.flow_control() == FC::Call;
-            if !ends {
-                r.falls_through.push(f.begin);
-            }
-        }
     }
     Ok(r)
 }
+

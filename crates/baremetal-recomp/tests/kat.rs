@@ -385,3 +385,39 @@ fn adcx_adox_known_answers() {
         }
     }
 }
+
+#[test]
+fn evex_qword_min_max_known_answers() {
+    if !have_tools() {
+        return;
+    }
+    // Rosetta 2 has no AVX-512: the unmasked 128-bit forms a title DLL uses, against Rust's own min/max.
+    let mut cases = vec![];
+    for op in ["minsq", "minuq", "maxsq", "maxuq"] {
+        cases.push(case("kat", format!("vp{op}"), Kind::Int, move |a, _| {
+            a.movq(xmm0, rcx)?;
+            a.pinsrq(xmm0, rdx, 1)?;
+            a.movq(xmm1, rdx)?;
+            a.pinsrq(xmm1, rcx, 1)?;
+            match op {
+                "minsq" => a.vpminsq(xmm2, xmm0, xmm1)?,
+                "minuq" => a.vpminuq(xmm2, xmm0, xmm1)?,
+                "maxsq" => a.vpmaxsq(xmm2, xmm0, xmm1)?,
+                _ => a.vpmaxuq(xmm2, xmm0, xmm1)?,
+            }
+            a.movq(qword_ptr(r8 + 64), xmm2)?;
+            a.pextrq(qword_ptr(r8 + 72), xmm2, 1)?;
+            a.ret()
+        }));
+    }
+    for l in run_arm_only("kat_evex_minmax", cases) {
+        let (a, b) = (l.a, l.b);
+        let want = match &l.name[2..] {
+            "minsq" => (a as i64).min(b as i64) as u64,
+            "minuq" => a.min(b),
+            "maxsq" => (a as i64).max(b as i64) as u64,
+            _ => a.max(b),
+        };
+        assert_eq!((l.w[8], l.w[9]), (want, want), "{} {a:#x} {b:#x}", l.name);
+    }
+}

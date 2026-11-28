@@ -3,8 +3,26 @@ use baremetal_recomp::{analyze, coverage, image::Image, lift_image};
 
 const USAGE: &str = "usage: baremetal-recomp analyze <pe> | coverage <pe> | unsupported <pe> | lift <pe> <out.c> | lift-split <pe> <outdir> <funcs-per-unit> | flatten <pe> <out.bin> | exports <pe>";
 
+/// One RVA per line (hex, `0x` optional); anything after the first word is a comment.
+fn rva_file(f: &str) -> Result<Vec<u32>> {
+    Ok(std::fs::read_to_string(f)
+        .with_context(|| format!("reading {f}"))?
+        .lines()
+        .filter_map(|l| u32::from_str_radix(l.split_whitespace().next()?.trim_start_matches("0x"), 16).ok())
+        .collect())
+}
+
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    // `--known <file>`: RVAs of hard check findings and stubbed functions that are accepted (each traps if reached).
+    let known: std::collections::HashSet<u32> = match args.iter().position(|a| a == "--known") {
+        Some(k) => {
+            let f = args.get(k + 1).context("--known needs a file")?.clone();
+            args.drain(k..k + 2);
+            rva_file(&f)?.into_iter().collect()
+        }
+        None => Default::default(),
+    };
     let path = args.get(2).context(USAGE)?;
     let data = std::fs::read(path)?;
     let img = Image::parse(&data)?;
@@ -40,32 +58,38 @@ fn main() -> Result<()> {
             }
         }
         "lift-split" => {
+            // `lift-split <pe> <dir> <per-unit> [seeds] [--known <file>]`. Fails, before writing anything, on a hard
+            // static finding, and after the lift on a stubbed function, unless its RVA is in the known file.
             let dir = std::path::PathBuf::from(args.get(3).context(USAGE)?);
             let per: usize = args.get(4).context(USAGE)?.parse()?;
             // Optional file of extra function starts, one RVA per line (hex with 0x).
             let extra: Vec<u32> = match args.get(5) {
-                Some(f) => std::fs::read_to_string(f)?
-                    .lines()
-                    .filter_map(|l| u32::from_str_radix(l.trim().trim_start_matches("0x"), 16).ok())
-                    .collect(),
+                Some(f) => rva_file(f)?,
                 None => vec![],
             };
-            let checks = baremetal_recomp::check_image(&img)?;
-            eprint!("{}", checks.render());
-            // Not yet fatal (step 2 is unfinished: the 4 undecodable functions of the title are known); `check` exits non-zero.
-            if checks.hard_errors() > 0 {
-                eprintln!("warning: {} hard errors in the static checks", checks.hard_errors());
+            let checks = baremetal_recomp::check_image(&img, &extra)?;
+            eprint!("{}", checks.render(20, &known));
+            if checks.hard_errors(&known) > 0 {
+                bail!("{} hard findings in the static checks (each traps if reached); fix them or list them with --known", checks.hard_errors(&known));
             }
             let t = std::time::Instant::now();
             let (n, ok, stub, units) = baremetal_recomp::lift_image_split(&img, &dir, per, &extra)?;
             eprintln!(
-                "{n} functions, {ok} lifted, {stub} stubbed, {units} units in {:.1}s",
+                "{n} functions, {ok} lifted, {} stubbed, {units} units in {:.1}s",
+                stub.len(),
                 t.elapsed().as_secs_f64()
             );
+            let unknown: Vec<_> = stub.iter().filter(|(r, _)| !known.contains(r)).collect();
+            for (r, e) in unknown.iter().take(20) {
+                eprintln!("  stub {r:#x}: {e}");
+            }
+            if !unknown.is_empty() {
+                bail!("{} stubbed functions not in the known list", unknown.len());
+            }
         }
         "forms" => {
             // Every distinct instruction form (iced `Code`: mnemonic, operand kinds, prefixes) in the image with its
-            // count, most used first: names and counts only, no bytes (input for `BAREMETAL_FORMS_LIST` of the form test).
+            // count, most used first: names and counts only, no bytes (input for `VICTORY_FORMS_LIST` of the form test).
             let mut counts: std::collections::HashMap<iced_x86::Code, u64> = Default::default();
             for f in baremetal_recomp::discover::discover(&img)? {
                 for i in baremetal_recomp::analyze::decode_function(&img, &f).0 {
@@ -80,10 +104,15 @@ fn main() -> Result<()> {
         }
         "check" => {
             // Static checks over every function; exits non-zero on hard errors.
-            let r = baremetal_recomp::check_image(&img)?;
-            print!("{}", r.render());
-            if r.hard_errors() > 0 {
-                bail!("{} hard errors", r.hard_errors());
+            // `check <pe> [seeds] [--known <file>]`, as `lift-split` would see it.
+            let extra = match args.get(3) {
+                Some(f) => rva_file(f)?,
+                None => vec![],
+            };
+            let r = baremetal_recomp::check_image(&img, &extra)?;
+            print!("{}", r.render(usize::MAX, &known));
+            if r.hard_errors(&known) > 0 {
+                bail!("{} hard findings", r.hard_errors(&known));
             }
         }
         "tables" => {

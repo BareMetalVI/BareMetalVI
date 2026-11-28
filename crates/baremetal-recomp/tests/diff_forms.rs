@@ -4,8 +4,8 @@
 //! runs the instruction, and dumps all of it. The x86-64 original runs under Rosetta 2 and the lifted C on arm64, and
 //! every difference in a GPR, a defined flag, a ymm register or the memory block is reported with its encoding.
 //!
-//! `BAREMETAL_FORMS` picks forms by mnemonic substring (comma separated, e.g. `vpermps,shl`), `BAREMETAL_FORMS_BATCH`
-//! sets the snippets per build (default 400), `BAREMETAL_FORMS_LIST=<file>` restricts to the forms named in a file of
+//! `VICTORY_FORMS` picks forms by mnemonic substring (comma separated, e.g. `vpermps,shl`), `VICTORY_FORMS_BATCH`
+//! sets the snippets per build (default 400), `VICTORY_FORMS_LIST=<file>` restricts to the forms named in a file of
 //! `Code` names (as `baremetal-recomp forms <pe>` prints them). The report goes to stderr and to
 //! `<target tmp>/diff_forms/report.txt`.
 #![cfg(target_os = "macos")]
@@ -517,13 +517,13 @@ fn every_supported_instruction_form_matches_x86() {
         eprintln!("skipped: needs Rosetta 2 and clang");
         return;
     }
-    let pick: Vec<String> = std::env::var("BAREMETAL_FORMS")
+    let pick: Vec<String> = std::env::var("VICTORY_FORMS")
         .map(|s| s.split(',').map(|x| x.trim().to_lowercase()).collect())
         .unwrap_or_default();
-    let list: Option<BTreeSet<String>> = std::env::var("BAREMETAL_FORMS_LIST")
+    let list: Option<BTreeSet<String>> = std::env::var("VICTORY_FORMS_LIST")
         .ok()
         .map(|p| std::fs::read_to_string(p).unwrap().split_whitespace().map(str::to_owned).collect());
-    let batch: usize = std::env::var("BAREMETAL_FORMS_BATCH").ok().and_then(|s| s.parse().ok()).unwrap_or(400);
+    let batch: usize = std::env::var("VICTORY_FORMS_BATCH").ok().and_then(|s| s.parse().ok()).unwrap_or(400);
 
     // Enumerate, encode, and keep what the lifter takes.
     let mut forms: Vec<Form> = vec![];

@@ -164,14 +164,27 @@ impl L<'_> {
     }
 
     pub(super) fn vex(&mut self, i: &Instruction) -> R<bool> {
-        if i.code().encoding() != iced_x86::EncodingKind::VEX {
-            return Ok(false);
-        }
         let m = i.mnemonic();
+        let evex_ok = matches!(m, M::Vpminsq | M::Vpminuq | M::Vpmaxsq | M::Vpmaxuq);
+        match i.code().encoding() {
+            iced_x86::EncodingKind::VEX => {}
+            iced_x86::EncodingKind::EVEX if evex_ok => {}
+            _ => return Ok(false),
+        }
         let hn = h(m);
         let imm = || imm8(i);
         match m {
             // ---- three-operand, per 128-bit half ----
+            // AVX-512VL 64-bit min/max (EVEX, the STL's vectorised `minmax_element`), as the title's DLLs use them:
+            // no mask, no broadcast. The 128-bit form zeroes the rest of the register, as VEX does.
+            M::Vpminsq | M::Vpminuq | M::Vpmaxsq | M::Vpmaxuq
+                if i.op_count() == 3
+                    && i.op_kind(1) == OpKind::Register
+                    && i.op_mask() == iced_x86::Register::None
+                    && !i.is_broadcast() =>
+            {
+                self.lane(i, &hn, &[1, 2], &[], None)?
+            }
             M::Vaddps | M::Vaddpd | M::Vsubps | M::Vsubpd | M::Vmulps | M::Vmulpd | M::Vdivps
             | M::Vdivpd | M::Vminps | M::Vminpd | M::Vmaxps | M::Vmaxpd | M::Vxorps | M::Vxorpd
             | M::Vandps | M::Vandpd | M::Vorps | M::Vorpd | M::Vandnps | M::Vandnpd | M::Vpxor

@@ -126,6 +126,8 @@ static inline int sat_u8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 static inline int sat_s16(s64 v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : (int)v; }
 static inline int sat_u16(s64 v) { return v < 0 ? 0 : v > 65535 ? 65535 : (int)v; }
 #define LB(nm, N, e) static inline X128 h_##nm(X128 a, X128 b) { X128 r; LP(N) { e; } return r; }
+LB(vpminsq, 2, r.sq[k] = a.sq[k] < b.sq[k] ? a.sq[k] : b.sq[k]) LB(vpminuq, 2, r.q[k] = a.q[k] < b.q[k] ? a.q[k] : b.q[k])
+LB(vpmaxsq, 2, r.sq[k] = a.sq[k] > b.sq[k] ? a.sq[k] : b.sq[k]) LB(vpmaxuq, 2, r.q[k] = a.q[k] > b.q[k] ? a.q[k] : b.q[k])
 LB(vpaddb, 16, r.b[k] = a.b[k] + b.b[k]) LB(vpaddw, 8, r.w[k] = a.w[k] + b.w[k])
 LB(vpaddd, 4, r.d[k] = a.d[k] + b.d[k]) LB(vpaddq, 2, r.q[k] = a.q[k] + b.q[k])
 LB(vpsubb, 16, r.b[k] = a.b[k] - b.b[k]) LB(vpsubw, 8, r.w[k] = a.w[k] - b.w[k])

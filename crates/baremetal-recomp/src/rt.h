@@ -1,4 +1,4 @@
-/* victory-recomp runtime: the contract between lifted code and the host.
+/* baremetal-recomp runtime: the contract between lifted code and the host.
  * Guest pointers are host pointers. The image is mapped at `IMG` (host) with
  * relocations already applied, so guest address == IMG + rva. */
 #include <stdint.h>

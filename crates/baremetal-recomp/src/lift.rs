@@ -1123,7 +1123,7 @@ fn shared_accesses(code: &str) -> String {
 /// VEX instruction that names an xmm/ymm register, or vzeroupper/vzeroall.
 fn uses_vector(i: &Instruction) -> bool {
     use iced_x86::EncodingKind;
-    i.code().encoding() == EncodingKind::VEX
+    matches!(i.code().encoding(), EncodingKind::VEX | EncodingKind::EVEX)
         && (matches!(i.mnemonic(), Mnemonic::Vzeroupper | Mnemonic::Vzeroall)
             || (0..i.op_count()).any(|n| {
                 i.op_kind(n) == OpKind::Register
@@ -1161,9 +1161,45 @@ pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
     }
 }
 
+/// Code that runs on from the end of a stretch of instructions into `next`, which is not this function's: a tail call
+/// when a function starts there (the extent of the one before was cut short), else a trap.
+fn fall_on(l: &L, next: u64, why: &str) -> String {
+    if (l.ctx.is_func)(next) {
+        format!("{{ {}; {}(c); return; }}", l.sp(), name(next, l.ctx.image_base))
+    } else {
+        format!("rt_trap(\"{why}\");")
+    }
+}
+
+/// Reachable instructions of `f` whose flow runs on (not a jump, return, trap or call) into an address that is neither
+/// its next decoded instruction nor a function start: each traps at run time if it is reached (`fell off end of
+/// function`, `fell into a merged part`, undecodable bytes). The addresses run into, as VAs.
+pub fn fall_offs(ctx: &Ctx, f: &FuncIn) -> Vec<u64> {
+    use iced_x86::FlowControl as FC;
+    let seen = reachable(f);
+    let mut out = vec![];
+    for (k, i) in f.ins.iter().enumerate() {
+        let ends = matches!(i.flow_control(), FC::Return | FC::UnconditionalBranch | FC::IndirectBranch | FC::Call | FC::IndirectCall)
+            || matches!(i.mnemonic(), Mnemonic::Int3 | Mnemonic::Ud2 | Mnemonic::Hlt | Mnemonic::Int);
+        if ends || !seen.contains(&i.ip()) {
+            continue;
+        }
+        // MSVC puts a `nop` after a call that does not return (`_CxxThrowException`, `__fastfail` wrappers).
+        if i.mnemonic() == Mnemonic::Nop && k > 0 && f.ins[k - 1].next_ip() == i.ip() && matches!(f.ins[k - 1].flow_control(), FC::Call | FC::IndirectCall) {
+            continue;
+        }
+        let next = i.next_ip();
+        if f.ins.get(k + 1).is_some_and(|n| n.ip() == next) || (ctx.is_func)(next) {
+            continue;
+        }
+        out.push(next);
+    }
+    out
+}
+
 /// The instructions reachable from the entry, the landing pads and the chained parts by falling through, branching and
 /// the recovered jump tables.
-fn reachable(f: &FuncIn) -> std::collections::HashSet<u64> {
+pub fn reachable(f: &FuncIn) -> std::collections::HashSet<u64> {
     use iced_x86::FlowControl as FC;
     let at: std::collections::HashMap<u64, usize> = f.ins.iter().enumerate().map(|(k, i)| (i.ip(), k)).collect();
     let mut seen = std::collections::HashSet::new();
@@ -1196,7 +1232,8 @@ fn reachable(f: &FuncIn) -> std::collections::HashSet<u64> {
                     break;
                 }
                 FC::Return => break,
-                FC::Exception if matches!(i.mnemonic(), Mnemonic::Ud2) => break,
+                // They trap (`rt_trap`): what follows is not reached from here.
+                _ if matches!(i.mnemonic(), Mnemonic::Ud2 | Mnemonic::Int3 | Mnemonic::Int | Mnemonic::Hlt) => break,
                 _ => {}
             }
         }
@@ -1284,8 +1321,8 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     let mut expect = f.begin_va;
     for i in f.ins {
         if i.ip() != expect {
-            // Start of a merged part: nothing falls into it.
-            l.o.push_str("rt_trap(\"fell into a merged part\");\n");
+            // Start of a merged part: what falls through the code before it goes on at `expect`, as on x86.
+            l.o.push_str(&fall_on(&l, expect, "fell into a merged part"));
         }
         expect = i.next_ip();
         if labels.contains(&i.ip()) {
@@ -1305,12 +1342,13 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         }
     }
     // Falling off the end of a function is only legal after a non-returning call.
+    let tail = fall_on(&l, expect, "fell off end of function");
     if l.jt.is_empty() {
-        l.o.push_str("rt_trap(\"fell off end of function\"); }\n");
+        let _ = writeln!(l.o, "{tail} }}");
     } else {
         // The function's dispatch through its tables of addresses (`jt`, the address read); one not among the
         // cases (no instruction here) goes to the dispatcher, as an untabled jump would.
-        let mut sw = String::from("rt_trap(\"fell off end of function\");\nJT:; switch (jt - (u64)IMG + IMAGE_BASE) { ");
+        let mut sw = format!("{tail}\nJT:; switch (jt - (u64)IMG + IMAGE_BASE) {{ ");
         for t in &l.jt {
             let _ = write!(sw, "case {t:#x}ull: goto L_{t:x}; ");
         }
@@ -1396,6 +1434,28 @@ mod tests {
         let f = FuncIn { entries: vec![entry + 1], ..f };
         let c = lift_function(&ctx, &f).unwrap();
         assert!(c.contains(&format!("void f_{:x}(Cpu *c) {{ (void)c; rt_trap(", entry + 1 - BASE)), "{c}");
+    }
+
+    #[test]
+    fn falling_off_the_end_tail_calls_a_function_there_and_traps_otherwise() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.mov(eax, 1).unwrap();
+        a.add(eax, 2).unwrap();
+        let bytes = a.assemble(at).unwrap();
+        let next = at + bytes.len() as u64;
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let f = FuncIn { begin_va: at, end_va: next, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
+        let with = move |va: u64| va == at || va == next;
+        let ctx = Ctx { image_base: BASE, is_func: &with };
+        let c = lift_function(&ctx, &f).unwrap();
+        assert!(c.contains(&format!("f_{:x}(c); return; }}", next - BASE)), "{c}");
+        assert!(fall_offs(&ctx, &f).is_empty());
+        let without = move |va: u64| va == at;
+        let ctx = Ctx { image_base: BASE, is_func: &without };
+        assert!(lift_function(&ctx, &f).unwrap().contains("rt_trap(\"fell off end of function\")"));
+        assert_eq!(fall_offs(&ctx, &f), vec![next]);
     }
 
     #[test]

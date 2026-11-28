@@ -137,6 +137,15 @@ pub fn escaping_targets(img: &Image, funcs: &[Func]) -> (Vec<u32>, Vec<u32>) {
     (free.into_iter().collect(), inside.into_iter().collect())
 }
 
+/// Whether code can start at `t`: its first instruction decodes and is not `add [rax], al` (the bytes `00 00`, zeros).
+fn plausible_start(img: &Image, t: u32) -> bool {
+    let Some(b) = img.bytes(t, 15.min(section_end(img, t).saturating_sub(t) as usize)) else { return false };
+    if b.starts_with(&[0, 0]) {
+        return false;
+    }
+    !Decoder::with_ip(64, b, 0, DecoderOptions::NONE).decode().is_invalid()
+}
+
 /// All functions: `.pdata` entries plus discovered leaf functions and thunks.
 pub fn discover(img: &Image) -> anyhow::Result<Vec<Func>> {
     discover_with(img, &[])
@@ -157,17 +166,20 @@ pub fn discover_with(img: &Image, extra: &[u32]) -> anyhow::Result<Vec<Func>> {
     if let Some(t) = &img.info.tls {
         pending.extend(&t.callback_rvas);
     }
+    // Pointers and branch targets also land in data kept in an executable section (constants and tables of a DLL
+    // with merged sections, junk decoded from them): such a start is no function.
+    let plausible = |t: &u32| plausible_start(img, *t);
     for r in img.dir64_relocs() {
         if let Some(b) = img.bytes(r, 8) {
             let t = u64::from_le_bytes(b.try_into().unwrap()).wrapping_sub(img.info.image_base);
-            if t <= u32::MAX as u64 {
+            if t <= u32::MAX as u64 && plausible(&(t as u32)) {
                 pending.push(t as u32);
             }
         }
     }
     for f in known.iter().take(pdata_n) {
         pending.extend(img.handler_seeds(f));
-        pending.extend(walk(img, f.begin, f.end).1);
+        pending.extend(walk(img, f.begin, f.end).1.into_iter().filter(plausible));
     }
     let mut starts: BTreeSet<u32> = BTreeSet::new();
     let mut gap: Vec<u32> = vec![];
@@ -185,7 +197,7 @@ pub fn discover_with(img: &Image, extra: &[u32]) -> anyhow::Result<Vec<Func>> {
             .first()
             .map_or(u32::MAX, |f| f.begin);
         let (_, targets) = walk(img, t, limit.min(next_known));
-        pending.extend(targets);
+        pending.extend(targets.into_iter().filter(plausible));
         gap.push(t);
     }
     // Final extents with every start known.
@@ -228,5 +240,7 @@ pub fn discover_with(img: &Image, extra: &[u32]) -> anyhow::Result<Vec<Func>> {
         }
     }
     known.sort_by_key(|f| f.begin);
+    // A DLL's `.pdata` can list the same entry several times (identical copies): one function each.
+    known.dedup_by_key(|f| f.begin);
     Ok(known)
 }

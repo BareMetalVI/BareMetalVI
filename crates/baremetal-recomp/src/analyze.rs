@@ -23,6 +23,8 @@ pub struct JumpTable {
     pub targets: Vec<u32>,
     /// The size came from a range check on the index (else the table ran as far as its entries stayed in code).
     pub bounded: bool,
+    /// Bytes per entry: the table is `targets.len() * entry_size` bytes of data at `table_rva`.
+    pub entry_size: u32,
 }
 
 /// Decodes one function. Returns instructions and whether decoding hit garbage.
@@ -31,6 +33,11 @@ pub struct JumpTable {
 /// decode off until it happens to realign, so every branch target and jump-table case that is not an instruction start
 /// is decoded from there on (the junk that overlaps it is dropped), until nothing new turns up.
 pub fn decode_function(img: &Image, f: &Func) -> (Vec<Instruction>, bool) {
+    decode_function_ext(img, f, &[])
+}
+
+/// [`decode_function`] where `data` (VA ranges: tables of other parts of the same function) is known not to be code.
+pub fn decode_function_ext(img: &Image, f: &Func, data: &[(u64, u64)]) -> (Vec<Instruction>, bool) {
     let Some(code) = img.bytes(f.begin, (f.end - f.begin) as usize) else {
         return (vec![], true);
     };
@@ -52,23 +59,26 @@ pub fn decode_function(img: &Image, f: &Func) -> (Vec<Instruction>, bool) {
     }
     let mut tried: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for _ in 0..8 {
+        let ins_now: Vec<Instruction> = by_ip.values().copied().collect();
+        let tables = find_jump_tables(img, f, &ins_now);
+        // A table inside the function is data: the junk it decodes as has branches into the middle of real code
+        // (rva 0x1aa24 of a DLL, `jle` into a `lea` of a cold tail), which must not resync the decode there.
+        let data: Vec<(u64, u64)> = data
+            .iter()
+            .copied()
+            .chain(tables.iter()
+            .map(|t| (base + t.table_rva as u64, base + t.table_rva as u64 + (t.targets.len() as u32 * t.entry_size) as u64)))
+            .collect();
         let mut wanted: Vec<u64> = by_ip
             .values()
             .filter(|i| {
-                matches!(
-                    i.flow_control(),
-                    iced_x86::FlowControl::ConditionalBranch | iced_x86::FlowControl::UnconditionalBranch
-                ) && i.op0_kind() == OpKind::NearBranch64
+                matches!(i.flow_control(), iced_x86::FlowControl::ConditionalBranch | iced_x86::FlowControl::UnconditionalBranch)
+                    && i.op0_kind() == OpKind::NearBranch64
+                    && !data.iter().any(|&(b, e)| i.ip() < e && i.next_ip() > b)
             })
             .map(|i| i.near_branch_target())
             .collect();
-        let ins_now: Vec<Instruction> = by_ip.values().copied().collect();
-        wanted.extend(
-            find_jump_tables(img, f, &ins_now)
-                .iter()
-                .filter(|t| t.bounded)
-                .flat_map(|t| t.targets.iter().map(|&r| base + r as u64)),
-        );
+        wanted.extend(tables.iter().filter(|t| t.bounded).flat_map(|t| t.targets.iter().map(|&r| base + r as u64)));
         wanted.retain(|t| (ip0..end_ip).contains(t) && !by_ip.contains_key(t) && tried.insert(*t));
         if wanted.is_empty() {
             break;
@@ -105,6 +115,16 @@ pub fn decode_function(img: &Image, f: &Func) -> (Vec<Instruction>, bool) {
             }
         }
     }
+    // What decoded from the bytes of a table sized by a range check (its own, or another part's) is data, not code: a
+    // chained `.pdata` part may even start on one (a DLL's cold part opens with the table of its parent's switch), and
+    // taking it for code makes junk reachable.
+    let ins_now: Vec<Instruction> = by_ip.values().copied().collect();
+    let own: Vec<(u64, u64)> = find_jump_tables(img, f, &ins_now)
+        .iter()
+        .filter(|t| t.bounded)
+        .map(|t| (base + t.table_rva as u64, base + t.table_rva as u64 + (t.targets.len() as u32 * t.entry_size) as u64))
+        .collect();
+    by_ip.retain(|&ip, i| !own.iter().chain(data).any(|&(b, e)| ip < e && ip + i.len() as u64 > b));
     (by_ip.into_values().collect(), bad)
 }
 
@@ -251,7 +271,7 @@ pub fn find_jump_tables_ext(
             targets.push(t);
         }
         if targets.len() >= 2 || (bound.is_some() && !targets.is_empty()) {
-            out.push(JumpTable { jmp_rva, table_rva, targets, bounded: bound.is_some() });
+            out.push(JumpTable { jmp_rva, table_rva, targets, bounded: bound.is_some(), entry_size: size });
         }
     }
     out
