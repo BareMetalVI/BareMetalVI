@@ -1726,7 +1726,7 @@ product of the lanes (`WaveActiveProduct`, identity `1.0` for `f32` or `1` for `
 results (`split_wave_tests::a_whole_wave_product_multiplies_both_halves` and
 `split_wave_tests::whole_wave_const_uniform_prefixes_integer_products_and_readfirstlane_run_across_halves`
 run them on Metal). For `f32`, the host multiplies in its own order, so the last bits may differ
-from the console's; `u32` wrapping multiplication is exact. Prefix products are still refused.
+from the console's; `u32` wrapping multiplication is exact. Prefix products are not refused: `wave::per_lane` takes a prefix of any operation whose identity the inactive lanes hold, and the prefix arm of the reduction lowering gives `v_mul_f32` and `v_mul_lo_u32` prefixes `wavePrefixOp` with the product kind (and, on split waves, the lower half's product for the upper half). No test runs a prefix product yet.
 
 Inside a whole-wave section, `v_cndmask_b32` also follows constant/uniform active-lane terms (for
 example `v_cndmask_b32 vdst, 0, s_stride, s_mask`), idempotent reduction active-lane inputs, and
