@@ -1122,6 +1122,167 @@ fn an_image_descriptors_tail_dwords_read_as_data_translate() {
     assert!(shader.is_ok(), "{:?}", shader.err());
 }
 
+// `memory_tests`' descriptor-word dispatches (#545) run only on Windows (WARP), so their
+// programs live here and translate on every host too. Each scales the descriptor index of root
+// constant s0 to whole descriptors and adds it to the table at s[4:5], whose high half is the
+// inline constant 0 (source 0x80: 0x00 would copy s0, a high half the tracer cannot follow)
+// carried through SCC, then loads the entry and stores what it reads through the result UAV.
+const INDEXED_ENTRY: [u32; 7] = [
+    0xBE85_0380, // s_mov_b32 s5, 0
+    0xF408_0202,
+    0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the result UAV, table dword 0)
+    0x8F02_8500, // s_lshl_b32 s2, s0, 5
+    0x8002_0402, // s_add_u32 s2, s4, s2
+    0x8003_FDFF,
+    0x0000_0000, // s_add_u32 s3, scc, 0
+];
+
+/// A size query: dwords 0-3 of the entry, dword 1 null-tested, then only the size fields of
+/// dwords 1-3 the table holds (a whole dword would show bits it gives as 0, which is refused).
+pub(super) fn size_query_at_an_index() -> Vec<u32> {
+    let mut w = INDEXED_ENTRY.to_vec();
+    w.extend([
+        0xF408_0401,
+        0xFA00_0000, // s_load_dwordx4 s[16:19], s[2:3], 0
+        0xBF8C_0000, // s_waitcnt 0
+        0xBF00_8011, // s_cmp_eq_i32 s17, 0
+        0x8714_FF11,
+        0xC000_0001, // s_and_b32 s20, s17, 0xc0000001 (width low bits, texture marker)
+        0x8712_FF12,
+        0x3FFF_FFFF, // s_and_b32 s18, s18, 0x3fffffff
+        0x8713_FF13,
+        0xF00F_FFFF, // s_and_b32 s19, s19, 0xf00fffff (all but tiling)
+        0x7E02_0214, // v_mov_b32 v1, s20
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0x7E02_0212, // v_mov_b32 v1, s18
+        0xE070_0004,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:4
+        0x7E02_0213, // v_mov_b32 v1, s19
+        0xE070_0008,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:8
+        0xBF81_0000, // s_endpgm
+    ]);
+    w
+}
+
+/// A buffer's address words: dwords 0-1 of the entry, stored without dword 1's swizzle (bits
+/// 30-31, which the table gives as 0).
+pub(super) fn buffer_address_at_an_index() -> Vec<u32> {
+    let mut w = INDEXED_ENTRY.to_vec();
+    w.extend([
+        0xF404_0401,
+        0xFA00_0000, // s_load_dwordx2 s[16:17], s[2:3], 0
+        0xBF8C_0000, // s_waitcnt 0
+        0x8711_FF11,
+        0x3FFF_FFFF, // s_and_b32 s17, s17, 0x3fffffff (address high, stride)
+        0x7E02_0210, // v_mov_b32 v1, s16
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0x7E02_0211, // v_mov_b32 v1, s17
+        0xE070_0004,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:4
+        0xBF81_0000, // s_endpgm
+    ]);
+    w
+}
+
+/// An image's tail dwords: the whole entry, read by an `image_load`, then dwords 5-7 stored.
+pub(super) fn tail_dwords_at_an_index() -> Vec<u32> {
+    let mut w = INDEXED_ENTRY.to_vec();
+    w.extend([
+        0xF40C_0301,
+        0xFA00_0000, // s_load_dwordx8 s[12:19], s[2:3], 0
+        0xBF8C_0000, // s_waitcnt 0
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xF000_1F08,
+        0x0003_0200, // image_load v[2:5], v[0:1], s[12:19] dmask:0xf dim:2D unorm
+        0xBF8C_0000, // s_waitcnt 0
+        0x7E02_0211, // v_mov_b32 v1, s17
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0x7E02_0212, // v_mov_b32 v1, s18
+        0xE070_0004,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:4
+        0x7E02_0213, // v_mov_b32 v1, s19
+        0xE070_0008,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:8
+        0xBF81_0000, // s_endpgm
+    ]);
+    w
+}
+
+/// The layout of those programs: the index as a root constant (user data 0), the table at user
+/// data 4 with the result UAV at its dword 0 and the entry's view (`kind`, `stride`, `dwords`)
+/// at dword 32.
+pub(super) fn indexed_entry_layout(
+    kind: ResourceType,
+    stride: u32,
+    dwords: u8,
+) -> (Vec<RootParam>, Vec<UsedResource>) {
+    let table = RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data: 4,
+        slot: 1,
+    };
+    let view = |kind, table_offset_dwords, stride, dwords| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride,
+        dwords,
+        user_data: 4,
+        slot: 1,
+    };
+    (
+        vec![root_const(0, 1), table],
+        vec![view(ResourceType::Uav, 0, 0, 4), view(kind, 32, stride, dwords)],
+    )
+}
+
+/// Those programs track (the table's address and its SCC carry) and lower, reading the view
+/// addresses: `memory_tests` dispatches them only on Windows.
+#[test]
+fn descriptor_words_at_an_index_translate() {
+    let programs = [
+        ("size query", size_query_at_an_index(), ResourceType::Srv, 0, 4),
+        ("buffer address", buffer_address_at_an_index(), ResourceType::Srv, 16, 4),
+        ("tail dwords, SRV", tail_dwords_at_an_index(), ResourceType::Srv, 0, 8),
+        ("tail dwords, UAV", tail_dwords_at_an_index(), ResourceType::Uav, 0, 8),
+    ];
+    for (label, words, kind, stride, dwords) in programs {
+        let (layout, used) = indexed_entry_layout(kind, stride, dwords);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [1, 1, 1] }),
+            code: bytes_of(&words),
+        };
+        let p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .unwrap_or_else(|e| panic!("{label}: track: {e:?}"));
+        let io = io::raise(&p, &native).unwrap();
+        let l = lower::lower(&Parts {
+            native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
+            atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
+            wave32_host: false, zero_copy_memory: false, view_marks: false,
+            rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
+        })
+        .unwrap_or_else(|e| panic!("{label}: lower: {e:?}"));
+        assert!(l.view_addresses, "{label}");
+    }
+}
+
 #[test]
 fn refusal2_pixel_system_inputs_lower_when_declared() {
     // Reads v0..v6 = Position.xyzw, FrontFace, Ancillary, SampleCoverage
