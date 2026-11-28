@@ -7,6 +7,7 @@
 //! host (the recompiler's) maps images the same way.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use baremetal_pe::layout::{self, dir};
@@ -94,6 +95,8 @@ pub struct NativeImage {
     base: usize,
     len: usize,
     info: ImageInfo,
+    patched: AtomicBool,
+    stubs: Mutex<Option<(usize, usize)>>,
 }
 
 // SAFETY: the base is just an address; the image has no interior state.
@@ -127,6 +130,8 @@ impl NativeImage {
             base: region as usize,
             len,
             info,
+            patched: AtomicBool::new(false),
+            stubs: Mutex::new(None),
         };
         if let Err(err) = image.copy_sections(bytes).and_then(|()| image.relocate(bytes)) {
             // SAFETY: fresh mapping not yet exposed to unwind tables or title code.
@@ -327,6 +332,10 @@ impl NativeImage {
     /// two share a page, as the host's page may be larger than the PE's).
     /// Call it once imports are bound; the headers become read-only.
     pub fn finalize(&self) -> Result<()> {
+        if !self.patched.swap(true, Ordering::AcqRel) {
+            #[cfg(target_arch = "x86_64")]
+            self.patch_rosetta_loops();
+        }
         let page = mem::page_size();
         let mut pages = vec![0u32; self.len / page];
         pages[0] |= SCN_MEM_READ; // headers
@@ -365,6 +374,106 @@ impl NativeImage {
         Ok(())
     }
 
+    /// Rewrites `cache_hint_loop` and `clzero` loop patterns in executable
+    /// sections while the mapping is still `READ_WRITE`, before `finalize`
+    /// marks `.text` `READ_EXECUTE` (#110).
+    #[cfg(target_arch = "x86_64")]
+    fn patch_rosetta_loops(&self) {
+        use crate::rosetta_loops::{
+            CLZERO_LOOP_LEN, ClzeroSite, clzero_site_jump, clzero_trampoline, patch_enabled,
+            scan_and_nop_cache_hints,
+        };
+
+        if !patch_enabled() {
+            return;
+        }
+        let mut cache_patched = 0usize;
+        let mut clzero_sites: Vec<ClzeroSite> = Vec::new();
+        for s in &self.info.sections {
+            if s.characteristics & SCN_MEM_EXECUTE == 0 {
+                continue;
+            }
+            let len = if s.virtual_size == 0 {
+                s.file_size
+            } else {
+                s.file_size.min(s.virtual_size)
+            } as usize;
+            let rva = s.rva as usize;
+            if len < CLZERO_LOOP_LEN || rva.checked_add(len).is_none_or(|end| end > self.len) {
+                continue;
+            }
+            // SAFETY: inside our `READ_WRITE` mapping before `finalize` protects or executes it.
+            let slice =
+                unsafe { std::slice::from_raw_parts_mut((self.base + rva) as *mut u8, len) };
+            cache_patched += scan_and_nop_cache_hints(rva, slice, &mut clzero_sites);
+        }
+
+        let mut clzero_patched = 0usize;
+        if !clzero_sites.is_empty() {
+            let page = mem::page_size();
+            let stub_cap = (clzero_sites.len() * 192).next_multiple_of(page);
+            if let Some(pool) = alloc_stubs_near(self.base, self.len, stub_cap) {
+                let mut used = 0usize;
+                for site in &clzero_sites {
+                    let site_addr = (self.base + site.rva) as u64;
+                    let stub_addr = (pool + used) as u64;
+                    let (Some(code), Some(jmp)) = (
+                        clzero_trampoline(site_addr, stub_addr, site.limit_reg),
+                        clzero_site_jump(site_addr, stub_addr),
+                    ) else {
+                        continue;
+                    };
+                    if used + code.len() > stub_cap {
+                        break;
+                    }
+                    // SAFETY: `pool` has `stub_cap` writable bytes; `site` lies inside our writable image.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            code.as_ptr(),
+                            (pool + used) as *mut u8,
+                            code.len(),
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            jmp.as_ptr(),
+                            site_addr as *mut u8,
+                            CLZERO_LOOP_LEN,
+                        );
+                    }
+                    used += code.len();
+                    clzero_patched += 1;
+                }
+                // SAFETY: `pool..pool + stub_cap` is owned by this image and now finalized to RX.
+                let ok = clzero_patched > 0
+                    && unsafe {
+                        mem::protect(pool as *mut u8, stub_cap, Protect::READ_EXECUTE).is_ok()
+                    };
+                if ok {
+                    // SAFETY: valid executable mapping.
+                    unsafe { mem::flush_icache(pool as *mut u8, stub_cap) };
+                    *self.stubs.lock().unwrap_or_else(|e| e.into_inner()) = Some((pool, stub_cap));
+                } else {
+                    // SAFETY: unused or unprotectable stub mapping; no site jumps to it if unpatched.
+                    let _ = unsafe { mem::release(pool as *mut u8, stub_cap) };
+                }
+            } else {
+                tracing::warn!(
+                    base = format_args!("{:#x}", self.base),
+                    sites = clzero_sites.len(),
+                    "no free range within ±2 GiB for clzero loop stubs; signal fallback stays active"
+                );
+            }
+        }
+
+        if cache_patched > 0 || clzero_patched > 0 {
+            tracing::info!(
+                base = format_args!("{:#x}", self.base),
+                clzero_loops = clzero_patched,
+                cache_hint_loops = cache_patched,
+                "patched Rosetta-unsupported cache-line loops"
+            );
+        }
+    }
+
     /// Unmaps the image.
     ///
     /// # Safety
@@ -374,9 +483,46 @@ impl NativeImage {
         #[cfg(target_arch = "x86_64")]
         super::run::forget_image(self.base);
         seh::unwind::remove_image(self.base);
+        if let Some((pool, size)) = self.stubs.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // SAFETY: forwarded from the caller.
+            unsafe { mem::release(pool as *mut u8, size) }.ok();
+        }
         // SAFETY: forwarded from the caller.
         unsafe { mem::release(self.base as *mut u8, self.len) }.ok();
     }
+}
+
+/// Allocates `size` writable bytes within `rel32` reach of every byte in
+/// `base..base + image_len`.
+#[cfg(target_arch = "x86_64")]
+fn alloc_stubs_near(base: usize, image_len: usize, size: usize) -> Option<usize> {
+    const MAX_DIST: usize = 0x7FFF_0000;
+    let page = mem::page_size();
+    let image_end = base.saturating_add(image_len);
+    for step in 0..2048usize {
+        let delta = step << 20;
+        if let Some(below) = base.checked_sub(size.saturating_add(delta)) {
+            let want = below & !(page - 1);
+            if want >= page
+                && image_end.saturating_sub(want) <= MAX_DIST
+                // SAFETY: fixed-address reservation without overwrite; fails if occupied.
+                && let Ok(ptr) = unsafe { mem::alloc(Some(want), size, Protect::READ_WRITE) }
+            {
+                return Some(ptr as usize);
+            }
+        }
+        if let Some(above) = image_end.checked_add(delta) {
+            let want = above.next_multiple_of(page);
+            if let Some(stub_end) = want.checked_add(size)
+                && stub_end.saturating_sub(base) <= MAX_DIST
+                // SAFETY: as above.
+                && let Ok(ptr) = unsafe { mem::alloc(Some(want), size, Protect::READ_WRITE) }
+            {
+                return Some(ptr as usize);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -657,5 +803,199 @@ mod tests {
             dll_b.unmap();
             dll_a.unmap();
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn finalize_patches_clzero_and_cache_hint_loops_and_runs_without_sigill() {
+        use crate::native::bridge::call_win64;
+        use crate::native::run::spawn_title_thread;
+
+        // Build a synthetic PE32+ image with four functions in `.text` at RVA 0x1000:
+        // fn0 (+0x00): win64 (rcx=start, rdx=limit, r8=out_flags_ptr) -> rax
+        //   mov rax, rcx; clzero; add rax, 0x40; cmp rax, rdx; jb -12; pushfq; pop r9; mov [r8], r9; ret
+        // fn1 (+0x40): win64 (rcx=limit, rdx=start, r8=out_flags_ptr) -> rax  (limit in rcx -> rdx scratch!)
+        //   mov rax, rdx; clzero; add rax, 0x40; cmp rax, rcx; jb -12; pushfq; pop r9; mov [r8], r9; ret
+        // fn2 (+0x80): win64 (rcx=start, rdx=limit, r8=out_flags_ptr) -> rax  (4B clwb [rax], jb)
+        //   mov rax, rcx; clwb [rax]; add rax, 0x40; cmp rax, rdx; jb -13; pushfq; pop r9; mov [r8], r9; ret
+        // fn3 (+0xC0): win64 (rcx=start, rdx=limit, r8=out_flags_ptr) -> rax  (5B clflushopt [r9], jbe)
+        //   mov r9, rcx; clflushopt [r9]; add r9, 0x40; cmp r9, rdx; jbe -14; pushfq; pop r10; mov [r8], r10; mov rax, r9; ret
+        let mut text = vec![0xCCu8; 0x200];
+        let fn0 = [
+            0x48, 0x89, 0xC8, // mov rax, rcx
+            0x0F, 0x01, 0xFC, // clzero
+            0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
+            0x48, 0x39, 0xD0, // cmp rax, rdx
+            0x72, 0xF4, // jb -12
+            0x9C, 0x41, 0x59, // pushfq; pop r9
+            0x4D, 0x89, 0x08, // mov [r8], r9
+            0xC3, // ret
+        ];
+        let fn1 = [
+            0x48, 0x89, 0xD0, // mov rax, rdx
+            0x0F, 0x01, 0xFC, // clzero
+            0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
+            0x48, 0x39, 0xC8, // cmp rax, rcx (limit == rcx!)
+            0x72, 0xF4, // jb -12
+            0x9C, 0x41, 0x59, // pushfq; pop r9
+            0x4D, 0x89, 0x08, // mov [r8], r9
+            0x48, 0x01, 0xCA, // add rdx, rcx (verifies both rcx and rdx stayed intact!)
+            0x48, 0x29, 0xCA, // sub rdx, rcx
+            0xC3, // ret
+        ];
+        let fn2 = [
+            0x48, 0x89, 0xC8, // mov rax, rcx
+            0x66, 0x0F, 0xAE, 0x30, // clwb [rax]
+            0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
+            0x48, 0x39, 0xD0, // cmp rax, rdx
+            0x72, 0xF3, // jb -13
+            0x9C, 0x41, 0x59, // pushfq; pop r9
+            0x4D, 0x89, 0x08, // mov [r8], r9
+            0xC3, // ret
+        ];
+        let fn3 = [
+            0x49, 0x89, 0xC9, // mov r9, rcx
+            0x66, 0x41, 0x0F, 0xAE, 0x39, // clflushopt [r9]
+            0x49, 0x83, 0xC1, 0x40, // add r9, 0x40
+            0x49, 0x39, 0xD1, // cmp r9, rdx
+            0x76, 0xF2, // jbe -14
+            0x9C, 0x41, 0x5A, // pushfq; pop r10
+            0x4D, 0x89, 0x10, // mov [r8], r10
+            0x4C, 0x89, 0xC8, // mov rax, r9
+            0xC3, // ret
+        ];
+        text[0x00..0x00 + fn0.len()].copy_from_slice(&fn0);
+        text[0x40..0x40 + fn1.len()].copy_from_slice(&fn1);
+        text[0x80..0x80 + fn2.len()].copy_from_slice(&fn2);
+        text[0xC0..0xC0 + fn3.len()].copy_from_slice(&fn3);
+
+        let mut pe = vec![0u8; 0x400];
+        let put16 = |d: &mut [u8], at: usize, v: u16| d[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |d: &mut [u8], at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |d: &mut [u8], at: usize, v: u64| d[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        pe[0..2].copy_from_slice(b"MZ");
+        put32(&mut pe, 0x3C, 0x40);
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        put16(&mut pe, 0x44, baremetal_pe::MACHINE_AMD64);
+        put16(&mut pe, 0x46, 1);
+        put16(&mut pe, 0x54, 240);
+        put16(&mut pe, 0x56, 0x0022);
+        let opt = 0x58;
+        put16(&mut pe, opt, 0x20B);
+        put64(&mut pe, opt + 24, 0x6100_0000_0000);
+        put32(&mut pe, opt + 32, 0x1000);
+        put32(&mut pe, opt + 36, 0x200);
+        put32(&mut pe, opt + 56, 0x2000);
+        put32(&mut pe, opt + 60, 0x200);
+        put32(&mut pe, opt + 108, 16);
+        let sec = opt + 240;
+        pe[sec..sec + 5].copy_from_slice(b".text");
+        put32(&mut pe, sec + 8, 0x200);
+        put32(&mut pe, sec + 12, 0x1000);
+        put32(&mut pe, sec + 16, 0x200);
+        put32(&mut pe, sec + 20, 0x200);
+        put32(&mut pe, sec + 36, SCN_MEM_EXECUTE | SCN_MEM_READ);
+        pe[0x200..0x400].copy_from_slice(&text);
+
+        let img = NativeImage::map(&pe, None).unwrap();
+        img.finalize().unwrap();
+        assert!(img.stubs.lock().unwrap().is_some(), "clzero stub pool allocated");
+        let code_base = img.base() + 0x1000;
+
+        // Running fn2 (clwb) and fn3 (clflushopt) directly on a plain host thread (no TEB, so
+        // `seh::signal` would chain SIGILL to SIG_DFL and abort if unpatched) proves neither
+        // faults under Rosetta.
+        type LoopFn = unsafe extern "win64" fn(u64, u64, *mut u64) -> u64;
+        let mut host_flags = 0u64;
+        // SAFETY: `fn2` and `fn3` are finalized `READ_EXECUTE` win64 functions that only touch `host_flags`.
+        unsafe {
+            let f2: LoopFn = std::mem::transmute(code_base + 0x80);
+            let f3: LoopFn = std::mem::transmute(code_base + 0xC0);
+            assert_eq!(f2(0x1000, 0x1100, &raw mut host_flags), 0x1100);
+            assert_eq!(f3(0x1000, 0x1080, &raw mut host_flags), 0x10C0);
+        }
+
+        extern "win64" fn run_checks(code_base: usize) -> u32 {
+            seh::signal::install();
+            let before = seh::signal::EMULATED.load(Ordering::Relaxed);
+            let page = mem::page_size();
+            // SAFETY: fresh RW buffer for cache-line tests.
+            let buf = unsafe { mem::alloc(None, page, Protect::READ_WRITE).unwrap() };
+            let base = buf as usize;
+            let mut flags = 0u64;
+            let flags_ptr = (&raw mut flags) as u64;
+
+            // 1. Aligned multi-line clzero: zero 3 lines [base+64 .. base+256), canaries outside.
+            unsafe { std::ptr::write_bytes(buf, 0xAA, 512) };
+            let end = unsafe {
+                call_win64(code_base, &[(base + 64) as u64, (base + 256) as u64, flags_ptr])
+            };
+            assert_eq!(end, (base + 256) as u64);
+            assert_eq!(flags & 0x41, 0x40, "rax == limit sets ZF=1, CF=0 ({flags:#x})");
+            let slice = unsafe { std::slice::from_raw_parts(buf, 320) };
+            assert!(slice[..64].iter().all(|&b| b == 0xAA));
+            assert!(slice[64..256].iter().all(|&b| b == 0));
+            assert!(slice[256..320].iter().all(|&b| b == 0xAA));
+
+            // 2. Aligned single-line clzero when start > limit: zeroes 1 line, ZF=0, CF=0.
+            unsafe { std::ptr::write_bytes(buf, 0x55, 256) };
+            let end2 = unsafe {
+                call_win64(code_base, &[(base + 64) as u64, (base + 64) as u64, flags_ptr])
+            };
+            assert_eq!(end2, (base + 128) as u64);
+            assert_eq!(flags & 0x41, 0x00, "rax > limit sets ZF=0, CF=0 ({flags:#x})");
+            let slice2 = unsafe { std::slice::from_raw_parts(buf, 192) };
+            assert!(slice2[..64].iter().all(|&b| b == 0x55));
+            assert!(slice2[64..128].iter().all(|&b| b == 0));
+            assert!(slice2[128..192].iter().all(|&b| b == 0x55));
+
+            // 3. Unaligned clzero with limit in rcx (`fn1`): preserves low 6 bits of rax!
+            unsafe { std::ptr::write_bytes(buf, 0xCC, 320) };
+            let end3 = unsafe {
+                call_win64(
+                    code_base + 0x40,
+                    &[(base + 192 + 13) as u64, (base + 64 + 13) as u64, flags_ptr],
+                )
+            };
+            assert_eq!(end3, (base + 192 + 13) as u64);
+            assert_eq!(flags & 0x41, 0x40, "unaligned rax == limit sets ZF=1, CF=0");
+            let slice3 = unsafe { std::slice::from_raw_parts(buf, 256) };
+            assert!(slice3[..64].iter().all(|&b| b == 0xCC));
+            assert!(slice3[64..192].iter().all(|&b| b == 0));
+            assert!(slice3[192..256].iter().all(|&b| b == 0xCC));
+
+            // 4. 4-byte clwb loop (`jb`) & 5-byte clflushopt loop (`jbe`, inclusive).
+            let end4 = unsafe {
+                call_win64(
+                    code_base + 0x80,
+                    &[(base + 64) as u64, (base + 256) as u64, flags_ptr],
+                )
+            };
+            assert_eq!(end4, (base + 256) as u64);
+            assert_eq!(flags & 0x41, 0x40);
+
+            let end5 = unsafe {
+                call_win64(
+                    code_base + 0xC0,
+                    &[(base + 64) as u64, (base + 192) as u64, flags_ptr],
+                )
+            };
+            assert_eq!(end5, (base + 256) as u64, "jbe flushes the limit line too");
+            assert_eq!(flags & 0x41, 0x00);
+
+            let after = seh::signal::EMULATED.load(Ordering::Relaxed);
+            assert_eq!(after, before, "zero SIGILL traps fired for patched loops");
+            unsafe { mem::release(buf, page).unwrap() };
+            0
+        }
+
+        // SAFETY: `run_checks` is a valid `extern "win64"` entry point.
+        let worker = unsafe {
+            spawn_title_thread("rosetta-loop-probe", 1 << 20, run_checks as *const () as usize, code_base, |_| {})
+                .unwrap()
+        };
+        assert_eq!(worker.join(), 0);
+        // SAFETY: worker has exited.
+        unsafe { img.unmap() };
     }
 }
