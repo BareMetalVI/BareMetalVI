@@ -3648,6 +3648,41 @@ fn a_barrier_behind_a_branch_the_whole_group_takes_alike_runs_in_lockstep() {
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
 }
 
+/// A scalar loop counted up to a user SGPR, then a barrier behind a branch on a user SGPR and
+/// one after the join, and further on a branch on a first lane read of a VGPR with no barrier
+/// behind it (the tiled lighting's light loop, `7675b795738af176`, issue #1). The loop's counter
+/// is a join of different values, but every wave leaves the loop at the same pass, so the waves
+/// reach the barrier alike: the branch that splits them comes later and decides no edge into
+/// the loop. With the bound a first lane read of a VGPR, each wave counts to its own: refused.
+#[test]
+fn a_barrier_after_a_scalar_loop_to_a_uniform_bound_runs_in_lockstep() {
+    let program = |own_bound: bool| {
+        let mut w = SPILLED_JOIN_32.to_vec();
+        let end = w.len() - 1;
+        let mut tail = vec![
+            0x7E18_0500, // v_readfirstlane_b32 s12, v0
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0x808D_810D, // LOOP: s_add_u32 s13, s13, 1
+            if own_bound { 0xBF09_0C0D } else { 0xBF09_040D }, // s_cmp_ge_u32 s13, s12 / s4
+            0xBF84_FFFD, // s_cbranch_scc0 LOOP
+            0xBF06_8004, // s_cmp_eq_u32 s4, 0
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0xBF8A_0000, // s_barrier
+            0xBF8A_0000, // s_barrier
+            0xBF06_800C, // s_cmp_eq_u32 s12, 0
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0xBF80_0000, // s_nop 0
+        ];
+        w.splice(end..end, tail.drain(..));
+        w
+    };
+    if let Err(e) = emit_cs(&program(false), false, 64, false) {
+        panic!("{e}");
+    }
+    let err = emit_cs(&program(true), false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
+}
+
 #[test]
 fn scaled_byte_vertex_fetches_lower_with_integer_inputs() {
     for (format, channels, name, comp) in [

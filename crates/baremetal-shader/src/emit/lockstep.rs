@@ -165,17 +165,36 @@ fn group_split(p: &Program, st: &Structured, cs: &crate::native::ComputeIo) -> c
     let alike = super::lower::barrier_reads(p, st);
     let mut split: crate::structure::Set<Value> =
         p.inputs.iter().filter(|&&(r, _)| !entry(r)).map(|&(_, v)| v).collect();
+    let mut preds = vec![Vec::new(); p.blocks.len()];
+    for (b, block) in p.blocks.iter().enumerate() {
+        for s in block.exit.successors() {
+            preds[s].push(b);
+        }
+    }
     loop {
         let before = split.len();
-        // A branch that splits the waves: a join after it may bring each its own value.
-        let apart = p.blocks.iter().enumerate().any(|(b, _)| {
-            matches!(st.exits[b], LaneExit::Branch { when, .. }
-                if st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(v) if !split.contains(v))))
-        });
-        for block in &p.blocks {
+        // Whether the waves can enter block `j` by different edges: something that decides
+        // reaching a predecessor, or its branch, differs between them. A join there may then
+        // bring each wave its own value. (Starting from none split, a loop counter compared
+        // with a uniform bound stays alike.)
+        let apart: Vec<bool> = (0..p.blocks.len())
+            .map(|j| {
+                preds[j].iter().any(|&q| {
+                    let when = match st.exits[q] {
+                        LaneExit::Branch { when, .. } => Some(when),
+                        LaneExit::Indirect => return true,
+                        _ => None,
+                    };
+                    std::iter::once(st.reach[q]).chain(when).any(|c| {
+                        st.bools.support(c).iter().any(|a| !matches!(a, Atom::Uniform(v) if !split.contains(v)))
+                    })
+                })
+            })
+            .collect();
+        for (j, block) in p.blocks.iter().enumerate() {
             for phi in &block.phis {
                 let differ = phi.args.iter().any(|a| *a != phi.args[0]);
-                if phi.args.iter().any(|a| split.contains(a)) || apart && differ {
+                if phi.args.iter().any(|a| split.contains(a)) || differ && apart[j] {
                     split.insert(phi.value);
                 }
             }
