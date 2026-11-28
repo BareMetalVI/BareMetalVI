@@ -3095,6 +3095,20 @@ pub(super) struct ProbeResults {
     rounds: [Vec<(ProbeJob, ProbeSample)>; 2],
 }
 
+#[cfg(all(test, target_os = "macos"))]
+impl ProbeJobs {
+    pub(super) fn empty(memory: Arc<PoolTable>, serial: u64) -> ProbeJobs {
+        ProbeJobs { memory, serial, rounds: [Vec::new(), Vec::new()] }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl ProbeResults {
+    pub(super) fn serial_for_tests(&self) -> u64 {
+        self.serial
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
     let mut scratch = Vec::new();

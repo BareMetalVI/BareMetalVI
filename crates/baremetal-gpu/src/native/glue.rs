@@ -369,6 +369,13 @@ fn probe_worker() -> Option<&'static ProbeWorker> {
             if cfg!(test) || std::env::var("BAREMETAL_PROBES_ASYNC").as_deref() != Ok("1") {
                 return None;
             }
+            ProbeWorker::spawn()
+        })
+        .as_ref()
+}
+
+impl ProbeWorker {
+    fn spawn() -> Option<ProbeWorker> {
             let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<super::textures::ProbeJobs>();
             let (results_tx, results_rx) = std::sync::mpsc::channel();
             std::thread::Builder::new()
@@ -385,8 +392,27 @@ fn probe_worker() -> Option<&'static ProbeWorker> {
                 })
                 .ok()?;
             Some(ProbeWorker { jobs: Mutex::new(jobs_tx), results: Mutex::new(results_rx), busy: AtomicBool::new(false) })
-        })
-        .as_ref()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() {
+    let w = ProbeWorker::spawn().expect("worker thread");
+    assert!(w.idle());
+    assert!(w.take_finished().is_none(), "nothing handed over yet");
+    w.hand_over(super::textures::ProbeJobs::empty(pools().clone(), 7));
+    assert!(!w.idle(), "busy until its results are taken");
+    let started = std::time::Instant::now();
+    let results = loop {
+        if let Some(r) = w.take_finished() {
+            break r;
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "no results");
+        std::thread::yield_now();
+    };
+    assert_eq!(results.serial_for_tests(), 7);
+    assert!(w.idle(), "idle again once the results are taken");
 }
 
 /// `ExecuteCommandLists`.
