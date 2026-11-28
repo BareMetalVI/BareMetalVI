@@ -25,7 +25,7 @@ pub fn note(what: &'static str, detail: impl FnOnce() -> String) {
 }
 
 fn power_of_ten(mut n: u64) -> bool {
-    while n >= 10 && n % 10 == 0 {
+    while n >= 10 && n.is_multiple_of(10) {
         n /= 10;
     }
     n == 1
