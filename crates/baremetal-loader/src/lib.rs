@@ -33,6 +33,7 @@ pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
 pub mod resolution;
+pub mod rosetta_loops;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
 #[cfg(windows)]

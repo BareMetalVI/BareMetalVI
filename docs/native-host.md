@@ -119,6 +119,8 @@ Why the Wine path is slow here: one 64 KiB view per page (`MapViewOfFile3`) make
 | Critical sections and SRW locks | inline in the title's CRT, over `ntdll` | `RtlEnterCriticalSection` and `RtlAcquireSRWLock*` on `os_unfair_lock` or the wait-on-address primitive; not yet reached |
 | DLL thread notices (`DLL_THREAD_ATTACH` through a TLS callback registered in `.CRT$XLY`) | `baremetal-loader/src/threads.rs` | The Windows loader calls each thread's callbacks for us today. Natively `spawn_title_thread` is the one place threads start in title code, so it must send the notices. Not yet done |
 
+On macOS, `run-native.sh` and `native-setup.sh` stage `baremetal` inside `baremetal.app`, `window.rs` shows `<console> (<commit>)` in the HUD (`build.rs` watches `HEAD` and `commondir` refs), and `BAREMETAL_TITLE_QOS` (below) optionally promotes title threads: [native-host-2.md](native-host-2.md#game-mode-bundle-hud-commit-and-opt-in-title-qos-29).
+
 ### Files
 
 | Win32 | Where | macOS |
@@ -570,6 +572,7 @@ read depth, so this list should be empty or explained.
 Off by default, environment variables of the host process. The native host's switches that draws and submissions check are read once, at their first check (`env_set!`, and `BAREMETAL_TRACE_CONTENT`'s options), so setting one after the process started has no effect:
 
 - `BAREMETAL_COUNT_GREEN=1`: each presented frame has nine pixels copied out after it is drawn (`baremetal_metal::present`); a frame whose pixels are mostly pure green (zero YCbCr planes, a movie frame sampled blank) is counted. Once a second stderr gets `present pacing t=<s> presents=<n> longest_ms=<gap> green=<n> partly_green=<n> green_total=<n>`: presents in that second, the longest gap between two, and green frames. Costs one small blit a frame.
+- `BAREMETAL_TITLE_QOS=0|frame|all`: on macOS, opt-in `QOS_CLASS_USER_INTERACTIVE` promotion (#29; default `0`/`off`, `frame` promotes `title-main` and `queue::present`, `all`/`1` promotes `CreateThread` workers too; [native-host-2.md](native-host-2.md#game-mode-bundle-hud-commit-and-opt-in-title-qos-29)).
 - `BAREMETAL_TRACE_FAILS=1`: every title-to-host call of a bridged method table (the COM-style objects) whose result in `eax` is negative is logged with the object area, the slot offset, `this` and the title's calling address as an offset into the image (`from`). A method returning a pointer or a count shows up as noise. `=2` logs every such call.
 - `BAREMETAL_PROFILE=<secs>`: times every title-to-host call (imports and the methods of bridged objects: count, total and longest, by `rdtsc` in the bridge) and logs the 40 with the longest total every that many seconds. Time inside a call includes waiting for the host's locks and any title code it calls back, so methods that are long everywhere (all of `0x118`, `0x428`, `0xc0` at about 150 ms) point at a lock someone else holds (here the native host's `TITLE` lock, held by `sync_textures`).
 - `BAREMETAL_BUFFER_FAST=0`, `BAREMETAL_TABLE_CLEAN=0`, `BAREMETAL_MIRROR_BATCH=0`, `BAREMETAL_LIST_LOCAL=0`, `BAREMETAL_SYNC_PROBES_OFFLOCK=0`, `BAREMETAL_TIMER_IDLE=0`: independently disable the second host-lock pass's buffer path, clean-table checks, copy batching, local list locking, unlocked texture probes, and idle timer check. `BAREMETAL_MIRROR_CACHE_LIMIT=N` sets the snapshot bound (default 8,192). All are read at initialization/first use and add no logging. [Host-lock second pass](host-lock-second-pass.md) documents invariants, new frame-time counters, CPU benchmarks, invalidation tests, and remaining GPU validation.
@@ -632,7 +635,7 @@ Off by default, environment variables of the host process. The native host's swi
 
 The first-chance log (`seh::dispatch`) shows a breakpoint's `rip` as the `int3` itself, as Windows x64 does.
 
-Instructions Rosetta does not run are skipped or emulated by the SIGILL path in `seh::signal`: `clwb`/`clflushopt` (skipped; a whole `clwb [p]; add p, 0x40; cmp p, limit; jbe/jb` flush loop is skipped in one signal, since the title flushes buffers of many megabytes a line at a time), `clzero` (zeroes the line, or the whole clearing loop), `monitorx`/`mwaitx` (skipped, the latter yields), and the SSE4a `insertq`/`extrq` (run on the saved XMM registers; the title uses `insertq` once its world loads).
+`NativeImage::finalize` (`rosetta_loops`, on by default; `BAREMETAL_PATCH_ROSETTA_LOOPS=0` opts out, details in [native-host-2.md](native-host-2.md#load-time-patching-of-rosetta-cache-line-loops-110)) patches `clwb`/`clflushopt` flush loops to `nop` and `clzero` clearing loops to per-site stubs. Anything unpatched (`=0`, standalone hints or `clzero`, `monitorx`/`mwaitx`, SSE4a `insertq`/`extrq`) goes through `seh::signal`: a whole `clwb [p]; add p, 0x40; cmp p, limit; jbe/jb` flush loop is skipped in one signal, `clzero` zeroes the line or the whole clearing loop, `mwaitx` yields, and `insertq`/`extrq` run on the saved XMM registers.
 
 ## Sweeping a shader corpus
 
