@@ -978,6 +978,25 @@ Why the wired memory flips (#79, 48 GB M5 Pro, `VICTORY_METAL_REQUEST_RESIDENCY=
 * Two fixes found on the way: title threads get at least 8 MiB of stack (`host_posix::MIN_STACK`; the title's 1 MiB overflowed while the host built a Metal pipeline at the first guessed draw), and a released pipeline object's host pipelines are forgotten (`glue::pipeline_released`), as a new object at a freed one's address got the old one's pipeline.
 * `VICTORY_DUMP_DESC_DIR=<dir>` (with `VICTORY_GUESS_GRAPHICS=1`) writes each guessed pipeline's register image as `regs_<vs>_<ps>_<address>.bin`.
 
+#### Kit gaps the title may hit (`VICTORY_TRACE_KIT=1`)
+
+A comparison with the console kit's headers listed things the kit defines that we skip or guess.
+`VICTORY_TRACE_KIT=1` (off by default) logs each one the title actually uses, so we fix only those.
+Each distinct line is logged once, then again at 10, 100, 1000, ... sightings, as
+`kit: <what> <detail> (seen N)` (warn level). The `<what>`s:
+
+| Line | Where | What it tells |
+|---|---|---|
+| `strided typed buffer view:` | `descriptor::record` | a buffer view with flag 2 (strided and typed: the kit makes its element count a byte offset and allows a stride with a real format); its format, stride, count, first element |
+| `placed view image format:` | `descriptor::record` | a placed shader-resource view whose own hardware image format (word 12) is set; which wins over the DXGI format is unknown |
+| `texture layout:` | `resource::texture_layout`, `xg::texture` | a layout with a bank rotation (bits 12-15) or D3D12's 2 or 3 (64 KiB undefined or standard swizzle, tiled resources), all refused today |
+| `pipeline subobject skipped:` | `pipeline::read_stream` | a stream subobject we ignore (9 sample mask, 13 strip cut) or cannot size (25-29 console options and limits, 100-102 newer depth and rasterizer descriptions: the stream walk stops there) |
+| `indirect signature not run:` | `list::execute_indirect` | a signature the host cannot run, by its argument types (100-109 are the console's: padding, topology, descriptor table, pipeline, `DispatchX`, single dispatch, batch break, `DispatchMeshX`, pipeline flush, launch parameters) |
+| `cull value 3 (both faces):` | `Graphics::guess_from` | a register image culling both faces |
+| `back-face stencil masks differ:` | `Graphics::guess_from` | `DB_STENCILREFMASK_BF` (0xc before the blend block) masks unlike the front's, with stencil on |
+| `indirect DispatchMeshX record words after x:` | `native_mesh_x` | the record's reserved, parent and payload words, as title memory holds them when recorded |
+| `DispatchMeshX refused:` | `native_mesh_x` | a call with flags or a direct payload, which the host refuses |
+
 #### Indirect mesh dispatches (`DispatchMeshX`)
 
 `DispatchMeshX(x, flags, indirect, payload)` (list method 0x310) with a non-zero `indirect`

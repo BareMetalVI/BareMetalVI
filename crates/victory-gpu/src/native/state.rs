@@ -310,6 +310,9 @@ impl Graphics {
         // then DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK(_BF), CB_TARGET_MASK.
         let reg = |back: usize| image[at - back / 4];
         let mode = reg(0x30);
+        if mode & 3 == 3 {
+            crate::kit::note("cull value 3 (both faces):", || format!("mode {mode:#x}"));
+        }
         g.cull = match mode & 3 {
             1 => 2,
             2 => 3,
@@ -333,6 +336,12 @@ impl Graphics {
         g.stencil_enable = depth & 1 != 0;
         let (stencil, refmask) = (reg(0x14), reg(0x10));
         g.stencil_masks = ((refmask >> 8) as u8, (refmask >> 16) as u8);
+        let back_refmask = reg(0xc);
+        if depth & 1 != 0 && back_refmask >> 8 & 0xffff != refmask >> 8 & 0xffff {
+            crate::kit::note("back-face stencil masks differ:", || {
+                format!("front {refmask:#x} back {back_refmask:#x} backface enable {}", depth & 0x80 != 0)
+            });
+        }
         // Front, then back (the front's unless BACKFACE_ENABLE): fail, pass and depth fail ops.
         let front = (stencil & 0xfff, depth >> 8 & 7);
         let back = if depth & 0x80 != 0 { (stencil >> 12 & 0xfff, depth >> 20 & 7) } else { front };

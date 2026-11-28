@@ -2022,12 +2022,23 @@ extern "system" fn native_mesh_x(this: This, x: u32, flags: u64, indirect: u64, 
     // The console payload ABI is not a D3D amplification shader. Never discard a payload
     // silently or reinterpret unknown flags as ordinary group counts.
     if payload != 0 || flags != 0 {
+        crate::kit::note("DispatchMeshX refused:", || format!("flags {flags:#x} payload {payload:#x} indirect {}", indirect != 0));
         crate::native::glue::warn_once("mesh dispatch flags or an external payload not represented on Metal");
         crate::native::glue::refuse_mesh(crate::native::title::MeshRefusal::NoPipeline, indirect != 0);
         return;
     }
     // The indirect record (16 bytes) holds the group count x, a reserved word, then the parent
     // group and payload address words: only x is a count, so y and z are 1 (`DrawCall::Mesh`).
+    if indirect != 0 && crate::kit::on() {
+        // What the record holds now (the GPU may write it later): parent group and payload words.
+        let mut b = [0u8; 16];
+        if crate::native::safe_read(indirect as *const u8, &mut b) {
+            let w = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+            if w(1) != 0 || w(2) != 0 || w(3) != 0 {
+                crate::kit::note("indirect DispatchMeshX record words after x:", || format!("{:#x} {:#x} {:#x}", w(1), w(2), w(3)));
+            }
+        }
+    }
     match indirect {
         0 => crate::native::glue::dispatch_mesh(this, [x, 1, 1], None),
         _ => crate::native::glue::dispatch_mesh(this, [0, 1, 1], Some(indirect)),
@@ -2065,6 +2076,10 @@ extern "system" fn execute_indirect(
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(?words, "an indirect dispatch of type 105 runs its counts as group counts"));
+    }
+    if crate::signature::command(stride, args).is_none() {
+        let types: Vec<u32> = args.iter().map(|a| a[0]).collect();
+        crate::kit::note("indirect signature not run:", || format!("stride {stride} argument types {types:?}"));
     }
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);

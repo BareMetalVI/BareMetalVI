@@ -535,6 +535,9 @@ pub(crate) fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    if crate::kit::on() {
+        kit_view(&view);
+    }
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match views.index.get(&view) {
         Some(&i) => i,
@@ -696,6 +699,37 @@ pub(crate) fn view_record(record: [u8; 12]) -> Option<View> {
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
     (!desc.is_null()).then(|| unsafe { desc.read_unaligned() })
+}
+
+/// `VICTORY_TRACE_KIT`: a buffer view with the console's strided-typed flag (2), whose element
+/// count the kit says is a byte offset there; a placed shader-resource view with an image format
+/// (word 12) of its own.
+fn kit_view(view: &View) {
+    const BUFFER: u32 = 1;
+    const STRIDED_TYPED: u32 = 2;
+    // Format, first element, count, stride, flags.
+    let srv = |d: &[u32]| (d[0], u64::from(d[4]) | u64::from(d[5]) << 32, d[6], d[7], d[8]);
+    let uav = |d: &[u32]| (d[0], u64::from(d[2]) | u64::from(d[3]) << 32, d[4], d[5], d[8]);
+    let buffer = match view {
+        View::Shader(_, Some(d)) if d[1] == BUFFER => Some(srv(d)),
+        View::Placed(false, _, d) if d[1] == BUFFER => Some(srv(d)),
+        View::Unordered(_, _, Some(d)) if d[1] == BUFFER => Some(uav(d)),
+        View::Placed(true, _, d) if d[1] == BUFFER => Some(uav(d)),
+        _ => None,
+    };
+    if let Some((format, first, count, stride, flags)) = buffer
+        && flags & STRIDED_TYPED != 0
+    {
+        let unordered = matches!(view, View::Unordered(..) | View::Placed(true, ..));
+        crate::kit::note("strided typed buffer view:", || {
+            format!("uav {unordered} format {format} stride {stride} elements {count} first {first} flags {flags:#x}")
+        });
+    }
+    if let View::Placed(false, _, d) = view
+        && d[12] != 0
+    {
+        crate::kit::note("placed view image format:", || format!("format {} dimension {} image format {:#x}", d[0], d[1], d[12]));
+    }
 }
 
 /// Device method.
