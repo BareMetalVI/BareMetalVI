@@ -623,8 +623,10 @@ Tests (Metal):
 
 The corpus is one headless run of 180 seconds (28 November 2026): 2,352 shaders,
 setup screens and the story load. It is much smaller than the 21,579-shader world corpus of #517,
-so the world's culling and light programs may not be in it. Swept with `dev` (5e9cd324) and with
-this change: 2,219 then 2,212 translated, nothing newly translated. By commit:
+so the world's culling and light programs may not be in it. Swept with `dev` (5e9cd324, and again
+b92032f5 after merging it) and with this change: 2,219 then 2,212 translated, nothing newly
+translated. Two programs that ran past the sweep's 120 s on `dev` refuse there too, given 600 s,
+for the same reason as with the change ("a lane-mask join of an untracked mask"). By commit:
 
 | Change | Output changed | Newly refused |
 | --- | --- | --- |
