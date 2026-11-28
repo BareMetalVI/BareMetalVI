@@ -226,43 +226,6 @@ pub fn convert_ahead(shader: &HostShader) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The compute pipelines of `shaders` made ahead of a run, into the backend's pipeline archive, as
-/// `Title::prepare_compute_round` makes them before the title: on the backend's compile threads,
-/// side by side, on a Metal device of its own. Counts each shader in `done`; returns how many
-/// were made and failed. The archive is written when the device goes, at the end.
-#[cfg(target_os = "macos")]
-pub fn compile_compute_ahead(
-    shaders: &[(String, HostShader)],
-    done: &std::sync::atomic::AtomicUsize,
-) -> Result<(usize, usize), String> {
-    use baremetal_backend::backend::ComputeBackend;
-    use std::sync::atomic::Ordering;
-    let backend = baremetal_metal::metal::Metal::new()?;
-    let (mut made, mut failed) = (0, 0);
-    let mut left: Vec<&HostShader> = shaders
-        .iter()
-        .map(|(_, s)| s)
-        .filter(|s| threads_of(&s.dxil).is_some() && unsupported(s, true).is_none())
-        .collect();
-    done.fetch_add(shaders.len() - left.len(), Ordering::Relaxed);
-    while !left.is_empty() {
-        left.retain(|s| {
-            let layout = Binding::of(s).layout();
-            match backend.create_compute_pipeline_within(&s.dxil, layout.as_ref(), std::time::Duration::ZERO) {
-                Ok(None) => return true,
-                Ok(Some(_)) => made += 1,
-                Err(_) => failed += 1,
-            }
-            done.fetch_add(1, Ordering::Relaxed);
-            false
-        });
-        if !left.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
-    Ok((made, failed))
-}
-
 /// The thread-group size a compute container declares (`PSV0`'s runtime info).
 pub fn threads_of(dxil: &[u8]) -> Option<[usize; 3]> {
     use baremetal_shader::{Container, FourCC};

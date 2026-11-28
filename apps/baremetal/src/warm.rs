@@ -35,21 +35,17 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
     );
     let threads = jobs.unwrap_or_else(cores);
     let started = Instant::now();
-    // Each translation's Metal library is made on its worker, as a run converts it; the compute
-    // shaders a run bound also get their pipelines in the archive afterwards. Render and mesh
-    // pipelines need a run's state (targets, blend, vertex layout), which no file records.
-    let first = first_binds();
-    let bound: std::collections::HashSet<&str> = first.lines().map(str::trim).collect();
-    let compute = Bound::default();
+    // Each translation's Metal library is made on its worker, as a run converts it. Pipelines are
+    // the run's: the compute ones of the first binds before the title (`before_title`), render and
+    // mesh ones need a run's state (targets, blend, vertex layout), which no file records.
     let libraries = [const { AtomicUsize::new(0) }; 3];
-    let each = |name: &str, h: HostShader| {
+    let each = |_: &str, h: HostShader| {
         let k = match shaders::convert_ahead(&h) {
             Ok(true) => 0,
             Ok(false) => 1,
             Err(_) => 2,
         };
         libraries[k].fetch_add(1, Ordering::Relaxed);
-        compute.keep(&bound, name, h);
     };
     let [cached, translated, refused, damaged] =
         translate(&files, threads, true, &Progress::new(), Some(&each));
@@ -63,14 +59,6 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
     let (hits, misses) = shaders::library_counts();
     println!(
         "libraries    {libs} ({hits} already on disk, {misses} converted), {failed} failed, {none} with no library (refused or another stage)"
-    );
-    let compute = compute.take();
-    let compiling = Instant::now();
-    let (made, failed) = shaders::compile_compute_ahead(&compute, &AtomicUsize::new(0)).map_err(anyhow::Error::msg)?;
-    println!(
-        "compute      {} of the first binds in {:.1} s: {made} pipelines in the archive, {failed} failed",
-        compute.len(),
-        compiling.elapsed().as_secs_f64()
     );
     println!("total        {:.1} s", started.elapsed().as_secs_f64());
     Ok(())

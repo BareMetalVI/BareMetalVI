@@ -284,8 +284,8 @@ fn main() -> Result<()> {
                 translate::warm(paths, jobs, pipelines)
             }
             // The native host's warm-up goes from the containers earlier runs kept: their
-            // translations and Metal libraries, and the bound compute shaders' pipelines, always
-            // (`--pipelines` changes nothing); render and mesh pipelines are made in the run.
+            // translations and Metal libraries (`--pipelines` changes nothing); pipelines are
+            // made in the run.
             #[cfg(target_os = "macos")]
             {
                 let _ = pipelines;
