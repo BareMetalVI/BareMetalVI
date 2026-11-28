@@ -2,6 +2,24 @@
 
 Sections moved out of [native-host.md](native-host.md) to keep it under the size limit.
 
+## `MiniDumpWriteDump` (dbghelp.dll)
+
+`host.rs` and `minidump.rs` write a small minidump to the caller's file and returns TRUE. It does not write the full dump Windows does: no thread list, module list or memory. The dump has:
+
+- the header (`dump_type` as its flags);
+- a system-information stream (AMD64, Windows 10.0 build 26100, the host's CPU count);
+- the exception stream, with the faulting thread's `CONTEXT`, when `MINIDUMP_EXCEPTION_INFORMATION` is given;
+- the caller's `MINIDUMP_USER_STREAM_INFORMATION` streams as given (Breakpad passes its own there).
+
+Everything the caller points at is read fault-free (`safe_read`). Unreadable exception information leaves the stream out, and an unreadable context leaves the context out. At most 256 caller streams of at most 64 MiB each are copied; those limits are ours. `process`, `pid` and `callback` are not used: the dump is always of this process.
+
+Why (#10): after the title's watchdog stops it (`image+0x23cf683`), its Breakpad reporter faults again at `image+0x55e56f8`, in the report path. Those runs logged `GetProcAddress: not implemented dll="dbghelp.dll" symbol=MiniDumpWriteDump`. Later builds resolved it to a stub that failed with `ERROR_NOT_SUPPORTED`. Not verified: whether a dump that succeeds lets the reporter finish without the second fault. That needs a windowed crash run on this build.
+
+Guesses: the console's system reports itself as Windows 10.0, and the build is the GDK's (26100). Tests:
+
+- `minidump::tests` (header, system information, exception stream and context, unreadable pointers, the caller's streams)
+- `kernel::tests::native_module_paths_main_exports_dbghelp_and_callers`, step 3, which writes a dump through the bridge into a real file
+
 ## Shader and pipeline cache on disk (native path)
 
 On by default; `BAREMETAL_NO_SHADER_CACHE=1` turns it off (an empty value or `0` leaves it on). Everything lives under the cache folder (`cache_subdir("native-shaders")`, for example `~/.cache/baremetal/native-shaders/`), never in the repo, and is never sent anywhere. Translations live per translator build under `<translator>/translated/`, while `metal/`, `first-binds.txt` and `containers/` sit beside the build folders and are shared across translator changes (#19). Three layers, each written to a temporary name and renamed:
@@ -516,6 +534,28 @@ Not swept: the host's other translations of a container (`thread_counts` dispatc
 * **Heap comparison samplers, LOD clamps and `D3D12_SAMPLER_DESC`.** `SamplerDesc` and `dynamic_sampler_descriptor` carry `compare` (`MTLSamplerDescriptor` defaults to `Never`), `lod_min`, `lod_max` (clamping `lod_max = lod_min` when `mip == 0`), and `Address::MirrorOnce` (`MirrorClampToEdge`), and `descriptors::decode` decodes 13-dword `View::Sampler` (`sampler::d3d12_fields`) alongside 27-word `View::ConsoleSampler`.
 * **Checked on the GPU and in game (28 November, M5 Pro 48 GB, #16).** `native::tests::cube_tests` runs end-to-end GFX10 -> MSC -> Metal shaders sampling all six faces of a `TextureCube` with a `D3D12_SAMPLER_DESC`, sampling a mip-1 `Texture3D` view and a mip-1 `Texture1D` view, and evaluating `image_sample_c_lz` shadow comparisons with both `ConsoleSampler` and `D3D12_SAMPLER_DESC`. `gfx::heap_usage_tests::texture_views_reinterpret_cube_and_array_dimensions_and_refuse_invalid_shapes` and `descriptor::tests::image_words_encode_uav_mip_slice_from_word_two` cover view validation and UAV mip words. In game (Series S, headless), a 70 s world-entry run (`BAREMETAL_CONSOLE_PIPELINES=0`, 1,434 frames, 1,865 first binds) had 0 refused shaders and 0 GPU errors, and fresh-profile runs (`BAREMETAL_DATA_DIR`) on both `BAREMETAL_CONSOLE_PIPELINES=1` and `BAREMETAL_CONSOLE_PIPELINES=0` draw the full Brightness calibration box and publisher logo (`vertex f272259e344bd8d9` / `pixel 87141c47c3443436`) with bit-for-bit identical 1920x1080 targets covering all four quadrants and both diagonal triangles.
 
+**A cube's descriptor read as data (29 November).** A program that loads a cube's image
+descriptor and reads dwords of it as numbers (the size fields, before it samples the cube) was
+refused as "an image dimension (cube or MSAA)": `Lower::descriptor_data` rebuilt those dwords only
+for 1D, 2D, 3D and array views. A cube (image dimension 3) is now rebuilt as the image
+instructions take it, DXIL's `TextureCube` (kind 5): its width and height from `getDimensions`, as
+a 2D view's, its depth field 0, and type 11 (`SQ_RSRC_IMG_CUBE`) in dword 3 beside the identity
+swizzle and the levels. Guess, marked in the code: a single cube's dword 4 depth field is 0 (the
+faces are not counted). MSAA images stay refused ("an image dimension (MSAA)"); none of the
+programs measured below asks for one. Measured offline on 133ee878, wave32 host, zero-copy memory:
+- the 576 tiled-lighting compute programs refused for the five reasons of issue #1 (93 of them for
+  this one): 31 more translate, 0 regressions, 62 now stop at another refusal (29 "a descriptor read
+  only as data", 25 "a buffer's dword 3", others);
+- the quick sample (`data/sweeps/quick`): 4 more compute programs translate, 0 regressions (one
+  timeout under load translates alone in 28 s, the same output), 207 outputs changed;
+- the 782 world compute programs: 0 newly translated, 0 regressions, 211 outputs changed.
+Every changed output (418) is a program with a cube instruction: `descriptor_data` builds the
+dwords of each descriptor load also read as data when the load is lowered, so a cube's dwords that
+no instruction reads (they had no value before, which was harmless) now hold the rebuilt size.
+Tests: `gfx_refusal_tests::a_cube_descriptor_read_as_data_translates` (refused without the change)
+and, on Metal, `cube_tests::a_cube_descriptor_read_as_data_gives_its_size_and_type_on_metal` (a
+4x4 cube's dword 2 is `3 << 14`, dword 3 `0xB000_0FAC`).
+
 ## A half left from a first interpolation half
 
 Guess (`emit/lower.rs`, the export of a half): a pixel program interpolates an f16 attribute (`v_interp_p1ll_f16` into a register, `v_interp_p2_f16` reading it), then writes one half of that register with `v_fma_mixlo_f16` or `v_fma_mixhi_f16`, and a compressed colour export (`exp ... compr`) sends both halves. The other half still holds part of the first half's partial f32 result, which the host never forms (it interpolates in one step), so these programs were refused as "the first half of an interpolation". That half is exported as 0: it is the low or high bits of a partial interpolation, no colour a program means, so the channel is one the target ignores or the title does not read. On the corpus of `dev` 61a3004b this translates 63 of the 85 pixel programs refused so; the other 22 carry such a register through a join, which still refuses.
@@ -545,6 +585,45 @@ A direct draw becomes `(4, instances, 0, first instance)`. An indirect record go
   vertex program to read its indices.
 * Shortcut: the one-rectangle variant's console vertex IDs are still the strip's,
   `3 * instance + corner`. The title's program of these draws does not read them.
+
+## Gates of a pass together (#23)
+
+Every `ExecuteIndirect` record goes through a gate before it runs (docs/native-host.md, "ExecuteIndirect").
+A pass's gates write into one buffer, a record every 40 bytes (`Metal::gate_buffer`), and a render pass's
+records are all gated by one dispatch of a thread a record (`Metal::encode_gates`, kernel `gates`): it reads a
+table of the count words' and the records' GPU addresses, so the pass names their buffers and binds none. A
+compute pass's records are still gated one by one, each just before its dispatch: an earlier dispatch of the
+pass may write a later one's record. A world frame gates about 4,700 records, nearly all of them mesh draws;
+while each had a buffer and a dispatch of its own, the gates were 13.3 ms of a frame's 25.2 ms of encoding
+under the host lock (2.8 us a record, most of it the buffer); they are 1.0 ms of 12.0 ms now.
+
+## GPU time by program, and a named program's compute root (#23, #54)
+
+Two diagnostics of the native host, off by default.
+
+`BAREMETAL_PASS_TIMING_BY_PROGRAM=1`, with `BAREMETAL_PASS_TIMING=1` (docs/native-host.md): a compute pass
+ends where the program changes (`NativeHost::execute`), so each compute key of the `pass timing` line is one
+program's consecutive dispatches and the line ranks programs. A world frame's twelve longest passes were all
+compute passes of up to 1,241 dispatches of two dozen programs, which a pass's time does not tell apart. It
+makes more passes, each ordered after the one before by the queue's fence: read the ranking and not the frame
+rate of such a run (GPU busy went from 89 to 107 ms a frame with it).
+
+`BAREMETAL_TRACE_ROOT_MEMORY=<hash>,...` (docs/native-host.md) also logs the compute root of the first 400
+direct dispatches of those programs (`compute root`, a line a parameter): constants, a table's first entry,
+and for a root view its title address, whether a pool maps it and its first eight dwords as title memory
+holds them when the dispatch is recorded (the GPU reads them later). The ray-tracing structure builder's
+programs take title addresses in root views and name no table view, so the pass trace lists nothing for them.
+
+What they found on an M5 Pro (Series S, 28 November). In the base mode no program stands out: about 1,500
+program runs a frame, the longest 6.5 ms, the first three 16 ms of 90. With `BAREMETAL_BVH_BUILDER=1` a frame
+goes from 248 to 614 ms and GPU time from 107 to 530 ms, 81 % of it in the 12 to 16 `dispatch[128,1,1]` a frame
+of one 61-instruction program, compute `c42a31951201f9a0`: a strided copy of `(dword at source + 4) * 64 + 64`
+bytes from root view 0 to root view 1, each lane looping. With a count it copies exactly and costs microseconds;
+where that dword is huge every lane runs to the loop limit (`LOOP_LIMIT`, 2^14 passes): 22 ms a dispatch in a
+test of the real container, 39 ms in the game. In the game source and destination are the same buffer, and in
+the steady state half of the dispatches find a huge dword there (a value like a finished node's child pointer
+where a count is expected). What gives the console a count there is not known; skipping the program
+(`BAREMETAL_SKIP_PIPELINES`) brings GPU time back to 114 ms a frame.
 
 ## A held wait is broken after `BAREMETAL_HOLD_LIMIT`
 
