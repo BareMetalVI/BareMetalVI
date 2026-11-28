@@ -443,3 +443,28 @@ The [round 3 report](shadow-lds-atomics.md) gives the phase/atomic proof, per-cl
 ordering findings, precise remaining refusals, cost accounting, synthetic value
 tests and exact coordinator GPU commands. GPU values, pipeline acceptance,
 resource limits, dispatch cost and rendered shadows remain unverified.
+
+## Caps on direct draws and dispatches (#20)
+
+A count past what any of the title's calls asks for is a garbage value: a record or argument the title left unfinished, or read at the wrong place. Metal runs whatever it is given, and a command buffer of billions of vertices or groups never ends. Every command behind it on the queue then times out. On a 16 GB Mac, the WindowServer waits on the GPU until its watchdog panics the kernel, and a process stopped in that state can keep about 14 to 20 GB wired.
+
+Indirect records were already capped on the GPU by the gate (victory-metal `GATE`, "The most groups a record may ask for" in native-host.md's ExecuteIndirect section):
+
+- a dispatch or mesh dispatch runs nothing past 2^22 groups in all;
+- a draw draws nothing past 2^20 instances or 2^26 vertices (or indices) in all.
+
+Direct calls had no cap. `NativeList` now applies the same limits when the call is recorded (`list::MAX_GROUPS`, `MAX_INSTANCES`, `MAX_VERTICES`) to:
+
+- `Dispatch`, `DispatchX` with thread counts (the groups it rounds up to), and `DispatchMesh`;
+- `DrawInstanced` and `DrawIndexedInstanced`.
+
+A call past a cap records nothing, but still needs its pipeline set, as an empty call does. The first call of each kind is logged as "a direct call asks for more work than any of the title's should", with the counts it asked for. The stats line ("native draws so far") counts them all as `capped_dispatch`, `capped_draw` and `capped_mesh`. The products are taken in 128 bits, so three garbage words cannot overflow back under the cap.
+
+Guess: no direct call of the title's comes near the caps. Its indirect records ask for 9,192 groups at most here, and a 3840 x 2160 compute pass of 8 x 8 groups is 129,600. If a run logs the line for a real call, raise the cap for that kind rather than removing it.
+
+Tests (CPU only, the `Recording` backend: no GPU runs): `native::list::cap_tests`.
+
+Not done here, still open in #20:
+
+- **A translated loop with no iteration counter.** Every loop header gets one today (`LOOP_LIMIT`, 2^14 passes, `VICTORY_SHADER_LOOP_LIMIT`), so there is nothing to refuse yet.
+- **The GPU tests in parallel.** `cargo test -p victory-gpu` with the default thread count hung a 16 GB M1 Pro's GPU in about a second (80 command queues), then the kernel panicked. Run them one at a time (`--test-threads=1`) on such a Mac until the tests share a device and queue or take a lock.
