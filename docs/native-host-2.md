@@ -40,6 +40,14 @@ Slow work shows in the log: a translation or a conversion of 20 ms or more logs 
 
 Translations of 20 to 40 s (27 November; 44 to 48 KB pixel shaders) were lowering done over: `lower_graphics` lowered the whole program again for each join with an incoming value that has no DXIL form (574 times for one shader), and `fill_phis` now reports all the joins a pass finds, so two passes do. The shaders were refused in 30 ms until descriptor tracing followed dwords swapped by XORs, and then reached this. `descriptor_data` also searched every descriptor's sources for each load read as data: one table (`load_use`), worth about a tenth of the heaviest translations. The walk in `live_edges` is bounded separately (see "Liveness of phi edges"). A program with several such joins may now be refused for another of them than before, so tallies of refusals by reason shift without any shader changing between translated and refused. Test: `joins_without_a_value_are_found_in_one_pass` (`gfx_refusal_tests`) bounds the passes, not the time.
 
+## Host CPU busy warning (#19)
+
+On by default when `baremetal run --execute` starts (`baremetal_gpu::native::cpu_watch::start`, `BAREMETAL_NO_CPU_WARN=1` turns it off; an empty value or `0` leaves it on). Runs slow down sharply when another build, test suite, corpus sweep or game slot contends for CPU cores, and nothing in the log used to say so.
+
+- **Before title start:** if the 1-minute run-queue load average (`getloadavg`, `baremetal_platform::cpu::load_average_1m`) is already at least half of `logical_cores` (minimum 2.0), logs `host CPU load average is already high before title start`.
+- **During prewarm and gameplay:** a background `cpu-load-watch` thread samples every 10 s (first check after 3 s). Checking total host CPU alone would misfire whenever `baremetal` itself saturates cores in `warm::before_title`, `shader-prewarm`, title threads or out-of-process `MTLCompilerService` XPC compiles. Each window subtracts our own `getrusage(RUSAGE_SELF)` user+system time (`baremetal_platform::cpu::process_cpu_time`) and our in-flight Metal XPC compile core-time (`baremetal_metal::compile_cpu_time`) from Mach `HOST_CPU_LOAD_INFO` busy cores (`baremetal_platform::cpu::host_ticks`, wrapping 32-bit kernel tick counters per state). When total host busy is at least 50 % of logical cores and `other_cores` is at least 25 % of logical cores (minimum 2.0), it logs `host CPU is busy with other work; loading and frame rate will be slower` with `frame`, `other_cores`, `self_cores`, `metal_compile_cores`, `host_busy_pct`, `logical_cores` and `load_1m`, rate-limited to once per 60 s.
+- Tests: `baremetal_platform::cpu::tests`, `baremetal_metal::archive::tests::compile_clock_integrates_overlapping_and_in_flight_compiles`, `baremetal_gpu::native::cpu_watch::tests`.
+
 ## Ray-tracing structure builder defaults off
 
 The native host suppresses the title's BVH builder unless `BAREMETAL_BVH_BUILDER=1`.

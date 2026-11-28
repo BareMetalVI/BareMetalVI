@@ -215,12 +215,90 @@ pub(crate) struct Sendable<T>(pub(crate) T);
 // SAFETY: as above; only the compile thread uses them once moved.
 unsafe impl<T> Send for Sendable<T> {}
 
+/// Tracks cumulative core-time spent waiting on out-of-process `MTLCompilerService` pipeline
+/// compiles, including compiles currently in flight across a sampling boundary, so the host CPU
+/// monitor (`baremetal_gpu::native::cpu_watch`) does not mistake our own XPC shader compiles for
+/// unrelated CPU load.
+#[derive(Default)]
+struct CompileClock {
+    in_flight: usize,
+    since: Option<Instant>,
+    elapsed_ns: u64,
+}
+
+impl CompileClock {
+    fn advance(&mut self, now: Instant) {
+        if let Some(prev) = self.since.replace(now)
+            && self.in_flight > 0
+        {
+            let dt = now.saturating_duration_since(prev).as_nanos() as u64;
+            self.elapsed_ns = self
+                .elapsed_ns
+                .saturating_add(dt.saturating_mul(self.in_flight as u64));
+        }
+    }
+
+    fn enter(&mut self, now: Instant) {
+        self.advance(now);
+        self.in_flight += 1;
+    }
+
+    fn leave(&mut self, now: Instant) {
+        self.advance(now);
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    fn total(&mut self, now: Instant) -> Duration {
+        self.advance(now);
+        Duration::from_nanos(self.elapsed_ns)
+    }
+}
+
+static COMPILE_CLOCK: std::sync::Mutex<CompileClock> = std::sync::Mutex::new(CompileClock {
+    in_flight: 0,
+    since: None,
+    elapsed_ns: 0,
+});
+
+struct CompileSpan;
+
+impl CompileSpan {
+    fn enter() -> Self {
+        COMPILE_CLOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enter(Instant::now());
+        Self
+    }
+}
+
+impl Drop for CompileSpan {
+    fn drop(&mut self) {
+        COMPILE_CLOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .leave(Instant::now());
+    }
+}
+
+/// Cumulative core-time spent in Metal XPC pipeline compiles by this process, including any
+/// compiles still in flight at the moment of the call.
+pub fn compile_cpu_time() -> Duration {
+    COMPILE_CLOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .total(Instant::now())
+}
+
 fn compile_with_deadline<P: 'static>(
     what: &str,
     crash_key: &str,
     compile: impl FnOnce() -> Result<P, String> + Send + 'static,
 ) -> Result<P, String> {
-    let job = move || Sendable(compile());
+    let job = move || {
+        let _compiling = CompileSpan::enter();
+        Sendable(compile())
+    };
     let late_key = crash_key.to_owned();
     let started = Instant::now();
     let made = with_deadline(COMPILE_DEADLINE, job, move |r| remember_crash(&r.0, &late_key));
@@ -350,6 +428,24 @@ mod tests {
         );
         assert_eq!(slow, None);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(2));
+    }
+
+    #[test]
+    fn compile_clock_integrates_overlapping_and_in_flight_compiles() {
+        let t0 = Instant::now();
+        let mut clock = CompileClock::default();
+        assert_eq!(clock.total(t0), Duration::ZERO);
+
+        clock.enter(t0);
+        clock.enter(t0 + Duration::from_secs(1));
+        // Sampled while both compiles are still running: 1s * 1 + 2s * 2 = 5s.
+        assert_eq!(clock.total(t0 + Duration::from_secs(3)), Duration::from_secs(5));
+
+        clock.leave(t0 + Duration::from_secs(4));
+        clock.leave(t0 + Duration::from_secs(6));
+        // Total: (4 - 0) + (6 - 1) = 9s, and idle time afterwards adds nothing.
+        assert_eq!(clock.total(t0 + Duration::from_secs(6)), Duration::from_secs(9));
+        assert_eq!(clock.total(t0 + Duration::from_secs(10)), Duration::from_secs(9));
     }
 
     #[test]
