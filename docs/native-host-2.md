@@ -151,7 +151,7 @@ name `compute <hash>`) only those pipelines are followed, and every 64 of their 
 runs zero groups max)` gives the totals and the window since the line before; with `1`, a line
 of every pipeline every 4,096 runs. For the irradiance cache:
 `BAREMETAL_TRACE_INDIRECT_GPU=a53a7977,0a5d4f90,5a51983c,29cb081b,b58eb3ca,3a3c2b3f`. Compute
-pipeline names are kept for it as for `VICTORY_TRACE_FAILS`. Test:
+pipeline names are kept for it as for `BAREMETAL_TRACE_FAILS`. Test:
 `gfx::indirect_tally_tests::a_followed_indirect_trace_counts_the_programs_it_names`.
 
 #### November 26 story-load corruption investigation (offline)
