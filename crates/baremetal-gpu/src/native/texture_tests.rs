@@ -1877,11 +1877,11 @@ fn described_stage_in_rectangle_lists_are_drawn_as_strip_instances() {
     glue::pipeline_released(pipeline);
 }
 
-/// `DispatchMeshX` with an argument address, called through the list's method table: it records a
-/// mesh draw whose group counts are the record at that address, read on the GPU. A record of one
-/// group colours the target; a record of zero groups draws nothing.
+/// A console `DISPATCH_MESH_X` record (gate kind 4) is read on the GPU, 16 bytes and only its first
+/// word a count: one group (a reserved 0 and payload words after it) colours the target; zero groups
+/// (with non-zero words after) draw nothing.
 #[test]
-fn an_indirect_dispatch_mesh_x_draws_the_groups_its_record_holds() {
+fn a_dispatch_mesh_x_record_draws_the_groups_its_first_word_holds() {
     use super::mesh_tests::{RED, TRIANGLE, translate};
     use baremetal_backend::backend::ComputeBackend;
     use baremetal_shader::native::HwStage;
@@ -1897,16 +1897,15 @@ fn an_indirect_dispatch_mesh_x_draws_the_groups_its_record_holds() {
     let heap = crate::descriptor::test_heap(false, 4);
     let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
     let records = 0x8000;
-    pool.write(records, &[1u32, 1, 1, 0, 0, 0]);
+    pool.write(records, &[1u32, 0, 0x5, 0x1234_5678, 0, 3, 3, 0]);
     for (i, want) in [(0usize, [255u8, 128, 128, 255]), (1, [0; 4])] {
         let rt = crate::resource::test_texture_at(pool.va(0x2000 * i), (16, 16), 1, 28, Swizzle::SW_64KB_R_X.0, 1);
         crate::descriptor::create_rtv(std::ptr::null(), rt, std::ptr::null(), handle);
         let list = crate::list::test_list(false, std::ptr::null());
         glue::set_pipeline(list, pipe_key as This);
         slot::<extern "system" fn(This, u32, *const u64, i32, *const u64)>(list, 0x190)(list, 1, &handle, 0, std::ptr::null());
-        let record = pool.va(records + 12 * i);
-        // DispatchMeshX(x, flags, indirect arguments, payload): x is unused with an address.
-        slot::<extern "system" fn(This, u32, u64, u64, u64)>(list, 0x310)(list, 7, 0, record, 0);
+        let record = pool.va(records + 16 * i);
+        glue::dispatch_mesh(list, [0, 1, 1], Some(record));
         let recorded = with_list(list, |_, l| match l.list.cmds.last() {
             Some(crate::native::list::Cmd::Draw { call: DrawCall::Mesh { .. }, indirect, .. }) => *indirect,
             _ => None,
@@ -3523,5 +3522,198 @@ fn a_placed_srgb_view_over_a_gpu_written_compressed_object_shares_its_texture() 
             assert_eq!(t.host.heap_at(handle).unwrap().0.shows_at(0), Some(key));
         });
         glue::resource_released(object);
+    }
+}
+
+#[test]
+fn barrier_discard_marks_texture_gpu_owned_and_stops_uploads() {
+    use super::super::textures::switch;
+    #[repr(C)]
+    struct TestBarrierGroup {
+        kind: u32,
+        count: u32,
+        barriers: *const TestTextureBarrier,
+    }
+    #[repr(C)]
+    struct TestTextureBarrier {
+        sync_before: u32,
+        sync_after: u32,
+        access_before: u32,
+        access_after: u32,
+        layout_before: u32,
+        layout_after: u32,
+        resource: This,
+        subresources: [u32; 6],
+        flags: u32,
+    }
+
+    let _guard = switch::force(switch::BARRIER_OWNERSHIP);
+    let Some(pool) = pool(9360, 16) else { return };
+    // 1) rt=true, uav=true (`flags = 1 | 4`, realized before barrier);
+    // 2) rt=false, uav=true (`flags = 4`, `uploads == 0`, realized before barrier);
+    // 3) rt=false, uav=true (`flags = 4`, NOT realized until after barrier).
+    let rt_res = crate::resource::test_texture_at(pool.va(0), (64, 64), 1, 26, Swizzle::LINEAR.0, 1 | 4);
+    let uav_res = crate::resource::test_texture_at(pool.va(0x10000), (64, 64), 1, 26, Swizzle::LINEAR.0, 4);
+    let late_res = crate::resource::test_texture_at(pool.va(0x20000), (64, 64), 1, 26, Swizzle::LINEAR.0, 4);
+    let (rt_key, uav_key, late_key) = (rt_res as usize, uav_res as usize, late_res as usize);
+    let rt_size = crate::resource::texture_info(rt_res).unwrap().size;
+
+    let list = crate::list::test_list(true, std::ptr::null());
+    let barriers = [
+        // Transition from UNDEFINED (0xffffffff) without DISCARD flag.
+        TestTextureBarrier {
+            sync_before: 0,
+            sync_after: 0x1000,
+            access_before: 0x8000_0000,
+            access_after: 0x10,
+            layout_before: u32::MAX,
+            layout_after: 3,
+            resource: rt_res,
+            subresources: [u32::MAX, 0, 0, 0, 0, 0],
+            flags: 0,
+        },
+        // Transition with FLAG_DISCARD (0x1) on rt=false, uploads == 0.
+        TestTextureBarrier {
+            sync_before: 0,
+            sync_after: 0x1000,
+            access_before: 0x8000_0000,
+            access_after: 0x10,
+            layout_before: 3,
+            layout_after: 3,
+            resource: uav_res,
+            subresources: [u32::MAX, 0, 0, 0, 0, 0],
+            flags: 1,
+        },
+        // Transition from UNDEFINED + DISCARD before realize().
+        TestTextureBarrier {
+            sync_before: 0,
+            sync_after: 0x1000,
+            access_before: 0x8000_0000,
+            access_after: 0x10,
+            layout_before: u32::MAX,
+            layout_after: 3,
+            resource: late_res,
+            subresources: [u32::MAX, 0, 0, 0, 0, 0],
+            flags: 1,
+        },
+    ];
+    let group = TestBarrierGroup {
+        kind: 1,
+        count: barriers.len() as u32,
+        barriers: barriers.as_ptr(),
+    };
+    with_title(|t| {
+        assert!(t.realize(rt_key));
+        assert!(t.realize(uav_key));
+        slot::<extern "system" fn(This, u32, *const u8)>(list, 146 * 8)(
+            list,
+            1,
+            (&raw const group).cast::<u8>(),
+        );
+        glue::drain_barrier_owned(t);
+        assert!(t.realize(late_key));
+        // Mutate title memory under all three textures; none should be uploaded.
+        pool.write(0, &vec![0x5a; rt_size]);
+        pool.write(0x10000, &vec![0x6b; rt_size]);
+        pool.write(0x20000, &vec![0x7c; rt_size]);
+        t.sync_dirty_without_probe_deadline();
+        for key in [rt_key, uav_key, late_key] {
+            assert_eq!(t.uploads_of(key), 0, "GPU-owned texture {key:#x} must not upload");
+            assert!(t.jobs(vec![key]).is_empty(), "GPU-owned texture {key:#x} must have no sync jobs");
+        }
+    });
+
+    // CPU Map + Unmap with a written range restores watching for CPU writes.
+    let mut mapped = std::ptr::null_mut();
+    let read_range = [0u64, 0u64];
+    assert_eq!(
+        slot::<extern "system" fn(This, u32, *const [u64; 2], *mut *mut u8) -> crate::object::HRESULT>(
+            uav_res, 0x40
+        )(uav_res, 0, &raw const read_range, &mut mapped),
+        crate::object::S_OK
+    );
+    pool.write(0x10000, &vec![0x8d; rt_size]);
+    let write_range = [0u64, rt_size as u64];
+    slot::<extern "system" fn(This, u32, *const [u64; 2])>(uav_res, 0x48)(
+        uav_res,
+        0,
+        &raw const write_range,
+    );
+    with_title(|t| {
+        t.sync_dirty_without_probe_deadline();
+        assert!(
+            t.uploads_of(uav_key) >= 2,
+            "CPU write after Map([0,0])/Unmap should upload (got {})",
+            t.uploads_of(uav_key)
+        );
+        assert!(!t.jobs(vec![uav_key]).is_empty(), "CPU-written texture should stay watched");
+    });
+
+    // `Map(nullptr)` -> CPU write -> `Unmap(nullptr)` must also upload the new bytes.
+    let mut late_mapped = std::ptr::null_mut();
+    assert_eq!(
+        slot::<extern "system" fn(This, u32, *const [u64; 2], *mut *mut u8) -> crate::object::HRESULT>(
+            late_res, 0x40
+        )(late_res, 0, std::ptr::null(), &mut late_mapped),
+        crate::object::S_OK
+    );
+    pool.write(0x20000, &vec![0x9e; rt_size]);
+    slot::<extern "system" fn(This, u32, *const [u64; 2])>(late_res, 0x48)(
+        late_res,
+        0,
+        std::ptr::null(),
+    );
+    with_title(|t| {
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(
+            t.uploads_of(late_key),
+            1,
+            "Map(null) -> write -> Unmap(null) must upload once"
+        );
+    });
+
+    slot::<extern "system" fn(This) -> u32>(list, 0x10)(list);
+    for res in [rt_res, uav_res, late_res] {
+        slot::<extern "system" fn(This) -> u32>(res, 0x10)(res);
+    }
+}
+
+#[test]
+fn a_texture_made_in_layout_undefined_is_gpu_owned_until_the_cpu_writes_it() {
+    use super::super::textures::switch;
+    let _guard = switch::force(switch::BARRIER_OWNERSHIP);
+    let Some(pool) = pool(9361, 16) else { return };
+    let owned = crate::resource::test_texture_at_layout(pool.va(0), (64, 64), 26, 4, u32::MAX);
+    let common = crate::resource::test_texture_at_layout(pool.va(0x10000), (64, 64), 26, 4, 0);
+    let size = crate::resource::texture_info(owned).unwrap().size;
+    with_title(|t| {
+        assert!(t.realize(owned as usize));
+        assert!(t.realize(common as usize));
+        pool.write(0, &vec![0x5a; size]);
+        pool.write(0x10000, &vec![0x5a; size]);
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(owned as usize), 0, "made UNDEFINED: never filled from title memory");
+        assert!(t.jobs(vec![owned as usize]).is_empty());
+        assert_eq!(t.uploads_of(common as usize), 1, "made COMMON: takes its first upload");
+    });
+    // `Map(nullptr)` -> CPU write -> `Unmap(nullptr)` hands it back to title memory.
+    let mut mapped = std::ptr::null_mut();
+    assert_eq!(
+        slot::<extern "system" fn(This, u32, *const [u64; 2], *mut *mut u8) -> crate::object::HRESULT>(owned, 0x40)(
+            owned,
+            0,
+            std::ptr::null(),
+            &mut mapped
+        ),
+        crate::object::S_OK
+    );
+    pool.write(0, &vec![0x6b; size]);
+    slot::<extern "system" fn(This, u32, *const [u64; 2])>(owned, 0x48)(owned, 0, std::ptr::null());
+    with_title(|t| {
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(owned as usize), 1, "the CPU write is uploaded");
+    });
+    for res in [owned, common] {
+        slot::<extern "system" fn(This) -> u32>(res, 0x10)(res);
     }
 }
