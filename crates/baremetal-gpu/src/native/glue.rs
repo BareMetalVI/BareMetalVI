@@ -333,6 +333,88 @@ fn with_plain_list<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option
 
 // --- queues and fences ---
 
+/// The worker thread of `BAREMETAL_PROBES_ASYNC=1`: one round of probe reads at a time.
+struct ProbeWorker {
+    jobs: Mutex<std::sync::mpsc::Sender<super::textures::ProbeJobs>>,
+    results: Mutex<std::sync::mpsc::Receiver<super::textures::ProbeResults>>,
+    busy: AtomicBool,
+}
+
+impl ProbeWorker {
+    /// The results of the round the worker finished, if any (never waits).
+    fn take_finished(&self) -> Option<super::textures::ProbeResults> {
+        let r = self.results.lock().unwrap_or_else(|e| e.into_inner()).try_recv().ok();
+        if r.is_some() {
+            self.busy.store(false, Ordering::Release);
+        }
+        r
+    }
+
+    fn idle(&self) -> bool {
+        !self.busy.load(Ordering::Acquire)
+    }
+
+    fn hand_over(&self, jobs: super::textures::ProbeJobs) {
+        self.busy.store(true, Ordering::Release);
+        if self.jobs.lock().unwrap_or_else(|e| e.into_inner()).send(jobs).is_err() {
+            self.busy.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn probe_worker() -> Option<&'static ProbeWorker> {
+    static WORKER: OnceLock<Option<ProbeWorker>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            if cfg!(test) || std::env::var("BAREMETAL_PROBES_ASYNC").as_deref() != Ok("1") {
+                return None;
+            }
+            ProbeWorker::spawn()
+        })
+        .as_ref()
+}
+
+impl ProbeWorker {
+    fn spawn() -> Option<ProbeWorker> {
+            let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<super::textures::ProbeJobs>();
+            let (results_tx, results_rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("baremetal probes".into())
+                .spawn(move || {
+                    for jobs in jobs_rx {
+                        let timer = Timer::new(Metric::SyncProbe);
+                        let results = super::textures::read_probes(jobs);
+                        drop(timer);
+                        if results_tx.send(results).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+            Some(ProbeWorker { jobs: Mutex::new(jobs_tx), results: Mutex::new(results_rx), busy: AtomicBool::new(false) })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() {
+    let w = ProbeWorker::spawn().expect("worker thread");
+    assert!(w.idle());
+    assert!(w.take_finished().is_none(), "nothing handed over yet");
+    w.hand_over(super::textures::ProbeJobs::empty(pools().clone(), 7));
+    assert!(!w.idle(), "busy until its results are taken");
+    let started = std::time::Instant::now();
+    let results = loop {
+        if let Some(r) = w.take_finished() {
+            break r;
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "no results");
+        std::thread::yield_now();
+    };
+    assert_eq!(results.serial_for_tests(), 7);
+    assert!(w.idle(), "idle again once the results are taken");
+}
+
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
@@ -364,6 +446,12 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         static OFFLOCK_PROBES: OnceLock<bool> = OnceLock::new();
         let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| std::env::var("BAREMETAL_SYNC_PROBES_OFFLOCK").as_deref() != Ok("0"));
         let mut probes = None;
+        // BAREMETAL_PROBES_ASYNC=1: the probe reads run on a worker thread ([`ProbeWorker`]);
+        // a submission applies what the worker finished since the last one and hands it the next
+        // round only when it is idle, so the title's submitting thread never waits for the reads.
+        let worker = offlock_probes.then(probe_worker).flatten();
+        let finished = worker.and_then(ProbeWorker::take_finished);
+        let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             if super::textures::barrier_ownership() {
                 drain_barrier_owned(t);
@@ -374,13 +462,30 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             if t.names_wanted() {
                 named = t.keep_named(segments(t).iter().map(|(l, _)| l));
             }
-            if offlock_probes {
+            if let Some(w) = worker {
+                let mut jobs = Vec::new();
+                if let Some(results) = finished {
+                    jobs.extend(t.apply_probes(results));
+                }
+                if hand_over {
+                    let (initial, snapshot) = t.probe_jobs();
+                    w.hand_over(snapshot);
+                    jobs.extend(initial);
+                } else {
+                    jobs.extend(t.dirty_jobs());
+                }
+                jobs
+            } else if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();
                 probes = Some(snapshot);
                 jobs
             } else { t.sync_jobs() }
         })
         .unwrap_or_default();
+        if worker.is_some() {
+            let mut keys = std::collections::HashSet::new();
+            jobs.retain(|j| keys.insert(j.key));
+        }
         if let Some(probes) = probes {
             let timer = Timer::new(Metric::SyncProbe);
             let results = super::textures::read_probes(probes);
