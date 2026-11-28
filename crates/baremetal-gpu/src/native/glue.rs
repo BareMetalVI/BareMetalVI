@@ -2100,6 +2100,24 @@ pub fn shader_stats() -> Option<super::shaders::ShaderStats> {
     with_title(|t| t.shaders.clone())
 }
 
+/// Makes the compute pipelines of `shaders` (the name a dispatch gives one, its translation) before
+/// the title runs, into the library its dispatches look in, so its first frames compile none of
+/// them (`baremetal`'s prewarm before the title). The compiles run side by side on the
+/// `pipeline-compile` threads; the title lock is taken a round at a time. `done` counts the ones
+/// finished. Returns how many were made and how many failed (the title's own use refuses those).
+pub fn prepare_compute(shaders: &[(String, baremetal_shader::emit::HostShader)], done: &std::sync::atomic::AtomicUsize) -> (usize, usize) {
+    let (mut left, mut made, mut failed): (Vec<_>, _, _) = (shaders.iter().collect(), 0, 0);
+    while !left.is_empty() {
+        let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break };
+        (left, made, failed) = (still, made + m, failed + f);
+        done.store(shaders.len() - left.len(), Ordering::Relaxed);
+        if !left.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    (made, failed)
+}
+
 /// Makes title pipeline `key` the compute pipeline of a pre-translated DXIL container with the
 /// given group size (what a translated shader's pipeline is made of); for diagnostics and tests.
 pub fn install_compute_pipeline(key: usize, dxil: &[u8], threads: [usize; 3]) -> Result<(), String> {

@@ -1,5 +1,5 @@
 //! How the title asked the CPU to map each range of its graphics memory, kept while
-//! `BAREMETAL_TEXTURE_BACK` is set and not `0` (#22). The console gives the CPU cached memory where a title
+//! `BAREMETAL_TEXTURE_BACK` is on (`1`, `water` or `all`; #22). The console gives the CPU cached memory where a title
 //! means to read what the GPU writes, and write-combined memory (uncached, slow to read) for the
 //! GPU's own data (the GDK reference, features/graphics/graphics-memory-overview.md). So a
 //! GPU-written texture in cached memory looked like one the title may read on the CPU. The copy-back
@@ -51,8 +51,8 @@ static RANGES: Mutex<BTreeMap<u64, (u64, Kind)>> = Mutex::new(BTreeMap::new());
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Any copy-back mode (`1`, and `all` where the water selection #83 lands), not `0`.
-    *ON.get_or_init(|| std::env::var("BAREMETAL_TEXTURE_BACK").is_ok_and(|v| v != "0"))
+    // The copy-back's modes (`textures::BackMode`).
+    *ON.get_or_init(|| matches!(std::env::var("BAREMETAL_TEXTURE_BACK").as_deref(), Ok("1" | "water" | "all")))
 }
 
 /// The title mapped `[addr, addr + len)` for the CPU as `kind`.
