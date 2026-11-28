@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 // without this.
 #[link(name = "AppKit", kind = "framework")]
 #[link(name = "GameController", kind = "framework")]
-#[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {}
 
 /// `CGColorRef`'s target, opaque, encoded as Core Animation's setters expect.
