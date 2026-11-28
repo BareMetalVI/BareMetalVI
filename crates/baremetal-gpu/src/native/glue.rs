@@ -2286,6 +2286,14 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
     }
     with_list(this, |t, l| {
         use super::title::MeshRefusal;
+        if skipped_draw(l.pipeline) {
+            dropped("a draw BAREMETAL_SKIP_DRAWS names");
+            if pass_on() {
+                pass_note(t, l, "mesh", "dropped: a draw BAREMETAL_SKIP_DRAWS names", false, n);
+            }
+            (0..n).for_each(|_| trace_drop(l));
+            return;
+        }
         let start = std::time::Instant::now();
         let targets = l.targets.clone();
         // A described mesh stage (a stream pipeline) is made by `pipe`; a guessed pipeline whose
