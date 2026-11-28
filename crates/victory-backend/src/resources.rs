@@ -74,6 +74,10 @@ pub enum Format {
     R16Snorm,
     R8Snorm,
     Rgb10a2Uint,
+    /// The stencil plane of a depth-stencil texture as a shader reads it: the 8-bit stencil in
+    /// green (DXGI `X32_TYPELESS_G8X24_UINT` and `X24_TYPELESS_G8_UINT`, the console's 120). A
+    /// view of a `D32FloatS8` texture only, never a texture of its own.
+    X32Stencil8,
 }
 
 impl Format {
@@ -84,7 +88,7 @@ impl Format {
             Rgba8Unorm | Rgba8UnormSrgb | Bgra8Unorm | Bgra8UnormSrgb | R32Float | D32Float => (1, 4),
             Rgb10a2Unorm | Rg11b10Float | Rgba8Uint | Rg16Float | Rg16Unorm | R32Uint | Rgb9e5Float => (1, 4),
             Rg16Uint | Rgba8Snorm | Rg16Snorm | Rgb10a2Uint => (1, 4),
-            D32FloatS8 => (1, 8),
+            D32FloatS8 | X32Stencil8 => (1, 8),
             Rgba16Float | Rg32Float | Rgba16Unorm | Rgba16Snorm | Rg32Uint | Rgba16Uint => (1, 8),
             Bc1 | Bc1Srgb | Bc4 => (4, 8),
             Bc2 | Bc3 | Bc3Srgb | Bc5 | Bc6h | Bc6hSigned | Bc7 | Bc7Srgb => (4, 16),
@@ -109,6 +113,7 @@ impl Format {
                 | R16Uint
                 | Rgba16Uint
                 | Rgb10a2Uint
+                | X32Stencil8
         )
     }
 
