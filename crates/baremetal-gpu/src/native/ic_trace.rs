@@ -172,8 +172,9 @@ pub(super) fn after(t: &mut MetalTitle, l: &mut MetalList, pso: &ComputePso<Meta
     }
     let exposure = exposure.and_then(|e| match e {
         EntryView::Image(key) => {
-            let info = crate::resource::texture_info(key as This)?;
+            // `key` may be a placed view's key, not a resource object: ask the host, never the object.
             let src = t.texture_of(key)?;
+            let info = t.info_of(key)?.clone();
             let mut d = info.desc()?;
             d.mips = 1;
             d.depth_or_layers = 1;
