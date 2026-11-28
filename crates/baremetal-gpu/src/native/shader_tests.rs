@@ -136,7 +136,7 @@ fn shaders_the_host_cannot_run_are_refused_and_counted() {
     let garbage = host_shader(HwStage::Cs, b"DXBC but not really".to_vec());
     for s in [&paged, &paged, &garbage] {
         // The same refusal twice is two refusals of one reason.
-        assert!(matches!(t.compute_pipe(s, "x"), Pipe::Refused));
+        assert!(matches!(t.compute_pipe(s, "x"), Pipe::Refused(_)));
     }
     let ShaderStats { refused, pipelines, .. } = t.shaders.clone();
     assert_eq!(pipelines, 0);
@@ -151,7 +151,7 @@ fn shaders_the_host_cannot_run_are_refused_and_counted() {
     assert!(crate::native::shaders::unsupported(&vs, false).is_some_and(|why| why.contains("graphics pipeline")));
     assert!(crate::native::shaders::unsupported(&vs, true).is_none());
     let g = Graphics::default();
-    assert!(matches!(t.render_pipe(&vs, None, &g, "vs"), Pipe::Refused));
+    assert!(matches!(t.render_pipe(&vs, None, &g, "vs"), Pipe::Refused(_)));
     let paged = crate::native::shaders::gfx_page_table();
     assert_eq!(t.shaders.refused.iter().any(|(why, _)| why.contains("graphics pipeline")), !paged);
     assert_eq!(t.shaders.refused.iter().any(|(why, _)| why.contains("the layout lacks")), paged);
@@ -224,7 +224,7 @@ fn render_pipelines_come_from_the_translated_shaders_and_the_streams_state() {
     let mut no_layout = Graphics::default();
     // SAFETY: as above, only the formats.
     unsafe { no_layout.read(15, rts.as_ptr()) };
-    assert!(matches!(t.render_pipe(&vs, Some(&ps), &no_layout, "bare"), Pipe::Refused));
+    assert!(matches!(t.render_pipe(&vs, Some(&ps), &no_layout, "bare"), Pipe::Refused(_)));
     // A pixel stage with arguments of its own is converted with the host's layout of them: this
     // fixture (plain HLSL with a texture at t0, not translator output) is then refused, as its
     // texture is in no host layout.
@@ -235,7 +235,7 @@ fn render_pipelines_come_from_the_translated_shaders_and_the_streams_state() {
         root: baremetal_shader::RootType::Constants,
         dword: 0,
     });
-    assert!(matches!(t.render_pipe(&vs, Some(&args), &g, "args"), Pipe::Refused));
+    assert!(matches!(t.render_pipe(&vs, Some(&args), &g, "args"), Pipe::Refused(_)));
     assert!(t.shaders.refused.iter().any(|(why, _)| why.starts_with("args") && why.contains("root signature")));
     assert!(t.shaders.refused.iter().any(|(why, _)| why.contains("layout lacks")));
 }
