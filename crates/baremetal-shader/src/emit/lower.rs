@@ -399,6 +399,30 @@ type EntryAddress = (usize, u32);
 /// A value's readers: phi results, and instructions by block and index ([`Lower::users`]).
 type Users = (Vec<Value>, Vec<(usize, usize)>);
 
+/// `BAREMETAL_STALE_JOINS=1` (an experiment, off by default; a translation switch): a join that
+/// brings a descriptor dword with no host value along one edge and data or a mask along another
+/// is taken as two variables sharing a register, so nothing reads the dword through the join.
+/// A guess about the console compiler's code, not a proof: see docs/native-host-2.md.
+fn stale_joins() -> bool {
+    #[cfg(test)]
+    if let Some(on) = STALE_JOINS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_STALE_JOINS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`stale_joins`] for the test running on this thread.
+    pub(crate) static STALE_JOINS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `why` says a value is a descriptor dword the host has no number for.
+fn no_host_value(why: Why) -> bool {
+    ["a descriptor", "a constant buffer's descriptor", "an image dimension", "a scalar-loaded buffer"].iter().any(|p| why.starts_with(p))
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -3045,6 +3069,9 @@ impl<'a> Lower<'a> {
                         x
                     }
                     _ if mask => Ok(self.s.m.i32(0)),
+                    // [`stale_joins`]: a way that spilled a descriptor dword with no host value
+                    // to the lane used it for another variable.
+                    Some(&Val::Missing(why)) if stale_joins() && no_host_value(why) => Ok(self.s.m.i32(0)),
                     None if !make => Ok(self.s.m.i32(0)),
                     _ => Err(NOT),
                 };
@@ -17835,6 +17862,13 @@ impl<'a> Lower<'a> {
             let lo = self.i32_of(phi.args[n]);
             let hi = high.map(|h| self.i32_of(h.args[n]));
             self.mask_ok = was;
+            // [`stale_joins`]: an edge that brings a descriptor dword with no host value.
+            let stale = |r: Result<V, Why>, this: &mut Self| match r {
+                Err(why) if stale_joins() && no_host_value(why) => Ok(this.s.m.i32(0)),
+                r => r,
+            };
+            let lo = stale(lo, self);
+            let hi = hi.map(|h| stale(h, self));
             los.push((lo.map_err(|w| unsupported(offset, w))?, qb));
             if let Some(hi) = hi {
                 his.push((hi.map_err(|w| unsupported(offset, w))?, qb));
@@ -17921,6 +17955,16 @@ impl<'a> Lower<'a> {
                             && let Ok(x) = self.value_half(arg, high) =>
                     {
                         x
+                    }
+                    // [`stale_joins`]: the edge brings a descriptor dword with no host value and
+                    // another brings data, so a read of the join is a read of the data.
+                    (Some(Val::Missing(why)), false)
+                        if read
+                            && stale_joins()
+                            && no_host_value(why)
+                            && phi.args.iter().any(|a| matches!(self.vals.get(a), Some(Val::I32(_)))) =>
+                    {
+                        self.s.m.i32(0)
                     }
                     (Some(Val::Missing(why)), _) if read => {
                         retry.push((phi.value, why));
@@ -18148,9 +18192,17 @@ impl<'a> Lower<'a> {
                         let word = self.i32_of(arg);
                         let hi = high.map(|h| self.i32_of(h.args[n])).transpose();
                         self.mask_ok = was;
-                        let word = word.map_err(|w| unsupported(offset, w))?;
-                        let hi = hi.map_err(|w| unsupported(offset, w))?;
-                        self.lane_bit(qb, word, hi)
+                        // [`stale_joins`]: the register is not a mask along this edge.
+                        if let Err(why) = word
+                            && stale_joins()
+                            && no_host_value(why)
+                        {
+                            self.s.m.bool(false)
+                        } else {
+                            let word = word.map_err(|w| unsupported(offset, w))?;
+                            let hi = hi.map_err(|w| unsupported(offset, w))?;
+                            self.lane_bit(qb, word, hi)
+                        }
                     }
                     (None, Some(Val::Missing(_))) => return Err(unsupported(offset, MISSING)),
                     (None, Some(Val::Bit(_))) => return Err(unsupported(offset, BIT)),
