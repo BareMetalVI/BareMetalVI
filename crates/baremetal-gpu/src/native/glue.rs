@@ -2232,6 +2232,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
         match pipe(t, l.pipeline, &TargetFormats::default(), false, false) {
             Pipe::Compute(pso) => {
                 trace_record_dispatch(t, l, "ran");
+                trace_compute_root(t, l, [x, y, z]);
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1);
                 }
@@ -3603,6 +3604,38 @@ fn trace_root_memory(t: &MetalTitle, l: &MetalList) {
         let unmapped: Vec<u64> = (0..SPAN >> 16).map(|k| page + (k << 16)).filter(|&p| memory.resolve(p, 1).is_none()).collect();
         let first: Vec<String> = unmapped.iter().take(8).map(|p| format!("+{:#x}", p - page)).collect();
         tracing::info!(draw = n, present = PRESENTS.load(Ordering::Relaxed), shaders = ?names, slot, address = format!("{address:#x}"), mapped, unmapped = unmapped.len(), first = ?first, "root view memory");
+    }
+}
+
+/// `BAREMETAL_TRACE_ROOT_MEMORY` for the first 400 direct dispatches of those programs: the compute
+/// root as the title set it (`compute root`, a line a parameter): constants as they are, a table's
+/// first entry, and for a root view its title address, whether a pool maps it and its first
+/// eight dwords as title memory holds them when the dispatch is recorded (the GPU reads them
+/// later). A program handed title addresses in root views (the ray-tracing structure builder's)
+/// names no view the pass trace can list: this is where its buffers and counts show.
+fn trace_compute_root(t: &MetalTitle, l: &MetalList, groups: [u32; 3]) {
+    static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(names) = root_traced(l.pipeline) else { return };
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    if n >= 400 {
+        return;
+    }
+    let memory = t.host.memory();
+    for (slot, root) in l.list.compute_args().iter().enumerate() {
+        match root {
+            Some(super::list::Root::Constants(c)) => {
+                let constants: Vec<String> = c.iter().map(|w| format!("{w:08x}")).collect();
+                tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, ?constants, "compute root");
+            }
+            Some(super::list::Root::View(address)) => {
+                let mut bytes = [0u8; 32];
+                let read = super::safe_read(*address as *const u8, &mut bytes);
+                let head: Vec<String> = bytes.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
+                tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, address = format!("{address:#x}"), mapped = memory.resolve(*address, 32).is_some(), read, ?head, "compute root");
+            }
+            Some(super::list::Root::Table(_, index)) => tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, table = index, "compute root"),
+            None => {}
+        }
     }
 }
 
