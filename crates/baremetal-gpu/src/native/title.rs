@@ -236,8 +236,12 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) budget: super::textures::Budget,
     /// GPU-written textures waiting to be copied back into title memory.
     pub(super) back: super::textures::Back<B>,
-    /// Sampled textures realized but not yet uploaded once.
+    /// Keys of textures realized but not yet uploaded once.
     pub(super) unloaded: std::collections::HashSet<usize>,
+    /// Keys of textures marked GPU-owned by an enhanced barrier (`UNDEFINED` or `DISCARD`).
+    pub(super) barrier_owned: std::collections::HashSet<usize>,
+    /// Barrier-owned textures already cleared on pre-write `Map` that may still be `Unmap`-ped.
+    pub(super) barrier_mapped: std::collections::HashSet<usize>,
     /// Submission sync serial advanced by `Title::sync_jobs_within`, used to expire `hot_keys`
     /// after `HOT` submissions even when a round-robin probe budget cannot visit all of them.
     pub(super) sync_serial: u64,
@@ -332,6 +336,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             budget: Default::default(),
             back: Default::default(),
             unloaded: std::collections::HashSet::new(),
+            barrier_owned: std::collections::HashSet::new(),
+            barrier_mapped: std::collections::HashSet::new(),
             sync_serial: 0,
             hot_keys: Vec::new(),
             hot_cursor: 0,

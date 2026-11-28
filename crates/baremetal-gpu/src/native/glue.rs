@@ -365,6 +365,12 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| std::env::var("BAREMETAL_SYNC_PROBES_OFFLOCK").as_deref() != Ok("0"));
         let mut probes = None;
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
+            if super::textures::barrier_ownership() {
+                drain_barrier_owned(t);
+                for key in t.host.take_gpu_written() {
+                    t.gpu_written(key);
+                }
+            }
             if t.names_wanted() {
                 named = t.keep_named(segments(t).iter().map(|(l, _)| l));
             }
@@ -392,6 +398,14 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         }
     }
     with_title_kind(Metric::HoldSubmit, |t| {
+        if super::textures::barrier_ownership() {
+            drain_barrier_owned(t);
+            if !unlocked {
+                for key in t.host.take_gpu_written() {
+                    t.gpu_written(key);
+                }
+            }
+        }
         // What the GPU drew, cleared or wrote through views is no longer filled from title
         // memory, which the title changes under its render targets (noise uploaded over them).
         let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
@@ -515,6 +529,39 @@ static DROPPED_OPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Textures a recorded draw or clear writes, made the GPU's ([`Title::gpu_written`]) at the next
 /// submission.
 static DREW: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Textures marked GPU-owned by an enhanced barrier (`UNDEFINED` or `DISCARD`) while recording,
+/// drained before `sync_jobs` so `Watch` and `unloaded` skip them.
+static BARRIER_OWNED: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+
+pub(crate) fn barrier_gpu_owned(resource: This) {
+    if !resource.is_null() && crate::resource::is_resource(resource) {
+        BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()).insert(resource as usize);
+    }
+}
+
+pub(crate) fn drain_barrier_owned(t: &mut MetalTitle) {
+    let owned = std::mem::take(&mut *BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()));
+    for key in owned {
+        t.gpu_owned_by_barrier(key);
+    }
+}
+
+/// A texture made in layout `UNDEFINED` (`create_at_address`): GPU-owned from creation, before
+/// any view realizes it, so it never shares a memory-watched copy (`identical_copy`).
+pub(crate) fn created_gpu_owned(resource: This) {
+    with_title_kind(Metric::HoldResource, |t| t.gpu_owned_by_barrier(resource as usize));
+}
+
+pub(crate) fn texture_cpu_written(resource: This, unmapped: bool) {
+    if resource.is_null() {
+        return;
+    }
+    let key = resource as usize;
+    // A draw recorded but not yet submitted still runs after this CPU write: `DREW` keeps it.
+    BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    with_title_kind(Metric::HoldResource, |t| t.cpu_wrote_texture(key, unmapped));
+}
 
 /// Counts texture `key` for the frame trace: `which` 0 drawn or copied into, 1 cleared, 2 a draw
 /// into it dropped. Drawn and cleared, it is also the GPU's from the next submission on ([`DREW`]).
@@ -979,6 +1026,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         _ => {}
     }
     drop(present);
+    super::textures::maybe_log_watch_trace(false);
     frame_time::report();
 }
 
@@ -1037,9 +1085,12 @@ pub(crate) fn pipeline_released(pipeline: This) {
 }
 
 pub(crate) fn resource_released(res: This) {
+    let key = res as usize;
+    BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    DREW.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
     with_title_kind(Metric::HoldResource, |t| {
-        t.host.release_resource(res as usize);
-        t.texture_released(res as usize);
+        t.host.release_resource(key);
+        t.texture_released(key);
     });
 }
 
@@ -2188,7 +2239,11 @@ fn trace_mesh_counts(groups: [u32; 3], record: Option<u64>, count: Option<(u64, 
         let mut b = [0u8; 12];
         super::safe_read(at as *const u8, &mut b).then(|| [0, 4, 8].map(|i| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])))
     };
-    let asked = match record { Some(at) => read3(at), None => Some(groups) };
+    // Indirect, a non-zero `groups` word is fixed (a `DispatchMeshX` record holds x only).
+    let asked = match record {
+        Some(at) => read3(at).map(|r| [0, 1, 2].map(|w| if groups[w] != 0 { groups[w] } else { r[w] })),
+        None => Some(groups),
+    };
     let limit = count.and_then(|(at, _)| {
         let mut b = [0u8; 4];
         super::safe_read(at as *const u8, &mut b).then(|| u32::from_le_bytes(b))
@@ -2254,7 +2309,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                 }
                 let [x, y, z] = groups;
                 let result = match record {
-                    Some(record) => l.list.indirect_records(record, stride, n, count, |l, r, c| l.dispatch_mesh_indirect(r, c)),
+                    Some(record) => l.list.indirect_records(record, stride, n, count, |l, r, c| l.dispatch_mesh_indirect(r, c, groups)),
                     None => l.list.dispatch_mesh(x, y, z),
                 };
                 match result {
