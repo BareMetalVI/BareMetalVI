@@ -455,6 +455,9 @@ pub struct VertexStream {
     pub slot: usize,
     pub stride: usize,
     pub per_instance: bool,
+    /// Every vertex and instance reads the same element (Metal's constant step function): an
+    /// instanced rectangle strip's three corners ([`DrawCall::InstancedRect`]).
+    pub constant: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -689,6 +692,12 @@ pub enum DrawCall {
     /// counts the vertices of three-corner rectangles, and is drawn as a direct rectangle list is,
     /// one four-vertex strip instance a rectangle (`baremetal_shader::emit::Options::rect_list`).
     Rects,
+    /// `ExecuteIndirect` of an indexed rectangle list whose index buffer holds one rectangle, the
+    /// indices counting up from 0 (indirect only): the record (`D3D12_DRAW_INDEXED_ARGUMENTS`)
+    /// draws its instances as four-vertex strips, one an instance, the corners read through
+    /// constant streams. A record of more than one rectangle, or one that does not start at
+    /// vertex 0, draws nothing.
+    InstancedRect,
 }
 
 /// A viewport as `RSSetViewports` takes it: top left, size, depth range.

@@ -68,6 +68,8 @@ struct Rig {
     f: Fixture,
     strip: (std::rc::Rc<<Metal as GraphicsBackend>::RenderPipeline>, Option<std::rc::Rc<crate::native::list::Binding>>),
     plain: (std::rc::Rc<<Metal as GraphicsBackend>::RenderPipeline>, Option<std::rc::Rc<crate::native::list::Binding>>),
+    /// The strip variant for instances of one rectangle ([`Graphics::one_rect`]).
+    one: (std::rc::Rc<<Metal as GraphicsBackend>::RenderPipeline>, Option<std::rc::Rc<crate::native::list::Binding>>),
     color: std::rc::Rc<<Metal as ResourceBackend>::Texture>,
 }
 
@@ -78,22 +80,34 @@ impl Rig {
         let vs = shaders::translate(&synthetic::rect_vertex()).unwrap();
         let rect = shaders::translate_rect(&synthetic::rect_vertex()).unwrap();
         let ps = shaders::translate(&synthetic::rect_pixel()).unwrap();
-        let mut pipe = |vs, name: &str| match t.render_pipe(vs, Some(&ps), &state(), name) {
+        let mut one_state = state();
+        one_state.one_rect();
+        let mut pipe = |vs, g: &Graphics, name: &str| match t.render_pipe(vs, Some(&ps), g, name) {
             Pipe::Render(pso, binding) => (pso, binding),
             _ => panic!("{name}: {:?}", t.shaders),
         };
-        let (strip, plain) = (pipe(&rect, "rectangles"), pipe(&vs, "triangles"));
+        let (strip, plain) = (pipe(&rect, &state(), "rectangles"), pipe(&vs, &state(), "triangles"));
+        let one = pipe(&rect, &one_state, "one rectangle");
         assert!(strip.1.as_ref().is_some_and(|b| b.rect_strip), "the rectangle variant is drawn as strips");
         assert!(!plain.1.as_ref().is_some_and(|b| b.rect_strip));
         let mut desc = TextureDesc::d2(Format::Rgba8Unorm, W, W);
         desc.render_target = true;
         let color = t.host.texture(&desc).unwrap();
-        Some(Rig { t, f, strip, plain, color })
+        Some(Rig { t, f, strip, plain, one, color })
     }
 
     /// The picture of `draw` over a cleared target, with the vertex buffer at `VA_A`.
     fn picture(&self, strip: bool, draw: impl FnOnce(&mut NativeList<Metal>)) -> Vec<u8> {
-        let (pso, binding) = if strip { &self.strip } else { &self.plain };
+        self.picture_of(if strip { &self.strip } else { &self.plain }, strip, draw)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn picture_of(
+        &self,
+        (pso, binding): &(std::rc::Rc<<Metal as GraphicsBackend>::RenderPipeline>, Option<std::rc::Rc<crate::native::list::Binding>>),
+        strip: bool,
+        draw: impl FnOnce(&mut NativeList<Metal>),
+    ) -> Vec<u8> {
         let mut l = NativeList::default();
         l.set_render_targets(std::slice::from_ref(&self.color), None);
         l.clear_render_target(&self.color, [0.0; 4]);
@@ -201,4 +215,50 @@ fn stage_in_rectangle_lists_draw_from_a_first_vertex_and_from_gpu_records() {
     let denied = r.picture(true, |l| l.draw_rects_indirect(va(records), Some((va(counts + 4), 0))).unwrap());
     check(&denied, &[], [0, 0], "a count of 0");
     assert_eq!(r.f.get(records, 8), [6, 1, 0, 0, 3, 1, 3, 0], "the title's records are unchanged");
+}
+
+/// An indexed rectangle list whose index buffer is one rectangle (`[0, 1, 2, 3]`), drawn by the
+/// one-rectangle variant (`glue::one_rect_indices`): every instance reads the same three corners
+/// (constant streams), so a direct draw of two instances and an indirect record of three draw
+/// the first rectangle. The console vertex IDs are still the strip's, `3 * instance + corner`
+/// (blue 255 from the second instance on, drawn last); see `Graphics::one_rect`. A record of two
+/// rectangles, or one from base vertex 1, draws nothing. The title's records are left as they were.
+#[test]
+fn an_indexed_rectangle_list_of_one_rectangle_draws_its_instances() {
+    let Some(r) = Rig::new() else { return };
+    let vertices: Vec<Vertex> = (0..2).flat_map(|n| [0, 1, 2].map(|k| corners(n)[k])).collect();
+    r.f.put(AT, &vertices);
+    let check = |out: &[u8], rects: &[usize], what: &str| {
+        for y in 0..W {
+            for x in 0..W {
+                let want = expected(x, y, rects, 255);
+                assert!(near(px(out, x, y), want), "{what} pixel ({x},{y}): {:?}, expected {want:?}", px(out, x, y));
+            }
+        }
+    };
+    let direct = r.picture_of(&r.one, true, |l| l.draw_instanced(4, 2, 0, 0).unwrap());
+    check(&direct, &[0], "direct, two instances");
+    let records = AT + 0x1000;
+    // `D3D12_DRAW_INDEXED_ARGUMENTS`: one rectangle of three instances; two rectangles; base vertex 1.
+    let words = [4u32, 3, 0, 0, 0, 6, 1, 0, 0, 0, 4, 2, 0, 1, 0];
+    r.f.put(records, &words);
+    let va = |at: usize| VA_A + (at - AT) as u64;
+    let three = r.picture_of(&r.one, true, |l| l.draw_one_rect_indirect(va(records), None).unwrap());
+    check(&three, &[0], "indirect, three instances");
+    let two_rects = r.picture_of(&r.one, true, |l| l.draw_one_rect_indirect(va(records + 20), None).unwrap());
+    check(&two_rects, &[], "indirect, two rectangles");
+    let based = r.picture_of(&r.one, true, |l| l.draw_one_rect_indirect(va(records + 40), None).unwrap());
+    check(&based, &[], "indirect, base vertex 1");
+    assert_eq!(r.f.get(records, 15), words, "the title's records are unchanged");
+}
+
+/// Index buffers that hold one rectangle count up from 0, in 16 or 32 bits.
+#[test]
+fn one_rectangle_index_buffers_count_up_from_zero() {
+    use crate::native::state::one_rect;
+    let narrow = |ix: &[u16]| ix.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>();
+    assert!(one_rect(&narrow(&[0, 1, 2, 3]), false));
+    assert!(one_rect(&[0u32, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>(), true));
+    assert!(!one_rect(&narrow(&[0, 1, 3, 2]), false));
+    assert!(!one_rect(&narrow(&[1, 2, 3]), false));
 }
