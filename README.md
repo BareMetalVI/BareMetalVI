@@ -32,7 +32,7 @@ These numbers are our own estimates, not measurements. The shader figure is coun
 | Input (keyboard and controllers) | `█████████░` | 90% | Taps get lost at very low frame rates |
 | Audio | `████████░░` | 80% | Reverb and convolution effects are silent |
 | Shader translation | `█████████░` | 93% | About 1,500 of 21,600 shaders are still refused; a few translate wrongly |
-| Loading into the story | `███████░░░` | 70% | The world takes about 4 minutes to appear; cold shader cache after translator changes |
+| Loading into the story | `███████░░░` | 70% | The world takes about 4 minutes to appear; after a translator change, about 70 s of shader preparation (with a progress bar) before the title starts |
 | Picture correctness in the world | `██████░░░░` | 60% | Speckles on dark surfaces, some draws dropped, depth-twin and typed-view faults |
 | Lighting | `██████░░░░` | 55% | Interior now lit; shadows and ray-traced passes are not verified |
 | Stability in the world | `█████░░░░░` | 50% | A freeze about 2 minutes in, GPU time-outs, a crash at the first mission's preload |
@@ -63,13 +63,13 @@ The full list is the [issue tracker](../../issues), ranked P0 to P2. The top of 
 
 | Layer | What we do | Code |
 | --- | --- | --- |
-| Title code (x86-64) | Loaded and run in our own process under Rosetta | `crates/victory-loader` |
-| System calls | Reimplemented in Rust for macOS | `crates/victory-hle` |
-| Graphics commands (D3D12-style) | Decoded and executed on Metal | `crates/victory-gpu`, `crates/victory-metal` |
-| Shaders (GFX10 machine code) | Translated to DXIL, then converted to Metal | `crates/victory-shader` |
-| App, window, input | The `victory` binary | `apps/victory` |
+| Title code (x86-64) | Loaded and run in our own process under Rosetta | `crates/baremetal-loader` |
+| System calls | Reimplemented in Rust for macOS | `crates/baremetal-hle` |
+| Graphics commands (D3D12-style) | Decoded and executed on Metal | `crates/baremetal-gpu`, `crates/baremetal-metal` |
+| Shaders (GFX10 machine code) | Translated to DXIL, then converted to Metal | `crates/baremetal-shader` |
+| App, window, input | The `baremetal` binary | `apps/baremetal` |
 
-Crates, the binary and the `VICTORY_*` switches still carry the name of the emulator this project grew out of. They will be renamed in one pass later; do not rename them piecemeal.
+Crates, the binary and the `BAREMETAL_*` switches still carry the name of the emulator this project grew out of. They will be renamed in one pass later; do not rename them piecemeal.
 
 Deep notes live in [`docs/native-host.md`](docs/native-host.md) and [`docs/native-host-2.md`](docs/native-host-2.md). The design of the pieces is in [`docs/architecture.md`](docs/architecture.md) and [`docs/metal-backend.md`](docs/metal-backend.md).
 
@@ -88,7 +88,7 @@ You need:
 tools/macos/native-setup.sh
 ```
 
-The script checks Rosetta, the Xcode command line tools, rustup and the Metal Shader Converter, tells you what is missing, then builds the `victory` binary.
+The script checks Rosetta, the Xcode command line tools, rustup and the Metal Shader Converter, tells you what is missing, then builds the `baremetal` binary.
 
 **2. Run.** Point it at the folder that holds the title's main executable.
 
@@ -101,7 +101,7 @@ A window opens. The script presses Enter for you to get past the start screen. T
 **3. Run into the lit world.** These are the switches today's best picture was taken with:
 
 ```bash
-VICTORY_CONSOLE_PIPELINES=0 VICTORY_METAL_RESIDENCY_SETS=1 VICTORY_TEXTURE_DROP_TOP_MIP=1 VICTORY_OUTPUT=1280x720 VICTORY_UPSCALER=6 VICTORY_STEP_OVER=pool VICTORY_PIPELINE_TIMEOUT_S=15 tools/macos/run-native.sh --console series-s --seconds 480 /path/to/your/title/folder
+BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 BAREMETAL_STEP_OVER=pool BAREMETAL_PIPELINE_TIMEOUT_S=15 tools/macos/run-native.sh --console series-s --seconds 480 /path/to/your/title/folder
 ```
 
 Expect a black or slow window for the first minutes while shaders compile. The world appears after about 4 minutes.
@@ -141,7 +141,7 @@ A connected Xbox, DualShock 4 or DualSense controller works while the window is 
 Before you open a pull request, run what CI runs:
 
 ```bash
-cargo test -p victory-hle -p victory -p victory-gpu -p xtask
+cargo test -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask
 ```
 
 ```bash
@@ -160,7 +160,7 @@ A change to the shader translator also needs a corpus sweep with no regression. 
 - **Nothing from the title goes to any outside service or model.**
 - **Do not vendor** Apple's Metal Shader Converter.
 - **Guesses about undocumented console behaviour** are marked in the code and explained in the docs.
-- **New diagnostics are off by default,** behind a `VICTORY_*` switch, and documented.
+- **New diagnostics are off by default,** behind a `BAREMETAL_*` switch, and documented.
 - **Keep the Mac safe.** One run at a time. Never force-kill a run, and never attach a debugger or sampler to it: a stopped run can strand GPU memory until a reboot.
 
 ## Licence and credits

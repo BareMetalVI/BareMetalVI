@@ -4,7 +4,7 @@
 # Run: /bin/bash tools/macos/tests/verify-msc.sh
 set -euo pipefail
 scripts=$(cd "$(dirname "$0")/.." && pwd)
-root=$(mktemp -d "${TMPDIR:-/tmp}/victory verify-msc.XXXXXX")
+root=$(mktemp -d "${TMPDIR:-/tmp}/baremetal verify-msc.XXXXXX")
 trap 'rm -rf "$root"' EXIT
 mkdir -p "$root/bin"
 
@@ -17,7 +17,7 @@ touch "$root/present.dylib"
 run() { # run <fake-os> <dylib-var-or-empty> -> verify.sh's output and status
   local out rc=0
   if [ -n "$2" ]; then
-    out=$(PATH="$root/bin:$PATH" FAKE_UNAME="$1" VICTORY_MSC_DYLIB="$2" \
+    out=$(PATH="$root/bin:$PATH" FAKE_UNAME="$1" BAREMETAL_MSC_DYLIB="$2" \
       sh "$scripts/verify.sh" quick 2>&1) || rc=$?
   else
     out=$(PATH="$root/bin:$PATH" FAKE_UNAME="$1" \

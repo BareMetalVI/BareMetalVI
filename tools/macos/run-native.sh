@@ -4,7 +4,7 @@
 #   --headless            no window; frames go to an offscreen layer
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
 #   --console MODEL       console model reported to the game (default: series-s on <=24 GB Macs, else series-x)
-# Extra VICTORY_* variables in your environment are passed through
+# Extra BAREMETAL_* variables in your environment are passed through
 # (see docs/native-host.md, "Bring-up diagnostics").
 set -uo pipefail
 
@@ -50,21 +50,21 @@ cd "$(dirname "$0")/../.."
 source tools/macos/native-binary.sh
 [[ -n "$console" ]] || console=$(default_console "$ram_gb")
 bin=$(native_binary) || exit 2
-[[ -x "$bin" ]] || { echo "victory is not executable at $bin: run tools/macos/native-setup.sh first"; exit 2; }
+[[ -x "$bin" ]] || { echo "baremetal is not executable at $bin: run tools/macos/native-setup.sh first"; exit 2; }
 
 mkdir -p runs || exit 1
 run_dir=$(mktemp -d "runs/$(date +%Y%m%d-%H%M%S)-XXXXXX") || exit 1
-log="$run_dir/victory.log"
+log="$run_dir/baremetal.log"
 {
   echo "# $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, console=${console}"
   echo "# commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 } > "$log"
 
 # Native loads can outlast the console watchdog; an explicit 0 keeps it enabled.
-export VICTORY_NO_HANG_WATCHDOG="${VICTORY_NO_HANG_WATCHDOG:-1}"
-export VICTORY_GUESS_GRAPHICS="${VICTORY_GUESS_GRAPHICS:-1}"
-# Press Enter (the pad's A) every 2 s from 4 s to 80 s unless VICTORY_KEYS is set.
-export VICTORY_KEYS="${VICTORY_KEYS:-$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)}"
+export BAREMETAL_NO_HANG_WATCHDOG="${BAREMETAL_NO_HANG_WATCHDOG:-1}"
+export BAREMETAL_GUESS_GRAPHICS="${BAREMETAL_GUESS_GRAPHICS:-1}"
+# Press Enter (the pad's A) every 2 s from 4 s to 80 s unless BAREMETAL_KEYS is set.
+export BAREMETAL_KEYS="${BAREMETAL_KEYS:-$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)}"
 echo "Running $exe (console=$console)"
 echo "Log: $log"
 

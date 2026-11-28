@@ -8,7 +8,7 @@
 #          --names TEXT  print the files whose reason (in the last sweep given) contains TEXT
 #          --show N      how many names to list per group (default 12)
 #        compare.sh --self-test
-# A sweep is what `cargo run --release -p victory-shader --example sweep -- <folder>` prints: a
+# A sweep is what `cargo run --release -p baremetal-shader --example sweep -- <folder>` prints: a
 # line `<stage>_<hash>.bin \t ok|refused|panic|timeout|missing \t fingerprint or reason \t ms` per
 # shader. Sweeps name a title's shaders: keep them outside the repo (docs/native-host.md,
 # "Sweeping a shader corpus").

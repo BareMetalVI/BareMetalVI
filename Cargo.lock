@@ -80,6 +80,162 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
+name = "baremetal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "baremetal-core",
+ "baremetal-game",
+ "baremetal-gpu",
+ "baremetal-hle",
+ "baremetal-loader",
+ "baremetal-pe",
+ "baremetal-shader",
+ "blake3",
+ "clap",
+ "memchr",
+ "objc2",
+ "objc2-foundation",
+ "tracing",
+ "walkdir",
+]
+
+[[package]]
+name = "baremetal-backend"
+version = "0.1.0"
+
+[[package]]
+name = "baremetal-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "baremetal-formats"
+version = "0.1.0"
+
+[[package]]
+name = "baremetal-game"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "miniz_oxide",
+]
+
+[[package]]
+name = "baremetal-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "baremetal-backend",
+ "baremetal-formats",
+ "baremetal-metal",
+ "baremetal-pipeline",
+ "baremetal-platform",
+ "baremetal-shader",
+ "blake3",
+ "miniz_oxide",
+ "tempfile",
+ "tracing",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "baremetal-hle"
+version = "0.1.0"
+dependencies = [
+ "baremetal-formats",
+ "baremetal-gpu",
+ "baremetal-loader",
+ "baremetal-pe",
+ "baremetal-platform",
+ "libc",
+ "miniz_oxide",
+ "opus-pure",
+ "tempfile",
+ "tracing",
+ "windows",
+ "windows-core",
+ "windows-sys",
+]
+
+[[package]]
+name = "baremetal-loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "baremetal-core",
+ "baremetal-pe",
+ "baremetal-platform",
+ "blake3",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "baremetal-metal"
+version = "0.1.0"
+dependencies = [
+ "baremetal-backend",
+ "baremetal-shader",
+ "blake3",
+ "block2",
+ "libc",
+ "objc2",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "objc2-metal",
+ "objc2-quartz-core",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "baremetal-pe"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "baremetal-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "baremetal-core",
+ "blake3",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "baremetal-platform"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
+name = "baremetal-shader"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "thiserror",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -768,162 +924,6 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "victory"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "memchr",
- "objc2",
- "objc2-foundation",
- "tracing",
- "victory-core",
- "victory-game",
- "victory-gpu",
- "victory-hle",
- "victory-loader",
- "victory-pe",
- "victory-shader",
- "walkdir",
-]
-
-[[package]]
-name = "victory-backend"
-version = "0.1.0"
-
-[[package]]
-name = "victory-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "tempfile",
- "thiserror",
- "toml",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "victory-formats"
-version = "0.1.0"
-
-[[package]]
-name = "victory-game"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "miniz_oxide",
-]
-
-[[package]]
-name = "victory-gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "miniz_oxide",
- "tempfile",
- "tracing",
- "victory-backend",
- "victory-formats",
- "victory-metal",
- "victory-pipeline",
- "victory-platform",
- "victory-shader",
- "windows",
- "windows-sys",
-]
-
-[[package]]
-name = "victory-hle"
-version = "0.1.0"
-dependencies = [
- "libc",
- "miniz_oxide",
- "opus-pure",
- "tempfile",
- "tracing",
- "victory-formats",
- "victory-gpu",
- "victory-loader",
- "victory-pe",
- "victory-platform",
- "windows",
- "windows-core",
- "windows-sys",
-]
-
-[[package]]
-name = "victory-loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "tempfile",
- "thiserror",
- "tracing",
- "victory-core",
- "victory-pe",
- "victory-platform",
- "windows-sys",
-]
-
-[[package]]
-name = "victory-metal"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "block2",
- "libc",
- "objc2",
- "objc2-core-graphics",
- "objc2-foundation",
- "objc2-metal",
- "objc2-quartz-core",
- "tempfile",
- "tracing",
- "victory-backend",
- "victory-shader",
-]
-
-[[package]]
-name = "victory-pe"
-version = "0.1.0"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "victory-pipeline"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "tempfile",
- "tracing",
- "victory-core",
-]
-
-[[package]]
-name = "victory-platform"
-version = "0.1.0"
-dependencies = [
- "windows-sys",
-]
-
-[[package]]
-name = "victory-shader"
-version = "0.1.0"
-dependencies = [
- "miniz_oxide",
- "thiserror",
- "windows",
- "windows-sys",
-]
 
 [[package]]
 name = "walkdir"

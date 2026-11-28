@@ -3,7 +3,7 @@
 Follows [the second pass](host-lock-second-pass.md). In a world frame the title writes
 about 94,000 fresh ring-heap entries, and each cost about 1.1 us to mirror under the host
 lock. This pass cuts the host's share of a fresh buffer or constant-buffer view. Changes are
-in `victory-gpu` and `victory-metal` only. CPU benchmarks and Metal unit tests were run; the
+in `baremetal-gpu` and `baremetal-metal` only. CPU benchmarks and Metal unit tests were run; the
 game was not, so the frame-time effect is still to be measured.
 
 ## What changed
@@ -15,7 +15,7 @@ Stamps are stored in the slot, not behind an `Rc`. Both forms iterate in index o
 nothing depends on which one holds the state. Indices past the heap's end (none today) fall
 back to a small ordered map instead of panicking.
 
-**Metal heap ownership is a slab** (`victory-metal/src/dense.rs`). Each entry holds a small
+**Metal heap ownership is a slab** (`baremetal-metal/src/dense.rs`). Each entry holds a small
 id into a per-heap list of allocations; each allocation holds its Metal object, its entry
 count, and whether the residency set held it at the last commit. A fresh entry that names a
 buffer the heap already holds (the pool of every view into it) is an index and an increment:
@@ -65,7 +65,7 @@ known readable (`NativeHost::records_readable`):
 entry). A device mirror no longer copies the whole view to decide whether a texture must be
 realized first. The twin-map lookups per bound table no longer allocate.
 
-## Counters (`VICTORY_TRACE_FRAME_TIME=1`)
+## Counters (`BAREMETAL_TRACE_FRAME_TIME=1`)
 
 - `miss_unknown` is split. `miss_empty`: a zeroed record over a mirrored entry.
   `miss_foreign`: bytes that are not a view record. `miss_dead_view`: a record of a view
@@ -89,11 +89,11 @@ All default on; `0` restores the reference.
 
 | Switch | Reference behavior |
 | --- | --- |
-| `VICTORY_DENSE_ENTRIES` | Ordered maps for per-entry state, the old Metal ownership maps, no quick mirrors, one remembered pool, kernel record reads |
-| `VICTORY_RECORD_LOADS` | Kernel record reads only (everything else of this pass stays on) |
+| `BAREMETAL_DENSE_ENTRIES` | Ordered maps for per-entry state, the old Metal ownership maps, no quick mirrors, one remembered pool, kernel record reads |
+| `BAREMETAL_RECORD_LOADS` | Kernel record reads only (everything else of this pass stays on) |
 
-`VICTORY_MIRROR_CACHE`, `VICTORY_BUFFER_FAST` and `VICTORY_TABLE_CLEAN` work as before.
-Quick mirrors also need `VICTORY_BUFFER_FAST` on. The dense reference uses ordered maps, so
+`BAREMETAL_MIRROR_CACHE`, `BAREMETAL_BUFFER_FAST` and `BAREMETAL_TABLE_CLEAN` work as before.
+Quick mirrors also need `BAREMETAL_BUFFER_FAST` on. The dense reference uses ordered maps, so
 it is slower than the previous build: use it to compare results, and compare frame times
 against the previous build.
 
@@ -117,7 +117,7 @@ The device-path "before" is the second pass's 670 to 740 ns case: one kernel rea
 general path per record. The repeated-view ring regressed in the second pass (190 to 232 ns)
 because fresh slots each allocated a stamp; stamps are now stored in the slot.
 
-Run with `cargo test --release --target x86_64-apple-darwin -p victory-gpu --lib --
+Run with `cargo test --release --target x86_64-apple-darwin -p baremetal-gpu --lib --
 benchmark --ignored --nocapture --test-threads=1`.
 
 ## Tests
@@ -141,7 +141,7 @@ benchmark --ignored --nocapture --test-threads=1`.
   submission preparation. If the title unmapped part of a live, bound heap inside that
   window, a plain load would fault where the kernel read only failed. D3D12 does not allow
   that, and a released heap is never loaded from, but it is the one new way to crash:
-  `VICTORY_RECORD_LOADS=0` rules it out.
+  `BAREMETAL_RECORD_LOADS=0` rules it out.
 - **Stale snapshots.** A quick buffer mirror does not look the record up in the decode
   cache, so a stale snapshot of the same record is dropped later (at the bound or on
   release) instead of at once. It can never replay: its pool generation is past.
