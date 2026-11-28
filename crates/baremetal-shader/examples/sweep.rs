@@ -1,11 +1,16 @@
 //! Translates every shader container of a folder as the native host does, one line each:
-//! `cargo run --release -p baremetal-shader --example sweep -- <folder> [-j N] [--list FILE] [--show] [--timeout SECONDS] > sweep.tsv`.
+//! `cargo run --release -p baremetal-shader --example sweep -- <folder> [-j N] [--list FILE] [--sample N] [--show] [--timeout SECONDS] [--cache DIR | --no-cache] > sweep.tsv`.
+//! Each distinct container is translated once, the slowest first, and results are kept in a cache
+//! outside the repo (`~/.cache/baremetal-sweep-cache`), keyed on the container, the translator's
+//! `SOURCE_HASH`, this file, the options and the `BAREMETAL_*` switches.
 //! `BAREMETAL_PAIRED_WAVES=1` sweeps with lockstep's paired form, as the native host translates with it.
 //! A line is `<file> \t ok|refused|panic|timeout|missing \t <output fingerprint or reason> \t <ms>`;
 //! `tools/corpus/compare.sh` tallies one sweep or compares two (docs/native-host.md, "Sweeping a
 //! shader corpus"). The folder holds game data: keep it and `--show` output outside the repo.
 
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +19,7 @@ use std::time::{Duration, Instant};
 use baremetal_shader::ShaderError;
 use baremetal_shader::emit::{HostShader, Options, translate_with};
 
-const USAGE: &str = "usage: sweep <folder> [-j N] [--list FILE] [--show] [--timeout SECONDS] [--no-if-convert] [--no-sync-loops] [--no-comm-waves]";
+const USAGE: &str = "usage: sweep <folder> [-j N] [--list FILE] [--sample N] [--show] [--timeout SECONDS] [--cache DIR | --no-cache] [--no-if-convert] [--no-sync-loops] [--no-comm-waves]";
 
 fn main() {
     let usage = || -> ! {
@@ -23,7 +28,8 @@ fn main() {
     };
     let mut args = std::env::args().skip(1);
     let Some(dir) = args.next().filter(|a| !a.starts_with('-')) else { usage() };
-    let (mut jobs, mut list, mut show, mut limit) = (4usize, None, false, 120u64);
+    let (mut jobs, mut list, mut show, mut limit, mut sample) = (4usize, None, false, 120u64, 0u64);
+    let mut cache_dir = std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache/baremetal-sweep-cache"));
     let mut options = Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
     // BAREMETAL_PAIRED_WAVES=1 as the game reads it (#527).
     options.paired_waves = std::env::var("BAREMETAL_PAIRED_WAVES").is_ok_and(|v| v.trim() == "1");
@@ -37,26 +43,42 @@ fn main() {
             "--show" => show = true,
             // Seconds one shader may take: past that its line says "timeout" and the sweep goes on.
             "--timeout" => limit = number(),
+            // Also sweep a fixed one in N of the folder's files (chosen by name, the same in every tree).
+            "--sample" => sample = number(),
+            "--cache" => cache_dir = Some(args.next().unwrap_or_else(|| usage()).into()),
+            "--no-cache" => cache_dir = None,
             "--no-if-convert" => options.no_if_convert = true,
             "--no-sync-loops" => options.no_sync_loops = true,
             "--no-comm-waves" => options.no_comm_waves = true,
             _ => usage(),
         }
     }
-    let mut names: Vec<String> = match list {
-        Some(f) => std::fs::read_to_string(f).expect("the list file").lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
-        None => std::fs::read_dir(&dir)
+    let folder = || -> Vec<String> {
+        std::fs::read_dir(&dir)
             .expect("the folder of containers")
             .map(|e| e.expect("a folder entry").file_name().to_string_lossy().into_owned())
             .filter(|n| n.ends_with(".bin"))
-            .collect(),
+            .collect()
     };
+    let mut names: Vec<String> = match list {
+        Some(f) => std::fs::read_to_string(f).expect("the list file").lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+        None if sample > 0 => Vec::new(),
+        None => folder(),
+    };
+    if sample > 0 {
+        names.extend(folder().into_iter().filter(|n| in_sample(n, sample)));
+    }
     names.sort();
     names.dedup();
     // A translation that panics is a line of the sweep, not a message for each on stderr.
     std::panic::set_hook(Box::new(|_| {}));
+    // `--show` lines are not what the cache holds.
+    let cache = cache_dir.filter(|_| !show).map(|dir| Cache { dir, key: cache_key(baremetal_shader::SOURCE_HASH, &options, std::env::vars()) });
+    let began = Instant::now();
     // The native host's options (`baremetal-gpu`, `native::shaders::translate`).
-    let lines = sweep(dir, names, jobs, Duration::from_secs(limit), show, move |c| translate_with(c, options));
+    let (lines, n) = run(&dir, names, jobs, Duration::from_secs(limit), show, cache.as_ref(), move |c| translate_with(c, options));
+    let from = cache.as_ref().map(|c| format!(" ({})", c.results_file().display())).unwrap_or_default();
+    eprintln!("sweep: {} distinct containers, {} from the cache{from}, {} translated in {:.1} s", n.distinct, n.cached, n.translated, began.elapsed().as_secs_f64());
     let mut text = String::new();
     let mut counts = std::collections::BTreeMap::new();
     for l in &lines {
@@ -69,6 +91,157 @@ fn main() {
     eprintln!("sweep: {} shaders:{}", lines.len(), counts.iter().map(|(k, v)| format!(" {k} {v}")).collect::<String>());
     // Not a return: a translation given up on may still be running.
     std::process::exit(0);
+}
+
+/// Whether `name` is in the fixed one-in-`n` sample (`--sample`): by a hash of the name alone, so
+/// two trees sample the same files and their sweeps compare.
+fn in_sample(name: &str, n: u64) -> bool {
+    let mut k = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut k);
+    k.finish().is_multiple_of(n.max(1))
+}
+
+/// What a container's result depends on besides its bytes: the translator (`SOURCE_HASH`, which
+/// covers the compiler too), this file (the fingerprint and the line), the options, the loop limit
+/// and every `BAREMETAL_*` variable (the translator reads several, `emit::TRANSLATION_SWITCHES`).
+fn cache_key(source: &str, options: &Options, env: impl Iterator<Item = (String, String)>) -> String {
+    let mut k = std::collections::hash_map::DefaultHasher::new();
+    include_str!("sweep.rs").hash(&mut k);
+    format!("{options:?}").hash(&mut k);
+    baremetal_shader::emit::loop_limit().hash(&mut k);
+    let mut env: Vec<_> = env.filter(|(name, _)| name.starts_with("BAREMETAL_")).collect();
+    env.sort();
+    env.hash(&mut k);
+    format!("{source}-{:016x}", k.finish())
+}
+
+/// A container's identity in the cache: a hash of its bytes.
+/// shortcut: 64 bits, a collision among ~10^5 containers is ~10^-9 likely; widen if corpora grow a thousandfold.
+fn content(bytes: &[u8]) -> String {
+    let mut k = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut k);
+    format!("{:016x}", k.finish())
+}
+
+/// Results of earlier sweeps, outside the repo: `<key>.tsv` holds `<content> \t <status> \t <fingerprint or
+/// reason> \t <ms>` for one key, `times.tsv` the last time each container took under any key (the
+/// order of the next sweep). Only the newest `KEEP` result files stay.
+struct Cache {
+    dir: PathBuf,
+    key: String,
+}
+
+const KEEP: usize = 32;
+
+impl Cache {
+    fn results_file(&self) -> PathBuf {
+        self.dir.join(format!("{}.tsv", self.key))
+    }
+
+    /// First field of each line to the rest; nothing for a file not there or a line cut short.
+    fn read(path: &Path) -> HashMap<String, String> {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        text.lines().filter_map(|l| l.split_once('\t')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// `map` added to what the file holds now (a sweep beside this one may have written since),
+    /// written whole and renamed into place: a reader never sees half a file, and two sweeps
+    /// writing at once lose entries at worst (a miss later).
+    fn write(path: &Path, map: &HashMap<String, String>) {
+        let mut all = Cache::read(path);
+        all.extend(map.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let mut text: Vec<String> = all.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
+        text.sort();
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::create_dir_all(path.parent().unwrap_or(path)).is_ok() && std::fs::write(&tmp, text.concat()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    /// Drops all but the `KEEP` result files written last (each sweep rewrites its own).
+    fn prune(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return };
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "tsv") && p.file_name().is_some_and(|n| n != "times.tsv"))
+            .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
+            .collect();
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
+        for (_, p) in files.into_iter().skip(KEEP) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+struct Counts {
+    distinct: usize,
+    cached: usize,
+    translated: usize,
+}
+
+/// One line for each of `names` (files of `dir`), in that order, as `sweep` gives them: each
+/// distinct container translated once, the slowest first, and what `cache` already holds not at all.
+fn run<F>(dir: &str, names: Vec<String>, jobs: usize, limit: Duration, show: bool, cache: Option<&Cache>, translate: F) -> (Vec<String>, Counts)
+where
+    F: Fn(&[u8]) -> Result<HostShader, ShaderError> + Send + Sync + 'static,
+{
+    // Each container's content hash, read on `jobs` threads; none for a file that cannot be read
+    // (the sweep reads it again and says why).
+    let chunk = names.len().div_ceil(jobs.max(1)).max(1);
+    let contents: Vec<Option<String>> = std::thread::scope(|s| {
+        let parts: Vec<_> = names.chunks(chunk).map(|part| s.spawn(move || part.iter().map(|n| std::fs::read(Path::new(dir).join(n)).ok().map(|b| content(&b))).collect::<Vec<_>>())).collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    });
+    let (mut known, mut times) = cache.map(|c| (Cache::read(&c.results_file()), Cache::read(&c.dir.join("times.tsv")))).unwrap_or_default();
+    // The file translated for each container not in the cache: its first name.
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    let mut todo = Vec::new();
+    for (i, c) in contents.iter().enumerate() {
+        match c {
+            Some(c) if known.contains_key(c) => {}
+            Some(c) => {
+                first.entry(c.as_str()).or_insert_with(|| {
+                    todo.push(i);
+                    i
+                });
+            }
+            None => todo.push(i),
+        }
+    }
+    let distinct = contents.iter().flatten().collect::<std::collections::HashSet<_>>().len() + contents.iter().filter(|c| c.is_none()).count();
+    // Longest first, by the last time known; a container never timed before all.
+    let last = |i: &usize| contents[*i].as_ref().and_then(|c| times.get(c)).and_then(|t| t.parse::<u64>().ok());
+    todo.sort_by_key(|i| std::cmp::Reverse(last(i).unwrap_or(u64::MAX)));
+    let lines = sweep(dir.to_string(), todo.iter().map(|&i| names[i].clone()).collect(), jobs, limit, show, translate);
+    // What each translated file gave, without its name: the same for every file of its content.
+    let fresh: HashMap<usize, String> = todo.iter().zip(&lines).map(|(&i, l)| (i, l.split_once('\t').map_or("", |(_, r)| r).to_string())).collect();
+    let out = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let rest = match &contents[i] {
+                Some(c) => known.get(c).unwrap_or_else(|| &fresh[&first[c.as_str()]]),
+                None => &fresh[&i],
+            };
+            format!("{n}\t{rest}")
+        })
+        .collect();
+    let counts = Counts { distinct, cached: contents.iter().flatten().filter(|c| known.contains_key(*c)).count(), translated: todo.len() };
+    if let Some(cache) = cache {
+        for &i in &todo {
+            let (Some(c), rest) = (&contents[i], &fresh[&i]) else { continue };
+            times.insert(c.clone(), rest.rsplit('\t').next().unwrap_or("0").to_string());
+            // A timeout depends on the machine's load and a missing file on the folder: swept again.
+            if ["ok\t", "refused\t", "panic\t"].iter().any(|s| rest.starts_with(s)) {
+                known.insert(c.clone(), rest.clone());
+            }
+        }
+        Cache::write(&cache.results_file(), &known);
+        Cache::write(&cache.dir.join("times.tsv"), &times);
+        cache.prune();
+    }
+    (out, counts)
 }
 
 struct State<F> {
@@ -277,6 +450,87 @@ mod tests {
         vec![1u8, 2, 3].hash(&mut k);
         "rest".to_string().hash(&mut k);
         assert_eq!(k.finish(), PINNED);
+    }
+
+    fn untimed(ls: &[String]) -> Vec<String> {
+        ls.iter().map(|l| fields(l)[..3].join("\t")).collect()
+    }
+
+    #[test]
+    fn the_cache_serves_an_unchanged_container_and_misses_after_a_source_change() {
+        let (one, two) = (pixel(1), pixel(2));
+        let files: [(&str, &[u8]); 4] = [("pixel_01.bin", &one), ("pixel_02.bin", &two), ("pixel_03.bin", &one), ("vertex_04.bin", b"not a container")];
+        let dir = folder("cache", &files);
+        let names: Vec<String> = ["pixel_01.bin", "pixel_02.bin", "pixel_03.bin", "vertex_04.bin", "vertex_05.bin"].iter().map(|n| n.to_string()).collect();
+        let options = Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
+        let cache = Cache { dir: Path::new(&dir).join("cache"), key: cache_key("source one", &options, std::iter::empty()) };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = |calls: &Arc<AtomicUsize>| {
+            let calls = calls.clone();
+            move |c: &[u8]| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                host(c)
+            }
+        };
+        // Cold: each distinct container is translated once (pixel_03 is pixel_01 again), and the
+        // lines are those of a plain sweep, each under its own name.
+        let (cold, n) = run(&dir, names.clone(), 2, Duration::from_secs(120), false, Some(&cache), counted(&calls));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!((n.distinct, n.cached, n.translated), (4, 0, 4));
+        let plain = sweep(dir.clone(), names.clone(), 1, Duration::from_secs(120), false, host);
+        assert_eq!(untimed(&cold), untimed(&plain));
+        assert_eq!(fields(&cold[2])[..3], ["pixel_03.bin", "ok", fields(&cold[0])[2]]);
+        // Warm, unchanged: nothing translated but the missing file, every line as before.
+        let (warm, n) = run(&dir, names.clone(), 2, Duration::from_secs(120), false, Some(&cache), counted(&calls));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!((n.cached, n.translated), (4, 1));
+        assert_eq!(warm, cold);
+        // Another translator source: another key, so every container is translated again.
+        let other = Cache { dir: cache.dir.clone(), key: cache_key("source two", &options, std::iter::empty()) };
+        let (again, _) = run(&dir, names, 2, Duration::from_secs(120), false, Some(&other), counted(&calls));
+        assert_eq!(calls.load(Ordering::Relaxed), 6);
+        assert_eq!(untimed(&again), untimed(&cold));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_key_follows_the_source_the_options_and_the_switches() {
+        let options = Options::default();
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>().into_iter();
+        let key = cache_key("a", &options, env(&[("HOME", "/x")]));
+        assert_eq!(key, cache_key("a", &options, env(&[])), "a variable the translator does not read");
+        assert_ne!(key, cache_key("b", &options, env(&[])));
+        assert_ne!(key, cache_key("a", &Options { no_if_convert: true, ..options }, env(&[])));
+        assert_ne!(key, cache_key("a", &options, env(&[("BAREMETAL_NO_LOCKSTEP", "1")])));
+    }
+
+    #[test]
+    fn the_slowest_container_known_starts_first() {
+        let (one, two, three) = (pixel(1), pixel(2), pixel(3));
+        let dir = folder("order", &[("pixel_01.bin", &one), ("pixel_02.bin", &two), ("pixel_03.bin", &three)]);
+        let cache = Cache { dir: Path::new(&dir).join("cache"), key: "k".into() };
+        let times = HashMap::from([(content(&three), "500".to_string()), (content(&one), "10".to_string())]);
+        Cache::write(&cache.dir.join("times.tsv"), &times);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let names: Vec<String> = ["pixel_01.bin", "pixel_02.bin", "pixel_03.bin"].iter().map(|n| n.to_string()).collect();
+        let (lines, _) = run(&dir, names, 1, Duration::from_secs(120), false, Some(&cache), move |c| {
+            log.lock().unwrap().push(c.to_vec());
+            host(c)
+        });
+        // Never timed first, then the slowest; the lines stay in the order asked.
+        assert_eq!(*seen.lock().unwrap(), [two, three, one]);
+        assert_eq!(lines.iter().map(|l| fields(l)[0]).collect::<Vec<_>>(), ["pixel_01.bin", "pixel_02.bin", "pixel_03.bin"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_sample_is_fixed_by_name() {
+        let names: Vec<String> = (0..2000).map(|i| format!("pixel_{i:016x}.bin")).collect();
+        let picked = names.iter().filter(|n| in_sample(n, 10)).count();
+        assert!((100..300).contains(&picked), "{picked}");
+        assert_eq!(picked, names.iter().filter(|n| in_sample(n, 10)).count());
+        assert!(names.iter().all(|n| in_sample(n, 1)));
     }
 
     /// `DefaultHasher` over the bytes 1, 2, 3 as a vector and then the string "rest" (Rust 1.98.1).

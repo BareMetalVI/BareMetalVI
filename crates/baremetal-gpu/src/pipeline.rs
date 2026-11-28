@@ -1256,6 +1256,10 @@ fn read_stream(
     let mut at = 0;
     while at + 8 <= stream.len() {
         let kind = u32::from_le_bytes(stream[at..at + 4].try_into().expect("4 bytes"));
+        if matches!(kind, 9 | 13 | 25..=29 | 100..=102) {
+            let word = u32::from_le_bytes(stream[at + 4..at + 8].try_into().expect("4 bytes"));
+            crate::kit::note("pipeline subobject skipped:", || format!("kind {kind} first word {word:#x}"));
+        }
         let Some((size, stage)) = subobject(kind) else {
             tracing::warn!(
                 kind,
@@ -1832,7 +1836,9 @@ mod pieces_tests {
     /// On the native host's path (the container made from the title's pieces, translated with
     /// the host's options: two host waves of 32 lanes, title memory zero-copy), a whole-wave
     /// section value without a shape is refused naming the first step the simulation does not
-    /// model; that text is what the refusal log line shows.
+    /// model; that text is what the refusal log line shows. The group is two 64-lane waves, which
+    /// takes the fast path (lockstep takes it only in the paired form, off by default); a 32-lane
+    /// wave runs in lockstep since #57.
     #[test]
     fn the_host_refuses_a_whole_wave_section_naming_its_step() {
         // A raw UAV of the table at user data 4 (`s4`).
@@ -1847,16 +1853,16 @@ mod pieces_tests {
                 0xF408_0202,
                 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
                 0x7E02_0280, // v_mov_b32 v1, 0
-                0xBE82_3DC1, // s_or_saveexec_b32 s2, -1
+                0xBE82_25C1, // s_or_saveexec_b64 s[2:3], -1
             ];
             code.extend_from_slice(step);
             code.extend([
-                0xBEFE_0302, // s_mov_b32 exec_lo, s2
+                0xBEFE_0402, // s_mov_b64 exec, s[2:3]
                 0xE070_0000,
                 0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
                 0xBF81_0000, // s_endpgm
             ]);
-            container_of(&code, &[uav])
+            test_compute_container_of(&code, &[uav], 5, 128, true)
         };
         let prefix = "a whole-wave section step the simulation does not follow: ";
         for (step, why) in [
@@ -1909,8 +1915,9 @@ mod pieces_tests {
     }
 
     /// On the native host's path (the container made from the title's pieces, translated with
-    /// the host's options), a buffer descriptor's dword that is no size, read as data, is refused
-    /// naming the dword; that text is what the refusal log line shows.
+    /// the host's options), a buffer descriptor's address and dword 1 read as data translate
+    /// (#545); dword 3 (format and type) is still refused, and that text is what the refusal log
+    /// line shows.
     #[test]
     fn the_host_refuses_a_descriptor_dword_read_as_data_naming_it() {
         // A table at user data 4 (`s4`): a raw UAV at dword 0, the buffer read at dword 8.
@@ -1943,14 +1950,20 @@ mod pieces_tests {
             container_of(&code, &[table(3, 0), table(0, 8)])
         };
         let prefix = "a descriptor's address or format read as data: ";
+        // The address and dword 1 translate (#545); dword 3 is still refused, naming it.
         for (read, why) in [
             (0x7E04_020C, "a buffer's base address (dword 0)"),
             (0x7E04_020D, "a buffer's dword 1 (address high bits, stride, swizzle)"),
-            (0x7E04_020F, "a buffer's dword 3 (format and type)"),
         ] {
-            let err = crate::native::shaders::translate(&program(read)).err().expect("refused");
-            assert!(err.ends_with(&format!("{prefix}{why} is not supported")), "{err}");
+            assert!(crate::native::shaders::translate(&program(read)).is_ok(), "{why}");
         }
+        let err = crate::native::shaders::translate(&program(0x7E04_020F))
+            .err()
+            .expect("a buffer's dword 3 is still refused");
+        assert!(
+            err.ends_with(&format!("{prefix}a buffer's dword 3 (format and type) is not supported")),
+            "{err}"
+        );
     }
 
     /// A dispatch of thread counts needs a second translation, after the first let the container go:

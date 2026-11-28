@@ -1,8 +1,8 @@
-//! #531 on Metal: `v_cvt_f32_f64`, a double rounded to a float. Apple GPUs run no doubles, so the
-//! translation rounds on the double's bits; these check it against Rust's own conversion (round
-//! to nearest even, denormal results kept) on special values and on many random doubles, with
-//! the source's neg and abs modifiers and the result's clamp. Skipped without the Metal Shader
-//! Converter.
+//! #531 on Metal: `v_cvt_f32_f64`, a double rounded to a float, and (#12) `v_add_f64`, a sum of
+//! doubles. Apple GPUs run no doubles, so the translation works on the doubles' bits; these check
+//! it against Rust's own conversion and sum (round to nearest even, denormal results kept) on
+//! special values and on many random doubles, with the sources' neg and abs modifiers and the
+//! conversion's clamp. Skipped without the Metal Shader Converter.
 
 use super::addr_tests::{Fixture, VA_A, dispatch, halves, title, translate_io};
 use crate::native::shaders;
@@ -134,6 +134,107 @@ fn a_double_rounds_to_the_nearest_float_with_its_modifiers() {
             let rows = [want(x), want(x ^ 1 << 63), want(x & !(1 << 63)), want_clamped(x)];
             for (row, (name, w)) in ["plain", "neg", "abs", "clamp"].iter().zip(rows).enumerate() {
                 assert_eq!(got[row * 64 + i], w, "{name} of {x:#018x} ({:e})", f64::from_bits(x));
+            }
+        }
+    }
+}
+
+/// Pool offset of the `v_add_f64` inputs: each lane's two doubles, after three rows of 64 sums.
+const SUM_INPUTS: usize = DST + 1536;
+
+/// Each lane adds its two doubles from `SUM_INPUTS` three ways: `a + b`, `a + -b` and `-|a| + b`
+/// (each sum in a row of `dst`); assembled with llvm-mc (gfx1030).
+const SUMS: [u32; 18] = [
+    0x3402_0084, // v_lshlrev_b32 v1, 4, v0
+    0xDC38_8600,
+    0x0202_0001, // global_load_dwordx4 v[2:5], v1, s[2:3] offset:1536
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xD564_0006,
+    0x0202_0902, // v_add_f64 v[6:7], v[2:3], v[4:5]
+    0xD564_0008,
+    0x4202_0902, // v_add_f64 v[8:9], v[2:3], -v[4:5]
+    0xD564_010A,
+    0x2202_0902, // v_add_f64 v[10:11], -|v[2:3]|, v[4:5]
+    0x3402_0083, // v_lshlrev_b32 v1, 3, v0
+    0xDC74_8000,
+    0x0002_0601, // global_store_dwordx2 v1, v[6:7], s[2:3]
+    0xDC74_8200,
+    0x0002_0801, // global_store_dwordx2 v1, v[8:9], s[2:3] offset:512
+    0xDC74_8400,
+    0x0002_0A01, // global_store_dwordx2 v1, v[10:11], s[2:3] offset:1024
+    0xBF81_0000, // s_endpgm
+];
+
+/// What `v_add_f64` gives for the doubles with bits `a` and `b`: Rust's sum (IEEE round to
+/// nearest even, denormals kept, too large an infinity), except where it is a NaN: an operand's
+/// NaN quieted (the first's if both are), and the positive default NaN for infinities of
+/// opposite signs (the translation's guesses, docs/native-host.md, "Doubles").
+fn want_sum(a: u64, b: u64) -> u64 {
+    let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+    if x.is_nan() {
+        return a | 1 << 51;
+    }
+    if y.is_nan() {
+        return b | 1 << 51;
+    }
+    let r = x + y;
+    if r.is_nan() { 0x7FF8_0000_0000_0000 } else { r.to_bits() }
+}
+
+/// Pairs of doubles on the edges of a sum: every pair of zeros, the smallest and largest
+/// denormals and normals, ones and their neighbours, values a tie apart, infinities and NaNs;
+/// then pairs of random doubles of exponents within a few steps of each other (cancellation,
+/// alignment over the guard bits), and of any exponents.
+fn sum_pairs() -> Vec<(u64, u64)> {
+    let one = 1.0f64.to_bits();
+    let mut v: Vec<u64> = vec![0, 1, 2, 3, (1 << 52) - 1, 1 << 52, (1 << 52) + 1, one, one + 1, one - 1];
+    v.extend([(1.5f64).to_bits(), 2.0f64.to_bits(), (2.0f64.powi(53)).to_bits(), 2.0f64.powi(-53).to_bits()]);
+    v.extend([(1.0f64 + 2.0f64.powi(-52)).to_bits(), 0x3CA0_0000_0000_0001, f64::MAX.to_bits()]);
+    v.extend([f64::MAX.to_bits() - 1, 0x7FF0_0000_0000_0000, 0x7FF8_0000_0000_0000, 0x7FF4_5678_9ABC_DEF0]);
+    let negatives: Vec<u64> = v.iter().map(|x| x | 1 << 63).collect();
+    v.extend(negatives);
+    let mut pairs: Vec<(u64, u64)> = v.iter().flat_map(|&a| v.iter().map(move |&b| (a, b))).collect();
+    let mut s = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    for i in 0..64 * 64 {
+        let (a, b) = (next(), next());
+        if i % 4 == 3 {
+            pairs.push((a, b));
+            continue;
+        }
+        // Exponents within 0..=63 of each other, anywhere from the denormals to the top.
+        let e = next() % 2046;
+        let f = (e + next() % 64).min(2046);
+        let m = (1 << 63) | ((1 << 52) - 1);
+        pairs.push(((a & m) | (e << 52), (b & m) | (f << 52)));
+    }
+    pairs
+}
+
+#[test]
+fn a_double_sum_is_the_nearest_double_with_its_modifiers() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let cs = translate_io(&SUMS, 5, 0, 64, shaders::options());
+    let [c, d] = halves(VA_A + 0x4_0000);
+    for batch in sum_pairs().chunks(64) {
+        let mut pairs = batch.to_vec();
+        pairs.resize(64, (0, 0));
+        let xs: Vec<u64> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+        f.put(SUM_INPUTS, &xs);
+        dispatch(&mut t, &cs, &[0, 0, c, d, 0], false);
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+        let got: Vec<u64> = f.get(DST, 6 * 64).chunks(2).map(|w| u64::from(w[0]) | u64::from(w[1]) << 32).collect();
+        for (i, &(a, b)) in pairs.iter().enumerate() {
+            let rows = [want_sum(a, b), want_sum(a, b ^ 1 << 63), want_sum(a | 1 << 63, b)];
+            for (row, (name, w)) in ["a + b", "a - b", "-|a| + b"].iter().zip(rows).enumerate() {
+                let g = got[row * 64 + i];
+                assert_eq!(g, w, "{name} of {a:#018x} and {b:#018x}: got {g:#018x}, want {w:#018x}");
             }
         }
     }
