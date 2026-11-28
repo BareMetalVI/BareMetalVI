@@ -617,6 +617,14 @@ grain (`48e74d16`):
 * Still open: in those tests a `buffer_store_dwordx4` to the placed output view drops its last
   dword, as in `volume_tests`' ignored load test. The tests store channel 3 again on its own.
 
+Upstream of that texture (the pass trace with dispatches listed up to their pipeline's last table
+entry): it is one of a ping-pong pair of 427x240 histories. A late compute blends the frame's
+value into last frame's, reprojected. Two indirect computes make the frame's value from a tile
+list; a constant (second table, entry 18, byte 0x1f8) switches them to a checkerboard, where each
+thread writes one pixel of a vertical pair by column parity. The table-word trace, which now
+covers dispatches too, reads that constant as 0 in every traced frame after the first, so the
+checkerboard is off on our host and does not explain the grain.
+
 ## Gates of a pass together (#23)
 
 Every `ExecuteIndirect` record goes through a gate before it runs (docs/native-host.md, "ExecuteIndirect").
