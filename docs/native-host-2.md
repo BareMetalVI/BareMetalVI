@@ -2,6 +2,24 @@
 
 Sections moved out of [native-host.md](native-host.md) to keep it under the size limit.
 
+## `MiniDumpWriteDump` (dbghelp.dll)
+
+`host.rs` and `minidump.rs` write a small minidump to the caller's file and returns TRUE. It does not write the full dump Windows does: no thread list, module list or memory. The dump has:
+
+- the header (`dump_type` as its flags);
+- a system-information stream (AMD64, Windows 10.0 build 26100, the host's CPU count);
+- the exception stream, with the faulting thread's `CONTEXT`, when `MINIDUMP_EXCEPTION_INFORMATION` is given;
+- the caller's `MINIDUMP_USER_STREAM_INFORMATION` streams as given (Breakpad passes its own there).
+
+Everything the caller points at is read fault-free (`safe_read`). Unreadable exception information leaves the stream out, and an unreadable context leaves the context out. At most 256 caller streams of at most 64 MiB each are copied; those limits are ours. `process`, `pid` and `callback` are not used: the dump is always of this process.
+
+Why (#10): after the title's watchdog stops it (`image+0x23cf683`), its Breakpad reporter faults again at `image+0x55e56f8`, in the report path. Those runs logged `GetProcAddress: not implemented dll="dbghelp.dll" symbol=MiniDumpWriteDump`. Later builds resolved it to a stub that failed with `ERROR_NOT_SUPPORTED`. Not verified: whether a dump that succeeds lets the reporter finish without the second fault. That needs a windowed crash run on this build.
+
+Guesses: the console's system reports itself as Windows 10.0, and the build is the GDK's (26100). Tests:
+
+- `minidump::tests` (header, system information, exception stream and context, unreadable pointers, the caller's streams)
+- `kernel::tests::native_module_paths_main_exports_dbghelp_and_callers`, step 3, which writes a dump through the bridge into a real file
+
 ## Shader and pipeline cache on disk (native path)
 
 On by default; `BAREMETAL_NO_SHADER_CACHE=1` turns it off (an empty value or `0` leaves it on). Everything lives under the cache folder (`cache_subdir("native-shaders")`, for example `~/.cache/baremetal/native-shaders/`), never in the repo, and is never sent anywhere. Translations live per translator build under `<translator>/translated/`, while `metal/`, `first-binds.txt` and `containers/` sit beside the build folders and are shared across translator changes (#19). Three layers, each written to a temporary name and renamed:
