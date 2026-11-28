@@ -70,6 +70,7 @@ struct Map {
     len: usize,
     pool: usize,
     offset: usize,
+    mapped_at: u64,
 }
 
 #[derive(Default)]
@@ -141,6 +142,14 @@ impl PoolTable {
     /// build buffer views across them). A range over a gap, over two pools, or over mappings that
     /// are not next to each other in the pool is refused: one pointer cannot show it.
     pub fn resolve(&self, addr: u64, len: u64) -> Option<(PoolInfo, *const u8)> {
+        self.with_linear_mapping(addr, len, |pool, ptr, _| (pool.clone(), ptr))
+    }
+
+    /// Runs with the mapped pool held stable against observer changes. The mapping version
+    /// changes when any byte in the range is remapped, even to the same physical pages.
+    pub(super) fn with_linear_mapping<T>(
+        &self, addr: u64, len: u64, use_mapping: impl FnOnce(&PoolInfo, *const u8, u64) -> T,
+    ) -> Option<T> {
         let (addr, len) = (
             usize::try_from(addr).ok()?,
             usize::try_from(len.max(1)).ok()?,
@@ -152,6 +161,7 @@ impl PoolTable {
         }
         let end = addr.checked_add(len)?;
         let (mut title_end, mut pool_end) = (at + m.len, m.offset + m.len);
+        let mut mapped_at = m.mapped_at;
         while end > title_end {
             let next = g.maps.get(&title_end)?;
             // An empty mapping continues nothing: without this the walk would not advance.
@@ -160,12 +170,10 @@ impl PoolTable {
             }
             title_end += next.len;
             pool_end += next.len;
+            mapped_at = mapped_at.max(next.mapped_at);
         }
         let pool = g.pools.get(&m.pool)?;
-        Some((
-            pool.clone(),
-            (pool.base + m.offset + (addr - at)) as *const u8,
-        ))
+        Some(use_mapping(pool, (pool.base + m.offset + (addr - at)) as *const u8, mapped_at))
     }
 
     /// The mappings over `[start, end)`, cut to it, in title order: `(title address, length,
@@ -433,12 +441,14 @@ impl PoolObserver for PoolTable {
         let mut g = self.lock();
         g.pools.entry(pool.id).or_insert_with(|| pool.clone());
         g.cut(at, len);
+        let mapped_at = g.generation;
         g.maps.insert(
             at,
             Map {
                 len,
                 pool: pool.id,
                 offset,
+                mapped_at,
             },
         );
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
@@ -466,6 +476,24 @@ mod tests {
 
     /// A cached signature is never served after the table changed: remapping or unmapping what a
     /// range shows gives a freshly walked value.
+    #[test]
+    fn linear_mapping_version_changes_only_for_remapped_bytes() {
+        let table = PoolTable::default();
+        let pool = PoolInfo { id: 1, base: 0x8000, len: 0x4000, memory_entry: None };
+        table.pool_created(&pool);
+        table.mapped(0x10000, 0x3000, &pool, 0);
+        let version = || table.with_linear_mapping(0x11000, 0x2000, |_, _, mapped_at| mapped_at);
+        let initial = version().unwrap();
+
+        table.mapped(0x10000, 0x1000, &pool, 0);
+        assert_eq!(version(), Some(initial), "remapping adjacent bytes preserves the version");
+
+        table.unmapped(0x12000, 0x1000);
+        assert_eq!(version(), None, "part of the range is unmapped");
+        table.mapped(0x12000, 0x1000, &pool, 0x2000);
+        assert_ne!(version().unwrap(), initial, "the same physical offset is a fresh mapping");
+    }
+
     #[test]
     fn a_signature_follows_every_change_of_the_table() {
         let t = PoolTable::default();
