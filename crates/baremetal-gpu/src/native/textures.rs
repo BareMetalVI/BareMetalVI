@@ -5,8 +5,8 @@
 //! Apple's own. Each texture the host samples is detiled into a linear staging buffer and uploaded,
 //! mip by mip and slice by slice, when the memory's content changed since the last time (a hash of
 //! the memory, taken when work is submitted). Render targets and depth targets are the GPU's: they
-//! start empty and are not read from memory. Textures compute writes into CPU-cached memory (all of
-//! them with `BAREMETAL_TEXTURE_BACK=1`, none with `=0`) are retiled back into title memory ([`Back`]).
+//! start empty and are not read from memory. With `BAREMETAL_TEXTURE_BACK=1`, textures compute writes
+//! are retiled back into title memory ([`Back`]).
 //!
 //! shortcut: the detile runs on the CPU (`Layout::detile`, the code the D3D12 host uses too) and
 //! a thread hashes the memory of every sampled texture round after round (see `Watch`); a compute detile that reads the
@@ -724,7 +724,7 @@ fn read_checked(out: &mut [u8], mut read: impl FnMut(&mut [u8])) -> bool {
 const BACK_LIMIT: usize = 4 << 20;
 
 /// Textures compute work wrote, to be copied back into title memory once it completes
-/// (`BAREMETAL_TEXTURE_BACK`, `cpu_kind::back`). Host textures are the GPU's own, so without this the title's CPU
+/// (`BAREMETAL_TEXTURE_BACK=1`). Host textures are the GPU's own, so without this the title's CPU
 /// reads what was there before (VIctory-macOS issue #46: boats sink).
 ///
 /// shortcut: copied back before a fence value is shown to the title; a title that instead polls a
@@ -1487,11 +1487,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Not a texture (a buffer view), or released since: nothing to copy.
         let Some(t) = self.textures.get_mut(&key) else { return };
         let info = &t.info;
-        // By default only memory the title asked to be CPU-cached: what it reads (`cpu_kind`).
-        use crate::native::cpu_kind::{back, of};
-        if !back().copies(of(info.memory as u64)) {
-            return;
-        }
         // Render and depth targets are left out: nothing says the title reads one.
         if info.flags & UNORDERED_ACCESS == 0 || info.render_target() {
             return;

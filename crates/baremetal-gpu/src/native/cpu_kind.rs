@@ -1,10 +1,10 @@
-//! How the title asked the CPU to map each range of its graphics memory, kept unless
-//! `BAREMETAL_TEXTURE_BACK=0` (#22). The console gives the CPU cached memory where a title
+//! How the title asked the CPU to map each range of its graphics memory, kept while
+//! `BAREMETAL_TEXTURE_BACK` is set and not `0` (#22). The console gives the CPU cached memory where a title
 //! means to read what the GPU writes, and write-combined memory (uncached, slow to read) for the
 //! GPU's own data (the GDK reference, features/graphics/graphics-memory-overview.md). So a
-//! GPU-written texture in cached memory is one the title may well read on the CPU, and by default
-//! the copy-back copies only those ([`Back::Cached`]). In the interior of a world run all 302
-//! textures a copy of everything copied were in write-combined memory (#22).
+//! GPU-written texture in cached memory looked like one the title may read on the CPU. The copy-back
+//! names the kind of each texture it copies; it does not tell them apart: the ocean's displacement
+//! maps the title reads (#83) are write-combined, as were all 302 an interior run copied.
 //!
 //! Ranges come from `XMemVirtualAlloc` (its protection: `PAGE_NOCACHE` 0x200, `PAGE_WRITECOMBINE`
 //! 0x400, as in the Windows SDK) and from `XMemAlloc`'s graphics allocator (the attributes' memory
@@ -49,44 +49,10 @@ impl Kind {
 /// `start -> (length, kind)`.
 static RANGES: Mutex<BTreeMap<u64, (u64, Kind)>> = Mutex::new(BTreeMap::new());
 
-/// What the copy-back copies (`BAREMETAL_TEXTURE_BACK`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Back {
-    /// `0`: nothing.
-    Off,
-    /// Unset (the default): textures in memory the title asked to be CPU-cached.
-    Cached,
-    /// `1`: every GPU-written texture it sees.
-    All,
-}
-
-/// The copy-back mode, read once.
-pub fn back() -> Back {
-    static MODE: std::sync::OnceLock<Back> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| Back::from_switch(std::env::var("BAREMETAL_TEXTURE_BACK").ok().as_deref()))
-}
-
-impl Back {
-    fn from_switch(v: Option<&str>) -> Back {
-        match v {
-            Some("0") => Back::Off,
-            Some("1") => Back::All,
-            _ => Back::Cached,
-        }
-    }
-
-    /// Whether a texture whose memory is of `kind` is copied back.
-    pub fn copies(self, kind: Option<Kind>) -> bool {
-        match self {
-            Back::Off => false,
-            Back::Cached => kind == Some(Kind::Cached),
-            Back::All => true,
-        }
-    }
-}
-
 fn on() -> bool {
-    back() != Back::Off
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Any copy-back mode (`1`, and `all` where the water selection #83 lands), not `0`.
+    *ON.get_or_init(|| std::env::var("BAREMETAL_TEXTURE_BACK").is_ok_and(|v| v != "0"))
 }
 
 /// The title mapped `[addr, addr + len)` for the CPU as `kind`.
@@ -120,18 +86,6 @@ mod tests {
         assert_eq!(Kind::from_attributes(1 << 29 | 128 << 16), Kind::WriteCombined);
         assert_eq!(Kind::from_attributes(3 << 29 | 128 << 16), Kind::Cached);
         assert_eq!(Kind::from_attributes(9 << 29), Kind::Uncached);
-    }
-
-    #[test]
-    fn by_default_only_cached_memory_is_copied_back() {
-        let (unset, all, off) = (Back::from_switch(None), Back::from_switch(Some("1")), Back::from_switch(Some("0")));
-        assert_eq!((unset, all, off), (Back::Cached, Back::All, Back::Off));
-        assert!(unset.copies(Some(Kind::Cached)));
-        for k in [Some(Kind::WriteCombined), Some(Kind::Uncached), None] {
-            assert!(!unset.copies(k));
-            assert!(all.copies(k));
-        }
-        assert!(!off.copies(Some(Kind::Cached)));
     }
 
     #[test]
