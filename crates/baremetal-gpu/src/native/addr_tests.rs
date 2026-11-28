@@ -1116,6 +1116,136 @@ fn a_buffer_store_straddling_title_pages_apart_in_the_pool_writes_each_dword_whe
     check_straddling_store(&translate_root_view(&store, ResourceType::Uav), true);
 }
 
+/// A half at `SPLIT + 0xFFFF`, the first page's last byte (0x44) and the next page's first (0x85),
+/// read unsigned and signed into `v2` and `v3` by `load` and stored by every lane at
+/// `VA_A + 8 * lane` (#5). Before, the high byte was read from the pool after the first page.
+fn check_straddling_half_load(cs: &HostShader, view: bool) {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    split_pages(&t, &f);
+    f.put(0x4_FFFF, &[0x44u8]);
+    f.put(0x8_0000, &[0x85u8]);
+    run_straddling(&mut t, cs, view);
+    assert_eq!(f.get(0x2_0000, 128), [0x8544, 0xFFFF_8544].repeat(64));
+}
+
+/// `v_lshlrev_b32 v1, 3, v0; v_mov_b32 v6, 0` before, and the store of `v[2:3]` after, `load`.
+fn half_load_program(load: &[u32], view: bool) -> Vec<u32> {
+    [
+        &[0x3402_0083, 0x7E0C_0280][..],
+        if view { &root_descriptor!()[..] } else { &[] },
+        load,
+        &[
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xDC74_8000, 0x0000_0201, // global_store_dwordx2 v1, v[2:3], s[0:1]
+            0xBF81_0000, // s_endpgm
+        ],
+    ]
+    .concat()
+}
+
+/// `global_load_ushort`/`sshort` of a half straddling two title pages apart in the pool.
+#[test]
+fn a_global_half_load_straddling_title_pages_apart_in_the_pool_reads_its_high_byte_where_the_title_has_it() {
+    let load = half_load_program(
+        &[
+            0xDC28_8007, 0x0202_0006, // global_load_ushort v2, v6, s[2:3] offset:7
+            0xDC2C_8007, 0x0302_0006, // global_load_sshort v3, v6, s[2:3] offset:7
+        ],
+        false,
+    );
+    check_straddling_half_load(&shader(&load, 4), false);
+}
+
+/// `buffer_load_ushort`/`sshort` through a root view, straddling two title pages apart in the pool.
+#[test]
+fn a_buffer_half_load_straddling_title_pages_apart_in_the_pool_reads_its_high_byte_where_the_title_has_it() {
+    let load = half_load_program(
+        &[
+            0xE028_1007, 0x8002_0206, // buffer_load_ushort v2, v6, s[8:11], 0 offen offset:7
+            0xE02C_1007, 0x8002_0306, // buffer_load_sshort v3, v6, s[8:11], 0 offen offset:7
+        ],
+        true,
+    );
+    check_straddling_half_load(&translate_root_view(&load, ResourceType::Srv), true);
+}
+
+/// `tbuffer_load_format_x` of 16_UINT and 16_SINT through a root view, straddling two title pages
+/// apart in the pool.
+#[test]
+fn a_typed_half_load_straddling_title_pages_apart_in_the_pool_reads_its_high_byte_where_the_title_has_it() {
+    let load = half_load_program(
+        &[
+            0xE858_1007, 0x8002_0206, // tbuffer_load_format_x v2, v6, s[8:11], 0 format:[BUF_FMT_16_UINT] offen offset:7
+            0xE860_1007, 0x8002_0306, // tbuffer_load_format_x v3, v6, s[8:11], 0 format:[BUF_FMT_16_SINT] offen offset:7
+        ],
+        true,
+    );
+    check_straddling_half_load(&translate_root_view(&load, ResourceType::Srv), true);
+}
+
+/// `buffer_store_short` of 0x8544 through a root UAV, straddling two title pages apart in the
+/// pool: its low byte ends the first page, its high byte starts the next, and the bytes around
+/// them and the pool after the first page are left alone (#5).
+#[test]
+fn a_buffer_half_store_straddling_title_pages_apart_in_the_pool_writes_its_high_byte_where_the_title_has_it() {
+    let store = [
+        &[
+            0x7E04_02FF, 0x0000_8544, // v_mov_b32 v2, 0x8544
+            0x7E0C_0280, // v_mov_b32 v6, 0
+        ][..],
+        &root_descriptor!(),
+        &[
+            0xE068_1007, 0x8002_0206, // buffer_store_short v2, v6, s[8:11], 0 offen offset:7
+            // global_store_dword v6, v2, s[0:1]: a program using title memory reads its root
+            // views through the page table.
+            0xDC70_8000, 0x0000_0206,
+            0xBF81_0000, // s_endpgm
+        ],
+    ]
+    .concat();
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    split_pages(&t, &f);
+    run_straddling(&mut t, &translate_root_view(&store, ResourceType::Uav), true);
+    assert_eq!(f.get(0x4_FFFC, 1), [0x44EE_EEEE]);
+    assert_eq!(f.get(0x8_0000, 1), [0xEEEE_EE85]);
+    assert_eq!(f.get(0x5_0000, 1), [CANARY], "written past the first page in the pool");
+}
+
+/// `buffer_store_short` of 0x8544 through a root UAV at byte offsets 0 to 3 of the first page's
+/// last two dwords (one page): its two bytes land there and only there, at 3 across the dwords.
+#[test]
+fn a_buffer_half_store_at_each_byte_of_a_dword_writes_its_two_bytes() {
+    for k in 0..4u32 {
+        let store = [
+            &[
+                0x7E04_02FF, 0x0000_8544, // v_mov_b32 v2, 0x8544
+                0x7E0C_0280, // v_mov_b32 v6, 0
+            ][..],
+            &root_descriptor!(),
+            &[
+                0xE068_1000 | k, 0x8002_0206, // buffer_store_short v2, v6, s[8:11], 0 offen offset:k
+                0xDC70_8000, 0x0000_0206, // global_store_dword v6, v2, s[0:1]
+                0xBF81_0000, // s_endpgm
+            ],
+        ]
+        .concat();
+        let Some(mut t) = title() else { return };
+        let f = Fixture::new(&t);
+        split_pages(&t, &f);
+        run_straddling(&mut t, &translate_root_view(&store, ResourceType::Uav), true);
+        let mut want = [0xEEu8; 8];
+        want[k as usize] = 0x44;
+        want[k as usize + 1] = 0x85;
+        let want = [
+            u32::from_le_bytes(want[..4].try_into().unwrap()),
+            u32::from_le_bytes(want[4..].try_into().unwrap()),
+        ];
+        assert_eq!(f.get(0x4_FFF8, 2), want, "at byte {k}");
+    }
+}
+
 /// The table follows the title's maps: the same dispatch, the same title addresses, after the title
 /// mapped the pages somewhere else.
 #[test]
@@ -1332,7 +1462,7 @@ fn a_shader_that_marks_pages_is_refused() {
     let Some(mut t) = title() else { return };
     let mut cs = shader(COMPUTED, 4);
     cs.memory_writes = true;
-    assert!(matches!(t.compute_pipe(&cs, "marking"), Pipe::Refused));
+    assert!(matches!(t.compute_pipe(&cs, "marking"), Pipe::Refused(_)));
     assert!(t.shaders.refused.iter().any(|(why, _)| why.contains("marks the pages")));
 }
 
@@ -1823,5 +1953,76 @@ fn a_compute_buffer_descriptor_around_a_computed_address_loads_title_memory() {
         assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
         let want: Vec<u32> = (0..32).map(|i| if 4 * i < bytes { src[i as usize] } else { 0 }).collect();
         assert_eq!(f.get(0x6_0000, 32), want, "{bytes} bytes");
+    }
+}
+
+/// A compute shader's computed buffer descriptor in structured bounds mode 0 (`0x01014fac`):
+/// - With `stride = 0`, every lane's byte offset is checked against `0`, so every lane reads `0`
+///   even when `num_records` is non-zero.
+/// - With `stride = 8` and `num_records = 20`, `idxen` at `offset:4` reads dword 1 of each 8-byte
+///   record in lanes `0..20` and `0` in lanes `20..32`.
+/// - With `stride = 4` and `offset:4`, `offset >= stride` under mode 0 so every lane reads `0`.
+#[test]
+fn a_compute_buffer_descriptor_honours_stride_and_mode_zero_bounds_on_the_gpu() {
+    let program = |stride: u32, records: u32, indexed: bool| -> Vec<u32> {
+        let (load0, load1) = if indexed {
+            // buffer_load_dword v2, v0, s[4:7], 0 idxen offset:4
+            (0xE030_2004u32, 0x8001_0200u32)
+        } else {
+            // buffer_load_dword v2, v1, s[4:7], 0 offen
+            (0xE030_1000, 0x8001_0201)
+        };
+        vec![
+            0x8004_9000, // s_add_u32 s4, s0, 16
+            0x8205_8001, // s_addc_u32 s5, s1, 0
+            0x8705_FF05,
+            0x0000_FFFF, // s_and_b32 s5, s5, 0xffff
+            0x8805_FF05,
+            stride << 16, // s_or_b32 s5, s5, (stride << 16)
+            0xBE86_03FF,
+            records, // s_mov_b32 s6, <records>
+            0xBE87_03FF,
+            0x0101_4FAC, // s_mov_b32 s7, 0x01014fac (bounds mode 0: structured)
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            load0,
+            load1,
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xDC70_8000,
+            0x0002_0201, // global_store_dword v1, v2, s[2:3]
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    let mut constants = [0u8; 32];
+    constants[0] = 0x41;
+    constants[4..6].copy_from_slice(&[2, 0]);
+    constants[16] = 1;
+    constants[20..23].copy_from_slice(&[4, 0, 0]);
+    constants[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let src: Vec<u32> = (0..64u32).map(|i| 0x6000_0000 | i * 11 + 5).collect();
+    f.put(0x2_1010, &src);
+    let [a, b] = halves(VA_A + 0x1000);
+    let [c, d] = halves(VA_A + 0x4_0000);
+
+    for (label, stride, records, indexed, want) in [
+        ("mode 0 stride 0", 0u32, 128u32, false, vec![0u32; 32]),
+        (
+            "mode 0 stride 8 offset 4",
+            8,
+            20,
+            true,
+            (0..32)
+                .map(|i| if i < 20 { src[2 * i + 1] } else { 0 })
+                .collect::<Vec<_>>(),
+        ),
+        ("mode 0 stride 4 offset 4", 4, 20, true, vec![0u32; 32]),
+    ] {
+        f.put(0x6_0000, &[CANARY; 32]);
+        let c0 = crate::pipeline::test_compute_container(&program(stride, records, indexed), &[constants], 4);
+        let cs = shaders::translate(&c0).expect(label);
+        dispatch(&mut t, &cs, &[a, b, c, d], false);
+        assert_eq!(t.shaders.refusals(), 0, "{label}: {:?}", t.shaders.refused);
+        assert_eq!(f.get(0x6_0000, 32), want, "{label}");
     }
 }

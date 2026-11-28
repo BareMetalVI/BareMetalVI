@@ -474,40 +474,12 @@ struct DxilInfo {
 ///
 /// Defaults conservatively on unrecognized or abbreviated bitcode.
 fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData]) -> DxilInfo {
-    dxil_bitcode(dxil)
+    baremetal_backend::dxil::dxil_bitcode(dxil)
         .and_then(|bc| scan_dxil_info(bc, user_data))
         .unwrap_or(DxilInfo {
             typed_buffers: true,
             heap_access: StageHeapAccess::default(),
         })
-}
-
-fn dxil_bitcode(dxil: &[u8]) -> Option<&[u8]> {
-    if dxil.len() < 32 || &dxil[..4] != b"DXBC" {
-        return None;
-    }
-    let parts = u32::from_le_bytes(dxil[28..32].try_into().ok()?) as usize;
-    if 32usize.checked_add(parts.checked_mul(4)?)? > dxil.len() {
-        return None;
-    }
-    for i in 0..parts {
-        let off = u32::from_le_bytes(dxil[32 + i * 4..36 + i * 4].try_into().ok()?) as usize;
-        let hdr = dxil.get(off..off.checked_add(8)?)?;
-        if &hdr[..4] != b"DXIL" {
-            continue;
-        }
-        let part_len = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
-        let part = dxil.get(off + 8..(off + 8).checked_add(part_len)?)?;
-        if part.len() < 24 || &part[8..12] != b"DXIL" {
-            return None;
-        }
-        let bc_off = 8usize.checked_add(u32::from_le_bytes(part[16..20].try_into().ok()?) as usize)?;
-        let bc_len = u32::from_le_bytes(part[20..24].try_into().ok()?) as usize;
-        let bc = part.get(bc_off..bc_off.checked_add(bc_len)?)?;
-        return (bc.len() >= 4 && &bc[..4] == b"BC\xC0\xDE" && bc.len().is_multiple_of(4))
-            .then(|| &bc[4..]);
-    }
-    None
 }
 
 fn decode_signed(raw: u64) -> i64 {
@@ -565,51 +537,7 @@ fn scan_dxil_info(
         Phi(u32, u16),
     }
 
-    struct BitReader<'a> {
-        words: &'a [u8],
-        bit: usize,
-    }
-    impl BitReader<'_> {
-        fn bits(&mut self, width: u32, end: usize) -> Option<u64> {
-            let mut left = width as usize;
-            if self.bit.checked_add(left)? > end {
-                return None;
-            }
-            let (mut out, mut shift) = (0u64, 0usize);
-            while left > 0 {
-                let word_idx = self.bit >> 5;
-                let bit_in_word = self.bit & 31;
-                let bytes: [u8; 4] = self.words.get(word_idx * 4..word_idx * 4 + 4)?.try_into().ok()?;
-                let word = u32::from_le_bytes(bytes);
-                let take = left.min(32 - bit_in_word);
-                let mask = if take == 32 { u64::from(u32::MAX) } else { (1u64 << take) - 1 };
-                out |= ((u64::from(word) >> bit_in_word) & mask) << shift;
-                self.bit += take;
-                shift += take;
-                left -= take;
-            }
-            Some(out)
-        }
-        fn vbr(&mut self, width: u32, end: usize) -> Option<u64> {
-            let step = width - 1;
-            let hi = 1u64 << step;
-            let (mut out, mut shift) = (0u64, 0u32);
-            loop {
-                let chunk = self.bits(width, end)?;
-                if shift >= 64 {
-                    return None;
-                }
-                out |= (chunk & (hi - 1)) << shift;
-                if chunk & hi == 0 {
-                    return Some(out);
-                }
-                shift += step;
-            }
-        }
-        fn align32(&mut self) {
-            self.bit = (self.bit + 31) & !31;
-        }
-    }
+    use baremetal_backend::dxil::BitReader;
 
     let total_bits = bc.len().checked_mul(8)?;
     let mut r = BitReader { words: bc, bit: 0 };
@@ -2035,6 +1963,11 @@ impl<B: GraphicsBackend> NativeList<B> {
         }
     }
 
+    /// The bound index buffer: address, size and whether indices are 32-bit.
+    pub fn index_buffer(&self) -> Option<(u64, u32, bool)> {
+        self.state.index
+    }
+
     pub fn clear_index_buffer(&mut self) {
         self.state.index = None;
     }
@@ -2048,7 +1981,7 @@ impl<B: GraphicsBackend> NativeList<B> {
                 index_count == 0 || instance_count == 0
             }
             DrawCall::Mesh { groups } => groups.contains(&0),
-            DrawCall::Rects => false,
+            DrawCall::Rects | DrawCall::InstancedRect => false,
         };
         if empty {
             self.state
@@ -2082,6 +2015,12 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// address `record`, with `count` as [`Self::draw_indirect_counted`]'s.
     pub fn draw_rects_indirect(&mut self, record: u64, count: Option<(u64, u32)>) -> Result<(), String> {
         self.draw_from(DrawCall::Rects, Some(record), count)
+    }
+
+    /// One indexed rectangle-list draw of `ExecuteIndirect` whose index buffer holds one
+    /// rectangle (`DrawCall::InstancedRect`), with `count` as [`Self::draw_indirect_counted`]'s.
+    pub fn draw_one_rect_indirect(&mut self, record: u64, count: Option<(u64, u32)>) -> Result<(), String> {
+        self.draw_from(DrawCall::InstancedRect, Some(record), count)
     }
 
     fn draw_indirect_from(

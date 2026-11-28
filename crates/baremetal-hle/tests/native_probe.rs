@@ -258,7 +258,7 @@ mod run {
     #[test]
     fn files_open_read_seek_find_and_write() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("hello.txt"), "hello, baremetal\n").unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "hello, version\n").unwrap();
         let wide: Vec<u16> = dir
             .path()
             .to_str()
