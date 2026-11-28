@@ -306,3 +306,140 @@ Host to title (`call_win64(fn, &[u64])`): four register arguments, the rest on t
 `native::bind_imports` takes an `ImportResolver` (the same trait the Wine path uses, so `victory_hle::HleResolver` works unchanged), writes a stub address into each IAT slot (title exports are bound directly), and reports counts. `HostPolicy` on macOS resolves allowed DLLs (`kernel32`, `kernelbase`, `api-ms-win-core-*`) to `victory-hle::host_posix`, which is the first slice of "the host's own Win32, reimplemented on POSIX": `GetLastError`, `SetLastError`, ids, time (`QueryPerformanceCounter`, `GetTickCount(64)`, `Sleep`), `VirtualAlloc/Free/Protect`, `TlsAlloc/Free/GetValue/SetValue`, events, semaphores, `WaitForSingleObject`, `CloseHandle` and `CreateThread` (title threads), over a handle table. Everything else lands in the unimplemented-import stub, named. This module is x86-64 only for now because it reads the TEB; once the recompiler defines its thread context it moves behind a `current_teb()` that both hosts provide.
 
 The HLE functions are `extern "system"`, which is System V on macOS (x86-64 and arm64 alike), so no change to the 100+ existing HLE modules is needed to bridge them. The ones that compile on macOS today (the portable modules: `kernel`, `xgameruntime`, `gameinput`, `d3d12x`, `audio`, `dsp`, `xg`, `rpcrt4`) are in the registry; `files`, `xmem`, `lifecycle`, `net`, `media`, `dstorage`, `apu`, `xsystem` and `fidelityfx` are `cfg(windows)` and are the porting backlog.
+
+## Lockstep: refused one-wave compute on a 32-lane host
+
+The fast translation runs a program as one lane does (`structure`, decision 0003): a branch on EXEC is a branch on the lane's own bit. On a 32-lane host a console wave of 64 lanes is two host waves, and a cross-lane operation reaching across them (`lower/halves.rs`) needs both at a group barrier, which lanes that went separate ways never reach together; each such shape needed its own proof, and the rest were refused ("a cross-lane operation between host waves in divergent code", "LDS shared in a wave the host splits, in divergent code" and others).
+
+In compute, `ds_bpermute_b32` reads within each 32-lane half. Address bits 6 through 2 select the source after the instruction offset is added (RDNA2 ISA §10.4.4). An EXEC-disabled source supplies zero. A split wave needs no group-shared exchange or barrier for this instruction.
+
+A wave64 compute program refused that way whose group is one console wave (64 threads or fewer) is translated again in lockstep (`emit/lockstep.rs`): every host thread follows the console wave's one program counter. Each `s_cbranch_execz`/`execnz`/`vccz`/`vccnz` becomes `s_cmp_{eq,lg}_u64 mask, 0` and an SCC branch (`lockstep::branches`), and the structuriser (`structure::lockstep`) takes SCC of a mask operation as a test of the whole mask. A mask read as a number is the console's ballot (`wide_ballot`), the same in every thread, and so is every lane-to-scalar value: `v_readlane_b32` (`wide_read_lane`), and `v_readfirstlane_b32`, which in lockstep reads the lowest lane of the wide EXEC (`lockstep_first_lane`), not each host wave's own first lane. Every branch is then uniform across the group, every thread reaches every block and barrier the same number of times (loops too), and the exchanges are allowed everywhere. EXEC is only a predicate: what reaching a block no longer proves stays each vector instruction's guard (a register write keeps its old value where EXEC is off; a store is skipped). LDS takes a group barrier before and after each write (`lockstep::lds_barriers`), outside its guard: the other half's next read sees the write, and no half overwrites what the other has yet to read. Whole-wave code runs literally, not through the section simulation (`wave.rs`): every thread is there, DPP, `v_permlane16`/`x16` and `ds_swizzle` stay within the host's 32 lanes, and `v_readlane_b32` crosses the halves through the exchange. A program is refused by lockstep (its message is then the refusal) when a branch it cannot make uniform remains ("a branch not uniform across a console wave run in lockstep"). Groups of several console waves run this way only in the paired form, with `VICTORY_PAIRED_WAVES=1` (below). Before lowering, a static check (`lockstep::split_branch`) follows what each branch's SCC is made from: scalar inputs, lane masks (their number is the ballot), `v_readlane_b32` of a uniform lane, `v_readfirstlane_b32` and scalar work on those are the same in every thread; a VGPR input, a waterfall loop's first-lane read (each lane keeps its own descriptor dword) or any other scalar a vector instruction writes is not, and a branch on one is refused ("a branch in lockstep on a waterfall loop's first-lane read, each lane's own", "... on a scalar a vector instruction writes per lane", "... on a vector input") rather than left to hang at a barrier. Lockstep reuses the fast path's resource tracking: its program has the same values and sites, and a waterfall loop is proved on the program's own `s_cbranch_execnz`, which lockstep rewrites. None of the dumps measured below trips the check.
+
+`VICTORY_NO_LOCKSTEP=1` turns the fallback off (refusals as before), to compare. Tests (`victory-gpu`, Metal): `split_wave_tests::a_lane_read_behind_an_exec_branch_runs_in_lockstep`, `a_first_lane_read_in_lockstep_is_the_console_waves_first_lane`, `a_per_lane_loop_shares_lds_across_the_halves_in_lockstep`, `a_whole_wave_prefix_sum_behind_an_exec_branch_runs_in_lockstep`, `whole_wave_code_that_is_no_reduction_runs_literally_in_lockstep`; no GPU: `gfx_refusal_tests::a_lane_read_behind_an_exec_branch_translates_in_lockstep`, `lockstep::tests::a_branch_on_a_waterfall_read_would_split_the_halves_and_is_refused`.
+
+Measured offline (27 November) on the 1,765 compute containers the HDR and prologue runs dumped as refused (Series S, `wave32_host` and `zero_copy_memory` as the game translates): main translates 189 of them today; with lockstep 285 (96 more, all wave64 groups of 64 threads or fewer; none of the 189 changes, since lockstep runs only after a refusal). Of the 96, 35 were refused for a cross-lane operation or LDS after the split, 34 for lane-mask joins "on the host's lanes" or "at a join of several edges" (every join is uniform in lockstep) and 27 for whole-wave code the section simulation did not follow (run literally in lockstep). What lockstep still refuses in that class (188): lane masks as data it cannot express, "a lane-mask join of an untracked mask: a value the translation could not make" (53) and "a lane mask holding lanes elsewhere read as data: a scalar operation not modelled" (51), both from masks still being per-lane booleans in the structuriser; then "a hardware SGPR input" (15), others under 8 each. Not run this way: 74 refused programs whose group is several console waves (64 not for a descriptor), and 93 wave32 programs (one host wave each, no split; their refusals are lane-mask joins and descriptors).
+
+### Lockstep's paired form for groups of several console waves (#376, `VICTORY_PAIRED_WAVES=1`)
+
+Off by default (`Options::paired_waves`, set by the native host from `VICTORY_PAIRED_WAVES=1`; part of the options, so of the shader cache key). With it, a wave64 compute program the fast path refuses, whose group is several console waves and a multiple of 64 threads, is retried in lockstep in the paired form (`emit/lower/paired.rs`; the design is TaynanGT/Vice-Tay 5e588e8's "paired lanes", after ByFxbian's work on fxceless/victory-fork, lowered our own way).
+
+* **One host wave per console wave.** Each host thread holds two console lanes: `n`, the lower, and `n + 32`, the upper, of host lane `n`. The host group is half the console's (`Shader::host_threads`, the `[numthreads]` the host dispatches by); a host wave's first flat id, rounded down to 32, is its console wave's, so the lower lane is `64 w + n` and the upper `64 w + n + 32` (`paired_console_flat`), and thread ids, lane indices and `v_mbcnt` follow from them.
+* **Nothing crosses host waves.** Lockstep's reading keeps every branch uniform over a console wave, which is now one host wave. A lane mask's number is the host ballot of the lower lanes' bits (0-31) and of the upper lanes' (32-63) (`paired_ballot`); `v_readlane_b32` and lockstep's `v_readfirstlane_b32` read host lane `k & 31`'s lower or upper value (`paired_cross`). DPP rows, `v_permlane16`/`x16` and `ds_bpermute_b32` stay within 32 console lanes, so each lane's own lowering of them is the console's. No exchange through `xchg`, no group barrier of lockstep's own: the title's `s_barrier` is the group barrier, which every console wave reaches as on the console (only where every thread arrives once, as `once_blocks` finds; anywhere else lockstep refuses: "an s_barrier the console waves of a lockstep group may reach unevenly").
+* **Two lanes, one lowering.** The lowering keeps a second copy of its per-lane state (`Twin`: values, guards, lane bits, phis, handles, the console lane id), exchanged by `swap_lanes`. A vector instruction is lowered once for each lane, the lower first, which keeps the wave's order of instructions; a scalar one once, its results copied to the other lane (`mirror`); block phis, inputs and the phis' filling run for each lane (`each_lane`). LDS: all of a console wave's lanes are one host wave, which runs them in order, so an access after a write gets a group-shared fence (no barrier) instead of lockstep's group barriers around writes.
+* **Cost.** Each thread does both lanes' vector work; there is half the threads. Measured on an M1 Pro (`split_wave_tests::paired_lanes_at_the_scale_of_a_world_dispatch`, a loop of lane reads): 4,096 groups of four console waves in 5.5 ms against 5.1 ms for the same threads in one-wave groups; `paired_lanes_by_group_count` (ignored, a measurement) is right at every count from 1 to 1,024 groups.
+* **Not taken:** groups that are not a multiple of 64 threads (a console wave would be half a host wave), and the shapes lockstep refuses anyway.
+
+This replaces the barrier of two host waves waited for by spinning that #438 tried (`VICTORY_LOCKSTEP_WAVES`): right in small tests, it hung the GPU once more groups than run at once were dispatched (128 groups of four waves on an M1 Pro) and timed out in a game run. Tests (`victory-gpu`, Metal, `split_wave_tests`): lane reads in groups of two and four console waves with a different EXEC in each, a per-wave loop sharing LDS with different trip counts, whole-wave prefix sums behind a branch each wave takes differently and behind a branch on a mask ANDed with EXEC (the shape of `eee76bf6`, #258), the refusal of a title barrier in such a loop, the two whole-wave votes used as branches that #527 found in the screen-lighting computes, each under an EXEC skip (`s_bcnt1_i32_b64 s6, vcc` then `s_cbranch_scc0`; `s_and_b64 vcc, exec, s[4:5]` then `s_cbranch_vccz`; both refused on the fast path with "a cross-lane operation between host waves in divergent code"), and the world-scale run above; `several_waves_branching_differently_are_refused_today` (the switch off) and a ballot shape the fast path takes, unchanged. Measured (28 November, by alexballvideos-netizen on #541, an M3 Max, Series X): over a corpus of 21,579 shaders, the switch off changes nothing against `main`; on, it gains 10 compute programs (`eee76bf6` among them), loses none and changes no other output, and no shader is still refused for "a cross-lane operation between host waves in divergent code". In game (two headless 330 s runs), that refusal went from 12 to 0, `eee76bf6`, `08b62ac5` and `ab95b63f` ran, and neither run had a GPU time-out or page fault. Not yet established: whether the four ray-traced passes then dispatch real work, and the picture. `--example sweep` reads `VICTORY_PAIRED_WAVES` as the native host does.
+
+### If-conversion for groups of several console waves (#376)
+
+`emit/lower/predicate.rs` implements the acyclic part of this design for wave64 compute
+on a 32-lane host: 65–256 threads, no LDS communication or atomics,
+waterfalls, indirect branches, conditional execution-mode changes or loops. It is tried
+only after the fast path reports a divergent cross-half exchange. The existing
+`keep_lanes_to_end` retry has priority; programs it already handles keep their output.
+A failed proof preserves the original refusal. `VICTORY_NO_CONSOLE_FLOW=1` disables this
+fallback too; the existing, off-by-default `VICTORY_TRACE_CONSOLE_FLOW` diagnostic reports
+`console if-conversion: translated` or the candidate's refusal.
+
+All threads visit the original blocks in topological order. Each original edge carries
+a console-wave predicate, computed with `console_branch` and full 64-bit ballots. A block's
+predicate is the OR of its incoming edges. Data, SCC, mask, descriptor and spill joins select
+on those edges instead of using CFG phis for the removed branches. Vector writes retain
+EXEC as well as the wave predicate; instructions that ignore EXEC still do so. Resource
+accesses stay inside the wave predicate, including scalar loads, so an untaken arm does not
+speculatively access a descriptor or address. Guarded results join before later uses.
+Whole-wave code runs literally, and first-lane reads use the full EXEC through the existing
+console-flow helpers.
+
+Exchanges stay outside resource and EXEC guards. Each console wave uses its own pair of
+slots in the existing `xchg` array; different console waves do **not** exchange their values.
+A cross-half exchange still takes two group barriers, independent of the number of console
+waves. The final emitted CFG is checked to be acyclic, with every exchange barrier on every
+entry-to-return path and every value dominating its uses (including values produced by
+instruction-level guards). A candidate that fails either check stays refused.
+
+The cyclic extension below uses a group-wide active condition: a console-uniform loop
+condition is not necessarily group-uniform. LDS also requires the phase/order proof
+described below. Neither a half-local first-lane approximation nor a barrier under a
+divergent condition is allowed.
+The 256-thread limit is a conservative cost bound, not a measured hardware limit: all waves
+execute both arms' arithmetic. Measure execution cost before raising it.
+
+The 27 November 19,104-container audit has 54 total refusals, 38 for divergent cross-half
+exchange; this bounded path translates seven shadow variants, leaving 47 total refusals and
+31 in that class. GPU execution and shadow rendering are pending coordinator validation.
+See [the site inventory, exact changed filenames, tests and reproduction commands](shadow-if-conversion.md).
+
+### Synchronized multi-wave loops
+
+`emit/lower/synchronized.rs` extends that fallback for cyclic programs and for
+acyclic LDS/atomic programs, with 65–1024 threads. Pure acyclic if-conversion
+retains its 256-thread bound. It uses the existing full-console scalar/EXEC lowering and
+resource predicates. `emit/bitcode/synchronized.rs` carries a console PC, previous
+block and numeric SSA state per wave. All threads repeatedly visit every console
+block and its instruction guards in a fixed order. A matching PC commits the
+original block's values and edge; inactive waves retain state and skip resource
+effects while still participating in every exchange. Phis select their original
+predecessor's saved values before any updates, including nested-loop backedges.
+
+Every instruction guard must reconverge before wave operations/barriers and the
+region tail. The final emitted CFG must have no cycle except the generated group
+back edge, all barriers must be mandatory on that traversal, and SSA dominance
+is checked to a fixed point. Nonuniform branch sources keep their exact lockstep
+refusal. The PC/SSA rewrite is bounded to 65,536 added instructions and 16,384
+numeric carried values, plus the group votes and LDS fences described below;
+there are no per-iteration body copies.
+The original per-console-loop limit counters remain in place.
+
+At the traversal's end all launched threads publish their active flags in disjoint
+existing exchange slots, take a TGSM group barrier, read/OR the same host-wave
+representatives and take a second barrier before slot reuse. Only this group-wide
+OR chooses the back edge. Finished waves therefore remain at all exchanges while
+another wave continues. This avoids relying on an unvalidated per-pair atomic
+counter/poll barrier and its visibility, reuse and residency/progress assumptions.
+
+Round 3 adds mandatory title phases and guarded LDS accesses. Before scheduling,
+every title barrier must be outside cycles and on every original exit path
+(`once_blocks`); the existing empty-EXEC exit retry retains priority. Each title
+barrier splits its console block into regions. All waves park at that barrier PC
+until a group vote proves every wave has arrived, then cross the phase together.
+Repeated polling fences do not replay source effects. LDS accesses have collective
+fences before/after, with loads, stores and atomics under wave reach plus EXEC.
+Inactive lanes preserve old results and never dereference their LDS addresses.
+The phase fences include UAV memory for scheduled buffer/image/global effects.
+
+D's four 1024-thread classify helpers pass after the existing empty-wave retry;
+E and F pass the static phase proof directly. Two G worklist programs pass;
+six G programs and I retain exclusions for waterfalls or cyclic title barriers.
+J's acyclic 1024-thread buffer atomics also translate. Source elections use full
+64-bit EXEC, so elected LDS atomics execute once per console wave, and first-lane
+returns reach both halves even when one half has no active EXEC lanes. Per-lane
+buffer/global add, unsigned-min and compare-exchange use the existing thread
+atomics. Unlisted atomics/DS operations, GDS, waterfalls, unresolved indirect
+control, scalar memory effects and conditional mode changes stay excluded.
+
+A safety-limit escape in a schedule with title barriers cancels the whole group
+at the latch; conditional loops cannot use their ordinary exit to release an
+incomplete phase. Earlier schedules without title barriers retain their limit
+behavior. The full-console exchanges, LDS fences and title polling all execute on
+every traversal. F has 67 exchanges, 38 LDS sites and five title barriers: **229
+group barriers per traversal**, including continuation/cancellation. At 1024
+threads a group vote reads 32 representatives per thread (32,768 loads), and
+exchange scratch uses 4096 bytes in addition to title LDS. Hardware cost remains
+unmeasured; this implementation favors a checked ordering over dispatch speed.
+
+`VICTORY_NO_CONSOLE_FLOW=1` disables this extension too. The existing off-by-default
+`VICTORY_TRACE_CONSOLE_FLOW` reports region/live-instruction counts, title-barrier
+and prologue/scheduled LDS-site counts, prologue/per-traversal barrier counts, and
+`console schedule: translated` or the precise failed proof. The round 3 sweep of
+19,104 containers has **19,081 translated, 23 refused**: twelve new successes,
+zero changed fingerprints among the prior 19,069 successes. Seven of the old
+divergent-exchange set remain: two retain that literal message, five now report
+`a title barrier not proved exactly once on every group path`.
+
+The [round 2 report](shadow-synchronized-loops.md) records the earlier loop proof.
+The [round 3 report](shadow-lds-atomics.md) gives the phase/atomic proof, per-class
+ordering findings, precise remaining refusals, cost accounting, synthetic value
+tests and exact coordinator GPU commands. GPU values, pipeline acceptance,
+resource limits, dispatch cost and rendered shadows remain unverified.
