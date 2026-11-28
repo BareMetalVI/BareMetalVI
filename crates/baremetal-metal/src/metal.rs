@@ -190,6 +190,24 @@ impl Metal {
 /// Library file names are unique per process, not per backend: Metal keeps libraries by URL.
 static LIBRARIES: AtomicU64 = AtomicU64::new(0);
 
+/// Metal command queues this process made ([`queue_made`]).
+static QUEUES: AtomicU64 = AtomicU64::new(0);
+
+/// Command queues made in this process so far. The run that hung a 16 GB Mac's GPU (#20) was a
+/// test binary that had made 80 queues within half a second.
+pub fn queues_made() -> u64 {
+    QUEUES.load(Ordering::Relaxed)
+}
+
+/// Counts one command queue made; from 64 on, warns at each power of two, since a game run makes
+/// a handful and only parallel tests have come near 80.
+pub(crate) fn queue_made() {
+    let n = QUEUES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n >= 64 && n.is_power_of_two() {
+        tracing::warn!(queues = n, "Metal command queues made in this process");
+    }
+}
+
 pub struct Queue(
     pub(crate) Retained<ProtocolObject<dyn MTLCommandQueue>>,
     /// Whether the host orders its work: residency sets are in use (the heaps' own, and the
@@ -713,6 +731,7 @@ impl ComputeBackend for Metal {
 
     fn create_queue(&self) -> Result<Queue, String> {
         let q = self.dev.newCommandQueue().ok_or("newCommandQueue failed")?;
+        queue_made();
         let order = crate::gfx::track_event(self.dev.newSharedEvent().ok_or("newSharedEvent failed")?);
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
@@ -984,6 +1003,15 @@ impl ComputeBackend for Metal {
 
 #[cfg(test)]
 mod tests {
+    /// Every queue `create_queue` makes is counted (#20).
+    #[test]
+    fn command_queues_are_counted() {
+        let Ok(metal) = Metal::new() else { return };
+        let before = queues_made();
+        let _queues = [metal.create_queue().unwrap(), metal.create_queue().unwrap()];
+        assert!(queues_made() >= before + 2);
+    }
+
     use super::*;
     use crate::backend::{Dispatch, RootArgs};
     use crate::mem::{Region, page_size};

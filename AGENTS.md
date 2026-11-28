@@ -37,7 +37,7 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnullvm -- -D 
 cargo xtask policy
 ```
 
-The baremetal-gpu tests crash when run as x86_64 under Rosetta, so run them on the native arm64 host (no `--target`).
+The baremetal-gpu tests crash when run as x86_64 under Rosetta, so run them on the native arm64 host (no `--target`). Tests run one at a time by default (`RUST_TEST_THREADS` in `.cargo/config.toml`): in parallel, the GPU tests have hung a 16 GB Mac's GPU and panicked it (#20). Don't raise the thread count for `baremetal-gpu` or `baremetal-metal` on a Mac; other crates may use `-- --test-threads=N`.
 
 ## Running the game
 

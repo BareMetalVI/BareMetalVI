@@ -2424,6 +2424,7 @@ impl Metal {
         }
         let Some(buf) = self.dev.newBufferWithLength_options(len.next_multiple_of(4096), MTLResourceOptions::StorageModeShared) else { return false };
         let Some(queue) = self.dev.newCommandQueue() else { return false };
+        crate::metal::queue_made();
         let Some(cb) = queue.commandBuffer() else { return false };
         let Some(e) = cb.blitCommandEncoder() else { return false };
         // SAFETY: the region is level 0 of the texture, and its rows fit the buffer.
