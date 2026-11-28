@@ -97,6 +97,15 @@ impl std::fmt::Debug for Shader {
 type ShaderKey = (&'static str, [u8; 32]);
 static SHADERS: Mutex<Option<HashMap<ShaderKey, Arc<Shader>>>> = Mutex::new(None);
 
+/// Containers seen, those whose native translation is done (made or refused), and the refused
+/// ones: each counted once, whichever thread translated it. For the window title bar.
+#[cfg(target_os = "macos")]
+pub(crate) static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_os = "macos")]
+pub(crate) static TRANSLATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_os = "macos")]
+pub(crate) static REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -106,6 +115,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .entry((stage, *full.as_bytes()))
         .or_insert_with(|| {
             let s = Arc::new(Shader::new(stage, bytes));
+            #[cfg(target_os = "macos")]
+            SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Tests that read containers back would race the translation, which lets them go.
             #[cfg(target_os = "macos")]
             if !cfg!(test) || stage == "prewarm-test" {
@@ -236,6 +247,10 @@ impl Shader {
                 if !matches!(self.stage, "vertex" | "mesh" | "pixel") {
                     *container = Vec::new();
                 }
+                if made.is_err() {
+                    REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                TRANSLATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 made
             })
             .as_ref()

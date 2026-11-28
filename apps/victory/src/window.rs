@@ -402,6 +402,7 @@ unsafe fn poll_controller() {
 /// Runs the loop until `finished`, or the window is gone.
 unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
+    let mut meter = crate::title_bar::Meter::new();
     loop {
         let go_on = autoreleasepool(|_| {
             // SAFETY: AppKit calls on the main thread.
@@ -426,6 +427,9 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                     victory_hle::modules::gameinput::release_live_pad();
                 } else {
                     poll_controller();
+                }
+                if let Some(title) = meter.tick() {
+                    let _: () = msg_send![window, setTitle: &*NSString::from_str(&title)];
                 }
                 let _: () = msg_send![app, updateWindows];
                 let shown: Bool = msg_send![window, isVisible];

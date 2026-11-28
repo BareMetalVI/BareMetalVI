@@ -11,6 +11,8 @@ mod native_run;
 mod prebuild;
 mod run;
 mod shader;
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+mod title_bar;
 #[cfg(windows)]
 mod translate;
 #[cfg(not(windows))]

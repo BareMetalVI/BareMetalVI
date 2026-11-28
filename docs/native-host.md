@@ -27,6 +27,10 @@ Game-free regressions use real Cargo resolution and fixture executables under
 stock macOS Bash 3.2: `/bin/bash tools/macos/tests/target-directory.sh`.
 Setup prerequisites and its build are stubbed; no game or SDK files are needed.
 
+## The window title bar
+
+While a windowed run is up, the title changes once a second (`apps/victory/src/title_bar.rs`): FPS (`PresentX` calls over the last second), the frame count, RAM and shader progress. "game" is the process's physical footprint; "Mac" is app, wired and compressed memory over the installed RAM. The kernel counts pages of 16 KiB, which `vm.pagesize` reports under Rosetta; `sysconf` and `hw.pagesize` say 4 KiB. "Shaders: loading" means some shaders the title registered are not translated yet, "loaded" that all of them are; it goes back to "loading" when the title registers more. "refused" counts the translation's refusals only, not those made later at pipeline creation. The counts take no lock, so the title keeps changing while the GPU host is stalled.
+
 ## Status
 
 | Piece | State |

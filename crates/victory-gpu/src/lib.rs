@@ -89,6 +89,32 @@ pub use host::on_failure;
 #[cfg(target_os = "macos")]
 pub use victory_metal::gfx::stop_gpu;
 
+/// What the window title bar shows ([`window_stats`]).
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowStats {
+    /// `PresentX` calls so far.
+    pub frames: u64,
+    /// Shaders the title has registered.
+    pub shaders: usize,
+    /// Those whose translation is done, made or refused.
+    pub translated: usize,
+    /// Those refused by the translation. Refusals made later, at pipeline creation, are not here.
+    pub refused: usize,
+}
+
+/// The current counts. Takes no lock, so the window thread can ask while the GPU host is stalled.
+#[cfg(target_os = "macos")]
+pub fn window_stats() -> WindowStats {
+    use std::sync::atomic::Ordering::Relaxed;
+    WindowStats {
+        frames: queue::presented(),
+        translated: pipeline::TRANSLATED.load(Relaxed),
+        shaders: pipeline::SEEN.load(Relaxed),
+        refused: pipeline::REFUSED.load(Relaxed),
+    }
+}
+
 /// The window's visibility, for its presents (`victory_metal::present::set_window_hidden`).
 #[cfg(target_os = "macos")]
 pub use victory_metal::present::set_window_hidden;
