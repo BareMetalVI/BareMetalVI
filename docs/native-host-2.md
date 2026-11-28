@@ -589,7 +589,7 @@ A direct draw becomes `(4, instances, 0, first instance)`. An indirect record go
 ## Checking a light's screen-fixed noise (#67)
 
 `BAREMETAL_TRACE_TABLE_WORD=<hash>:<entries>:<byte>` (entries comma-separated, byte decimal or
-`0x` hex) traces the descriptor tables of the draws of one shader. For 64 presents, counted from
+`0x` hex) traces the descriptor tables of the draws (or dispatches, for a compute shader) of one shader. For 64 presents, counted from
 the first present that draws it, it logs the first 4 such draws in each. For every table root it
 looks up each entry (step 32 bytes, 16 for samplers). A constant or buffer view gives a `table
 word` line: the view's address and the u32 at `address + byte` (and its low 6 bits). Any other

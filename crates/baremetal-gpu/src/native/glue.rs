@@ -2234,6 +2234,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
             Pipe::Compute(pso) => {
                 trace_record_dispatch(t, l, "ran");
                 trace_compute_root(t, l, [x, y, z]);
+                trace_table_word(t, l, true);
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1, pso.binding.as_ref().map(|b| b.table_entries.as_slice()));
                 }
@@ -3381,6 +3382,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
         }
         match thread_pipe(t, l.pipeline) {
             Pipe::Compute(pso) => {
+                trace_table_word(t, l, true);
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", true, 1, pso.binding.as_ref().map(|b| b.table_entries.as_slice()));
                 }
@@ -3612,9 +3614,10 @@ fn trace_root_memory(t: &MetalTitle, l: &MetalList) {
 /// in each of 64 presents, from the first that draws it, whose pipeline has the shader of that
 /// 16-digit hash, the
 /// 32-bit word at `byte` (decimal, or hex with `0x`) of the constant or buffer view at entry
-/// `entry` of each descriptor table the draw binds (`table word`). Shows whether a constant a shader reads,
+/// `entry` of each descriptor table the draw binds (`table word`); dispatches of a compute
+/// shader of that hash count as draws. Shows whether a constant a shader reads,
 /// such as a frame index or a noise offset, changes between frames. Off unless set.
-fn trace_table_word(t: &MetalTitle, l: &MetalList) {
+fn trace_table_word(t: &MetalTitle, l: &MetalList, compute: bool) {
     static SPEC: OnceLock<Option<(String, Vec<u64>, u64)>> = OnceLock::new();
     let spec = SPEC.get_or_init(|| {
         let v = std::env::var("BAREMETAL_TRACE_TABLE_WORD").ok()?;
@@ -3648,7 +3651,7 @@ fn trace_table_word(t: &MetalTitle, l: &MetalList) {
     if present - first >= 64 || draw > 4 {
         return;
     }
-    let (root, binding) = l.list.graphics_args();
+    let (root, binding) = if compute { (l.list.compute_args(), None) } else { l.list.graphics_args() };
     if !root.iter().any(|r| matches!(r, Some(super::list::Root::Table(..)))) {
         let user_data = binding.and_then(|b| b.ps.as_ref()).map(|p| p.user_data.clone());
         tracing::info!(present, draw, shaders = ?names, roots = root.len(), ?user_data, "table word: no table bound");
@@ -3792,7 +3795,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) 
         return None;
     }
     trace_root_memory(t, l);
-    trace_table_word(t, l);
+    trace_table_word(t, l, false);
     if !l.targets_ready {
         dropped("a draw of a pass whose render targets the host cannot make");
         trace_drop(l);
@@ -4030,6 +4033,7 @@ pub(crate) fn execute_indirect(
                         let found = std::time::Instant::now();
                         let _timed = Defer(|| note_indirect(max, start, found));
                         trace_record_dispatch(t, l, "ran");
+                        trace_table_word(t, l, true);
                         if pass_on() {
                             pass_note(t, l, "indirect dispatch", "ran", true, max, pso.binding.as_ref().map(|b| b.table_entries.as_slice()));
                         }
