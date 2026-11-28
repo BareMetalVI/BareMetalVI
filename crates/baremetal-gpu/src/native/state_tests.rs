@@ -41,7 +41,7 @@ const ATTRS: [VertexAttr; 3] = [
 const STREAMS: [VertexStream; 1] = [VertexStream {
     slot: 0,
     stride: 32,
-    per_instance: false,
+    per_instance: false, constant: false,
 }];
 
 /// A host, a white texture and a sampler in heaps, and a way to make pipelines of the triangle

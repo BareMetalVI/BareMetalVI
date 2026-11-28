@@ -3045,7 +3045,7 @@ fn sampling_list(
             vs_layout: None,
             ps_layout: None,
             attributes: &attrs,
-            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false }],
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
             color: &[Format::Rgba8Unorm],
             depth: None,
             depth_test: None,
