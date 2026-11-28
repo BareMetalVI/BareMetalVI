@@ -11565,36 +11565,6 @@ impl<'a> Lower<'a> {
                     r
                 }
             }
-            "v_cvt_pk_u16_u32" | "v_cvt_pk_i16_i32" => {
-                let Fields::Valu(v) = &inst.fields else {
-                    unreachable!()
-                };
-                if v.opsel != 0 {
-                    return Err("op_sel or modifiers on a 32-bit operand");
-                }
-                let signed = name == "v_cvt_pk_i16_i32";
-                let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let mut halves = [k(self, 0); 2];
-                for (dst, mut x) in halves.iter_mut().zip([a, b]) {
-                    if signed {
-                        let lo = k(self, i16::MIN as u32);
-                        let hi = k(self, i16::MAX as u32);
-                        let below = self.s.m.cmp(c, pred::SLT, x, lo);
-                        x = self.s.m.select(c, below, lo, x);
-                        let above = self.s.m.cmp(c, pred::SGT, x, hi);
-                        x = self.s.m.select(c, above, hi, x);
-                    } else {
-                        let hi = k(self, 0xFFFF);
-                        let above = self.s.m.cmp(c, pred::IUGT, x, hi);
-                        x = self.s.m.select(c, above, hi, x);
-                    }
-                    let m = k(self, 0xFFFF);
-                    *dst = self.s.m.bin(c, Bin::And, x, m);
-                }
-                let k16 = k(self, 16);
-                let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
-                self.s.m.bin(c, Bin::Or, halves[0], hi)
-            }
             "v_sad_u8" | "v_sad_hi_u8" | "v_sad_u16" | "v_sad_u32" | "v_msad_u8" => {
                 // src2 plus the sum of the unsigned differences |a - b| of
                 // the operands' bytes, halves or whole dwords, wrapping at 32
