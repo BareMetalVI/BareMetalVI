@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reference addresses of the XOR texture modes, computed straight from addrlib's gfx10SwizzlePattern.h
 (its tables as text, the equations evaluated bit by bit with no masks or lookup tables), for the golden
-values of `victory-formats`' `texture::tests::xor_addresses_match_the_reference`.
+values of `baremetal-formats`' `texture::tests::xor_addresses_match_the_reference`.
 
 Usage: xor_reference.py <gfx10SwizzlePattern.h>   (prints the Rust array)
 """

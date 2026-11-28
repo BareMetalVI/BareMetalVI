@@ -16,23 +16,23 @@ sed "s/@ESC@/${esc}/g" > "$dir/before.log" <<'LOG'
 # macOS 26.1, Apple M5, 24 GB, console=series-s
 # commit aaaa111
 console        Series S
-@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::glue: native draws so far frame=64 recorded=1
-@ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::glue: native draws so far frame=128 recorded=1
-@ESC@[2m2026-01-01T00:00:04.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::pipeline: first bind pipeline=0x1 frame=130 stage="pixel" hash=abc
-@ESC@[2m2026-01-01T00:00:04.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::pipeline: first bind pipeline=0x2 frame=130 stage="vertex" hash=abd
-@ESC@[2m2026-01-01T00:00:04.300000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::pipeline: shaders prewarmed n=8000 pending=8 dxil_mb=30
-@ESC@[2m2026-01-01T00:00:05.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::native::shaders: title shader refused; its work is dropped shader="pixel aa" reason=translation: code at 0x10: s_lshr_b32 is not supported
-@ESC@[2m2026-01-01T00:00:05.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::native::shaders: title shader refused; its work is dropped shader="pixel aa" reason=translation: code at 0x10: s_lshr_b32 is not supported
-@ESC@[2m2026-01-01T00:00:05.200000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::native::shaders: title shader refused; its work is dropped shader="pixel bb" reason=translation: code at 0x18: s_lshr_b32 is not supported
-@ESC@[2m2026-01-01T00:00:05.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::native::shaders: title shader refused; its work is dropped shader="compute cc" reason=translation: code at 0x20: a descriptor neither loaded nor built
-@ESC@[2m2026-01-01T00:00:06.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::list: indirect execution dropped (first time) stride=12 address=Some("0xdead")
-@ESC@[2m2026-01-01T00:00:06.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::list: indirect execution dropped (first time) stride=16 address=Some("0xbeef")
-@ESC@[2m2026-01-01T00:00:06.200000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::list: indirect execution dropped (first time) stride=16 address=Some("0xf00d")
-@ESC@[2m2026-01-01T00:00:08.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::glue: native draws so far frame=192 recorded=1
+@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=64 recorded=1
+@ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=128 recorded=1
+@ESC@[2m2026-01-01T00:00:04.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: first bind pipeline=0x1 frame=130 stage="pixel" hash=abc
+@ESC@[2m2026-01-01T00:00:04.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: first bind pipeline=0x2 frame=130 stage="vertex" hash=abd
+@ESC@[2m2026-01-01T00:00:04.300000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: shaders prewarmed n=8000 pending=8 dxil_mb=30
+@ESC@[2m2026-01-01T00:00:05.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::shaders: title shader refused; its work is dropped shader="pixel aa" reason=translation: code at 0x10: s_lshr_b32 is not supported
+@ESC@[2m2026-01-01T00:00:05.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::shaders: title shader refused; its work is dropped shader="pixel aa" reason=translation: code at 0x10: s_lshr_b32 is not supported
+@ESC@[2m2026-01-01T00:00:05.200000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::shaders: title shader refused; its work is dropped shader="pixel bb" reason=translation: code at 0x18: s_lshr_b32 is not supported
+@ESC@[2m2026-01-01T00:00:05.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::shaders: title shader refused; its work is dropped shader="compute cc" reason=translation: code at 0x20: a descriptor neither loaded nor built
+@ESC@[2m2026-01-01T00:00:06.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::list: indirect execution dropped (first time) stride=12 address=Some("0xdead")
+@ESC@[2m2026-01-01T00:00:06.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::list: indirect execution dropped (first time) stride=16 address=Some("0xbeef")
+@ESC@[2m2026-01-01T00:00:06.200000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::list: indirect execution dropped (first time) stride=16 address=Some("0xf00d")
+@ESC@[2m2026-01-01T00:00:08.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=192 recorded=1
 metal: command buffer failed: NSError { code: 2, "Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)" }
 metal: command buffer failed: NSError { code: 2, "Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)" }
-@ESC@[2m2026-01-01T00:00:16.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::glue: native draws so far frame=256 recorded=1
-VIctory: unhandled exception 0xc0000005 at 0x1423cf683 [1, 61]
+@ESC@[2m2026-01-01T00:00:16.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=256 recorded=1
+baremetal: unhandled exception 0xc0000005 at 0x1423cf683 [1, 61]
 # exit code 1
 LOG
 
@@ -40,21 +40,21 @@ sed "s/@ESC@/${esc}/g" > "$dir/after.log" <<'LOG'
 # macOS 26.1, Apple M5, 24 GB, console=series-s
 # commit bbbb222
 console        Series S
-@ESC@[2m2026-01-01T23:59:58.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::glue: native draws so far frame=64 recorded=1
-@ESC@[2m2026-01-02T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::glue: native draws so far frame=128 recorded=1
-@ESC@[2m2026-01-02T00:00:00.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::pipeline: first bind pipeline=0x1 frame=130 stage="pixel" hash=abc took=5.0ms
-@ESC@[2m2026-01-02T00:00:00.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::pipeline: shaders prewarmed n=8192 pending=0 dxil_mb=31
-@ESC@[2m2026-01-02T00:00:01.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::native::shaders: title shader refused; its work is dropped shader="pixel aa" reason=translation: code at 0x10: s_lshr_b32 is not supported
-@ESC@[2m2026-01-02T00:00:01.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::native::shaders: title shader refused; its work is dropped shader="pixel dd" reason=pixel input: barycentrics read directly
-@ESC@[2m2026-01-02T00:00:01.200000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::native::shaders: title shader refused; its work is dropped shader="pixel ee" reason=pixel input: barycentrics read directly
-@ESC@[2m2026-01-02T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::glue: native draws so far frame=192 recorded=1
-@ESC@[2m2026-01-02T00:00:02.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::list: indirect execution dropped (first time) stride=12 address=Some("0xdead")
-@ESC@[2m2026-01-02T00:00:02.200000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::native::host: command dropped without a host pipeline key=0x55
-@ESC@[2m2026-01-02T00:00:02.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::native::host: command dropped without a host pipeline key=0x56
-@ESC@[2m2026-01-02T00:00:04.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::glue: native draws so far frame=256 recorded=1
-@ESC@[2m2026-01-02T00:00:04.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::capture: the world's first frame (VICTORY_CAPTURE_WORLD counts from it) frame=300 draws=812
-@ESC@[2m2026-01-02T00:00:06.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::glue: native draws so far frame=320 recorded=1
-@ESC@[2m2026-01-02T00:00:10.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::glue: native draws so far frame=384 recorded=1
+@ESC@[2m2026-01-01T23:59:58.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=64 recorded=1
+@ESC@[2m2026-01-02T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=128 recorded=1
+@ESC@[2m2026-01-02T00:00:00.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: first bind pipeline=0x1 frame=130 stage="pixel" hash=abc took=5.0ms
+@ESC@[2m2026-01-02T00:00:00.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: shaders prewarmed n=8192 pending=0 dxil_mb=31
+@ESC@[2m2026-01-02T00:00:01.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::shaders: title shader refused; its work is dropped shader="pixel aa" reason=translation: code at 0x10: s_lshr_b32 is not supported
+@ESC@[2m2026-01-02T00:00:01.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::shaders: title shader refused; its work is dropped shader="pixel dd" reason=pixel input: barycentrics read directly
+@ESC@[2m2026-01-02T00:00:01.200000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::shaders: title shader refused; its work is dropped shader="pixel ee" reason=pixel input: barycentrics read directly
+@ESC@[2m2026-01-02T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=192 recorded=1
+@ESC@[2m2026-01-02T00:00:02.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::list: indirect execution dropped (first time) stride=12 address=Some("0xdead")
+@ESC@[2m2026-01-02T00:00:02.200000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::host: command dropped without a host pipeline key=0x55
+@ESC@[2m2026-01-02T00:00:02.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::host: command dropped without a host pipeline key=0x56
+@ESC@[2m2026-01-02T00:00:04.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=256 recorded=1
+@ESC@[2m2026-01-02T00:00:04.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::capture: the world's first frame (BAREMETAL_CAPTURE_WORLD counts from it) frame=300 draws=812
+@ESC@[2m2026-01-02T00:00:06.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=320 recorded=1
+@ESC@[2m2026-01-02T00:00:10.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=384 recorded=1
 # stopped by --seconds
 # exit code 143
 LOG
@@ -83,7 +83,7 @@ lines 14, log span 16.0s, last frame 256
         1  translation: code at H: a descriptor neither loaded nor built
 
 -- dropped work / warnings (by template)
-       3  victory_gpu::list: indirect execution dropped (first time) stride=N address=Some("H")
+       3  baremetal_gpu::list: indirect execution dropped (first time) stride=N address=Some("H")
 
 -- GPU errors
   Timeout=2
@@ -94,7 +94,7 @@ lines 14, log span 16.0s, last frame 256
   no audio lines
 
 -- how it ended
-  VIctory: unhandled exception 0xc0000005 at 0x1423cf683 [1, 61]
+  baremetal: unhandled exception 0xc0000005 at 0x1423cf683 [1, 61]
   (at +16.0s, frame~256)
   last frame reached: 256
 
@@ -123,8 +123,8 @@ lines 15, log span 12.0s, last frame 384
         1  translation: code at H: s_lshr_bN is not supported
 
 -- dropped work / warnings (by template)
-       2  victory_gpu::native::host: command dropped without a host pipeline key=H
-       1  victory_gpu::list: indirect execution dropped (first time) stride=N address=Some("H")
+       2  baremetal_gpu::native::host: command dropped without a host pipeline key=H
+       1  baremetal_gpu::list: indirect execution dropped (first time) stride=N address=Some("H")
 
 -- GPU errors
   none
@@ -177,7 +177,7 @@ row '^fps median +32\.0 +- +changed$'
 has 'refusals by cause'
 # A fatal-signal line (#474) names the fault in the ended row, where the exit status alone could
 # only say SIGSEGV.
-printf '# commit dddd444\n# exit code 139\nvictory: fatal signal 11 (code 1) at address 0x7ff8deadbeef\n' > "$dir/fatal.log"
+printf '# commit dddd444\n# exit code 139\nbaremetal: fatal signal 11 (code 1) at address 0x7ff8deadbeef\n' > "$dir/fatal.log"
 /bin/bash "$script" --compare "$dir/after.log" "$dir/fatal.log" > "$dir/out"
 row '^ended +time limit +fatal signal 11 \(code 1\) at 0x7ff8deadbeef +changed$'
 /bin/bash "$script" --compare "$dir/before.log" > "$dir/out" 2>&1 && fail "one log accepted"
