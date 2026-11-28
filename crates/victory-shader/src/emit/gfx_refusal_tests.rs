@@ -82,6 +82,35 @@ fn joins_without_a_value_are_found_in_one_pass() {
     }
 }
 
+/// A buffer descriptor read only as numbers takes its record count (dword 2) and its format and
+/// type word (dword 3) from the host's view addresses: the console compiler reads them to size a
+/// loop (`GetDimensions`) or to make a raw view of a structured one (stride cleared, OOB_SELECT
+/// set to raw). Both used to refuse the program ("a descriptor read only as data").
+#[test]
+fn a_buffer_descriptors_record_count_and_type_word_read_as_numbers_translate() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the UAV the results go to)
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (an SRV read only as numbers)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E00_020E, // v_mov_b32 v0, s14 (record count)
+        0x7E02_020F, // v_mov_b32 v1, s15 (format and type)
+        0xE070_0000,
+        0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+        0xE070_0004,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:4
+        0xBF81_0000, // s_endpgm
+    ];
+    let table = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 1)];
+    let part = fspx(&bytes_of(&code), 5 << 1, [1, 1, 1], true, &table);
+    let shader = translate_with(&crate::dxbc::build(&[(FourCC::ACCC, &part)]), Options::default())
+        .expect("dwords 2 and 3 of a buffer descriptor read as numbers translate");
+    assert!(shader.view_addresses, "they are read from the host's view addresses");
+}
+
 #[test]
 fn guessed_pixel_computed_buffer_loads_use_title_memory() {
     let mut meta = [0u8; 0x30];
@@ -876,9 +905,9 @@ fn descriptor_dwords_read_as_data_say_which() {
 }
 
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a
-/// buffer's address and an image's size fields and give every other field as 0: a program that
-/// can see a bit of those is refused naming the field, and one that keeps only the address or
-/// the sizes translates.
+/// buffer's address, stride, record count and type word and an image's size fields and give every
+/// other field as 0: a program that can see a bit of those is refused naming the field, and one
+/// that keeps only what the table holds translates.
 #[test]
 fn view_address_fields_the_table_gives_as_0_are_refused() {
     use crate::native::tests::{fspx, fspx_resource};
@@ -919,6 +948,12 @@ fn view_address_fields_the_table_gives_as_0_are_refused() {
         (false, and(13, 0xFFFF)),
         (false, shifted(0xFF)),
         (false, register_mask(0xFFFF)),
+        // The stride (dword 1 bits 16-29), the record count and the type word.
+        (false, and(13, 0x3FFF_0000)),
+        (false, shifted(0xFFFF)),
+        (false, mov(14)),
+        (false, mov(15)),
+
         (true, and(13, 0xC000_0000)),
         (true, and(14, 0x3FFF_FFFF)),
         (true, and(15, 0xF00F_FFFF)),
@@ -941,11 +976,9 @@ fn view_address_fields_the_table_gives_as_0_are_refused() {
     let prefix = "a view address field the table gives as 0: ";
     let dword_1 = "an image's base address, minimum level or format (dword 1)";
     let refused = [
-        (false, mov(13), "a buffer's stride or swizzle"),
-        (false, and(13, 0x3FFF_0000), "a buffer's stride or swizzle"),
-        (false, shifted(0xFFFF), "a buffer's stride or swizzle"),
-        (false, register_mask(0x1FFFF), "a buffer's stride or swizzle"),
-        (false, mov(14), "a buffer's record count or format"),
+        (false, mov(13), "a buffer's swizzle (or a texture's dword 1, #407)"),
+        (false, and(13, 0xC000_FFFF), "a buffer's swizzle (or a texture's dword 1, #407)"),
+
         (true, mov(12), "an image's base address"),
         (true, and(13, 0xFF), dword_1),
         (true, and(13, 0x1FF0_0000), dword_1),
@@ -1065,19 +1098,48 @@ fn lds_instructions_addressed_by_m0_translate() {
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
     let append = [0xD8F8_0000, 0x0100_0000]; // ds_append v1
+    let consume = [0xD8F4_0004, 0x0100_0000]; // ds_consume v1 offset:4
     for ds in [
         append,
-        [0xD8F4_0004, 0x0100_0000], // ds_consume v1 offset:4
+        consume,
         [0xDAC4_0000, 0x0100_0000], // ds_read_addtid_b32 v1
     ] {
         translate_with(&program(ds, true, 32), Options::default()).unwrap();
     }
     let host32 = Options { wave32_host: true, ..Options::default() };
-    translate_with(&program(append, false, 32), host32).unwrap();
-    let err = translate_with(&program(append, false, 64), host32).err();
+    for (ds, threads) in [(append, 32), (append, 64), (consume, 64), (append, 128)] {
+        translate_with(&program(ds, false, threads), host32).unwrap();
+    }
+    // Divergent `ds_append` in a 2-wave (128-thread) group where wave 1 skips the branch cannot
+    // meet at a group barrier and stays refused with `DIVERGENT_EXCHANGE`, while the 1-wave
+    // (64-thread) version lowers via lockstep.
+    let div_code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0002, // s_cbranch_execz +2
+        append[0],
+        append[1],
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    let div_prog = |threads: u16| {
+        let resources = [fspx_resource(3, 3, 0, 0, 4, 0)];
+        let rsrc2 = 1 << 15 | 5 << 1;
+        let part = fspx(&bytes_of(&div_code), rsrc2, [threads, 1, 1], false, &resources);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    translate_with(&div_prog(64), host32).unwrap();
+    let err = translate_with(&div_prog(128), host32).err();
     assert!(
-        matches!(err, Some(ShaderError::Unsupported { what, .. })
-            if what == "ds_append or ds_consume in a console wave the host splits"),
+        matches!(err, Some(ShaderError::Unsupported { what: super::lower::DIVERGENT_EXCHANGE, .. })),
         "{err:?}"
     );
 }
@@ -3328,6 +3390,176 @@ fn a_wave64_relay_skip_on_exec_lo_alone_does_not_make_an_edge_unneeded() {
     let err = emit_wave64_cs(&w, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains("lane-mask join") && err.contains("0x48"), "{err:?}");
 }
+
+#[test]
+fn host_lanes_waterfall_and_bfe_mask_joins_translate_while_divergent_jump_arms_stay_refused() {
+    // Wave32 pixel waterfall loop: `s6` starts as `v_cmp_gt_f32`, is read as a lane mask by
+    // `v_cndmask_b32`, and is peeled on the uniform back edge by `s_bitset0_b32(s6, s_ff1(s6))`.
+    let ps32_waterfall = [
+        0xD404_0006, 0x0002_0300, // v_cmp_gt_f32 s6, v0, v1
+        0x7E04_0280,              // v_mov_b32 v2, 0
+        // loop:
+        0x4A06_0481,              // v_add_nc_u32 v3, 1, v2
+        0xD501_0002, 0x001A_0702, // v_cndmask_b32 v2, v2, v3, s6
+        0xBE84_1306,              // s_ff1_i32_b32 s4, s6
+        0xBE86_1B04,              // s_bitset0_b32 s6, s4
+        0xBF07_8006,              // s_cmp_lg_u32 s6, 0
+        0xBF85_FFF9,              // s_cbranch_scc1 loop
+        0xF800_180F, 0x0202_0202, // exp mrt0 v2, v2, v2, v2 done vm
+        0xBF81_0000,              // s_endpgm
+    ];
+    lower_ps(&ps32_waterfall, false, vec![], vec![], 0, 0, vec![], false)
+        .unwrap_or_else(|e| panic!("ps32 waterfall: {e}"));
+
+    // Wave64 pixel waterfall loop (`s_ff1_i32_b64` + `s_bitset0_b64` + `s_cmp_lg_u64`).
+    let ps64_waterfall = [
+        0xD404_0006, 0x0002_0300, // v_cmp_gt_f32 s[6:7], v0, v1
+        0x7E04_0280,              // v_mov_b32 v2, 0
+        // loop:
+        0x4A06_0481,              // v_add_nc_u32 v3, 1, v2
+        0xD501_0002, 0x001A_0702, // v_cndmask_b32 v2, v2, v3, s[6:7]
+        0xBE84_1406,              // s_ff1_i32_b64 s4, s[6:7]
+        0xBE86_1C04,              // s_bitset0_b64 s[6:7], s4
+        0xBF13_8006,              // s_cmp_lg_u64 s[6:7], 0
+        0xBF85_FFF9,              // s_cbranch_scc1 loop
+        0xF800_180F, 0x0202_0202, // exp mrt0 v2, v2, v2, v2 done vm
+        0xBF81_0000,              // s_endpgm
+    ];
+    lower_ps(&ps64_waterfall, true, vec![], vec![], 0, 0, vec![], false)
+        .unwrap_or_else(|e| panic!("ps64 waterfall: {e}"));
+
+    // Uniform branch joining a `v_cmp` mask with 1-bit `s_bfe_i32` / `s_mul_i32` (wave32) and
+    // 1-bit `s_bfe_i64` / `s_bitreplicate_b64_b32` (wave64).
+    let ps32_bfe = [
+        0x7E08_0500,              // v_readfirstlane_b32 s4, v0
+        0xBF06_8004,              // s_cmp_eq_u32 s4, 0
+        0xBF84_0003,              // s_cbranch_scc0 else
+        0x9406_FF04, 0x0001_0002, // s_bfe_i32 s6, s4, 0x00010002 (offset 2, width 1)
+        0xBF82_0002,              // s_branch join
+        // else:
+        0xD404_0006, 0x0002_0300, // v_cmp_gt_f32 s6, v0, v1
+        // join:
+        0xD501_0001, 0x001A_0300, // v_cndmask_b32 v1, v0, v1, s6
+        0xF800_180F, 0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+        0xBF81_0000,              // s_endpgm
+    ];
+    lower_ps(&ps32_bfe, false, vec![], vec![], 0, 0, vec![], false)
+        .unwrap_or_else(|e| panic!("ps32 s_bfe_i32: {e}"));
+
+    let ps64_bfe_and_replicate = |use_replicate: bool| {
+        let arm: [u32; 2] = if use_replicate {
+            [0xBE86_3BFF, 0x5555_5555] // s_bitreplicate_b64_b32 s[6:7], 0x55555555
+        } else {
+            [0x9506_FF04, 0x0001_0002] // s_bfe_i64 s[6:7], s[4:5], 0x00010002
+        };
+        [
+            0x7E08_0500,              // v_readfirstlane_b32 s4, v0
+            0xBE85_0380,              // s_mov_b32 s5, 0
+            0xBF06_8004,              // s_cmp_eq_u32 s4, 0
+            0xBF84_0003,              // s_cbranch_scc0 else
+            arm[0], arm[1],
+            0xBF82_0002,              // s_branch join
+            // else:
+            0xD404_0006, 0x0002_0300, // v_cmp_gt_f32 s[6:7], v0, v1
+            // join:
+            0xD501_0001, 0x001A_0300, // v_cndmask_b32 v1, v0, v1, s[6:7]
+            0xF800_180F, 0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+            0xBF81_0000,              // s_endpgm
+        ]
+    };
+    lower_ps(&ps64_bfe_and_replicate(false), true, vec![], vec![], 0, 0, vec![], false)
+        .unwrap_or_else(|e| panic!("ps64 s_bfe_i64: {e}"));
+    lower_ps(&ps64_bfe_and_replicate(true), true, vec![], vec![], 0, 0, vec![], false)
+        .unwrap_or_else(|e| panic!("ps64 s_bitreplicate_b64_b32: {e}"));
+
+    // Negative: two per-lane arms that both enter `join` by unconditional jumps (`s_branch` and
+    // fallthrough) are NOT host-wave-uniform and must stay refused on the host's lanes.
+    let divergent_jump_arms = [
+        0xD404_0001, 0x0002_0300, // v_cmp_gt_f32 s1, v0, v1
+        0xBE82_3C01,              // s_and_saveexec_b32 s2, s1
+        0xBF88_0003,              // s_cbranch_execz else
+        0xD401_0006, 0x0002_0300, // v_cmp_lt_f32 s6, v0, v1
+        0xBF82_0004,              // s_branch join
+        // else:
+        0x8A7E_7E02,              // s_andn2_b32 exec_lo, s2, exec_lo
+        0xBE84_137E,              // s_ff1_i32_b32 s4, exec_lo
+        0x8E06_0481,              // s_lshl_b32 s6, 1, s4
+        0xBF80_0000,              // s_nop 0
+        // join:
+        0xBEFE_0302,              // s_mov_b32 exec_lo, s2
+        0xD501_0001, 0x001A_0300, // v_cndmask_b32 v1, v0, v1, s6
+        0xF800_180F, 0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+        0xBF81_0000,              // s_endpgm
+    ];
+    let err = lower_ps(&divergent_jump_arms, false, vec![], vec![], 0, 0, vec![], false)
+        .err()
+        .expect("divergent jump arms must stay refused")
+        .to_string();
+    assert!(err.contains("data, on the host's lanes"), "{err}");
+}
+
+#[test]
+fn exec_skip_joins_read_only_by_v_cndmask_or_saveexec_translate_while_restored_exec_stays_refused() {
+    let ps_cndmask = |restore_before_read: bool| {
+        let mut w = vec![
+            0x7E0C_0500,              // v_readfirstlane_b32 s6, v0 (stale data on skip edge)
+            0xD404_0001, 0x0002_0300, // v_cmp_gt_f32 s1, v0, v1
+            0xD401_0003, 0x0002_0500, // v_cmp_lt_f32 s3, v0, v2 (overlaps ~s1)
+            0xBE82_3C01,              // s_and_saveexec_b32 s2, s1
+            0xBF88_0001,              // s_cbranch_execz join
+            0x8806_0301,              // s_or_b32 s6, s1, s3
+        ];
+        // join:
+        if restore_before_read {
+            w.push(0xBEFE_0302); // s_mov_b32 exec_lo, s2
+            w.extend([0xD501_0001, 0x001A_0300]); // v_cndmask_b32 v1, v0, v1, s6
+        } else {
+            w.extend([0xD501_0001, 0x001A_0300]); // v_cndmask_b32 v1, v0, v1, s6 (under EXEC = s1)
+            w.push(0xBEFE_0302); // s_mov_b32 exec_lo, s2
+        }
+        w.extend([0xF800_180F, 0x0101_0101, 0xBF81_0000]);
+        w
+    };
+    lower_ps(&ps_cndmask(false), false, vec![], vec![], 0, 0, vec![], false)
+        .unwrap_or_else(|e| panic!("v_cndmask under narrowed EXEC: {e}"));
+    let err = lower_ps(&ps_cndmask(true), false, vec![], vec![], 0, 0, vec![], false)
+        .err()
+        .expect("restored EXEC exposes skip-edge data")
+        .to_string();
+    assert!(err.contains("data, on the host's lanes"), "{err}");
+
+    let ps_saveexec = |restore_before_read: bool| {
+        let mut w = vec![
+            0x7E0C_0500,              // v_readfirstlane_b32 s6, v0
+            0xD404_0001, 0x0002_0300, // v_cmp_gt_f32 s1, v0, v1
+            0xD401_0003, 0x0002_0500, // v_cmp_lt_f32 s3, v0, v2
+            0xBE82_3C01,              // s_and_saveexec_b32 s2, s1
+            0xBF88_0001,              // s_cbranch_execz join
+            0x8806_0301,              // s_or_b32 s6, s1, s3
+        ];
+        // join:
+        if restore_before_read {
+            w.push(0xBEFE_0302); // s_mov_b32 exec_lo, s2
+            w.push(0xBE84_3C06); // s_and_saveexec_b32 s4, s6 (exposes skip-edge s6!)
+            w.push(0x7E02_0302); // v_mov_b32 v1, v2
+            w.push(0xBEFE_0304); // s_mov_b32 exec_lo, s4
+        } else {
+            w.push(0xBE84_3C06); // s_and_saveexec_b32 s4, s6 (under EXEC = s1)
+            w.push(0x7E02_0302); // v_mov_b32 v1, v2
+            w.push(0xBEFE_0302); // s_mov_b32 exec_lo, s2
+        }
+        w.extend([0xF800_180F, 0x0101_0101, 0xBF81_0000]);
+        w
+    };
+    lower_ps(&ps_saveexec(false), false, vec![], vec![], 0, 0, vec![], false)
+        .unwrap_or_else(|e| panic!("s_and_saveexec under narrowed EXEC: {e}"));
+    let err = lower_ps(&ps_saveexec(true), false, vec![], vec![], 0, 0, vec![], false)
+        .err()
+        .expect("restored EXEC before s_and_saveexec exposes skip-edge data")
+        .to_string();
+    assert!(err.contains("data, on the host's lanes"), "{err}");
+}
+
 /// A lane mask held as the saved EXEC (every lane), joined with data on the
 /// skip edge, is refused naming the exact case: the data is on the host's
 /// lanes (the synthetic GPU test runs this shape on Windows).

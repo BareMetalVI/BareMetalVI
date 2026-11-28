@@ -707,6 +707,28 @@ fn size(a: [usize; 3]) -> MTLSize {
     }
 }
 
+/// Typed buffer views' textures made and taken from the cache since the last
+/// [`take_typed_view_counts`].
+static TYPED_VIEWS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// (made, reused) typed buffer views' textures since the last call.
+pub fn take_typed_view_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (TYPED_VIEWS[0].swap(0, Relaxed), TYPED_VIEWS[1].swap(0, Relaxed))
+}
+
+/// Entries the typed buffer views' cache keeps before it starts again (`VICTORY_TYPED_VIEW_CACHE`,
+/// 0 = no cache; default 1 << 17, about the typed views live in the world's heaps).
+fn typed_view_cache() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_TYPED_VIEW_CACHE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1 << 17)
+    })
+}
+
 impl Metal {
     pub fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Descriptor) {
         self.heap_entry(heap, index, entry.words, entry.keep.clone(), entry.kind);
@@ -1679,7 +1701,7 @@ impl GraphicsBackend for Metal {
     }
 
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() {
+        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() {
             let key = Retained::as_ptr(&p.pso) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
@@ -1771,6 +1793,11 @@ impl GraphicsBackend for Metal {
             None
         };
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        // VICTORY_PASS_TIMING: the passes' samples (not for a submission split into pieces).
+        *self.samples.borrow_mut() = match (&self.pass_timing, &pieces) {
+            (Some(t), None) => t.samples(&self.dev, work.passes.len()),
+            _ => None,
+        };
         let mut first = 0;
         for (n, pass) in work.passes.iter().enumerate() {
             let encoded = match pass {
@@ -1897,6 +1924,10 @@ impl GraphicsBackend for Metal {
             std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
         });
         let completed_commit = committed.clone();
+        let timed = self
+            .pass_timing
+            .as_ref()
+            .and_then(|t| self.samples.borrow_mut().take().map(|s| (t.sink(&self.dev), s)));
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
@@ -1909,6 +1940,11 @@ impl GraphicsBackend for Metal {
                     done.kernelStartTime(),
                     done.kernelEndTime(),
                 );
+            }
+            if done.error().is_none()
+                && let Some((sink, samples)) = &timed
+            {
+                sink.add(samples, done.GPUEndTime() - done.GPUStartTime());
             }
             trace_done(serial, done);
             landed(serial, queue_id, done.error().is_some());
@@ -3060,6 +3096,11 @@ fn cap_label_str(mut s: String) -> String {
 }
 
 impl Metal {
+    /// A pipeline's name (`name_pipeline`), or its address.
+    fn pipe_name(&self, k: usize) -> String {
+        self.pipe_names.borrow().get(&k).cloned().unwrap_or_else(|| format!("{k:#x}"))
+    }
+
     /// The capped label for an encoder, kept for the command buffer's description.
     /// The command buffer's description keeps the whole label when `VICTORY_TRACE_COMMITS` logs it
     /// (a capped one hid the end of a 17-dispatch pass, #79).
@@ -3103,7 +3144,15 @@ impl Metal {
         if !ops.iter().any(nonzero) {
             return Ok(());
         }
-        let e = cb.blitCommandEncoder().ok_or("no blit encoder")?;
+        let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
+            let n = ops.iter().filter(|o| nonzero(o)).count();
+            s.blit(crate::pass_timing::key("blit", "ops", n, &[]))
+        });
+        let e = match &timed {
+            Some(d) => cb.blitCommandEncoderWithDescriptor(d),
+            None => cb.blitCommandEncoder(),
+        }
+        .ok_or("no blit encoder")?;
         if let Some((f, started)) = order
             && started.get()
         {
@@ -3702,7 +3751,17 @@ impl Metal {
         if !dispatches.iter().any(runs) {
             return Ok(());
         }
-        let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
+            let ran: Vec<_> = dispatches.iter().filter(|d| runs(d)).collect();
+            let ids = crate::pass_timing::tally(ran.iter().map(|d| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
+            let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
+            s.compute(crate::pass_timing::key("compute", "dispatches", ran.len(), &pipes))
+        });
+        let e = match &timed {
+            Some(d) => cb.computeCommandEncoderWithDescriptor(d),
+            None => cb.computeCommandEncoder(),
+        }
+        .ok_or("no compute encoder")?;
         if let Some((f, started)) = order
             && started.get()
         {
@@ -4017,6 +4076,11 @@ impl Metal {
                     None => a.setLoadAction(MTLLoadAction::Load),
                 }
             }
+        }
+        if let Some(s) = self.samples.borrow_mut().as_mut() {
+            let ids = crate::pass_timing::tally(rp.draws.iter().map(|d| Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize));
+            let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
+            s.render(&desc, crate::pass_timing::key("render", "draws", rp.draws.len(), &pipes));
         }
         let e = cb.renderCommandEncoderWithDescriptor(&desc).ok_or_else(|| {
             // Metal refuses an encoder whose attachments disagree (size, sample count, format
@@ -4797,10 +4861,63 @@ mod owed_tests {
     use crate::backend::ComputeBackend;
     use crate::mem::{Region, page_size};
 
+    /// `VICTORY_PASS_TIMING`: each pass of a submission is timed on the GPU and kept under its key;
+    /// a pass that writes 64 MiB takes longer than ones of a few bytes.
+    #[test]
+    fn pass_timing_times_each_pass_and_ranks_the_long_one_first() {
+        // Declared first, so dropped after the region: a recovery of every flight
+        // (`a_lost_command_buffer_pays_what_it_owes`) must not pay these fills once it is unmapped.
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap().with_pass_timing();
+        let Some(timing) = &m.pass_timing else {
+            eprintln!("no timestamp counters at stage boundaries; skipped");
+            return;
+        };
+        const BIG: usize = 64 << 20;
+        let region = Region::new(BIG + page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        let fill = |o: usize, len: usize| BlitOp::Fill { dst: (&buf, at(o)), len, value: 7 };
+        let passes = [
+            Pass::Blit(vec![fill(BIG, 8)]),
+            Pass::Blit(vec![fill(0, BIG / 2), fill(BIG / 2, BIG / 2)]),
+            Pass::Blit(vec![fill(BIG + 64, 8), fill(BIG + 128, 8), fill(BIG + 192, 8)]),
+        ];
+        let signals = [(&fence, 1)];
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &signals }).unwrap();
+        assert!(m.wait(&fence, 1, 5000));
+        // The completed handler runs after the fence: wait for it.
+        let start = std::time::Instant::now();
+        let (keys, buffers) = loop {
+            let (keys, buffers) = timing.snapshot();
+            if buffers > 0 || start.elapsed().as_secs() > 5 {
+                break (keys, buffers);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(buffers, 1, "one command buffer counted");
+        let ticks = |k: &str| keys.iter().find(|e| e.0 == k).map(|e| (e.1, e.2));
+        let big = ticks("blit 2 ops").expect("the big pass is timed");
+        let small = ticks("blit 1 ops").expect("the first pass is timed");
+        let three = ticks("blit 3 ops").expect("the last pass is timed");
+        assert_eq!((big.0, small.0, three.0), (1, 1, 1), "{keys:?}");
+        // Not against the first pass: it also carries the command buffer's start on the GPU (0.5 to
+        // 1.4 ms in loaded runs, more than the 64 MiB fill).
+        assert!(big.1 > three.1, "64 MiB takes longer than the 24-byte pass: {keys:?}");
+        // SAFETY: inside the region; the GPU is done with it.
+        assert_eq!(unsafe { *region.ptr.add(BIG - 1) }, 7, "the passes still ran");
+    }
+
     /// A submission of more passes than a command buffer takes goes in several, in order: every
     /// pass runs and the fence is signalled once the last has.
     #[test]
     fn a_long_submission_is_cut_into_command_buffers_of_at_most_n_passes() {
+        // Declared first, so dropped after the region: a recovery of every flight
+        // (`a_lost_command_buffer_pays_what_it_owes`) must not pay these fills once it is unmapped.
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_passes_per_buffer(8);
         let region = Region::new(page_size(), None).unwrap();
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
@@ -4886,6 +5003,9 @@ mod owed_tests {
 
     #[test]
     fn a_failed_command_buffer_is_paid_on_the_cpu() {
+        // Declared first, so dropped after the region: a recovery of every flight
+        // (`a_lost_command_buffer_pays_what_it_owes`) must not pay these fills once it is unmapped.
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap();
         let region = Region::new(page_size(), None).unwrap();
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
@@ -5128,6 +5248,9 @@ mod owed_tests {
     /// commit, once.
     #[test]
     fn a_committed_piece_pays_its_attached_fills_from_the_completion_handler() {
+        // Declared first, so dropped after the region: a recovery of every flight
+        // (`a_lost_command_buffer_pays_what_it_owes`) must not pay these fills once it is unmapped.
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap();
         let region = Region::new(page_size(), None).unwrap();
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
@@ -6177,5 +6300,99 @@ mod heap_usage_tests {
         m.residency_sets = false;
         let plain = m.create_heap(HeapKind::Resource, 1).unwrap();
         assert_eq!(m.heap_allocations(&plain, &[0]), None);
+    }
+}
+
+#[cfg(test)]
+mod typed_view_tests {
+    use super::*;
+    use crate::mem::{Region, page_size};
+
+    /// The entry's three words (address, texture ID, size).
+    fn words(heap: &Heap, index: usize) -> [u64; 3] {
+        // SAFETY: `index` is inside the heap buffer; the GPU is idle.
+        unsafe {
+            let p = heap.buf.contents().as_ptr().cast::<u64>().add(index * ENTRY / 8);
+            [p.read(), p.add(1).read(), p.add(2).read()]
+        }
+    }
+
+    /// A typed view written again (the title copies the same record into its heaps, and the host
+    /// mirrors it raw, then promotes it) names the texture already made for it: the same entry
+    /// words a fresh one would have, but one texture. Another offset, width, format or
+    /// writability is a texture of its own. With `VICTORY_TYPED_VIEW_CACHE=0` (or without the
+    /// cache) entries 0 and 1 name two textures and this fails.
+    #[test]
+    fn a_typed_view_written_again_reuses_its_texture_and_others_get_their_own() {
+        let m = Metal::new().unwrap();
+        let region = Region::new(4 * page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let heap = m.create_heap(HeapKind::Resource, 8).unwrap();
+        // SAFETY: inside the region.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let _ = take_typed_view_counts();
+        assert!(m.write_typed_buffer(&heap, 0, &buf, at(0), 4096, Format::R32Uint, false));
+        assert!(m.write_typed_buffer(&heap, 1, &buf, at(0), 4096, Format::R32Uint, false));
+        // Index 0 written again with the same view.
+        assert!(m.write_typed_buffer(&heap, 0, &buf, at(0), 4096, Format::R32Uint, false));
+        assert_eq!(take_typed_view_counts(), (1, 2), "one texture made, taken twice from the cache");
+        assert_eq!(words(&heap, 0), words(&heap, 1));
+        assert_eq!(words(&heap, 0)[0], m.gpu_address(&buf, at(0)));
+        assert_eq!(words(&heap, 0)[2], 4096);
+        assert_eq!(heap.typed_views.get(), 2);
+
+        let align = m.dev.minimumTextureBufferAlignmentForPixelFormat(pixel_format(Format::R32Uint)).max(4);
+        assert!(m.write_typed_buffer(&heap, 2, &buf, at(align), 4096, Format::R32Uint, false));
+        assert!(m.write_typed_buffer(&heap, 3, &buf, at(0), 2048, Format::R32Uint, false));
+        assert!(m.write_typed_buffer(&heap, 4, &buf, at(0), 4096, Format::R32Float, false));
+        assert!(m.write_typed_buffer(&heap, 5, &buf, at(0), 4096, Format::R32Uint, true));
+        assert_eq!(take_typed_view_counts(), (4, 0));
+        let ids: std::collections::HashSet<u64> = (0..6).map(|i| words(&heap, i)[1]).collect();
+        assert_eq!(ids.len(), 5, "entries 0 and 1 share a texture, the others have their own");
+
+        // A raw view replaces the entry as before (it no longer holds a typed view); the cache
+        // keeps the texture, so promoting the entry again takes it.
+        m.write_buffer(&heap, 1, &buf, at(0), 4096);
+        assert_eq!(heap.typed_views.get(), 5);
+        assert!(m.write_typed_buffer(&heap, 1, &buf, at(0), 4096, Format::R32Uint, false));
+        assert_eq!(take_typed_view_counts(), (0, 1));
+        assert_eq!(words(&heap, 0), words(&heap, 1));
+        assert_eq!(heap.typed_views.get(), 6);
+    }
+
+    /// What a typed view costs made fresh and taken from the cache, after the raw views a
+    /// remirror writes in between. `cargo test -p victory-metal --release --lib typed_view_cost
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn typed_view_cost() {
+        let m = Metal::new().unwrap();
+        let n = 10_000;
+        let align = m.dev.minimumTextureBufferAlignmentForPixelFormat(pixel_format(Format::R32Uint)).max(4);
+        let region = Region::new((n * align + 4096).next_multiple_of(page_size()), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let heap = m.create_heap(HeapKind::Resource, n).unwrap();
+        // SAFETY: inside the region.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let _ = take_typed_view_counts();
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            m.write_typed_buffer(&heap, i, &buf, at(i * align), 4096, Format::R32Uint, false);
+        }
+        let fresh = t.elapsed();
+        for i in 0..n {
+            m.write_buffer(&heap, i, &buf, at(i * align), 4096);
+        }
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            m.write_typed_buffer(&heap, i, &buf, at(i * align), 4096, Format::R32Uint, false);
+        }
+        let again = t.elapsed();
+        let (made, reused) = take_typed_view_counts();
+        eprintln!(
+            "{n} typed views: first {:.2} us each, written again {:.2} us each ({made} made, {reused} from the cache)",
+            fresh.as_secs_f64() * 1e6 / n as f64,
+            again.as_secs_f64() * 1e6 / n as f64
+        );
     }
 }

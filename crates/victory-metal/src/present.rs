@@ -517,6 +517,8 @@ mod tests {
     #[test]
     fn a_second_plane_is_blended_over_the_first_by_its_alpha() {
         let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        // A recovery of every flight would signal this test's fence before its present ran.
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         use crate::backend::Submission;
         let Ok(metal) = Metal::new() else { return };
         let layer = metal.create_layer(4, 4);
@@ -547,6 +549,8 @@ mod tests {
     #[test]
     fn a_hidden_window_presents_without_a_drawable() {
         let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        // A recovery of every flight would signal this test's fence before its present ran.
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let Ok(metal) = Metal::new() else { return };
         let layer = metal.create_layer(4, 4);
         let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
@@ -570,6 +574,8 @@ mod tests {
     #[test]
     fn blocking_present_times_out_when_acquisition_never_returns() {
         let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        // A recovery of every flight would signal this test's fence before its present ran.
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let Ok(metal) = Metal::new() else { return };
         let layer = metal.create_layer(4, 4);
         let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
