@@ -3872,6 +3872,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             &shown.last().expect("just pushed").1
                         }
                     };
+                    // shortcut: such a stage's writes through the heap are not taken for writes
+                    // of the twins it can reach. Taken so, every twin with an unordered view in
+                    // the heap was the newer side after each of the title's many such stages,
+                    // and the next read copied it back: 1.5 million copies by frame 2240, still
+                    // in the menus, where the planner without heap uses made none. The material
+                    // depth's writers bind their unordered views in tables.
                     for (t, [depth_read, twin_read, twin_write]) in shown {
                         if target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)) {
                             continue;
@@ -3880,7 +3886,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             need(t, twin::DEPTH, false);
                         }
                         if *twin_read || *twin_write {
-                            need(t, twin::TWIN, *twin_write && stage.unbounded_writes);
+                            need(t, twin::TWIN, false);
                         }
                     }
                 }

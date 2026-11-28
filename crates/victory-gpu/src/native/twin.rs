@@ -23,7 +23,8 @@
 //!   more than it reads), from its depth target, and from the views its shaders take from the
 //!   heap themselves (`Binding::heap_access`): the entry at a fixed index, or, at indices a
 //!   shader computes, every entry of the heap that shows a twinned texture: the sides those entries show
-//!   are current before it, and the twin is the newer after one that may write through them.
+//!   are current before it. shortcut: a stage that may write through a computed index does not
+//!   make the twins it can reach the newer side (`NativeHost::twin_copies_before` says why).
 //!   The D3D12 host's twin moves nothing for such shaders.
 //!
 //! shortcut: level 0 of slice 0 only (what the title's uses name).

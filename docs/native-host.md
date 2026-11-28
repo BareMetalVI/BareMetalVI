@@ -3035,10 +3035,14 @@ compute wrote the twin read the depth texture from before. The heap entries that
 texture or a twin plane are now counted by key (`DepthEntries`), and the planner adds, from each
 stage's `Binding::heap_access`: at a fixed heap index, that entry's use; at indices a shader
 computes, the use of every twinned texture the heap shows, its depth side if an entry shows the
-depth texture and its twin side if one shows a plane (written, if the stage may write through
-the heap and an unordered view of it is there). The twins a heap shows are listed once per
-submission. Conservative: a shader that reads no twin still waits for the copy, and one that
-may write through the heap makes every twin it can reach the newer side. `twin_heap_copies` in
+depth texture and its twin side if one shows a plane. The twins a heap shows are listed once
+per submission. A shader that reads no twin still waits for the copy. Shortcut: a stage that may
+write through a computed heap index does not make the twins it can reach the newer side. Taken
+for a write of every twin with an unordered view in the heap, the title's many such stages made
+1.5 million copies by frame 2240, still in the menus, where there had been none (run leo4-C). The
+material depth's writers bind their unordered views in tables (`VICTORY_TRACE_TARGETS=1` lists
+them among a dispatch's table views), which the planner sees; a write at a fixed index is
+followed. `twin_heap_copies` in
 the "native draws so far" line counts these copies (they are part of `twin_copies`). Tests:
 `native::tests::twin_heap_tests::a_fixed_heap_index_read_of_a_twin_follows_the_depth_texture` and
 `a_computed_heap_index_read_of_a_twin_follows_the_depth_texture` (a 4x4 `D32_FLOAT` texture with a
