@@ -1,0 +1,308 @@
+# Native host notes, continued
+
+Sections moved out of [native-host.md](native-host.md) to keep it under the size limit.
+
+## Shader and pipeline cache on disk (native path)
+
+On by default; `VICTORY_NO_SHADER_CACHE=1` turns it off (an empty value or `0` leaves it on). Everything lives under the cache folder (`cache_subdir("native-shaders")`, for example `~/.cache/victory/native-shaders/<translator>/`), never in the repo, and is never sent anywhere. Three layers, each written to a temporary name and renamed:
+
+- **Translations** (`translated/`, `victory_gpu::shader_cache::native_shader`): the `HostShader` of a console container, including `table_entries` and `splits`, keyed by the container's bytes, the translation `Options` (rectangle lists, extra and copied parameters), and the build key (`victory_shader::SOURCE_HASH`: the translator's sources, manifest and build script, the compiler's version and the `Cargo.lock` entries of the packages the translator depends on, not the whole lock file, which made every dependency change anywhere in the workspace a cold cache, #334; the text of `shader_cache.rs` which defines the encoding, the loop limit, and the translator's environment switches that are set, `victory_shader::emit::TRANSLATION_SWITCHES`: `VICTORY_DEBUG_*` and `VICTORY_NO_LOCKSTEP`). Before the switches were in the key, a debug switch did nothing on a warm cache, and a translation made with one was served to later runs without it. The folder is named by the start of the build key, so a changed translator reads nothing old and old folders can be deleted whole. It is the same store and encoding as the Wine path's (`use_shader_cache`), in its own folder; the encoding now carries `table_entries` and `splits` too. A refusal is stored with its reason.
+- **Libraries** (`metal/`, `victory_metal::disk`): the converter's metallib and shader stage, keyed by the DXIL, the root layout, the entry name, the format and the converter itself (its path, size and modification time). Each file has a magic and a checksum; a damaged file is a miss and is converted again.
+- **Which converter.** At start-up the log names the converter it loaded (`metal: shader converter <path> <size> <mtime> (from VICTORY_MSC_DYLIB | the installed default)`, `msc::load_note`) and warns when it is not `/usr/local/lib/libmetalirconverter.dylib`. A tester's run with the copy bundled with Unreal Engine 5.6 (strings say `D3DRendererMetal-30.2`) drew the loading screen's panels but no logo or art, with no refusal or GPU error; Apple's 4.0 beta 3 package drew it (#295). The cause is the converter's generation, not who packaged it. Before 3.0, Apple's converter takes every 1D and 2D texture as an array type (its manual, "Texture arrays"), and 3.0 made plain types the default (its changelog: "Default support for non-array texture types"). The host binds a 2D texture as a plain 2D view, which is what 3.0 and later expect. Through Apple's 1.1 and 2.1, a compute shader's writes to such a texture are dropped and the texture stays zero, with no error: `a_texture_compute_writes_is_copied_back_into_title_memory` fails on 1.1 and 2.1 and passes on 3.0 and 4.0 beta 3 (the rest of the victory-gpu suite, 346 tests, passes on all four). With the views made as 2D arrays it passes on 2.1 and fails on 3.0. Unreal's copy is `D3DRendererMetal-30.2`, older than Apple's 2.1 (`31.2`; 1.1 is `20`, 3.0 is `32.47`), so it is of the generation before 3.0. `Msc::open` now refuses a converter older than 3.0, told by an export that 3.0 added (`IRCompilerSetFunctionConstantResourceSpace`, present in 3.0 and 4.0 beta 3, missing from 1.0, 1.1 and 2.1). The log says why (`metal: no shader converter: ... older than 3.0`), and `native-setup.sh` warns about one. Making array views for an older converter instead is possible but not done: every 2D view and directly bound texture would need the other type, for a converter Apple has replaced. No version is logged because the library gives none: its Mach-O current version is 0.0.0, and the C API (`metal_irconverter.h`) has no version call. Because the library cache's keys hold the converter's path, size and modification time, two converters never share cached metallibs. Tests: `msc::tests`.
+
+Missing the converter is now a fast, loud failure instead of three cryptic texture-test panics: `test-native.sh` and `verify.sh` stop before cargo runs with the download instructions (#379). Pointing `VICTORY_MSC_DYLIB` at a converter bundled with another tool is not a substitute either: GPTK 4.0 beta 3's D3DMetal ships a `libmetalirconverter.dylib` whose load turns the victory-gpu suite from 3 cryptic failures into 129 (`shader_tests` included) - its generation differs from Apple's standalone package, and the standalone download (free with an Apple ID, https://developer.apple.com/metal/shader-converter/) is the real prerequisite (#379).
+- **Pipeline states** (`metal/pipelines-<gpu>.metalarchive`, `victory_metal::archive`): an `MTLBinaryArchive` of the compiled compute, render and mesh pipelines. A pipeline is looked up with `FailOnBinaryArchiveMiss`; on a miss it is compiled as before and added. A `pipeline-archive` thread serialises the archive every 5 s while pipelines are added (a write takes about half a second, and a cold world frame's thread waited for 21 of them, 10 s), and the backend does when it drops. Metal refuses an archive from another GPU or OS version; it is then replaced by an empty one. Limit: a run killed within 5 s of its last new pipeline loses those pipelines. Guess, marked in the code: Apple does not say an archive may be added to while another thread reads it, so adds hold a lock that lookups and the write share (`Archive::changing`), and a compile after a miss does not name the archive.
+- **Pipelines off the frame** (`Metal::create_compute_pipeline_within`, `create_render_pipeline_within`, `metal::within`, `Title::compile_wait`): a cold first world frame made about 210 compute pipelines one after another on the render thread, 97 s of Metal compiles and 10 s of library conversions in a 122 s pause; with only those moved off it, the same frame still ran into the title's 30 s watchdog on the library conversions and compiles of some 800 render and mesh pipelines. Every compute, render and mesh pipeline is now converted and compiled on a `pipeline-compile` thread (as many as cores, taking the pipeline asked for last first: that is the one a frame may be waiting for), and the device has `shouldMaximizeConcurrentCompilation` on. The frame that first asks for a pipeline waits for it only while it has budget left (`prewarm::FrameBudget`, the 10 s of the translations above); past it, it waits 20 ms a pipeline, which is enough for one the disk cache and the archive hold, so a warm frame that outlasts its budget still puts none off, until one is not made in that time; then not at all (`glue::compile_wait`; 20 ms each for 800 would be 16 s, and a fixed 2 s of them made each later cold frame 12 s instead of 10). A guessed pipeline is logged (`guessed pipeline`) once it is made, not at each draw that asks for it meanwhile. Past that the draw or dispatch is dropped that time, nothing is cached (`ShaderStats::put_off`), and a later one picks the pipeline up once it is made, without waiting (a first version waited again inside each later frame's budget, and the frames after the first stalled 10 s each in turn); the ones put off compile side by side meanwhile. The log says `pipelines put off for their compiles so far put_off=<n>` at each power of two. As with translations this is a host policy, not console behaviour: a pass the title runs once in such a frame stays undone. The 10 s compile deadline and crash memory of render pipelines cover compute and mesh pipelines too (#243); the deadline is 60 s now that compiles run side by side off the frame (a cold world frame's took up to 15 s each), and the slow-compile and at-submission archive writes of #243 are the `pipeline-archive` thread's. Tests: `metal::tests::a_pipeline_still_compiling_is_picked_up_later`, `shader_tests::a_compute_pipeline_put_off_is_made_by_a_later_use`, `shader_tests::render_pipelines_come_from_the_translated_shaders_and_the_streams_state`.
+- **Old builds** are deleted: each run stamps its build folder (`last-used`), and a background thread at start-up deletes all but the three used last, its own always kept, and never one stamped within the hour (both `game-run.sh` slots share one cache folder, so another run may still be using it) (`shader_cache::prune`; each is about 400 MB). Only folders named by 16 hex digits are touched. The Wine path's folders are not pruned, since asking Wine for file times has hung its workers (#50). Test: `shader_cache::tests::old_build_folders_are_pruned`.
+- **Reading the log.** The `native shader translation ms=.. hit=..` and `metal: library conversion .. ms (.. from the disk cache: ..)` lines are written only for work of 20 ms or more, which a hit never takes, so every such line says `hit=false`, even when nearly everything hits. That is what made a tester's warm runs look as if they missed everything. `VICTORY_TRACE_SHADER_CACHE=1` adds a `native shader cache so far` line to each frame log (every 64 frames), with `shaders_cached` and `shaders_translated` (translations from the cache and made, `shader_cache::counts`) and `libraries_cached` and `libraries_converted` (Metal library lookups that found or missed their entry, `victory_metal::disk::counts`). We checked the keys on our own logs (27 November, about 20 groups of runs that share a slot and a build folder). Each group's first run had 3,600 to 4,600 slow translations, and the later runs of the same build had 0 or 1. The exceptions (52 to 790) were shaders the first run never reached: the cold run was killed by the watchdog before prewarming finished, or the warm run went further. Most of those containers had never missed before. No key part changes between runs: the container's bytes, the `Options` text, the build key (the translator's sources, `Cargo.lock`, the compiler, this encoding, the loop limit), and, for libraries, the DXIL, the root layout text, the entry and the converter's path, size and mtime. A run is cold again after any change to `victory-shader` (except its `*_tests.rs` modules, which `build.rs` leaves out of the hash; `tests::test_modules_are_test_only` checks each is declared under a `cfg(test)`), `Cargo.lock` or `shader_cache.rs` (a new build folder, Metal libraries included), and in each `game-run.sh` slot, which has its own cache folder. Warm runs that still hit the title's watchdog (+0x23cf683, then +0x55e56f8) had no slow translations or conversions. Their world frames' first binds ended 23 to 27 s before the fault, and nothing was presented after that, so the stall there is not shader work. Test: `shader_cache::tests::a_second_run_reads_the_first_runs_translations`.
+- **Compiler crashes** (`metal/crash-<key>`, `victory_metal::disk::remember_crash`): Metal's compiler service crashes on some pipelines (`XPC_ERROR_CONNECTION_INTERRUPTED`, or `Compiler encountered an internal error` on macOS 15; see [#181](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/181)), and Metal retries before it reports the crash: about 0.7 s a pipeline on macOS 27, about 30 s on macOS 15, on the frame. The same seven G-buffer pipelines crashed it in every run of the world (`vertex a1785729710c22b3 pixel 80b896aafd2ec5f4` and six others), so the crash is the pipeline's, not the load's. Render, mesh and compute pipelines each compile on a thread of their own (`archive::compile_render`, `compile_mesh`, `compile_compute`); one that takes over 60 s is refused for the run (10 s while the frame's thread waited for it; see "Pipelines off the frame"). A crash, reported in time or after the deadline, is remembered by the stage DXIL and the OS build (`kern.osversion`), so later runs refuse the pipeline at once ("Metal's compiler crashed on it on an earlier run"). An OS update, or deleting the files, tries them again. Shortcut: a pipeline that compiles correctly but takes over 60 s is refused for that run and isn't archived. A compile that ends in a crash also spends the rest of that frame's pipeline budget (`glue::compile_failed`, `prewarm::FrameBudget::spend`): in a run on 27 November (commit 38786fd) nine `XPC_ERROR_CONNECTION_INTERRUPTED` refusals, all in `frame~2259` between 05:19:27.027 and 05:19:34.304, spent 7.3 s of one frame waiting for compiles that died, about 0.85 s each. With the budget spent the frame's other new pipelines are put off as they are past its budget, and made in later frames, where the crash memory refuses the bad ones at once. A frame a crash spent is handed no new pipeline at all: `glue::compile_wait` gives it not even the 20 ms window a pipeline the archive holds takes (`FrameBudget::spent_by_crash`), because the compiler service is down for the rest of that frame. In the run after the fix (commit d52860e7) the first crash of `frame~2347` (`vertex a1785729710c22b3 pixel 80b896aafd2ec5f4`, after a 677 ms mesh compile) spent the budget, and the same frame's next pipelines were put off within 22 ms (`put_off` 1, 2, 4); 15 frames logged the warning and none paid a second crash. Earlier, with only the budget spent (d52860e7's first form), 12 pipelines of one frame were still tried in 0.22 s and each failed at once, refused and remembered as a crash of its own although the service being down was not the pipeline's fault. It is a host policy, as above: the crashing pipeline's own compile still costs the frame what Metal spent on it (677 ms in that run; up to the frame's remaining budget, about 10 s on macOS 15). One warning a frame says so: `a compile crashed Metal's compiler; no new pipelines this frame`. Tests: `prewarm::tests::a_spent_frame_starts_the_next_one_whole`, `native::glue::a_compiler_crash_spends_the_frame_budget`.
+
+- **Prewarming** (`VICTORY_NO_SHADER_PREWARM=1` turns it off): each distinct shader the title registers is handed to the `shader-prewarm` threads (the performance cores but two, at least two, at the lowest priority of the default QoS class so the title's threads go first; `VICTORY_PREWARM_WORKERS=<n>` sets the number; a title thread that waits on a translation one of them holds lends it its priority) that call `Shader::native()` and drop the result, so translation happens during the title's load, off its threads. Without it the first world frame binds about 1,300 pipelines for the first time and translates each inline on the render thread; large compute shaders take 190-600 ms each (mostly structurisation), 60-70 of them add up to 25-29 s, and the title's own 30 s watchdog kills the game. `native()` is a `OnceLock`, so a bind that beats the pool waits for or does the translation itself, as before. The log says `shaders prewarmed n=<n> pending=<queued> dxil_mb=<held>` at each power of two; `dxil_mb` is the DXIL the prewarmed translations keep. Measured cold on an M5 Pro (series-s, 2026-11-27): the title registers about 21,600 shaders, the pool spends about 640 CPU-seconds on them (two thirds in the ~700 compute shaders of 64 KB or more; there are no larger pixel or vertex shaders), and the translations keep about 40 MB of DXIL while their containers are let go, so the prewarm adds no measurable peak memory (peak RSS 9.1 and 13.9 GB with it, 16.0 and 16.4 GB without; the spread between runs is larger than any effect). The world frame came 3-87 s later with it in those runs, within the spread of runs without it (158-202 s). On a cold cache, a pool of all cores but two took the cores the title's own threads needed: on an M5 Max (6 performance cores of 18; series-s, 27 November, a fresh cache folder per run) 16 workers dropped about 216 frames of the boot movie and menus in their first 50 s (39 seconds had a gap over 50 ms, the longest 1.9 s), and 4 workers about 50 (7 seconds, the longest 0.85 s), against about 70 for a warm cache with 16. With 4 the world still loaded (frame 2538 at 170 s, 1024 pipelines put off, no watchdog). Twelve of the 16 in the utility class was worse (freezes of up to 7 s): a title thread waiting on a translation a starved utility worker holds waits on its `OnceLock`, and the utility class keeps a thread on the slower cores. The pool takes first the shaders an earlier run bound (`victory_gpu::prewarm`). Each first bind adds the shader's short hash to `first-binds.txt` in the cache folder, beside the build folders. It names containers, not translations, so it outlives a translator change. The list is rewritten every 64 new entries through a temporary name, so a run the watchdog ends loses at most 63, and it holds at most 16,384. The next run reads it and queues those shaders ahead of the others, in the title's order within each queue. The log says `shader prewarm pool started threads=<n> first_binds=<listed>`. Tests: `prewarm::tests::shaders_bound_before_come_first`, `the_pool_is_the_performance_cores_but_two`, `the_list_keeps_earlier_runs_and_adds_this_ones`. For a run with no list (a tester's very first run), each frame has a budget of 10 s of wall time from its first new host pipeline (`glue::pipe`, `prewarm::FrameBudget`). Wall time, because the frame's thread also translates inline elsewhere (rectangle lists, extra parameters, thread counts): a first version that counted only the time spent making pipelines began putting them off 23 s into the frame. Once the budget is spent, a pipeline whose shaders are not translated yet is put off: its draw or dispatch is dropped that time, the result is not cached (a later draw makes it), and its shaders go to the front of the pool. The log says `pipelines put off for their translations so far put_off=<n>` at each power of two. This is a host policy, not console behaviour. It drops work only in a frame that would otherwise be held past the title's 30 s watchdog. A pass the title runs only once in such a frame stays undone. Guessed graphics pipelines' rectangle-list and extra-parameter translations (`glue::guess`) and thread-count compute translations (`glue::thread_pipe`) are budgeted the same way. Once the budget is spent, one that is not made yet (`Shader::rect_ready`, `Shader::threads_ready`, or not on disk, `shader_cache::native_present`) runs on a `shader-put-off` thread, one per variant at a time, and the draw or dispatch is dropped until it is done. In a warm run on 27 November, one such extra-parameter translation took 114 s inline in the world frame. Test: `prewarm::tests::each_frame_has_its_own_budget`.
+- **Warm-up ahead of a run** (`victory translate --cache`, no paths, on a Mac; `apps/victory/src/warm.rs`): translates the containers earlier runs kept, on every core (`--jobs`), with no title running. It is meant for the first run after the translator changed: that run's cache is cold, and its prewarm otherwise translates everything while the title loads (about 21,600 shaders, 100 s on 12 cores of an M5 Pro, measured 27 November). Each container a run translates is kept as the title passed it, once, under its short hash in `<cache>/native-shaders/containers` (`prewarm::keep`, from `Shader::native`): beside the list of first binds, so it outlives the build folders. A file whose bytes are not its name's is skipped. The warm-up does not read the game's files, as the Windows one does: the title hands the native host pieces (code, metadata, `graphics_containers` and `compute_container`) and the container is put together here, so the containers in the game's shader archive are other bytes with other cache keys. Measured on a full cache (27 November): of 25,985 distinct containers found in the files, 58 were the run's. Not covered: the translations a run asks for by how a shader is drawn (rectangle lists, extra parameters, thread counts), and the Metal libraries and pipelines, which need a pipeline's root layout and state; the run still makes those, and `--pipelines` stays Windows-only. No switch of its own: `VICTORY_NO_SHADER_CACHE` turns the keeping off with the cache. Measured on an M5 Pro, 24 GB (27 November): a run to the world keeps 21,596 containers, 322 MB. With four open pull requests merged that change the translator (a new build folder, empty), the warm-up went through all of them in 67.9 s on every core: 17,469 translated, 4,127 refused, none damaged. The cold run's prewarm took about 100 s for the same work, with the title loading beside it. The caches earlier runs filled hold as many entries with 6,141 and 5,429 refusals, on older translators. The run after it found them: `shaders_cached=21564 shaders_translated=2` at frame 1920 (`VICTORY_TRACE_SHADER_CACHE=1`), and its prewarm was done 19 s in, as on a warm cache. Tests: `warm::tests::the_warm_up_translates_what_a_run_kept`, `prewarm::tests::kept_containers_read_back_and_damaged_ones_do_not`.
+
+A program with register-relative moves (`v_movrel*`, `v_swaprel`) is structured once fewer (`range::build`): its form with unbounded moves was structured first even when the bounded form was used. On synthetic programs of about 18,000 words with one such move, `range::build` went from 195-204 to 160-165 ms (nested branches) and 78-85 to 65-68 ms (shallow ones), release build, M5 Pro. Programs without such moves were structured once already. A program whose unbounded form does not structure is now tried bounded too.
+
+Slow work shows in the log: a translation or a conversion of 20 ms or more logs `native shader translation` / `library conversion` with whether the disk had it.
+
+Translations of 20 to 40 s (27 November; 44 to 48 KB pixel shaders) were lowering done over: `lower_graphics` lowered the whole program again for each join with an incoming value that has no DXIL form (574 times for one shader), and `fill_phis` now reports all the joins a pass finds, so two passes do. The shaders were refused in 30 ms until descriptor tracing followed dwords swapped by XORs, and then reached this. `descriptor_data` also searched every descriptor's sources for each load read as data: one table (`load_use`), worth about a tenth of the heaviest translations. The walk in `live_edges` is bounded separately (see "Liveness of phi edges"). A program with several such joins may now be refused for another of them than before, so tallies of refusals by reason shift without any shader changing between translated and refused. Test: `joins_without_a_value_are_found_in_one_pass` (`gfx_refusal_tests`) bounds the passes, not the time.
+
+## Ray-tracing structure builder defaults off
+
+The native host suppresses the title's BVH builder unless `VICTORY_BVH_BUILDER=1`.
+The value must be exactly `1`; unset, empty, `0`, and other values leave it off.
+The policy is read once per process, shared by dispatch recording and translation.
+It logs once: `ray-tracing structure builder off (VICTORY_BVH_BUILDER=1 runs it)`.
+
+The detector ports the 7900XTX fork's `spill::is_spilled` rule: a compute program
+has at least two hardware user SGPRs, and the first nonempty root parameter past
+those registers starts at user-data index 16. This is a title-specific identification
+of the structure builder, not a general test for ray-tracing shaders. Both DXIL/XDAT
+containers and native ACCC/FSPX pieces go through the existing native-program parser.
+The shader is classified on registration, before prewarm workers can translate it
+and release its container; each single-compute-stage pipeline retains the flag.
+
+`Dispatch`, `DispatchX`, and single-command indirect compute dispatches (types 2 and
+105, with or without a count buffer) return before host pipeline creation or native
+command recording when their builder pipeline is off. The periodic `native draws
+so far` line adds `bvh_builder_skipped`: one per direct request, or the maximum
+record count for an indirect request. This is a count of suppressed requests, not
+GPU-executed work; the CPU does not read the indirect count buffer.
+
+While off, native translation sets `Options::bvh_no_hit`. Both BVH node-test
+instructions emit the console miss encoding without forming or reading a node
+address: `(+infinity, 1.0, 0, 0)` for triangle types and four `0xffffffff` children
+for other types. The option is included in the existing shader-cache settings key,
+so opting in cannot reuse a no-hit translation and opting out cannot reuse node
+reads. Generic/D3D12 translation keeps its existing full-intersection default.
+
+This mitigates the reported empty-AABB overwrite of title memory by preventing
+builder stores; the suspected relationship to the native pointer crash remains
+unverified without a game run. `VICTORY_BVH_BUILDER=1` restores the existing native
+builder/intersection path and its per-pipeline translation/conversion refusals.
+It does not port the Wine fork's separate whole-builder readiness/rest scheduler
+or establish that all builder stages can run safely on Metal.
+
+CPU regressions cover the detector's boundary cases, native pipeline tagging after
+prewarm releases the source, exact opt-in parsing, and both node-test instructions
+for all eight node types with and without no-hit lowering. The switch/translation
+agreement test runs in separate processes with the environment unset and set to `1`.
+No GPU or game was run for this change.
+
+
+#### November 26 story-load corruption investigation (offline)
+
+The n2/n3/n4 crashes are reads through corrupted pointer fields, with several
+workers failing together. The n4 fault obtains its pointer from an object field
+before attempting a vector byte read; the pointer contains plausible float
+words. This identifies the damaged field, not its writer. The logs do not map
+shader UAVs or DirectStorage page destinations to that field. No game or GPU
+execution was available for this investigation; crash resolution remains unverified.
+
+Two independently reproducible native memory bugs were fixed. Descriptor mirror
+receipts now include mapping and resource generations, and only successful mirrors
+are cached. Otherwise a UAV whose title record did not change could keep writing
+its previous physical pool slice after a remap. Page-table memory now belongs to
+the backend buffer, rather than a host allocation freed after eight replacements.
+Metal command buffers explicitly name these host buffers even when pool residency
+sets are enabled, retaining their allocations through completion. The CPU-only
+`native::host::mirror_tests` cover remap/retry and more than eight table replacements.
+Title pool mappings still use shared, no-copy Metal storage; no speculative flush
+or extra CPU/GPU memory copy was added.
+
+The reported constant-mask increase predates the console-flow changes: n3 already
+contains these refusals after mesh dispatch began reaching pipeline translation.
+The sampled programs have mesh allocation, barriers and LDS, while the native
+piece path guesses their stage as VS. Arbitrary mesh lane partitions remain
+refused until stage/register and mesh-output information is decoded. Enabling
+those masks in an ordinary vertex shader would hide the missing stage contract.
+
+Shader resource tracking now folds both words of constant `s_bfm_b64` sampler
+construction and cancels identical SSA terms in XOR-encoded descriptor spills.
+Real descriptor edits and runtime-built samplers remain refused. Graphics lowering
+can read any lane of a proven whole-wave reduction after EXEC restoration because
+the result is uniform; partial reductions remain refused. Synthetic GFX10 tests
+cover each boundary. The reference translator was compared, but its existing wave
+simulator does not itself solve the post-restore readlane case.
+
+`cargo run --release -p victory --example native_pack -- /outside/repo/shaders.rpf`
+reconstructs the native guessed graphics containers, with optional comma-separated
+container hashes as the second argument. It only translates on the CPU and prints
+identities/outcomes. The November 26 corpus went from 3,873 to 4,273 translated
+pieces out of 18,837; all previous successes still translated. Of the 475 n4
+graphics refusal records, 127 pairs now translate both stages independently.
+This is not proof that Metal accepts the linked pipeline or that its rendering is
+correct. The separate 25,889 archived-container scan was unchanged at 25,619
+successes. Runtime compute-piece containers have different hashes and root blobs;
+those archive counts must not be used to claim their runtime refusals disappeared.
+
+Next live evidence needs the writer of the corrupt object field: correlate GPU
+UAV/page-table pool offsets and DirectStorage destination pages at completion.
+The n4 tail also contains a 2.2-second held queue wait and a Metal texture row-pitch
+assertion. Neither is proof of which writer damaged the field. Detailed log times,
+reason counts and limitations are recorded in the external investigation report.
+Most pixel programs refused with these reasons (and with "a descriptor read only as data") read no
+descriptor word at all (27 November, offline corpus). The console compiler reuses a register that
+last held a descriptor dword (often a sampler's, loaded from the sampler heap) for a constant it
+loads in an `if`; at the join after it, the skip edge brings the stale dword together with a flag
+mask set to 0 (`s_mov_b64 s, 0`), and the code that reads the register sits behind
+`s_and_b64 vcc, cond, flag; s_and_b64 s, vcc, exec; s_cbranch_scc0`, which those lanes never
+enter. `Lower::dead_on_edge` could not show that: a branch on a joined mask (`Atom::Phi`) known 0
+or every lane on the path now goes one way (`Lower::joined_mask`), `konst` knows `s_mov_b64` of
+an integer inline constant and `s_and` with a zero dword (and its SCC), a `v_cmp_*` into SGPRs
+passes the stale value on as scalar arithmetic does, and a result the path fixes (an AND with 0)
+holds nothing of it. Corpus: 651 programs gained (493 pixel, 158 vertex), 0 lost, 0 changed; of
+the world run's 14,508 pixel draws dropped for these two reasons, 12,156 were of pipelines whose
+every stage now translates. Tests (`victory-gpu`, Metal): `stale_tests`. Still refused, rightly
+for now (null tests of dword 1 were fixed later, "Null tests of image dword 1"): buffer dwords 2-3 and image dwords 5-7, which no host table holds.
+
+**Null tests of image dword 1.** Before it sizes an image from its descriptor the console
+compiler tests dword 1 against 0 (`s_cmp_eq_i32 d1, 0; s_cselect_b32 size, 0, size`): a null
+descriptor is all zeros, and a view's dword 1 is never 0, since its format field (bits 20-28) is
+nonzero for every image format (RDNA2 `IMG_FORMAT` 0 is invalid). The rebuilt dword 1 of
+`Lower::descriptor_data` held only the width bits (30-31, width - 1), so a view of width 4k + 1
+read as null and was sized 0, and a null view (host size 0) read as one of width 65,536. When the
+code tests the dword against 0 and otherwise reads only its width bits (`s_bfe_u32` or
+`s_lshr_b32` from bit 30) or passes it to an image instruction as the descriptor, and no join
+takes it (`Lower::width_bits_or_null_test`), dword 1 is now 0 for a view of size 0 and has
+format bit 20 set otherwise: exact for such code, which sees no other bit. Anything else that
+reads it keeps the old dword. The view-address table path (`view_addresses`, a whole image
+loaded only to read its size fields) does the same from the table's four dwords: dword 1 is 0
+when the entry's dword 3 is 0 and has bit 20 set otherwise. The host writes dword 3 of every
+texture entry with the identity swizzle (`descriptor::image_words`, 0xFAC), and a null, never
+written or buffer entry as 0. Test (`victory-gpu`, Metal):
+`heap_tests::a_null_test_of_view_addresses_tells_a_view_from_an_empty_entry` (a 5x8 placed view
+read as null before; corpus: 0 outputs changed, no program reaches it today). Test (`victory-gpu`,
+Metal): `heap_tests::an_image_whose_width_bits_in_dword_1_are_0_is_no_null_descriptor` (a 5x8 image
+read as null before). Corpus (tmi-agent, 21,600): 0 newly translated, 0 regressed, 2,739 outputs
+changed (94 compute, 589 pixel, 2,056 vertex), each a program whose rebuilt dword 1 is tested
+against 0.
+
+**A size-only waterfall loop over a shifted heap index.** Many world compute programs (light and
+volume passes) size a 1D image in one waterfall loop and read it in a second: each loop reads the
+first lane's heap index (`v_readfirstlane_b32`), shifts it left by 5 to the byte offset of whole
+descriptors (`s_lshl_b32 s, s, 5`) and loads the descriptor at that offset, the sizing loop only
+its first four dwords. A load read only as data takes its view kind from another load of the
+same descriptor; the two were the same only when the offset was the first-lane read itself, so
+the sizing load fell to the view-address table, which holds no dword 2 or 3 for a four-dword
+load, and the program was refused ("a descriptor read only as data", 705 compute programs). Two
+offsets are now the same also when each is the first-lane read of one VGPR value shifted left by
+one constant: every lane of both loops then names the same heap entry. Test:
+`lower::tests::a_waterfall_loop_that_sizes_by_a_shifted_index_takes_the_kind_of_the_sampled_one`.
+Corpus against the null-test commit: 358 newly translated (355 compute, 3 pixel), 0 regressed, 6
+compute outputs changed (sizes now from the view itself, not the view-address table), 350 refused
+for another reason (153 "a lane-mask join of an untracked mask: data, at a join of several
+edges", 93 "a lane mask holding lanes elsewhere read as data: a program input", 74 "an image's
+dwords N to N", 28 "a value the translation could not make", 2 others). Of the windowed world
+run's 677 dropped compute dispatches a frame (20261127-235056), the 85 programs now translated
+made 181.
+
+**What the host reports as a null image's size.** A texture entry of a resource heap that no
+view was written to is the zeroed entry the backend made the heap with (`create_heap`), as is
+one whose texture was released or evicted (`clear_entry`); a size query of it reads 0 by 0 on
+Metal, which is what the null test above takes for a null view. A view of no resource
+(`create_srv` with a null resource, D3D12's null descriptor) used to leave the entry as it was,
+so a size query read the size of the texture shown there before; `NativeHost::mirror` now clears
+the entry for it. Test (Metal): `heap_tests::a_texture_entry_never_written_or_null_has_size_0`
+(0 by 0 never written, 5 by 8 for a view, 0 by 0 again after a null view; the last refused to
+mirror before). Still not 0: a record the title zeroes with plain stores keeps its old entry
+(as for buffers, see the stride table), so a size query there reads the old view's size.
+
+**Descriptors spilled on several paths.** The console compiler spills descriptor dwords to lanes
+of a VGPR (`v_writelane_b32`) and reads them back (`v_readlane_b32`) after joins where the arms
+spilled different descriptors to the same lanes (a register allocator's spill slots: one VGPR
+holds hundreds). `restored` takes a read-back only when every edge brings one SGPR value, so
+these were "a descriptor neither loaded nor built" (305 compute programs, 111 of the world's,
+210 dispatches a frame). `Tracer::phi` now takes a read-back whose VGPR, past writes to other
+lanes, is a phi (`spill_phi`) as a phi of that block too: on each edge the dword is the SGPR
+written to that lane on the edge's path (`slot`; a further join must agree on it, else "a
+spilled descriptor joined twice"), and the descriptor is classified per edge as for SGPR phis,
+which lowering then joins as a heap index at the join. Not a guess: `v_writelane_b32` writes the
+lane whatever EXEC is and `v_readlane_b32` reads it, so the dword read back is the SGPR the path
+taken spilled there, as for SGPR joins. Tests:
+`lower::tests::a_descriptor_spilled_on_two_paths_is_the_one_of_the_path_taken` (refused without
+the rule) and `a_descriptor_spilled_on_only_one_path_stays_refused`. Corpus against the
+shifted-index commit: 4 vertex programs newly translated, 0 regressed, 0 outputs changed, and
+the 305 compute programs now stop later: 123 "an image's dwords N to N", 114 "a lane mask
+holding lanes elsewhere read as data: a program input", 65 "a buffer's dword 1", 3 "a register
+joining a lane mask and data".
+
+**Spilled dwords the host has no value for.** World compute programs that size an image from its
+descriptor (so `Lower::descriptor_data` rebuilds dwords 1-4) also spill the whole descriptor to
+VGPR lanes and reload it before the image instruction. Dwords 5-7 (and a buffer's address) have
+no host value, so the `v_writelane_b32` of them failed and took the whole spill VGPR, read for
+its other lanes, with it: refused as "an image's dwords 5 to 7". The lane now keeps its old value
+when nothing reads it but `v_readlane_b32` that the structure pass restores to the spilled SGPR
+(`Lower::spill_of_missing`: through joins and writes of other lanes; any other read of the VGPR,
+a per-lane copy say, keeps the refusal), and such a reload is that SGPR, still with no value, so
+reading it as data stays refused and only the image instruction (whose descriptor the host binds)
+uses it. Tests: `lower::tests::a_descriptor_dword_with_no_host_value_spilled_and_restored_is_no_data_read`
+(refused without the rule) and `a_descriptor_dword_with_no_host_value_spilled_and_read_per_lane_stays_refused`.
+
+**Null tests of image dword 1.** Before it sizes an image from its descriptor the console
+compiler tests dword 1 against 0 (`s_cmp_eq_i32 d1, 0; s_cselect_b32 size, 0, size`): a null
+descriptor is all zeros, and a view's dword 1 is never 0, since its format field (bits 20-28) is
+nonzero for every image format (RDNA2 `IMG_FORMAT` 0 is invalid). The rebuilt dword 1 of
+`Lower::descriptor_data` held only the width bits (30-31, width - 1), so a view of width 4k + 1
+read as null and was sized 0, and a null view (host size 0) read as one of width 65,536. When the
+code tests the dword against 0 and otherwise reads only its width bits (`s_bfe_u32` or
+`s_lshr_b32` from bit 30) or passes it to an image instruction as the descriptor, and no join
+takes it (`Lower::width_bits_or_null_test`), dword 1 is now 0 for a view of size 0 and has
+format bit 20 set otherwise: exact for such code, which sees no other bit. Anything else that
+reads it keeps the old dword. The view-address table path (`view_addresses`, a size read with no
+use of the view) is unchanged. Test (`victory-gpu`, Metal):
+`heap_tests::an_image_whose_width_bits_in_dword_1_are_0_is_no_null_descriptor` (a 5x8 image
+read as null before). Corpus (tmi-agent, 21,600): 0 newly translated, 0 regressed, 2,739 outputs
+changed (94 compute, 589 pixel, 2,056 vertex), each a program whose rebuilt dword 1 is tested
+against 0.
+
+**A size-only waterfall loop over a shifted heap index.** Many world compute programs (light and
+volume passes) size a 1D image in one waterfall loop and read it in a second: each loop reads the
+first lane's heap index (`v_readfirstlane_b32`), shifts it left by 5 to the byte offset of whole
+descriptors (`s_lshl_b32 s, s, 5`) and loads the descriptor at that offset, the sizing loop only
+its first four dwords. A load read only as data takes its view kind from another load of the
+same descriptor; the two were the same only when the offset was the first-lane read itself, so
+the sizing load fell to the view-address table, which holds no dword 2 or 3 for a four-dword
+load, and the program was refused ("a descriptor read only as data", 705 compute programs). Two
+offsets are now the same also when each is the first-lane read of one VGPR value shifted left by
+one constant: every lane of both loops then names the same heap entry. Test:
+`lower::tests::a_waterfall_loop_that_sizes_by_a_shifted_index_takes_the_kind_of_the_sampled_one`.
+Corpus against the null-test commit: 358 newly translated (355 compute, 3 pixel), 0 regressed, 6
+compute outputs changed (sizes now from the view itself, not the view-address table), 350 refused
+for another reason (153 "a lane-mask join of an untracked mask: data, at a join of several
+edges", 93 "a lane mask holding lanes elsewhere read as data: a program input", 74 "an image's
+dwords N to N", 28 "a value the translation could not make", 2 others). Of the windowed world
+run's 677 dropped compute dispatches a frame (20261127-235056), the 85 programs now translated
+made 181.
+
+## The native loader
+
+### Mapping (`native::image`, any macOS host)
+
+`NativeImage::map` parses the PE (`victory-pe`), reserves `SizeOfImage` at the preferred base (`0x1_4000_0000` for the probe, as for a console title) or anywhere if that is taken, copies the headers and sections, and applies base relocations (`DIR64`, `HIGHLOW`). `finalize` sets page protections from section flags once imports are bound, taking the union where a host page holds two sections. The preferred base only works if it is free; the host binary sits at `0x1_0000_0000` and must stay below about 1 GiB. Nothing here runs title code or depends on the CPU, so the recompiler's arm64 host maps images the same way.
+
+For ordinary and delay-loaded imports, the PE parser follows the RVA of each DLL name, lookup table and hint/name entry independently. A linker can place them in different sections from the import descriptor.
+
+### TEB and GS under Rosetta (`native::teb`)
+
+Title code reads the TEB through `gs:`: `gs:[0x30]` (self), `gs:[0x58]` (static TLS array), `gs:[0x60]` (PEB), `gs:[0x10]` (stack limit), `gs:[0x68]` (last error), `gs:[0x1480+]` (TLS slots). What was found out, by experiment (`M5 Pro`, macOS 27, x86-64 process under Rosetta):
+
+1. Rosetta gives an x86-64 process the macOS ABI: `gs:` is the pthread's thread-specific data (TSD) array, with `pthread_self()` in slot 0. Slots 6, 11 and 12 (the offsets `0x30`, `0x58`, `0x60`) read as zero in a bare process, but 10 and up are libSystem's own pthread keys, 8 bytes each. A dynamic key starts at 258. Writing title data into those slots would collide with libc as soon as it uses them. Slot 1 (`0x08`, stack base) is `errno` and slot 2 (`0x10`, stack limit) is the Mach reply port, which are in use.
+2. Rosetta implements the machdep call `thread_fast_set_cthread_self` (syscall `0x3000003`, `rdi` = the new GS base) for x86-64 guests, from which Wine's macOS port gets its own TEB. It works from inline assembly, with no entitlement. A pair of calls costs about 370 ns (190 ns each), measured in a loop.
+3. The base to restore is not `pthread_self()`: it is the address of the TSD array inside the pthread structure, `pthread_self() + 0xE0` here on the main and secondary threads alike. Restoring `pthread_self()` itself as the base breaks `pthread_setspecific` and the process dies later in unrelated code. The offset is not an API: the structure also holds a stray word equal to `pthread_self()` at `+0xB0`, which a first version of the search took, and which crashed the process at thread exit. `host_tsd_base` therefore takes the address whose first 12 words equal what `gs:[0..96]` reads.
+4. `rdgsbase` was not tried; the base is found by the search above.
+
+Decision: each thread has two GS bases, the host's (pthread TSD) while host code runs and its own TEB while title code runs, swapped at each crossing by the bridge. The alternatives and why they lose:
+
+| Option | Cost | Why not |
+|--------|------|---------|
+| Write TEB fields into free TSD slots, no swap | none | `0x08`, `0x10` and `0x58`/`0x60` collide with `errno`, the reply port and libSystem keys; `0x1480` (TLS slots) lands among dynamic pthread keys |
+| Patch every `gs:` access in the title (as `tls.rs` and `masked.rs` patch) | patch time; the game has about 53,000 `gs:[0x58]` loads alone | Fragile, and the recompiler will make it moot: it lowers `gs:` to a register-relative access |
+| Swap per crossing (chosen) | 370 ns per host call and per callback | Simple and exact; every `gs:` offset works. The cost is the first thing the recompiler removes |
+
+At 370 ns a crossing, 100,000 host calls per frame cost about 37 ms. The Wine path pays far more per call (see the profile in the task), and a title calls the host mostly for `Sleep`, events, memory and the console API, not per draw. Cheaper paths for hot calls (a TEB-only function such as `GetLastError` or `TlsGetValue` can be inlined into the stub with no swap) are a next step.
+
+`ThreadTeb` (in `teb.rs`) is a `0x2000`-byte block with the fields above, `StackBase` and `StackLimit` from `pthread_get_stackaddr_np`, `ClientId`, a pointer to the thread's TLS array, a shared fake PEB (`ImageBaseAddress` at `0x10`), and, at `0x1F00` (unused by Windows), the thread's host GS base for the bridge to swap back to. Every host thread that calls into title code gets one on first use (`teb::current`).
+
+### Static TLS
+
+`register_tls` gives each image with a TLS directory the next index, writes it to the image's `_tls_index` (the TLS directory's `AddressOfIndex`), and records the template. Each thread's TEB gets an array `[block_for_image_0, block_for_image_1, ...]`, each block a copy of the template plus zero fill, so `mov rax, gs:[0x58]; mov rax, [rax + _tls_index*8]; add rax, SECREL(var)` works for an exe as for a DLL (the Wine path needs `tls.rs` to redirect exe loads because Windows gives an exe index 0 by rule; here there is no such rule). Images must be registered before threads that use them start; a thread made earlier has no block for a later image. The probe checks that a thread gets a fresh copy (`100`, not the main thread's `101`), through `CreateThread`.
+
+### The calling-convention bridge (`native::bridge`)
+
+Title to host (`victory_bridge_to_host`, reached through a 32-byte stub per import: `mov r10, target; mov r11, context; mov rax, bridge; jmp rax`):
+
+- the stub keeps the Windows return address and shadow space; the bridge saves `rbx`, `rdi`, `rsi`, `r12`-`r14` and `xmm6`-`xmm15` (the Windows ABI makes these the callee's to keep, the System V ABI does not), spills `rcx`, `rdx`, `r8`, `r9`;
+- it switches GS to the host base held at `TEB+0x1F00`, loads `rdi, rsi, rdx, rcx, r8, r9` from the four spilled registers and the first two stack arguments, copies stack arguments 7 to 12, and calls the target with `al = 0`;
+- it switches GS back to the TEB, restores the saved registers and returns. `rax` and `xmm0` pass through unchanged, since both ABIs return there.
+
+The bridge covers up to 12 integer or pointer arguments. A function with `float` or `double` arguments cannot be remapped without its signature, because the two ABIs number the float registers differently once an integer comes first. Those are written `extern "win64"` and registered with `declare_win64(address)`; they go through `victory_bridge_win64`, which swaps GS and nothing else (up to 8 arguments; floats stay in `xmm0..3`). The probe does this with `ProbeScale(double, int)`. A float return needs nothing.
+
+An unresolved import gets a stub whose context word is its `ImportSite`; the bridge hands the site to the handler in place of the first argument, which logs (`ReturnZero`) or aborts (`Trap`), the same policies as the Wine path. The probe checks the names reach the report and that `ReturnZero` returns 0. Once per bound image (late-loaded DLLs included), `native imports bound` names them at warn level as `dll!symbol` (`dll!#n` for an ordinal) in its `unresolved` field, so a log shows what a DLL lacks before any of it is called; with nothing missing the line stays at info.
+
+Host to title (`call_win64(fn, &[u64])`): four register arguments, the rest on the stack above 32 bytes of shadow space, 16-byte alignment, GS to the thread's TEB, call, GS back. Used for TLS callbacks, entry points, thread start routines and every callback title code hands the host. It nests: title, host, title again, with an explicit base each time rather than a toggle. A test (`the_bridge_preserves_windows_callee_saved_registers`) runs hand-assembled Windows-ABI code that sets `rdi`, `rsi` and `xmm6`, calls a host function that clobbers all three, and checks they survive.
+
+### Imports and the HLE
+
+`native::bind_imports` takes an `ImportResolver` (the same trait the Wine path uses, so `victory_hle::HleResolver` works unchanged), writes a stub address into each IAT slot (title exports are bound directly), and reports counts. `HostPolicy` on macOS resolves allowed DLLs (`kernel32`, `kernelbase`, `api-ms-win-core-*`) to `victory-hle::host_posix`, which is the first slice of "the host's own Win32, reimplemented on POSIX": `GetLastError`, `SetLastError`, ids, time (`QueryPerformanceCounter`, `GetTickCount(64)`, `Sleep`), `VirtualAlloc/Free/Protect`, `TlsAlloc/Free/GetValue/SetValue`, events, semaphores, `WaitForSingleObject`, `CloseHandle` and `CreateThread` (title threads), over a handle table. Everything else lands in the unimplemented-import stub, named. This module is x86-64 only for now because it reads the TEB; once the recompiler defines its thread context it moves behind a `current_teb()` that both hosts provide.
+
+The HLE functions are `extern "system"`, which is System V on macOS (x86-64 and arm64 alike), so no change to the 100+ existing HLE modules is needed to bridge them. The ones that compile on macOS today (the portable modules: `kernel`, `xgameruntime`, `gameinput`, `d3d12x`, `audio`, `dsp`, `xg`, `rpcrt4`) are in the registry; `files`, `xmem`, `lifecycle`, `net`, `media`, `dstorage`, `apu`, `xsystem` and `fidelityfx` are `cfg(windows)` and are the porting backlog.

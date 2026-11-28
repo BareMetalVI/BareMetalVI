@@ -2191,7 +2191,7 @@ fn run_group(words: &[u32], lds: u32, threads: u32, dwords: usize) -> Vec<u32> {
 
 /// The native host's options with lockstep's paired form for groups of several console waves.
 fn several_waves() -> victory_shader::emit::Options {
-    victory_shader::emit::Options { paired_waves: true, ..shaders::options() }
+    without_other_forms(victory_shader::emit::Options { paired_waves: true, ..shaders::options() })
 }
 
 /// Each wave of a group of two reads its own lane 35 behind `s_cbranch_execz`, with a different
@@ -2234,7 +2234,7 @@ fn ballot_in_a_block_one_wave_skips() -> Vec<u32> {
 
 #[test]
 fn several_waves_branching_differently_are_refused_today() {
-    let why = refusal(&lane_read_with_a_different_exec_per_wave()).expect("refused");
+    let why = refusal_of(&lane_read_with_a_different_exec_per_wave(), 128).expect("refused");
     assert!(why.contains("between host waves"), "{why}");
 }
 
@@ -2287,7 +2287,14 @@ fn a_lane_read_in_a_group_of_four_waves_reads_each_waves_own_lane() {
 
 /// What the fast path refuses `words` for in a wave64 group of `threads`.
 fn refusal_of(words: &[u32], threads: u32) -> Option<String> {
-    try_translate_wave(words, 5, 0, threads, true, shaders::options()).err().map(|e| e.to_string())
+    try_translate_wave(words, 5, 0, threads, true, without_other_forms(shaders::options())).err().map(|e| e.to_string())
+}
+
+/// `options` with the other forms for groups of several console waves off (if-conversion,
+/// synchronized loops, communicating waves), which take some of these programs first: the
+/// paired form is then what runs them.
+fn without_other_forms(options: victory_shader::emit::Options) -> victory_shader::emit::Options {
+    victory_shader::emit::Options { no_if_convert: true, no_sync_loops: true, no_comm_waves: true, ..options }
 }
 
 #[test]
@@ -2637,10 +2644,9 @@ fn the_paired_form_refuses_thread_counts_over_a_group_of_several_rows() {
     constants[20..23].copy_from_slice(&[4, 0, 0]);
     constants[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
     let words = lane_read_with_a_different_exec_per_wave();
-    // 437's own forms for several waves off, so the paired form is what takes the program.
     let why = |threads: u32, thread_counts: bool| {
         let bytes = crate::pipeline::test_compute_container_of(&words, &[constants], 4, threads, true);
-        let options = victory_shader::emit::Options { thread_counts, no_comm_waves: true, no_sync_loops: true, no_if_convert: true, ..several_waves() };
+        let options = victory_shader::emit::Options { thread_counts, ..several_waves() };
         victory_shader::emit::translate_with(&bytes, options).err().map(|e| e.to_string())
     };
     let refused = |w: &Option<String>| w.as_deref().is_some_and(|w| w.contains("dispatch of thread counts"));
