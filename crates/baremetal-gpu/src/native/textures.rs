@@ -789,6 +789,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn barrier_ownership() -> bool {
     switch::on(switch::BARRIER_OWNERSHIP)
 }
@@ -849,6 +850,7 @@ fn log_watch_summary(stats: &mut WatchTraceStats) {
     );
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn maybe_log_watch_trace(force: bool) {
     if !trace_watch() {
         return;
@@ -1596,24 +1598,24 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             BUDGET_TRACE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let owned = switch::on(switch::BARRIER_OWNERSHIP) && self.barrier_owned.contains(&key);
-        if !owned {
-            if let Some(owner) = self.identical_copy(&info) {
-                let tex = self.textures[&owner].texture.clone();
-                self.host.register_texture(key, &tex);
-                self.host.register_depth(key, &tex, &desc);
-                if desc.render_target && !desc.format.is_depth() {
-                    self.host.register_attachable(key);
-                }
-                // The owner's texture, with the levels it has (all of them once a copy named its top).
-                let dropped = self.host.dropped_count(owner);
-                self.host.set_dropped_levels(key, dropped, info.layout.mips.len().max(1) - dropped);
-                self.copies_of.insert(key, (owner, info));
-                SHARED_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if switch::on(switch::REMIRROR) {
-                    self.host.remirror_shown(key);
-                }
-                return true;
+        if !owned
+            && let Some(owner) = self.identical_copy(&info)
+        {
+            let tex = self.textures[&owner].texture.clone();
+            self.host.register_texture(key, &tex);
+            self.host.register_depth(key, &tex, &desc);
+            if desc.render_target && !desc.format.is_depth() {
+                self.host.register_attachable(key);
             }
+            // The owner's texture, with the levels it has (all of them once a copy named its top).
+            let dropped = self.host.dropped_count(owner);
+            self.host.set_dropped_levels(key, dropped, info.layout.mips.len().max(1) - dropped);
+            self.copies_of.insert(key, (owner, info));
+            SHARED_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if switch::on(switch::REMIRROR) {
+                self.host.remirror_shown(key);
+            }
+            return true;
         }
         let tex = match self.host.texture(&desc) {
             Ok(t) => t,

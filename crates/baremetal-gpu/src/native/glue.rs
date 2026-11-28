@@ -547,13 +547,19 @@ pub(crate) fn drain_barrier_owned(t: &mut MetalTitle) {
     }
 }
 
+/// A texture made in layout `UNDEFINED` (`create_at_address`): GPU-owned from creation, before
+/// any view realizes it, so it never shares a memory-watched copy (`identical_copy`).
+pub(crate) fn created_gpu_owned(resource: This) {
+    with_title_kind(Metric::HoldResource, |t| t.gpu_owned_by_barrier(resource as usize));
+}
+
 pub(crate) fn texture_cpu_written(resource: This, unmapped: bool) {
     if resource.is_null() {
         return;
     }
     let key = resource as usize;
+    // A draw recorded but not yet submitted still runs after this CPU write: `DREW` keeps it.
     BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-    DREW.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
     with_title_kind(Metric::HoldResource, |t| t.cpu_wrote_texture(key, unmapped));
 }
 

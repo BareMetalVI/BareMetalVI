@@ -3678,3 +3678,43 @@ fn barrier_discard_marks_texture_gpu_owned_and_stops_uploads() {
         slot::<extern "system" fn(This) -> u32>(res, 0x10)(res);
     }
 }
+
+#[test]
+fn a_texture_made_in_layout_undefined_is_gpu_owned_until_the_cpu_writes_it() {
+    use super::super::textures::switch;
+    let _guard = switch::force(switch::BARRIER_OWNERSHIP);
+    let Some(pool) = pool(9361, 16) else { return };
+    let owned = crate::resource::test_texture_at_layout(pool.va(0), (64, 64), 26, 4, u32::MAX);
+    let common = crate::resource::test_texture_at_layout(pool.va(0x10000), (64, 64), 26, 4, 0);
+    let size = crate::resource::texture_info(owned).unwrap().size;
+    with_title(|t| {
+        assert!(t.realize(owned as usize));
+        assert!(t.realize(common as usize));
+        pool.write(0, &vec![0x5a; size]);
+        pool.write(0x10000, &vec![0x5a; size]);
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(owned as usize), 0, "made UNDEFINED: never filled from title memory");
+        assert!(t.jobs(vec![owned as usize]).is_empty());
+        assert_eq!(t.uploads_of(common as usize), 1, "made COMMON: takes its first upload");
+    });
+    // `Map(nullptr)` -> CPU write -> `Unmap(nullptr)` hands it back to title memory.
+    let mut mapped = std::ptr::null_mut();
+    assert_eq!(
+        slot::<extern "system" fn(This, u32, *const [u64; 2], *mut *mut u8) -> crate::object::HRESULT>(owned, 0x40)(
+            owned,
+            0,
+            std::ptr::null(),
+            &mut mapped
+        ),
+        crate::object::S_OK
+    );
+    pool.write(0, &vec![0x6b; size]);
+    slot::<extern "system" fn(This, u32, *const [u64; 2])>(owned, 0x48)(owned, 0, std::ptr::null());
+    with_title(|t| {
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(owned as usize), 1, "the CPU write is uploaded");
+    });
+    for res in [owned, common] {
+        slot::<extern "system" fn(This) -> u32>(res, 0x10)(res);
+    }
+}
