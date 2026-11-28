@@ -170,8 +170,30 @@ pub enum Pipe<B: GraphicsBackend> {
     /// A guessed graphics slot without a vertex producer.
     #[cfg(target_os = "macos")]
     Skipped,
-    /// The host refused it (the reason is logged and counted once); work using it is dropped.
-    Refused,
+    /// No pipeline, for the reason given (a [`why`] constant); work using it is dropped. The
+    /// details (which shader, what the translator said) are logged once where it was refused.
+    Refused(&'static str),
+}
+
+/// Why a title pipeline has no host pipeline: the reasons of [`Pipe::Refused`], each logged once
+/// as the reason its work is dropped. A reason starting "put off" is not a refusal: a later draw
+/// makes the pipeline.
+pub mod why {
+    pub const PUT_OFF_TRANSLATION: &str = "put off until its shaders are translated (the frame's pipeline budget is spent)";
+    pub const PUT_OFF_COMPILE: &str = "put off until Metal has compiled its pipeline";
+    pub const NO_SHADERS: &str = "the title pipeline has no shaders the host registered";
+    pub const TRANSLATION: &str = "the translator refused a shader (logged as \"translation: ...\")";
+    pub const UNSUPPORTED: &str = "a translated shader needs what the host does not support (logged with the pipeline)";
+    pub const CONVERSION: &str = "Metal Shader Converter or Metal refused the pipeline (logged as \"conversion: ...\")";
+    pub const STATE: &str = "a pipeline state or vertex layout the host cannot make (logged with the pipeline)";
+    pub const NO_THREADS: &str = "a compute shader without a thread group size";
+    pub const NO_COMPUTE: &str = "a compute pipeline without a compute shader";
+    pub const NO_VERTEX: &str = "a graphics pipeline without a vertex shader";
+
+    /// Whether `why` is a put-off pipeline (made later), not a refused one.
+    pub fn is_put_off(why: &str) -> bool {
+        why.starts_with("put off")
+    }
 }
 
 impl<B: GraphicsBackend> Clone for Pipe<B> {
@@ -183,7 +205,7 @@ impl<B: GraphicsBackend> Clone for Pipe<B> {
             Pipe::Guess(g) => Pipe::Guess(g.clone()),
             #[cfg(target_os = "macos")]
             Pipe::Skipped => Pipe::Skipped,
-            Pipe::Refused => Pipe::Refused,
+            Pipe::Refused(w) => Pipe::Refused(w),
         }
     }
 }
