@@ -443,3 +443,37 @@ The [round 3 report](shadow-lds-atomics.md) gives the phase/atomic proof, per-cl
 ordering findings, precise remaining refusals, cost accounting, synthetic value
 tests and exact coordinator GPU commands. GPU values, pipeline acceptance,
 resource limits, dispatch cost and rendered shadows remain unverified.
+
+### The two wave votes used as branches on the default path (#2, 28 November)
+
+The screen-lighting computes' two vote shapes (`s_bcnt1_i32_b64 sN, vcc` then `s_cbranch_scc0`; `s_and_b64 vcc, exec, sM` then `s_cbranch_vccz`) are refused on the fast path with "a cross-lane operation between host waves in divergent code". With the host's default forms (`VICTORY_PAIRED_WAVES` off), if-conversion above takes both. Value tests on Metal (`victory-gpu`, `split_wave_tests`, M5 Max), with the forms set explicitly so the environment cannot change them (`default_forms`):
+
+* `the_vote_shapes_are_refused_on_the_fast_path_and_translated_by_default`: both shapes and the two variants below, in groups of 128 and 256 threads: refused with the forms off, translated with them on.
+* Each shape in groups of two and four console waves, where the waves vote differently: a whole wave in the vote, one with lanes 0..35 (its halves count 32 and 4; both see 36), and waves with no lane, which skip.
+* `the_vote_shapes_with_an_empty_lower_half_take_the_whole_waves_branch_on_the_default_path`: one wave's lanes all in its upper host half, voting 4 lanes, so its lower half alone counts 0. Inside the branch it reads lane 3 (lower half, EXEC off). A per-half vote would skip the read in the lower half. The upper half stores the whole wave's count plus lane 3's value.
+* `the_vote_shapes_on_the_default_path_run_at_world_scale`: all four programs at 1 to 4,096 groups of 128 and 256 threads. Every count is right and finishes in about 8 ms a dispatch. The spinning barrier of #438 hung at 128 groups.
+
+The paired-form tests of the same shapes are unchanged (they now share the bodies).
+
+**Corpus** (a prologue run to the first world frame, 3,243 shaders, `--example sweep -j 4`, Series X).
+
+| Forms | Translated | Refused | Timeouts |
+|---|---|---|---|
+| If-conversion, synchronized loops and communicating waves off | 3,072 | 165 | 6 |
+| Default | 3,080 | 155 | 8 |
+| `VICTORY_PAIRED_WAVES=1` | 3,085 | 150 | 8 |
+
+The timeouts are at 120 s; one shader is a refusal in one sweep and a timeout in another.
+
+* With the forms off, 19 programs are refused with that message.
+* With them on:
+  * 8 translate (`08b62ac5` and `ab95b63f` among them);
+  * 4 reach "a title barrier not proved exactly once on every group path";
+  * 5 move to other refusals. 2 are "a register joining a lane mask and data, read as data" (`eee76bf6`, `22bac47e`), 3 are descriptor fields read as numbers. The paired form translates 4 of these 5;
+  * 2 keep the message (`3eb987c4`, `785aac59`).
+* Default against paired: 5 more translated and no changed outputs.
+* Neither switch makes a shader that translated with the forms off refuse or change its output.
+
+**What still refuses with the message, and why.** `VICTORY_TRACE_CONSOLE_FLOW` now also says why if-conversion was not tried (`predicate::ineligible`, `console if-conversion: not tried: <why>`). The reason is the first rule that fails: group size, a waterfall, the keep-lanes retry going first, an indirect branch, or the first instruction outside the proof and its offset. Both remaining programs first go to the keep-lanes retry, which keeps the refusal. On the kept program, if-conversion stops at a divergent `ds_append`. The schedule does not take `ds_append`/`ds_consume`, and its LDS ordering would need one atomic per console wave (as in `wide_append`, an election by full EXEC) behind the LDS phase fences. Not done.
+
+**In game** (two headless runs on `dev` code, Series X, Enter pressed every 3 s up to 300 s). The world loads at about 150 s. The lighting computes above translate and bind at the first world frame. Their first dispatches are dropped: that frame put off about 32,000 pipelines once its compile budget was spent (`pipe`, "pipelines put off for their translations"). Then the title stops presenting within about 20 frames, in both runs, so no later dispatch builds them. There were no GPU errors and no refusal with this message among the lighting computes. Whether the light targets become non-zero is open until the world runs past that freeze.
