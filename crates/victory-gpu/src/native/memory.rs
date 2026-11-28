@@ -437,6 +437,31 @@ mod tests {
         }
     }
 
+    /// A cached signature is never served after the table changed: remapping or unmapping what a
+    /// range shows gives a freshly walked value.
+    #[test]
+    fn a_signature_follows_every_change_of_the_table() {
+        let t = PoolTable::default();
+        let (p, q) = (pool(1), pool(2));
+        t.pool_created(&p);
+        t.pool_created(&q);
+        t.mapped(0x7000_0000, 0x20_0000, &p, 0);
+        let first = t.signature(0x7000_0000, 0x20_0000);
+        assert!(first.is_some());
+        assert_eq!(t.signature(0x7000_0000, 0x20_0000), first, "unchanged table: the same value");
+        // Another pool's pages under part of the range.
+        t.mapped(0x7010_0000, 0x1000, &q, 0);
+        let remapped = t.signature(0x7000_0000, 0x20_0000);
+        assert!(remapped.is_some() && remapped != first, "a remap changes it");
+        // The same pages again (now in three mappings, so a value of its own): not the stale
+        // remapped one.
+        t.mapped(0x7010_0000, 0x1000, &p, 0x10_0000);
+        let back = t.signature(0x7000_0000, 0x20_0000);
+        assert!(back.is_some() && back != remapped, "a cached value is not served after a change");
+        t.unmapped(0x7010_0000, 0x1000);
+        assert_eq!(t.signature(0x7000_0000, 0x20_0000), None, "a hole gives none");
+    }
+
     #[test]
     fn every_observer_mutation_publishes_the_snapshot_generation() {
         let t = PoolTable::default();
