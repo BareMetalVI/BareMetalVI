@@ -646,8 +646,8 @@ pub(crate) fn metadata_resources(
             // Each record names its first user-data dword, so the count only says which SGPRs
             // after it are the constant's: 1 for graphics (observed: the sampler index, b500)
             // and compute without a root signature, widened by `expand_constants`; compute's
-            // root signature count otherwise. Guess: the N dwords are consecutive user SGPRs
-            // (docs/native-host.md, "Compute root constants").
+            // root signature count otherwise. The N dwords are consecutive user SGPRs from the
+            // record's dword (the GDK reference; docs/native-host.md, "Compute root constants").
             RootType::Constants => {
                 constants(u.slot).map_err(|what| ShaderError::FspxRoot { root: e[5], what })?
             }
@@ -736,8 +736,9 @@ fn root_constant_counts(blob: &[u8]) -> Option<Vec<Option<u32>>> {
 /// Root constants that are the last user data of a compute program fill its user SGPRs up to
 /// `user_sgprs`: one record stands for a block of any length, and the code reads the words after
 /// the first (`s6`, `s7`...) from the SGPRs after it.
-/// Guess: the console compiler places a root constant block's words in consecutive user SGPRs
-/// and puts nothing after the last parameter (observed: no other record claims them).
+/// The console compiler places a root constant block's words in consecutive user SGPRs (the GDK
+/// reference). Guess: it puts nothing after the last parameter (observed: no other record claims
+/// them).
 fn constants_to_the_end(layout: &mut [RootParam], user_sgprs: u8) {
     let Some(last) = layout.iter_mut().max_by_key(|p| p.user_data) else {
         return;
