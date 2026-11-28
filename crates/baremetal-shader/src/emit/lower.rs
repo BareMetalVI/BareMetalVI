@@ -17790,12 +17790,13 @@ impl<'a> Lower<'a> {
         let mut tainted = HashSet::new();
         // Where the stale value is, each with the guards of writes since that replaced it
         // where they were on: it is still there only where all of them were off.
-        let mut work = vec![(b, n, HashMap::new(), BTreeMap::from([(reg, Vec::<Bool>::new())]))];
+        type Held = BTreeMap<Reg, Vec<Bool>>;
+        let mut work = vec![(b, n, HashMap::new(), Held::from([(reg, Vec::new())]))];
         // Per block reached and registers holding tainted values on entry:
         // the phi values known there, over the paths so far.
-        let mut at: HashMap<(usize, BTreeMap<Reg, Vec<Bool>>), HashMap<Value, u32>> = HashMap::new();
+        let mut at: HashMap<(usize, Held), HashMap<Value, u32>> = HashMap::new();
         // Whether a lane under `guard` (on whenever it is reached if `None`) can find it in `r`.
-        let sees = |regs: &BTreeMap<Reg, Vec<Bool>>, r: Reg, guard: Option<Bool>| {
+        let sees = |regs: &Held, r: Reg, guard: Option<Bool>| {
             regs.get(&r).is_some_and(|offs| {
                 let mut all: Vec<(Bool, bool)> = offs.iter().map(|&g| (g, false)).collect();
                 all.extend(guard.map(|g| (g, true)));
@@ -17898,7 +17899,7 @@ impl<'a> Lower<'a> {
                 continue;
             }
             let into = |t: usize| p.blocks[t].preds.iter().position(|&q| q == b);
-            let mut go = |t: usize, env, mut regs: BTreeMap<Reg, Vec<Bool>>| match into(t) {
+            let mut go = |t: usize, env, mut regs: Held| match into(t) {
                 Some(n) => {
                     // A guard's values are a trip's: on the next one it tells nothing.
                     if self.rpo[t] <= self.rpo[b] {
