@@ -590,7 +590,10 @@ fn a_compare_mask_joined_with_data_on_the_skip_edge_is_0_there() {
     let Err(crate::ShaderError::Unsupported { what, .. }) = build(&words) else {
         panic!("a mask holding lanes off its edge joined with data translated");
     };
-    assert!(what.contains("lane-mask join"), "{what}");
+    assert_eq!(
+        what,
+        "a lane-mask join of an untracked mask: data, on the host's lanes"
+    );
 }
 
 /// A register array (v3-v14) indexed through M0 in waterfall loops, as
