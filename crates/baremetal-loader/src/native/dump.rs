@@ -924,7 +924,7 @@ mod tests {
             let _ = held.recv();
         });
         let (spin_teb, wait_teb) = (rx.recv().unwrap(), wrx.recv().unwrap());
-        let f = spin_until as usize;
+        let f = spin_until as *const () as usize;
         let sites = [SpinSite { name: "test loop", start: f, end: f + 0x80 }];
         let mut t = SpinTracker::default();
         let tid = |teb| super::super::teb::live_threads().into_iter().find(|x| x.0 == teb).unwrap().2;

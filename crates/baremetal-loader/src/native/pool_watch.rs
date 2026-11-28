@@ -71,7 +71,9 @@ static EARLY: AtomicU64 = AtomicU64::new(0);
 /// its trap flag was set before (bit 63).
 static PEND_PORT: [AtomicU32; PENDING] = [const { AtomicU32::new(0) }; PENDING];
 static PEND_PAGE: [AtomicUsize; PENDING] = [const { AtomicUsize::new(0) }; PENDING];
-static PEND_HIT: [AtomicU64; PENDING] = [const { AtomicU64::new(u64::MAX >> 1) }; PENDING];
+/// The ring index of a pending write that kept nothing.
+const NO_HIT: u64 = u64::MAX >> 1;
+static PEND_HIT: [AtomicU64; PENDING] = [const { AtomicU64::new(NO_HIT) }; PENDING];
 /// The faulting store's `rip`: a trap while `rip` is still there came before the store ran.
 static PEND_RIP: [AtomicU64; PENDING] = [const { AtomicU64::new(0) }; PENDING];
 
@@ -113,7 +115,7 @@ pub unsafe fn on_write_fault(addr: usize, regs: *mut u64, stack_base: usize) -> 
     // SAFETY: the caller's machine context.
     let words = unsafe { std::slice::from_raw_parts_mut(regs, 21) };
     let ring = RING_AT.load(Ordering::Acquire);
-    let mut hit_index = u64::MAX;
+    let mut hit_index = NO_HIT;
     let exact = (START.load(Ordering::Relaxed)..END.load(Ordering::Relaxed)).contains(&addr);
     if exact && !ring.is_null() {
         let i = NEXT.fetch_add(1, Ordering::Relaxed) % RING as u64;
@@ -155,7 +157,7 @@ pub unsafe fn on_write_fault(addr: usize, regs: *mut u64, stack_base: usize) -> 
             }
             PEND_PAGE[k].store(page, Ordering::Relaxed);
             PEND_RIP[k].store(words[T_RIP], Ordering::Relaxed);
-            PEND_HIT[k].store(hit_index & !(1 << 63) | (tf as u64) << 63, Ordering::Release);
+            PEND_HIT[k].store(hit_index | (tf as u64) << 63, Ordering::Release);
             words[T_RFLAGS] |= TRAP_FLAG;
         }
         // No room to step: the page stays open until the next arm (counted).
@@ -195,14 +197,14 @@ pub unsafe fn on_step(regs: *mut u64) -> bool {
     }
     let i = packed & !(1 << 63);
     let ring = RING_AT.load(Ordering::Acquire);
-    if i != u64::MAX & !(1 << 63) && !ring.is_null() {
+    if i != NO_HIT && !ring.is_null() {
         // SAFETY: an entry this thread claimed in `on_write_fault`.
         let hit = unsafe { &mut *ring.add(i as usize) };
         // SAFETY: the word is in the watched range (readable).
         hit.after = unsafe { ((hit.addr & !3) as *const u32).read_volatile() };
         hit.state.store(3, Ordering::Release);
     }
-    PEND_HIT[k].store(u64::MAX >> 1, Ordering::Relaxed);
+    PEND_HIT[k].store(NO_HIT, Ordering::Relaxed);
     PEND_PORT[k].store(0, Ordering::Release);
     let (lo, hi) = pages();
     if (lo..hi).contains(&page) {
@@ -496,10 +498,16 @@ mod tests {
             assert_eq!(protection(p), Protect::READ, "closed after store {v}");
         }
         // Another thread's store is seen the same way.
-        std::thread::spawn(move || unsafe { (word as *mut u32).write_volatile(4 << 17 | 0x12) }).join().unwrap();
+        std::thread::spawn(move || {
+            // SAFETY: as above.
+            unsafe { (word as *mut u32).write_volatile(4 << 17 | 0x12) }
+        })
+        .join()
+        .unwrap();
         // The same page outside the range: lands, nothing kept, closed again.
         // SAFETY: as above.
         unsafe { ((p + 0x200) as *mut u64).write_volatile(7) };
+        // SAFETY: as above.
         assert_eq!(unsafe { ((p + 0x200) as *const u64).read_volatile() }, 7);
         assert_eq!(protection(p), Protect::READ);
         let h = history(word);

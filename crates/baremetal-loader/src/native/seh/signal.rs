@@ -301,6 +301,7 @@ unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
     if crate::native::pool_watch::active() {
         // SAFETY: the kernel's machine context for this signal; the thread state is in it.
         let mc = unsafe { uc.add(UC_MCONTEXT).cast::<*mut u8>().read() };
+        // SAFETY: as above.
         let regs = unsafe { mc.add(MC_THREAD).cast::<u64>() };
         if signal == SIGTRAP {
             // SAFETY: as above.
