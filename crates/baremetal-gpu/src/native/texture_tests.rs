@@ -1435,26 +1435,30 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
     if super::host().is_none() {
         return;
     }
-    let dxil = include_bytes!("../../../baremetal-metal/tests/fixtures/tex_fill.dxil");
+    let float_fill = include_bytes!("../../../baremetal-metal/tests/fixtures/tex_fill.dxil");
+    let uint_fill = include_bytes!("../../../baremetal-metal/tests/fixtures/water_minmax_fill.dxil");
     const W: u32 = 64;
     // A title host of its own: no timer thread, and a pool no other test shares.
     let mut t = Title::new(baremetal_metal::metal::Metal::new().unwrap(), Default::default());
-    let mem = Alias::new((256 << 10).max(page_size())).unwrap();
+    let mem = Alias::new((512 << 10).max(page_size())).unwrap();
     let pool_info = PoolInfo { id: 9131, base: mem.primary as usize, len: mem.len, memory_entry: None };
     t.host.memory().pool_created(&pool_info);
     t.host.memory().mapped(mem.alias as usize, mem.len, &pool_info, 0);
     let pool = Pool { mem };
-    t.set_texture_back(true);
     for (n, (swizzle, width, format)) in [
         (Swizzle::LINEAR, W, 28),
         (Swizzle::SW_4KB_S, W, 28),
         (Swizzle::SW_64KB_D_X, W, 28),
-        (Swizzle::SW_64KB_D_X, 256, 41),
+        (Swizzle::SW_64KB_D_X, 256, 41), // Height: R32_FLOAT.
+        (Swizzle::SW_64KB_D_X, 256, 16), // Displacement: R32G32_FLOAT.
+        (Swizzle::SW_64KB_D_X, 64, 16),  // Reduced displacement: R32G32_FLOAT.
+        (Swizzle::SW_64KB_D_X, 128, 36), // Min/max: R16G16_UINT.
     ].into_iter().enumerate() {
-        let water = format == 41;
-        if water {
-            t.back.set_mode(&t.host, crate::native::textures::BackMode::Water);
-        }
+        use crate::native::textures::BackMode;
+        let label = format!("{width}x{width} DXGI {format} {swizzle:?}");
+        let mode = if format == 28 { BackMode::All } else { BackMode::Water };
+        t.back.set_mode(&t.host, mode);
+        let dxil: &[u8] = if format == 36 { uint_fill } else { float_fill };
         let res = crate::resource::test_texture_at(pool.va(0), (u64::from(width), width), 1, format, swizzle.0, 4);
         let info = crate::resource::texture_info(res).unwrap();
         let key = res as usize;
@@ -1466,7 +1470,7 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
         crate::descriptor::create_uav(std::ptr::null(), res, std::ptr::null(), &uav, handle);
         let (queue, fence) = (1 + n, 11 + n);
         t.texture_created(key, info.clone());
-        assert!(t.realize(key), "{swizzle:?}");
+        assert!(t.realize(key), "{label}: realization");
         let heap = t.host.heap(HeapKind::Resource, handle, 8).unwrap();
         let pso = t.host.compute_pipeline(dxil, [8, 8, 1]).unwrap();
         let dispatch = || {
@@ -1480,7 +1484,7 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
         t.ensure_queue(queue).unwrap();
         let (copied, bytes, checks) = (t.stats.copied_back, t.stats.copied_back_bytes, t.stats.copy_back_checks);
         let mut value = 1;
-        if water {
+        if format == 41 {
             t.submit(queue, vec![(dispatch(), vec![])]);
             t.signal_queue(queue, fence, 0, value);
             // Replace the mapping even though the pool, offset, and every byte are identical.
@@ -1503,29 +1507,40 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
             assert!(start.elapsed().as_secs() < 10, "the dispatch did not complete");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert_eq!(t.stats.copied_back, copied + 1, "{swizzle:?}: counted");
-        assert!(t.stats.copy_back_checks > checks, "{swizzle:?}: checked");
-        assert_eq!(t.stats.copied_back_bytes, bytes + info.size as u64, "{swizzle:?}");
+        assert_eq!(t.stats.copied_back, copied + 1, "{label}: counted");
+        assert!(t.stats.copy_back_checks > checks, "{label}: checked");
+        assert_eq!(t.stats.copied_back_bytes, bytes + info.size as u64, "{label}");
         // The value shows, so the memory is there already.
         let mut out = vec![0u8; info.size];
         assert!(crate::native::safe_read(pool.va(0) as *const u8, &mut out));
-        let row = width as usize * 4;
+        let texel_bytes = info.layout.desc.element_bytes as usize;
+        let row = width as usize * texel_bytes;
         let mut linear = vec![0u8; row * width as usize];
         let pitch = linear.len();
         info.layout.detile(&out, 0, 0, &mut linear, row, pitch).unwrap();
-        for (i, pixel) in linear.chunks_exact(4).enumerate() {
+        for (i, pixel) in linear.chunks_exact(texel_bytes).enumerate() {
             let (x, y) = (i % width as usize, i / width as usize);
-            if water {
-                let height = f32::from_le_bytes(pixel.try_into().unwrap());
-                assert!((height - x as f32 / 255.0).abs() < 1e-6, "{x},{y}: {height}");
-            } else {
-                assert_eq!(pixel, [x as u8, y as u8, 64, 255], "{swizzle:?} at {x},{y}");
+            match format {
+                41 | 16 => {
+                    // The float shader writes (x, y, 64, 255) / 255. Read every channel
+                    // present in the texture, including both displacement components.
+                    for (channel, want) in pixel.chunks_exact(4).zip([x, y]) {
+                        let actual = f32::from_le_bytes(channel.try_into().unwrap());
+                        assert!((actual - want as f32 / 255.0).abs() < 1e-6, "{label} at {x},{y}: {actual}");
+                    }
+                }
+                36 => {
+                    let lo = u16::from_le_bytes(pixel[..2].try_into().unwrap());
+                    let hi = u16::from_le_bytes(pixel[2..].try_into().unwrap());
+                    assert_eq!((lo, hi), (0x1234 + x as u16, 0xAB00 + y as u16), "{label} at {x},{y}");
+                }
+                _ => assert_eq!(pixel, [x as u8, y as u8, 64, 255], "{label} at {x},{y}"),
             }
         }
         // Our own write is not mistaken for the title's: nothing is uploaded again.
         let uploads = t.uploads_of(key);
         t.sync_textures();
-        assert_eq!(t.uploads_of(key), uploads, "{swizzle:?}");
+        assert_eq!(t.uploads_of(key), uploads, "{label}");
         // The title writes the memory while the same work runs: its bytes stay.
         value += 1;
         t.submit(queue, vec![(dispatch(), vec![])]);
@@ -1537,10 +1552,11 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(crate::native::safe_read(pool.va(0) as *const u8, &mut out));
-        assert!(out.iter().all(|&b| b == 0x5A), "{swizzle:?}: the title's own write was overwritten");
+        assert!(out.iter().all(|&b| b == 0x5A), "{label}: the title's own write was overwritten");
         t.host.drop_heap(handle);
         t.host.forget_resource(key);
         t.texture_released(key);
+        eprintln!("{label}: verified {} texels through Metal readback", width * width);
     }
 }
 
