@@ -2195,8 +2195,9 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// One `DispatchMesh` of `ExecuteIndirect`: its group counts are the record at title address
     /// `record`, read on the GPU; with `count`, only if the record's index is below the count.
-    pub fn dispatch_mesh_indirect(&mut self, record: u64, count: Option<(u64, u32)>) -> Result<(), String> {
-        self.draw_from(DrawCall::Mesh { groups: [0; 3] }, Some(record), count)
+    /// `groups` is `[0; 3]`, or `[0, 1, 1]` for a `DispatchMeshX` record (x only, see `DrawCall`).
+    pub fn dispatch_mesh_indirect(&mut self, record: u64, count: Option<(u64, u32)>, groups: [u32; 3]) -> Result<(), String> {
+        self.draw_from(DrawCall::Mesh { groups }, Some(record), count)
     }
 
     pub fn draw_indexed_instanced(
