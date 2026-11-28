@@ -132,6 +132,14 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// `BAREMETAL_TRACE_KIT`: a texture layout with a bank rotation (bits 12-15) or of class 2 or 3
+/// (D3D12's 64 KiB undefined and standard swizzles, used for tiled resources), which we refuse.
+pub fn kit_layout(layout: u32) {
+    if layout & 0xf000 != 0 || matches!(layout, 2 | 3) {
+        crate::kit::note("texture layout:", || format!("{layout:#x}"));
+    }
+}
+
 /// A texture's layout in console memory, as the console's layout library
 /// gives it (`baremetal-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
@@ -147,6 +155,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         TEXTURE_3D => Dimension::Tex3d,
         _ => return None,
     };
+    kit_layout(desc.layout);
     let swizzle = match desc.layout {
         0 if dimension == Dimension::Tex1d => Swizzle::LINEAR,
         0 if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,

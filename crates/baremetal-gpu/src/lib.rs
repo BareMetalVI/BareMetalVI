@@ -43,6 +43,7 @@ mod hold;
 mod host;
 #[cfg(windows)]
 mod indirect;
+pub mod kit;
 pub mod list;
 #[cfg(windows)]
 mod memory;

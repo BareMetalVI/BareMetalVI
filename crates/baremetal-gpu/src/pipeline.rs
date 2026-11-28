@@ -1246,6 +1246,10 @@ fn read_stream(
     let mut at = 0;
     while at + 8 <= stream.len() {
         let kind = u32::from_le_bytes(stream[at..at + 4].try_into().expect("4 bytes"));
+        if matches!(kind, 9 | 13 | 25..=29 | 100..=102) {
+            let word = u32::from_le_bytes(stream[at + 4..at + 8].try_into().expect("4 bytes"));
+            crate::kit::note("pipeline subobject skipped:", || format!("kind {kind} first word {word:#x}"));
+        }
         let Some((size, stage)) = subobject(kind) else {
             tracing::warn!(
                 kind,

@@ -985,6 +985,25 @@ Why the wired memory flips (#79, 48 GB M5 Pro, `BAREMETAL_METAL_REQUEST_RESIDENC
 * Two fixes found on the way: title threads get at least 8 MiB of stack (`host_posix::MIN_STACK`; the title's 1 MiB overflowed while the host built a Metal pipeline at the first guessed draw), and a released pipeline object's host pipelines are forgotten (`glue::pipeline_released`), as a new object at a freed one's address got the old one's pipeline.
 * `BAREMETAL_DUMP_DESC_DIR=<dir>` (with `BAREMETAL_GUESS_GRAPHICS=1`) writes each guessed pipeline's register image as `regs_<vs>_<ps>_<address>.bin`.
 
+#### Kit gaps the title may hit (`BAREMETAL_TRACE_KIT=1`)
+
+A comparison with the console kit's headers listed things the kit defines that we skip or guess.
+`BAREMETAL_TRACE_KIT=1` (off by default) logs each one the title actually uses, so we fix only those.
+Each distinct line is logged once, then again at 10, 100, 1000, ... sightings, as
+`kit: <what> <detail> (seen N)` (warn level). The `<what>`s:
+
+| Line | Where | What it tells |
+|---|---|---|
+| `strided typed buffer view:` | `descriptor::record` | a buffer view with flag 2 (strided and typed: the kit makes its element count a byte offset and allows a stride with a real format); its format, stride, count, first element |
+| `placed view image format:` | `descriptor::record` | a placed shader-resource view whose own hardware image format (word 12) is set; which wins over the DXGI format is unknown |
+| `texture layout:` | `resource::texture_layout`, `xg::texture` | a layout with a bank rotation (bits 12-15) or D3D12's 2 or 3 (64 KiB undefined or standard swizzle, tiled resources), all refused today |
+| `pipeline subobject skipped:` | `pipeline::read_stream` | a stream subobject we ignore (9 sample mask, 13 strip cut) or cannot size (25-29 console options and limits, 100-102 newer depth and rasterizer descriptions: the stream walk stops there) |
+| `indirect signature not run:` | `list::execute_indirect` | a signature the host cannot run, by its argument types (100-109 are the console's: padding, topology, descriptor table, pipeline, `DispatchX`, single dispatch, batch break, `DispatchMeshX`, pipeline flush, launch parameters) |
+| `cull value 3 (both faces):` | `Graphics::guess_from` | a register image culling both faces |
+| `back-face stencil masks differ:` | `Graphics::guess_from` | `DB_STENCILREFMASK_BF` (0xc before the blend block) masks unlike the front's, with stencil on |
+| `indirect DispatchMeshX record words after x:` | `native_mesh_x` | the record's reserved, parent and payload words, as title memory holds them when recorded |
+| `DispatchMeshX refused:` | `native_mesh_x` | a call with flags or a direct payload, which the host refuses |
+
 #### Indirect mesh dispatches (`DispatchMeshX`)
 
 `DispatchMeshX(x, flags, indirect, payload)` (list method 0x310) with a non-zero `indirect`
@@ -997,7 +1016,13 @@ D3D12 host through `State::execute_indirect` (kind 10). GPU addresses are title 
 dispatches dropped" (D3D12) and "an indirect mesh dispatch" (native) now mean the host could not
 run it.
 
-Direct mesh dispatches run too (#353): `DispatchMesh(x, y, z)` (method 0x3f8) and `DispatchMeshX` with `indirect` 0 go to `glue::dispatch_mesh`, which checks the bound pipeline as the indirect path does (`graphics(.., mesh = true)`) and encodes `NativeList::dispatch_mesh`. `DispatchMeshX` runs `[x, 1, 1]` groups, the D3D12 host's guess (`flags` and `payload` ignored). Without a mesh pipeline the dispatch is dropped for the reason `graphics` logs and counted in the frame line's `mesh=`. Before this, every direct one was dropped: a tester's prologue run (#343, Series S) counted `mesh=5` by frame 2048. Tests: `a_direct_dispatch_mesh_x_draws_its_groups`, `a_direct_dispatch_mesh_draws_its_groups`.
+A `DISPATCH_MESH_X` record in the console kit is 16 bytes and only its first word, X, is a count
+(then a reserved word, the parent group id and the payload address). The gate kernel reads such a
+record when asked for `DrawCall::Mesh { groups: [0, 1, 1] }` (gate kind 4). No list method asks for
+it yet: it is for `ExecuteIndirect` argument type 107, still refused. The kit also says a mesh launch
+(flags 0) takes no indirect pointer, so the reading above is an open question (#45).
+
+Direct mesh dispatches run too (#353): `DispatchMesh(x, y, z)` (method 0x3f8) and `DispatchMeshX` with `indirect` 0 go to `glue::dispatch_mesh`, which checks the bound pipeline as the indirect path does (`graphics(.., mesh = true)`) and encodes `NativeList::dispatch_mesh`. `DispatchMeshX` runs `[x, 1, 1]` groups, as its indirect record does (`flags` and `payload` ignored). Without a mesh pipeline the dispatch is dropped for the reason `graphics` logs and counted in the frame line's `mesh=`. Before this, every direct one was dropped: a tester's prologue run (#343, Series S) counted `mesh=5` by frame 2048. Tests: `a_direct_dispatch_mesh_x_draws_its_groups`, `a_direct_dispatch_mesh_draws_its_groups`.
 
 #### Dropped work is logged loudly
 
@@ -1652,7 +1677,7 @@ offsets back from them (the field layouts below match the values seen):
 | 0x10, 0xc | `DB_STENCILREFMASK`, `_BF` | 0x100ff00 (read mask 0xff, write mask 0), 0x1ffff00 (both 0xff) |
 | 0x4 | `CB_TARGET_MASK` | 0xffffffff, 0 (depth only), 0xf, 0x3ffff |
 
-`Graphics::guess_from` now reads all of these over the guessed defaults: cull (FACE 0 = counter-clockwise front), depth enable, write and function (hardware + 1 = D3D12), stencil enable, read and write masks, front and back ops and functions (the back face's only with BACKFACE_ENABLE), and each target's write mask. Most depth tests are GREATER_EQUAL (reversed Z), where the guess was LESS_EQUAL with writes. The polygon offset is read too (below). `BAREMETAL_GUESS_BLEND_ONLY=1` keeps the earlier blend-only reading, for comparison. A run past setup to the loading screen gave the same presented images, byte for byte, as without this change. The setup screens were not checked: runs now skip them, probably because the profile is saved.
+`Graphics::guess_from` now reads all of these over the guessed defaults: cull (FACE 0 = counter-clockwise front), depth enable, write and function (hardware + 1 = D3D12), stencil enable, read and write masks, front and back ops and functions (the back face's only with BACKFACE_ENABLE), and each target's write mask. Two fixes from GFX10's register fields (2026-11-28): cull mode 3 sets both CULL_FRONT and CULL_BACK, so it is `Cull::All` and Metal encodes none of its draws (it was read as no culling; shortcut: their vertex or mesh program does not run either); with BACKFACE_ENABLE the back face takes its read and write masks from `DB_STENCILREFMASK_BF` (0xc), Metal's back-face stencil descriptor gets them. Most depth tests are GREATER_EQUAL (reversed Z), where the guess was LESS_EQUAL with writes. The polygon offset is read too (below). `BAREMETAL_GUESS_BLEND_ONLY=1` keeps the earlier blend-only reading, for comparison. A run past setup to the loading screen gave the same presented images, byte for byte, as without this change. The setup screens were not checked: runs now skip them, probably because the profile is saved.
 
 **Polygon offset ([#18](https://github.com/LakshanSivakumar/Native-Baremetal-macOS/issues/18)), a guess.** Which of the three floats is which was not checked against the images. They are taken in register order (`PA_SU_POLY_OFFSET_CLAMP` at 0x28b7c, then `_FRONT_SCALE`, `_FRONT_OFFSET`), and read the way AMD's PAL writes them (`CmdSetDepthBiasState`): the clamp as it is, the slope scale times 16 (the hardware takes Z gradients in 1/16ths), D3D12's integer bias as a float with no scaling for the depth format, and the back face the same as the front. So `guess_from` sets `DepthBias` to the offset, `SlopeScaledDepthBias` to the scale / 16 and `DepthBiasClamp` to the clamp, when `POLY_OFFSET_FRONT_ENABLE` (bit 11 of `PA_SU_SC_MODE_CNTL`) is set. Every value seen sets it, with the back face's (bit 12). A variant's rasterizer record replaces them. To check the guess in images dumped with `BAREMETAL_DUMP_DESC_DIR`: the word at 0x1c back should hold only whole numbers, and 16.0 (a slope scale of 1) should sit at 0x20 back.
 

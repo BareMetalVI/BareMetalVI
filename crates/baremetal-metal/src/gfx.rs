@@ -315,7 +315,10 @@ pub struct Sampler(Retained<ProtocolObject<dyn MTLSamplerState>>);
 pub struct RenderPipeline {
     pso: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     depth: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
-    cull: MTLCullMode,
+    /// None: both faces are culled, so its draws are not encoded.
+    // shortcut: that also skips their vertex or mesh program, whose side effects (stores) a GPU
+    // culling both faces would still run; rasterization-disabled pipelines would keep them.
+    cull: Option<MTLCullMode>,
     raster: Raster,
     /// The pipeline's target has a stencil plane (the pass attaches it too).
     stencil: bool,
@@ -516,8 +519,9 @@ fn stencil_face(f: &StencilFace, s: &StencilState) -> Retained<MTLStencilDescrip
     d.setDepthFailureOperation(stencil_op(f.depth_fail));
     d.setDepthStencilPassOperation(stencil_op(f.pass));
     d.setStencilCompareFunction(compare(f.compare));
-    d.setReadMask(u32::from(s.read_mask));
-    d.setWriteMask(u32::from(s.write_mask));
+    let (read, write) = if std::ptr::eq(f, &s.back) { s.back_masks } else { (s.read_mask, s.write_mask) };
+    d.setReadMask(u32::from(read));
+    d.setWriteMask(u32::from(write));
     d
 }
 
@@ -2220,9 +2224,11 @@ impl Metal {
                 .expect("depth state")
         });
         let cull = match d.cull {
-            Cull::None => MTLCullMode::None,
-            Cull::Front => MTLCullMode::Front,
-            Cull::Back => MTLCullMode::Back,
+            Cull::None => Some(MTLCullMode::None),
+            Cull::Front => Some(MTLCullMode::Front),
+            Cull::Back => Some(MTLCullMode::Back),
+            // Metal has no mode for both: such a pipeline's draws are not encoded.
+            Cull::All => None,
         };
         Ok(RenderPipeline {
             pso,
@@ -3574,8 +3580,8 @@ fn rectangle_arguments([vertices, instances, first, instance]: [u32; 4]) -> Opti
 /// the count should be) kept the GPU at 100 % until the process was gone, and the driver then
 /// kept the process's 19 GB. Guess: no draw of the title's comes near either limit.
 /// Bound at 20 and up, apart from the converter's slots. `at`: the record's index, its words,
-/// whether a count applies, 1 for a rectangle list's record or 2 for a dispatch's or a mesh
-/// dispatch's (three words). After the words it runs, `out` holds the words the record asked for
+/// whether a count applies, 1 for a rectangle list's record, 2 for a dispatch's or a mesh
+/// dispatch's (three words), 4 for a `DispatchMeshX` record (X only). After the words it runs, `out` holds the words the record asked for
 /// (`BAREMETAL_TRACE_GPU_FAILS`).
 const GATE: &str = r#"
 #include <metal_stdlib>
@@ -3587,40 +3593,46 @@ kernel void gate(device const uint *count [[buffer(20)]],
                  constant uint4 &trace [[buffer(24)]],
                  device atomic_uint *stats [[buffer(25)]]) {
     bool run = at.z == 0u || at.x < count[0];
-    if (at.w == 2u) {
+    // Kind 4, the console's `DispatchMeshX` record: the group count X, then words that are not
+    // counts (reserved, parent group and payload), so Y and Z are 1.
+    uint r[5];
+    for (uint w = 0; w < at.y; w++) {
+        r[w] = at.w == 4u && w > 0u ? 1u : record[w];
+    }
+    if (at.w == 2u || at.w == 4u) {
         // Two steps: the product of three words does not fit 64 bits.
-        ulong plane = ulong(record[0]) * record[1];
-        run = run && plane <= 4194304ul && plane * record[2] <= 4194304ul;
+        ulong plane = ulong(r[0]) * r[1];
+        run = run && plane <= 4194304ul && plane * r[2] <= 4194304ul;
         // `BAREMETAL_TRACE_GATE`: the largest record run (words 0-4: groups, pipeline, record) and
         // stopped (5-9), by groups capped at 2^32 - 1; racing writers may mix two records' words.
         if (trace.x != 0u && (at.z == 0u || at.x < count[0])) {
-            ulong all = min(plane, 0xfffffffful) * record[2];
+            ulong all = min(plane, 0xfffffffful) * r[2];
             uint groups = uint(min(all, 0xfffffffful));
             uint base = run ? 0u : 5u;
             if (atomic_fetch_max_explicit(&stats[base], groups, memory_order_relaxed) < groups) {
                 atomic_store_explicit(&stats[base + 1u], trace.y, memory_order_relaxed);
                 for (uint w = 0; w < 3u; w++) {
-                    atomic_store_explicit(&stats[base + 2u + w], record[w], memory_order_relaxed);
+                    atomic_store_explicit(&stats[base + 2u + w], r[w], memory_order_relaxed);
                 }
             }
         }
     } else if (at.w == 1u) {
         // A rectangle a vertex triple.
-        run = run && record[0] <= (3u << 20);
+        run = run && r[0] <= (3u << 20);
     } else {
-        run = run && record[1] <= (1u << 20) && ulong(record[0]) * record[1] <= (1ul << 26);
+        run = run && r[1] <= (1u << 20) && ulong(r[0]) * r[1] <= (1ul << 26);
     }
     for (uint w = 0; w < at.y; w++) {
-        out[w] = run ? record[w] : 0u;
+        out[w] = run ? r[w] : 0u;
         out[at.y + w] = record[w];
     }
     if (at.w == 1u) {
         // shortcut: an instanced rectangle list draws nothing (the rectangle translation takes the
         // instance for the rectangle); draw its instances when a title is seen to use them.
         out[0] = 4u;
-        out[1] = run && record[1] == 1u ? record[0] / 3u : 0u;
+        out[1] = run && r[1] == 1u ? r[0] / 3u : 0u;
         out[2] = 0u;
-        out[3] = run ? record[2] / 3u : 0u;
+        out[3] = run ? r[2] / 3u : 0u;
     } else if (at.w == 3u) {
         ulong vertices = ulong(out[0] / 3) * 6;
         ulong first = ulong(out[2]) * 2;
@@ -4022,6 +4034,7 @@ impl Metal {
                 };
                 let kind = match d.call {
                     DrawCall::Rects => 1,
+                    DrawCall::Mesh { groups: [0, 1, 1] } => 4,
                     DrawCall::Mesh { .. } => 2,
                     _ if d.topology == Topology::Rectangles => 3,
                     _ => 0,
@@ -4030,7 +4043,7 @@ impl Metal {
                     Some(record) if gated(d) => {
                         let g = self.encode_gate(&c, d.count, record, words, kind, set_on_queue, Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize as u32).inspect_err(|_| c.endEncoding())?;
                         if self.trace_fails {
-                            let name = format!("{} {}", if kind == 2 { "mesh draw" } else { "draw" }, gates.len());
+                            let name = format!("{} {}", if kind == 2 || kind == 4 { "mesh draw" } else { "draw" }, gates.len());
                             self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize, words as usize));
                         }
                         Some(g)
@@ -4124,8 +4137,11 @@ impl Metal {
                 e.endEncoding();
                 return Err("rectangle output expansion requires a non-indexed draw".into());
             }
+            let Some(cull) = d.pipeline.cull else {
+                continue;
+            };
             e.setRenderPipelineState(&d.pipeline.pso);
-            e.setCullMode(d.pipeline.cull);
+            e.setCullMode(cull);
             let r = &d.pipeline.raster;
             e.setFrontFacingWinding(if r.front_ccw {
                 MTLWinding::CounterClockwise
@@ -4743,7 +4759,7 @@ mod render_target_tests {
         let pipeline = RenderPipeline {
             pso: metal.dev.newRenderPipelineStateWithDescriptor_error(&pipeline_desc).unwrap(),
             depth: None,
-            cull: MTLCullMode::None,
+            cull: Some(MTLCullMode::None),
             raster: Raster::default(),
             stencil: false,
             targetless: false,

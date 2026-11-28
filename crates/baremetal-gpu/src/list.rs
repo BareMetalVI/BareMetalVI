@@ -102,14 +102,18 @@ struct List {
     /// all zero, so every inline check fails.
     put: [u64; 5],
     reserved: [u32; 64],
-    /// State the inline code keeps for building packets; unused by us.
+    /// State the inline code keeps for building packets; unused by us. At 0x140 four bytes of
+    /// flags (shader memory dirty, wave32 pipeline, last draw indexed, predication used), then
+    /// the root packet headers of each root parameter for graphics (0x144) and compute (0x344),
+    /// then a copy of the bound pipeline's 32-byte packet (0x544), whose second word (0x548)
+    /// says whether it uses the hardware GS or HS stage: what the title's state flush
+    /// (title+0x32786) writes and tests.
+    cpu_state: [u8; 4],
     graphics_root_headers: [u32; 128],
     compute_root_headers: [u32; 128],
     pipeline_shadow: [u32; 8],
-    /// Newer titles' lists are larger: the title's state flush
-    /// (title+0x32786) copies a pipeline's 32 bytes to +0x544..+0x564 and
-    /// tests +0x548, so its layout runs past 0x560. Its size is unknown;
-    /// this keeps our fields clear of whatever the title writes there.
+    /// Room past the console's fields, which end at 0x564 in the kit we read; kept so that a
+    /// later layout's additions do not reach our fields.
     newer: [u32; 256],
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
@@ -138,7 +142,7 @@ pub(crate) fn native<'a>(this: This) -> &'a std::sync::Mutex<crate::native::glue
     // SAFETY: the title passes one of our lists.
     unsafe { &(*this.cast::<List>()).native }
 }
-const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+const _: () = assert!(offset_of!(List, pipeline_shadow) == 0x544);
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
@@ -424,6 +428,7 @@ fn new_list_as(
         kind,
         put: [0; 5],
         reserved: [0; 64],
+        cpu_state: [0; 4],
         graphics_root_headers: [0; 128],
         compute_root_headers: [0; 128],
         pipeline_shadow: [0; 8],
@@ -2021,11 +2026,25 @@ extern "system" fn native_mesh_x(this: This, x: u32, flags: u64, indirect: u64, 
     // The console payload ABI is not a D3D amplification shader. Never discard a payload
     // silently or reinterpret unknown flags as ordinary group counts.
     if payload != 0 || flags != 0 {
+        crate::kit::note("DispatchMeshX refused:", || format!("flags {flags:#x} payload {payload:#x} indirect {}", indirect != 0));
         crate::native::glue::warn_once("mesh dispatch flags or an external payload not represented on Metal");
         crate::native::glue::refuse_mesh(crate::native::title::MeshRefusal::NoPipeline, indirect != 0);
         return;
     }
-    crate::native::glue::dispatch_mesh(this, [x, 1, 1], (indirect != 0).then_some(indirect));
+    // What a non-zero `indirect` means with flags 0 is open: the console kit calls it an
+    // amplification launch's destination (#45). Until then it is read as three counts.
+    if indirect != 0 && crate::kit::on() {
+        // What the record holds now (the GPU may write it later): parent group and payload words.
+        let mut b = [0u8; 16];
+        if crate::native::safe_read(indirect as *const u8, &mut b) {
+            let w = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+            if w(1) != 0 || w(2) != 0 || w(3) != 0 {
+                crate::kit::note("indirect DispatchMeshX record words after x:", || format!("{:#x} {:#x} {:#x}", w(1), w(2), w(3)));
+            }
+        }
+    }
+    let groups = if indirect == 0 { [x, 1, 1] } else { [0; 3] };
+    crate::native::glue::dispatch_mesh(this, groups, (indirect != 0).then_some(indirect));
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -2059,6 +2078,10 @@ extern "system" fn execute_indirect(
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(?words, "an indirect dispatch of type 105 runs its counts as group counts"));
+    }
+    if crate::signature::command(stride, args).is_none() {
+        let types: Vec<u32> = args.iter().map(|a| a[0]).collect();
+        crate::kit::note("indirect signature not run:", || format!("stride {stride} argument types {types:?}"));
     }
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
@@ -2398,6 +2421,20 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table::new(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table::new(list_table(true));
+
+#[cfg(test)]
+mod layout_tests {
+    /// The offsets the console's inline code uses (the kit's command-list class).
+    #[test]
+    fn the_inline_state_sits_where_the_console_keeps_it() {
+        use std::mem::offset_of;
+        assert_eq!(offset_of!(super::List, cpu_state), 0x140);
+        assert_eq!(offset_of!(super::List, graphics_root_headers), 0x144);
+        assert_eq!(offset_of!(super::List, compute_root_headers), 0x344);
+        assert_eq!(offset_of!(super::List, pipeline_shadow), 0x544);
+        assert_eq!(offset_of!(super::List, newer), 0x564);
+    }
+}
 
 #[cfg(test)]
 mod tests {
