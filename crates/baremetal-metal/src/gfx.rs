@@ -6811,7 +6811,7 @@ impl IndirectTally {
         e.window[3] = e.window[3].max(x);
         self.runs += 1;
         let every = if self.filter.is_empty() { Self::EVERY } else { Self::EVERY_FILTERED };
-        (self.runs % every == 0).then(|| self.line())
+        self.runs.is_multiple_of(every).then(|| self.line())
     }
 
     /// Every pipeline (unfiltered), or the followed ones with their window, which starts again.

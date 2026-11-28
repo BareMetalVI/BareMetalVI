@@ -33,6 +33,10 @@ use baremetal_backend::resources::{Format, ResourceBackend, TextureDesc};
 use baremetal_metal::metal::Metal;
 
 type Texture = <Metal as ResourceBackend>::Texture;
+/// Named views of a table.
+type Views = Vec<(&'static str, Option<EntryView>)>;
+/// Named copies read back, as dwords.
+type Got = Vec<(&'static str, Vec<u32>)>;
 
 const VERIFY: &str = "5a51983c";
 const GATHER_COPY: &str = "c519f7a7";
@@ -124,7 +128,7 @@ pub(super) fn after(t: &mut MetalTitle, l: &mut MetalList, pso: &ComputePso<Meta
     // GatherCopy runs before ShadeVerify in a frame: a frame is sampled from its first of either.
     if st.last_frame != frame {
         st.last_frame = frame;
-        st.sampling = st.frames_with % every == 0 && LINES.load(Ordering::Relaxed) < MAX_LINES;
+        st.sampling = st.frames_with.is_multiple_of(every) && LINES.load(Ordering::Relaxed) < MAX_LINES;
         st.frames_with += 1;
     }
     if !st.sampling || st.snaps.len() >= 16 {
@@ -139,7 +143,7 @@ pub(super) fn after(t: &mut MetalTitle, l: &mut MetalList, pso: &ComputePso<Meta
     };
     let root = l.list.compute_args();
     let at = |slot: usize, entry: u64| t.host.entry_view(root, slot, entry);
-    let (copies, views, exposure): (Vec<(&'static str, Option<EntryView>)>, Vec<(&'static str, Option<EntryView>)>, Option<EntryView>) = if kind == "verify" {
+    let (copies, views, exposure): (Views, Views, Option<EntryView>) = if kind == "verify" {
         let counters = at(s5, 15);
         let marks = at(s5, 13);
         let shade = at(s5, 14);
@@ -199,7 +203,7 @@ pub(super) fn present(t: &mut MetalTitle) {
     st.snaps = keep;
     drop(st);
     // The GatherCopy snapshot of a frame gives ShadeVerify's state before it ran.
-    let mut before: Option<(u64, Vec<(&'static str, Vec<u32>)>)> = None;
+    let mut before: Option<(u64, Got)> = None;
     for s in done {
         let rows = s.rows.len().max(1);
         let mut raw = vec![0u8; ROW_WORDS * 4 * rows];
@@ -264,7 +268,7 @@ pub(crate) fn copy_view(list: &mut super::list::NativeList<Metal>, tex: &Rc<Text
 /// (from the view's first element), and whether the copy landed (not all the fill).
 pub(crate) fn view_words(raw: &[u8], row: usize, r: &Region) -> (Vec<u32>, bool) {
     let bytes = &raw[row * ROW_WORDS * 4..][..r.len];
-    let landed = !bytes.chunks_exact(4).all(|w| u32::from_le_bytes(w.try_into().unwrap()) == UNWRITTEN);
+    let landed = !bytes.as_chunks::<4>().0.iter().all(|w| u32::from_le_bytes(*w) == UNWRITTEN);
     let words = bytes[r.skip..]
         .chunks(4)
         .map(|w| {
