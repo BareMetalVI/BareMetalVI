@@ -32,6 +32,7 @@ pub(crate) fn pass_on() -> bool {
 pub mod addr;
 pub mod console_state;
 pub(crate) mod content_hash;
+pub mod cpu_kind;
 pub(crate) mod descriptor_trace;
 pub mod descriptors;
 pub mod freed;

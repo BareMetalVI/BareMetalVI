@@ -2090,6 +2090,59 @@ fn a_wave32_prefix_sum_whose_upper_row_s_bfm_selects_runs() {
     assert_eq!(got, want);
 }
 
+/// The irradiance cache's counter add (compute `3a3c2b3f2364d207`, #54): in a wave32 program,
+/// the first lane on alone (`s_ff1` of EXEC, `v_cmpx_eq` with its `v_mbcnt`) holds the count of
+/// the lanes on, turns every lane on (`s_or_saveexec_b32 -1`) and sums that one value over the
+/// wave (`dpp8`, `row_mirror`, `v_permlanex16_b32`), then reads lane 0. Lanes 0 to 4 are off, so
+/// the lane holding the count is not lane 0: every lane must take part in the sum as 0, and lane 0
+/// reads 27. The title adds that to counter 20, the group count of `IntegrateIrradianceSH`.
+#[test]
+fn a_wave32_sum_of_one_lanes_count_over_the_whole_wave_reads_it_at_lane_0() {
+    let words = [
+        0x7D86_0085u32, // v_cmp_le_u32 vcc_lo, 5, v0
+        0xBE8A_3C6A,    // s_and_saveexec_b32 s10, vcc_lo
+        0xD765_0008,
+        0x0201_00C1, // v_mbcnt_lo_u32_b32 v8, -1, 0
+        0x7E0E_0280, // v_mov_b32 v7, 0
+        0xBE84_037E, // s_mov_b32 s4, exec_lo
+        0xBE86_137E, // s_ff1_i32_b32 s6, exec_lo
+        0xBE85_037E, // s_mov_b32 s5, exec_lo
+        0x7D24_1006, // v_cmpx_eq_i32 s6, v8
+        skip_execz(19),
+        0xBE84_0F04, // s_bcnt1_i32_b32 s4, s4
+        0x7E0E_0204, // v_mov_b32 v7, s4
+        0xBE86_3DC1, // s_or_saveexec_b32 s6, -1
+        0xD501_0001,
+        0x001A_0E80, // v_cndmask_b32_e64 v1, 0, v7, s6
+        0x4A02_02E9,
+        0xDE54_C101, // v_add_nc_u32_dpp v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+        0x4A02_02E9,
+        0x9360_1201, // v_add_nc_u32_dpp v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+        0x4A02_02E9,
+        0x0009_2401, // v_add_nc_u32_dpp v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+        0x4A02_02FA,
+        0xFF09_4001, // v_add_nc_u32_dpp v1, v1, v1 row_mirror bound_ctrl:1
+        0xD778_0002,
+        0x0201_0101, // v_permlanex16_b32 v2, v1, 0, 0
+        0x4A02_0302, // v_add_nc_u32 v1, v2, v1
+        0xD760_0007,
+        0x0201_0101, // v_readlane_b32 s7, v1, 0
+        0xBEFE_0306, // s_mov_b32 exec_lo, s6
+        0xBEFE_0305, // s_mov_b32 exec_lo, s5
+        0x7E04_0207, // v_mov_b32 v2, s7
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run32(&words, 0);
+    if got.is_empty() {
+        return;
+    }
+    let want: Vec<u32> = (0..32).map(|i| if i < 5 { CANARY } else { 27 }).collect();
+    assert_eq!(got, want);
+}
+
 /// The wave64 form of the title's prefix sums: an inclusive sum in each row of 16 lanes, then the
 /// upper row of each half (`s_bitreplicate_b64_b32 exec, 0xff00ff00`) adds lane 15 of its half
 /// through `v_permlanex16_b32`, then the upper half (`s_bfm_b64 exec, 32, 32`) adds lane 31. Lane
