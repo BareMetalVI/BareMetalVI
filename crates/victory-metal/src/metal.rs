@@ -497,7 +497,6 @@ impl Metal {
         self.archive.get_or_init(|| crate::archive::Archive::open(&self.dev)).as_ref()
     }
 
-    /// At most `n` passes of a submission in one command buffer (0: no limit).
     /// Pass timing on, whatever `VICTORY_PASS_TIMING` says (`pass_timing.rs`); off if the GPU
     /// cannot sample timestamps at stage boundaries.
     #[cfg(test)]
@@ -506,6 +505,7 @@ impl Metal {
         self
     }
 
+    /// At most `n` passes of a submission in one command buffer (0: no limit).
     pub fn with_passes_per_buffer(mut self, n: usize) -> Metal {
         self.passes_per_buffer = n;
         self

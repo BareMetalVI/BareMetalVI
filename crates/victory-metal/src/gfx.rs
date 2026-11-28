@@ -2676,14 +2676,14 @@ fn cap_label_str(mut s: String) -> String {
 }
 
 impl Metal {
-    /// The capped label for an encoder, kept for the command buffer's description.
-    /// The command buffer's description keeps the whole label when `VICTORY_TRACE_COMMITS` logs it
-    /// (a capped one hid the end of a 17-dispatch pass, #79).
     /// A pipeline's name (`name_pipeline`), or its address.
     fn pipe_name(&self, k: usize) -> String {
         self.pipe_names.borrow().get(&k).cloned().unwrap_or_else(|| format!("{k:#x}"))
     }
 
+    /// The capped label for an encoder, kept for the command buffer's description.
+    /// The command buffer's description keeps the whole label when `VICTORY_TRACE_COMMITS` logs it
+    /// (a capped one hid the end of a 17-dispatch pass, #79).
     fn cap_label(&self, s: String) -> Retained<objc2_foundation::NSString> {
         let capped = cap_label_str(s.clone());
         let n = objc2_foundation::NSString::from_str(&capped);
