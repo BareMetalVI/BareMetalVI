@@ -152,8 +152,11 @@ fn cache_hint_loop(code: &[u8]) -> Option<(usize, usize, bool, usize)> {
     Some((m.ptr_reg, m.limit_reg, m.inclusive, m.loop_len))
 }
 
-/// Instructions emulated so far (`clzero`), for the thread dump.
+/// Instructions emulated so far (`clzero`, SSE4a), for the thread dump.
 pub static EMULATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Unpatched `clwb` / `clflushopt` instructions or loops skipped via `SIGILL`.
+pub static CACHE_HINTS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Runs an SSE4a `insertq` or `extrq` (AMD, not in Rosetta; register forms
 /// only, as the instructions have no others) at the start of `code` on the
@@ -325,6 +328,7 @@ unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
         }
         if let Some((p, limit, inclusive, len)) = cache_hint_loop(code) {
             // Write-backs do nothing here: the loop ends where it would have.
+            CACHE_HINTS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (start, limit) = (word(slot(p)), word(slot(limit)));
             let mut end = start.wrapping_add(64);
             if inclusive && limit >= end {
@@ -346,6 +350,7 @@ unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
             return;
         }
         if let Some(len) = cache_hint_len(code) {
+            CACHE_HINTS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // SAFETY: the saved rip, past the hint.
             unsafe {
                 mc.add(MC_THREAD + T_RIP * 8)

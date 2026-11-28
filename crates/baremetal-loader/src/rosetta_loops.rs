@@ -12,16 +12,26 @@
 //! writable before `NativeImage::finalize` marks executable pages `READ_EXECUTE`:
 //! - the 4- or 5-byte `clwb`/`clflushopt` at the head of a `cache_hint_loop` becomes
 //!   a multi-byte `nop`, leaving the loop's own `add`, `cmp`, and `jb`/`jbe` intact;
-//! - a 12-byte `clzero` loop becomes `jmp rel32` (+ 7-byte `nop`) to a per-site stub
-//!   mapped within ±2 GiB of the image that zeroes `[rax & !63 .. +64]` with plain
-//!   64-bit stores, runs the same `add rax, 0x40; cmp rax, <limit>; jb`, and jumps
-//!   back past the loop with all other registers and flags preserved.
+//! - the leading 7 bytes (`clzero; add rax, 0x40`) of a 12-byte `clzero` loop become
+//!   `jmp rel32; 66 90` to a per-site stub mapped within ±2 GiB of the image (leaving
+//!   `cmp rax, <limit>; jb` at `site + 7..12` intact so rotated `while` loops entering
+//!   at `cmp` still work). The stub zeroes `[rax & !63 .. +64]` with plain 64-bit stores,
+//!   runs the same `add rax, 0x40; cmp rax, <limit>; jb`, and jumps back to `site + 12`
+//!   with all other registers and flags preserved.
 //!
-//! `seh::signal` keeps its runtime handlers as a fallback (and when
+//! Assumptions: whole executable sections (`IMAGE_SCN_MEM_EXECUTE`) are scanned so leaf
+//! helpers without `.pdata` entries are covered too; no caller branches into `site + 3..7`
+//! (mid-loop `add`); and the stub pool has no `.pdata` unwind entries (`walk_frames` stops
+//! at a fault inside a stub, and the unaligned stub path temporarily pushes one scratch
+//! register). `seh::signal` keeps its runtime handlers as a fallback (and when
 //! `BAREMETAL_PATCH_ROSETTA_LOOPS=0` disables load-time patching).
 
 /// Length of `clzero; add rax, 0x40; cmp rax, <reg>; jb clzero`.
 pub const CLZERO_LOOP_LEN: usize = 12;
+
+/// Bytes overwritten at the head of a `clzero` loop (`clzero; add rax, 0x40`),
+/// leaving `cmp rax, <reg>; jb clzero` at `site + 7..12` intact.
+pub const CLZERO_PATCH_LEN: usize = 7;
 
 /// `BAREMETAL_PATCH_ROSETTA_LOOPS`: on by default; `=0` leaves the image bytes
 /// untouched so `seh::signal` handles every loop trap as before.
@@ -112,7 +122,13 @@ pub fn cache_hint_loop(code: &[u8]) -> Option<CacheHintLoop> {
     if hint != 4 && hint != 5 {
         return None;
     }
-    let rex_b = usize::from(hint == 5 && code[1] & 1 != 0);
+    // A 5-byte register-indirect hint (`mod == 0`, no SIB/disp) must carry a REX byte at `code[1]`
+    // (as opposed to a 5-byte no-REX SIB or disp8 form where `code[1] == 0x0F`).
+    let has_rex = code[1] & 0xF0 == 0x40;
+    if hint == 5 && !has_rex {
+        return None;
+    }
+    let rex_b = usize::from(has_rex && code[1] & 1 != 0);
     let modrm = code[hint - 1];
     if modrm >> 6 != 0 || matches!(modrm & 7, 4 | 5) {
         return None;
@@ -149,14 +165,14 @@ pub fn nop_bytes(len: usize) -> Option<&'static [u8]> {
     }
 }
 
-/// The 12-byte replacement for a `clzero` loop at `site`: `jmp to` (5 bytes)
-/// followed by a 7-byte `nop`.
-pub fn clzero_site_jump(site: u64, to: u64) -> Option<[u8; CLZERO_LOOP_LEN]> {
+/// The 7-byte replacement for `clzero; add rax, 0x40` at `site`: `jmp to` (5 bytes)
+/// followed by a 2-byte `nop`, leaving `cmp rax, <limit>; jb site` at `site + 7..12`.
+pub fn clzero_site_jump(site: u64, to: u64) -> Option<[u8; CLZERO_PATCH_LEN]> {
     let rel = i32::try_from(to as i64 - (site as i64 + 5)).ok()?;
     let b = rel.to_le_bytes();
     Some([
         0xE9, b[0], b[1], b[2], b[3], // jmp rel32
-        0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00, // 7-byte nop
+        0x66, 0x90, // 2-byte nop
     ])
 }
 
@@ -353,5 +369,32 @@ mod tests {
         // ±2 GiB range check on jumps.
         assert!(clzero_trampoline(0x1_4000_1000, 0x5_0000_0000, 8).is_none());
         assert!(clzero_site_jump(0x1_4000_1000, 0x5_0000_0000).is_none());
+
+        // 7-byte site patch preserves `cmp rax, r11; jb -12` at site + 7..12, and the r11
+        // trampoline encodes `cmp rax, r11` (`4C 39 D8`) in both loops.
+        let site = 0x1_4000_1000u64;
+        let at = 0x1_4000_2000u64;
+        let jmp = clzero_site_jump(site, at).expect("site jump");
+        assert_eq!(jmp.len(), CLZERO_PATCH_LEN);
+        assert_eq!((jmp[0], jmp[5], jmp[6]), (0xE9, 0x66, 0x90));
+        assert_eq!(i32::from_le_bytes([jmp[1], jmp[2], jmp[3], jmp[4]]), 0x1000 - 5);
+
+        let stub = clzero_trampoline(site, at, 11).expect("r11 trampoline");
+        assert_eq!(&stub[0..3], &[0xA8, 0x3F, 0x75]); // test al, 0x3f; jnz .unaligned
+        // Aligned loop ends with `add rax, 0x40; cmp rax, r11; jb` then `jmp site + 12`.
+        assert!(
+            stub.windows(7)
+                .filter(|w| *w == [0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xD8])
+                .count()
+                == 2,
+            "both aligned and unaligned loops must encode `add rax, 0x40; cmp rax, r11`"
+        );
+        let unaligned = 4 + stub[3] as usize;
+        assert_eq!(stub[unaligned], 0x51, "r11 limit uses rcx as scratch (push rcx)");
+        let tail_jmp = stub.len() - 5;
+        assert_eq!(stub[tail_jmp - 1], 0x59, "pop rcx before final jmp");
+        assert_eq!(stub[tail_jmp], 0xE9);
+        let back_rel = i32::from_le_bytes(stub[tail_jmp + 1..].try_into().unwrap());
+        assert_eq!(at as i64 + stub.len() as i64 + i64::from(back_rel), site as i64 + 12);
     }
 }
