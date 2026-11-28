@@ -333,6 +333,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_NO_LOCKSTEP",
     "BAREMETAL_NO_CONSOLE_FLOW",
     "BAREMETAL_EXPORT_INTERLEAVED",
+    "BAREMETAL_STALE_JOINS",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
