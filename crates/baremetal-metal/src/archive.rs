@@ -16,6 +16,14 @@ use std::time::{Duration, Instant};
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 
+/// Maximum size of the shared `MTLBinaryArchive` file before [`Archive::open_in`] starts a fresh
+/// one. Because `metal/` outlives translator builds (#19), every translator change whose DXIL
+/// differs adds pipelines while `MTLBinaryArchive` has no entry eviction; left unbounded, start-up
+/// loads and the 5 s background serialisations grow forever. One world run is ~30-80 MiB, so 512
+/// MiB holds several distinct translator iterations before resetting (converted Metal libraries in
+/// `metal/` stay warm across a reset).
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
 pub(crate) struct Archive {
     archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
     list: Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>,
@@ -45,8 +53,26 @@ impl Archive {
     }
 
     fn open_in(dev: &Dev, dir: &std::path::Path) -> Option<Arc<Archive>> {
+        Self::open_in_capped(dev, dir, MAX_ARCHIVE_BYTES)
+    }
+
+    fn open_in_capped(dev: &Dev, dir: &std::path::Path, max_bytes: u64) -> Option<Arc<Archive>> {
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
         let path = dir.join(format!("pipelines-{}.metalarchive", &gpu[..8]));
+        let load_existing = match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > max_bytes => {
+                eprintln!(
+                    "metal: pipeline archive {} ({} MiB) exceeds {} MiB cap; starting a fresh archive",
+                    path.display(),
+                    meta.len() >> 20,
+                    max_bytes >> 20,
+                );
+                let _ = std::fs::remove_file(&path);
+                false
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        };
         let make = |load: bool| {
             let d = MTLBinaryArchiveDescriptor::new();
             if load {
@@ -54,7 +80,7 @@ impl Archive {
             }
             dev.newBinaryArchiveWithDescriptor_error(&d)
         };
-        let archive = match path.exists().then(|| make(true)) {
+        let archive = match load_existing.then(|| make(true)) {
             Some(Ok(a)) => a,
             _ => {
                 let _ = std::fs::remove_file(&path);
@@ -90,7 +116,7 @@ impl Archive {
 
     /// The pipeline of `d`: from the archive, else compiled and added.
     pub(crate) fn render(
-        &self,
+        self: &Arc<Self>,
         dev: &Dev,
         d: &MTLRenderPipelineDescriptor,
         crash_key: &str,
@@ -110,7 +136,8 @@ impl Archive {
         // No archive to look in this time: the miss is known, and the compile would read the
         // archive without holding `changing`.
         d.setBinaryArchives(None);
-        let p = compile_render(dev, d, crash_key)?;
+        let kept = self.keep_late("render", objc2_foundation::NSCopying::copy(d), |a, d| a.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok());
+        let p = compile_render(dev, d, crash_key, Some(kept))?;
         self.add("render pipeline added to the archive", || {
             self.archive.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok()
         });
@@ -119,14 +146,15 @@ impl Archive {
 
     /// As [`Self::render`], for a mesh pipeline. Without this each run compiled every mesh pipeline
     /// again on the frame that first draws with it: seconds each at the first frame of the world.
-    pub(crate) fn mesh(&self, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash_key: &str) -> Result<RenderPso, String> {
+    pub(crate) fn mesh(self: &Arc<Self>, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash_key: &str) -> Result<RenderPso, String> {
         let started = Instant::now();
         if let Some(p) = self.archived_mesh(dev, d) {
             note(started, "mesh pipeline from the archive");
             return Ok(p);
         }
         d.setBinaryArchives(None);
-        let p = compile_mesh(dev, d, crash_key)?;
+        let kept = self.keep_late("mesh", objc2_foundation::NSCopying::copy(d), |a, d| a.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok());
+        let p = compile_mesh(dev, d, crash_key, Some(kept))?;
         self.add("mesh pipeline added to the archive", || {
             self.archive.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok()
         });
@@ -146,7 +174,7 @@ impl Archive {
 
     /// As [`Self::render`], for a compute function.
     pub(crate) fn compute(
-        &self,
+        self: &Arc<Self>,
         dev: &Dev,
         d: &MTLComputePipelineDescriptor,
         crash_key: &str,
@@ -164,11 +192,33 @@ impl Archive {
         }
         drop(reading);
         d.setBinaryArchives(None);
-        let p = compile_compute(dev, d, crash_key)?;
+        let kept = self.keep_late("compute", objc2_foundation::NSCopying::copy(d), |a, d| a.addComputePipelineFunctionsWithDescriptor_error(d).is_ok());
+        let p = compile_compute(dev, d, crash_key, Some(kept))?;
         self.add("compute pipeline added to the archive", || {
             self.archive.addComputePipelineFunctionsWithDescriptor_error(d).is_ok()
         });
         Ok(p)
+    }
+
+    /// What adds the pipeline of `d` to the archive once a compile that passed `COMPILE_DEADLINE`
+    /// ends without an error: it is refused for this run, and the next run finds it here instead
+    /// of compiling it cold again and refusing it again (compute b538852f58c99307 compiles in about
+    /// 51 s cold on an M5 Pro, and in the world, beside other compiles, over 60 s; #43).
+    fn keep_late<D: objc2::Message + 'static>(
+        self: &Arc<Self>,
+        what: &'static str,
+        d: Retained<D>,
+        add: fn(&ProtocolObject<dyn MTLBinaryArchive>, &D) -> bool,
+    ) -> Kept {
+        let job = Sendable((Arc::downgrade(self), d));
+        Box::new(move || {
+            let job = job;
+            let (archive, d) = &job.0;
+            // A backend dropped since has written its archive; nothing to add to.
+            let Some(a) = archive.upgrade() else { return };
+            a.add("late pipeline added to the archive", || add(&a.archive, d));
+            eprintln!("metal: a {what} pipeline that compiled past its deadline is kept in the archive for the next run");
+        })
     }
 
     /// Writes the archive back (to a temporary name, then renamed) if pipelines were added.
@@ -199,8 +249,8 @@ impl Drop for Archive {
 /// How long a render pipeline may compile before it is refused for this run. Metal's compiler
 /// service crashes on some pipelines, and Metal retries before it reports the crash: about 30 s a
 /// pipeline on macOS 15 (0.7 s on macOS 27), on the frame. A normal compile takes well under this.
-/// shortcut: a pipeline that compiles slower than this is refused for the run, and the compile it
-/// finishes is dropped (not archived); keep it in the archive if a real one ever needs longer.
+/// A pipeline that compiles slower than this is refused for the run; when its compile ends
+/// without an error it is kept in the archive (`Archive::keep_late`), so the next run has it.
 /// It was 10 s while the frame's thread waited for it. Compiles now run side by side on the
 /// `pipeline-compile` threads, where a cold world frame's took up to 15 s each, and the frame
 /// waits for them only inside its own budget (`metal::within`).
@@ -209,26 +259,123 @@ const COMPILE_DEADLINE: Duration = Duration::from_secs(60);
 type RenderPso = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 type ComputePso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
+/// Run on the compile's own thread once a compile that passed its deadline ends without an error.
+pub(crate) type Kept = Box<dyn FnOnce() + Send>;
+
 /// Metal objects handed to the compile thread: Metal's devices, descriptors and pipeline states
 /// may be used from any thread.
 pub(crate) struct Sendable<T>(pub(crate) T);
 // SAFETY: as above; only the compile thread uses them once moved.
 unsafe impl<T> Send for Sendable<T> {}
 
+/// Tracks cumulative core-time spent waiting on out-of-process `MTLCompilerService` pipeline
+/// compiles, including compiles currently in flight across a sampling boundary, so the host CPU
+/// monitor (`baremetal_gpu::native::cpu_watch`) does not mistake our own XPC shader compiles for
+/// unrelated CPU load.
+#[derive(Default)]
+struct CompileClock {
+    in_flight: usize,
+    since: Option<Instant>,
+    elapsed_ns: u64,
+}
+
+impl CompileClock {
+    fn advance(&mut self, now: Instant) {
+        if let Some(prev) = self.since.replace(now)
+            && self.in_flight > 0
+        {
+            let dt = now.saturating_duration_since(prev).as_nanos() as u64;
+            self.elapsed_ns = self
+                .elapsed_ns
+                .saturating_add(dt.saturating_mul(self.in_flight as u64));
+        }
+    }
+
+    fn enter(&mut self, now: Instant) {
+        self.advance(now);
+        self.in_flight += 1;
+    }
+
+    fn leave(&mut self, now: Instant) {
+        self.advance(now);
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    fn total(&mut self, now: Instant) -> Duration {
+        self.advance(now);
+        Duration::from_nanos(self.elapsed_ns)
+    }
+}
+
+static COMPILE_CLOCK: std::sync::Mutex<CompileClock> = std::sync::Mutex::new(CompileClock {
+    in_flight: 0,
+    since: None,
+    elapsed_ns: 0,
+});
+
+struct CompileSpan;
+
+impl CompileSpan {
+    fn enter() -> Self {
+        COMPILE_CLOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enter(Instant::now());
+        Self
+    }
+}
+
+impl Drop for CompileSpan {
+    fn drop(&mut self) {
+        COMPILE_CLOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .leave(Instant::now());
+    }
+}
+
+/// Cumulative core-time spent in Metal XPC pipeline compiles by this process, including any
+/// compiles still in flight at the moment of the call.
+pub fn compile_cpu_time() -> Duration {
+    COMPILE_CLOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .total(Instant::now())
+}
+
 fn compile_with_deadline<P: 'static>(
     what: &str,
     crash_key: &str,
+    kept: Option<Kept>,
     compile: impl FnOnce() -> Result<P, String> + Send + 'static,
 ) -> Result<P, String> {
-    let job = move || Sendable(compile());
+    compile_within(COMPILE_DEADLINE, what, crash_key, kept, compile)
+}
+
+fn compile_within<P: 'static>(
+    deadline: Duration,
+    what: &str,
+    crash_key: &str,
+    kept: Option<Kept>,
+    compile: impl FnOnce() -> Result<P, String> + Send + 'static,
+) -> Result<P, String> {
+    let job = move || {
+        let _compiling = CompileSpan::enter();
+        Sendable(compile())
+    };
     let late_key = crash_key.to_owned();
     let started = Instant::now();
-    let made = with_deadline(COMPILE_DEADLINE, job, move |r| remember_crash(&r.0, &late_key));
+    let made = with_deadline(deadline, job, move |r| {
+        remember_crash(&r.0, &late_key);
+        if let (Ok(_), Some(kept)) = (&r.0, kept) {
+            kept();
+        }
+    });
     note(started, what);
     let Some(Sendable(r)) = made else {
         return Err(format!(
             "Metal's compiler took over {} s (refused for this run; a crash is remembered when it ends)",
-            COMPILE_DEADLINE.as_secs()
+            deadline.as_secs()
         ));
     };
     remember_crash(&r, crash_key);
@@ -237,11 +384,12 @@ fn compile_with_deadline<P: 'static>(
 
 /// Compiles the render pipeline `d` on a thread of its own, waiting at most `COMPILE_DEADLINE`.
 /// A compile that ends in a compiler crash, in time or after, is remembered under `crash_key`
-/// ([`crate::disk::remember_crash`]), so later runs refuse it at once.
-pub(crate) fn compile_render(dev: &Dev, d: &MTLRenderPipelineDescriptor, crash_key: &str) -> Result<RenderPso, String> {
+/// ([`crate::disk::remember_crash`]), so later runs refuse it at once; one that ends without an
+/// error after the deadline runs `kept`.
+pub(crate) fn compile_render(dev: &Dev, d: &MTLRenderPipelineDescriptor, crash_key: &str, kept: Option<Kept>) -> Result<RenderPso, String> {
     use objc2_foundation::NSCopying;
     let job = Sendable((dev.clone(), d.copy()));
-    compile_with_deadline("render pipeline compiled", crash_key, move || {
+    compile_with_deadline("render pipeline compiled", crash_key, kept, move || {
         let job = job;
         let (dev, d) = &job.0;
         dev.newRenderPipelineStateWithDescriptor_error(d)
@@ -250,10 +398,10 @@ pub(crate) fn compile_render(dev: &Dev, d: &MTLRenderPipelineDescriptor, crash_k
 }
 
 /// As [`compile_render`], for a mesh render pipeline descriptor.
-pub(crate) fn compile_mesh(dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash_key: &str) -> Result<RenderPso, String> {
+pub(crate) fn compile_mesh(dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash_key: &str, kept: Option<Kept>) -> Result<RenderPso, String> {
     use objc2_foundation::NSCopying;
     let job = Sendable((dev.clone(), d.copy()));
-    compile_with_deadline("mesh pipeline compiled", crash_key, move || {
+    compile_with_deadline("mesh pipeline compiled", crash_key, kept, move || {
         let job = job;
         let (dev, d) = &job.0;
         dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(d, MTLPipelineOption::None, None)
@@ -262,10 +410,10 @@ pub(crate) fn compile_mesh(dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash
 }
 
 /// As [`compile_render`], for a compute pipeline descriptor.
-pub(crate) fn compile_compute(dev: &Dev, d: &MTLComputePipelineDescriptor, crash_key: &str) -> Result<ComputePso, String> {
+pub(crate) fn compile_compute(dev: &Dev, d: &MTLComputePipelineDescriptor, crash_key: &str, kept: Option<Kept>) -> Result<ComputePso, String> {
     use objc2_foundation::NSCopying;
     let job = Sendable((dev.clone(), d.copy()));
-    compile_with_deadline("compute pipeline compiled", crash_key, move || {
+    compile_with_deadline("compute pipeline compiled", crash_key, kept, move || {
         let job = job;
         let (dev, d) = &job.0;
         dev.newComputePipelineStateWithDescriptor_options_reflection_error(d, MTLPipelineOption::None, None)
@@ -352,6 +500,47 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(2));
     }
 
+    /// A compile refused at its deadline that then ends without an error is kept (in the archive,
+    /// for the next run); one that ends in an error is not.
+    #[test]
+    fn a_compile_that_succeeds_past_its_deadline_is_kept() {
+        let slow = |r: Result<u8, String>| {
+            move || {
+                std::thread::sleep(Duration::from_millis(200));
+                r
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let keep = |tx: mpsc::Sender<&'static str>, what| -> Option<Kept> { Some(Box::new(move || tx.send(what).unwrap())) };
+        let late = compile_within(Duration::from_millis(10), "test", "late ok", keep(tx.clone(), "ok"), slow(Ok(1)));
+        assert!(late.is_err_and(|e| e.contains("took over")));
+        let failed = compile_within(Duration::from_millis(10), "test", "late error", keep(tx.clone(), "error"), slow(Err("no such function".into())));
+        assert!(failed.is_err());
+        let in_time = compile_within(Duration::from_secs(5), "test", "in time", keep(tx, "in time"), || Ok::<u8, String>(3));
+        assert_eq!(in_time, Ok(3));
+        // Only the late success; the other two senders are gone once their threads end.
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("ok"));
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+    }
+
+    #[test]
+    fn compile_clock_integrates_overlapping_and_in_flight_compiles() {
+        let t0 = Instant::now();
+        let mut clock = CompileClock::default();
+        assert_eq!(clock.total(t0), Duration::ZERO);
+
+        clock.enter(t0);
+        clock.enter(t0 + Duration::from_secs(1));
+        // Sampled while both compiles are still running: 1s * 1 + 2s * 2 = 5s.
+        assert_eq!(clock.total(t0 + Duration::from_secs(3)), Duration::from_secs(5));
+
+        clock.leave(t0 + Duration::from_secs(4));
+        clock.leave(t0 + Duration::from_secs(6));
+        // Total: (4 - 0) + (6 - 1) = 9s, and idle time afterwards adds nothing.
+        assert_eq!(clock.total(t0 + Duration::from_secs(6)), Duration::from_secs(9));
+        assert_eq!(clock.total(t0 + Duration::from_secs(10)), Duration::from_secs(9));
+    }
+
     #[test]
     fn recognizes_reported_metal_compiler_failures() {
         assert!(is_compiler_crash("Compiler encountered an internal error"));
@@ -404,6 +593,65 @@ mod tests {
         drop(first);
         let second = Archive::open_in(&dev, dir.path()).unwrap();
         assert!(second.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some());
+    }
+
+    /// What `keep_late` gives a compile refused at its deadline puts the pipeline in the archive's
+    /// file: a later run finds it without compiling.
+    #[test]
+    fn a_pipeline_kept_late_is_in_the_archive_for_the_next_run() {
+        let Some(m) = crate::metal::Metal::new().ok() else { return };
+        let Some(msc) = m.msc().ok() else { return };
+        let (_, lib) = msc.convert(include_bytes!("../tests/affine.dxil"), None).unwrap();
+        let descriptor = || {
+            let l = crate::metal::load_library(&m.dev, &lib).unwrap();
+            let f = l.newFunctionWithName(&l.functionNames().iter().next().unwrap()).unwrap();
+            let d = MTLComputePipelineDescriptor::new();
+            d.setComputeFunction(Some(&f));
+            d
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let first = Archive::open_in(&m.dev, dir.path()).unwrap();
+        let kept = first.keep_late("compute", descriptor(), |a, d| a.addComputePipelineFunctionsWithDescriptor_error(d).is_ok());
+        kept();
+        first.save();
+        drop(first);
+        let second = Archive::open_in(&m.dev, dir.path()).unwrap();
+        let d = descriptor();
+        d.setBinaryArchives(Some(&second.list));
+        m.dev
+            .newComputePipelineStateWithDescriptor_options_reflection_error(&d, MTLPipelineOption::FailOnBinaryArchiveMiss, None)
+            .expect("the pipeline kept late is in the reopened archive");
+    }
+
+    #[test]
+    fn an_archive_over_the_size_cap_starts_fresh() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let first = Archive::open_in_capped(&dev, dir.path(), u64::MAX).unwrap();
+        first.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        first.save();
+        let path = first.path.clone();
+        drop(first);
+
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size > 1);
+
+        // At the cap (`len <= max_bytes`), the cached pipeline stays.
+        let kept = Archive::open_in_capped(&dev, dir.path(), size).unwrap();
+        assert!(kept.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some());
+        drop(kept);
+
+        // Past the cap (`len > max_bytes`), `open_in` removes the file and opens an empty archive
+        // that still compiles, stores and saves new pipelines cleanly.
+        let reset = Archive::open_in_capped(&dev, dir.path(), size - 1).unwrap();
+        assert!(!path.exists());
+        assert!(reset.archived_mesh(&dev, &mesh_descriptor(&dev)).is_none());
+        reset.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        reset.save();
+        drop(reset);
+
+        let reopened = Archive::open_in_capped(&dev, dir.path(), u64::MAX).unwrap();
+        assert!(reopened.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some());
     }
 
     #[test]

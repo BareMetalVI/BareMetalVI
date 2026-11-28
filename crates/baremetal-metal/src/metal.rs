@@ -60,6 +60,11 @@ pub struct Metal {
     /// The kernel that gates `ExecuteIndirect` records by a count (`gfx.rs`), made at first use.
     pub(crate) gate:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+    /// The kernel that gates a render pass's records at once (`Metal::encode_gates`).
+    pub(crate) gates:
+        std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+    /// Gate dispatches encoded so far ([`Self::gate_dispatches`]).
+    pub(crate) gate_dispatches: std::cell::Cell<u64>,
     /// `BAREMETAL_TRACE_GATE=1`: the gates of dispatch records also keep, in this shared buffer, the
     /// largest record each let run and each stopped (`gfx.rs`, `GATE`), logged once a second.
     #[allow(clippy::type_complexity)]
@@ -174,6 +179,12 @@ impl Metal {
     /// Whether residency sets are in use (macOS 15 and later, unless switched off).
     pub fn residency_sets(&self) -> bool {
         self.residency_sets
+    }
+
+    /// How many dispatches have gated `ExecuteIndirect` records so far: one for each record of a
+    /// compute pass, one for all the records of a render pass.
+    pub fn gate_dispatches(&self) -> u64 {
+        self.gate_dispatches.get()
     }
 
     pub fn residency_counts(&self) -> ResidencyCounts {
@@ -518,6 +529,8 @@ impl Metal {
             trace_enc: Default::default(),
             trace_args: Default::default(),
             gate: Default::default(),
+            gates: Default::default(),
+            gate_dispatches: Default::default(),
             gate_stats,
             cb_pipes: Default::default(),
             fill_notes: Default::default(),
@@ -699,7 +712,7 @@ impl Compiler {
         d.setComputeFunction(Some(&f));
         match &self.archive {
             Some(a) => a.compute(&self.dev, &d, &crash_key),
-            None => crate::archive::compile_compute(&self.dev, &d, &crash_key),
+            None => crate::archive::compile_compute(&self.dev, &d, &crash_key, None),
         }
     }
 }

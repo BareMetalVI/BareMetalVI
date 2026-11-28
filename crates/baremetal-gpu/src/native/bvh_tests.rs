@@ -262,12 +262,12 @@ fn the_bvh_builders_pipelines_are_made_past_the_frames_budget_or_held_back_toget
     with_title(|t| {
         // The frame's budget spent, under the title's lock (every test reads it under it).
         glue::spend_frame_budget();
-        assert!(matches!(glue::test_compute_pipe(t, ordinary, false), Pipe::Refused), "an ordinary pipeline is put off");
+        assert!(matches!(glue::test_compute_pipe(t, ordinary, false), Pipe::Refused(_)), "an ordinary pipeline is put off");
         assert!(matches!(glue::test_compute_pipe(t, groups, false), Pipe::Compute(_)), "made at once: {:?}", t.shaders);
         assert!(matches!(glue::test_compute_pipe(t, threads, true), Pipe::Compute(_)), "by thread counts too: {:?}", t.shaders);
         assert!(!glue::test_builder_held(false));
         // One that is not made holds every dispatch of the builder back.
-        assert!(matches!(glue::test_compute_pipe(t, broken, false), Pipe::Refused));
+        assert!(matches!(glue::test_compute_pipe(t, broken, false), Pipe::Refused(_)));
         assert!(glue::test_builder_held(true), "held back once one is not made");
         glue::test_whole_frame_budget();
     });

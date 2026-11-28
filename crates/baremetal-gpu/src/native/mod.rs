@@ -32,12 +32,16 @@ pub(crate) fn pass_on() -> bool {
 pub mod addr;
 pub mod console_state;
 pub(crate) mod content_hash;
+pub mod cpu_kind;
+pub mod cpu_watch;
 pub(crate) mod descriptor_trace;
 pub mod descriptors;
 pub mod freed;
 mod entries;
 #[cfg(target_os = "macos")]
 pub(crate) mod glue;
+#[cfg(target_os = "macos")]
+pub(crate) mod rec_trace;
 pub mod host;
 #[cfg(target_os = "macos")]
 pub(crate) mod ic_trace;
@@ -57,8 +61,8 @@ pub type Host = host::NativeHost<baremetal_metal::metal::Metal>;
 
 #[cfg(target_os = "macos")]
 pub use glue::{
-    create_layer, frame_stats, frames_presented, last_frame, pool_observer, pools, set_event_hook, set_layer,
-    shader_stats,
+    create_layer, frame_stats, frames_presented, last_frame, pool_observer, pools, prepare_compute, set_event_hook,
+    set_layer, shader_stats,
 };
 
 /// Reads `out.len()` bytes at `at` from this process, false if they cannot be read (unmapped
