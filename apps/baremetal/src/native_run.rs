@@ -422,6 +422,8 @@ pub fn run(
     let launch = Launch(image, dlls);
     let go = move || {
         let launch = launch;
+        // Shaders first, the window showing how far: the title's timers start with it.
+        crate::warm::before_title();
         // SAFETY: imports are bound and the images finalized; from here on we
         // run title code.
         unsafe { native::run_entry_with(launch.0, &launch.1) }
