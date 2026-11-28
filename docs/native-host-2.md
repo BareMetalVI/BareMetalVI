@@ -461,29 +461,31 @@ The paired-form tests of the same shapes are unchanged (they now share the bodie
 |---|---|---|---|
 | If-conversion, synchronized loops and communicating waves off | 3,072 | 165 | 6 |
 | Default | 3,080 | 155 | 8 |
+| Default, with the `ds_append` change | 3,081 | 155 | 7 |
 | `VICTORY_PAIRED_WAVES=1` | 3,085 | 150 | 8 |
 
 The timeouts are at 120 s. Two shaders (`216c04a7`, `eac03f28`) are a timeout in one sweep and a refusal in another: with `--timeout 900`, both refuse for a lane-mask join after about 108 s, so this is timing.
 
 * With the forms off, 19 programs are refused with that message. By instruction count: 4 have 7,000 to 8,500, 6 have 2,600 to 3,700, 9 have under 900. Only those 4 are in the size range of the issue's 16 large programs (4,000 to 29,000 instructions), which came from other runs; this corpus does not hold all 16.
 * With the forms on:
-  * 8 translate: `00fc302d`, `08b62ac5`, `46130467`, `67a13ba4`, `ab95b63f`, `e265a835`, `e2a55bc9`, `facae4e1`. Two of the four largest are among them.
+  * 8 translate (9 with the `ds_append` change, below): `00fc302d`, `08b62ac5`, `46130467`, `67a13ba4`, `ab95b63f`, `e265a835`, `e2a55bc9`, `facae4e1`. Two of the four largest are among them.
   * 4 reach "a title barrier not proved exactly once on every group path" (`607fa9c7`, `7675b795`, `898d9c1a`, `95d5d072`). These are cyclic title barriers, as in the round 3 report. The paired form refuses them too ("an s_barrier the console waves of a lockstep group may reach unevenly").
   * 5 move to refusals that belong to other open issues:
     * "a register joining a lane mask and data, read as data": `eee76bf6`, `22bac47e`;
     * descriptor fields read as numbers: `cea489b7`, `fa229615`, `7a9921fa`.
 
     The paired form translates all 5. Two of them are the other two of the four largest.
-  * 2 kept the message, at a divergent `ds_append`: `3eb987c4`, `785aac59`. With the schedule taking it (below), `3eb987c4` translates and `785aac59` moves on to "a register joining a lane mask and data, read as data" (#12). The paired form refuses it at the append.
-* Default against paired: 5 more translated and no changed outputs.
+  * 2 kept the message, at a divergent `ds_append`: `3eb987c4`, `785aac59`. With the schedule taking it (below), `3eb987c4` translates, and `785aac59` is now tried by the schedule and refused there at 0x0 with "a register joining a lane mask and data, read as data". The paired form refuses it at the append.
+* Default against paired (before the `ds_append` change): 5 more translated and no changed outputs. The paired form also translates `3eb987c4`.
 * Neither switch makes a shader that translated with the forms off refuse or change its output.
 
 **Why if-conversion was not tried.** `VICTORY_TRACE_CONSOLE_FLOW` now also says why (`predicate::ineligible`, `console if-conversion: not tried: <why>`). The reason is the first rule that fails: group size, a waterfall, the keep-lanes retry going first, an indirect branch, or the first instruction outside the proof and its offset.
 
-**A divergent `ds_append` in the schedule.** Both programs above first go to the keep-lanes retry, which keeps the refusal. In the communicating schedule they stopped at a `ds_append` that some console waves skip. The schedule now takes `ds_append` and `ds_consume` (`predicate.rs`). The 64-lane form (`wide_append`) already takes a guard: the ballot counts only guarded lanes, the console wave's first guarded lane does the atomic once, and lanes outside it keep their register. It also meets both halves at exchanges, so it cannot run inside a guarded block (the generic LDS path there refused it as "a synchronized loop exchange inside an instruction guard"). It runs outside one, with the guard being wave reach and EXEC. Its order against the other LDS accesses is the LDS phase fences' (`lds_phase_barriers` fences before it as an atomic, and the next access fences itself). Its exchanges add barriers but never remove one.
+**A divergent `ds_append` in the schedule.** Both programs above first go to the keep-lanes retry, which keeps the refusal. In the communicating schedule they stopped at a `ds_append` that some console waves skip. The schedule now takes `ds_append` and `ds_consume` (`predicate.rs`), also inside a loop (`785aac59` has its append in one, `3eb987c4` has no loop). The 64-lane form (`wide_append`) already takes a guard: the ballot counts only guarded lanes, the console wave's first guarded lane does the atomic once, and lanes outside it keep their register. It also meets both halves at exchanges, so it cannot run inside a guarded block (the generic LDS path there refused it as "a synchronized loop exchange inside an instruction guard"). It runs outside one, with the guard being wave reach and EXEC. Its order against the other LDS accesses is the LDS phase fences' (`lds_phase_barriers` fences before it as an atomic, and the next access fences itself). Its exchanges add barriers but never remove one.
 
 * Values on Metal: `a_ds_append_some_console_waves_skip_counts_each_wave_once_on_the_default_path`. Append and consume, wave 0 skipping, wave 1 with lanes only in its upper half and later waves whole, in groups of 112 (a last wave of 48 lanes), 128, 256, 512 and 1,024 threads. Each wave gets one old value in all its lanes, and the waves' counts step the counter from its start without a gap, in whatever order they added. Lanes outside keep their value. It runs at 1 to 4,096 groups, about 5 ms a dispatch. Without the change the default path refuses it.
-* Corpus: one more translated (`3eb987c4`), no regression and no changed output. `785aac59` has a new reason (above). `216c04a7` and `eac03f28` swap timeout and refusal again (timing, above). No shader in the corpus is refused with this issue's message on the default path now.
+* In a loop: `a_ds_append_in_a_loop_of_different_trips_per_wave_counts_each_pass_once_on_the_default_path`. Each console wave loops as many times as its index (wave 0 not at all), by EXEC, and appends with its whole wave each pass. Each pass's old value marks one bit, `1 << (old / 64)`. In groups of 128, 256 and 384 threads, wave w holds w bits, no two waves share one, and together they are every pass. Lanes of one wave that loop different numbers of times are not tested. Limited to programs without a loop, the default path refuses it with this issue's message.
+* Corpus: one more translated (`3eb987c4`), no regression and no changed output. `785aac59` has a new reason (above). Limited to programs without a loop, `785aac59` goes back to this issue's message, so its append is in a loop. `216c04a7` and `eac03f28` swap timeout and refusal again (timing, above). No shader in the corpus is refused with this issue's message on the default path now.
 
 **In game** (three headless runs on `dev` code, Series X).
 
@@ -495,6 +497,6 @@ The timeouts are at 120 s. Two shaders (`216c04a7`, `eac03f28`) are a timeout in
 * The title stops presenting within about 20 frames of the first world frame in every run. That includes the run whose presses ended before the world loaded, so the presses are not the cause.
 * A pass trace from the first world present (`VICTORY_TRACE_PASSES=<dir>,0,24`) recorded 26 submissions, all draws and clears, before presents stopped.
 
-A fourth run with the `ds_append` change (Enter every 3 s up to 300 s, 360 s) bound the same 5 programs, refused `785aac59` for the lane-mask join (#12) rather than this message, refused nothing with this message, and had no GPU errors. `3eb987c4` is not used in that stretch of the game.
+A fourth run with the `ds_append` change (Enter every 3 s up to 300 s, 360 s) bound the same 5 programs, refused `785aac59` for the lane-mask join rather than this message, refused nothing with this message, and had no GPU errors. `3eb987c4` is not used in that stretch of the game.
 
 Not established: whether those programs run on any later dispatch, and whether the light targets become non-zero. That waits for a world that keeps presenting.

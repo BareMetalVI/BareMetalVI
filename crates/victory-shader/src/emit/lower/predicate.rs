@@ -527,5 +527,16 @@ mod tests {
         gws[4] = 0xD874_0000; // ds_gws_barrier
         let why_gws = why(&gws, 128, 512).unwrap();
         assert!(why_gws.starts_with("ds_gws_barrier at 0x"), "{why_gws}");
+        // Also inside a loop (values: `victory-gpu` `split_wave_tests`).
+        let looped = [
+            0xBEFC_0380, // s_mov_b32 m0, 0
+            0xBE94_0382, // s_mov_b32 s20, 2
+            0xD8F8_0000,
+            0x0100_0000, // loop: ds_append v1
+            0x8094_8114, // s_sub_u32 s20, s20, 1
+            0xBF07_8014, // s_cmp_lg_u32 s20, 0
+            0xBF85_FFFB, // s_cbranch_scc1 loop
+        ];
+        assert_eq!(why(&looped, 128, 512), None);
     }
 }

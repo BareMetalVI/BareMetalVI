@@ -2914,6 +2914,69 @@ fn a_ds_append_some_console_waves_skip_counts_each_wave_once_on_the_default_path
     }
 }
 
+/// The counter at LDS 0 cleared, then a loop each console wave runs as many times as its index
+/// (wave 0 not at all): each pass, every lane of the wave appends, and ORs `1 << (old / 64)` into
+/// `v9`, which every thread stores after the loop.
+fn append_in_a_loop_of_one_trip_per_wave_index() -> Vec<u32> {
+    let mut w = vec![
+        V_LSHLREV_V1_2_V0,
+        0x2C0E_0086, // v_lshrrev_b32 v7, 6, v0: the wave's index, its trips
+        0x7E10_0280, // v_mov_b32 v8, 0: the pass
+        0x7E12_0280, // v_mov_b32 v9, 0
+        0x7E16_0281, // v_mov_b32 v11, 1
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0xD834_0000,
+        0x0000_0404, // ds_write_b32 v4, v4
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec
+        0x7D88_1107, // loop: v_cmp_gt_u32 vcc, v7, v8
+        0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+        skip_execz(8),
+        0xD8F8_0000,
+        0x0200_0000, // ds_append v2
+        S_WAITCNT_LGKM,
+        0x2C14_0486, // v_lshrrev_b32 v10, 6, v2
+        0x3414_170A, // v_lshlrev_b32 v10, v10, v11
+        0x3812_1509, // v_or_b32 v9, v9, v10
+        0x4A10_1081, // v_add_nc_u32 v8, 1, v8
+        0xBF82_FFF5, // s_branch loop
+        0xBEFE_040A, // done: s_mov_b64 exec, s[10:11]
+        0x7E04_0309, // v_mov_b32 v2, v9
+    ];
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    w
+}
+
+#[test]
+fn a_ds_append_in_a_loop_of_different_trips_per_wave_counts_each_pass_once_on_the_default_path() {
+    let w = append_in_a_loop_of_one_trip_per_wave_index();
+    for threads in [128u32, 256, 384] {
+        for groups in [1u32, 64, 1024, 4096] {
+            let Some((took, got)) = run_default_with(&w, LDS_512, threads, groups) else { return };
+            eprintln!("{groups:5} groups of {threads}: {took:?}");
+            if groups != 1 {
+                continue;
+            }
+            // Each pass of each wave found its own multiple of 64: wave w holds w bits, no two
+            // waves share one, and together they are every pass of the group.
+            let waves = threads as usize / 64;
+            let mut all = 0u32;
+            for wave in 0..waves {
+                let lanes = &got[wave * 64..wave * 64 + 64];
+                assert!(lanes.iter().all(|&x| x == lanes[0]), "wave {wave}: {lanes:x?}");
+                assert_eq!(lanes[0].count_ones() as usize, wave, "wave {wave}'s passes: {got:x?}");
+                assert_eq!(all & lanes[0], 0, "wave {wave} shares a pass: {got:x?}");
+                all |= lanes[0];
+            }
+            let passes = waves * (waves - 1) / 2;
+            assert_eq!(all, (1u32 << passes) - 1, "{threads}: {got:x?}");
+        }
+    }
+}
+
 /// A dispatch of thread counts divides each dimension by the group the DXIL declares, which the
 /// paired form makes `[lanes / 2, 1, 1]`: a two-row console group is refused in that form, a
 /// one-row group of the same program is not.
