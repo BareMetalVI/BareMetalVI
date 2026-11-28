@@ -2722,7 +2722,8 @@ The console compiler computes sizes from descriptor bits instead of querying the
 are rebuilt from the host view (`Lower::descriptor_data`). Other dwords have no host value and
 were refused as "a descriptor's address or format read as data". That text is now followed by a
 colon and the dword: "a buffer's base address (dword 0)", "a buffer's dword 1 (address high
-bits, stride, swizzle)", "a buffer's dword 3 (format and type)", "an image's base address (dword
+bits, stride, swizzle)", "a buffer's dword 3 (format and type)" (now served, see
+docs/native-host-2.md, issue #1), "an image's base address (dword
 0)", "an image's dwords 5 to 7" or "a dword outside the descriptor". Nothing is lowered: the
 native Metal host serves view addresses (see "View addresses on the native host") but no formats, and would have to first.
 `pipeline::pieces_tests::the_host_refuses_a_descriptor_dword_read_as_data_naming_it`
@@ -2753,6 +2754,13 @@ run's actual peak Metal memory.
 
 Tests: `baremetal_metal::metal::tests::recommended_working_set_is_nonzero_on_real_hardware` (the
 real device on whatever Mac runs the test suite; on this M2 Pro it reported 12,124 MiB).
+
+### Each submission drains its own autorelease pool
+
+The title's threads have no autorelease pool, so the command buffer and encoders Metal
+autoreleases in `submit_passes` lived until the thread exited: about 1.8 KB per submission in a
+40,000-submission soak (M1 Max, no game). `SubmitPool` (`gfx.rs`) now drains them on every return;
+the soak stays flat. At most a small part of #8. Test: `a_submission_drains_what_metal_autoreleases`.
 
 ## Reverb and convolution DSP (`chad.dll`), a CPU fallback (`BAREMETAL_GUESS_DSP=1`)
 
