@@ -1607,6 +1607,25 @@ console has no refused submissions. Tests:
 `vertex_tests::a_submitted_piece_leaves_its_value_writes_to_the_gpu` and
 `owed_tests::fills_attached_after_a_piece_commit_are_paid_by_the_completion`.
 
+#### A split submission still pays its fence signals
+
+Issue #10 asked to confirm that a refused submission still commits and signals. On the default path (one command buffer a submission) it does:
+
+- A pass `submit_passes` cannot encode is dropped.
+- The command buffer still commits, and its fence signals and order event are encoded after the passes that ran. Test: `tests/render.rs` `a_refused_pass_keeps_its_fence_signal_and_the_passes_after_it`.
+- Title fences are safe in any case. `ID3D12CommandQueue::Signal` goes alone in a submission with no passes, and `Title::pump` keeps it for retry on any error.
+- Empty draws, and draws with no render targets, are skipped, not refused. The host drops a draw with no colour or depth target unless its pipeline can run without attachments, and the backend drops a draw with zero counts (`empty_draw`).
+
+Two holes were left on the split path (`VICTORY_PASSES_PER_BUFFER`; off by default, and `run-native.sh` does not set it):
+
+- **The next piece cannot start.** If `next_piece` gets no command buffer, the passes from there on are lost. Their fills were paid after the last committed piece, but the fence signals and the queue's order event were not: those are encoded only by the last piece, which never existed. Every later command buffer of the queue then waits for the order value until `recover_lost` pays it 30 s later, and a fence's waiters wait until the title's watchdog. Now they are attached to the last committed piece's `Owed` with the fills, and paid from its completion handler after them (`Owed::attach_refund`, `pay_refund`): fills first, a release fence, then the events raised, never lowered. That is the console's order. Fills and events share one lock, so a payer never raises an event before the fills attached with it are written.
+- **No piece event.** The piece event was made after the queue's order value was raised. If it could not be made, the submission returned as never committed with that value lost (the same 30 s wait). It is now made before anything else, so the failure touches no queue or fence state.
+
+`Fence::encode_signal` failing on the committed path is retry-safe as it was: only a rewound or repeated fence needs a new event, its epoch is pushed only once the event exists, and the title queues its lone Signal again. Host policy, like the recoveries above: the console has no refused submissions. Tests (`victory-metal` `owed_tests`; both fail without the change):
+
+- `a_piece_that_cannot_start_still_raises_the_fence_and_order_event`
+- `a_split_submission_without_its_piece_event_leaves_the_queue_order_untouched`
+
 #### A pass refused mid-encoding ends its encoder
 
 `submit_passes` refuses a pass it cannot encode and still encodes the passes after it. A refusal after the pass's encoder was opened (a counted record whose gate fails, an indexed indirect draw without an index buffer) now ends that encoder first; it used to leave it open, and Metal aborted the process (`A command encoder is already encoding to this command buffer`) when the next pass opened its own.
