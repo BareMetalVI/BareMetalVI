@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds VIctory for Windows (gnullvm) on macOS and runs its tests under Wine.
+# Builds baremetal for Windows (gnullvm) on macOS and runs its tests under Wine.
 # Usage: tools/macos/test-wine.sh [cargo test arguments]
 # WINE names the wine binary. Cargo splits the runner on spaces, so the
 # runner is a wrapper script in a temporary folder without spaces.
@@ -16,7 +16,7 @@ TARGET=x86_64-pc-windows-gnullvm
 mkdir -p target/macos
 # A wrapper rather than a symlink: some Wine builds find their loader next
 # to the path they were started from.
-LINK="$(mktemp -d /tmp/victory-wine.XXXXXX)/wine"
+LINK="$(mktemp -d /tmp/baremetal-wine.XXXXXX)/wine"
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$WINE" > "$LINK"
 chmod +x "$LINK"
 export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix}"
@@ -27,6 +27,6 @@ export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d${WINEDLLOVERRIDES:+;$WINE
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUNNER="$LINK"
 cargo build --quiet --manifest-path tests/fixtures/hle-probe/Cargo.toml \
     --target-dir target/fixtures --target "$TARGET"
-VICTORY_HLE_PROBE="Z:$(printf '%s' "$ROOT" | tr / '\\')\\target\\fixtures\\$TARGET\\debug\\hle_probe.dll"
-export VICTORY_HLE_PROBE
+BAREMETAL_HLE_PROBE="Z:$(printf '%s' "$ROOT" | tr / '\\')\\target\\fixtures\\$TARGET\\debug\\hle_probe.dll"
+export BAREMETAL_HLE_PROBE
 cargo test --target "$TARGET" "$@"

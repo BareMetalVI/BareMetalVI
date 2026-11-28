@@ -39,7 +39,7 @@ would misleadingly suggest that just two unresolved containers remain.
 
 A 7/7, B 9/9, C 2/2 and H 1/1 remain unchanged. Of the original 38-container set,
 31 now translate and seven remain refused. The rebuilt native
-`victory translate --list --jobs 4` command independently reports those same
+`baremetal translate --list --jobs 4` command independently reports those same
 31 successes and seven refusals over the 38-container directory, using a fresh
 cache outside the repository.
 
@@ -211,22 +211,22 @@ the known failure filtered out, the remaining 459 shader tests and all five
 sweep-example tests passed; three shader tests remain ignored.
 
 All five GPU fixtures are in
-`crates/victory-shader/tests/fixtures/communicating_gpu.rs`, sharing only synthetic
+`crates/baremetal-shader/tests/fixtures/communicating_gpu.rs`, sharing only synthetic
 words with `communicating_cases.rs`. Their native root bindings and LDS allocation
 are checked by a lowering test; the fixture file is separately syntax/type-checked
 against a harness stub. **No GPU fixture was executed here.**
 
 Append this test-only include to
-`crates/victory-gpu/src/native/split_wave_tests.rs` on the coordinator's checkout:
+`crates/baremetal-gpu/src/native/split_wave_tests.rs` on the coordinator's checkout:
 
 ```rust
-include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../victory-shader/tests/fixtures/communicating_gpu.rs"));
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-shader/tests/fixtures/communicating_gpu.rs"));
 ```
 
 Run on the native arm64 host, not under Rosetta:
 
 ```bash
-CARGO_TARGET_DIR=target cargo test -j4 --offline --release -p victory-gpu communicating_multi_wave -- --nocapture
+CARGO_TARGET_DIR=target cargo test -j4 --offline --release -p baremetal-gpu communicating_multi_wave -- --nocapture
 ```
 
 This checks partial-EXEC producers/consumers across title barriers; one elected
@@ -239,8 +239,8 @@ check the descriptor-form `buffer_atomic_*` operations.
 Keep the round 1 and round 2 includes and rerun their fixtures as well:
 
 ```bash
-CARGO_TARGET_DIR=target cargo test -j4 --offline --release -p victory-gpu predicated_multi_wave -- --nocapture
-CARGO_TARGET_DIR=target cargo test -j4 --offline --release -p victory-gpu synchronized_multi_wave -- --nocapture
+CARGO_TARGET_DIR=target cargo test -j4 --offline --release -p baremetal-gpu predicated_multi_wave -- --nocapture
+CARGO_TARGET_DIR=target cargo test -j4 --offline --release -p baremetal-gpu synchronized_multi_wave -- --nocapture
 ```
 
 `SKIPPED: Metal/MSC unavailable` is not a GPU value pass. Pipeline creation for
@@ -256,19 +256,19 @@ this clone are at `CARGO_HOME="$PWD/../xcl-tools/cargo"`; set
 `setpriority: Operation not permitted` but executes the command).
 
 ```bash
-cargo build -j4 --offline --release --target x86_64-apple-darwin -p victory
-cargo test -j4 --offline --release --target x86_64-apple-darwin -p victory-shader
-cargo test -j4 --offline --release --target x86_64-apple-darwin -p victory-shader -- \
+cargo build -j4 --offline --release --target x86_64-apple-darwin -p baremetal
+cargo test -j4 --offline --release --target x86_64-apple-darwin -p baremetal-shader
+cargo test -j4 --offline --release --target x86_64-apple-darwin -p baremetal-shader -- \
   --skip emit::wave32_tests::a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves
 git diff --check
 
-VICTORY_CACHE_DIR=/tmp/native-shader-r3-native-cache \
-  target/x86_64-apple-darwin/release/victory translate --list --jobs 4 \
-  ../victory-test/crosslane-containers
+BAREMETAL_CACHE_DIR=/tmp/native-shader-r3-native-cache \
+  target/x86_64-apple-darwin/release/baremetal translate --list --jobs 4 \
+  ../baremetal-test/crosslane-containers
 
 cargo run -j4 --offline --release --target x86_64-apple-darwin \
-  -p victory-shader --example sweep -- \
-  "$HOME/.cache/victory/cache/native-shaders/containers" -j 4 \
+  -p baremetal-shader --example sweep -- \
+  "$HOME/.cache/baremetal/cache/native-shaders/containers" -j 4 \
   --list /tmp/native-shader-loop-files.txt > /tmp/native-shader-r3-final.tsv
 ```
 
@@ -278,7 +278,7 @@ are `/tmp/native-shader-r3-final.tsv`. Compare status and fingerprint by filenam
 not the timing column. Local logs and inspection aggregates use the
 `/tmp/native-shader-r3-` prefix and stay outside the repository.
 
-The existing off-by-default `VICTORY_TRACE_CONSOLE_FLOW` now also reports title
+The existing off-by-default `BAREMETAL_TRACE_CONSOLE_FLOW` now also reports title
 barrier counts, prologue/scheduled LDS sites, and prologue/per-traversal barrier
-counts. `VICTORY_NO_CONSOLE_FLOW=1` still disables the fallback. No new diagnostic
+counts. `BAREMETAL_NO_CONSOLE_FLOW=1` still disables the fallback. No new diagnostic
 switch or undocumented console scheduling assumption is introduced.
