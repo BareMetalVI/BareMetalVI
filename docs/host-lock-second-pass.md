@@ -93,12 +93,17 @@ and GPU ownership reject results invalidated during the unlocked interval.
 `sync_probe` times the unlocked work; `probe_reads` counts reads and `probe_stale`
 counts rejected results. The hot and blank working sets are capped at 1,024
 snapshots each per submission, with the existing separate 2 ms budgets, minimum
-32 visits, whole-read budgets, and round-robin continuation. Unvisited keys remain
-tracked by the background scanner; tracking is not discarded to impose the work
-bound. Large sets can take additional submissions to visit. Whole reads, hashing,
-and staging detile already ran outside `TITLE` and continue to do so. Final Metal
-uploads and host bookkeeping still hold it. CPU tests compare probe policy, reject
-release/replacement/upload/GPU-write races, and check bounded work and fairness.
+32 visits, whole-read budgets, and round-robin continuation. With
+`BAREMETAL_PROBE_PER_FRAME=1`, `Title::probe_jobs` shares one `2 * PROBE_BUDGET`
+budget across all submissions of a presented frame (`Title::round_probe_budget`,
+fed back from `read_probes` through `Title::apply_probes`) and caps post-budget
+snapshots at `MIN_SYNC_HOT` (32), matching the locked reference path (#111).
+Unvisited keys remain tracked by the background scanner; tracking is not discarded
+to impose the work bound. Large sets can take additional submissions to visit. Whole
+reads, hashing, and staging detile already ran outside `TITLE` and continue to do so.
+Final Metal uploads and host bookkeeping still hold it. CPU tests compare probe
+policy, reject release/replacement/upload/GPU-write races, and check bounded work,
+per-frame budget sharing, and fairness.
 
 Before unlocking, `TitleGuard` publishes whether held work, outstanding fence
 signals, or copy-back work remain. Timer ticks with none of these obligations skip
@@ -174,3 +179,7 @@ comparison. No Metal-dependent test or game was run. Changes remain uncommitted.
 ## Following the title's pages only where they changed
 
 `BAREMETAL_FOLLOW_CHANGED=0` makes following the title's pages under heap buffer views (`NativeHost::follow_title_pages`) walk every followed view again, as before. On by default it walks only the views over title ranges whose mappings changed since the last look, from the pool table's change log (`PoolTable::changed_since`, the last 16,384 changes); every view when the log does not reach back that far. A world heap follows ~800,000 views and the look ran ~5 times a frame (the pool table changes thousands of times a second while the world streams): ~65 ms a frame under the lock, ~25 ms with this.
+
+## Per-frame probe budget on the off-lock path (#111, #23)
+
+When texture probes moved outside `TITLE` (`BAREMETAL_SYNC_PROBES_OFFLOCK`, on unless `0`), `BAREMETAL_PROBE_PER_FRAME=1` stayed wired only to the locked fallback (`Title::sync_jobs_within`). `BAREMETAL_PROBE_PER_FRAME` is now a `textures::switch` flag (`=1` on, `=0` or unset off) shared by `sync_jobs_within` and `probe_jobs` (`Title::round_probe_budget`, `Title::record_probe_time`). `ProbeJobs` carries the frame number and remaining per-round budget, capping each round's snapshot under `TITLE` at `MIN_SYNC_HOT` (32) once the frame's `2 * PROBE_BUDGET` is spent; `read_probes` enforces `jobs.budget` and returns per-round elapsed durations; `apply_probes` records the frame's probe time and reports `SyncCost` when `BAREMETAL_TRACE_TEXTURE_SYNC=1`. Measured on an M5 Pro, 48 GB (Series S, headless settled world frames with `BAREMETAL_TEXTURE_SCAN_MBPS=300`, 28 November): median `sync_probe` drops from 87.7 to 12.4 ms/frame (`probe_reads` 30,617 to 2,667), `hold_sync` under `TITLE` drops from 32.0 to 15.8 ms/frame, and settled frame wall time drops from 249.4 ms (4.01 fps) to 210.0 ms (4.76 fps). Test: `offlock_probe_tests::offlock_probe_per_frame_shares_one_budget_per_frame_and_caps_exhausted_rounds`.
