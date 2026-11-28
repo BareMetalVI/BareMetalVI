@@ -5,8 +5,8 @@
 //! Apple's own. Each texture the host samples is detiled into a linear staging buffer and uploaded,
 //! mip by mip and slice by slice, when the memory's content changed since the last time (a hash of
 //! the memory, taken when work is submitted). Render targets and depth targets are the GPU's: they
-//! start empty and are not read from memory. With `BAREMETAL_TEXTURE_BACK=1`, textures compute writes
-//! are retiled back into title memory ([`Back`]).
+//! start empty and are not read from memory. With `BAREMETAL_TEXTURE_BACK=1`, the ocean maps
+//! compute writes are retiled back into title memory ([`Back`]).
 //!
 //! shortcut: the detile runs on the CPU (`Layout::detile`, the code the D3D12 host uses too) and
 //! a thread hashes the memory of every sampled texture round after round (see `Watch`); a compute detile that reads the
@@ -723,6 +723,51 @@ fn read_checked(out: &mut [u8], mut read: impl FnMut(&mut [u8])) -> bool {
 /// logged once and left alone.
 const BACK_LIMIT: usize = 4 << 20;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum BackMode {
+    #[default]
+    Off,
+    Water,
+    All,
+}
+
+impl BackMode {
+    pub(super) fn from_env() -> Self {
+        match std::env::var("BAREMETAL_TEXTURE_BACK").as_deref() {
+            Ok("1" | "water") => Self::Water,
+            Ok("all") => Self::All,
+            _ => Self::Off,
+        }
+    }
+
+    fn includes(self, info: &TextureInfo) -> bool {
+        if info.flags & UNORDERED_ACCESS == 0 || info.render_target() {
+            return false;
+        }
+        match self {
+            Self::Off => false,
+            Self::All => true,
+            Self::Water => {
+                // The shapes found by the CPU read watch in the Windows fix (victory-fork #999).
+                info.dimension == Dimension::Tex2d
+                    && info.depth_or_layers == 1
+                    && matches!(
+                        (info.width, info.height, info.format),
+                        (256, 256, 41 | 16) | (64, 64, 16) | (128, 128, 36)
+                    )
+            }
+        }
+    }
+}
+
+/// The texture and the specific title mapping named when the work went to the GPU.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BackTarget {
+    key: usize,
+    serial: u64,
+    mapped_at: u64,
+}
+
 /// Textures compute work wrote, to be copied back into title memory once it completes
 /// (`BAREMETAL_TEXTURE_BACK=1`). Host textures are the GPU's own, so without this the title's CPU
 /// reads what was there before (VIctory-macOS issue #46: boats sink).
@@ -733,7 +778,8 @@ pub(super) struct Back<B: PresentBackend + super::host::DescriptorBackend> {
     /// A fence of ours per title queue, and the last value queued on it.
     fences: HashMap<usize, (Rc<B::Fence>, u64)>,
     /// Submissions not yet copied back: reached when the fence has the value.
-    pending: Vec<(Rc<B::Fence>, u64, Vec<usize>)>,
+    pending: Vec<(Rc<B::Fence>, u64, Vec<BackTarget>)>,
+    mode: BackMode,
     /// Textures already logged.
     logged: std::collections::HashSet<usize>,
 }
@@ -743,12 +789,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Default for Back<B> {
         Back {
             fences: HashMap::new(),
             pending: Vec::new(),
+            mode: BackMode::Off,
             logged: Default::default(),
         }
     }
 }
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
+    pub(super) fn set_mode(&mut self, host: &NativeHost<B>, mode: BackMode) {
+        self.mode = mode;
+        host.collect_written(mode != BackMode::Off);
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn has_pending(&self) -> bool { !self.pending.is_empty() }
 
@@ -779,12 +831,31 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
 
     /// That work went to the GPU: if it wrote textures, they are copied back once `signal` is
     /// reached.
-    pub(super) fn submitted(&mut self, host: &NativeHost<B>, signal: Option<(Rc<B::Fence>, u64)>) {
+    pub(super) fn submitted(
+        &mut self, host: &NativeHost<B>, textures: &HashMap<usize, Tracked<B>>,
+        signal: Option<(Rc<B::Fence>, u64)>,
+    ) {
         let written = host.take_written();
-        if let Some((fence, value)) = signal
-            && !written.is_empty()
-        {
-            self.pending.push((fence, value, written));
+        let Some((fence, value)) = signal else { return };
+        let pools = host.memory();
+        let targets: Vec<_> = written.into_iter().filter_map(|key| {
+            let t = textures.get(&key)?;
+            let info = &t.info;
+            if !self.mode.includes(info) {
+                return None;
+            }
+            if info.size > BACK_LIMIT {
+                if self.logged.insert(key) {
+                    tracing::info!(texture = key, layout = ?info.layout.desc, "a GPU-written texture is too large to copy back");
+                }
+                return None;
+            }
+            pools.with_linear_mapping(info.memory as u64, info.size as u64, |_, _, mapped_at| {
+                BackTarget { key, serial: t.serial, mapped_at }
+            })
+        }).collect();
+        if !targets.is_empty() {
+            self.pending.push((fence, value, targets));
         }
     }
 }
@@ -1453,9 +1524,9 @@ fn is_placed_key(key: usize) -> bool {
 }
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
-    /// Turns copying GPU-written textures back into title memory on or off.
+    /// Turns the broad texture readback diagnostic on or off.
     pub fn set_texture_back(&mut self, on: bool) {
-        self.host.collect_written(on);
+        self.back.set_mode(&self.host, if on { BackMode::All } else { BackMode::Off });
     }
 
     /// Copies back what completed submissions wrote.
@@ -1475,35 +1546,37 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         done.sort_unstable();
         done.dedup();
         let start = std::time::Instant::now();
-        for key in done {
-            self.write_back(key);
+        for target in done {
+            self.write_back(target);
         }
         self.stats.copy_back_time += start.elapsed();
     }
 
-    /// Retiles the host texture of `key` into its title memory.
-    fn write_back(&mut self, key: usize) {
+    /// Retiles a completed GPU write into the title mapping that was named at submission.
+    fn write_back(&mut self, target: BackTarget) {
+        let key = target.key;
         let pools = self.host.memory();
-        // Not a texture (a buffer view), or released since: nothing to copy.
-        let Some(t) = self.textures.get_mut(&key) else { return };
-        let info = &t.info;
-        // Render and depth targets are left out: nothing says the title reads one.
-        if info.flags & UNORDERED_ACCESS == 0 || info.render_target() {
+        let Some(t) = self.textures.get_mut(&key).filter(|t| t.serial == target.serial) else {
             return;
-        }
+        };
+        let info = &t.info;
+        let address = info.memory as u64;
+        let placed_pool = self.placed.get(&address).filter(|&&(k, _)| k == key).map(|&(_, pool)| pool);
+        let current = |pool, mapped_at| {
+            mapped_at == target.mapped_at && placed_pool.is_none_or(|id| id == pool)
+        };
         let described = (info.format, info.width, info.height, info.depth_or_layers, info.size);
-        if info.size > BACK_LIMIT {
-            if self.back.logged.insert(key) {
-                tracing::info!(texture = key, ?described, layout = ?info.layout.desc, "a GPU-written texture is too large to copy back");
-            }
+        if pools.with_linear_mapping(address, info.size as u64, |pool, _, version| {
+            current(pool.id, version)
+        }) != Some(true) {
             return;
         }
         self.stats.copy_back_checks += 1;
         let mut tiled = vec![0u8; info.size];
-        let _ = read_into(Some(&pools), info.memory as usize, &mut tiled, t.partial);
-        // The title wrote the memory since the host texture was filled from it: its bytes stay,
-        // and the next submission uploads them.
-        if t.last != Some(crate::native::content_hash::hash(&tiled)) {
+        // Preserve title writes and refuse a partial snapshot (which would fill holes with zero).
+        if read_into(Some(&pools), info.memory as usize, &mut tiled, t.partial)
+            || t.last != Some(crate::native::content_hash::hash(&tiled))
+        {
             return;
         }
         if let Err(error) = download(&self.host.backend, &t.texture, info, &mut tiled) {
@@ -1516,25 +1589,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if t.last == Some(hash) {
             return;
         }
-        // Through the pool's own mapping; `None` when the title unmapped the memory meanwhile.
-        let Ok((_buffer, at)) = self.host.resolve(info.memory as u64, info.size as u64) else { return };
-        // The title may have unmapped the range and remapped it into another pool since the view
-        // was placed: copying back would then write over whatever holds it now, one way a freed
-        // block's link ends up with a garbage offset (#339).
-        let address = info.memory as u64;
-        if let Some(&(_, pool)) = self.placed.get(&address).filter(|&&(k, _)| k == key) {
-            let mapped = self.host.memory().resolve(address, info.size as u64).map(|(p, _)| p.id);
-            if Some(pool) != mapped {
-                if self.back.logged.insert(key) {
-                    tracing::warn!(
-                        texture = key,
-                        ?described,
-                        "a GPU-written texture's title memory is not the pool its view was placed in any more: not copied back (#339)"
-                    );
-                }
-                return;
-            }
-        }
         // With BAREMETAL_TRACE_FREED=1, a copy-back into a range the title's allocator freed is
         // logged and skipped (#339): writing over a freed block corrupts whatever holds it now.
         if crate::native::freed::overlaps(address, info.size as u64) {
@@ -1544,8 +1598,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             return;
         }
-        // SAFETY: `resolve` gives `size` mapped, writable bytes of the pool; the buffer is kept.
-        unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at.cast_mut(), tiled.len()) };
+        let written = pools.with_linear_mapping(address, info.size as u64, |pool, at, version| {
+            if !current(pool.id, version) {
+                return false;
+            }
+            // SAFETY: the pool table holds the destination mapping stable for this copy.
+            unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at.cast_mut(), tiled.len()) };
+            true
+        });
+        if written != Some(true) {
+            return;
+        }
         // What the host texture holds, so the scanner's sighting of this write uploads nothing.
         t.last = Some(hash);
         self.stats.copied_back += 1;
@@ -4085,6 +4148,48 @@ mod tests {
         assert_eq!(seen(&w)[&1], crate::native::content_hash::hash(&bytes));
         bytes[0] = 7;
         assert_eq!(dirty_this_round(&w), [1].into(), "a write into it after that is");
+    }
+
+    #[test]
+    fn water_readback_selects_the_four_windows_texture_kinds() {
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 1,
+            height: 1,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        }).unwrap();
+        let mut info = TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 0,
+            width: 0,
+            height: 0,
+            depth_or_layers: 1,
+            flags: UNORDERED_ACCESS,
+            layout,
+            memory: std::ptr::null(),
+            size: 4,
+        };
+        for (width, height, format) in [(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)] {
+            (info.width, info.height, info.format) = (width, height, format);
+            assert!(BackMode::Water.includes(&info));
+            assert!(!BackMode::Off.includes(&info));
+        }
+        info.flags |= RENDER_TARGET;
+        assert!(!BackMode::Water.includes(&info));
+        info.flags = UNORDERED_ACCESS;
+        info.depth_or_layers = 2;
+        assert!(!BackMode::Water.includes(&info));
+        info.depth_or_layers = 1;
+        info.format = 28;
+        assert!(!BackMode::Water.includes(&info));
+        assert!(BackMode::All.includes(&info));
     }
 
     /// Every mip, array slice and depth slice goes up and comes back where it was: 1D, 2D and 3D,
