@@ -516,6 +516,28 @@ Not swept: the host's other translations of a container (`thread_counts` dispatc
 * **Heap comparison samplers, LOD clamps and `D3D12_SAMPLER_DESC`.** `SamplerDesc` and `dynamic_sampler_descriptor` carry `compare` (`MTLSamplerDescriptor` defaults to `Never`), `lod_min`, `lod_max` (clamping `lod_max = lod_min` when `mip == 0`), and `Address::MirrorOnce` (`MirrorClampToEdge`), and `descriptors::decode` decodes 13-dword `View::Sampler` (`sampler::d3d12_fields`) alongside 27-word `View::ConsoleSampler`.
 * **Checked on the GPU and in game (28 November, M5 Pro 48 GB, #16).** `native::tests::cube_tests` runs end-to-end GFX10 -> MSC -> Metal shaders sampling all six faces of a `TextureCube` with a `D3D12_SAMPLER_DESC`, sampling a mip-1 `Texture3D` view and a mip-1 `Texture1D` view, and evaluating `image_sample_c_lz` shadow comparisons with both `ConsoleSampler` and `D3D12_SAMPLER_DESC`. `gfx::heap_usage_tests::texture_views_reinterpret_cube_and_array_dimensions_and_refuse_invalid_shapes` and `descriptor::tests::image_words_encode_uav_mip_slice_from_word_two` cover view validation and UAV mip words. In game (Series S, headless), a 70 s world-entry run (`BAREMETAL_CONSOLE_PIPELINES=0`, 1,434 frames, 1,865 first binds) had 0 refused shaders and 0 GPU errors, and fresh-profile runs (`BAREMETAL_DATA_DIR`) on both `BAREMETAL_CONSOLE_PIPELINES=1` and `BAREMETAL_CONSOLE_PIPELINES=0` draw the full Brightness calibration box and publisher logo (`vertex f272259e344bd8d9` / `pixel 87141c47c3443436`) with bit-for-bit identical 1920x1080 targets covering all four quadrants and both diagonal triangles.
 
+**A cube's descriptor read as data (29 November).** A program that loads a cube's image
+descriptor and reads dwords of it as numbers (the size fields, before it samples the cube) was
+refused as "an image dimension (cube or MSAA)": `Lower::descriptor_data` rebuilt those dwords only
+for 1D, 2D, 3D and array views. A cube (image dimension 3) is now rebuilt as the image
+instructions take it, DXIL's `TextureCube` (kind 5): its width and height from `getDimensions`, as
+a 2D view's, its depth field 0, and type 11 (`SQ_RSRC_IMG_CUBE`) in dword 3 beside the identity
+swizzle and the levels. Guess, marked in the code: a single cube's dword 4 depth field is 0 (the
+faces are not counted). MSAA images stay refused ("an image dimension (MSAA)"); none of the
+programs measured below asks for one. Measured offline on 133ee878, wave32 host, zero-copy memory:
+- the 576 tiled-lighting compute programs refused for the five reasons of issue #1 (93 of them for
+  this one): 31 more translate, 0 regressions, 62 now stop at another refusal (29 "a descriptor read
+  only as data", 25 "a buffer's dword 3", others);
+- the quick sample (`data/sweeps/quick`): 4 more compute programs translate, 0 regressions (one
+  timeout under load translates alone in 28 s, the same output), 207 outputs changed;
+- the 782 world compute programs: 0 newly translated, 0 regressions, 211 outputs changed.
+Every changed output (418) is a program with a cube instruction: `descriptor_data` builds the
+dwords of each descriptor load also read as data when the load is lowered, so a cube's dwords that
+no instruction reads (they had no value before, which was harmless) now hold the rebuilt size.
+Tests: `gfx_refusal_tests::a_cube_descriptor_read_as_data_translates` (refused without the change)
+and, on Metal, `cube_tests::a_cube_descriptor_read_as_data_gives_its_size_and_type_on_metal` (a
+4x4 cube's dword 2 is `3 << 14`, dword 3 `0xB000_0FAC`).
+
 ## A half left from a first interpolation half
 
 Guess (`emit/lower.rs`, the export of a half): a pixel program interpolates an f16 attribute (`v_interp_p1ll_f16` into a register, `v_interp_p2_f16` reading it), then writes one half of that register with `v_fma_mixlo_f16` or `v_fma_mixhi_f16`, and a compressed colour export (`exp ... compr`) sends both halves. The other half still holds part of the first half's partial f32 result, which the host never forms (it interpolates in one step), so these programs were refused as "the first half of an interpolation". That half is exported as 0: it is the low or high bits of a partial interpolation, no colour a program means, so the channel is one the target ignores or the title does not read. On the corpus of `dev` 61a3004b this translates 63 of the 85 pixel programs refused so; the other 22 carry such a register through a join, which still refuses.
