@@ -103,6 +103,11 @@ pub fn lib_exports(lib: &Path, list: bool) -> Result<()> {
     let data = std::fs::read(lib).with_context(|| format!("reading {}", lib.display()))?;
     let parsed =
         ImportLibrary::parse(&data).with_context(|| format!("parsing {}", lib.display()))?;
+    print!("{}", format_lib_exports(&parsed, list));
+    Ok(())
+}
+
+fn group_lib_exports(parsed: &ImportLibrary) -> BTreeMap<String, Vec<String>> {
     let mut by_dll: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for i in &parsed.imports {
         by_dll
@@ -110,21 +115,29 @@ pub fn lib_exports(lib: &Path, list: bool) -> Result<()> {
             .or_default()
             .push(i.export.to_string());
     }
-    println!(
+    by_dll
+}
+
+fn format_lib_exports(parsed: &ImportLibrary, list: bool) -> String {
+    use std::fmt::Write as _;
+    let by_dll = group_lib_exports(parsed);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
         "{} exports from {} DLLs ({} other members)",
         parsed.imports.len(),
         by_dll.len(),
         parsed.other_members
     );
     for (dll, names) in &by_dll {
-        println!("{dll:<60} {:>5}", names.len());
+        let _ = writeln!(out, "{dll:<60} {:>5}", names.len());
         if list {
             for n in names {
-                println!("    {n}");
+                let _ = writeln!(out, "    {n}");
             }
         }
     }
-    Ok(())
+    out
 }
 
 fn yes(b: bool) -> &'static str {
@@ -155,7 +168,9 @@ fn dll_flags(v: u16) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::dll_flags;
+    use super::{dll_flags, format_lib_exports, group_lib_exports};
+    use baremetal_pe::ImportSymbol;
+    use baremetal_pe::implib::{ImportLibrary, LibImport, LibImportKind};
     use baremetal_pe::layout::dll_flags as f;
 
     #[test]
@@ -178,6 +193,64 @@ mod tests {
                     | f::GUARD_CF
             ),
             "  (high-entropy-va, dynamic-base, force-integrity, nx, appcontainer, cfg)"
+        );
+    }
+
+    #[test]
+    fn lib_exports_groups_dlls_case_insensitively_sorts_dlls_and_keeps_symbol_order() {
+        let name = |dll: &str, sym: &str| LibImport {
+            dll: dll.into(),
+            export: ImportSymbol::Name {
+                hint: 0,
+                name: sym.into(),
+            },
+            kind: LibImportKind::Code,
+        };
+        let parsed = ImportLibrary {
+            imports: vec![
+                name("XG.DLL", "XGComputeMipMapSize"),
+                name("KERNEL32.dll", "CreateFileW"),
+                LibImport {
+                    dll: "kernel32.DLL".into(),
+                    export: ImportSymbol::Ordinal(7),
+                    kind: LibImportKind::Data,
+                },
+                name("Kernel32.dll", "CloseHandle"),
+            ],
+            other_members: 3,
+        };
+
+        let grouped = group_lib_exports(&parsed);
+        let keys: Vec<_> = grouped.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["kernel32.dll", "xg.dll"]);
+        assert_eq!(
+            grouped["kernel32.dll"],
+            ["CreateFileW", "#7", "CloseHandle"]
+        );
+        assert_eq!(grouped["xg.dll"], ["XGComputeMipMapSize"]);
+
+        let summary = format_lib_exports(&parsed, false);
+        assert_eq!(
+            summary,
+            concat!(
+                "4 exports from 2 DLLs (3 other members)\n",
+                "kernel32.dll                                                     3\n",
+                "xg.dll                                                           1\n",
+            )
+        );
+
+        let full = format_lib_exports(&parsed, true);
+        assert_eq!(
+            full,
+            concat!(
+                "4 exports from 2 DLLs (3 other members)\n",
+                "kernel32.dll                                                     3\n",
+                "    CreateFileW\n",
+                "    #7\n",
+                "    CloseHandle\n",
+                "xg.dll                                                           1\n",
+                "    XGComputeMipMapSize\n",
+            )
         );
     }
 }

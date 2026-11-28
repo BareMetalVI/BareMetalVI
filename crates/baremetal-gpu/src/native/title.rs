@@ -321,7 +321,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn new(backend: B, memory: Arc<PoolTable>) -> Self {
         let host = NativeHost::with_memory(backend, memory);
-        host.collect_written(std::env::var("BAREMETAL_TEXTURE_BACK").as_deref() == Ok("1"));
+        let mut back = super::textures::Back::default();
+        back.set_mode(&host, super::textures::BackMode::from_env());
         Title {
             host,
             pipelines: HashMap::new(),
@@ -334,7 +335,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             libraries: Default::default(),
             textures: Default::default(),
             budget: Default::default(),
-            back: Default::default(),
+            back,
             unloaded: std::collections::HashSet::new(),
             barrier_owned: std::collections::HashSet::new(),
             barrier_mapped: std::collections::HashSet::new(),
@@ -522,6 +523,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             actions,
             stats,
             back,
+            textures,
             ..
         } = self;
         let memory = host.memory();
@@ -539,11 +541,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
             let ours = back.next(host, queue);
             let signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
-            if let Err(e) = host.execute(&q, &refs, &[], &signals) {
-                stats.refused += 1;
-                tracing::warn!(error = %e, "a piece of title work was refused");
+            match host.execute(&q, &refs, &[], &signals) {
+                Ok(()) => back.submitted(host, textures, ours),
+                Err(e) => {
+                    host.take_written();
+                    stats.refused += 1;
+                    tracing::warn!(error = %e, "a piece of title work was refused");
+                }
             }
-            back.submitted(host, ours);
         };
         let mut signal = |n: usize, _: u64| {
             match actions.get(&n) {
