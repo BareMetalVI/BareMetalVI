@@ -44,6 +44,7 @@ mod host;
 #[cfg(windows)]
 mod indirect;
 pub mod kit;
+mod linked_cache;
 pub mod list;
 #[cfg(windows)]
 mod memory;
