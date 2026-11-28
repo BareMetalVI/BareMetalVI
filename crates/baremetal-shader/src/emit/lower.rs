@@ -4485,6 +4485,160 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, r, self.s.t.i32)
     }
 
+    /// The bits of the sum of the doubles whose bits are the i64s `a` and `b`, rounded to
+    /// nearest even on integers (the host has no doubles): IEEE 754 addition with denormals
+    /// kept, an exact zero difference +0, too large a sum an infinity. The smaller magnitude is
+    /// aligned with the larger one, its significand shifted right below three extra bits
+    /// (guard, round, sticky): enough for a correctly rounded sum after at most one normalizing
+    /// step where the exponents differ by two or more, and nothing is lost where they differ by
+    /// less. A NaN operand gives that NaN quieted (`a`'s if both are), infinities of opposite
+    /// signs the default NaN.
+    // Guess (docs/native-host.md, "Doubles"): RDNA2's MODE could flush f64 denormals; this keeps
+    // them, as `f64_bits_to_f32_bits` does. Which NaN an operation on two NaNs returns, and the
+    // default NaN's sign, are not documented for RDNA2: here the first source's, and positive.
+    fn add_f64_bits(&mut self, a: V, b: V) -> V {
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        self.s.flags |= flags::INT64;
+        let k = |l: &mut Self, x: i64| l.s.m.int_const(i64t, x);
+        let (zero, one, three) = (k(self, 0), k(self, 1), k(self, 3));
+        let magnitude = k(self, i64::MAX);
+        let ma = self.s.m.bin(c, Bin::And, a, magnitude);
+        let mb = self.s.m.bin(c, Bin::And, b, magnitude);
+        // x: the operand of the larger magnitude, y the other.
+        let swap = self.s.m.cmp(c, pred::IULT, ma, mb);
+        let x = self.s.m.select(c, swap, b, a);
+        let y = self.s.m.select(c, swap, a, b);
+        let ax = self.s.m.select(c, swap, mb, ma);
+        let ay = self.s.m.select(c, swap, ma, mb);
+        let (k52, frac, hidden) = (k(self, 52), k(self, (1 << 52) - 1), k(self, 1 << 52));
+        // Each significand with its hidden bit, and three bits below it; a denormal's exponent
+        // counts as 1.
+        let mut parts = [(zero, zero); 2];
+        for (n, m) in [ax, ay].into_iter().enumerate() {
+            let e = self.s.m.bin(c, Bin::LShr, m, k52);
+            let f = self.s.m.bin(c, Bin::And, m, frac);
+            let normal = self.s.m.cmp(c, pred::NE, e, zero);
+            let with = self.s.m.bin(c, Bin::Or, f, hidden);
+            let sig = self.s.m.select(c, normal, with, f);
+            let sig = self.s.m.bin(c, Bin::Shl, sig, three);
+            parts[n] = (self.s.m.select(c, normal, e, one), sig);
+        }
+        let [(ex, sx), (ey, sy)] = parts;
+        // y aligned with x: shifted right by the exponents' difference, what it shifts out kept
+        // as a sticky lowest bit (a difference past 56 leaves only that).
+        let d = self.s.m.bin(c, Bin::Sub, ex, ey);
+        let k56 = k(self, 56);
+        let far = self.s.m.cmp(c, pred::IUGT, d, k56);
+        let k63 = k(self, 63);
+        let d = self.s.m.select(c, far, k63, d);
+        let shifted = self.s.m.bin(c, Bin::LShr, sy, d);
+        let below = self.s.m.bin(c, Bin::Shl, one, d);
+        let below = self.s.m.bin(c, Bin::Sub, below, one);
+        let lost = self.s.m.bin(c, Bin::And, sy, below);
+        let sticky = self.s.m.cmp(c, pred::NE, lost, zero);
+        let sticky = self.s.m.cast(c, Cast::ZExt, sticky, i64t);
+        let sy = self.s.m.bin(c, Bin::Or, shifted, sticky);
+        // Opposite signs subtract: |x| >= |y|, so the difference is not negative.
+        let signs = self.s.m.bin(c, Bin::Xor, x, y);
+        let sub = self.s.m.cmp(c, pred::SLT, signs, zero);
+        let sum = self.s.m.bin(c, Bin::Add, sx, sy);
+        let diff = self.s.m.bin(c, Bin::Sub, sx, sy);
+        let sig = self.s.m.select(c, sub, diff, sum);
+        // A sum carried past the hidden bit: one step right, the bit shifted out sticky.
+        let k1_56 = k(self, 1 << 56);
+        let top = self.s.m.bin(c, Bin::And, sig, k1_56);
+        let carry = self.s.m.cmp(c, pred::NE, top, zero);
+        let half = self.s.m.bin(c, Bin::LShr, sig, one);
+        let low = self.s.m.bin(c, Bin::And, sig, one);
+        let half = self.s.m.bin(c, Bin::Or, half, low);
+        let sig = self.s.m.select(c, carry, half, sig);
+        let up = self.s.m.bin(c, Bin::Add, ex, one);
+        let e = self.s.m.select(c, carry, up, ex);
+        // A difference normalized left until its top bit is the hidden one (bit 55), but not
+        // below exponent 1: there it is a denormal.
+        let lz = self.leading_zeros64(sig);
+        let lz = self.s.m.cast(c, Cast::ZExt, lz, i64t);
+        let k8 = k(self, 8);
+        let sh = self.s.m.bin(c, Bin::Sub, lz, k8);
+        let room = self.s.m.bin(c, Bin::Sub, e, one);
+        let short = self.s.m.cmp(c, pred::SGT, sh, room);
+        let sh = self.s.m.select(c, short, room, sh);
+        let sig = self.s.m.bin(c, Bin::Shl, sig, sh);
+        let e = self.s.m.bin(c, Bin::Sub, e, sh);
+        // Rounded to nearest even on the three low bits.
+        let k7 = k(self, 7);
+        let rest = self.s.m.bin(c, Bin::And, sig, k7);
+        let sig = self.s.m.bin(c, Bin::LShr, sig, three);
+        let k4 = k(self, 4);
+        let above = self.s.m.cmp(c, pred::IUGT, rest, k4);
+        let tie = self.s.m.cmp(c, pred::EQ, rest, k4);
+        let odd = self.s.m.bin(c, Bin::And, sig, one);
+        let odd = self.s.m.cmp(c, pred::NE, odd, zero);
+        let tie = self.s.m.bin(c, Bin::And, tie, odd);
+        let round = self.s.m.bin(c, Bin::Or, above, tie);
+        let round = self.s.m.cast(c, Cast::ZExt, round, i64t);
+        let sig = self.s.m.bin(c, Bin::Add, sig, round);
+        // Rounded up past the significand: the next binade.
+        let k1_53 = k(self, 1 << 53);
+        let top = self.s.m.bin(c, Bin::And, sig, k1_53);
+        let over = self.s.m.cmp(c, pred::NE, top, zero);
+        let half = self.s.m.bin(c, Bin::LShr, sig, one);
+        let sig = self.s.m.select(c, over, half, sig);
+        let up = self.s.m.bin(c, Bin::Add, e, one);
+        let e = self.s.m.select(c, over, up, e);
+        // Without its hidden bit the result is a denormal (exponent field 0); past the largest
+        // exponent an infinity.
+        let hid = self.s.m.bin(c, Bin::And, sig, hidden);
+        let normal = self.s.m.cmp(c, pred::NE, hid, zero);
+        let field = self.s.m.select(c, normal, e, zero);
+        let field = self.s.m.bin(c, Bin::Shl, field, k52);
+        let f = self.s.m.bin(c, Bin::And, sig, frac);
+        let r = self.s.m.bin(c, Bin::Or, field, f);
+        let inf = k(self, 0x7FF << 52);
+        let k7ff = k(self, 0x7FF);
+        let huge = self.s.m.cmp(c, pred::SGE, e, k7ff);
+        let r = self.s.m.select(c, huge, inf, r);
+        // The sign is x's, but an exact zero difference is +0.
+        let min = k(self, i64::MIN);
+        let sign = self.s.m.bin(c, Bin::And, x, min);
+        let nothing = self.s.m.cmp(c, pred::EQ, sig, zero);
+        let cancelled = self.s.m.bin(c, Bin::And, nothing, sub);
+        let sign = self.s.m.select(c, cancelled, zero, sign);
+        let r = self.s.m.bin(c, Bin::Or, r, sign);
+        // Infinities and NaNs.
+        let x_inf = self.s.m.cmp(c, pred::EQ, ax, inf);
+        let r = self.s.m.select(c, x_inf, x, r);
+        let y_inf = self.s.m.cmp(c, pred::EQ, ay, inf);
+        let both = self.s.m.bin(c, Bin::And, x_inf, y_inf);
+        let opposite = self.s.m.bin(c, Bin::And, both, sub);
+        let default_nan = k(self, 0x7FF8 << 48);
+        let r = self.s.m.select(c, opposite, default_nan, r);
+        let quiet = k(self, 1 << 51);
+        let qa = self.s.m.bin(c, Bin::Or, a, quiet);
+        let qb = self.s.m.bin(c, Bin::Or, b, quiet);
+        let a_nan = self.s.m.cmp(c, pred::IUGT, ma, inf);
+        let b_nan = self.s.m.cmp(c, pred::IUGT, mb, inf);
+        let r = self.s.m.select(c, b_nan, qb, r);
+        self.s.m.select(c, a_nan, qa, r)
+    }
+
+    /// The leading zeros of the i64 `x`, as an i32 (64 for 0).
+    fn leading_zeros64(&mut self, x: V) -> V {
+        let c = self.cur;
+        let (lo, hi) = self.split64(x);
+        let i32t = self.s.t.i32;
+        // DXIL's first bit high counts from the top: the leading zeros, -1 for none.
+        let fh = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 33, &[hi]);
+        let fl = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 33, &[lo]);
+        let (z, k32, k64) = (self.s.m.i32(0), self.s.m.i32(32), self.s.m.i32(64));
+        let fl = self.s.m.bin(c, Bin::Add, fl, k32);
+        let lo_none = self.s.m.cmp(c, pred::EQ, lo, z);
+        let fl = self.s.m.select(c, lo_none, k64, fl);
+        let hi_any = self.s.m.cmp(c, pred::NE, hi, z);
+        self.s.m.select(c, hi_any, fh, fl)
+    }
+
     /// `f` as an f16 in the low bits, rounded as the program's MODE says at
     /// this point: toward zero where it set that for 16-bit results (the
     /// title does around its 16-bit interpolation), else to nearest even;
@@ -10963,6 +11117,25 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
                 let r = self.s.m.bin(c, Bin::Or, halves[0], hi);
                 int(self, r)
+            }
+            "v_add_f64" => {
+                // On the doubles' bits, as `v_cvt_f32_f64` (Apple GPUs run no fp64): exact where
+                // the program's MODE rounds doubles to nearest even.
+                if self.mode16 != Some(0) {
+                    return Err("a double sum rounded other than to nearest even");
+                }
+                if v.clamp || v.omod != 0 {
+                    return Err("64-bit float output modifiers");
+                }
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err("a 64-bit result");
+                };
+                let (a, b) = (self.src_f64(inst, 0)?, self.src_f64(inst, 1)?);
+                let r = self.add_f64_bits(a, b);
+                let (lo, hi) = self.split64(r);
+                self.write(inst, Reg::V(reg), lo, guard);
+                self.write(inst, Reg::V(reg + 1), hi, guard);
+                Ok(())
             }
             "v_cvt_f32_f64" => {
                 // The host has no doubles (Apple GPUs run no fp64), so the
@@ -18346,6 +18519,24 @@ mod tests {
             vec![buffer],
         )
         .map(|_| ())
+    }
+
+    #[test]
+    fn a_double_sum_lowers_on_its_bits_where_it_rounds_to_nearest_even() {
+        // v_add_f64 v[5:6], v[1:2], v[3:4]; v_cvt_f32_f64 v0, v[5:6]. Refused before as
+        // "v_add_f64 is not supported" (#12): the volumetrics' whole-wave sums of doubles.
+        const ADD: [u32; 2] = [0xD564_0005, 0x0202_0701];
+        const ADD_CLAMP: [u32; 2] = [0xD564_8005, 0x0202_0701];
+        const CVT: u32 = 0x7E00_1F05;
+        assert_eq!(refusal(lowers_valu(&[ADD[0], ADD[1], CVT])), None);
+        // After the MODE is set back to nearest even (s_round_mode 0x0) too.
+        let back = [0xBFA4_000C, 0xBFA4_0000, ADD[0], ADD[1], CVT];
+        assert_eq!(refusal(lowers_valu(&back)), None);
+        // Doubles rounded toward zero (s_round_mode 0xc), or clamped: refused, not rounded wrong.
+        let rtz = refusal(lowers_valu(&[0xBFA4_000C, ADD[0], ADD[1], CVT]));
+        assert!(rtz.as_deref().is_some_and(|w| w.contains("rounded other than to nearest even")), "{rtz:?}");
+        let clamp = refusal(lowers_valu(&[ADD_CLAMP[0], ADD_CLAMP[1], CVT]));
+        assert!(clamp.as_deref().is_some_and(|w| w.contains("64-bit float output modifiers")), "{clamp:?}");
     }
 
     #[test]
