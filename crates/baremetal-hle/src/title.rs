@@ -203,6 +203,23 @@ pub mod arm64 {
         }
     }
 
+    /// `DebugBreak()`: `EXCEPTION_BREAKPOINT` from the caller's context, as the Rosetta host raises it (a
+    /// handler that continues resumes after the call; see `debug_break_address` in the loader).
+    ///
+    /// # Safety
+    /// Called by the runtime with the `Cpu` of a lifted call.
+    pub unsafe extern "C" fn debug_break(cpu: *mut Cpu) {
+        // SAFETY: the Cpu of the call.
+        unsafe {
+            let c = &*cpu;
+            let rsp = c.r[reg::RSP];
+            let ret = (rsp as *const u64).read_unaligned();
+            let mut ctx = context_of(c, ret, rsp + 8);
+            let mut rec = ExceptionRecord::new(seh_context::EXCEPTION_BREAKPOINT, 0, ret as usize);
+            baremetal_loader::native::seh::raise_record_continuable(&raw mut ctx, &raw mut rec);
+        }
+    }
+
     /// Continues at an unwound context: its registers into the runtime's frame for the landing pad.
     unsafe fn resume_context(ctx: &Context, ret: u64) -> ! {
         let mut xmm = [[0u8; 16]; 16];

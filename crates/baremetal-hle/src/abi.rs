@@ -110,6 +110,9 @@ mod tests {
         assert_eq!(declared("src/host_posix/ucrt/math.rs", "sin"), Some("d>d"));
         assert_eq!(declared("src/host_posix/ucrt/math.rs", "ldexp"), Some("di>d"));
         assert_eq!(declared("src/host_posix/ucrt/math.rs", "sinf"), Some("f>f"));
+        // Method slots with floats by value (the GDK reference: `SetVolume(float, UINT)`).
+        assert_eq!(declared("src/host_posix/xaudio2.rs", "set_volume"), Some("ifi>w"));
+        assert_eq!(declared("src/host_posix/wasapi/spatial.rs", "object_position"), Some("ifff>w"));
     }
 
     #[test]

@@ -1163,6 +1163,7 @@ fn exceptions(name: &str) -> Option<usize> {
     Some(match name {
         "RtlCaptureContext" => raw_export(crate::title::arm64::capture_context),
         "RaiseException" => raw_export(crate::title::arm64::raise_exception),
+        "DebugBreak" => raw_export(crate::title::arm64::debug_break),
         "RtlLookupFunctionEntry" => crate::fn_addr!(unwinding::rtl_lookup_function_entry),
         "RtlVirtualUnwind" => crate::fn_addr!(unwinding::rtl_virtual_unwind),
         "RtlAddFunctionTable" => crate::fn_addr!(unwinding::rtl_add_function_table),

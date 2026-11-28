@@ -62,7 +62,8 @@ fn a_title_dll_starts_with_tls_callbacks_and_dllmain() {
     .expect("spawn");
     thread.join();
     assert_eq!(rx.recv().unwrap(), 141);
-    assert_eq!(events()[2..], [0x102, 0x202, 0x103, 0x203]);
+    // Detach runs in reverse: DllMain, then the TLS callback (the loader's `notify_threads`).
+    assert_eq!(events()[2..], [0x102, 0x202, 0x203, 0x103]);
     // ... and this thread's counter is untouched by it.
     assert_eq!(call("probe_tls_bump", &[]), 43);
 

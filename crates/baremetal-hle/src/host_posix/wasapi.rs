@@ -419,7 +419,7 @@ fn simple(vtable: &'static LazyLock<Vec<usize>>, iid: [u8; 16]) -> *mut Simple {
 }
 
 macro_rules! methods {
-    ($($f:path),* $(,)?) => { [$($f as *const () as usize),*] };
+    ($($f:path),* $(,)?) => { [$(crate::fn_addr!($f)),*] };
 }
 
 static ENUMERATOR: LazyLock<Vec<usize>> = LazyLock::new(|| {

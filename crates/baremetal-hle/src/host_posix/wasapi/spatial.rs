@@ -41,7 +41,7 @@ const MAX_DYNAMIC: u32 = 128;
 const PERIOD: usize = (MIX_RATE / 100) as usize;
 
 macro_rules! methods {
-    ($($f:path),* $(,)?) => { [$($f as *const () as usize),*] };
+    ($($f:path),* $(,)?) => { [$(crate::fn_addr!($f)),*] };
 }
 
 pub fn client() -> *mut Simple {
