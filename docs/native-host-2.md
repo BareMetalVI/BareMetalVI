@@ -565,6 +565,9 @@ grain (`48e74d16`):
 * The program also takes bit fields apart (`v_bfe_u32`, `v_and_b32 63`) from a gather of a packed
   integer texture. Our lowering reads every texture through a float-typed handle.
   `gather_tests` checks `image_gather4_lz` and `image_load` of an R16_UINT texture on Metal: both
-  return the texel's integer bits, in the console's gather order.
+  return the texel's integer bits, in the console's gather order. The trace shows the gathered
+  texture (second table, entry 9) is R16_UINT, the format the test uses. The hand-bilinear loads
+  (first table, entry 110) read a float view (DXGI 21) of a depth-stencil texture.
+* So no translation fault in this program explains the grain. The rest of #67 stays open.
 * Still open: in those tests a `buffer_store_dwordx4` to the placed output view drops its last
   dword, as in `volume_tests`' ignored load test. The tests store channel 3 again on its own.
