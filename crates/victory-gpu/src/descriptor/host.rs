@@ -2113,6 +2113,7 @@ mod tests {
                 2 << 4 | 4 << 20,
                 0,
                 0,
+                0,
             ]
         );
         // Its whole chain from level 1.
