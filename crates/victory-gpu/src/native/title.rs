@@ -324,6 +324,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
 /// 25 to 30 s after its fences stop moving (#10).
 const DEFAULT_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// How long a signal or present must have been held for `VICTORY_TRACE_HOLD` to log it.
+const TRACE_ACTION_HOLD: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// `VICTORY_HOLD_LIMIT` read as a limit: unset or not a number is the default, `0` is none.
 fn parse_hold_limit(value: Option<&str>) -> Option<std::time::Duration> {
     match value.and_then(|v| v.trim().parse::<u64>().ok()) {
@@ -640,11 +643,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         });
         stats.waited += done.waited.len() as u64;
         if env_set!("VICTORY_TRACE_HOLD") {
-            for (queue, kind) in &done.held {
+            // Value and fence waits each time; a signal or present only once it has been held a
+            // second: a present waits for a drawable most frames, and those lines would bury the
+            // rest (a headless run of 3,200 frames had 3,202 of them against 31 value waits).
+            for (queue, kind) in done.held.iter().filter(|(_, k)| !matches!(k, HoldKind::Action { .. })) {
                 let what = hold_text(kind, &read, &|t| fence_of(t, waiting));
                 tracing::info!("hold: queue {queue:#x} held on {what}");
             }
             for (queue, kind, held_for) in &done.released {
+                if matches!(kind, HoldKind::Action { .. }) && *held_for < TRACE_ACTION_HOLD {
+                    continue;
+                }
                 let what = hold_text(kind, &read, &|t| fence_of(t, waiting));
                 tracing::info!("hold: queue {queue:#x} released after {held_for:.1?} ({what})");
             }
