@@ -7,10 +7,10 @@ limits to 512 KiB.
 ## Upstream integration at b998bb65
 
 The current host uses upstream's shared texture copies, covered-placement release and byte
-budget (`VICTORY_METAL_TEXTURE_BUDGET_MB`), including its R9G9B9E5 view over an R32_UINT object
+budget (`BAREMETAL_METAL_TEXTURE_BUDGET_MB`), including its R9G9B9E5 view over an R32_UINT object
 (widened since: "Interior lighting after the merge" above).
 The earlier `aliases`/`owns_placed` owner-selection mechanism, reverse-realization takeover,
-placed overlap rule A, `VICTORY_PLACED_OVERLAP`, `VICTORY_PLACED_IDLE` and the separate
+placed overlap rule A, `BAREMETAL_PLACED_OVERLAP`, `BAREMETAL_PLACED_IDLE` and the separate
 `texture memory:` line are retired. The historical notes below describe their experiments;
 upstream's budget trace describes current retention. `forget_resource` retains heap entries
 as upstream does; `release_resource` and budget eviction clear entries at their own boundary.
@@ -23,7 +23,7 @@ one commit. Upstream's request-residency option and residency/commit traces wrap
 A shared residency gate lets shutdown wait for active commits, empty the sets exclusively, and
 prevent subsequent heap or pool changes using their obsolete membership. Its CPU regression
 checks that shutdown waits for a pending commit and rejects later changes.
-`VICTORY_TRACE_FRAME_TIME` remains, including completion and commit accounting for split command
+`BAREMETAL_TRACE_FRAME_TIME` remains, including completion and commit accounting for split command
 buffers. Unchanged-entry skips, per-resource mirror versions, fitted texture views and typed
 buffer view caches remain; upstream's lazy typed-buffer promotion decides when a view is made.
 The mirror stamp also preserves upstream's permanent null-buffer rule: unrelated pool or resource
@@ -80,7 +80,7 @@ is the corresponding real-Metal test for the coordinator, including sampler snap
 The ignored CPU `fresh_ring_mirror_benchmark` scans 100,000 fresh slots in tables of 16,
 cycling over 2,000 mapped buffer views, including cold misses. It reports the median of seven
 samples in ns/mirror and checks every resulting slot. Run it with and without
-`VICTORY_MIRROR_CACHE=0` using `cargo test -j4 --offline --release -p victory-gpu
+`BAREMETAL_MIRROR_CACHE=0` using `cargo test -j4 --offline --release -p baremetal-gpu
 fresh_ring_mirror_benchmark -- --ignored --nocapture`. It measures the host path with a mock
 Capture backend; actual Metal residency cost and the target of remirror below 50 ms/world
 frame require the coordinator's GPU/game A/B run.
@@ -94,7 +94,7 @@ Measured here, tracing off, median of seven samples (ns/mirror):
 
 The same-build switch comparison is 5.6x on arm64 and 5.1x under Rosetta; cache-off retains
 shared stamp storage and the Metal residency changes. Validation: offline release x86_64
-`victory` build and GPU/Metal test compilation, strict locked Windows-target workspace clippy,
+`baremetal` build and GPU/Metal test compilation, strict locked Windows-target workspace clippy,
 39 CPU tests (the 32 host tests also run with cache disabled), the benchmark on both targets,
 and `git diff --check` pass. GPU execution and world-frame timing remain for the coordinator.
 
@@ -108,7 +108,7 @@ Depth textures use one plane-aware `Twin` and one copy planner, `twin_copies_bef
 `register_depth`, `twin_plane` and `BlitOp::CopyDepthPlane` retain depth and stencil transfers.
 Colour reads follow an existing twin as upstream does, resource aliases share that twin,
 and creating a twin invalidates earlier colour-read mirrors. The existing upstream
-`VICTORY_DEPTH_TWINS=0` switch also applies. This is a combined path awaiting Metal execution;
+`BAREMETAL_DEPTH_TWINS=0` switch also applies. This is a combined path awaiting Metal execution;
 the CPU recording-backend regression checks shared keys, colour reads and both plane copies.
 
 Presentation uses upstream's sequence of planes and straight-alpha overlay blend, including
@@ -124,8 +124,8 @@ compiler failures. Described rectangle lists keep their replay and fourth-corner
 upstream's guessed vertex-ID rectangles use its own lowering. Mesh dispatches share one path
 and keep per-target refusals and both parents' counters. The console pipeline fallback,
 console flow, BVH-builder policy, flow/target diagnostics and earlier native title patches
-remain wired. Translation keys now include `VICTORY_NO_CONSOLE_FLOW` and
-`VICTORY_EXPORT_INTERLEAVED`; the console-flow trace changes no translation. A scalar mask
+remain wired. Translation keys now include `BAREMETAL_NO_CONSOLE_FLOW` and
+`BAREMETAL_EXPORT_INTERLEAVED`; the console-flow trace changes no translation. A scalar mask
 instruction of the wrong wave width keeps upstream's precise refusal instead of being retried
 through console flow.
 
@@ -146,7 +146,7 @@ Their full mesh and amplification reflection, output linking, consecutive output
 mesh and amplification bytes and root layouts. Upstream's `metal::within`,
 `Archive::mesh` and `compile_mesh` now own off-frame compilation, archive lookup/add, the
 60-second compile deadline and remembered compiler crashes. The separate
-`mesh_pipeline_state` timeout, `VICTORY_PIPELINE_TIMEOUT_S` and per-run archive writer are
+`mesh_pipeline_state` timeout, `BAREMETAL_PIPELINE_TIMEOUT_S` and per-run archive writer are
 retired. A timeout alone is refused for the run; upstream remembers a reported compiler crash,
 including one reported after the deadline. Existing per-run archive files are no longer read.
 
@@ -159,7 +159,7 @@ refused direct/indirect mesh dispatches and recorded texture copies.
 
 The preferred console-flow lowering remains for named lane accesses that the fast path can
 translate without preserving the other half. Upstream's checked lockstep retry follows a
-refusal, including when `VICTORY_NO_CONSOLE_FLOW=1`; a lockstep retry cannot re-enter the
+refusal, including when `BAREMETAL_NO_CONSOLE_FLOW=1`; a lockstep retry cannot re-enter the
 preferred console-flow path. Both use the same wide first-lane helper. The half-float wave
 sum uses upstream's reduction helper with no prefix. Console-flow selection uses section
 boundaries without simulating their values, keeping upstream's single-simulation invariant.
@@ -176,8 +176,8 @@ refusals now retain `MeshRefusal::OverLimit`, so dispatch counters keep the spec
 3D compute image checks (2026-11-27): `native/volume_tests.rs` assembles synthetic GFX10 programs with 4 x 4 x 4 threads in wave64 and 3 x 2 x 3 groups, checking every texel of 12 x 8 x 12 title textures in DXGI 24, 26, 42 and 10. Stores use xyz-dependent values; SRV and UAV loads and point `image_sample_lz` at texel centres read CPU-uploaded volumes into a raw buffer, independently of image stores, including mip-1 views and preservation of mip 0. Code inspection found that object TEXTURE3D views bypassed mip decoding (now shared with placed views), while image loads/stores always annotated float components even for integer storage (now selected from the existing per-view format-kind bits, with integer DXIL operations for UINT/SINT and distinct cached handles for each component type). R32_UINT sampling is included as a diagnostic value test but still uses the existing float-typed sample lowering; its result needs the coordinator's GPU run. The 3D DXIL resource kind, xyz lowering, Metal type/depth, and whole-mip backend transfers already preserve depth; no MSC texture-type override was found. FirstWSlice/WSize are not array layers: W sub-ranges remain unsupported and expose the full selected 3D mip, covered by descriptor tests rather than a misleading sub-range GPU test. The flow tracer previously allocated one slice for a whole-volume backend read, which was rejected and left a zero-filled buffer; compute snapshots also copied only one slice into a 2D texture. Late statistics and snapshots now include every level-0 depth slice, print `depth N`, use the full-volume slice pitch/copy depth, and skip volumes exceeding `1 << 22` texels. GPU execution is pending; the diagnostic zero buffer alone does not establish that the volume store failed.
 
 Historical placed texture reclamation, retired at b998bb65 (2026-11-27): `texture memory:` beside the 64-frame draw counters reports tracked placed/object/target counts and `info.size` host-byte estimates, aliases, tracked placed title-range sum/union/overlap, pending descriptions, overlap/idle releases and bytes, idle re-realizations and bytes, and `ping_pong` (these estimates exclude Metal padding and in-flight retains).
-`VICTORY_PLACED_OVERLAP=0` disables the default overlap-reuse guess: a different-start placement retires intersecting placed copies through a sorted coverage index, preserving owners and same-owner aliases; reverse displacement exempts that pair, with 4096 recent displacements retained and up to 4096 persistent exemptions (only exhaustion of the exemption budget stops overlap eviction), and forgetting a resource now nulls its retained heap views and drops mirror stamps, including the old same-address path.
-`VICTORY_PLACED_IDLE=<frames>` optionally evicts non-target placed copies after more than that many presented frames without a bound draw/dispatch table reaching them (unset: off); cached per-resource frame cells avoid rehashing unchanged records, and queued bound tables restore evicted descriptions and upload their bytes before execution, including records copied without another device view call.
+`BAREMETAL_PLACED_OVERLAP=0` disables the default overlap-reuse guess: a different-start placement retires intersecting placed copies through a sorted coverage index, preserving owners and same-owner aliases; reverse displacement exempts that pair, with 4096 recent displacements retained and up to 4096 persistent exemptions (only exhaustion of the exemption budget stops overlap eviction), and forgetting a resource now nulls its retained heap views and drops mirror stamps, including the old same-address path.
+`BAREMETAL_PLACED_IDLE=<frames>` optionally evicts non-target placed copies after more than that many presented frames without a bound draw/dispatch table reaching them (unset: off); cached per-resource frame cells avoid rehashing unchanged records, and queued bound tables restore evicted descriptions and upload their bytes before execution, including records copied without another device view call.
 
 ## Follow-ups to the integration at b998bb65
 
@@ -297,7 +297,7 @@ descriptions and real texture objects. No Metal device or shader converter is us
 this regression.
 
 Third-follow-up verification: pinned Rust 1.98.1, offline release builds with `-j4`,
-native arm64 test binary. `cargo test --offline --release -j4 -p victory-gpu` with filters
+native arm64 test binary. `cargo test --offline --release -j4 -p baremetal-gpu` with filters
 `native::host::mirror_tests` (15), `native::descriptors::tests` (17) and
 `view_address_program_translates_without_a_gpu` (1) passes all 33 tests. Asset policy and
 `git diff --check` pass. Both named Metal tests compile as part of that test binary but
@@ -346,23 +346,23 @@ mirror as null until an explicit title placement. Descriptor creation and descri
 carry distinct provenance into `placed_view`; only creation calls `texture_placed`, even
 when a copy is already resident. History detection happens only there, while eviction
 consults exemptions without mutating them. Saturation stops admitting pairs, not releases.
-`VICTORY_COVERED_CLEAR=0` preserves the previous shown-entry wait and budget-style revival.
+`BAREMETAL_COVERED_CLEAR=0` preserves the previous shown-entry wait and budget-style revival.
 CPU recording-backend tests cover repeated remirroring/copying with no recreation or new
 exemption, explicit title revival, full-set clearing, in-flight/recorded-list protection,
 GPU-written/UAV protection, and the switch-off path.
 
 Verification uses the local pinned Rust 1.98.1 binaries and cached dependencies, offline
-with at most four jobs. The release `victory` build and x86_64 GPU test `--no-run` pass.
+with at most four jobs. The release `baremetal` build and x86_64 GPU test `--no-run` pass.
 Native arm64 CPU checks pass: 22 mirror/lifecycle tests, the bounded-history/full-set
 clearing test, and heap-query translation (24 tests); the switch-off and environment
-checks also pass with `VICTORY_COVERED_CLEAR=0`. The x86_64 shader suite reports 425 passed,
+checks also pass with `BAREMETAL_COVERED_CLEAR=0`. The x86_64 shader suite reports 425 passed,
 3 ignored and the existing `a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves`
 failure, with the same `(6, true)` versus `(0, false)` assertion recorded for the parent
 in `/tmp/native-merge-followup/parent-wave32.log`. Asset policy passes. No Metal or game
 run was attempted in this sandbox. Logs and local corpus analysis are under
-`/tmp/victory-regressions-a7cac6c2`, outside the repository.
+`/tmp/baremetal-regressions-a7cac6c2`, outside the repository.
 
-The CPU-only `victory translate --list --jobs 4` runs before and after use identical native
+The CPU-only `baremetal translate --list --jobs 4` runs before and after use identical native
 options and the same 19,104 container hashes. View-address-field refusals fall from **42 to 1**
 (6 buffer-address and 35 image-size queries restored); total refusals fall from **95 to 54**.
 There are **zero new refusals** and no changed outcomes or reasons outside those 41 restored
@@ -375,18 +375,18 @@ already did. The retained original unmasked fixture was checked word-for-word ag
 What the merge had to reconcile with this branch:
 
 - **Covered copies.** Upstream's round-robin sweep (`COVERED_CHECKS` a sync, `Title::covered_queue`)
-  drives both this branch's clearing rule (`VICTORY_COVERED_CLEAR`, default on) and upstream's
+  drives both this branch's clearing rule (`BAREMETAL_COVERED_CLEAR`, default on) and upstream's
   wait (`=0`). A queued copy's displacing key is looked up when it is checked. A copy is
   cleared up to one sweep late. The trim of stale heap entries was taken out again upstream.
 - **`ExecuteIndirect`.** One command an execution (`NativeList::indirect_records`), also for
   mesh executions: `dispatch_mesh_from` takes all the records, finds the pipeline once, and
-  counts every record as its own dispatch. During a `VICTORY_TRACE_FLOW_SNAP` capture, draws
+  counts every record as its own dispatch. During a `BAREMETAL_TRACE_FLOW_SNAP` capture, draws
   and compute dispatches are recorded a record at a time, so a snapshot stays beside its record.
 - **Minimum LOD clamps.** Every writer of the view-stride table goes through
   `NativeHost::write_stride_words`: the general mirror, the quick mirror (clamp 0: no texture
   view takes it) and the replay of a cached mirror, whose snapshot now keeps the clamp word
   (a replayed view left the entry's old clamp: `mirror_tests::cached_views_match_*` failed).
-- **The title lock.** `VICTORY_TRACE_TITLE_LOCK` wraps `with_title_kind`; `keep_to_budget` and
+- **The title lock.** `BAREMETAL_TRACE_TITLE_LOCK` wraps `with_title_kind`; `keep_to_budget` and
   `give_up_covered` are timed in `Title::begin_sync`. With unlocked probes (the default) its
   `probes` figure is 0.
 - **Stop.** Upstream's longer wait first, then this branch's emptying of the residency sets.
@@ -396,7 +396,7 @@ What the merge had to reconcile with this branch:
 - **Views one pool run holds (#513).** Upstream follows them as it follows wraps. Here the
   general mirror does the same (not for a span, which `refresh_spans` follows), and the quick
   mirror of plain buffer views, which used to drop the entry from `title_views`, records the
-  signature kept with the pool mapping it resolved. `VICTORY_FOLLOW_POOL_VIEWS=0` is the state
+  signature kept with the pool mapping it resolved. `BAREMETAL_FOLLOW_POOL_VIEWS=0` is the state
   before. Not measured in game: the follow pass now walks every followed pool view's range at
   each pool-table change (upstream: 4.7 ms a look at 570,000 views), on top of this branch's
   per-table generation stamps, which already mirror bound tables' entries again.
