@@ -2842,6 +2842,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// Snapshot only CPU metadata. No Rc or Metal object may cross the unlocked interval.
+    /// `glue::submit`'s `ORDER` mutex serialises `probe_jobs` -> `read_probes` -> `apply_probes`,
+    /// so two submissions' off-lock reads never overlap before probe time is booked.
     #[cfg(target_os = "macos")]
     pub(super) fn probe_jobs(&mut self) -> (Vec<Job>, ProbeJobs) {
         self.probe_jobs_for_frame(crate::frame::current())
