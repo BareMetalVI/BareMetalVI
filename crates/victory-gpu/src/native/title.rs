@@ -315,23 +315,20 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// title fence key they were made for (diagnostics).
     waiting: HashMap<usize, (usize, Rc<B::Fence>)>,
     /// How long a queue head may stay held before its wait is broken (`VICTORY_HOLD_LIMIT`,
-    /// seconds; default [`DEFAULT_HOLD_LIMIT`], `0` never breaks). See [`Self::pump`].
+    /// seconds; unset or `0`, the default, never breaks). See [`Self::pump`].
     pub(super) hold_limit: Option<std::time::Duration>,
     pub stats: Stats,
 }
 
-/// The default of `VICTORY_HOLD_LIMIT`: under the title's own watchdog, which ends a run about
-/// 25 to 30 s after its fences stop moving (#10).
-const DEFAULT_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
-
 /// How long a signal or present must have been held for `VICTORY_TRACE_HOLD` to log it.
 const TRACE_ACTION_HOLD: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// `VICTORY_HOLD_LIMIT` read as a limit: unset or not a number is the default, `0` is none.
+/// `VICTORY_HOLD_LIMIT` read as a limit: none when unset, `0` or not a number. Off by default:
+/// in a world load (M5 Max, 2026-11-28) waits that went on by themselves were held for up to
+/// 29.6 s, and a 20 s limit broke one of them, after which the run drew no frame again.
 fn parse_hold_limit(value: Option<&str>) -> Option<std::time::Duration> {
     match value.and_then(|v| v.trim().parse::<u64>().ok()) {
-        None => Some(DEFAULT_HOLD_LIMIT),
-        Some(0) => None,
+        None | Some(0) => None,
         Some(n) => Some(std::time::Duration::from_secs(n)),
     }
 }
@@ -575,9 +572,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let fence_of = |token: usize, waiting: &HashMap<usize, (usize, Rc<B::Fence>)>| {
             waiting.get(&token).map(|(key, f)| (*key, host.backend.completed(f)))
         };
-        // A last resort against a wait nothing will satisfy (a GPU that stopped reporting, a value
-        // write that was lost): the title's watchdog ends the run some 25 s after its fences stop
-        // moving (#10), so a head held past `hold_limit` goes on as if its wait held.
+        // A last resort, set by hand, against a wait nothing will satisfy (a GPU that stopped
+        // reporting, a value write that was lost): the title's watchdog ends the run some 25 s
+        // after its fences stop moving (#10), so a head held past `hold_limit` goes on as if its
+        // wait held. Off unless `VICTORY_HOLD_LIMIT` is set: slow waits that go on by themselves
+        // can be held nearly as long ([`parse_hold_limit`]).
         // shortcut: host policy, not console behaviour (a console wait is never broken); logged as
         // an error each time, so a run that needs it shows it.
         if let Some(limit) = *hold_limit {
@@ -882,11 +881,10 @@ mod timer_cpu_tests {
     }
 
     #[test]
-    fn the_hold_limit_defaults_to_20_s_and_0_turns_it_off() {
-        assert_eq!(parse_hold_limit(None), Some(DEFAULT_HOLD_LIMIT));
-        assert_eq!(DEFAULT_HOLD_LIMIT, std::time::Duration::from_secs(20));
+    fn the_hold_limit_is_off_unless_set() {
+        assert_eq!(parse_hold_limit(None), None);
         assert_eq!(parse_hold_limit(Some("0")), None);
+        assert_eq!(parse_hold_limit(Some("soon")), None);
         assert_eq!(parse_hold_limit(Some(" 45 ")), Some(std::time::Duration::from_secs(45)));
-        assert_eq!(parse_hold_limit(Some("soon")), Some(DEFAULT_HOLD_LIMIT));
     }
 }
