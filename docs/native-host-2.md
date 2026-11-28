@@ -619,6 +619,73 @@ Each of the three fallbacks has its own switch, read by the native host (`native
 
 **Checked on the GPU and in game (28 November, M5 Pro 48 GB, `dev` d6584fa1, #1).** The 21 Metal value tests of these paths pass on the device, none skipped (`split_wave_tests::communicating_multi_wave` 9, `synchronized_multi_wave` 8, `predicated_multi_wave` 4). The light-list programs of the prologue's first shot translate through them: `0c028454b58543f0` (16x16, four console waves), `eae3498e6553afa8` and `b8f3f7979d6bbc50` (1024 threads, sixteen waves) through the communicating schedule (refused at 0x6e8, 0xf8c and 0xf9c with `--no-comm-waves`), and `191ecaed66eea3b1` (16x16) through if-conversion (refused at 0x3f8c with `--no-if-convert`); `BAREMETAL_PAIRED_WAVES=1` gives the same outputs. In a windowed 300 s run with the README's lit-world switches and `BAREMETAL_TRACE_PASSES` over two world frames of that shot, Metal accepted their pipelines and all four ran (no pass dropped in the window: 18,082 ran). `0c028454b58543f0`'s two targets hold data: the R32F 853x480 target is 91.9 % non-zero and the R16U 426x240 one 94.0 % (both 0 % on `lit-world/base-3`, where the four were refused). The light-list buffer's five writers ran and its 29 readers a frame too (18 of them were refused there). The tile masks at 27x15, 54x30 and 7x4 are non-zero, apart from three textures whose writers ran (not followed). The deferred light target (R16G16B16A16F 853x480, written by the draws that read the light lists) lights the room: outside the window its mean (as dumped) is 23.3 with 0.1 % black texels, against 10.9 and 24.8 % on `lit-world/base-3`, and the character is lit by the window instead of black (99.2 % black there). That comparison is between two branches, not these programs alone. With `BAREMETAL_NO_COMM_WAVES=1` on `dev` (two runs) the presented frame at 285 s of the same shot loses the window's light on the character's hair and shoulders; the brightness of the rest of the room varies between runs of the same switches as much as between the switches (interior mean 20.7 with the schedule, 22.3 and 22.4 without), so no difference there is claimed. Dispatch cost was not measured.
 
+### The two wave votes used as branches on the default path (#2, 28 November)
+
+The screen-lighting computes' two vote shapes (`s_bcnt1_i32_b64 sN, vcc` then `s_cbranch_scc0`; `s_and_b64 vcc, exec, sM` then `s_cbranch_vccz`) are refused on the fast path with "a cross-lane operation between host waves in divergent code". With the host's default forms (`BAREMETAL_PAIRED_WAVES` off), if-conversion above takes both. Value tests on Metal (`baremetal-gpu`, `split_wave_tests`, M5 Max), with the forms set explicitly so the environment cannot change them (`default_forms`):
+
+* `the_vote_shapes_are_refused_on_the_fast_path_and_translated_by_default`: both shapes and the two variants below, in groups of 128 and 256 threads: refused with the forms off, translated with them on.
+* Each shape in groups of two and four console waves, where the waves vote differently: a whole wave in the vote, one with lanes 0..35 (its halves count 32 and 4; both see 36), and waves with no lane, which skip.
+* `the_vote_shapes_with_an_empty_lower_half_take_the_whole_waves_branch_on_the_default_path`: one wave's lanes all in its upper host half, voting 4 lanes, so its lower half alone counts 0. Inside the branch it reads lane 3 (lower half, EXEC off). A per-half vote would skip the read in the lower half. The upper half stores the whole wave's count plus lane 3's value.
+* `the_vote_shapes_on_the_default_path_run_at_world_scale`: all four programs at 1 to 4,096 groups of 128 and 256 threads. Every count is right and finishes in about 8 ms a dispatch. The spinning barrier of #438 hung at 128 groups.
+
+The paired-form tests of the same shapes are unchanged (they now share the bodies).
+
+**Corpus** (a prologue run to the first world frame, 3,243 shaders, `--example sweep -j 4`, Series X).
+
+| Forms | Translated | Refused | Timeouts |
+|---|---|---|---|
+| If-conversion, synchronized loops and communicating waves off | 3,072 | 165 | 6 |
+| Default | 3,080 | 155 | 8 |
+| Default, with the `ds_append` change | 3,081 | 155 | 7 |
+| `BAREMETAL_PAIRED_WAVES=1` | 3,085 | 150 | 8 |
+
+The timeouts are at 120 s. Two shaders (`216c04a7`, `eac03f28`) are a timeout in one sweep and a refusal in another: with `--timeout 900`, both refuse for a lane-mask join after about 108 s, so this is timing.
+
+* With the forms off, 19 programs are refused with that message. By instruction count: 4 have 7,000 to 8,500, 6 have 2,600 to 3,700, 9 have under 900. Only those 4 are in the size range of the issue's 16 large programs (4,000 to 29,000 instructions), which came from other runs; this corpus does not hold all 16.
+* With the forms on:
+  * 8 translate (9 with the `ds_append` change, below): `00fc302d`, `08b62ac5`, `46130467`, `67a13ba4`, `ab95b63f`, `e265a835`, `e2a55bc9`, `facae4e1`. Two of the four largest are among them.
+  * 4 reach "a title barrier not proved exactly once on every group path" (`607fa9c7`, `7675b795`, `898d9c1a`, `95d5d072`). These are cyclic title barriers, as in the round 3 report. The paired form refuses them too ("an s_barrier the console waves of a lockstep group may reach unevenly").
+  * 5 move to refusals that belong to other open issues:
+    * "a register joining a lane mask and data, read as data": `eee76bf6`, `22bac47e`;
+    * descriptor fields read as numbers: `cea489b7`, `fa229615`, `7a9921fa`.
+
+    The paired form translates all 5. Two of them are the other two of the four largest.
+  * 2 kept the message, at a divergent `ds_append`: `3eb987c4`, `785aac59`. With the schedule taking it (below), `3eb987c4` translates, and `785aac59` is now tried by the schedule and refused there at 0x0 with "a register joining a lane mask and data, read as data". The paired form refuses it at the append.
+* Default against paired (before the `ds_append` change): 5 more translated and no changed outputs. The paired form also translates `3eb987c4`.
+* Neither switch makes a shader that translated with the forms off refuse or change its output.
+
+**Why if-conversion was not tried.** `BAREMETAL_TRACE_CONSOLE_FLOW` now also says why (`predicate::ineligible`, `console if-conversion: not tried: <why>`). The reason is the first rule that fails: group size, a waterfall, the keep-lanes retry going first, an indirect branch, or the first instruction outside the proof and its offset.
+
+**A divergent `ds_append` in the schedule.** Both programs above first go to the keep-lanes retry, which keeps the refusal. In the communicating schedule they stopped at a `ds_append` that some console waves skip. The schedule now takes `ds_append` and `ds_consume` (`predicate.rs`), also inside a loop (`785aac59` has its append in one, `3eb987c4` has no loop). The 64-lane form (`wide_append`) already takes a guard: the ballot counts only guarded lanes, the console wave's first guarded lane does the atomic once, and lanes outside it keep their register. It also meets both halves at exchanges, so it cannot run inside a guarded block (the generic LDS path there refused it as "a synchronized loop exchange inside an instruction guard"). It runs outside one, with the guard being wave reach and EXEC. Its order against the other LDS accesses is the LDS phase fences' (`lds_phase_barriers` fences before it as an atomic, and the next access fences itself). Its exchanges add barriers but never remove one.
+
+* Values on Metal: `a_ds_append_some_console_waves_skip_counts_each_wave_once_on_the_default_path`. Append and consume, wave 0 skipping, wave 1 with lanes only in its upper half and later waves whole, in groups of 112 (a last wave of 48 lanes), 128, 256, 512 and 1,024 threads. Each wave gets one old value in all its lanes, and the waves' counts step the counter from its start without a gap, in whatever order they added. Lanes outside keep their value. It runs at 1 to 4,096 groups, about 5 ms a dispatch. Without the change the default path refuses it.
+* In a loop: `a_ds_append_in_a_loop_of_different_trips_per_wave_counts_each_pass_once_on_the_default_path`. Each console wave loops as many times as its index (wave 0 not at all), by EXEC, and appends with its whole wave each pass. Each pass's old value marks one bit, `1 << (old / 64)`. In groups of 128, 256 and 384 threads, wave w holds w bits, no two waves share one, and together they are every pass. Lanes of one wave that loop different numbers of times are not tested. Limited to programs without a loop, the default path refuses it with this issue's message.
+* Corpus: one more translated (`3eb987c4`), no regression and no changed output. `785aac59` has a new reason (above). Limited to programs without a loop, `785aac59` goes back to this issue's message, so its append is in a loop. `216c04a7` and `eac03f28` swap timeout and refusal again (timing, above). No shader in the corpus is refused with this issue's message on the default path now.
+
+**In game** (three headless runs on `dev` code, Series X).
+
+* The world loads at about 125 to 155 s. Enter is pressed every 3 s up to 300 s, or in the third run only up to 139 s.
+* 5 of the 8 programs if-conversion translates bind at the first world frame in every run: `08b62ac5`, `46130467`, `ab95b63f`, `e2a55bc9`, `facae4e1`. The other 3 are not bound in these runs.
+* `785aac59` is refused in game with this message. It is in the vote family: its refusal is at 0x288, and the `ds_append` that keeps it out of the fallback is at 0x8b4.
+* There were no GPU errors.
+* By that frame or a few after it, at least 32,768 pipelines had been put off in each run (the count is logged at powers of two) once its compile budget was spent (`pipe`, "pipelines put off for their translations"). Under `BAREMETAL_TRACE_TARGETS`, each of the bound programs has one "draws dropped" line across the frames that follow.
+* The title stops presenting within about 20 frames of the first world frame in every run. That includes the run whose presses ended before the world loaded, so the presses are not the cause.
+* A pass trace from the first world present (`BAREMETAL_TRACE_PASSES=<dir>,0,24`) recorded 26 submissions, all draws and clears, before presents stopped.
+
+A fourth run with the `ds_append` change (Enter every 3 s up to 300 s, 360 s) bound the same 5 programs, refused `785aac59` for the lane-mask join rather than this message, refused nothing with this message, and had no GPU errors. `3eb987c4` is not used in that stretch of the game.
+
+Not established: whether those programs run on any later dispatch, and whether the light targets become non-zero. That waits for a world that keeps presenting.
+
+**After merging `dev` (28 November, the same 3,243 shaders, `--no-cache`).** `dev` 3,097 translated and 146 refused; this branch 3,098 and 145, with no timeouts in either. The only differences are `3eb987c4` (now translated) and `785aac59` (a new reason): no regression and no changed output. With the three forms off, the same 19 programs are refused with this issue's message. With the default forms:
+
+* 12 translate: the 8 above, `3eb987c4`, and `cea489b7`, `fa229615`, `7a9921fa` (which `dev`'s descriptor work now takes).
+* 3 are refused with "a register joining a lane mask and data, read as data": `22bac47e`, `eee76bf6`, `785aac59`. `eee76bf6` and `785aac59` are refused in game.
+* 4 are refused with "a title barrier not proved exactly once on every group path": `607fa9c7`, `7675b795`, `898d9c1a`, `95d5d072`. `898d9c1a` is refused in game. The barrier-loop unrolling (`emit/unroll.rs`) takes none of them. In `607fa9c7` and `95d5d072`, the barrier loop's trip count is not a constant (or is over 8). `7675b795` and `898d9c1a` have no loop that ends in a back `s_cbranch_scc0`/`scc1`, which is the only loop the unrolling looks at.
+
+No shader of this corpus is refused with this issue's message on the default path. The corpus does not hold all of the issue's 16 large programs, nor #1's four light-list programs (`0c028454`, `eae3498e`, `b8f3f797`, `191ecaed`). No open issue names either remaining message.
+
+Two headless runs of the merged branch with the README's lit-world switches (`--console series-x`, 480 s and 600 s, `BAREMETAL_TRACE_PASSES`) never reached the world. Frames stalled behind Metal compiles after dev's prewarm (16,384 shaders before the title). After the second run, the machine's load average was 25 to 32 from other builds. Both the switches and the prewarm differ from the earlier runs, so the cause is not established. None of the 19 programs was registered, and neither run had a GPU error. The light-target check is still not done. A run on an idle machine (or windowed, as #1's check was) is the next step.
+
 ## Sweeping a shader corpus
 
 A translator change can be checked against every shader a title registers without running the title again: dump the containers once, translate them all with the tree before the change and with the tree after it, and compare what came out. Counts alone hide a wrong accept (a shader that still translates, to something else), so a sweep keeps a fingerprint of each translation's output beside its outcome.

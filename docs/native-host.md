@@ -509,9 +509,8 @@ issue #123). They are now lowered as the RDNA2 ISA gives them (12.13, 10.4):
 - `ds_read_addtid_b32` (`ds_write_addtid_b32`): the dword at offset + M0[15:0] + 4 × the lane's id
   in the console's wave.
 They make the program use the console's lanes (`console_lanes`). Where the host splits a console
-wave (wave64 on 32-lane host waves, a group of more than 32 lanes) an append or consume is still
-refused, "ds_append or ds_consume in a console wave the host splits": the console makes one atomic
-for the whole wave. As for other LDS accesses, addresses are taken as aligned and in bounds (the
+wave (wave64 on 32-lane host waves) the halves meet at an exchange for one atomic per console
+wave (`wide_append`); where some waves skip it, the schedule runs it (native-host-2.md, #2). As for other LDS accesses, addresses are taken as aligned and in bounds (the
 ISA clamps append and consume by M0's size). The `ds_gws` group (GDS) stays refused, by name.
 `addr_tests::lds_append_consume_and_addtid_follow_m0_on_the_gpu` (`baremetal-gpu`) runs them on
 Metal, wave32 and wave64.

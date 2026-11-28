@@ -1384,8 +1384,8 @@ fn absdiff_translates() {
 }
 
 /// The DS instructions whose LDS address is M0's (and the lane's) translate (values:
-/// `baremetal-gpu` `addr_tests`), except an append or consume where the host splits the console's
-/// wave (wave64 on 32-lane host waves), which needs one atomic for both halves.
+/// `baremetal-gpu` `addr_tests`). An append or consume where the host splits the console's wave
+/// (wave64 on 32-lane host waves) makes one atomic for both halves (values: `split_wave_tests`).
 #[test]
 fn lds_instructions_addressed_by_m0_translate() {
     use crate::native::tests::{fspx, fspx_resource};
@@ -1422,8 +1422,9 @@ fn lds_instructions_addressed_by_m0_translate() {
         translate_with(&program(ds, false, threads), host32).unwrap();
     }
     // Divergent `ds_append` in a 2-wave (128-thread) group where wave 1 skips the branch cannot
-    // meet at a group barrier and stays refused with `DIVERGENT_EXCHANGE`, while the 1-wave
-    // (64-thread) version lowers via lockstep.
+    // meet at a group barrier on the fast path (`DIVERGENT_EXCHANGE`); the communicating
+    // schedule takes it, its exchanges outside the lane guard (values: `baremetal-gpu`
+    // `split_wave_tests`). The 1-wave (64-thread) version lowers via lockstep.
     let div_code = [
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202,
@@ -1448,7 +1449,11 @@ fn lds_instructions_addressed_by_m0_translate() {
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
     translate_with(&div_prog(64), host32).unwrap();
-    let err = translate_with(&div_prog(128), host32).err();
+    for threads in [128, 256] {
+        translate_with(&div_prog(threads), host32).unwrap();
+    }
+    let fast = Options { no_comm_waves: true, ..host32 };
+    let err = translate_with(&div_prog(128), fast).err();
     assert!(
         matches!(err, Some(ShaderError::Unsupported { what: super::lower::DIVERGENT_EXCHANGE, .. })),
         "{err:?}"
