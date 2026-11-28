@@ -207,8 +207,31 @@ pub unsafe fn spawn_title_thread_with(
     on_start: impl FnOnce() + Send + 'static,
     on_exit: impl FnOnce(u32) + Send + 'static,
 ) -> std::io::Result<Thread> {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        spawn_title_thread_with_qos(
+            name,
+            stack_size,
+            start,
+            param,
+            thread::TitleQos::configured(),
+            on_start,
+            on_exit,
+        )
+    }
+}
+
+unsafe fn spawn_title_thread_with_qos(
+    name: &str,
+    stack_size: usize,
+    start: usize,
+    param: usize,
+    qos: thread::TitleQos,
+    on_start: impl FnOnce() + Send + 'static,
+    on_exit: impl FnOnce(u32) + Send + 'static,
+) -> std::io::Result<Thread> {
     thread::spawn(name, stack_size, move || {
-        thread::promote_worker_thread();
+        thread::apply_worker_thread_qos_for(qos);
         on_start();
         notify_threads(DLL_THREAD_ATTACH);
         // SAFETY: forwarded from the caller.
@@ -245,6 +268,15 @@ pub unsafe fn run_entry_with(
     image: &'static NativeImage,
     dlls: &[&'static super::dll::TitleDll],
 ) -> Result<u32> {
+    // SAFETY: forwarded from the caller.
+    unsafe { run_entry_with_qos(image, dlls, thread::TitleQos::configured()) }
+}
+
+unsafe fn run_entry_with_qos(
+    image: &'static NativeImage,
+    dlls: &[&'static super::dll::TitleDll],
+    qos: thread::TitleQos,
+) -> Result<u32> {
     let entry = image.entry().context("image has no entry point")?;
     let stack = usize::try_from(image.info().stack_reserve)
         .unwrap_or(usize::MAX)
@@ -260,7 +292,7 @@ pub unsafe fn run_entry_with(
     let failure = std::sync::Arc::new(Mutex::new(None::<String>));
     let failed = failure.clone();
     let thread = thread::spawn("title-main", stack, move || {
-        thread::promote_frame_thread();
+        thread::apply_frame_thread_qos_for(qos);
         // SAFETY: forwarded from the caller.
         unsafe {
             for (i, dll) in dlls.iter().enumerate() {
@@ -368,10 +400,9 @@ mod tests {
             (thread::TitleQos::All, true, true),
         ];
         for (mode, want_main, want_worker) in cases {
-            thread::TitleQos::set_override_for_test(Some(mode));
             MAIN_QOS.store(0, Ordering::SeqCst);
             // SAFETY: `image` is finalized and its entry tail-calls a bridged host callback.
-            let rc = unsafe { run_entry_with(image, &[]) }.unwrap();
+            let rc = unsafe { run_entry_with_qos(image, &[], mode) }.unwrap();
             assert_eq!(rc, 11);
             let main_qos = MAIN_QOS.load(Ordering::SeqCst);
             assert_eq!(
@@ -384,11 +415,12 @@ mod tests {
             let worker_qos_start = worker_qos.clone();
             // SAFETY: `noop_entry` is a pure `extern "win64"` function of one `usize` argument.
             let handle = unsafe {
-                spawn_title_thread_with(
+                spawn_title_thread_with_qos(
                     "qos-worker-probe",
                     1 << 20,
                     noop_entry as *const () as usize,
                     7,
+                    mode,
                     move || {
                         worker_qos_start.store(thread::current_qos_class(), Ordering::SeqCst);
                     },
@@ -404,7 +436,6 @@ mod tests {
                 "mode={mode:?} worker_qos={seen_worker:#x}"
             );
         }
-        thread::TitleQos::set_override_for_test(None);
         baremetal_platform::watch::set_image(0, 0);
     }
 }

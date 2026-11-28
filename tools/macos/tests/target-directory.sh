@@ -283,19 +283,36 @@ UPDATED
   [[ $(cat "$RECORD") == "updated:$default/x86_64-apple-darwin/release/baremetal.app/Contents/MacOS/baremetal" ]] || fail "bundle copy was not refreshed"
 
   # On a real Mach-O binary, ad-hoc codesign rewrites Contents/MacOS/baremetal so `cmp -s`
-  # differs; the SHA-256 stamp must keep subsequent launches from re-copying and re-signing.
+  # differs; the SHA-256 stamp (kept outside Contents/ so strict bundle verification stays
+  # clean across rebuilds) must avoid re-signing unchanged builds and retry if signing fails.
   local macho_dir="$root/macho-check"
   mkdir -p "$macho_dir"
   cp /usr/bin/true "$macho_dir/baremetal"
   local staged1 staged2 inode1 inode2
   staged1=$(source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal") || fail "macho stage 1 failed"
-  if [[ -x /usr/bin/codesign ]] && cmp -s "$macho_dir/baremetal" "$staged1"; then
-    fail "expected codesign to rewrite the ad-hoc signature of Mach-O bundle binary"
+  if [[ -x /usr/bin/codesign ]]; then
+    if cmp -s "$macho_dir/baremetal" "$staged1"; then
+      fail "expected codesign to rewrite the ad-hoc signature of Mach-O bundle binary"
+    fi
+    /usr/bin/codesign --verify --deep --strict "$macho_dir/baremetal.app" || fail "strict codesign verify failed after stage 1"
   fi
   inode1=$(stat -f '%i' "$staged1")
   staged2=$(source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal") || fail "macho stage 2 failed"
   inode2=$(stat -f '%i' "$staged2")
   [[ "$inode1" == "$inode2" ]] || fail "unchanged Mach-O binary was deleted and re-signed ($inode1 != $inode2)"
+  if [[ -x /usr/bin/codesign ]]; then
+    cp /usr/bin/false "$macho_dir/baremetal"
+    (source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal" >/dev/null) || fail "macho rebuild stage failed"
+    /usr/bin/codesign --verify --deep --strict "$macho_dir/baremetal.app" || fail "strict codesign verify failed after rebuild"
+    touch "$macho_dir/baremetal.app/Contents/unsealed"
+    cp /usr/bin/true "$macho_dir/baremetal"
+    (source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal" >/dev/null) || fail "stage with failed codesign exited non-zero"
+    [[ ! -f "$macho_dir/baremetal.app.sha256" ]] || fail "stamp should not be written when codesign fails"
+    rm -f "$macho_dir/baremetal.app/Contents/unsealed"
+    (source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal" >/dev/null) || fail "retry stage after failed codesign failed"
+    [[ -f "$macho_dir/baremetal.app.sha256" ]] || fail "stamp should be written after retry succeeds"
+    /usr/bin/codesign --verify --deep --strict "$macho_dir/baremetal.app" || fail "strict codesign verify failed after retry"
+  fi
 }
 
 # Optional names allow the central regression to be checked against old scripts.

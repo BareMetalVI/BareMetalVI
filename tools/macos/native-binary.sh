@@ -60,7 +60,7 @@ stage_native_bundle() {
   local macos="$contents/MacOS"
   local app_bin="$macos/baremetal"
   local plist="$contents/Info.plist"
-  local stamp="$contents/.source-sha256"
+  local stamp="${bundle}.sha256"
   local src_hash
   src_hash=$(/usr/bin/shasum -a 256 "$bin" | /usr/bin/awk '{print $1}') || return 1
   local changed=0
@@ -114,10 +114,16 @@ PLIST
     changed=1
   fi
   if (( changed )); then
+    rm -f "$contents/.source-sha256"
+    local sign_ok=1
     if [[ -x /usr/bin/codesign ]]; then
-      /usr/bin/codesign --force --sign - "$bundle" >/dev/null 2>&1 || true
+      /usr/bin/codesign --force --sign - "$bundle" >/dev/null 2>&1 || sign_ok=0
     fi
-    printf '%s\n' "$src_hash" > "$stamp" || return 1
+    if (( sign_ok )); then
+      printf '%s\n' "$src_hash" > "$stamp" || return 1
+    else
+      rm -f "$stamp"
+    fi
   fi
   printf '%s\n' "$app_bin"
 }

@@ -21,8 +21,6 @@ pub enum TitleQos {
     All,
 }
 
-static TEST_QOS_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
 impl TitleQos {
     pub fn from_env_value(value: Option<&str>) -> Self {
         match value.map(str::trim) {
@@ -33,26 +31,9 @@ impl TitleQos {
     }
 
     pub fn configured() -> Self {
-        match TEST_QOS_OVERRIDE.load(std::sync::atomic::Ordering::Acquire) {
-            1 => return Self::Off,
-            2 => return Self::Frame,
-            3 => return Self::All,
-            _ => {}
-        }
         static MODE: std::sync::OnceLock<TitleQos> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| {
             Self::from_env_value(std::env::var("BAREMETAL_TITLE_QOS").ok().as_deref())
         })
-    }
-
-    #[doc(hidden)]
-    pub fn set_override_for_test(mode: Option<Self>) {
-        let code = match mode {
-            None => 0,
-            Some(Self::Off) => 1,
-            Some(Self::Frame) => 2,
-            Some(Self::All) => 3,
-        };
-        TEST_QOS_OVERRIDE.store(code, std::sync::atomic::Ordering::Release);
     }
 }
