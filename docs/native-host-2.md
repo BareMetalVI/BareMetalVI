@@ -777,9 +777,9 @@ Tests (Metal):
 The corpus is one headless run of 180 seconds (28 November 2026): 2,352 shaders,
 setup screens and the story load. It is much smaller than the 21,579-shader world corpus of #517,
 so the world's culling and light programs may not be in it. Swept with `dev` (5e9cd324, again at
-b92032f5 and 133ee878, and last at 797c35af after merging each) and with this change. At 797c35af,
-as at 133ee878: 2,231 then 2,224 translated, nothing newly translated, the same 56 outputs
-changed, the same 7 newly refused. By fix, each checked by switching that fix off (at 133ee878):
+b92032f5, 133ee878 and 797c35af, and last at f43f4889 after merging each) and with this change.
+At f43f4889: 2,233 then 2,226 translated (#115 translates two more on both sides), nothing newly
+translated, the same 56 outputs changed and the same 7 newly refused as at 133ee878. By fix, each checked by switching that fix off (at 133ee878):
 
 | Change | Output changed | Newly refused |
 | --- | --- | --- |
