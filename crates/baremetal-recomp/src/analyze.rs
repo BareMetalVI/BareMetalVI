@@ -200,7 +200,17 @@ pub fn find_jump_tables_ext(
         if j.code() != Code::Jmp_rm64 || j.op0_kind() != OpKind::Register {
             continue;
         }
-        let win = &ins[n.saturating_sub(40)..n];
+        // The load can be far ahead of the jump in the same block: clang schedules a case's vector set-up between
+        // them (rva 0x4c2b4dd: `movsxd` / `add` 85 instructions before the `jmp rax`), so the window reaches back to
+        // the block's start (`feeds_jump` stops at any join anyway), and at least 40 instructions.
+        let blk = (1..n)
+            .rev()
+            .find(|&k| {
+                labels.contains(&ins[k].ip())
+                    || matches!(ins[k - 1].flow_control(), FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return)
+            })
+            .unwrap_or(0);
+        let win = &ins[blk.min(n.saturating_sub(40))..n];
         // The scaled load from the table, then the rip-relative `lea` of its base register: close by in compiler
         // switches, but MSVC's memmove loads `__ImageBase` once at the entry for all its tables.
         let Some((ld, lea, add_va)) = win.iter().rev().find_map(|ld| {
@@ -1453,6 +1463,52 @@ mod tests {
 
     /// MSVC's switch that loads into its own base register (Bink rva 0x1751d): `and ecx, 3`, `mov edx, [rdx + 4*rcx]`,
     /// the base again from another `lea`, `add`, `jmp` (in either operand order). Entries are offsets from the base.
+    /// A switch whose case set-up is scheduled between the `add` and the `jmp` (rva 0x4c2b4dd: 85 vector instructions):
+    /// the load is far more than 40 instructions ahead of the jump, in the same block.
+    #[test]
+    fn a_switch_with_its_load_far_ahead_of_the_jump_is_a_table() {
+        let mut words: Vec<u32> = vec![0; 4];
+        let (bytes, f, cases) = loop {
+            let mut a = CodeAssembler::new(64).unwrap();
+            let mut table = a.create_label();
+            let mut labs: Vec<CodeLabel> = (0..4).map(|_| a.create_label()).collect();
+            a.and(eax, 3).unwrap();
+            a.lea(rcx, ptr(table)).unwrap();
+            a.movsxd(rax, dword_ptr(rcx + rax * 4)).unwrap();
+            a.add(rax, rcx).unwrap();
+            for _ in 0..80 {
+                a.vmulps(xmm0, xmm1, xmm2).unwrap();
+            }
+            a.jmp(rax).unwrap();
+            for (k, c) in labs.iter_mut().enumerate() {
+                a.set_label(c).unwrap();
+                a.mov(eax, k as u32).unwrap();
+                a.ret().unwrap();
+            }
+            a.set_label(&mut table).unwrap();
+            a.dd(&words).unwrap();
+            let r = a.assemble_options(CODE, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+            let ip = |l: &CodeLabel| r.label_ip(l).unwrap();
+            let t = ip(&table);
+            let want: Vec<u32> = labs.iter().map(|c| ip(c).wrapping_sub(t) as u32).collect();
+            if want == words {
+                let rva = |x: u64| (x - BASE) as u32;
+                let f = Func { begin: rva(CODE), end: rva(t), unwind: 0, chained: false };
+                let cases: Vec<u32> = labs.iter().map(|c| rva(ip(c))).collect();
+                break (r.inner.code_buffer, f, cases);
+            }
+            words = want;
+        };
+        let read = |rva: u32| {
+            let o = (rva - f.begin) as usize;
+            bytes.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        };
+        let ins = decode(&bytes[..(f.end - f.begin) as usize]);
+        let tables = find_jump_tables_with(BASE, &read, &f, &ins);
+        assert_eq!(tables.len(), 1, "{tables:x?}");
+        assert_eq!(tables[0].targets, cases);
+    }
+
     #[test]
     fn a_switch_that_reloads_its_base_into_another_register_is_a_table() {
         for swapped in [false, true] {
