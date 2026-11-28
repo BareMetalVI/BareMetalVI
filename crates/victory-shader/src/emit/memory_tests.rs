@@ -1341,4 +1341,10 @@ fn a_view_descriptors_tail_dwords_are_the_arrays_fields() {
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+    // A compute program reads the root SRV through the view of its host copy
+    // (`lower::root_view`), so no root SRV handle is made; the table entry it
+    // reaches is still asked for. Before the `| None` arms, a descriptor with
+    // no `UsedResource` entry fell through to a refusal.
+    assert!(l.root_srvs.is_empty(), "the view of the host copy, not a handle");
+    assert_eq!(l.table_entries, [(1, 1)]);
 }
