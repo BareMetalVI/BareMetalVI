@@ -1211,7 +1211,11 @@ impl<'a> Lower<'a> {
                     s.wave_size = Some(32);
                 }
                 if halves {
-                    once = if one_wave { wave_blocks(p, x.st) } else { once_blocks(p) };
+                    once = if one_wave {
+                        wave_blocks(p, x.st)
+                    } else {
+                        group_blocks(p, cs.user_sgprs(), &cs.system_sgprs().0)
+                    };
                     for (o, at_barrier) in once.iter_mut().zip(barrier_blocks(p, x.st)) {
                         *o |= at_barrier;
                     }
@@ -16660,6 +16664,116 @@ fn split_scc(p: &Program, alike: &Set<Value>) -> Set<Value> {
         if from.len() == n {
             return from;
         }
+    }
+}
+
+/// Scalar values that can differ between the console waves of a group: what reads EXEC or a
+/// vector instruction writes to an SGPR (lane masks, first-lane and lane reads), hardware state
+/// reads, input SGPRs other than the user SGPRs (below `user`) and the group ids, and all that
+/// follows from them. Guess: a scalar memory load at a group-uniform address reads the same in
+/// every wave (no title writes a word a group reads that way while it runs).
+fn wave_apart(p: &Program, user: u8, ids: &[Option<u8>]) -> Set<Value> {
+    let mut from: Set<Value> = p
+        .inputs
+        .iter()
+        .filter(|(r, _)| matches!(*r, Reg::S(s) if s >= user && !ids.contains(&Some(s))))
+        .map(|i| i.1)
+        .collect();
+    let seed = |i: &Inst| {
+        let n = i.name();
+        (n.starts_with("v_") && i.writes.iter().any(|w| matches!(w.0, Reg::S(_) | Reg::Scc)))
+            || (n.starts_with("s_")
+                && i.reads.iter().any(|r| matches!(r.0, Reg::S(s) if s == EXEC || s == EXEC + 1)))
+            || matches!(n, "s_getreg_b32" | "s_memtime" | "s_memrealtime")
+    };
+    loop {
+        let n = from.len();
+        for b in &p.blocks {
+            for phi in &b.phis {
+                if phi.args.iter().any(|a| from.contains(a)) {
+                    from.insert(phi.value);
+                }
+            }
+            for i in &b.insts {
+                if seed(i) || i.reads.iter().any(|r| from.contains(&r.1)) {
+                    from.extend(i.writes.iter().filter(|w| !matches!(w.0, Reg::V(_))).map(|w| w.1));
+                }
+            }
+        }
+        if from.len() == n {
+            return from;
+        }
+    }
+}
+
+/// Blocks every thread of a group of several console waves reaches the same number of times:
+/// those whose every branch they depend on (a branch one of whose successors they post-dominate
+/// while not post-dominating the branch, and in turn every branch that one depends on) is an SCC
+/// branch on a value alike in every wave ([`wave_apart`]). Every thread then takes the same
+/// branches on the way to such a block and around any loop through it, so group barriers there
+/// are reached by all (the join after an EXEC region, a title loop of a constant count, the
+/// 1024-thread sorts' per-bit ballots). A block that reaches no end is not one.
+pub(crate) fn group_blocks(p: &Program, user: u8, ids: &[Option<u8>]) -> Vec<bool> {
+    let n = p.blocks.len();
+    let apart = wave_apart(p, user, ids);
+    let alike = |b: usize| {
+        p.blocks[b].insts.last().is_some_and(|i| {
+            matches!(i.name(), "s_cbranch_scc0" | "s_cbranch_scc1")
+                && i.read(Reg::Scc).is_some_and(|v| !apart.contains(&v))
+        })
+    };
+    // Post-dominator sets (`pdom[b][x]`: x post-dominates b), by iteration to a fixed point.
+    let succ = |b: usize| p.blocks[b].exit.successors();
+    let ends = |b: usize| matches!(p.blocks[b].exit, Exit::End);
+    let mut pdom: Vec<Vec<bool>> =
+        (0..n).map(|b| if ends(b) { (0..n).map(|x| x == b).collect() } else { vec![true; n] }).collect();
+    loop {
+        let mut changed = false;
+        for b in (0..n).rev() {
+            if ends(b) {
+                continue;
+            }
+            let s = succ(b);
+            let mut next: Vec<bool> = if s.is_empty() { vec![false; n] } else { vec![true; n] };
+            for &q in &s {
+                for (x, v) in next.iter_mut().enumerate() {
+                    *v &= pdom[q][x];
+                }
+            }
+            next[b] = true;
+            if next != pdom[b] {
+                pdom[b] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // A block that reaches no end post-dominates itself alone at best (or all, never settled):
+    // it has no end in its set.
+    let reaches_end = |b: usize| (0..n).any(|x| pdom[b][x] && ends(x));
+    // deps[b]: the branch blocks b depends on.
+    let mut deps = vec![Vec::new(); n];
+    for x in 0..n {
+        if let Exit::Branch { .. } = p.blocks[x].exit {
+            for q in succ(x) {
+                for (b, d) in deps.iter_mut().enumerate() {
+                    if pdom[q][b] && !(pdom[x][b] && b != x) {
+                        d.push(x);
+                    }
+                }
+            }
+        }
+    }
+    // Largest fixed point: a block stays while its branches are alike and stay themselves.
+    let mut ok: Vec<bool> = (0..n).map(|b| reaches_end(b) && deps[b].iter().all(|&x| alike(x))).collect();
+    loop {
+        let next: Vec<bool> = (0..n).map(|b| ok[b] && deps[b].iter().all(|&x| ok[x])).collect();
+        if next == ok {
+            return ok;
+        }
+        ok = next;
     }
 }
 
