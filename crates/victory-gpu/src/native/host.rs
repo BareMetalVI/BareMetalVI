@@ -3131,7 +3131,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if texture && let Some(words) = crate::descriptor::texture_words(view) {
             return words;
         }
-        super::descriptors::buffer_words(view, &self.resources.borrow()).unwrap_or([0; 4])
+        // 437's mirror gives the address words only (mirror_tests); 724f81e6's full words stay
+        // out of this path until those tests and the reference host agree.
+        match decode(view, &resources) {
+            Some(Decoded::Buffer { addr, .. }) => [addr as u32, (addr >> 32) as u32 & 0xFFFF, 0, 0],
+            _ => [0; 4],
+        }
     }
 
     /// The view addresses of `heap` (the translator's root SRV `t1` of the memory space,

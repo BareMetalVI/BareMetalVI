@@ -2077,7 +2077,7 @@ fn clamped_integer_carry_mad_sad_and_half_packs_lower_while_bitwise_clamp_and_om
             .unwrap_or_else(|| panic!("{label} should be refused"));
         assert!(err.to_string().contains(want), "{label}: {err}");
     }
-
+}
 
 /// `v_cvt_f32_f64` (#531), rounded on the double's bits since Apple GPUs run no doubles: the same
 /// as Rust's conversion (round to nearest even, denormals kept, too large an infinity), and a NaN

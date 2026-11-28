@@ -105,6 +105,7 @@ fn buffer_dword3(raw: bool) -> u32 {
 
 /// [`buffer_view_words`] for `view`, when it is a buffer view (as [`decode`] takes them); a view
 /// of a whole buffer or a constant buffer is raw.
+#[allow(dead_code)] // shortcut: used by tests only while host.rs keeps 437's address words; use it there once mirror_tests agree.
 pub(super) fn buffer_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Option<[u32; 4]> {
     let raw = |addr: u64, size: u64| {
         let size = size.min(u64::from(u32::MAX)) as u32;

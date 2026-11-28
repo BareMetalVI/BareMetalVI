@@ -717,18 +717,6 @@ pub fn take_typed_view_counts() -> (u64, u64) {
     (TYPED_VIEWS[0].swap(0, Relaxed), TYPED_VIEWS[1].swap(0, Relaxed))
 }
 
-/// Entries the typed buffer views' cache keeps before it starts again (`VICTORY_TYPED_VIEW_CACHE`,
-/// 0 = no cache; default 1 << 17, about the typed views live in the world's heaps).
-fn typed_view_cache() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("VICTORY_TYPED_VIEW_CACHE")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1 << 17)
-    })
-}
-
 impl Metal {
     pub fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Descriptor) {
         self.heap_entry(heap, index, entry.words, entry.keep.clone(), entry.kind);
@@ -1299,6 +1287,7 @@ impl ResourceBackend for Metal {
         let mut views = buffer.views.borrow_mut();
         let tex = if let Some(tex) = views.get(&key) {
             frame_time::count(Metric::TexbufCached, 1);
+            TYPED_VIEWS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tex.clone()
         } else {
             let td = MTLTextureDescriptor::new();
@@ -1322,6 +1311,7 @@ impl ResourceBackend for Metal {
                 return false;
             };
             frame_time::count(Metric::TexbufMade, 1);
+            TYPED_VIEWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if views.len() >= BUFFER_VIEWS {
                 views.clear();
             }
@@ -6320,8 +6310,8 @@ mod typed_view_tests {
     /// A typed view written again (the title copies the same record into its heaps, and the host
     /// mirrors it raw, then promotes it) names the texture already made for it: the same entry
     /// words a fresh one would have, but one texture. Another offset, width, format or
-    /// writability is a texture of its own. With `VICTORY_TYPED_VIEW_CACHE=0` (or without the
-    /// cache) entries 0 and 1 name two textures and this fails.
+    /// writability is a texture of its own. Without the per-buffer cache (`buffer.views`) entries 0
+    /// and 1 name two textures and this fails.
     #[test]
     fn a_typed_view_written_again_reuses_its_texture_and_others_get_their_own() {
         let m = Metal::new().unwrap();
