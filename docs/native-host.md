@@ -1767,6 +1767,32 @@ there).
   height and descriptor height - 1, the query fix alone `[16, 8, 16383]`, and both fixes
   `[16, 8, 7]`. **Not tested:** a game run; the shadow edges themselves.
 
+#### Stencil-plane views read the stencil, in green
+
+A shader-resource view of a depth-stencil texture in a stencil format (DXGI 22
+`X32_TYPELESS_G8X24_UINT`, 47 `X24_TYPELESS_G8_UINT`, the console's 120, which `pc_format`
+renames to 22) had no host format: `descriptors::format` returned `None`, `twin_plane` gave up, and
+the heap entry showed the `Depth32Float_Stencil8` texture itself, so a shader reading the stencil
+read the depth there (0.5, the cleared depth, in the test below). It is now `Format::X32Stencil8`, a
+Metal `X32_Stencil8` view of the depth texture whose swizzle puts the stencil in green, where D3D
+and the console give it (`victory-metal` `create_texture_view`). shortcut: a texture with a
+writable twin (`native/twin.rs`) still shows its own stencil plane to these views, not the twin's;
+upgrade if a title writes the stencil through unordered access and reads it back through a stencil
+view.
+
+What it changed in the prologue (28 November, Series S, windowed): the screen-probe temporal resolve
+(compute `34fb51b8a0312e82`) takes a material class from the stencil of the scene depth (bits 0-2
+and 6) and rejects its history where the class differs from the one it stored. With depth bits in
+place of the stencil, the stored class was spatially random (27% of pixels shared their right
+neighbour's class, 28% by chance alone), the accumulation counter stayed at 1 on 38% to 88% of the
+pixels, and the indirect light showed as grain over the whole picture. Same build and trace window
+(`VICTORY_TRACE_PASSES=<dir>,80,2`) before and after: pixels whose history was thrown away
+(counter 1) went from 68% and 88% to 22% and 17% on the two history textures, pixels with eight or
+more frames accumulated from 0% to about 40%, and the stored class agrees with its neighbour on 97%
+of the pixels (51% by chance); the windowed shots of the prologue lost their grain. Test:
+`stencil_view_tests::a_stencil_view_reads_the_stencil_in_green` (a synthetic GFX10 program reads
+green through views of formats 120 and 22 of a texture cleared to stencil 0x5A).
+
 #### A loop left lane by lane before a null export is no discard
 
 The GPU hang at the first world frame of the prologue came from the light-proxy draw (vertex
