@@ -101,16 +101,26 @@ impl Command {
     }
 }
 
+/// The console's `DISPATCH_L2` argument type (also named `DISPATCH_SINGLE`), per the GDK
+/// reference: `DISPATCH`'s three-word record of group counts, with dispatch flags in the
+/// argument description (the word after the type), not in the record.
+const DISPATCH_L2: u32 = 105;
+/// `USE_THREAD_DIMENSIONS` among the dispatch flags: the counts are threads, not groups.
+const DISPATCH_THREADS: u32 = 0x20;
+
 /// The command of a signature whose only argument is a draw or dispatch (types 0, 1, 2 and 10 of
-/// `D3D12_INDIRECT_ARGUMENT_TYPE`, and the console's 105, a dispatch whose record is the three
-/// group counts: a guess, see `docs/native-host.md`), and whose stride holds the record. `None`
-/// for any other signature: one that also changes root arguments, vertex or index buffers.
+/// `D3D12_INDIRECT_ARGUMENT_TYPE`, and the console's `DISPATCH_L2`), and whose stride holds the
+/// record. `None` for any other signature: one that also changes root arguments, vertex or index
+/// buffers, or a `DISPATCH_L2` whose flags make its counts threads (the gate reads them as groups;
+/// the title's signatures pass no flags). Its other flags (wave32, cache and ordering hints) leave
+/// the record as it is; a wave32 program says so in its own header.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn command(stride: u32, arguments: &[[u32; 4]]) -> Option<Command> {
     let command = match arguments {
         [[0, ..]] => Command::Draw,
         [[1, ..]] => Command::DrawIndexed,
-        [[2 | 105, ..]] => Command::Dispatch,
+        [[2, ..]] => Command::Dispatch,
+        [[DISPATCH_L2, flags, ..]] if flags & DISPATCH_THREADS == 0 => Command::Dispatch,
         [[10, ..]] => Command::DispatchMesh,
         _ => return None,
     };
@@ -141,12 +151,24 @@ mod tests {
     #[test]
     fn the_titles_five_signatures_decode() {
         // The five signatures of the prologue world load (2026-11-27), fields as logged: the
-        // words after a dispatch's type are not part of its description.
+        // words after a plain dispatch's type are not part of its description; a `DISPATCH_L2`'s
+        // first is its flags (0 here), the rest are not.
         assert_eq!(command(12, &[[2, 1, 0, 0]]), Some(Command::Dispatch));
         assert_eq!(command(12, &[[10, 0, 2149590408, 1]]), Some(Command::DispatchMesh));
         assert_eq!(command(12, &[[105, 0, 60000, 0]]), Some(Command::Dispatch));
         assert_eq!(command(20, &[[1, 0, 1106733220, 1]]), Some(Command::DrawIndexed));
         assert_eq!(command(16, &[[0, 1, 8, 0]]), Some(Command::Draw));
+    }
+
+    #[test]
+    fn a_dispatch_l2_decodes_by_its_flags() {
+        // Wave32 (0x8000) and cache hints keep the group counts; thread counts (0x20) do not
+        // decode, so the execution is dropped and logged rather than run 64 times too wide.
+        assert_eq!(command(12, &[[105, 0x8000, 0, 0]]), Some(Command::Dispatch));
+        assert_eq!(command(12, &[[105, 0x0c80, 0, 0]]), Some(Command::Dispatch));
+        assert_eq!(command(12, &[[105, 0x20, 0, 0]]), None);
+        assert_eq!(command(12, &[[105, 0x8020, 0, 0]]), None);
+        assert_eq!(command(8, &[[105, 0, 0, 0]]), None);
     }
 
     #[test]
