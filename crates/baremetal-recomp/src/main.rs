@@ -118,7 +118,7 @@ fn main() -> Result<()> {
         "tables" => {
             // The function holding an RVA, and the jump tables recovered in it (a debugging aid for a trap in a switch).
             let rva = u32::from_str_radix(args.get(3).context(USAGE)?.trim_start_matches("0x"), 16)?;
-            let all = baremetal_recomp::discover::discover(&img)?;
+            let all: Vec<_> = baremetal_recomp::groups(&img, &[])?.into_iter().map(|(f, _)| f).collect();
             let f = all.iter().find(|f| f.begin <= rva && rva < f.end).context("no function holds it")?;
             println!("function {:#x}..{:#x}", f.begin, f.end);
             let (ins, _) = baremetal_recomp::analyze::decode_function(&img, f);
@@ -161,7 +161,8 @@ fn main() -> Result<()> {
                     .collect(),
                 None => vec![],
             };
-            let funcs = baremetal_recomp::discover::discover_with(&img, &extra)?;
+            // The functions lift-split lifts (discovery closed over reachable code), chained parts included.
+            let funcs: Vec<_> = baremetal_recomp::groups(&img, &extra)?.into_iter().flat_map(|(f, p)| std::iter::once(f).chain(p)).collect();
             let (free, inside) = baremetal_recomp::discover::escaping_targets(&img, &funcs);
             eprintln!("{} targets in no function, {} into the middle of one", free.len(), inside.len());
             for t in free {

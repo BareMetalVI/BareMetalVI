@@ -7,8 +7,8 @@ mod common;
 
 use std::process::Command;
 
-use common::*;
 use baremetal_recomp::{image::Image, lift_image};
+use common::*;
 
 #[test]
 fn testpe_recompiled_output_matches_x86() {
@@ -47,6 +47,19 @@ fn testpe_recompiled_output_matches_x86() {
         unit.failed
     );
     assert!(unit.lifted.len() >= 18);
+    let thunk = img
+        .info
+        .exports
+        .iter()
+        .find(|e| e.name.as_deref() == Some("t_lea_thunk"))
+        .and_then(|e| e.rva)
+        .unwrap();
+    // The target sits at the next 16-byte boundary after the thunk's 9 bytes.
+    let target = img.info.image_base + u64::from(thunk) + 16;
+    assert!(
+        unit.lifted.contains(&target),
+        "the thunk only `lea` names is not lifted"
+    );
     std::fs::write(dir.join("unit.c"), &unit.c).unwrap();
 
     // Flat image (what the host loader would map) and the export table.

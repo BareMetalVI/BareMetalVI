@@ -43,4 +43,21 @@ X u64 t_switch(u64 x) {
   }
 }
 
+/* A frameless thunk (no .pdata) that only a `lea [rip + x]` names, past int3 padding: discovery must seed it. */
+__asm__(".intel_syntax noprefix\n"
+        ".text\n"
+        ".p2align 4, 0xcc\n"
+        ".globl t_lea_thunk\n"
+        "t_lea_thunk:\n"
+        "lea rax, [rip + t_lea_target]\n"
+        "jmp rax\n"
+        ".p2align 4, 0xcc\n"
+        "t_lea_target:\n"
+        "lea eax, [rcx + 7]\n"
+        "ret\n"
+        ".section .drectve\n"
+        ".ascii \" -export:t_lea_thunk\"\n"
+        ".text\n"
+        ".att_syntax\n");
+
 int DllMain(void *h, u32 r, void *x) { (void)h; (void)r; (void)x; return 1; }

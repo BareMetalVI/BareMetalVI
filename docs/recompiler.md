@@ -87,7 +87,7 @@ All indirect transfers call `rt_dispatch(Cpu*, u64 target)`. The host owns the t
 
 An address the table does not know goes to `rt_unresolved`. Ordered fallbacks:
 1. Address outside the image: an HLE import. The host recognises the IAT slot value and runs the HLE function with the calling convention below.
-2. Address inside `.text` but not a known start (a missed function, or a jump into the middle of one): run it through the interpreter fallback. For the prototype this aborts and logs the address. The log is the discovery feed: re-run the lifter with these as extra seeds.
+2. Address inside `.text` but not a known start (a missed function, or a jump into the middle of one): run it through the interpreter fallback. There is no interpreter yet: the arm64 host (`apps/baremetal/src/native_arch.rs`) installs a fallback that logs the target and the return address on the guest stack, appends `<image stem> <rva> caller <where>` to `$BAREMETAL_LIFT_DIR/runtime-seeds.txt` and exits with code 86. `lift-all.sh` feeds each image's lines back to `lift-split` as extra seeds (they land in `tu_x*` units, so the other units do not move).
 3. Address in memory the title mapped at run time (JIT): Rosetta fallback only if a separate x86-64 helper process is accepted, otherwise the interpreter. The static analysis shows no JIT signs, so this should stay unused.
 
 The fallback is the safety net that makes partial coverage runnable: unlifted functions can run in the interpreter while the lifted ones run natively.

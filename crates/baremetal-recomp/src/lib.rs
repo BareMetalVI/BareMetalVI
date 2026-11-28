@@ -247,6 +247,21 @@ pub fn groups(img: &Image, extra: &[u32]) -> Result<Vec<(Func, Vec<Func>)>> {
                                         out.insert(r);
                                     }
                                 }
+                                // `lea reg, [rip + f]` of code in no extent: a callback or thunk reached only
+                                // through the pointer. Discovery drops such a target when it lies inside the walk
+                                // limit of the gap function holding the `lea`, before that function's end is known.
+                                if i.mnemonic() == iced_x86::Mnemonic::Lea && i.is_ip_rel_memory_operand() {
+                                    let t = i.ip_rel_memory_address();
+                                    let r = t.wrapping_sub(base);
+                                    if r < u32::MAX as u64
+                                        && !is_func(t)
+                                        && !fin.contains(t)
+                                        && img.is_exec(r as u32)
+                                        && !covered(r as u32)
+                                        && discover::plausible_start(img, r as u32)
+                                    {
+                                        out.insert(r as u32);
+                                    }
                                 }
                             }
                         }
@@ -429,6 +444,14 @@ pub fn lift_image_split(
         }
         Ok(())
     })?;
+    // A unit of an earlier lift that this one did not write (fewer units now) would define its functions twice.
+    let names: HashSet<String> = chunks.iter().map(|(n, _)| format!("{n}.c")).collect();
+    for e in std::fs::read_dir(dir)? {
+        let n = e?.file_name().to_string_lossy().into_owned();
+        if n.starts_with("tu_") && n.ends_with(".c") && !names.contains(&n) {
+            std::fs::remove_file(dir.join(&n))?;
+        }
+    }
     let mut stubbed = stubbed.into_inner().unwrap();
     stubbed.sort();
     Ok((funcs.len(), lifted.into_inner(), stubbed, chunks.len()))

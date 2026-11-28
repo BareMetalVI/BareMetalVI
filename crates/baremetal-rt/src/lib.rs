@@ -154,6 +154,14 @@ pub fn call_guest(target: u64, args: &[u64], fmask: u32) -> (u64, u64) {
     (rax, x0)
 }
 
+/// [`Host::set_fallback`] for the runtime [`open`] loaded.
+pub fn set_fallback(f: unsafe extern "C" fn(*mut Cpu, u64)) -> Result<()> {
+    let rt = RT.get().context("no host loaded")?;
+    // SAFETY: f has the RtFallback signature.
+    unsafe { (rt.set_fallback)(f) };
+    Ok(())
+}
+
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 /// Every attached image, `(base, end)`; the first is the main one.
 static RANGES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
@@ -279,11 +287,15 @@ pub fn open(dylib: &Path) -> Result<()> {
             bind: std::mem::transmute::<*mut c_void, Bind>(sym("rt_import_bind")?),
             init: std::mem::transmute::<*mut c_void, Init>(sym("rt_init")?),
             cur_import: std::mem::transmute::<*mut c_void, CurImport>(sym("rt_current_import")?),
-            fault_install: std::mem::transmute::<*mut c_void, FaultInstall>(sym("rt_fault_install")?),
+            fault_install: std::mem::transmute::<*mut c_void, FaultInstall>(sym(
+                "rt_fault_install",
+            )?),
             resume: std::mem::transmute::<*mut c_void, Resume>(sym("rt_resume")?),
             image_add: std::mem::transmute::<*mut c_void, ImageAdd>(sym("rt_image_add")?),
             image_of_pc: std::mem::transmute::<*mut c_void, ImageOfPc>(sym("rt_image_of_pc")?),
-            callback_context: std::mem::transmute::<*mut c_void, CallbackContext>(sym("rt_callback_context")?),
+            callback_context: std::mem::transmute::<*mut c_void, CallbackContext>(sym(
+                "rt_callback_context",
+            )?),
         }
     };
     if RT.set(rt).is_err() {
@@ -324,7 +336,10 @@ pub unsafe fn attach_unit(unit: &Path, base: *mut u8, len: usize) -> Result<()> 
     // SAFETY: lib is a live handle.
     let record = unsafe { dlsym(lib, c"rt_unit".as_ptr()) };
     if record.is_null() {
-        bail!("rt_unit not found in {} (built without rt_unit.c?)", unit.display());
+        bail!(
+            "rt_unit not found in {} (built without rt_unit.c?)",
+            unit.display()
+        );
     }
     // SAFETY: `rt_unit` is the RtUnit record of rt_unit.c.
     unsafe { (rt.image_add)(base, len as u64, record) };
@@ -385,12 +400,14 @@ pub fn callback_frame(slot: u64) -> Option<CallbackFrame> {
     let mut cpu: Cpu = unsafe { std::mem::zeroed() };
     let (mut rip, mut rsp) = (0u64, 0u64);
     // SAFETY: valid out pointers.
-    (unsafe { (rt.callback_context)(slot, &mut cpu, &mut rip, &mut rsp) } != 0).then_some(CallbackFrame {
-        gpr: cpu.r,
-        xmm: cpu.x,
-        rip,
-        rsp,
-    })
+    (unsafe { (rt.callback_context)(slot, &mut cpu, &mut rip, &mut rsp) } != 0).then_some(
+        CallbackFrame {
+            gpr: cpu.r,
+            xmm: cpu.x,
+            rip,
+            rsp,
+        },
+    )
 }
 
 /// Name of the import the calling thread's lifted code is inside (the runtime's `rt_current_import`), for a
@@ -400,7 +417,11 @@ pub fn current_import() -> Option<String> {
     // SAFETY: returns a NUL-terminated name owned by the runtime, or null.
     let p = unsafe { (rt.cur_import)() };
     // SAFETY: as above.
-    (!p.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned())
+    (!p.is_null()).then(|| {
+        unsafe { std::ffi::CStr::from_ptr(p) }
+            .to_string_lossy()
+            .into_owned()
+    })
 }
 
 impl Host {

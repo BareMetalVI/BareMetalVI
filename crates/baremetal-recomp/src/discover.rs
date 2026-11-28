@@ -138,7 +138,7 @@ pub fn escaping_targets(img: &Image, funcs: &[Func]) -> (Vec<u32>, Vec<u32>) {
 }
 
 /// Whether code can start at `t`: its first instruction decodes and is not `add [rax], al` (the bytes `00 00`, zeros).
-fn plausible_start(img: &Image, t: u32) -> bool {
+pub(crate) fn plausible_start(img: &Image, t: u32) -> bool {
     let Some(b) = img.bytes(t, 15.min(section_end(img, t).saturating_sub(t) as usize)) else { return false };
     if b.starts_with(&[0, 0]) {
         return false;
