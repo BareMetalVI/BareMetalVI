@@ -16685,6 +16685,18 @@ impl<'a> Lower<'a> {
                     {
                         self.s.m.i32(0)
                     }
+                    // Guess (docs/native-host.md, "A half left from a first interpolation
+                    // half"): a `v_fma_mix*_f16` wrote the other half of a register that held a
+                    // first interpolation half (`v_interp_p1*`), and a compressed colour export
+                    // sends both. The half kept is part of a partial interpolation, no colour
+                    // the program means: 0.
+                    Err("the first half of an interpolation")
+                        if e.compressed
+                            && matches!(e.target, Target::Color(_))
+                            && (if high { &self.low16 } else { &self.high16 }).contains_key(&value) =>
+                    {
+                        self.s.m.i32(0)
+                    }
                     Err(why) => return Err(why),
                 },
                 None => self.i32_of(value)?,
