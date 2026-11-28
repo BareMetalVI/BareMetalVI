@@ -39,6 +39,8 @@ mod entries;
 #[cfg(target_os = "macos")]
 pub(crate) mod glue;
 pub mod host;
+#[cfg(target_os = "macos")]
+pub(crate) mod ic_trace;
 pub mod list;
 pub mod memory;
 pub use memory::set_pool_release_hook;

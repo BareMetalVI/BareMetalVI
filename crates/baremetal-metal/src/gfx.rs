@@ -2162,6 +2162,28 @@ impl GraphicsBackend for Metal {
         }
         let owed = std::sync::Arc::new(Owed::of(events, &work.passes[first..], work.signals.len()));
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+        // Diagnostics (`BAREMETAL_TRACE_INDIRECT_GPU`): the group counts of indirect dispatches as
+        // the GPU left them, read when the command buffer completes, by pipeline name.
+        let indirect_dispatches: Vec<(String, usize)> = match indirect_trace() {
+            Some(filter) => {
+                let names = self.pipe_names.borrow();
+                work.passes
+                    .iter()
+                    .filter_map(|p| match p {
+                        Pass::Compute(d) => Some(*d),
+                        _ => None,
+                    })
+                    .flat_map(|d| d.iter())
+                    .filter_map(|d| {
+                        let (_, at) = d.indirect?;
+                        let key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+                        let name = names.get(&key).cloned().unwrap_or_else(|| format!("{key:#x}"));
+                        IndirectTally::wants(filter, &name).then_some((name, at as usize))
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
         // A command buffer the GPU fails is logged (the first few), not silently dropped.
         let trace = self.trace_fails;
         let tinfo = trace.then(|| (serial, label.clone(), self.trace_enc.borrow().join(" | ")));
@@ -2214,6 +2236,18 @@ impl GraphicsBackend for Metal {
                         done.GPUEndTime() - done.GPUStartTime(),
                         done.kernelEndTime() - done.kernelStartTime()
                     );
+                }
+            }
+            if !indirect_dispatches.is_empty() {
+                static BY: std::sync::Mutex<Option<IndirectTally>> = std::sync::Mutex::new(None);
+                let mut by = BY.lock().unwrap_or_else(|e| e.into_inner());
+                let by = by.get_or_insert_with(|| IndirectTally::new(indirect_trace().cloned().unwrap_or_default()));
+                for (name, at) in &indirect_dispatches {
+                    // SAFETY: title memory the submission resolved; the record's first word only.
+                    let x = u64::from(unsafe { (*at as *const u32).read_volatile() });
+                    if let Some(line) = by.note(name, x) {
+                        eprintln!("{line}");
+                    }
                 }
             }
             if let Some(e) = done.error() {
@@ -6701,5 +6735,124 @@ mod typed_view_tests {
             fresh.as_secs_f64() * 1e6 / n as f64,
             again.as_secs_f64() * 1e6 / n as f64
         );
+    }
+}
+
+/// `BAREMETAL_TRACE_INDIRECT_GPU` (diagnostic, off unless set): `None` off; else the program hashes
+/// it follows (8 to 16 hex digits each, matched in the pipeline's name, `compute <hash>`), or none
+/// for every pipeline (`1`, or no hash in the value). Read once.
+pub(crate) fn indirect_trace() -> Option<&'static Vec<String>> {
+    static FILTER: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    FILTER.get_or_init(|| std::env::var("BAREMETAL_TRACE_INDIRECT_GPU").ok().filter(|v| !v.is_empty() && v != "0").map(|v| IndirectTally::filter_of(&v))).as_ref()
+}
+
+/// `BAREMETAL_TRACE_INDIRECT_GPU`'s count of indirect dispatches as the GPU left them (the record's
+/// group count `x` read when the command buffer completes), by pipeline name: runs, runs with `x`
+/// 0, the sum of `x`; for a filtered trace also the same since the last line and the largest `x`
+/// there. Every pipeline is kept.
+pub(crate) struct IndirectTally {
+    filter: Vec<String>,
+    by: Vec<TallyEntry>,
+    runs: u64,
+    since: Option<std::time::Instant>,
+}
+
+#[derive(Default)]
+struct TallyEntry {
+    name: String,
+    runs: u64,
+    zero: u64,
+    groups: u64,
+    window: [u64; 4],
+}
+
+impl IndirectTally {
+    /// Runs between two lines: of all pipelines, or of the followed ones (a few a frame).
+    const EVERY: u64 = 4096;
+    const EVERY_FILTERED: u64 = 64;
+
+    fn new(filter: Vec<String>) -> Self {
+        Self { filter, by: Vec::new(), runs: 0, since: None }
+    }
+
+    fn filter_of(value: &str) -> Vec<String> {
+        value
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|t| t.len() >= 8 && t.len() <= 16 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+            .collect()
+    }
+
+    fn wants(filter: &[String], name: &str) -> bool {
+        filter.is_empty() || filter.iter().any(|h| name.to_ascii_lowercase().contains(h.as_str()))
+    }
+
+    /// Counts one dispatch of `x` groups; the line to log when one is due.
+    fn note(&mut self, name: &str, x: u64) -> Option<String> {
+        if !Self::wants(&self.filter, name) {
+            return None;
+        }
+        self.since.get_or_insert_with(std::time::Instant::now);
+        let i = match self.by.iter().position(|e| e.name == name) {
+            Some(i) => i,
+            None => {
+                self.by.push(TallyEntry { name: name.to_string(), ..TallyEntry::default() });
+                self.by.len() - 1
+            }
+        };
+        let e = &mut self.by[i];
+        e.runs += 1;
+        e.zero += u64::from(x == 0);
+        e.groups += x;
+        e.window[0] += 1;
+        e.window[1] += u64::from(x == 0);
+        e.window[2] += x;
+        e.window[3] = e.window[3].max(x);
+        self.runs += 1;
+        let every = if self.filter.is_empty() { Self::EVERY } else { Self::EVERY_FILTERED };
+        (self.runs % every == 0).then(|| self.line())
+    }
+
+    /// Every pipeline (unfiltered), or the followed ones with their window, which starts again.
+    fn line(&mut self) -> String {
+        if self.filter.is_empty() {
+            let lines: Vec<String> = self.by.iter().map(|e| format!("{} runs {} zero {} groups {}", e.name, e.runs, e.zero, e.groups)).collect();
+            return format!("BAREMETAL_TRACE_INDIRECT_GPU: indirect dispatches after the GPU: {}", lines.join(" | "));
+        }
+        let t = self.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
+        let lines: Vec<String> = self
+            .by
+            .iter_mut()
+            .map(|e| {
+                let w = std::mem::take(&mut e.window);
+                format!("{} runs {} zero {} groups {} (last: runs {} zero {} groups {} max {})", e.name, e.runs, e.zero, e.groups, w[0], w[1], w[2], w[3])
+            })
+            .collect();
+        format!("BAREMETAL_TRACE_INDIRECT_GPU: followed indirect dispatches at {t:.1}s: {}", lines.join(" | "))
+    }
+}
+
+#[cfg(test)]
+mod indirect_tally_tests {
+    use super::IndirectTally;
+
+    /// A followed trace keeps only the hashes asked for, counts zero runs and groups, and logs every
+    /// 64 runs with the window since the last line.
+    #[test]
+    fn a_followed_indirect_trace_counts_the_programs_it_names() {
+        let filter = IndirectTally::filter_of("a53a7977, 0a5d4f90;short,zz5a51983c");
+        assert_eq!(filter, ["a53a7977", "0a5d4f90"]);
+        let mut t = IndirectTally::new(filter);
+        assert!(t.note("compute 5a51983c7d66607b", 3).is_none(), "not followed");
+        let mut line = None;
+        for i in 0..64u64 {
+            line = t.note(if i % 2 == 0 { "compute a53a7977fe762268" } else { "compute 0A5D4F90aaaa" }, i % 4);
+        }
+        let line = line.expect("a line at the 64th run");
+        assert!(line.contains("compute a53a7977fe762268 runs 32 zero 16 groups 32 (last: runs 32 zero 16 groups 32 max 2)"), "{line}");
+        assert!(line.contains("compute 0A5D4F90aaaa runs 32 zero 0 groups 64"), "{line}");
+        assert!(!line.contains("5a51983c"));
+        assert!(t.note("compute a53a7977fe762268", 0).is_none());
     }
 }

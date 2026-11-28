@@ -1014,6 +1014,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     note_present_gap();
     pass_present(resource);
     let shown = with_title(|t| {
+        super::ic_trace::present(t);
         let _ = t.ensure_queue(queue as usize);
         let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
         t.present(queue as usize, &keys)
@@ -2133,7 +2134,7 @@ pub fn install_compute_pipeline(key: usize, dxil: &[u8], threads: [usize; 3]) ->
 static BVH_BUILDER_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether a dispatch of `pipeline` is dropped as the builder's: the builder is off
-/// (`VICTORY_BVH_BUILDER`), or held back since one of its pipelines was not made ([`builder_made`]).
+/// (`BAREMETAL_BVH_BUILDER`), or held back since one of its pipelines was not made ([`builder_made`]).
 fn skip_builder_dispatches(pipeline: usize, count: u32) -> bool {
     if crate::pipeline::is_builder(pipeline as This) && (!super::shaders::builder_runs() || builder_held()) {
         BVH_BUILDER_SKIPPED.fetch_add(u64::from(count), Ordering::Relaxed);
@@ -2262,6 +2263,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), ![x, y, z].contains(&0), |l| l.list.dispatch(x, y, z)) {
                     tracing::warn!(error = %e, "dispatch");
                 }
+                super::ic_trace::after(t, l, &pso);
             }
             p => {
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused) { "refused" } else { "dropped" });
@@ -3361,6 +3363,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
                 if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), !threads.contains(&0), |l| l.list.dispatch_threads(threads)) {
                     tracing::warn!(error = %e, "dispatch of thread counts");
                 }
+                super::ic_trace::after(t, l, &pso);
             }
             p => {
                 dropped("a dispatch of thread counts without a host compute pipeline");
@@ -3923,6 +3926,7 @@ pub(crate) fn execute_indirect(
                                 tracing::warn!(error = %e, "indirect dispatch");
                             }
                         }
+                        super::ic_trace::after(t, l, &pso);
                     }
                     p => {
                         // A zero maximum records no dispatch, so it cannot consume the hash's snapshot.
