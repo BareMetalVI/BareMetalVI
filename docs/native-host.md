@@ -635,7 +635,7 @@ Off by default, environment variables of the host process. The native host's swi
 
 The first-chance log (`seh::dispatch`) shows a breakpoint's `rip` as the `int3` itself, as Windows x64 does.
 
-Instructions Rosetta does not run are skipped or emulated by the SIGILL path in `seh::signal`: `clwb`/`clflushopt` (skipped; a whole `clwb [p]; add p, 0x40; cmp p, limit; jbe/jb` flush loop is skipped in one signal, since the title flushes buffers of many megabytes a line at a time), `clzero` (zeroes the line, or the whole clearing loop), `monitorx`/`mwaitx` (skipped, the latter yields), and the SSE4a `insertq`/`extrq` (run on the saved XMM registers; the title uses `insertq` once its world loads).
+`NativeImage::finalize` (`rosetta_loops`, on by default; `BAREMETAL_PATCH_ROSETTA_LOOPS=0` opts out, details in [native-host-2.md](native-host-2.md#load-time-patching-of-rosetta-cache-line-loops-110)) patches `clwb`/`clflushopt` flush loops to `nop` and `clzero` clearing loops to per-site stubs. Anything unpatched (`=0`, standalone hints or `clzero`, `monitorx`/`mwaitx`, SSE4a `insertq`/`extrq`) goes through `seh::signal`: a whole `clwb [p]; add p, 0x40; cmp p, limit; jbe/jb` flush loop is skipped in one signal, `clzero` zeroes the line or the whole clearing loop, `mwaitx` yields, and `insertq`/`extrq` run on the saved XMM registers.
 
 ## Sweeping a shader corpus
 
