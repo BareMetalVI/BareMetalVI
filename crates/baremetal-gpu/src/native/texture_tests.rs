@@ -1439,39 +1439,67 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
     const W: u32 = 64;
     // A title host of its own: no timer thread, and a pool no other test shares.
     let mut t = Title::new(baremetal_metal::metal::Metal::new().unwrap(), Default::default());
-    let mem = Alias::new((64 << 10).max(page_size())).unwrap();
-    let info = PoolInfo { id: 9131, base: mem.primary as usize, len: mem.len, memory_entry: None };
-    t.host.memory().pool_created(&info);
-    t.host.memory().mapped(mem.alias as usize, mem.len, &info, 0);
+    let mem = Alias::new((256 << 10).max(page_size())).unwrap();
+    let pool_info = PoolInfo { id: 9131, base: mem.primary as usize, len: mem.len, memory_entry: None };
+    t.host.memory().pool_created(&pool_info);
+    t.host.memory().mapped(mem.alias as usize, mem.len, &pool_info, 0);
     let pool = Pool { mem };
     t.set_texture_back(true);
-    for (n, swizzle) in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_D_X].into_iter().enumerate() {
-        // Flags 4: unordered access. DXGI 28: RGBA8.
-        let res = crate::resource::test_texture_at(pool.va(0), (u64::from(W), W), 1, 28, swizzle.0, 4);
+    for (n, (swizzle, width, format)) in [
+        (Swizzle::LINEAR, W, 28),
+        (Swizzle::SW_4KB_S, W, 28),
+        (Swizzle::SW_64KB_D_X, W, 28),
+        (Swizzle::SW_64KB_D_X, 256, 41),
+    ].into_iter().enumerate() {
+        let water = format == 41;
+        if water {
+            t.back.set_mode(&t.host, crate::native::textures::BackMode::Water);
+        }
+        let res = crate::resource::test_texture_at(pool.va(0), (u64::from(width), width), 1, format, swizzle.0, 4);
         let info = crate::resource::texture_info(res).unwrap();
         let key = res as usize;
         pool.write(0, &vec![0u8; info.size]);
         // The title's descriptor memory: one UAV (format, 2D, mip 0).
         let slots = vec![0u32; 8 * 8];
         let handle = slots.as_ptr() as u64;
-        let uav = [28u32, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+        let uav = [format, 4, 0, 0, 0, 0, 0, 0, 0, 0];
         crate::descriptor::create_uav(std::ptr::null(), res, std::ptr::null(), &uav, handle);
         let (queue, fence) = (1 + n, 11 + n);
         t.texture_created(key, info.clone());
         assert!(t.realize(key), "{swizzle:?}");
         let heap = t.host.heap(HeapKind::Resource, handle, 8).unwrap();
         let pso = t.host.compute_pipeline(dxil, [8, 8, 1]).unwrap();
-        let mut l = NativeList::default();
-        l.set_heaps(Some(&heap), None);
-        l.set_compute_pipeline(&pso);
-        l.set_compute_root_table(0, &heap, 0);
-        l.dispatch(W / 8, W / 8, 1).unwrap();
+        let dispatch = || {
+            let mut list = NativeList::default();
+            list.set_heaps(Some(&heap), None);
+            list.set_compute_pipeline(&pso);
+            list.set_compute_root_table(0, &heap, 0);
+            list.dispatch(width / 8, width / 8, 1).unwrap();
+            list
+        };
         t.ensure_queue(queue).unwrap();
         let (copied, bytes, checks) = (t.stats.copied_back, t.stats.copied_back_bytes, t.stats.copy_back_checks);
-        t.submit(queue, vec![(l, vec![])]);
-        t.signal_queue(queue, fence, 0, 1);
+        let mut value = 1;
+        if water {
+            t.submit(queue, vec![(dispatch(), vec![])]);
+            t.signal_queue(queue, fence, 0, value);
+            // Replace the mapping even though the pool, offset, and every byte are identical.
+            let pools = t.host.memory();
+            pools.unmapped(pool.mem.alias as usize, pool.mem.len);
+            pools.mapped(pool.mem.alias as usize, pool.mem.len, &pool_info, 0);
+            let start = std::time::Instant::now();
+            while !t.try_wait(fence, 0, value) {
+                assert!(start.elapsed().as_secs() < 10, "the dispatch did not complete");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(t.stats.copy_back_checks, checks, "checked a stale mapping");
+            assert_eq!(t.stats.copied_back, copied, "wrote into a stale mapping");
+            value += 1;
+        }
+        t.submit(queue, vec![(dispatch(), vec![])]);
+        t.signal_queue(queue, fence, 0, value);
         let start = std::time::Instant::now();
-        while !t.try_wait(fence, 0, 1) {
+        while !t.try_wait(fence, 0, value) {
             assert!(start.elapsed().as_secs() < 10, "the dispatch did not complete");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -1481,30 +1509,30 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
         // The value shows, so the memory is there already.
         let mut out = vec![0u8; info.size];
         assert!(crate::native::safe_read(pool.va(0) as *const u8, &mut out));
-        let linear: Vec<u8> = (0..W)
-            .flat_map(|y| (0..W).flat_map(move |x| [x as u8, y as u8, 64, 255]))
-            .collect();
-        let mut want = vec![0u8; info.size];
-        info.layout
-            .tile(&mut want, 0, 0, &linear, W as usize * 4, linear.len())
-            .unwrap();
-        assert!(out == want, "{swizzle:?}: title memory is not the retiled texels");
+        let row = width as usize * 4;
+        let mut linear = vec![0u8; row * width as usize];
+        let pitch = linear.len();
+        info.layout.detile(&out, 0, 0, &mut linear, row, pitch).unwrap();
+        for (i, pixel) in linear.chunks_exact(4).enumerate() {
+            let (x, y) = (i % width as usize, i / width as usize);
+            if water {
+                let height = f32::from_le_bytes(pixel.try_into().unwrap());
+                assert!((height - x as f32 / 255.0).abs() < 1e-6, "{x},{y}: {height}");
+            } else {
+                assert_eq!(pixel, [x as u8, y as u8, 64, 255], "{swizzle:?} at {x},{y}");
+            }
+        }
         // Our own write is not mistaken for the title's: nothing is uploaded again.
         let uploads = t.uploads_of(key);
         t.sync_textures();
         assert_eq!(t.uploads_of(key), uploads, "{swizzle:?}");
         // The title writes the memory while the same work runs: its bytes stay.
-        let mut l = NativeList::default();
-        let heap = t.host.heap_at(handle).unwrap().0;
-        l.set_heaps(Some(&heap), None);
-        l.set_compute_pipeline(&pso);
-        l.set_compute_root_table(0, &heap, 0);
-        l.dispatch(W / 8, W / 8, 1).unwrap();
-        t.submit(queue, vec![(l, vec![])]);
-        t.signal_queue(queue, fence, 0, 2);
+        value += 1;
+        t.submit(queue, vec![(dispatch(), vec![])]);
+        t.signal_queue(queue, fence, 0, value);
         pool.write(0, &vec![0x5Au8; info.size]);
         let start = std::time::Instant::now();
-        while !t.try_wait(fence, 0, 2) {
+        while !t.try_wait(fence, 0, value) {
             assert!(start.elapsed().as_secs() < 10, "the dispatch did not complete");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
