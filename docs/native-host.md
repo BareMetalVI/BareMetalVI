@@ -887,7 +887,7 @@ Tools (all off by default): `BAREMETAL_TRACE_TARGETS=1` logs per present which t
 #### Extra vertex outputs, periodic dumps, first content draws
 
 * Guess: a pixel shader's `TEXCOORD` n that the vertex shader does not write is declared as an (undefined) vertex output (`Options::extra_params`, made at the draw by `Shader::translate_extra`), as the converter refuses a pipeline whose fragment inputs the vertex stage lacks. After it every draw of the boot has a host pipeline (`no_pipeline=0` to frame ~900).
-* `BAREMETAL_DUMP_TARGETS=<dir>,<seconds>,<every>` dumps repeatedly (files `t<n>_<second>.ppm`).
+* `BAREMETAL_DUMP_TARGETS=<dir>,<seconds>,<every>` dumps repeatedly (files `t<n>_<second>.ppm`). It needs `BAREMETAL_TRACE_TARGETS=1`. The reads do not wait for the GPU, so a due dump holds that present 150 ms first, for the frame to finish (`BAREMETAL_TRACE_PASSES` dumps do not wait: one of them showed a frame 11 % drawn).
 * First content draws (frame ~830 on, ~20 per frame into a 3840x2160 RGBA8 target with depth, after the DirectStorage load): with the real shaders the target stays black; with `BAREMETAL_DEBUG_PS_RED=1` a red band covers the bottom ~9% of the target, its right edge slanting (a ground-like surface seen from a camera: real geometry reaching the screen through the real vertex shaders). So the vertex path draws; the real pixel shaders write black there (probably sampling textures not streamed in yet, not examined).
 
 #### The content draws (`BAREMETAL_TRACE_CONTENT=<dir>[,<seconds>[,<format>]]`)

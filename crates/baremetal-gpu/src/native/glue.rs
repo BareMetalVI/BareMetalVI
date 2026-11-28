@@ -673,6 +673,9 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
         return;
     }
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    // The reads below do not wait for the GPU: hold the present so the frame it shows finishes
+    // first (the pass-trace dumps, which do not wait, showed one frame 11 % drawn).
+    std::thread::sleep(std::time::Duration::from_millis(150));
     // Which frame the dumps are of, and whether `BAREMETAL_SKIP_DRAWS` dropped its draws.
     tracing::info!(present = PRESENTS.load(Ordering::Relaxed), skip_draws = skipping().is_some(), secs = now, "targets dumped of this frame");
     with_title(|t| {
