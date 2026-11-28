@@ -3250,6 +3250,27 @@ fn dropped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str, record: Option
     }
 }
 
+/// `BAREMETAL_TRACE_RECTS=1`: the first 16 indexed rectangle-list draws the host drops, with
+/// their shaders, targets, arguments (`how`) and the first 12 indices from `first` as title memory
+/// holds them now. Off unless set.
+fn trace_rect_drop(l: &MetalList, first: u32, how: &str) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !env_set!("BAREMETAL_TRACE_RECTS") || N.fetch_add(1, Ordering::Relaxed) >= 16 {
+        return;
+    }
+    let indices = l.list.index_buffer().map(|(at, size, wide)| {
+        let width = if wide { 4 } else { 2 };
+        let at = at + u64::from(first) * width;
+        let bytes = super::textures::read_memory(at as *const u8, (12 * width) as usize);
+        let ix: Vec<u32> = bytes
+            .chunks_exact(width as usize)
+            .map(|c| if wide { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) } else { u32::from(u16::from_le_bytes([c[0], c[1]])) })
+            .collect();
+        format!("{at:#x} size {size} wide {wide} first {ix:?}")
+    });
+    tracing::info!(shaders = ?stage_hashes(l.pipeline), targets = ?l.targets, how, ?indices, "dropped indexed rectangle list");
+}
+
 /// The stages of title pipeline `pipeline` with their shader hashes (for traces).
 fn stage_hashes(pipeline: usize) -> Vec<String> {
     crate::pipeline::native_stages(pipeline as This)
@@ -3751,6 +3772,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
         if let Some(rect) = made {
             if rect || l.topology == 17 {
                 // Indexed expansion also needs the other two indices, not just a vertex ID.
+                trace_rect_drop(l, first, &format!("direct indices {indices} instances {instances} first {first} base {base} first_instance {first_instance}"));
                 dropped("an indexed rectangle-list draw");
                 if pass_on() {
                     pass_note_op(l, "DROPPED-indexed-rect-list", None, None);
@@ -3885,6 +3907,9 @@ pub(crate) fn execute_indirect(
             with_list(this, |t, l| match (start = std::time::Instant::now(), graphics(t, l, false)).1 {
                 // shortcut: an indexed rectangle list is not drawn, as directly.
                 Some(rect) if (rect || l.topology == 17) && command == Command::DrawIndexed => {
+                    let words = flow_words(records).zip(flow_words(records + 12));
+                    let first = words.map_or(0, |(a, _)| a[2]);
+                    trace_rect_drop(l, first, &format!("indirect max {max} stride {stride} counted {} record {records:#x} words now {words:?}", count.is_some()));
                     dropped("an indirect rectangle-list draw");
                     if pass_on() {
                         pass_note_op(l, &format!("DROPPED-indirect-rect-list n={max}"), None, None);

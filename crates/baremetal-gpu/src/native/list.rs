@@ -2035,6 +2035,11 @@ impl<B: GraphicsBackend> NativeList<B> {
         }
     }
 
+    /// The bound index buffer: address, size and whether indices are 32-bit.
+    pub fn index_buffer(&self) -> Option<(u64, u32, bool)> {
+        self.state.index
+    }
+
     pub fn clear_index_buffer(&mut self) {
         self.state.index = None;
     }
