@@ -692,7 +692,7 @@ translate (compute `28a2afab9c479d55`, `825365a94651e7ea`, `9171e6576a99ef14`,
 `b797dd042ea5b43c`, three pixel and two vertex programs), none regress, 3 outputs change (joins
 now numbers: copies of an EXEC mask in `0ef1184e45342d20`, of a constant-buffer dword in two
 vertex programs), and 137 compute programs move on to "a descriptor read only as data". Tests: `gfx_refusal_tests::a_join_of_swapped_copies_of_one_value_is_that_value`,
-`a_join_of_copies_of_two_values_stays_refused`.
+`a_join_of_copies_of_two_values_is_refused_on_the_fast_path_and_runs_in_lockstep` (two values stay refused where each lane takes its own edge; a 32-lane program now runs them in lockstep, below).
 
 Three more forms of a per-lane join, ported from VIctory-macOS 6f8fe556 (the ray-traced shadow
 traces' BVH walks, `CS_RTShadowTrace32*`):

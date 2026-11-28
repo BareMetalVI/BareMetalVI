@@ -431,6 +431,10 @@ struct Lower<'a> {
     /// incoming values are still to fill (block, phi index, lane).
     spill_phis: Map<(Value, u32), V>,
     pending_spills: Vec<(V, usize, usize, u32)>,
+    /// [`Lower::mask_join_number`]: the two phis made for a lane-mask join read as a number in
+    /// lockstep, and those still to fill (block, phi index).
+    mask_numbers: Map<Value, (V, V)>,
+    pending_numbers: Vec<((V, V), usize, usize)>,
     /// Phis that code reads. Left a std set: [`Lower::live_edges`] starts
     /// its walk in this set's iteration order, and few phis are read.
     read_phis: HashSet<Value>,
@@ -1343,6 +1347,8 @@ impl<'a> Lower<'a> {
             data_phis: Vec::new(),
             spill_phis: Map::default(),
             pending_spills: Vec::new(),
+            mask_numbers: Map::default(),
+            pending_numbers: Vec::new(),
             read_phis: HashSet::new(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
@@ -2961,6 +2967,12 @@ impl<'a> Lower<'a> {
     /// What lane `lane` of VGPR value `v` holds when every path to it fills that lane with
     /// `v_writelane_b32` of an SGPR or constant (an SGPR spill): the value written, or a phi
     /// of them at a VGPR join. With `make` unset only checks (`seen`: joins on the way).
+    ///
+    /// In lockstep every thread takes the wave's one way, so the lane holds what that way last
+    /// wrote, as on the console: a lane mask spilled there is its number, and a way that never
+    /// wrote the lane brings the register as the program found it, which the console leaves
+    /// undefined (0 here: the compiler reads it back only where the value is not used, as at
+    /// the join after an if the wave skipped).
     fn spill_slot(
         &mut self,
         v: Value,
@@ -3000,7 +3012,11 @@ impl<'a> Lower<'a> {
             self.pending_spills.push((x, b, i, lane));
             return Ok(x);
         }
-        let inst = self.def_inst(v).ok_or(NOT)?;
+        let lockstep = self.x.st.lockstep;
+        let Some(inst) = self.def_inst(v) else {
+            let found = lockstep && p.inputs.iter().any(|i| i.1 == v);
+            return if found { Ok(self.s.m.i32(0)) } else { Err(NOT) };
+        };
         let Fields::Valu(w) = &inst.fields else { return Err(NOT) };
         let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
             return Err(NOT);
@@ -3015,9 +3031,18 @@ impl<'a> Lower<'a> {
             Operand::Scalar { code: NULL, .. } => 0,
             Operand::Scalar { code, .. } => {
                 let x = inst.read(Reg::S(code)).ok_or(NOT)?;
+                let st = self.x.st;
+                let mask = lockstep && (st.masks.contains_key(&x) || st.highs.contains_key(&x));
                 // Values made by now (on a back edge, by the time phis are filled).
                 return match self.vals.get(&x) {
                     Some(&Val::I32(x)) => Ok(x),
+                    _ if mask && make => {
+                        let was = std::mem::replace(&mut self.mask_ok, true);
+                        let x = self.i32_of(x);
+                        self.mask_ok = was;
+                        x
+                    }
+                    _ if mask => Ok(self.s.m.i32(0)),
                     None if !make => Ok(self.s.m.i32(0)),
                     _ => Err(NOT),
                 };
@@ -3045,6 +3070,11 @@ impl<'a> Lower<'a> {
         }
         if found.is_none() && self.predication.is_some() && self.phi_at.contains_key(&v) {
             return self.predicate_data_phi(v);
+        }
+        if self.mask_ok
+            && let Some(x) = self.exec_join_dword(v)
+        {
+            return x.map(Val::I32);
         }
         if let (Some(Val::Missing(_)), Some(&u)) = (found, self.uniform_scc.get(&v)) {
             let at = match self.def_block.get(&v) {
@@ -3406,6 +3436,38 @@ impl<'a> Lower<'a> {
         Ok(if high { y } else { x })
     }
 
+    /// Both dwords of the lane mask joined by phi `i` of block `b` (`lo`, its low dword's
+    /// value), in lockstep: every thread enters the block along the one edge its console wave
+    /// takes, so the register holds the number that edge brought, as it does on the console.
+    /// A phi of those numbers, filled in [`Self::fill_phis`].
+    fn mask_join_number(&mut self, lo: Value, b: usize, i: usize) -> Result<(V, V), Why> {
+        if let Some(&xy) = self.mask_numbers.get(&lo) {
+            return Ok(xy);
+        }
+        let at = self.block[b].ok_or("an unreachable join")?;
+        let x = self.s.m.phi(at, self.s.t.i32);
+        let y = if self.x.native.wave64 { self.s.m.phi(at, self.s.t.i32) } else { self.s.m.i32(0) };
+        self.mask_numbers.insert(lo, (x, y));
+        self.pending_numbers.push(((x, y), b, i));
+        Ok((x, y))
+    }
+
+    /// A dword of EXEC joined at a block entry, in lockstep, where the structure tracks no mask
+    /// for it (nothing reads it as one): the number the wave's edge brought
+    /// ([`Self::mask_join_number`]). None for any other value.
+    fn exec_join_dword(&mut self, v: Value) -> Option<Result<V, Why>> {
+        let &(b, i) = self.phi_at.get(&v).filter(|_| self.x.st.lockstep)?;
+        let phis = &self.x.p.blocks[b].phis;
+        match phis[i].reg {
+            Reg::S(EXEC) => Some(self.mask_join_number(v, b, i).map(|xy| xy.0)),
+            Reg::S(c) if c == EXEC + 1 && self.x.native.wave64 => {
+                let lo = phis.iter().position(|f| f.reg == Reg::S(EXEC))?;
+                Some(self.mask_join_number(phis[lo].value, b, lo).map(|xy| xy.1))
+            }
+            _ => None,
+        }
+    }
+
     /// Both dwords of a mask holding lanes that do not reach the block
     /// writing it (a complement, a copy made where EXEC is not known), so
     /// no ballot there gives it: with console lanes, the scalar operation
@@ -3433,6 +3495,12 @@ impl<'a> Lower<'a> {
             return Err(STAGE);
         }
         let p = self.x.p;
+        // (In lockstep a join is the number its edge brought, a mask's or data.)
+        if self.x.st.lockstep
+            && let Some(&(b, i)) = self.phi_at.get(&lo)
+        {
+            return self.mask_join_number(lo, b, i);
+        }
         // A register the compiler reuses: a mask on one path, data on another.
         if let Some(&(b, i)) = self.phi_at.get(&lo)
             && p.blocks[b].phis[i]
@@ -3458,17 +3526,24 @@ impl<'a> Lower<'a> {
         };
         let wave64 = self.x.native.wave64;
         let width = if wave64 { "_b64" } else { "_b32" };
-        let op = inst
-            .name()
-            .strip_prefix("s_")
-            .and_then(|n| n.strip_suffix(width))
-            .ok_or(WIDTH)?;
+        let named = |width| inst.name().strip_prefix("s_").and_then(|n| n.strip_suffix(width));
+        // A 32-lane program working on two mask registers at once (the swap of two pairs by
+        // three `s_xor_b64`, a copy by `s_mov_b64`): each dword of a bitwise 64-bit operation
+        // is that operation on the operands' same dword. `half` is the dword `lo` is.
+        let pair = !wave64
+            && self.mask_data == MaskData::Console
+            && matches!(
+                named("_b64"),
+                Some("mov" | "not" | "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor")
+            );
+        let half = u8::from(pair && inst.write(Reg::S(*code + 1)) == Some(lo));
+        let op = named(if pair { "_b64" } else { width }).ok_or(WIDTH)?;
         let (save, f_op) = match (op.strip_suffix("_saveexec"), op.strip_suffix("_wrexec")) {
             (Some(f), _) => (Some(true), f),
             (_, Some(f)) => (Some(false), f),
             _ => (None, op),
         };
-        let writes_dst = inst.write(Reg::S(*code)) == Some(lo);
+        let writes_dst = inst.write(Reg::S(*code + half)) == Some(lo);
         let writes_exec = inst.write(Reg::S(EXEC)) == Some(lo);
         // (EXEC written besides the destination: a saveexec's new mask, modelled on console lanes.)
         if !writes_dst && !writes_exec
@@ -3642,10 +3717,11 @@ impl<'a> Lower<'a> {
                 return Ok((self.s.m.bin(at, Bin::Or, low, high), self.s.m.i32(0)));
             }
             let mut out = [self.s.m.i32(0); 2];
-            for h in 0..1 + u8::from(wave64) {
+            // (Both dwords of a 64-lane mask; of a 32-lane one its own, `half` in a pair.)
+            for h in half..=half.max(u8::from(wave64)) {
                 let a = word(self, 0, h)?;
                 let ones = self.s.m.i32(u32::MAX);
-                out[usize::from(h)] = match f_op {
+                out[usize::from(h - half)] = match f_op {
                     "mov" if save.is_none() => a,
                     "not" if save.is_none() => self.s.m.bin(at, Bin::Xor, a, ones),
                     "wqm" if save.is_none() => self.wqm_word(at, a),
@@ -17393,6 +17469,38 @@ impl<'a> Lower<'a> {
         (slot < limit).then_some(())
     }
 
+    /// Fills the phis [`Self::mask_join_number`] made for phi `i` of block `b`: what each edge
+    /// brings as a number, a mask's or data.
+    fn fill_number(&mut self, ((x, y), b, i): ((V, V), usize, usize)) -> Result<(), Stop> {
+        let p = self.x.p;
+        let phi = &p.blocks[b].phis[i];
+        let offset = p.blocks[b].offset;
+        // The high dword's join, in a wave64 program.
+        let high = match self.pair_high(phi.value).and_then(|h| self.phi_at.get(&h)) {
+            Some(&(hb, hi)) if hb == b => Some(&p.blocks[hb].phis[hi]),
+            None if !self.x.native.wave64 => None,
+            _ => return Err(unsupported(offset, "a lane-mask join whose high dword joins elsewhere")),
+        };
+        let (mut los, mut his) = (Vec::new(), Vec::new());
+        for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+            let Some(qb) = self.tail[q] else { continue };
+            let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+            let was = std::mem::replace(&mut self.mask_ok, true);
+            let lo = self.i32_of(phi.args[n]);
+            let hi = high.map(|h| self.i32_of(h.args[n]));
+            self.mask_ok = was;
+            los.push((lo.map_err(|w| unsupported(offset, w))?, qb));
+            if let Some(hi) = hi {
+                his.push((hi.map_err(|w| unsupported(offset, w))?, qb));
+            }
+        }
+        self.s.m.set_phi(x, los);
+        if high.is_some() {
+            self.s.m.set_phi(y, his);
+        }
+        Ok(())
+    }
+
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         let live = self.live_edges();
@@ -17486,28 +17594,39 @@ impl<'a> Lower<'a> {
         if !retry.is_empty() {
             return Err(Stop::Retry(retry));
         }
-        while let Some((x, b, i, lane)) = self.pending_spills.pop() {
-            let mut incoming = Vec::new();
-            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                let Some(qb) = self.tail[q] else { continue };
-                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                let a = p.blocks[b].phis[i].args[n];
-                let y = self
-                    .spill_slot(a, lane, &mut Vec::new(), true)
-                    .map_err(|w| unsupported(p.blocks[b].offset, w))?;
-                incoming.push((y, qb));
-            }
-            self.s.m.set_phi(x, incoming);
-        }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }
         let mut mesh_split = None;
         let mut idom = Vec::new();
         loop {
-            // Either kind of join can ask for the other: drain both.
+            // Each kind of join can ask for another's: drain them all.
             self.fill_numeric_masks().map_err(|why| unsupported(0, why))?;
-            let Some((v, b, i)) = self.pending_masks.pop() else { break };
+            while let Some(n) = self.pending_numbers.pop() {
+                self.fill_number(n)?;
+            }
+            while let Some((x, b, i, lane)) = self.pending_spills.pop() {
+                let mut incoming = Vec::new();
+                for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                    let Some(qb) = self.tail[q] else { continue };
+                    let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                    let a = p.blocks[b].phis[i].args[n];
+                    let y = self
+                        .spill_slot(a, lane, &mut Vec::new(), true)
+                        .map_err(|w| unsupported(p.blocks[b].offset, w))?;
+                    incoming.push((y, qb));
+                }
+                self.s.m.set_phi(x, incoming);
+            }
+            let Some((v, b, i)) = self.pending_masks.pop() else {
+                if self.pending_numbers.is_empty()
+                    && self.pending_spills.is_empty()
+                    && self.pending_numeric_masks.is_empty()
+                {
+                    break;
+                }
+                continue;
+            };
             let phi = &p.blocks[b].phis[i];
             let offset = p.blocks[b].offset;
             // The high dword's join, in a wave64 program.
@@ -17675,6 +17794,18 @@ impl<'a> Lower<'a> {
                         return Err(unsupported(offset, HOST_LANES));
                     }
                     (None, Some(Val::I32(_))) => return Err(unsupported(offset, DIVERGENT)),
+                    // In lockstep the edge is the wave's: the lane's bit of the number it brings,
+                    // where that has one after all (EXEC joined earlier, which no mask tracks);
+                    // where not, the refusal says what it is.
+                    (None, Some(Val::Missing(_))) if number && self.x.st.lockstep => {
+                        let was = std::mem::replace(&mut self.mask_ok, true);
+                        let word = self.i32_of(arg);
+                        let hi = high.map(|h| self.i32_of(h.args[n])).transpose();
+                        self.mask_ok = was;
+                        let word = word.map_err(|w| unsupported(offset, w))?;
+                        let hi = hi.map_err(|w| unsupported(offset, w))?;
+                        self.lane_bit(qb, word, hi)
+                    }
                     (None, Some(Val::Missing(_))) => return Err(unsupported(offset, MISSING)),
                     (None, Some(Val::Bit(_))) => return Err(unsupported(offset, BIT)),
                     (None, None) => return Err(unsupported(offset, NONE)),
