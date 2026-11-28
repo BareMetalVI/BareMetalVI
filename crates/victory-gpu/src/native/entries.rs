@@ -121,9 +121,82 @@ impl<T> std::ops::Index<&usize> for Entries<T> {
     fn index(&self, index: &usize) -> &T { self.get(index).expect("occupied entry") }
 }
 
+/// Entries that show a depth texture or a plane of its twin, each with the depth texture's key
+/// (`NativeHeap::twin_uavs`, `twin_srvs`, `depth_srvs`), and how many entries show each key. A
+/// shader that takes views from the heap at indices it computes may reach any entry: the keys
+/// say which depth textures without a walk of the heap (`NativeHost::twin_copies_before`).
+pub struct DepthEntries {
+    entries: Entries<usize>,
+    keys: std::collections::HashMap<usize, u32>,
+}
+
+impl DepthEntries {
+    pub fn new(count: usize, dense: bool) -> Self {
+        Self { entries: Entries::new(count, dense), keys: Default::default() }
+    }
+
+    #[inline]
+    pub fn get(&self, index: &usize) -> Option<&usize> { self.entries.get(index) }
+    #[inline]
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+
+    pub fn insert(&mut self, index: usize, key: usize) -> Option<usize> {
+        let old = self.entries.insert(index, key);
+        if let Some(old) = old {
+            self.forget_key(old);
+        }
+        *self.keys.entry(key).or_default() += 1;
+        old
+    }
+
+    pub fn remove(&mut self, index: &usize) -> Option<usize> {
+        let old = self.entries.remove(index);
+        if let Some(old) = old {
+            self.forget_key(old);
+        }
+        old
+    }
+
+    fn forget_key(&mut self, key: usize) {
+        if let Some(n) = self.keys.get_mut(&key) {
+            *n -= 1;
+            if *n == 0 {
+                self.keys.remove(&key);
+            }
+        }
+    }
+
+    /// The held entries of `range` in index order.
+    pub fn for_each_in(&self, range: std::ops::Range<usize>, f: impl FnMut(usize, &usize)) { self.entries.for_each_in(range, f) }
+
+    /// Every key some entry shows, in no order.
+    pub fn keys(&self) -> impl Iterator<Item = usize> + '_ { self.keys.keys().copied() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keys follow inserts that replace another key's entry and removes, in both layouts.
+    #[test]
+    fn depth_entries_count_the_entries_of_each_key() {
+        for dense in [true, false] {
+            let mut e = DepthEntries::new(16, dense);
+            assert_eq!(e.insert(1, 0xA), None);
+            assert_eq!(e.insert(2, 0xA), None);
+            assert_eq!(e.insert(3, 0xB), None);
+            assert_eq!(e.insert(3, 0xA), Some(0xB), "a new view over the entry of another");
+            let mut keys: Vec<_> = e.keys().collect();
+            keys.sort_unstable();
+            assert_eq!(keys, [0xA], "dense {dense}");
+            assert_eq!(e.remove(&1), Some(0xA));
+            assert_eq!(e.remove(&1), None);
+            assert_eq!(e.remove(&2), Some(0xA));
+            assert_eq!(e.keys().collect::<Vec<_>>(), [0xA], "one entry left");
+            assert_eq!(e.remove(&3), Some(0xA));
+            assert!(e.keys().next().is_none() && e.is_empty());
+        }
+    }
 
     /// The dense pages against the reference map under random inserts and removes.
     #[test]

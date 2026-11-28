@@ -156,12 +156,12 @@ pub struct NativeHeap<B: GraphicsBackend> {
     pub unmapped: std::cell::RefCell<std::collections::BTreeSet<usize>>,
     /// The entries that show a plane of a depth texture's writable twin (an unordered access
     /// view of the depth texture, `NativeHost::twin_plane`), with the depth texture's key.
-    pub twin_uavs: std::cell::RefCell<Entries<usize>>,
+    pub twin_uavs: std::cell::RefCell<super::entries::DepthEntries>,
     /// Colour reads that follow an existing twin, without marking it written.
-    pub twin_srvs: std::cell::RefCell<Entries<usize>>,
+    pub twin_srvs: std::cell::RefCell<super::entries::DepthEntries>,
     /// The entries that show a depth texture itself (a shader resource view), with its key:
     /// what a use reads once the texture has a twin.
-    pub depth_srvs: std::cell::RefCell<Entries<usize>>,
+    pub depth_srvs: std::cell::RefCell<super::entries::DepthEntries>,
     /// With `VICTORY_TRACE_HEAP_SET`: the frame (+1; 0: never) each entry was last inside a table a
     /// draw or dispatch bound (diagnostics).
     pub used: std::cell::RefCell<Vec<u32>>,

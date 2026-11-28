@@ -20,8 +20,11 @@
 //!   other values there and compares them.
 //! - Uses are found per command at submission, from the entries of the tables it binds that
 //!   show the texture or its twin (the shader's declared extent of each table, which may be
-//!   more than it reads) and from its depth target. As on the D3D12 host, shaders that index
-//!   the heap themselves move nothing.
+//!   more than it reads), from its depth target, and from the views its shaders take from the
+//!   heap themselves (`Binding::heap_access`): the entry at a fixed index, or, at indices a
+//!   shader computes, every entry of the heap that shows a twinned texture: the sides those entries show
+//!   are current before it, and the twin is the newer after one that may write through them.
+//!   The D3D12 host's twin moves nothing for such shaders.
 //!
 //! shortcut: level 0 of slice 0 only (what the title's uses name).
 

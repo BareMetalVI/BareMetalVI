@@ -91,6 +91,8 @@ type ResolvedView<B> = (Rc<B>, *const u8, Option<SpanRef>);
 type TwinPlane<T> = (usize, usize, Rc<T>, [usize; 3]);
 #[cfg(target_os = "macos")]
 type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
+/// The twins a heap shows ([`NativeHost::twins_shown`]).
+type TwinsShown<B> = Vec<(Rc<Twin<B>>, [bool; 3])>;
 
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
@@ -211,6 +213,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     twins: RefCell<HashMap<usize, Option<Rc<Twin<B>>>>>,
     /// Copies between a depth texture and its twin so far, either way.
     twin_copies: std::cell::Cell<u64>,
+    /// Of those, the copies for views shaders take from the heap themselves.
+    twin_heap_copies: std::cell::Cell<u64>,
     /// The colour textures that can be render pass attachments ([`Self::register_attachable`]):
     /// what an unordered access clear can clear.
     clearable: RefCell<std::collections::HashSet<usize>>,
@@ -583,6 +587,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             depths: RefCell::default(),
             twins: RefCell::default(),
             twin_copies: std::cell::Cell::new(0),
+            twin_heap_copies: std::cell::Cell::new(0),
             clearable: RefCell::default(),
         }
     }
@@ -596,6 +601,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Copies between a depth texture and its writable twin so far ([`super::twin`]).
     pub fn twin_copies(&self) -> u64 {
         self.twin_copies.get()
+    }
+
+    /// Of [`Self::twin_copies`], those for views shaders take from the heap themselves.
+    pub fn twin_heap_copies(&self) -> u64 {
+        self.twin_heap_copies.get()
     }
 
     /// Texture `key`, registered as `texture`, is a depth texture as `desc` says: an unordered
@@ -1704,9 +1714,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             images: RefCell::new(super::list::Shown::new(count, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             unmapped: Default::default(),
-            twin_uavs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
-            twin_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
-            depth_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
+            twin_uavs: RefCell::new(super::entries::DepthEntries::new(count, self.dense_entries)),
+            twin_srvs: RefCell::new(super::entries::DepthEntries::new(count, self.dense_entries)),
+            depth_srvs: RefCell::new(super::entries::DepthEntries::new(count, self.dense_entries)),
             used: Default::default(),
             typed_pending: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
@@ -3182,9 +3192,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             images: RefCell::new(super::list::Shown::new(0, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             unmapped: Default::default(),
-            twin_uavs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
-            twin_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
-            depth_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
+            twin_uavs: RefCell::new(super::entries::DepthEntries::new(0, self.dense_entries)),
+            twin_srvs: RefCell::new(super::entries::DepthEntries::new(0, self.dense_entries)),
+            depth_srvs: RefCell::new(super::entries::DepthEntries::new(0, self.dense_entries)),
             used: Default::default(),
             typed_pending: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
@@ -3723,6 +3733,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// The twins heap `h` shows, each with whether an entry shows its depth texture (a read), a
+    /// plane of its twin for reading, and one for unordered access.
+    fn twins_shown(h: &NativeHeap<B>, twins: &HashMap<usize, Option<Rc<Twin<B>>>>) -> TwinsShown<B> {
+        let mut out: TwinsShown<B> = Vec::new();
+        for (kind, entries) in [&h.depth_srvs, &h.twin_srvs, &h.twin_uavs].into_iter().enumerate() {
+            for key in entries.borrow().keys() {
+                let Some(Some(t)) = twins.get(&key) else { continue };
+                match out.iter_mut().find(|(w, _)| Rc::ptr_eq(w, t)) {
+                    Some((_, uses)) => uses[kind] = true,
+                    None => {
+                        let mut uses = [false; 3];
+                        uses[kind] = true;
+                        out.push((t.clone(), uses));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// For each of `cmds`, the twin copies to run before it (the twin, and whether into the depth
     /// texture), in order; a command that has any starts a pass (`cut`). A command uses the
     /// depth side of a texture as its depth target, as a copy's source or destination, or
@@ -3737,19 +3767,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let of_texture = |t: &Rc<B::Texture>| twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t)).cloned();
         let mut pre: Vec<Vec<(Rc<Twin<B>>, bool)>> = vec![Vec::new(); cmds.len()];
+        // The twins each heap shows, once per heap that a shader indexing it itself binds.
+        let mut shown: Vec<(*const NativeHeap<B>, TwinsShown<B>)> = Vec::new();
         for (k, c) in cmds.iter().enumerate() {
             let mut out = Vec::new();
+            let pushed = std::cell::Cell::new(0usize);
             let mut need = |t: &Rc<Twin<B>>, side: u8, writes: bool| {
                 if let Some(to_depth) = t.need(side) {
                     out.push((t.clone(), to_depth));
+                    pushed.set(pushed.get() + 1);
                 }
                 if writes {
                     t.newer.set(side);
                 }
             };
-            let (root, binding, target) = match c {
-                Cmd::Dispatch { root, pso, .. } => (Some(root), pso.binding.as_ref(), None),
-                Cmd::Draw { root, binding, targets, .. } => (Some(root), binding.as_deref(), targets.depth.as_ref()),
+            let (root, binding, target, heap) = match c {
+                Cmd::Dispatch { root, pso, heaps, .. } => (Some(root), pso.binding.as_ref(), None, heaps.0.as_ref()),
+                Cmd::Draw { root, binding, targets, heaps, .. } => (Some(root), binding.as_deref(), targets.depth.as_ref(), heaps.0.as_ref()),
                 Cmd::Clear { color, depth, .. } => {
                     // An unordered access clear of a depth texture clears a plane of its twin.
                     if let Some((plane, _)) = color
@@ -3757,22 +3791,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     {
                         need(&t, twin::TWIN, true);
                     }
-                    (None, None, depth.as_ref().map(|d| &d.0))
+                    (None, None, depth.as_ref().map(|d| &d.0), None)
                 }
                 Cmd::CopyTexture { src, dst, .. } => {
                     if let Some(t) = of_texture(src) {
                         need(&t, twin::DEPTH, false);
                     }
-                    (None, None, Some(dst))
+                    (None, None, Some(dst), None)
                 }
                 Cmd::CopyTextureToBuffer { src, .. } => {
                     if let Some(t) = of_texture(src) {
                         need(&t, twin::DEPTH, false);
                     }
-                    (None, None, None)
+                    (None, None, None, None)
                 }
-                Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
-                Cmd::Copy { .. } | Cmd::Fill { .. } => (None, None, None),
+                Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst), None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } => (None, None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
             // write (a draw's depth state is not looked at: at worst one copy more).
@@ -3803,6 +3837,55 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 });
             }
+            // Views the shaders take from the heap themselves, which no table names
+            // (`Binding::heap_access`): the entry at a fixed index, and at indices a shader
+            // computes, every entry of the heap that shows a twinned depth texture. Before, such
+            // uses moved nothing: a read of a twin plane after draws into its depth texture read
+            // what compute had left there, and a depth-format read after compute wrote the twin
+            // read the depth texture from before.
+            let tabled = pushed.get();
+            if let (Some(b), Some(h)) = (binding, heap)
+                && h.kind == HeapKind::Resource
+            {
+                let of_key = |key: &usize| twins.get(key).and_then(Option::as_ref).filter(|t| !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)));
+                for stage in std::iter::once(&b.heap_access).chain(b.ps_heap_access.as_ref()) {
+                    for elem in &stage.bounded {
+                        let StageHeapElem::Fixed { index, writes } = *elem else { continue };
+                        let index = index as usize;
+                        if let Some(t) = h.depth_srvs.borrow().get(&index).and_then(of_key) {
+                            need(t, twin::DEPTH, false);
+                        }
+                        if let Some(t) = h.twin_srvs.borrow().get(&index).and_then(of_key) {
+                            need(t, twin::TWIN, false);
+                        }
+                        if let Some(t) = h.twin_uavs.borrow().get(&index).and_then(of_key) {
+                            need(t, twin::TWIN, writes);
+                        }
+                    }
+                    if !stage.unbounded {
+                        continue;
+                    }
+                    let shown = match shown.iter().position(|(p, _)| std::ptr::eq(*p, &**h)) {
+                        Some(i) => &shown[i].1,
+                        None => {
+                            shown.push((&**h as *const _, Self::twins_shown(h, &twins)));
+                            &shown.last().expect("just pushed").1
+                        }
+                    };
+                    for (t, [depth_read, twin_read, twin_write]) in shown {
+                        if target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)) {
+                            continue;
+                        }
+                        if *depth_read {
+                            need(t, twin::DEPTH, false);
+                        }
+                        if *twin_read || *twin_write {
+                            need(t, twin::TWIN, *twin_write && stage.unbounded_writes);
+                        }
+                    }
+                }
+            }
+            self.twin_heap_copies.set(self.twin_heap_copies.get() + (pushed.get() - tabled) as u64);
             if !out.is_empty() {
                 // `VICTORY_TRACE_TWIN=1`: each copy, and the kind of command it is for.
                 if env_set!("VICTORY_TRACE_TWIN") {

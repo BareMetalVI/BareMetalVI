@@ -44,6 +44,8 @@ mod texture_tests;
 mod tile_wave_tests;
 #[path = "title_tests.rs"]
 mod title_tests;
+#[path = "twin_heap_tests.rs"]
+mod twin_heap_tests;
 #[path = "volume_tests.rs"]
 mod volume_tests;
 

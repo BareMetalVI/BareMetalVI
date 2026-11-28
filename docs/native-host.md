@@ -3015,16 +3015,36 @@ G-buffer). The D3D12 host has had the fix since decision 0007 (`crates/victory-g
   view names (word 3 of a 2D view) instead of the depth texture.
 - At submission (`NativeHost::twin_copies_before`) each command's uses are found: the depth
   side as its depth target, as a texture copy's source or destination, or through a shader
-  resource view in a table it binds; the twin side through an unordered access view in one.
-  Where the side a command needs is the stale one, a blit pass before it copies each plane
+  resource view in a table it binds; the twin side through an unordered access view in one;
+  and the views its shaders take from the heap themselves (below). Where the side a command
+  needs is the stale one, a blit pass before it copies each plane
   through a host buffer (`BlitOp::CopyDepthPlane` names the plane of a combined format).
   `twin_copies` in the "native draws so far" line counts them.
 
 Differences from the D3D12 twin, and shortcuts, are listed at the top of `native/twin.rs`: the
 twin's depth plane is the host plane's own texel (32-bit floats for console format 118), so a
-value stored through a 16-bit view is not rounded to 16 bits; level 0 of slice 0 only; shaders
-that index the heap themselves move nothing. Test: `victory-gpu`
+value stored through a 16-bit view is not rounded to 16 bits; level 0 of slice 0 only. Test:
+`victory-gpu`
 `native::tests::state_tests::depth_a_compute_shader_writes_is_what_draws_test_equal_against`.
+
+Views a shader takes from the heap itself (#4). The title's shaders also take views from the
+resource heap themselves, at fixed indices or at indices they compute, and no table names those
+uses. They used to move nothing: a pixel or compute shader that read a twin plane after draws into (or a clear of) its
+depth texture read what compute had last left in the twin, and a depth-format view read after
+compute wrote the twin read the depth texture from before. The heap entries that show a depth
+texture or a twin plane are now counted by key (`DepthEntries`), and the planner adds, from each
+stage's `Binding::heap_access`: at a fixed heap index, that entry's use; at indices a shader
+computes, the use of every twinned texture the heap shows, its depth side if an entry shows the
+depth texture and its twin side if one shows a plane (written, if the stage may write through
+the heap and an unordered view of it is there). The twins a heap shows are listed once per
+submission. Conservative: a shader that reads no twin still waits for the copy, and one that
+may write through the heap makes every twin it can reach the newer side. `twin_heap_copies` in
+the "native draws so far" line counts these copies (they are part of `twin_copies`). Tests:
+`native::tests::twin_heap_tests::a_fixed_heap_index_read_of_a_twin_follows_the_depth_texture` and
+`a_computed_heap_index_read_of_a_twin_follows_the_depth_texture` (a 4x4 `D32_FLOAT` texture with a
+twin holding 0.25, cleared to 0.5, read through the twin's `R32_FLOAT` view at heap entry 1 by a
+pixel shader with a fixed index and a compute program that takes the index from memory: 0.5;
+before, 0.25 and no copy).
 
 The tiled lighting draws are rectangle lists (topology 17) of a described pipeline whose vertex
 shader takes everything from the vertex id, executed indirectly. These measurements preceded
