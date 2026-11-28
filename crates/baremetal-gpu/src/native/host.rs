@@ -2645,6 +2645,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::TableClean, 1);
                     frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
                 }
+                super::descriptor_trace::record(h.start, slot, (*at, end), 0, 0);
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -2768,7 +2769,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if complete && whole && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             }) { self.clean_tables.mark(table, dependencies); }
-            super::descriptor_trace::record(h.start, checked, changed);
+            super::descriptor_trace::record(h.start, slot, (*at, end), checked, changed);
         }
     }
 

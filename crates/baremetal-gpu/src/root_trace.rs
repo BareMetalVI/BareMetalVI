@@ -1,5 +1,5 @@
-//! `BAREMETAL_TRACE_ROOT_SIGNATURES=1`: each distinct root signature the title creates, once, with
-//! its version and every table range's flags (#15).
+//! `BAREMETAL_TRACE_ROOT_SIGNATURES=1` (or `BAREMETAL_TRACE_DESCRIPTORS`): each distinct root
+//! signature the title creates, once, with its version and every table range's flags (#15).
 //!
 //! Whether a range's descriptors are static or volatile decides when the host may read them:
 //! static descriptors are written by the time their table is set and do not change until the GPU
@@ -153,7 +153,10 @@ pub fn describe(p: &Parsed) -> String {
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_ROOT_SIGNATURES").is_some_and(|v| !v.is_empty() && v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("BAREMETAL_TRACE_ROOT_SIGNATURES").is_some_and(|v| !v.is_empty() && v != "0")
+            || crate::native::descriptor_trace::on()
+    })
 }
 
 /// The title created a root signature from `blob`: logged once per distinct blob with the switch.
