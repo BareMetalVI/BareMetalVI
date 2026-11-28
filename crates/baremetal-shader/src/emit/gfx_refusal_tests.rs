@@ -863,11 +863,10 @@ fn refusal1_console_layout_dependent_masks_remain_refused() {
 // Refusal #2: "a pixel system input the signature lacks"
 // =========================================================================
 
-/// A descriptor's dword that is no size, read as data, is refused naming it: the host has no
-/// value for the high address bits and stride, or the format (dword 0 is the view's address in
-/// title memory and is served).
+/// A buffer descriptor's dwords read as data are served: dword 0 and 1 from the view's address
+/// and stride, dword 3 as the host's nominal format and type word.
 #[test]
-fn descriptor_dwords_read_as_data_say_which() {
+fn descriptor_dwords_read_as_data_are_served() {
     use crate::native::tests::{fspx, fspx_resource};
     let program = |read: u32| {
         let code = [
@@ -891,20 +890,13 @@ fn descriptor_dwords_read_as_data_say_which() {
         let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
-    let prefix = "a descriptor's address or format read as data: ";
     // Dwords 0 and 1 are the view's address in memory, which the table holds and the
-    // translator's binding completes: both are served.
-    for read in [0x7E04_020C, 0x7E04_020D] {
+    // translator's binding completes; dword 3 (format and type) is the host's nominal word, which
+    // the console compiler reads to rebuild a raw twin of a structured view: all are served.
+    for read in [0x7E04_020C, 0x7E04_020D, 0x7E04_020F] {
         let ok = translate_with(&program(read), Options::default());
         assert!(ok.as_ref().is_ok_and(|s| s.view_addresses), "{read:x}: {:?}", ok.err());
     }
-    // Its dword 3 (format and type) is not.
-    let err = translate_with(&program(0x7E04_020F), Options::default()).err();
-    assert!(
-        matches!(err, Some(ShaderError::Unsupported { what, .. })
-            if what.strip_prefix(prefix) == Some("a buffer's dword 3 (format and type)")),
-        "{err:?}"
-    );
 }
 
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a
@@ -1108,6 +1100,43 @@ fn an_image_descriptors_tail_dwords_read_as_data_translate() {
         0x0006_0200, // image_load v[2:5], v[0:1], s[24:31] dmask:0xf dim:2D unorm
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         0x7E02_021D, // v_mov_b32 v1, s29 (dword 5)
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    let resources = [
+        fspx_resource(3, 3, 0, 0, 4, 0),
+        fspx_resource(0, 3, 8, 0, 4, 0),
+    ];
+    let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+    let program = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    let shader = translate_with(&program, Options::default());
+    assert!(shader.is_ok(), "{:?}", shader.err());
+}
+
+/// A cube's descriptor read as data beside a size query of it (`image_get_resinfo`, dim 3):
+/// its size fields are built from the view as a 2D view's are, with the cube type (11) in
+/// dword 3. The tiled-lighting programs size their cube probes so; they were refused as "an
+/// image dimension (cube or MSAA)".
+#[test]
+fn a_cube_descriptor_read_as_data_translates() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the result UAV)
+        0xBE8C_0388, // s_mov_b32 s12, 8 (the descriptor's byte offset)
+        0x8006_040C, // s_add_u32 s6, s4, s12
+        0x8007_FDFF,
+        0x0000_0000, // s_add_u32 s7, scc, 0
+        0xF40C_0603,
+        0xFA00_0000, // s_load_dwordx8 s[24:31], s[6:7], 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E00_0280, // v_mov_b32 v0, 0 (level 0)
+        0xF038_1F18,
+        0x0006_0200, // image_get_resinfo v[2:5], v0, s[24:31] dmask:0xf dim:CUBE unorm
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E02_021A, // v_mov_b32 v1, s26 (dword 2: width's high bits and height)
         0xE070_0000,
         0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
         0xBF81_0000, // s_endpgm

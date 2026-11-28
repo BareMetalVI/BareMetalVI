@@ -96,7 +96,7 @@ function tomsec(v,   n) {
   }
   if (ts != "") lastt = t
   if (line !~ /title shader refused|frame targets|dstorage|BacktraceBreakpad/ &&
-      line ~ /dropped|refused|not in a mapped pool|not mirrored|out of range|drops work|not implemented|not represent|without shaders|pool_corrupt|work held|no program/) {
+      line ~ /dropped|refused|not in a mapped pool|not mirrored|out of range|drops work|not implemented|not represent|without shaders|pool_corrupt|work held|pending queue work|held wait was broken|no program/) {
     x = line
     if (ts != "") { sub(/^[^ ]+ +[A-Z]+ +/, "", x) }
     x = norm(x); drop[x]++
@@ -347,6 +347,7 @@ metal: command buffer failed: NSError { code: 2, "Caused GPU Hang Error (0000000
 @ESC@[2m2026-01-01T00:00:05.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::host: submit timing: lists=2 cmds=17 prep=1.5ms encode_commit=0.3ms total=1.8ms
 @ESC@[2m2026-01-01T00:00:05.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::host: submit timing: lists=1 cmds=9 prep=2.5ms encode_commit=0.5ms total=3.0ms
 @ESC@[2m2026-01-01T00:00:05.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::textures: unmapped levels: 12.0MB in 3 levels of 2 textures (f28=10.0MB f45=2.0MB)
+@ESC@[2m2026-01-01T00:00:05.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::glue: pending queue work or incomplete fence: ["queue 0x1: 2 held, head for 2.0s, waits []"]
 baremetal: unhandled exception 0xc0000005 at image+0x1234 [0]
 baremetal: fatal signal 11 (code 1) at address 0x7ff8deadbeef
 LOG
@@ -355,6 +356,7 @@ LOG
   chk() { printf '%s\n' "$out" | grep -q -- "$1" || { echo "self-test FAIL: missing '$1'"; ok=0; }; }
   chk '32.0 fps'; chk '12.50 ms  frame=100 stage="pixel"'; chk '2 .*indirect execution dropped'
   chk 'Hang=1'; chk 'unhandled exception 0xc0000005 at image+0x1234'; chk 'last frame reached: 128'
+  chk '1 .*pending queue work or incomplete fence'
   chk 'calls 3 total 9.0 ms'; chk '1  translation: code at H: a thing'
   chk 'prewarm: 8192 shaders, 31 MB of DXIL, from t=+3.0s to t=+3.0s'
   chk 'at frame~128..128 (first t=+3.1s)'

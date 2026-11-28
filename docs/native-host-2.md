@@ -2,6 +2,24 @@
 
 Sections moved out of [native-host.md](native-host.md) to keep it under the size limit.
 
+## `MiniDumpWriteDump` (dbghelp.dll)
+
+`host.rs` and `minidump.rs` write a small minidump to the caller's file and returns TRUE. It does not write the full dump Windows does: no thread list, module list or memory. The dump has:
+
+- the header (`dump_type` as its flags);
+- a system-information stream (AMD64, Windows 10.0 build 26100, the host's CPU count);
+- the exception stream, with the faulting thread's `CONTEXT`, when `MINIDUMP_EXCEPTION_INFORMATION` is given;
+- the caller's `MINIDUMP_USER_STREAM_INFORMATION` streams as given (Breakpad passes its own there).
+
+Everything the caller points at is read fault-free (`safe_read`). Unreadable exception information leaves the stream out, and an unreadable context leaves the context out. At most 256 caller streams of at most 64 MiB each are copied; those limits are ours. `process`, `pid` and `callback` are not used: the dump is always of this process.
+
+Why (#10): after the title's watchdog stops it (`image+0x23cf683`), its Breakpad reporter faults again at `image+0x55e56f8`, in the report path. Those runs logged `GetProcAddress: not implemented dll="dbghelp.dll" symbol=MiniDumpWriteDump`. Later builds resolved it to a stub that failed with `ERROR_NOT_SUPPORTED`. Not verified: whether a dump that succeeds lets the reporter finish without the second fault. That needs a windowed crash run on this build.
+
+Guesses: the console's system reports itself as Windows 10.0, and the build is the GDK's (26100). Tests:
+
+- `minidump::tests` (header, system information, exception stream and context, unreadable pointers, the caller's streams)
+- `kernel::tests::native_module_paths_main_exports_dbghelp_and_callers`, step 3, which writes a dump through the bridge into a real file
+
 ## Shader and pipeline cache on disk (native path)
 
 On by default; `BAREMETAL_NO_SHADER_CACHE=1` turns it off (an empty value or `0` leaves it on). Everything lives under the cache folder (`cache_subdir("native-shaders")`, for example `~/.cache/baremetal/native-shaders/`), never in the repo, and is never sent anywhere. Translations live per translator build under `<translator>/translated/`, while `metal/`, `first-binds.txt` and `containers/` sit beside the build folders and are shared across translator changes (#19). Three layers, each written to a temporary name and renamed:
@@ -13,11 +31,11 @@ On by default; `BAREMETAL_NO_SHADER_CACHE=1` turns it off (an empty value or `0`
 Missing the converter is now a fast, loud failure instead of three cryptic texture-test panics: `test-native.sh` and `verify.sh` stop before cargo runs with the download instructions (#379). Pointing `BAREMETAL_MSC_DYLIB` at a converter bundled with another tool is not a substitute either: GPTK 4.0 beta 3's D3DMetal ships a `libmetalirconverter.dylib` whose load turns the baremetal-gpu suite from 3 cryptic failures into 129 (`shader_tests` included) - its generation differs from Apple's standalone package, and the standalone download (free with an Apple ID, https://developer.apple.com/metal/shader-converter/) is the real prerequisite (#379).
 - **Pipeline states** (`metal/pipelines-<gpu>.metalarchive`, `baremetal_metal::archive`): an `MTLBinaryArchive` of the compiled compute, render and mesh pipelines. A pipeline is looked up with `FailOnBinaryArchiveMiss`; on a miss it is compiled as before and added. A `pipeline-archive` thread serialises the archive every 5 s while pipelines are added (a write takes about half a second, and a cold world frame's thread waited for 21 of them, 10 s), and the backend does when it drops. Metal refuses an archive from another GPU or OS version; it is then replaced by an empty one. Limit: a run killed within 5 s of its last new pipeline loses those pipelines. Guess, marked in the code: Apple does not say an archive may be added to while another thread reads it, so adds hold a lock that lookups and the write share (`Archive::changing`), and a compile after a miss does not name the archive.
 - **Pipelines off the frame** (`Metal::create_compute_pipeline_within`, `create_render_pipeline_within`, `metal::within`, `Title::compile_wait`): a cold first world frame made about 210 compute pipelines one after another on the render thread, 97 s of Metal compiles and 10 s of library conversions in a 122 s pause; with only those moved off it, the same frame still ran into the title's 30 s watchdog on the library conversions and compiles of some 800 render and mesh pipelines. Every compute, render and mesh pipeline is now converted and compiled on a `pipeline-compile` thread (as many as cores, taking the pipeline asked for last first: that is the one a frame may be waiting for), and the device has `shouldMaximizeConcurrentCompilation` on. The frame that first asks for a pipeline waits for it only while it has budget left (`prewarm::FrameBudget`, the 10 s of the translations above); past it, it waits 20 ms a pipeline, which is enough for one the disk cache and the archive hold, so a warm frame that outlasts its budget still puts none off, until one is not made in that time; then not at all (`glue::compile_wait`; 20 ms each for 800 would be 16 s, and a fixed 2 s of them made each later cold frame 12 s instead of 10). A guessed pipeline is logged (`guessed pipeline`) once it is made, not at each draw that asks for it meanwhile. Past that the draw or dispatch is dropped that time, nothing is cached (`ShaderStats::put_off`), and a later one picks the pipeline up once it is made, without waiting (a first version waited again inside each later frame's budget, and the frames after the first stalled 10 s each in turn); the ones put off compile side by side meanwhile. The log says `pipelines put off for their compiles so far put_off=<n>` at each power of two. As with translations this is a host policy, not console behaviour: a pass the title runs once in such a frame stays undone. The 10 s compile deadline and crash memory of render pipelines cover compute and mesh pipelines too (#243); the deadline is 60 s now that compiles run side by side off the frame (a cold world frame's took up to 15 s each), and the slow-compile and at-submission archive writes of #243 are the `pipeline-archive` thread's. Tests: `metal::tests::a_pipeline_still_compiling_is_picked_up_later`, `shader_tests::a_compute_pipeline_put_off_is_made_by_a_later_use`, `shader_tests::render_pipelines_come_from_the_translated_shaders_and_the_streams_state`.
-- **Old builds** are deleted: each run stamps its build folder (`last-used`), and a background thread at start-up deletes all but the three used last, its own always kept, and never one stamped within the hour (both `game-run.sh` slots share one cache folder, so another run may still be using it) (`shader_cache::prune`). Only folders named by 16 hex digits are touched, so shared `metal/`, `containers/` and `first-binds.txt` stay; the same background thread prunes unused converted library files in `metal/` (`baremetal_metal::disk::prune`). The Wine path's folders are not pruned, since asking Wine for file times has hung its workers (#50). Tests: `shader_cache::tests::old_build_folders_are_pruned`, `shader_cache::tests::native_cache_separates_translations_by_build_and_shares_metal_folder`, `disk::tests::old_unused_libraries_are_pruned_while_recent_and_non_library_files_stay`.
+- **Old builds** are deleted: each run stamps its build folder (`last-used`), and a background thread at start-up deletes all but the three used last, its own always kept, and never one stamped within the hour (both `game-run.sh` slots share one cache folder, so another run may still be using it) (`shader_cache::prune`). Only folders named by 16 hex digits are touched, so shared `metal/`, `containers/`, `linked/` (which prunes its own `<build>` subfolders the same way, `linked_cache`) and `first-binds.txt` stay; the same background thread prunes unused converted library files in `metal/` (`baremetal_metal::disk::prune`). The Wine path's folders are not pruned, since asking Wine for file times has hung its workers (#50). Tests: `shader_cache::tests::old_build_folders_are_pruned`, `shader_cache::tests::native_cache_separates_translations_by_build_and_shares_metal_folder`, `linked_cache::tests::old_linked_build_folders_are_pruned_keeping_recent_and_current`, `disk::tests::old_unused_libraries_are_pruned_while_recent_and_non_library_files_stay`.
 - **Reading the log.** The `native shader translation ms=.. hit=..` and `metal: library conversion .. ms (.. from the disk cache: ..)` lines are written only for work of 20 ms or more, which a hit never takes, so every such line says `hit=false`, even when nearly everything hits. That is what made a tester's warm runs look as if they missed everything. `BAREMETAL_TRACE_SHADER_CACHE=1` adds a `native shader cache so far` line to each frame log (every 64 frames), with `shaders_cached` and `shaders_translated` (translations from the cache and made, `shader_cache::counts`) and `libraries_cached` and `libraries_converted` (Metal library lookups that found or missed their entry, `baremetal_metal::disk::counts`). We checked the keys on our own logs (27 November, about 20 groups of runs that share a slot and a build folder). Each group's first run had 3,600 to 4,600 slow translations, and the later runs of the same build had 0 or 1. The exceptions (52 to 790) were shaders the first run never reached: the cold run was killed by the watchdog before prewarming finished, or the warm run went further. Most of those containers had never missed before. No key part changes between runs: the container's bytes, the `Options` text, the build key (the translator's sources, `Cargo.lock`, the compiler, this encoding, the loop limit), and, for libraries, the DXIL, the root layout text, the entry and the converter's path, size and mtime. Translations are cold again after any change to `baremetal-shader` (except its `*_tests.rs` modules, which `build.rs` leaves out of the hash; `tests::test_modules_are_test_only` checks each is declared under a `cfg(test)`), `Cargo.lock` or `shader_cache.rs` (a new `<translator>/translated` folder), while `metal/` (converted libraries, `pipelines-<gpu>.metalarchive`, and `crash-<key>` markers) stays warm for every shader whose translated DXIL and root layout are unchanged (#19). Each `game-run.sh` slot has its own cache folder. Warm runs that still hit the title's watchdog (+0x23cf683, then +0x55e56f8) had no slow translations or conversions. Their world frames' first binds ended 23 to 27 s before the fault, and nothing was presented after that, so the stall there is not shader work. Tests: `shader_cache::tests::a_second_run_reads_the_first_runs_translations`, `shader_tests::byte_identical_dxil_across_translator_builds_reuses_metal_library_and_crash_cache`.
-- **Compiler crashes** (`metal/crash-<key>`, `baremetal_metal::disk::remember_crash`): Metal's compiler service crashes on some pipelines (`XPC_ERROR_CONNECTION_INTERRUPTED`, or `Compiler encountered an internal error` on macOS 15; see [#181](https://github.com/LakshanSivakumar/Native-Baremetal-macOS/issues/181)), and Metal retries before it reports the crash: about 0.7 s a pipeline on macOS 27, about 30 s on macOS 15, on the frame. The same seven G-buffer pipelines crashed it in every run of the world (`vertex a1785729710c22b3 pixel 80b896aafd2ec5f4` and six others), so the crash is the pipeline's, not the load's. Render, mesh and compute pipelines each compile on a thread of their own (`archive::compile_render`, `compile_mesh`, `compile_compute`); one that takes over 60 s is refused for the run (10 s while the frame's thread waited for it; see "Pipelines off the frame"). A crash, reported in time or after the deadline, is remembered by the stage DXIL and the OS build (`kern.osversion`), so later runs refuse the pipeline at once ("Metal's compiler crashed on it on an earlier run"). An OS update, or deleting the files, tries them again. Shortcut: a pipeline that compiles correctly but takes over 60 s is refused for that run and isn't archived. A compile that ends in a crash also spends the rest of that frame's pipeline budget (`glue::compile_failed`, `prewarm::FrameBudget::spend`): in a run on 27 November (commit 38786fd) nine `XPC_ERROR_CONNECTION_INTERRUPTED` refusals, all in `frame~2259` between 05:19:27.027 and 05:19:34.304, spent 7.3 s of one frame waiting for compiles that died, about 0.85 s each. With the budget spent the frame's other new pipelines are put off as they are past its budget, and made in later frames, where the crash memory refuses the bad ones at once. A frame a crash spent is handed no new pipeline at all: `glue::compile_wait` gives it not even the 20 ms window a pipeline the archive holds takes (`FrameBudget::spent_by_crash`), because the compiler service is down for the rest of that frame. In the run after the fix (commit d52860e7) the first crash of `frame~2347` (`vertex a1785729710c22b3 pixel 80b896aafd2ec5f4`, after a 677 ms mesh compile) spent the budget, and the same frame's next pipelines were put off within 22 ms (`put_off` 1, 2, 4); 15 frames logged the warning and none paid a second crash. Earlier, with only the budget spent (d52860e7's first form), 12 pipelines of one frame were still tried in 0.22 s and each failed at once, refused and remembered as a crash of its own although the service being down was not the pipeline's fault. It is a host policy, as above: the crashing pipeline's own compile still costs the frame what Metal spent on it (677 ms in that run; up to the frame's remaining budget, about 10 s on macOS 15). One warning a frame says so: `a compile crashed Metal's compiler; no new pipelines this frame`. Tests: `prewarm::tests::a_spent_frame_starts_the_next_one_whole`, `native::glue::a_compiler_crash_spends_the_frame_budget`.
+- **Compiler crashes** (`metal/crash-<key>`, `baremetal_metal::disk::remember_crash`): Metal's compiler service crashes on some pipelines (`XPC_ERROR_CONNECTION_INTERRUPTED`, or `Compiler encountered an internal error` on macOS 15; see [#181](https://github.com/LakshanSivakumar/Native-Baremetal-macOS/issues/181)), and Metal retries before it reports the crash: about 0.7 s a pipeline on macOS 27, about 30 s on macOS 15, on the frame. The same seven G-buffer pipelines crashed it in every run of the world (`vertex a1785729710c22b3 pixel 80b896aafd2ec5f4` and six others), so the crash is the pipeline's, not the load's. Render, mesh and compute pipelines each compile on a thread of their own (`archive::compile_render`, `compile_mesh`, `compile_compute`); one that takes over 60 s is refused for the run (10 s while the frame's thread waited for it; see "Pipelines off the frame"). A crash, reported in time or after the deadline, is remembered by the stage DXIL and the OS build (`kern.osversion`), so later runs refuse the pipeline at once ("Metal's compiler crashed on it on an earlier run"). An OS update, or deleting the files, tries them again. A pipeline that compiles correctly but takes over 60 s is refused for that run, and when its compile ends without an error it is added to the archive then (`Archive::keep_late`, on the compile's own thread), so the next run finds it there. Before, it was dropped, so a pipeline that compiles cold in nearly a minute was refused in every run: compute `b538852f58c99307` takes about 51 s cold on an M5 Pro outside a run (52 s after #43 changed its bytes), and over 60 s in the world beside other compiles. All three runs of #43 refused it, dev passed only from a warm Metal cache, and the interior entry lost about 450 frames to the pipelines put off around it. Tests: `archive::tests::a_compile_that_succeeds_past_its_deadline_is_kept`, `a_pipeline_kept_late_is_in_the_archive_for_the_next_run`. A compile that ends in a crash also spends the rest of that frame's pipeline budget (`glue::compile_failed`, `prewarm::FrameBudget::spend`): in a run on 27 November (commit 38786fd) nine `XPC_ERROR_CONNECTION_INTERRUPTED` refusals, all in `frame~2259` between 05:19:27.027 and 05:19:34.304, spent 7.3 s of one frame waiting for compiles that died, about 0.85 s each. With the budget spent the frame's other new pipelines are put off as they are past its budget, and made in later frames, where the crash memory refuses the bad ones at once. A frame a crash spent is handed no new pipeline at all: `glue::compile_wait` gives it not even the 20 ms window a pipeline the archive holds takes (`FrameBudget::spent_by_crash`), because the compiler service is down for the rest of that frame. In the run after the fix (commit d52860e7) the first crash of `frame~2347` (`vertex a1785729710c22b3 pixel 80b896aafd2ec5f4`, after a 677 ms mesh compile) spent the budget, and the same frame's next pipelines were put off within 22 ms (`put_off` 1, 2, 4); 15 frames logged the warning and none paid a second crash. Earlier, with only the budget spent (d52860e7's first form), 12 pipelines of one frame were still tried in 0.22 s and each failed at once, refused and remembered as a crash of its own although the service being down was not the pipeline's fault. It is a host policy, as above: the crashing pipeline's own compile still costs the frame what Metal spent on it (677 ms in that run; up to the frame's remaining budget, about 10 s on macOS 15). One warning a frame says so: `a compile crashed Metal's compiler; no new pipelines this frame`. Tests: `prewarm::tests::a_spent_frame_starts_the_next_one_whole`, `native::glue::a_compiler_crash_spends_the_frame_budget`.
 
-- **Prewarming** (`BAREMETAL_NO_SHADER_PREWARM=1` turns it off): each distinct shader the title registers is handed to the `shader-prewarm` threads (the performance cores but two, at least two, at the lowest priority of the default QoS class so the title's threads go first; `BAREMETAL_PREWARM_WORKERS=<n>` sets the number; a title thread that waits on a translation one of them holds lends it its priority) that call `Shader::native()` and drop the result, so translation happens during the title's load, off its threads. Without it the first world frame binds about 1,300 pipelines for the first time and translates each inline on the render thread; large compute shaders take 190-600 ms each (mostly structurisation), 60-70 of them add up to 25-29 s, and the title's own 30 s watchdog kills the game. `native()` is a `OnceLock`, so a bind that beats the pool waits for or does the translation itself, as before. The log says `shaders prewarmed n=<n> pending=<queued> dxil_mb=<held>` at each power of two; `dxil_mb` is the DXIL the prewarmed translations keep. Measured cold on an M5 Pro (series-s, 2026-11-27): the title registers about 21,600 shaders, the pool spends about 640 CPU-seconds on them (two thirds in the ~700 compute shaders of 64 KB or more; there are no larger pixel or vertex shaders), and the translations keep about 40 MB of DXIL while their containers are let go, so the prewarm adds no measurable peak memory (peak RSS 9.1 and 13.9 GB with it, 16.0 and 16.4 GB without; the spread between runs is larger than any effect). The world frame came 3-87 s later with it in those runs, within the spread of runs without it (158-202 s). On a cold cache, a pool of all cores but two took the cores the title's own threads needed: on an M5 Max (6 performance cores of 18; series-s, 27 November, a fresh cache folder per run) 16 workers dropped about 216 frames of the boot movie and menus in their first 50 s (39 seconds had a gap over 50 ms, the longest 1.9 s), and 4 workers about 50 (7 seconds, the longest 0.85 s), against about 70 for a warm cache with 16. With 4 the world still loaded (frame 2538 at 170 s, 1024 pipelines put off, no watchdog). Twelve of the 16 in the utility class was worse (freezes of up to 7 s): a title thread waiting on a translation a starved utility worker holds waits on its `OnceLock`, and the utility class keeps a thread on the slower cores. The pool takes first the shaders an earlier run bound (`baremetal_gpu::prewarm`). Each first bind adds the shader's short hash to `first-binds.txt` in the cache folder, beside the build folders. It names containers, not translations, so it outlives a translator change. The list is rewritten every 64 new entries through a temporary name, so a run the watchdog ends loses at most 63, and it holds at most 16,384. The next run reads it and queues those shaders ahead of the others, in the title's order within each queue. The log says `shader prewarm pool started threads=<n> first_binds=<listed>`. Tests: `prewarm::tests::shaders_bound_before_come_first`, `the_pool_is_the_performance_cores_but_two`, `the_list_keeps_earlier_runs_and_adds_this_ones`. For a run with no list (a tester's very first run), each frame has a budget of 10 s of wall time from its first new host pipeline (`glue::pipe`, `prewarm::FrameBudget`). Wall time, because the frame's thread also translates inline elsewhere (rectangle lists, extra parameters, thread counts): a first version that counted only the time spent making pipelines began putting them off 23 s into the frame. Once the budget is spent, a pipeline whose shaders are not translated yet is put off: its draw or dispatch is dropped that time, the result is not cached (a later draw makes it), and its shaders go to the front of the pool. The log says `pipelines put off for their translations so far put_off=<n>` at each power of two. This is a host policy, not console behaviour. It drops work only in a frame that would otherwise be held past the title's 30 s watchdog. A pass the title runs only once in such a frame stays undone. Guessed graphics pipelines' rectangle-list and extra-parameter translations (`glue::guess`) and thread-count compute translations (`glue::thread_pipe`) are budgeted the same way. Once the budget is spent, one that is not made yet (`Shader::rect_ready`, `Shader::threads_ready`, or not on disk, `shader_cache::native_present`) runs on a `shader-put-off` thread, one per variant at a time, and the draw or dispatch is dropped until it is done. In a warm run on 27 November, one such extra-parameter translation took 114 s inline in the world frame. Test: `prewarm::tests::each_frame_has_its_own_budget`.
+- **Prewarming** (`BAREMETAL_NO_SHADER_PREWARM=1` turns it off): each distinct shader the title registers is handed to the `shader-prewarm` threads (the performance cores but two, at least two, at the lowest priority of the default QoS class so the title's threads go first; `BAREMETAL_PREWARM_WORKERS=<n>` sets the number; a title thread that waits on a translation one of them holds lends it its priority) that call `Shader::native()` and drop the result, so translation happens during the title's load, off its threads. Without it the first world frame binds about 1,300 pipelines for the first time and translates each inline on the render thread; large compute shaders take 190-600 ms each (mostly structurisation), 60-70 of them add up to 25-29 s, and the title's own 30 s watchdog kills the game. `native()` is a `OnceLock`, so a bind that beats the pool waits for or does the translation itself, as before. The log says `shaders prewarmed n=<n> pending=<queued> dxil_mb=<held>` at each power of two; `dxil_mb` is the DXIL the prewarmed translations keep. Measured cold on an M5 Pro (series-s, 2026-11-27): the title registers about 21,600 shaders, the pool spends about 640 CPU-seconds on them (two thirds in the ~700 compute shaders of 64 KB or more; there are no larger pixel or vertex shaders), and the translations keep about 40 MB of DXIL while their containers are let go, so the prewarm adds no measurable peak memory (peak RSS 9.1 and 13.9 GB with it, 16.0 and 16.4 GB without; the spread between runs is larger than any effect). The world frame came 3-87 s later with it in those runs, within the spread of runs without it (158-202 s). On a cold cache, a pool of all cores but two took the cores the title's own threads needed: on an M5 Max (6 performance cores of 18; series-s, 27 November, a fresh cache folder per run) 16 workers dropped about 216 frames of the boot movie and menus in their first 50 s (39 seconds had a gap over 50 ms, the longest 1.9 s), and 4 workers about 50 (7 seconds, the longest 0.85 s), against about 70 for a warm cache with 16. With 4 the world still loaded (frame 2538 at 170 s, 1024 pipelines put off, no watchdog). Twelve of the 16 in the utility class was worse (freezes of up to 7 s): a title thread waiting on a translation a starved utility worker holds waits on its `OnceLock`, and the utility class keeps a thread on the slower cores. The pool takes first the shaders an earlier run bound (`baremetal_gpu::prewarm`). Each first bind adds the shader's short hash to `first-binds.txt` in the cache folder, beside the build folders. It names containers, not translations, so it outlives a translator change. The list is rewritten every 64 new entries through a temporary name, so a run the watchdog ends loses at most 63, and it holds at most 16,384. The next run reads it and queues those shaders ahead of the others, in the title's order within each queue. The log says `shader prewarm pool started threads=<n> first_binds=<listed>`. Tests: `prewarm::tests::shaders_bound_before_come_first`, `the_pool_is_the_performance_cores_but_two`, `the_list_keeps_earlier_runs_and_adds_this_ones`. For a run with no list (a tester's very first run), each frame has a budget of 10 s of wall time from its first new host pipeline (`glue::pipe`, `prewarm::FrameBudget`). Wall time, because the frame's thread also translates inline elsewhere (rectangle lists, extra parameters, thread counts): a first version that counted only the time spent making pipelines began putting them off 23 s into the frame. Once the budget is spent, a pipeline whose shaders are not translated yet is put off: its draw or dispatch is dropped that time, the result is not cached (a later draw makes it), and its shaders go to the front of the pool. The log says `pipelines put off for their translations so far put_off=<n>` at each power of two. This is a host policy, not console behaviour. It drops work only in a frame that would otherwise be held past the title's 30 s watchdog. A pass the title runs only once in such a frame stays undone. Guessed graphics pipelines' rectangle-list and extra-parameter translations (`glue::guess`), linked mesh+pixel translations (`glue::make_host_pipe`, `Shader::linked_ready`, cached on disk in `linked/<build>`), and thread-count compute translations (`glue::thread_pipe`) are budgeted the same way. Once the budget is spent, one that is not made yet (`Shader::rect_ready`, `Shader::linked_ready`, `Shader::threads_ready`, or not on disk, `shader_cache::native_present`) runs on a `shader-put-off` thread, one per variant at a time, and the draw or dispatch is dropped until it is done. In a warm run on 27 November, one such extra-parameter translation took 114 s inline in the world frame. Test: `prewarm::tests::each_frame_has_its_own_budget`.
 - **Translation time of the largest compute programs** (#64): the full indirect-light path (console compute descriptions answered) registers about forty compute programs of 160 to 250 KB. Three walks in `emit/lower.rs` went through the whole program for one value (`spill_of_missing` for each SGPR with no host value spilled to a VGPR lane, `width_bits_or_null_test`, and `def_inst` through its block), so one such program took 48 s offline to be refused and minutes on a prewarm worker; five of them held the four workers for a whole run, and a title thread that bound one waited for it inside `glue::pipe`, under the title's lock, with every other render worker behind it (the world froze at its third frame, GPU idle). They now read two indexes made once per program (`Lower::users`: the phis and instructions that read a value; `defs`: where it is written): 1.7 to 2.3 s for the same six programs (M5 Pro, six at once), same refusals at the same addresses. A sweep of the world corpus gives the same output for every shader.
 - **Warm-up ahead of a run** (`baremetal translate --cache`, no paths, on a Mac; `apps/baremetal/src/warm.rs`): translates the containers earlier runs kept, on every core (`--jobs`), with no title running. It is meant for the first run after the translator changed: that run's cache is cold, and its prewarm otherwise translates everything while the title loads (about 21,600 shaders, 100 s on 12 cores of an M5 Pro, measured 27 November). Each container a run translates is kept as the title passed it, once, under its short hash in `<cache>/native-shaders/containers` (`prewarm::keep`, from `Shader::native`): beside the list of first binds, so it outlives the build folders. A file whose bytes are not its name's is skipped. The warm-up does not read the game's files, as the Windows one does: the title hands the native host pieces (code, metadata, `graphics_containers` and `compute_container`) and the container is put together here, so the containers in the game's shader archive are other bytes with other cache keys. Measured on a full cache (27 November): of 25,985 distinct containers found in the files, 58 were the run's. Not covered: the translations a run asks for by how a shader is drawn (rectangle lists, extra parameters, thread counts), and the Metal libraries and pipelines, which need a pipeline's root layout and state; the run still makes those, and `--pipelines` stays Windows-only. No switch of its own: `BAREMETAL_NO_SHADER_CACHE` turns the keeping off with the cache. Measured on an M5 Pro, 24 GB (27 November): a run to the world keeps 21,596 containers, 322 MB. With four open pull requests merged that change the translator (a new build folder, empty), the warm-up went through all of them in 67.9 s on every core: 17,469 translated, 4,127 refused, none damaged. The cold run's prewarm took about 100 s for the same work, with the title loading beside it. The caches earlier runs filled hold as many entries with 6,141 and 5,429 refusals, on older translators. The run after it found them: `shaders_cached=21564 shaders_translated=2` at frame 1920 (`BAREMETAL_TRACE_SHADER_CACHE=1`), and its prewarm was done 19 s in, as on a warm cache. Tests: `warm::tests::the_warm_up_translates_what_a_run_kept`, `prewarm::tests::kept_containers_read_back_and_damaged_ones_do_not`.
 - **Prewarm before the title** (`BAREMETAL_PREWARM_FIRST=0` turns it off; `apps/baremetal/src/warm.rs`, `before_title`): before a run starts the title, it translates on every core the containers the last runs used, then makes the compute pipelines of those a run bound into the host's own library (`glue::prepare_compute`, `Title::prepare_compute_round`), and only then starts the title. Meanwhile the window shows "Preparing shaders: N / M, R refused, about S s left" over a bar (Core Animation sublayers of the `CAMetalLayer`, removed when the title starts) and in its title bar; a headless run logs a line every 10 s. It cannot wait inside the title instead: the title starts its own timers, and 30 s without a frame trips its watchdog (`image+0x55e56f8`). Which containers: a run dates each container it uses (`prewarm::keep` sets the file's time when it is kept already), and the prewarm takes those dated within 6 h of the newest, the list of first binds first. Each change to how the host puts containers together leaves a set of about 20,000 that no run asks for again (50,662 kept on 28 November, in sets dated 27 November 17-18 h, 28 November 0 h and 4 h). Shortcut: a fixed span, so containers only an older session used are left to the run's own prewarm; and the first run after this change, whose containers are not dated yet, prepares only what was kept in the last 6 h. Only the compute shaders in the list of first binds get a pipeline: a run registers about 2,750 and makes pipelines for about 1,040, and making all of them took 158 s on a warm cache, about 1 s of Metal's compiler for each one no run uses. The compiles run on the `pipeline-compile` threads, and the title lock is taken one round at a time (`metal::within` picks up a finished compile). Pipelines made there are not counted or logged as the title's work, and a shader the host refuses is left for the title's own use to refuse and count. Render and mesh pipelines need a run's state (targets, blend, vertex layout), so the run still compiles those, and a cold run still puts some off. Measured on an M5 Pro, 48 GB, Series S, with the README's lit-world switches, windowed, 300 s, frame dump at 270 s (28 November). Cold means a fresh cache folder holding only the kept containers and the list of first binds (no translations, Metal libraries or pipeline archive), as after a translator change. Before means the same build with `BAREMETAL_PREWARM_FIRST=0`.
@@ -509,6 +527,19 @@ The fingerprint is a hash (std's `DefaultHasher`) of the DXIL and of the `Debug`
 
 Not swept: the host's other translations of a container (`thread_counts` dispatches, rectangle lists, vertex shaders widened with `extra_params`), and everything after translation (the Metal Shader Converter and pipeline creation; `baremetal-metal --corpus` in docs/metal-backend.md covers those for a shader cache).
 
+#### `BAREMETAL_CONSOLE_COMPUTE=1`: console compute pipelines with stream graphics (#54, #1)
+
+`BAREMETAL_CONSOLE_PIPELINES=0` (the lit-world switches) also makes device method 0x218, a
+compute pipeline from a console description, answer `E_NOTIMPL`. The title then takes a lighting
+path without screen-probe tracing: `2dc364df` and `34fb51b8` run, and the six screen-probe tracers
+(`418d9eee`, `57360fb0`, `67f67eda`, `4ed2a910`, `52a7a2d2`, `2b93182d`) and the tiled lighting
+(one indirect dispatch naming 108 programs) are never bound (Olima34, issue #1, 28 November).
+`BAREMETAL_CONSOLE_COMPUTE=1` answers 0x218 anyway (`pipeline::console_compute`), while graphics
+pipelines stay on stream pipelines (0x2b0). A compute description carries all its pieces, so
+nothing is guessed. Off by default: in that mode about 100 of the tiled-lighting programs are
+still refused (the translator's spilled-descriptor joins), and the first world frames are slow on
+a cold cache.
+
 ## Cube, cube-array, 3D and 1D texture views, UAV mip words and heap samplers (#16)
 
 * **View dimensions (`ViewDim`).** `native::descriptors::decode` routes `TEXTURE_1D`..`TEXTURE_CUBE_ARRAY` (`2..=10` for SRVs, `2..=8` for UAVs) through `texture_view` with explicit `ViewDim` (`D2`, `D2Array`, `D3`, `Cube`, `CubeArray`), mip ranges (`MostDetailedMip`, `MipLevels` / `MipSlice`), and slice/face ranges (`(0, 6)` for `TEXTURE_CUBE`, `(First2DArrayFace, 6 * NumCubes)` for `TEXTURE_CUBE_ARRAY`). Metal Shader Converter lowers DXIL `Texture1D` / `Texture1DArray` to height-1 `texture2d` / `texture2d_array` so mipmapped 1D views and `SampleLevel` work; binding `MTLTextureType::Type1D` reads 0 through MSC's `texture2d` descriptor, so 1D views bind as `Type2D` / `Type2DArray` over height-1 backing textures. `Metal::create_texture_view` reinterprets 2D/array backing textures to `TypeCube`, `TypeCubeArray`, `Type2D` or `Type2DArray` (and `Type3D` mip ranges) while checking square dimensions and slice counts before `newTextureView`. Views with `Format = 0` (`DXGI_FORMAT_UNKNOWN`) inherit the resource's format without losing their dimension, mip range, slice range or swizzle.
@@ -516,10 +547,337 @@ Not swept: the host's other translations of a container (`thread_counts` dispatc
 * **Heap comparison samplers, LOD clamps and `D3D12_SAMPLER_DESC`.** `SamplerDesc` and `dynamic_sampler_descriptor` carry `compare` (`MTLSamplerDescriptor` defaults to `Never`), `lod_min`, `lod_max` (clamping `lod_max = lod_min` when `mip == 0`), and `Address::MirrorOnce` (`MirrorClampToEdge`), and `descriptors::decode` decodes 13-dword `View::Sampler` (`sampler::d3d12_fields`) alongside 27-word `View::ConsoleSampler`.
 * **Checked on the GPU and in game (28 November, M5 Pro 48 GB, #16).** `native::tests::cube_tests` runs end-to-end GFX10 -> MSC -> Metal shaders sampling all six faces of a `TextureCube` with a `D3D12_SAMPLER_DESC`, sampling a mip-1 `Texture3D` view and a mip-1 `Texture1D` view, and evaluating `image_sample_c_lz` shadow comparisons with both `ConsoleSampler` and `D3D12_SAMPLER_DESC`. `gfx::heap_usage_tests::texture_views_reinterpret_cube_and_array_dimensions_and_refuse_invalid_shapes` and `descriptor::tests::image_words_encode_uav_mip_slice_from_word_two` cover view validation and UAV mip words. In game (Series S, headless), a 70 s world-entry run (`BAREMETAL_CONSOLE_PIPELINES=0`, 1,434 frames, 1,865 first binds) had 0 refused shaders and 0 GPU errors, and fresh-profile runs (`BAREMETAL_DATA_DIR`) on both `BAREMETAL_CONSOLE_PIPELINES=1` and `BAREMETAL_CONSOLE_PIPELINES=0` draw the full Brightness calibration box and publisher logo (`vertex f272259e344bd8d9` / `pixel 87141c47c3443436`) with bit-for-bit identical 1920x1080 targets covering all four quadrants and both diagonal triangles.
 
+**A cube's descriptor read as data (29 November).** A program that loads a cube's image
+descriptor and reads dwords of it as numbers (the size fields, before it samples the cube) was
+refused as "an image dimension (cube or MSAA)": `Lower::descriptor_data` rebuilt those dwords only
+for 1D, 2D, 3D and array views. A cube (image dimension 3) is now rebuilt as the image
+instructions take it, DXIL's `TextureCube` (kind 5): its width and height from `getDimensions`, as
+a 2D view's, its depth field 0, and type 11 (`SQ_RSRC_IMG_CUBE`) in dword 3 beside the identity
+swizzle and the levels. Guess, marked in the code: a single cube's dword 4 depth field is 0 (the
+faces are not counted). MSAA images stay refused ("an image dimension (MSAA)"); none of the
+programs measured below asks for one. Measured offline on 133ee878, wave32 host, zero-copy memory:
+- the 576 tiled-lighting compute programs refused for the five reasons of issue #1 (93 of them for
+  this one): 31 more translate, 0 regressions, 62 now stop at another refusal (29 "a descriptor read
+  only as data", 25 "a buffer's dword 3", others);
+- the quick sample (`data/sweeps/quick`): 4 more compute programs translate, 0 regressions (one
+  timeout under load translates alone in 28 s, the same output), 207 outputs changed;
+- the 782 world compute programs: 0 newly translated, 0 regressions, 211 outputs changed.
+Every changed output (418) is a program with a cube instruction: `descriptor_data` builds the
+dwords of each descriptor load also read as data when the load is lowered, so a cube's dwords that
+no instruction reads (they had no value before, which was harmless) now hold the rebuilt size.
+Tests: `gfx_refusal_tests::a_cube_descriptor_read_as_data_translates` (refused without the change)
+and, on Metal, `cube_tests::a_cube_descriptor_read_as_data_gives_its_size_and_type_on_metal` (a
+4x4 cube's dword 2 is `3 << 14`, dword 3 `0xB000_0FAC`).
+
+**A buffer's dword 3 read as data (issue #1).** A buffer descriptor loaded with a scalar load and
+also read as a number had no value for its dword 3 in `Lower::descriptor_data`, and a program that
+used it was refused as "a buffer's dword 3 (format and type)". It now gets the host's nominal word,
+the one the view address table holds (`descriptors::buffer_dword3`): the identity channel selects,
+a 32-bit float format, RESOURCE_LEVEL 1, and OOB_SELECT 3 for a raw view (0 for a structured or
+typed one), `0x3101_6FAC` raw. The console compiler reads it to rebuild a raw twin of a structured
+view (`and 0xcfffffff`, `or 0x30000000`), not for its format; programs that build a raw descriptor
+themselves write the same `0x3101_6FAC`. Guess, marked in the code: the console's driver writes
+this word for a view made through D3D12. The constant is only made when the dword is read by a
+scalar or vector instruction or reaches a join, since every buffer descriptor load reaches this
+code. Measured offline on 50d42976 plus the cube change above, wave32 host, zero-copy memory:
+- the 576 tiled-lighting programs: 108 more translate (139 with the cube change), 0 regressions;
+- the lighting session's 86 programs that write the room's lighting targets: 18 translate (4 with
+  the cube change alone);
+- the quick sample: 11 more translate, 0 regressions, 1605 outputs changed;
+- the 782 world compute programs: 0 more, 0 regressions, 18 outputs changed.
+The changed outputs read dword 3 only to copy or rebuild the descriptor and then load through it:
+in the quick sample 1586 rebuild the raw twin and 12 of the other 19 move it whole; in the world
+set 5 of the 18 move it, and the 3 others traced spill it to a VGPR lane or carry it through a join
+(17 were not looked at one by one). The resource analysis already follows these back to the bound
+view (`Tracer::made_raw` for the twin), so the load is the same; the copied dword 3 now has a value
+and is computed, unused. Tests: `gfx_refusal_tests::descriptor_dwords_read_as_data_are_served` (dword 3
+was refused without the change).
+
+## Shapes the translator accepted and computed wrongly (#5)
+
+Four shapes translated without a refusal but gave wrong values on Metal. A wrong result is worse
+than a refusal: it hides the cause, and the culling and light programs that use these shapes can
+give wrong counts. Each is now either exact or refused, with a synthetic GPU test per shape. Each
+test fails on `dev` from before the change, except where a test name says it guards what stays.
+
+### First lane reads of a split console wave
+
+A wave64 compute program runs as two 32-lane host waves. Outside console flow and lockstep, which
+take groups of one console wave, `v_readfirstlane_b32` lowered to DXIL's `waveReadLaneFirst`. That
+reads the first lane of each host wave: its own half, whatever EXEC holds. The console reads the
+first lane on in its 64-lane EXEC, and every lane sees that value. In a group of two console waves
+(128 threads) on Metal, before the change:
+
+* with every lane on, lanes 32-63 read lane 32's value instead of lane 0's;
+* with EXEC set to lanes 8 and 9, every lane read lane 0's or lane 32's value, not lane 8's.
+
+The tails of the culling compute programs end in such a read.
+
+`waveReadLaneFirst` also ignores EXEC where a scalar move or `v_cmpx` narrowed it with no branch
+around: every thread still runs, and the first host thread can be outside EXEC. That holds in a
+32-lane program too (one host wave a console wave): with EXEC set to lanes 8 and 9 and a user
+SGPR written to a VGPR there, every lane read thread 0's old value, 0, where the console gives
+the SGPR.
+
+`Lower::split_first_lane` (`lower/halves.rs`) is a port to `dev` of marcus-4's fix on the public
+repository (`fix/readfirstlane-split-wave`), extended to the narrowed EXEC of one host wave. It
+takes one of five routes:
+
+* **A value the same in every host thread of the console wave** (`Lower::wave_uniform`) keeps
+  the plain read, which is then exact: each host wave's first thread holds it, whichever lanes
+  EXEC holds. Uniform here means:
+  * constants, and SGPR inputs (user data);
+  * scalar instructions and scalar loads of uniform values. A lane mask a scalar instruction
+    reads as a number counts too, but only with the halves on: then it is the console's 64 bits
+    in both.
+  * first lane reads, except a waterfall loop's;
+  * values an earlier whole-wave section left the same in every lane;
+  * scalar joins of uniform values where every lane enters by the wave's edge
+    (`uniform_join`). At a join some lanes reach by a per-lane branch, a lane holds what its own
+    edge brought, so every edge must bring the same value. This condition was added in the port:
+    `dev` lowers per lane.
+  * VALU instructions of uniform values with no DPP and no lane mask operand, written with no
+    guard (`Lower::whole_writes`): every thread that ran them holds the new value. A write
+    under a narrowed EXEC with no branch around it leaves the old value in the threads outside,
+    so it is not uniform. The destination's old value counts as a source only for
+    instructions that use it (`reads_own_dst`: accumulators such as `v_fmac_f32`, swaps, lane
+    writes, 16-bit and packed results, SDWA and `op_sel` destinations).
+  * nothing made in a loop the lanes leave at different passes (`lane_loops`), read after it:
+    each lane holds what its own last pass made, a scalar too.
+* **In a console wave of one host wave, under a narrowed EXEC** (the structure's guard, which
+  a scalar result does not take), the lane is the lowest bit of EXEC, read in the host wave
+  (`wide_read_lane`).
+* **Otherwise, with the halves off,** the read is refused with `FIRST_LANE_ACROSS_HALVES`.
+  `lower_program` then lowers the program again with the console's lanes, which turn the halves
+  on, as it does for masks it cannot see into. A program none of whose reads needs the exchange
+  is lowered as before. A first version turned the halves on for every first lane read of a VGPR;
+  that changed the output of 167 programs of the corpus below and refused two for an unrelated
+  mask reason.
+* **Otherwise, where both halves arrive together** (`exchange_site`), the lane is the lowest bit
+  of EXEC as the instruction reads it, and the value is read across the halves (`wide_read_lane`).
+  An EXEC that a scalar move narrows leaves every thread running, so the repro takes this route.
+  Cost: 4 bytes of group-shared memory per thread, plus two barriers per exchanged read and two
+  per ballot of its EXEC.
+* **Otherwise it is refused** as any exchange in divergent code ("a cross-lane operation between
+  host waves in divergent code"). An acyclic group of several console waves is then retried with
+  predication, and a group of one with console flow; both read it exactly.
+
+Notes:
+
+* **An empty EXEC** reads lane 0, as the RDNA 2 ISA gives (`v_readfirstlane_b32`). The lane
+  selector `lockstep_first_lane` already did not wrap to lane 31 on `dev`. evan-kolberg found that
+  wrap in review: `FirstbitLo(0)` is all ones, which plus 32 gives 31. There was no test for it
+  until this change.
+* **Not changed:** `split_scc` still counts an SCC made from a first lane read as split, which the
+  per-half reads of mesh programs need. So in a group of several console waves, nothing behind a
+  branch on one exchanges. For compute that is now conservative, not wrong.
+* **Wave64 groups of one console wave** with a first lane read take console flow
+  (`console::preferred`), which already read it exactly:
+  `wave32_tests::a_branch_on_a_first_lane_read_stays_one_wave_wide_through_console_flow`.
+  Wave32 programs are not eligible and take the routes above.
+* **Tested** (`split_wave_tests`, Metal, two console waves per group):
+
+  | Test | `dev` | Now |
+  | --- | --- | --- |
+  | `a_first_lane_read_with_every_lane_on_reads_lane_0_in_both_halves` | 32 in lanes 32-63 | 0 (64 in the second wave) |
+  | `a_first_lane_read_under_a_narrowed_exec_reads_the_first_lane_on` (the repro) | 0 and 32 | 8 (72) |
+  | `a_first_lane_read_with_exec_empty_reads_lane_0` | 0 and 32 | 0 (64) |
+  | `a_first_lane_read_in_a_branch_some_lanes_skip_is_the_console_waves` | lanes 32-39 read 32 | 0, through predication |
+  | `a_first_lane_read_of_a_wave_uniform_value_stays_in_its_half` (guards the per-half read) | right | still per half, not exchanged |
+  | `a_first_lane_read_of_an_accumulator_reads_lane_0_in_both_halves` (`v_fmac_f32`) | 32.0 in lanes 32-63 | 0.0 (64.0) |
+  | `a_first_lane_read_of_a_uniform_value_written_under_a_narrowed_exec_is_the_first_lane_ons` | 0 and 32 | the SGPR |
+  | `a_first_lane_read_under_a_narrowed_exec_in_a_32_lane_wave_is_the_first_lane_ons` (one 32-lane wave) | 0 | the SGPR |
+
+  The last three were found in review of the first version, which took the first two as
+  uniform (made under the read's own EXEC; the accumulator's own read not counted) and did not
+  cover one host wave.
+
+### A guarded write that keeps a value with no DXIL form
+
+`Lower::write_placed` lowers a VGPR write under a guard (EXEC narrower than the lanes that reach
+the instruction) as `select(guard, new, old)`. Since a7fc47af, keeping a phi as `old` did not make
+it read. So `fill_phis` put 0 on an edge that brings a value with no DXIL form (a timestamp, a
+mask it cannot express). A kept value that itself had no form (a phi already marked bad) also
+became 0. Lanes outside the guard then read 0 where they should read what they held.
+
+The result of a guarded write now remembers what it kept and the writer's EXEC (`Lower::kept`).
+Reading it reads the kept value in the lanes outside every guard on the chain
+(`Lower::read_kept`): their phis become read, and a kept value with no form refuses with its own
+reason. `live_edges` also follows a result that reaches a phi, and `fill_phis` refuses such an
+edge. The rule applies only where some lane outside the guards reads:
+
+* an instruction that reads a VGPR only in EXEC's lanes (`exec_reader`: VALU without DPP, lane
+  reads, first lane reads or permutes; memory accesses; exports) reads past a write only in its
+  lanes outside each guard up to there. A first lane read is not one: outside lockstep it can
+  take a thread outside EXEC.
+* this is asked of the structuriser's lane masks (`Bools::meet`). So a read under the write's own
+  EXEC, or under one inside it, keeps nothing. Two writes under complementary guards, an if/else
+  made straight, keep nothing for a read under their join's EXEC, nor for a join after them
+  (`kept_chain`; the first version refused that join).
+* a DPP write's guard is EXEC and its row and bank masks, so it is recorded as unknown: no read
+  is taken to see only lanes it wrote.
+
+Tests: `lower::tests::a_guarded_writes_kept_value_read_outside_the_guard_is_read` (refused
+outside; translated under the same EXEC and under complementary guards, read directly or stored
+through a join; refused through the join with one guard), and on Metal
+`split_wave_tests::a_guarded_write_keeping_a_value_with_no_form_read_outside_it_is_refused`
+(translated with 0 on `dev`) and `a_guarded_write_keeps_a_join_in_the_lanes_outside_it` (7 and 5
+kept through a join, not 0).
+
+### A lane mask read after a loop its lanes leave apart
+
+Per-lane control flow lets each lane leave a loop at its own pass, with every value as its own
+last pass left it. A lane mask the loop writes, read after it, is then wrong in two ways:
+
+* **Read as data,** its ballot is taken in the loop, over the lanes still looping at that pass,
+  not the console's final register.
+* **Read as a lane's own bit,** it is right only if later passes leave a departed lane's bit
+  alone. The compiler's masks do: gathered exits (`s_or s, s, vcc`) and masks merged under EXEC.
+  A mask recomputed from EXEC (`s_not s, exec`) or a fresh compare does not: on Metal, lane 0
+  read 0 where the console gives 1.
+
+`Lower::left_loop_mask` refuses those reads outside console flow with "a lane mask read after a
+loop its lanes leave at different passes". These are the loops with a per-lane exit
+(`lane_loops`), read from outside, as data, by `v_cndmask` or a carry-in, as EXEC (an
+instruction's guard) or as a per-lane branch's condition:
+
+* a ballot taken in such a loop;
+* any read of a mask whose bit can change in a lane that has left (`left_bit`). A loop header's
+  join keeps the bit when its back edges bring it back unchanged, taking the join's own as kept
+  on the way round (`s_or s, s, exec` gathers).
+
+Whether the mask comes from the loop is asked of its atoms and of the register's own making,
+through scalar instructions and joins of lane masks after the loop (`made_in_loop`). The atoms
+alone miss `~EXEC` made EXEC after the loop: per lane its bit from the lane's last pass is 0, so
+the structuriser folds it to no lane, and on Metal no lane wrote where the console's early
+leavers do. Two limits keep this to the loop's lane masks; without them, 28 more programs of
+the corpus below were refused for no lane mask of the loop's:
+
+* scalar data and SCC are not followed (2 of them: a mask `s_cselect` makes from a compare of a
+  counter the loop counts);
+* a join on the loop's exits is read through the edges out of the loop, each lane leaving along
+  one, and joins further on are taken as kept (26 of them: a register the loop wrote, joined
+  far down the program with its other uses before its use as a mask).
+
+A ballot of a mask made after the loop (a copy) is taken where every lane is, of each lane's own
+bit, so it stands when those bits are kept. Console flow and lockstep leave loops wave-wide, so a
+wave64 group of one console wave is retried with console flow (`console::retry_reason`), and a
+wave32 compute program with lockstep (`lockstep::fits`), and both read the console's value.
+
+* **guess:** in a lane outside EXEC, a VALU instruction's mask result (a compare's bit, a carry) is
+  0. This is the RDNA 2 ISA's reading for compares (VOPC), taken here for carries too.
+
+Tests: `lower::tests::a_mask_read_after_a_loop_its_lanes_leave_apart_is_refused` (refused as
+data; translated with EXEC put back from the gathered mask, for a copy after the loop, and for a
+uniform exit; refused for `~EXEC` made EXEC, and for `~EXEC` joined at a loop of two exits,
+which the first version translated). On Metal, `split_wave_tests`:
+
+* `a_mask_a_loop_lanes_leave_apart_writes_read_after_it_is_the_waves`: a 32-lane wave, retried
+  with lockstep. The ballot reads every lane (on `dev` 133ee878 each lane read the lanes still
+  looping at its own last pass) and `~EXEC`'s bit is 0 only in the last pass's lanes. The
+  gathered mask's own bit stays on the fast path and reads 1 in every lane.
+* `a_mask_a_loop_lanes_leave_apart_writes_is_the_waves_after_it_in_console_flow`: wave64, 64
+  threads. Each lane's bit of `~EXEC` read 0 on `dev`.
+* `a_mask_a_loop_lanes_leave_apart_writes_made_exec_after_it_is_the_waves`: `~EXEC` made EXEC
+  after the loop, 32 lanes, retried with lockstep: the lanes that left early write. No lane
+  wrote before (found in review of the first version, which checked only data, `v_cndmask` and
+  carry-in reads).
+
+### 16-bit accesses at a dword's last byte
+
+6be6ab39 made `global_load_ushort`/`sshort` and `buffer_load_ushort`/`sshort` through a raw view
+read the next dword for a half at byte address `& 3 == 3`: before, they read only the dword
+holding the field's first byte, so the half lost its high byte (it read 0, or the sign of 0).
+Both loads read the next dword at `+ 4` in the same view (so through the same page lookup for
+title memory) and join `(w0 >> 24) | (w1 << 8)` before extending from 16 bits; byte loads and
+halves at bytes 0 to 2 take the same value as before. `half_load_tests` checks them on the GPU (a
+global and a buffer case, offsets 0 to 3, unsigned and signed). The other 16-bit accesses took the
+field from one dword: the high byte read 0, a signed load got the wrong sign, a store dropped it.
+Now:
+
+* `ds_read_u16`/`i16` and their `_d16` and `_d16_hi` forms join the next LDS dword's low byte, or
+  0 past the end of LDS (`lds_next_byte`).
+* `ds_write_b16` and `_d16_hi` put the high byte in the next dword by a second pair of atomics.
+  These are no-ops where the half does not straddle (`lds_next_dword`).
+* Typed 16-bit formats (`format_load`, `buffer_load_format_*`/`tbuffer_load_format_*` of `16`,
+  `8_8` and kin) join the next dword.
+* `buffer_store_short` writes the next dword by a second pair of atomics.
+* **A half at a 64 KiB title page's last byte** read (or wrote) its high byte in the pool after
+  the page, which the title maps elsewhere. Global and buffer half loads, 16-bit typed loads and
+  `buffer_store_short` now look up the next page for the next dword (`memory_tail` of the dword
+  pair, `tail_pick`). A store's second dword goes through one view and out of bounds of the
+  other, as `tail_store` does.
+
+Cost: one more page-table lookup per 16-bit load or store through title memory, and two more
+atomics per 16-bit store.
+
+* **guess:** LDS accesses are unaligned, as `SH_MEM_CONFIG.alignment_mode = UNALIGNED` gives. The
+  buffer halves already make the same guess.
+
+Tests (Metal):
+
+* `half_load_tests`:
+  * `a_half_at_a_dwords_last_byte_reads_the_next_dword_in_an_lds_read_on_the_gpu`: offsets 0 to
+    3, signed.
+  * `a_half_at_a_dwords_last_byte_writes_the_next_dword_in_an_lds_store_on_the_gpu`: byte 3 and
+    `_d16_hi`, bytes 0 to 2 staying in their dword, and `_d16`/`_d16_hi` reads.
+* `addr_tests`, two title pages apart in the pool:
+  * `a_{global,buffer,typed}_half_load_straddling_title_pages_apart_in_the_pool_*`;
+  * `a_buffer_half_store_straddling_title_pages_apart_in_the_pool_*`;
+  * `a_buffer_half_store_at_each_byte_of_a_dword_writes_its_two_bytes` (offsets 0 to 3, one page;
+    at 3 the high byte was dropped).
+
+### Over a shader corpus
+
+The corpus is one headless run of 180 seconds (28 November 2026): 2,352 shaders,
+setup screens and the story load. It is much smaller than the 21,579-shader world corpus of #517,
+so the world's culling and light programs may not be in it. Swept with `dev` (5e9cd324, again at
+b92032f5, 133ee878 and 797c35af, and last at f43f4889 after merging each) and with this change.
+At f43f4889: 2,233 then 2,226 translated (#115 translates two more on both sides), nothing newly
+translated, the same 56 outputs changed and the same 7 newly refused as at 133ee878. By fix, each checked by switching that fix off (at 133ee878):
+
+| Change | Output changed | Newly refused |
+| --- | --- | --- |
+| First lane read | 28 compute (27 with the read exchanged or console flow retried, 1 reading EXEC's first lane in one host wave), 7 vertex (EXEC's first lane in one host wave) | 4 compute |
+| Guarded write | 6 pixel (a kept join now carries its value), 1 compute (lockstep) | 1 compute, 1 pixel, 1 vertex |
+| Loop mask | 3 compute (retried with console flow) | none |
+| 16-bit at byte 3 | 9 compute, 2 vertex | none |
+
+After review of the first version (51 outputs changed): the one-host-wave route changed 8 more
+(`cc41e8be7814d10f` and seven vertex programs), and 3 compute programs
+(`39321a95223001ed`, `77360df21e12ea43`, `9fc111d3be79364f`) translate as on `dev` again: their
+first lane read's value is written with no guard before it, now uniform, where the first version
+asked for the read's own EXEC or the entry EXEC and exchanged it.
+
+The compute program the guarded write sends to lockstep, `b5938a0a42c7ede0`, changed only at
+133ee878: the kept value its lanes outside the guard now read is built from a scalar joined where
+lanes part, which `dev`'s fast path refuses (fe551edf) for the exact lockstep form. On `dev` those
+lanes read 0 and the join was never read.
+
+The seven newly refused programs translated to a value the change shows can be wrong:
+
+* **First lane read, four compute programs.** A first lane read not proven uniform needs the
+  console's lanes, and they then stop at another limit.
+  * `4e2edbd69fe414f1` and `f44473ebe75e0047`: "a title barrier not proved exactly once on every
+    group path". This is the predication retry of the read in divergent code.
+  * `d44aa4cdbfb7d229` and `d6a9a11ff71e32fc`: "a register joining a lane mask and data, read as
+    data", with the console's lanes.
+  * Before, each host half read its own first lane. That is exact only if the value is the same
+    in both halves, which the translator cannot show.
+* **Guarded write, three programs.** An EXEC-respecting read outside every guard on the chain
+  reaches a kept value with no form. Before, those lanes read 0.
+  * `compute_5fd877ee998f6c60`: "a carry-in from an untracked mask" ("a constant lane mask"
+    before 133ee878).
+  * `pixel_fe42de34222ba196`: "the first half of an interpolation".
+  * `vertex_880dde2fefcb14b9`: "a lane mask read as data".
+
+A first version of the loop-mask check refused ten more programs. Six read the gathered exit mask's
+own bit, and four ballot a mask made after the loop. Both are right per lane, and all ten now
+translate as on `dev`, with the same output.
+
 ## A half left from a first interpolation half
 
 Guess (`emit/lower.rs`, the export of a half): a pixel program interpolates an f16 attribute (`v_interp_p1ll_f16` into a register, `v_interp_p2_f16` reading it), then writes one half of that register with `v_fma_mixlo_f16` or `v_fma_mixhi_f16`, and a compressed colour export (`exp ... compr`) sends both halves. The other half still holds part of the first half's partial f32 result, which the host never forms (it interpolates in one step), so these programs were refused as "the first half of an interpolation". That half is exported as 0: it is the low or high bits of a partial interpolation, no colour a program means, so the channel is one the target ignores or the title does not read. On the corpus of `dev` 61a3004b this translates 63 of the 85 pixel programs refused so; the other 22 carry such a register through a join, which still refuses.
-
 
 ## Indexed rectangle lists of one rectangle (#13)
 
@@ -545,3 +903,122 @@ A direct draw becomes `(4, instances, 0, first instance)`. An indirect record go
   vertex program to read its indices.
 * Shortcut: the one-rectangle variant's console vertex IDs are still the strip's,
   `3 * instance + corner`. The title's program of these draws does not read them.
+
+## Gates of a pass together (#23)
+
+Every `ExecuteIndirect` record goes through a gate before it runs (docs/native-host.md, "ExecuteIndirect").
+A pass's gates write into one buffer, a record every 40 bytes (`Metal::gate_buffer`), and a render pass's
+records are all gated by one dispatch of a thread a record (`Metal::encode_gates`, kernel `gates`): it reads a
+table of the count words' and the records' GPU addresses, so the pass names their buffers and binds none. A
+compute pass's records are still gated one by one, each just before its dispatch: an earlier dispatch of the
+pass may write a later one's record. A world frame gates about 4,700 records, nearly all of them mesh draws;
+while each had a buffer and a dispatch of its own, the gates were 13.3 ms of a frame's 25.2 ms of encoding
+under the host lock (2.8 us a record, most of it the buffer); they are 1.0 ms of 12.0 ms now.
+
+## GPU time by program, and a named program's compute root (#23, #54)
+
+Two diagnostics of the native host, off by default.
+
+`BAREMETAL_PASS_TIMING_BY_PROGRAM=1`, with `BAREMETAL_PASS_TIMING=1` (docs/native-host.md): a compute pass
+ends where the program changes (`NativeHost::execute`), so each compute key of the `pass timing` line is one
+program's consecutive dispatches and the line ranks programs. A world frame's twelve longest passes were all
+compute passes of up to 1,241 dispatches of two dozen programs, which a pass's time does not tell apart. It
+makes more passes, each ordered after the one before by the queue's fence: read the ranking and not the frame
+rate of such a run (GPU busy went from 89 to 107 ms a frame with it).
+
+`BAREMETAL_TRACE_ROOT_MEMORY=<hash>,...` (docs/native-host.md) also logs the compute root of the first 400
+direct dispatches of those programs (`compute root`, a line a parameter): constants, a table's first entry,
+and for a root view its title address, whether a pool maps it and its first eight dwords as title memory
+holds them when the dispatch is recorded (the GPU reads them later). The ray-tracing structure builder's
+programs take title addresses in root views and name no table view, so the pass trace lists nothing for them.
+
+What they found on an M5 Pro (Series S, 28 November). In the base mode no program stands out: about 1,500
+program runs a frame, the longest 6.5 ms, the first three 16 ms of 90. With `BAREMETAL_BVH_BUILDER=1` a frame
+goes from 248 to 614 ms and GPU time from 107 to 530 ms, 81 % of it in the 12 to 16 `dispatch[128,1,1]` a frame
+of one 61-instruction program, compute `c42a31951201f9a0`: a strided copy of `(dword at source + 4) * 64 + 64`
+bytes from root view 0 to root view 1, each lane looping. With a count it copies exactly and costs microseconds;
+where that dword is huge every lane runs to the loop limit (`LOOP_LIMIT`, 2^14 passes): 22 ms a dispatch in a
+test of the real container, 39 ms in the game. In the game source and destination are the same buffer, and in
+the steady state half of the dispatches find a huge dword there (a value like a finished node's child pointer
+where a count is expected). What gives the console a count there is not known; skipping the program
+(`BAREMETAL_SKIP_PIPELINES`) brings GPU time back to 114 ms a frame.
+
+## A held wait is broken after `BAREMETAL_HOLD_LIMIT`
+
+Issue #10: windowed runs (M1 Max 64 GB and M3 Max 36 GB, Series X) die entering the intro
+mission, at frames 799 and 807 on the M1 Max. The GPU stops reporting on a command buffer
+(`never reported on by the GPU`). Queues stay held behind fences 4 to 5 signals behind, and audio
+drops to 0. About 25 to 30 s later the title stops itself: it writes to address 0 at
+`image+0x23cf683`. Its crash reporter then faults at `image+0x55e56f8`. Windowed runs on an M5 Max
+(2026-11-28, `dev`) show the same holds without the crash: a barrier word read `now Some(0)` for
+7 s with 15 segments queued behind it, and fences one to four signals behind. Nothing on the macOS
+path broke a held wait: the Windows path's 10 s valve (`queue.rs`) was never ported, and
+`recover_lost` pays a lost command buffer only 30 s after it was committed, by when the title's
+watchdog may have fired.
+
+Now: `Held` notes when a queue head is first found held (`hold.rs`; before, only when an item was
+pushed, which counts the time it waited behind other held work). `Title::pump` breaks every head
+held for `BAREMETAL_HOLD_LIMIT` seconds before testing the queues (off unless set):
+
+- A segment's waits are dropped, so it runs at once.
+- A fence wait is popped.
+- A Signal or present is never broken: it is retried, and dropping it would lose a signal.
+
+Each break is logged as an error, with what held the head and its value now. `Stats::broken`
+counts the breaks. A title fence left behind by a command buffer the GPU never reports on is not
+a queue head, so no break raises it. Raising it is still left to `recover_lost`, 30 s after the
+commit; only the queues held behind it go on. So whether the break keeps a run past the title's
+watchdog is not shown. `stuck()` (the `pending queue work or incomplete fence` warning) times heads
+the same way and names fence-wait heads (`fence <key> wait for <value>, GPU at <reached>`), where
+they used to show `waits []`.
+
+The switches:
+
+- `BAREMETAL_TRACE_HOLD=1`: on macOS, logs each queue head the moment it is first found held and the moment it goes on, at info level: `hold: queue <q> held on value wait ["<address> cmp <D3D12 comparison> ref <reference> mask <mask> now <current value>"]` (only the waits that do not hold), `hold: queue <q> held on fence <title fence> wait for <value>, GPU at <reached>`, then `hold: queue <q> released after <time> (...)`. A signal or present not queued yet (a present waiting for a drawable, which happens most frames, or a signal the backend refused) is logged only at its release, and only when it was held for 1 s or more (`... released after <time> (a signal or present not queued yet)`). Tells apart the two ways a run stalls (#10): a queue held on a value wait or a fence wait that never comes (a `held` line with no `released`), against a stall where nothing is held. Each head is reported once however many pumps find it held, so a steady run logs a pair of lines per held head.
+- `BAREMETAL_HOLD_LIMIT=<seconds>`: on macOS, a queue head held this long has its wait broken, as a last resort for a run that is stuck. Off by default (unset, `0` or not a number: nothing is broken); why it is not on is below. Read when the title's device is made. Each break is an error line, `a held wait was broken after <time> (last resort, BAREMETAL_HOLD_LIMIT): queue <q>, <n> held, <what held it>`.
+
+Host policy, not console behaviour: a console wait is never broken. A broken wait lets work run
+before what it waited for, so its results may be wrong for a frame.
+
+Why it is off by default: two 600 s headless runs into a world load on the same build (M5 Max
+64 GB, Series X, 2026-11-28) went differently.
+
+- With the break off, waits that went on by themselves were held for up to 29.6 s, while the
+  GPU fell several signals behind during the load. Frames kept coming, slowly (4,345 to 4,719).
+- With `BAREMETAL_HOLD_LIMIT=20`, the break fired on such a wait. It waited for a barrier word to
+  reach 4347 while the word read 4346, written by work the GPU had been behind on for 24 s. The
+  GPU caught up 2 s later, then the title submitted nothing more and drew no frame for the last
+  five minutes.
+
+That is one run each, but slow waits are as long as the title's own watchdog (25 to 30 s, from
+the #404 reports, not from reading the title), so no limit under the watchdog is safe for every
+run. Set it by hand for a run that stalls for good. Tests:
+
+- `hold::tests::a_head_queued_behind_others_is_timed_from_when_it_is_held`
+- `hold::tests::the_break_releases_an_old_value_wait_and_an_old_fence_wait`
+- `hold::tests::pumped_reports_each_hold_and_release_once`
+- `hold::tests::a_head_that_runs_at_once_reports_no_hold`
+- `title::timer_cpu_tests::a_wait_nothing_satisfies_is_broken_after_the_limit`
+- `title::timer_cpu_tests::the_hold_limit_is_off_unless_set`
+
+Which command buffer the GPU never finishes is still open (#10).
+
+#### `BAREMETAL_TRACE_RECORDS`: indirect work as the GPU has it at the dispatch
+
+`BAREMETAL_TRACE_RECORDS=<hash>[,<hash>...]` (or `1` for every compute program; off unless set;
+`native::rec_trace`): for each indirect compute dispatch, including those the host drops for
+want of a host pipeline, the host copies the first record (3 dwords) and the count dword, if
+there is one, on the GPU in queue order right before the dispatch. It reads them back two
+presents later and counts by program and state (`ran` or `dropped`): runs, runs with no groups,
+groups (a count of 0 makes none). Every 64 presents one line `BAREMETAL_TRACE_RECORDS at present
+<n>: <hash> <state> runs N zero N groups N | ...`, largest first (160 at most). Records read when
+the frame is done (`BAREMETAL_TRACE_INDIRECT_GPU`, the flow trace) miss what the title writes
+again or clears later in the frame. This title clears its tiled-lighting records within the
+frame, so only this trace gives their group counts. Shortcut: only the first record of a
+dispatch is counted. Test: `rec_trace::tests::a_record_makes_its_groups_unless_its_count_is_zero`.
+
+What it showed on the path with console compute pipelines (`BAREMETAL_CONSOLE_COMPUTE=1`, 330 s,
+2026-11-29): of about 235 dropped compute programs, four had work. `898d9c1a5605ad81` had
+754,883 groups in 888 runs; `0c565c326d2764ae` and `20db23d0b37f4e9e` had 92,810 and 63,675;
+`6b9a7a8c152de2d7` had 35,412. 85 of the 86 refused tiled-lighting variants that write the
+427x240 lighting targets had 0 groups in that scene.
