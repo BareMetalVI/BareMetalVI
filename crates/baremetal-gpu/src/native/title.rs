@@ -146,6 +146,8 @@ pub struct Stats {
     /// GPU-written textures copied back into title memory, and their bytes.
     pub copied_back: u64,
     pub copied_back_bytes: u64,
+    /// Of those bytes, the ones in memory the title asked to be CPU-cached (`cpu_kind`).
+    pub copied_back_cached_bytes: u64,
     /// Written textures read back and compared, copied or not: most find nothing new.
     pub copy_back_checks: u64,
     /// The time copying back took, all of it under the title lock.

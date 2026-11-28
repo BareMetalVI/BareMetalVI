@@ -225,6 +225,7 @@ pub extern "system" fn XMemVirtualAlloc(
     };
     match result {
         Ok(p) => {
+            baremetal_gpu::native::cpu_kind::record(p as u64, size as u64, baremetal_gpu::native::cpu_kind::Kind::from_protect(protect));
             if base.is_null() {
                 tracing::debug!(
                     size,

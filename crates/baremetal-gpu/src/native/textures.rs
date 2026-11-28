@@ -1494,7 +1494,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let described = (info.format, info.width, info.height, info.depth_or_layers, info.size);
         if info.size > BACK_LIMIT {
             if self.back.logged.insert(key) {
-                tracing::info!(texture = key, ?described, layout = ?info.layout.desc, "a GPU-written texture is too large to copy back");
+                let cpu = crate::native::cpu_kind::of(info.memory as u64);
+                tracing::info!(texture = key, ?described, layout = ?info.layout.desc, ?cpu, "a GPU-written texture is too large to copy back");
             }
             return;
         }
@@ -1550,8 +1551,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         t.last = Some(hash);
         self.stats.copied_back += 1;
         self.stats.copied_back_bytes += tiled.len() as u64;
+        let cpu = crate::native::cpu_kind::of(address);
+        if cpu == Some(crate::native::cpu_kind::Kind::Cached) {
+            self.stats.copied_back_cached_bytes += tiled.len() as u64;
+        }
         if self.back.logged.insert(key) {
-            tracing::info!(texture = key, ?described, layout = ?info.layout.desc, "a GPU-written texture is copied back into title memory");
+            tracing::info!(texture = key, ?described, layout = ?info.layout.desc, ?cpu, "a GPU-written texture is copied back into title memory");
         }
     }
 
