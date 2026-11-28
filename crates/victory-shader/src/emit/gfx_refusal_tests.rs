@@ -3122,6 +3122,17 @@ fn emit_wave64_cs(words: &[u32], threads: u32, lds: bool) -> Result<super::HostS
 
 /// [`emit_wave64_cs`] for a program of either wave size.
 fn emit_cs(words: &[u32], wave64: bool, threads: u32, lds: bool) -> Result<super::HostShader, ShaderError> {
+    emit_cs_by(words, wave64, threads, lds, false)
+}
+
+/// [`emit_cs`], or with `fast` the fast path alone, without the lockstep one behind it.
+fn emit_cs_by(
+    words: &[u32],
+    wave64: bool,
+    threads: u32,
+    lds: bool,
+    fast: bool,
+) -> Result<super::HostShader, ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64,
@@ -3141,7 +3152,11 @@ fn emit_cs(words: &[u32], wave64: bool, threads: u32, lds: bool) -> Result<super
     empty.extend(32u32.to_le_bytes());
     empty.extend(0u32.to_le_bytes());
     let c = Container::parse(&empty)?;
-    super::emit_with(&c, &native, &p, &st, &io, &res, Options { wave32_host: true, ..Options::default() })
+    let options = Options { wave32_host: true, ..Options::default() };
+    if fast {
+        return super::emit_fast(&c, &native, &p, &st, &io, &res, options, None, super::MeshFit::default());
+    }
+    super::emit_with(&c, &native, &p, &st, &io, &res, options)
 }
 
 /// Lanes below 40 read lane 35 and `exec_hi` as data behind an EXEC branch (`lockstep.rs`): the
@@ -3178,6 +3193,77 @@ fn divergent_readlane_in_a_two_wave_group_is_if_converted() {
     // the second console wave skips the branch. If-conversion keeps it at every exchange
     // barrier, with its vector effects disabled by the wave's path predicate.
     emit_wave64_cs(LOCKSTEP_READLANE, 128, false).unwrap();
+}
+
+/// A 32-lane program of ours in the shape the console compiler leaves when it runs out of SGPRs:
+/// an inner if rewrites a mask register for the lanes that run it (`s8`: lanes below 5, then
+/// below 2), the join of the two is spilled to lane 2 of `v10`, and it is read back where the
+/// outer if's skip joins, to take its lanes out of EXEC. The console wave runs the inner if
+/// whole, so every lane reads the mask it wrote (lanes 0 and 1); a lane on its own would read
+/// what its own path left (lanes 2 to 4: the first compare). Lanes that stay store the number.
+pub(crate) const SPILLED_JOIN_32: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0x7E14_0280, // v_mov_b32 v10, 0
+    0xD4C4_0006,
+    0x0202_0094, // v_cmp_gt_u32 s6, 20, v0
+    0xBE87_3C06, // s_and_saveexec_b32 s7, s6
+    0xBF88_0009, // s_cbranch_execz JOIN
+    0xD4C4_0008,
+    0x0202_0085, // v_cmp_gt_u32 s8, 5, v0
+    0xBE8A_3C08, // s_and_saveexec_b32 s10, s8
+    0xBF88_0002, // s_cbranch_execz SKIP
+    0xD4C4_0008,
+    0x0202_0082, // v_cmp_gt_u32 s8, 2, v0
+    0xBEFE_030A, // SKIP: s_mov_b32 exec_lo, s10
+    0xD761_000A,
+    0x0201_0408, // v_writelane_b32 v10, s8, 2
+    0xD760_0009,
+    0x0201_050A, // JOIN: v_readlane_b32 s9, v10, 2
+    0xBE8B_0309, // s_mov_b32 s11, s9
+    0x8C09_7E09, // s_nand_b32 s9, s9, exec_lo
+    0xBEFE_0307, // s_mov_b32 exec_lo, s7
+    0x877E_7E09, // s_and_b32 exec_lo, s9, exec_lo
+    0xBF88_0003, // s_cbranch_execz END
+    0x7E04_020B, // v_mov_b32 v2, s11
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    0xBF81_0000, // END: s_endpgm
+];
+
+/// The fast path cannot give the spilled join as a number (it runs each lane on its own way);
+/// lockstep can: a 32-lane console wave is one host wave, in a group of one wave or of several.
+#[test]
+fn a_32_lane_wave_translates_in_lockstep_where_the_fast_path_refuses() {
+    for threads in [32, 64, 256] {
+        let fast = emit_cs_by(SPILLED_JOIN_32, false, threads, false, true).err().map(|e| e.to_string());
+        assert!(fast.as_deref().is_some_and(|e| e.contains("a lane mask read as data")), "{threads}: {fast:?}");
+        if let Err(e) = emit_cs(SPILLED_JOIN_32, false, threads, false) {
+            panic!("{threads}: {e}");
+        }
+    }
+}
+
+/// [`SPILLED_JOIN_32`] with an `s_barrier` of its own. Each wave of a lockstep group follows its
+/// own program counter, so lockstep takes a barrier every thread reaches once (before the end)
+/// in a group of any size, and refuses one in the outer if's body in a group of several waves,
+/// where a wave that skips the body would leave the host's group barrier short of threads.
+#[test]
+fn a_32_lane_program_runs_in_lockstep_with_a_barrier_every_wave_reaches_once() {
+    let mut once = SPILLED_JOIN_32.to_vec();
+    once.insert(once.len() - 1, 0xBF8A_0000); // END: s_barrier
+    for threads in [32, 256] {
+        if let Err(e) = emit_cs(&once, false, threads, false) {
+            panic!("{threads}: {e}");
+        }
+    }
+    // s_barrier first in the body; the `s_cbranch_execz END` before it one word further.
+    let at = SPILLED_JOIN_32.iter().position(|&x| x == 0xBF88_0003).unwrap();
+    let mut body = SPILLED_JOIN_32.to_vec();
+    body[at] = 0xBF88_0004;
+    body.insert(at + 1, 0xBF8A_0000);
+    emit_cs(&body, false, 32, false).unwrap();
+    let err = emit_cs(&body, false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
 }
 
 #[test]
@@ -3297,14 +3383,18 @@ fn a_join_of_swapped_copies_of_one_value_is_that_value() {
 }
 
 /// [`SWAPPED_COPIES`] with `s21` set to 8 before the branch: the edges bring 8 and 7, so what the
-/// register holds after the join depends on the path the wave ran last, and it stays refused.
+/// register holds after the join depends on the path the wave ran last. The fast path, where each
+/// lane takes its own edge, refuses it; lockstep runs the wave's one path and translates it.
 #[test]
-fn a_join_of_copies_of_two_values_stays_refused() {
+fn a_join_of_copies_of_two_values_is_refused_on_the_fast_path_and_runs_in_lockstep() {
     let w: Vec<u32> =
         SWAPPED_COPIES.iter().map(|&x| if x == 0xBE95_0314 { 0xBE95_0388 } else { x }).collect();
     assert_ne!(w, SWAPPED_COPIES);
-    let err = emit_cs(&w, false, 32, false).err().map(|e| e.to_string()).unwrap_or_default();
+    let err = emit_cs_by(&w, false, 32, false, true).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains("a lane mask read as data"), "{err:?}");
+    if let Err(e) = emit_cs(&w, false, 32, false) {
+        panic!("{e}");
+    }
 }
 
 /// [`SKIP`] with the skip written as `s_cmp_eq_u32 exec_lo, 0; s_cbranch_scc1` and the region

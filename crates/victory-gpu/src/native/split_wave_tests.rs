@@ -1109,6 +1109,115 @@ fn a_lane_read_behind_an_exec_branch_runs_in_lockstep() {
     assert_eq!(got[104..], [CANARY; 24]);
 }
 
+/// `gfx_refusal_tests::SPILLED_JOIN_32` of `victory_shader`: a 32-lane program whose inner if
+/// rewrites a mask register (`s8`: lanes below 5, then below 2) for the lanes that run it; the
+/// join is spilled to lane 2 of `v10` and read back where the outer if's skip joins, to take its
+/// lanes out of EXEC. The lanes that stay store the number read back.
+const SPILLED_JOIN_32: &[u32] = &[
+    V_LSHLREV_V1_2_V0,
+    0x7E14_0280, // v_mov_b32 v10, 0
+    0xD4C4_0006,
+    0x0202_0094, // v_cmp_gt_u32 s6, 20, v0
+    0xBE87_3C06, // s_and_saveexec_b32 s7, s6
+    0xBF88_0009, // s_cbranch_execz JOIN
+    0xD4C4_0008,
+    0x0202_0085, // v_cmp_gt_u32 s8, 5, v0
+    0xBE8A_3C08, // s_and_saveexec_b32 s10, s8
+    0xBF88_0002, // s_cbranch_execz SKIP
+    0xD4C4_0008,
+    0x0202_0082, // v_cmp_gt_u32 s8, 2, v0
+    0xBEFE_030A, // SKIP: s_mov_b32 exec_lo, s10
+    0xD761_000A,
+    0x0201_0408, // v_writelane_b32 v10, s8, 2
+    0xD760_0009,
+    0x0201_050A, // JOIN: v_readlane_b32 s9, v10, 2
+    0xBE8B_0309, // s_mov_b32 s11, s9
+    0x8C09_7E09, // s_nand_b32 s9, s9, exec_lo
+    0xBEFE_0307, // s_mov_b32 exec_lo, s7
+    0x877E_7E09, // s_and_b32 exec_lo, s9, exec_lo
+    0xBF88_0003, // s_cbranch_execz END
+    0x7E04_020B, // v_mov_b32 v2, s11
+    GLOBAL_STORE_V2_AT_V1[0],
+    GLOBAL_STORE_V2_AT_V1[1],
+    S_ENDPGM, // END
+];
+
+/// A group of `threads` running 32-lane waves, `threads` dwords read back from `dst`.
+fn run_waves32(words: &[u32], threads: u32) -> Vec<u32> {
+    let Some(mut t) = title() else { return Vec::new() };
+    let f = Fixture::new(&t);
+    let cs = translate_wave(words, 5, 0, threads, false, shaders::options());
+    let [c, d] = halves(VA_A + 0x4_0000);
+    dispatch(&mut t, &cs, &[0, 0, c, d, 0], false);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    f.get(DST, threads as usize)
+}
+
+#[test]
+fn a_joined_mask_spilled_to_a_lane_is_the_waves_number_in_a_32_lane_lockstep() {
+    // `SPILLED_JOIN_32`: the inner if rewrites the mask for the lanes below 5 (to the lanes
+    // below 2) and the join is spilled and read back. The wave ran the inner if, so its mask is
+    // the number, 3, for every lane: lanes 0 and 1 leave, lanes 2 to 31 store 3 (on their own
+    // way, lanes 2 to 4 would keep the first compare's bit and leave too).
+    assert!(refusal32(SPILLED_JOIN_32).is_none(), "{:?}", refusal32(SPILLED_JOIN_32));
+    let got = run_waves32(SPILLED_JOIN_32, 32);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..2], [CANARY; 2]);
+    assert_eq!(got[2..], [3; 30]);
+}
+
+#[test]
+fn each_32_lane_wave_of_a_group_follows_its_own_way_in_lockstep() {
+    // The same program in a group of two waves: the first as above; the second (threads 32 to
+    // 63) skips the outer if whole, reads back the lane as it was first set (0) and keeps every
+    // lane, which stores that 0.
+    let got = run_waves32(SPILLED_JOIN_32, 64);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..2], [CANARY; 2]);
+    assert_eq!(got[2..32], [3; 30]);
+    assert_eq!(got[32..], [0; 32]);
+}
+
+#[test]
+fn a_register_two_ways_leave_differently_holds_what_the_wave_ran_last_in_a_32_lane_lockstep() {
+    // `s21` is 8 before an if of the lanes below `k`, whose body leaves 7 in it through two swaps
+    // of three XORs with a mask's register (`gfx_refusal_tests::SWAPPED_COPIES` of
+    // `victory_shader`, with 8 for the first copy). Every lane stores `s21` after the join: 7
+    // where the wave ran the body, for the lanes that skipped it too; 8 where no lane ran it.
+    for (k, stored) in [(20, 7), (0, 8)] {
+        let w = [
+            0xD4C4_000A,
+            0x0002_0090, // v_cmp_gt_u32 s10, 16, v0
+            V_LSHLREV_V1_2_V0,
+            0xBE94_0387, // s_mov_b32 s20, 7
+            0xBE95_0388, // s_mov_b32 s21, 8
+            0x7D88_0080 | k, // v_cmp_gt_u32 vcc_lo, k, v0
+            0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+            skip_execz(6),
+            0x890A_140A, // s_xor_b32 s10, s10, s20
+            0x8914_140A, // s_xor_b32 s20, s10, s20
+            0x890A_140A, // s_xor_b32 s10, s10, s20 (s10: 7)
+            0x8915_0A15, // s_xor_b32 s21, s21, s10
+            0x890A_0A15, // s_xor_b32 s10, s21, s10
+            0x8915_0A15, // s_xor_b32 s21, s21, s10 (s21: what s10 held, 7)
+            0x887E_067E, // s_or_b32 exec_lo, exec_lo, s6
+            0x7E04_0215, // v_mov_b32 v2, s21
+            GLOBAL_STORE_V2_AT_V1[0],
+            GLOBAL_STORE_V2_AT_V1[1],
+            S_ENDPGM,
+        ];
+        let got = run_waves32(&w, 32);
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got, [stored; 32], "{k}");
+    }
+}
+
 #[test]
 fn a_first_lane_read_in_lockstep_is_the_console_waves_first_lane() {
     // Lanes 10..63 read the first lane EXEC leaves on (10: `v3` 1010), not each host wave's own
