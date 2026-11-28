@@ -3551,7 +3551,7 @@ fn rectangle_arguments([vertices, instances, first, instance]: [u32; 4]) -> Opti
 /// one draws: (4, vertices / 3, 0, first vertex / 3).
 /// A dispatch's record, or a mesh dispatch's, runs nothing if it asks for more than 2^22 groups in
 /// all: such a record is what its writer left unfinished in title memory, and Metal would run it
-/// (510 x 1,182,027,346 x 1,314,076,063 groups in GTA VI's world: that command buffer never
+/// (510 x 1,182,027,346 x 1,314,076,063 groups in the title's world: that command buffer never
 /// ended, and every one behind it on the queue timed out). A guard of ours, not a console rule:
 /// the title's own records ask for far less (9,192 groups at most seen here), but for more than
 /// D3D12's 65,535 in one dimension on larger targets, so the limit is on the product.
@@ -3911,7 +3911,7 @@ impl Metal {
         attached_heaps: &mut Vec<*const Heap>,
     ) -> Result<(), String> {
         // Attachments must agree in sample count. Their sizes may differ (a 1920x1080 colour
-        // target over a 3840x2160 depth target in GTA VI's story load): the console draws into
+        // target over a 3840x2160 depth target in the title's story load): the console draws into
         // the area all of them cover, and so does the pass, constrained to that intersection.
         let mut samples = None;
         let mut rt_size = (usize::MAX, usize::MAX);

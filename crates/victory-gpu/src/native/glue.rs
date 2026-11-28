@@ -1070,7 +1070,7 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
 /// the native host before): a texture view's level is cleared as a render pass's load action
 /// does, if the texture is also a render target; a depth texture's on the plane of its
 /// writable twin the view names; a buffer view is filled, when the value is one byte repeated
-/// (what a fill can write). Grand Theft Auto VI was not seen calling these in its first world
+/// (what a fill can write). The title was not seen calling these in its first world
 /// frames (2026-11-27), so this is exercised by the GPU test only.
 /// shortcut: the whole view, whatever the rectangles; slice 0 of an array; a texture that is
 /// unordered access alone is not cleared (`NativeHost::unordered_clear_target`).

@@ -183,7 +183,7 @@ fn the_thread_group_info_sgpr_numbers_the_console_waves() {
     assert_eq!(got, (0..128).map(|i| i / 64 << 6 | 2).collect::<Vec<u32>>());
 }
 
-/// `v_ldexp_f32` (a pixel shader of GTA VI's world was refused for it): `s0` scaled by two to
+/// `v_ldexp_f32` (a pixel shader of the title's world was refused for it): `s0` scaled by two to
 /// the power `s1`, a signed integer, in range or past it.
 #[test]
 fn ldexp_scales_by_an_integer_power_of_two() {

@@ -755,7 +755,7 @@ fn a_heap_is_named_once_per_encoder() {
 
 /// With the heaps' sets (the default on a Mac with 32 GiB or more) what a heap names is resident
 /// through the heap's own set, given to the command buffer: nothing is named to the encoders for
-/// it (in GTA VI's world that was 37,000 allocations for every pass, about 155 ms of kernel time
+/// it (in the title's world that was 37,000 allocations for every pass, about 155 ms of kernel time
 /// per drawing render pass), and the title's pools are in no set of their own (all of title
 /// memory would stay resident).
 #[test]

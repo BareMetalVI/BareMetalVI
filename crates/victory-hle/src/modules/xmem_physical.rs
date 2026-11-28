@@ -37,7 +37,7 @@ use super::xmem::{commit_refused, on_wine};
 pub(super) const PAGE: usize = 64 << 10;
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
-/// 16: Grand Theft Auto VI keeps them as 21-bit `number >> 4` and rebuilds
+/// 16: the title keeps them as 21-bit `number >> 4` and rebuilds
 /// them with `<< 4` (128 GiB of pages at most).
 const FRAMES: usize = PAGE >> 12;
 
@@ -141,7 +141,7 @@ struct Pool {
 impl Pool {
     fn new(size: usize) -> std::io::Result<Pool> {
         // Pages are committed when first mapped or written (`commit`) where
-        // the host can be asked to (Grand Theft Auto VI asks for 6.1 GiB at
+        // the host can be asked to (the title asks for 6.1 GiB at
         // once, which a busy Windows host often cannot commit: error 1450).
         // Under Wine a committed section is a sparse file, free until
         // touched, and committing a reserved one page by page costs a
@@ -539,7 +539,7 @@ fn overlapping(physical: &Physical, base: usize, len: usize) -> Option<(usize, u
         .map(|(&at, (size, slice))| (at, *size, slice))
 }
 
-/// The page number Grand Theft Auto VI rebuilds from `number` (21 bits of `number >> 4`, then
+/// The page number the title rebuilds from `number` (21 bits of `number >> 4`, then
 /// `<< 4`, see [`FRAMES`]) when that is another number.
 fn number_kept(number: usize) -> Option<usize> {
     let kept = number & ((1 << 25) - 1);
@@ -999,7 +999,7 @@ pub extern "system" fn XMemMapPhysicalPages(
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
-/// (Grand Theft Auto VI passes 0 for addresses to clear).
+/// (the title passes 0 for addresses to clear).
 pub extern "system" fn XMemMapPhysicalPagesScatter(
     addresses: *const *mut c_void,
     n: usize,
@@ -1122,8 +1122,8 @@ fn map_fresh_scatter(addresses: &[*mut c_void], pages: &[usize]) -> Option<(usiz
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
 /// in place of what `to` shows; `from` 0 unmaps. The GPU's page-mapping
-/// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`): Grand Theft Auto
-/// VI maps pages into a pool view, then has the GPU map them into its tiled
+/// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`): the
+/// title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _call = enter("map_alias");

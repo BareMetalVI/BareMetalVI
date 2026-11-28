@@ -1,7 +1,7 @@
 <h1 align="center">Native VIctory for macOS</h1>
 
 <p align="center">
-A <b>native</b> macOS port of <a href="https://github.com/Marvisak/VIctory">VIctory</a>, the Xbox Series emulator for GTA VI.<br>
+A <b>native</b> macOS port of the <a href="https://github.com/Marvisak/VIctory">VIctory</a> Xbox Series emulator.<br>
 No Wine, no CrossOver, no Game Porting Toolkit: the game's code runs in our own process, and its GPU work goes straight to Metal.
 </p>
 

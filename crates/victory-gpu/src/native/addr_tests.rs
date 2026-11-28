@@ -799,7 +799,7 @@ fn guessed_vertex_buffer_reads_the_pool() {
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
 
-/// A vertex shader fetching its positions through a root SRV (Grand Theft Auto VI's vertex fetch)
+/// A vertex shader fetching its positions through a root SRV (the title's vertex fetch)
 /// reads them at the title's addresses across two title pages that are not next to each other in
 /// the pool: the first vertex at the end of one 64 KiB page, the others at the start of the next,
 /// which the title mapped elsewhere in the pool (pages mapped in descending pool order). A view of
@@ -1144,7 +1144,7 @@ fn the_table_follows_remaps_and_a_title_heap_serves_as_well() {
 /// table changes meanwhile: a dispatch waits for a fence while the title moves a view twelve times,
 /// with a dispatch (and so a new table) each time. The host freed a table eight rebuilds after it
 /// was replaced, so the waiting dispatch read freed memory, or a later table's words in it, and
-/// wrote wherever those sent it (Grand Theft Auto VI's first world frame: its BVH builder's empty
+/// wrote wherever those sent it (the title's first world frame: its BVH builder's empty
 /// nodes over streamed resources, with a compute queue held for seconds).
 #[test]
 fn a_page_table_lasts_until_the_gpu_ran_the_work_submitted_with_it() {

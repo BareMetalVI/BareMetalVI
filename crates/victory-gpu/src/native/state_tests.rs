@@ -382,7 +382,7 @@ fn stencil_test_and_reference_are_applied() {
 }
 
 /// A colour target smaller than its depth target (a 1920x1080 target over a 3840x2160 depth
-/// buffer in GTA VI's story load) draws into the area both cover, as the console does, with a
+/// buffer in the title's story load) draws into the area both cover, as the console does, with a
 /// scissor of the whole depth target. The pass used to be refused, and the whole piece with it.
 #[test]
 fn a_depth_target_larger_than_the_colour_target_still_draws() {

@@ -1,6 +1,6 @@
 ---
 name: run-game
-description: Build and run GTA VI on the native macOS host (windowed or headless), script its gamepad with VICTORY_KEYS, and read the run log. Use when asked to run, launch or test the game, or to check how far a change gets.
+description: Build and run the game on the native macOS host (windowed or headless), script its gamepad with VICTORY_KEYS, and read the run log. Use when asked to run, launch or test the game, or to check how far a change gets.
 ---
 
 # Run the game natively

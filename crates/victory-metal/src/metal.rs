@@ -426,7 +426,7 @@ fn physical_memory() -> u64 {
 ///
 /// What a descriptor heap names is resident through the heap's own set, given to each command
 /// buffer that uses the heap, so residency follows the frame. Naming it to every encoder with
-/// `useResource` instead (`0`) cost the kernel about 155 ms per drawing render pass in GTA VI's
+/// `useResource` instead (`0`) cost the kernel about 155 ms per drawing render pass in the title's
 /// world, whose heap names 37,000 allocations. The title's pool buffers stay named by the
 /// encoders that use them: in a set on the queue (`1`) all of title memory (about 6.7 GB) is
 /// resident for the whole process, which on an 18 GB Mac preceded

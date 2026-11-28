@@ -150,7 +150,7 @@ undocumented LLVM dialect), and every shader path would be tested again.
 **Recommendation: A first, B later and narrowly.** The DXIL emitter is the product of a long effort and
 is tested; MSC takes it as it is. Prototype results:
 
-- The whole cached GTA VI corpus converts except the compute shaders that ask for wave64 (next section:
+- The title's whole cached corpus converts except the compute shaders that ask for wave64 (next section:
   "Shader corpus"). Every converted library loads in Metal and builds its pipeline state.
 - An end-to-end shader (HLSL compiled to DXIL by dxc, `cs_6_0`, root signature `RootConstants(2),
   SRV(t0), UAV(u0)`) converted and ran over a `bytesNoCopy` buffer: root SRV and UAV are 64-bit GPU
@@ -244,7 +244,7 @@ DXBC digest and length, across the cache's builds), converts it and builds the p
 allows. It prints counts only, writes nothing but stats (optionally a list of failing hashes with `--fails`)
 and keeps no shader or converted output. Run on the cache of the Wine prefix
 (`target/wineprefix-play/.../victory/cache/shaders`, written by earlier runs and warm-ups: 29 614 entries
-from 12 translator builds; GTA VI was not launched). That is every shader the title has asked for so far,
+from 12 translator builds; the title was not launched). That is every shader the title has asked for so far,
 not necessarily the whole game. Entries are the Wine-flavoured translation (view marks, atomic locks,
 narrow waves where those options were on), which is what the host would be given today.
 
@@ -336,7 +336,7 @@ title-facing COM objects stay; what they call changes:
 
 | victory-gpu | calls on the backend |
 |---|---|
-| `host.rs` device and queues; `queue::create` (`ID3D12CommandQueue`, a per-type queue: direct, compute, copy) | `create_queue` per title queue (GTA VI's four compute queues become four Metal queues) |
+| `host.rs` device and queues; `queue::create` (`ID3D12CommandQueue`, a per-type queue: direct, compute, copy) | `create_queue` per title queue (the title's four compute queues become four Metal queues) |
 | `fence::create`; `Fence` value | `create_fence(initial)` next to the `Fence` struct; the title may still read the value from memory, so the struct keeps its own atomic and the shared event is the GPU-visible twin |
 | `fence::signal` (CPU), `fence::set` | `signal`; waiters (`SetEventOnCompletion`) become `completed` plus a `notifyListener`, or `wait` on a helper thread, instead of the event list polled by `pump_held` |
 | `ExecuteCommandLists` in `queue.rs`, and `hold.rs` for a wait the GPU cannot express (`Wait32BitValueX` on memory) | `submit`: GPU fence waits and signals go into the `Submission`; only memory-value waits remain host-side holds |
@@ -423,7 +423,7 @@ The 32 GiB line is a guess, not a measurement: the world's heap set holds 17 to 
 on the frame line), more than all the memory of a 16 or 18 GB Mac, and no such Mac has run it yet;
 the process's footprint was the same either way on 48 GB, so it may well be safe, and `heap` is there
 to find out. The choice is logged once at start-up (`metal: residency of what descriptor heaps name`,
-with the mode, the Mac's memory and the switch). In GTA VI's world the heap names about 37,000
+with the mode, the Mac's memory and the switch). In the title's world the heap names about 37,000
 allocations (130,000 entries), and the kernel took about 155 ms to take that list for each render pass
 that draws (10 ms for a compute pass), whatever the pass's shaders, with the GPU idle. Measured with
 each pass in its own command buffer: 164 drawing passes, 0.153 s each between the kernel taking the
