@@ -3153,6 +3153,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// A buffer view's title address as the console descriptor holds it ([`Self::address_words`]
     /// dwords 0 and 1), or a constant buffer's; `None` for anything else (`BAREMETAL_TRACE_TABLE_WORD`).
+    #[cfg(target_os = "macos")]
     pub(crate) fn buffer_view_address(&self, view: &crate::descriptor::View) -> Option<u64> {
         if let crate::descriptor::View::Constant(a, _) = view {
             return Some(*a);
