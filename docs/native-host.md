@@ -1001,8 +1001,8 @@ the method the reference has there. All match:
     when that is empty" is VS or GS: GFX10 runs vertex work in the GS stage as an NGG primitive
     shader.
   * Not read yet: ES, HS, LS and FS. A pipeline with HS or LS pieces is tessellated and is drawn
-    without its hull and domain work. Next step: count such pipelines in a run (a kit-trace line,
-    once `BAREMETAL_TRACE_KIT` lands) before deciding to refuse them.
+    without its hull and domain work. `BAREMETAL_TRACE_KIT=1` names them (`graphics stages not
+    read:`), so a run counts such pipelines before we decide to refuse them.
 * **Derived pipelines (device 0x1b8).** The records are the reference's derived state descriptions:
   tags 0 depth-stencil, 1 rasterizer, 2 blend, 3 sample mask, 4 pixel shader options, 5
   depth-stencil options, 6 shader limits, 7 tessellation parameters. Only 0 to 2 are applied; the
@@ -1039,6 +1039,7 @@ Each distinct line is logged once, then again at 10, 100, 1000, ... sightings, a
 | `back-face stencil masks differ:` | `Graphics::guess_from` | `DB_STENCILREFMASK_BF` (0xc before the blend block) masks unlike the front's, with stencil on |
 | `indirect DispatchMeshX record words after x:` | `native_mesh_x` | the record's reserved, parent and payload words, as title memory holds them when recorded |
 | `DispatchMeshX refused:` | `native_mesh_x` | a call with flags or a direct payload, which the host refuses |
+| `graphics stages not read:` | `pipeline::create_unread_1c8` | a deserialized graphics pipeline with ES, HS, LS or FS pieces, which are never read (HS or LS: tessellated, drawn without hull and domain work) |
 
 #### Indirect mesh dispatches (`DispatchMeshX`)
 

@@ -871,6 +871,16 @@ pub(crate) extern "system" fn create_unread_1c8(
     if !console_pipelines() {
         return object::E_NOTIMPL;
     }
+    if !desc.is_null() && crate::kit::on() {
+        // SAFETY: the title passes a description of this layout: 16 (pointer, size) pairs from +8.
+        let pairs: [(usize, usize); 16] = std::array::from_fn(|i| unsafe {
+            (desc.add(8 + 16 * i).cast::<usize>().read_unaligned(), desc.add(16 + 16 * i).cast::<usize>().read_unaligned())
+        });
+        let unread = unread_stages(&pairs);
+        if !unread.is_empty() {
+            crate::kit::note("graphics stages not read:", || unread.join(" "));
+        }
+    }
     // `BAREMETAL_GUESS_GRAPHICS=1`: a pipeline from the pieces of the first slot, with the
     // inferred state of `baremetal_shader::emit::graphics` and `native::state::Graphics::guessed`.
     #[cfg(target_os = "macos")]
@@ -911,6 +921,17 @@ pub(crate) extern "system" fn create_unread_1c8(
         }
     }
     create_unread_at(0x1c8, desc, iid, out)
+}
+
+/// The stages of a graphics description's (pointer, size) pairs that have pieces we never read:
+/// ES (pairs 8/9), HS (10/11), LS (12/13) and FS (14/15). HS or LS means a tessellated pipeline,
+/// drawn without its hull and domain work.
+pub(crate) fn unread_stages(pairs: &[(usize, usize); 16]) -> Vec<&'static str> {
+    [(8, "ES"), (10, "HS"), (12, "LS"), (14, "FS")]
+        .into_iter()
+        .filter(|&(pair, _)| pairs[pair] != (0, 0) || pairs[pair + 1] != (0, 0))
+        .map(|(_, name)| name)
+        .collect()
 }
 
 /// The vertex and pixel shader containers of a graphics description's pairs at `slot` (pairs
@@ -1528,6 +1549,18 @@ mod tests {
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
             ["0123456789abcdef", "0011223344556677"]
         );
+    }
+
+    /// A description's ES, HS, LS and FS pieces are named when either of their pairs is set.
+    #[test]
+    fn unread_stages_names_the_pieces_we_skip() {
+        let mut pairs = [(0usize, 0usize); 16];
+        pairs[2] = (0x1000, 0x40);
+        pairs[4] = (0x2000, 0x80);
+        assert!(super::unread_stages(&pairs).is_empty(), "PS and VS are read");
+        pairs[11] = (0x3000, 0x20);
+        pairs[12] = (0x4000, 0x100);
+        assert_eq!(super::unread_stages(&pairs), ["HS", "LS"]);
     }
 
     use super::*;
