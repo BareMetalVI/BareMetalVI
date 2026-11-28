@@ -4110,6 +4110,9 @@ impl Metal {
         (out, out_at): (&ProtocolObject<dyn MTLBuffer>, usize),
     ) -> Result<(), String> {
         let _gate = Timer::counted(Metric::EncGate, Metric::Gates);
+        if words as usize * 8 > GATE_STRIDE {
+            return Err(format!("a gated record of {words} words: more than its place in the gates' buffer"));
+        }
         let counted = u32::from(count.is_some());
         // Without a count, slot 20 is bound to the record (not read).
         let (count, at, index) = count.unwrap_or((record, title, 0));
@@ -4165,6 +4168,9 @@ impl Metal {
     ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
         let _gate = Timer::new(Metric::EncGate);
         frame_time::count(Metric::Gates, records.len() as u64);
+        if let Some(r) = records.iter().find(|r| r.words as usize * 8 > GATE_STRIDE) {
+            return Err(format!("a gated record of {} words: more than its place in the gates' buffer", r.words));
+        }
         let out = self.gate_buffer(records.len())?;
         let mut table: Vec<u8> = Vec::with_capacity(records.len() * GATE_STRIDE);
         for r in records {
