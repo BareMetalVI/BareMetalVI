@@ -1,7 +1,7 @@
 # Native Metal backend
 
-Design notes for running `victory-gpu` on Metal with no Wine, and the results of the first
-prototype (`crates/victory-metal`). Measured on an Apple M5 Pro, macOS 27.2, 48 GB, 16 KiB pages.
+Design notes for running `baremetal-gpu` on Metal with no Wine, and the results of the first
+prototype (`crates/baremetal-metal`). Measured on an Apple M5 Pro, macOS 27.2, 48 GB, 16 KiB pages.
 Nothing here changes the D3D12 path.
 
 ## Why
@@ -11,7 +11,7 @@ Under Wine and D3DMetal most of a frame goes to the layering, not the GPU work:
 - the host GPU cannot read title memory, so `shadow.rs` keeps host copies of title buffers, `watch.rs`
   write-guards title pages (64 KiB blocks, vectored fault handler) to know what changed, `memory.rs`
   and `texture.rs` refresh copies before each submission, and shader writes are copied back
-  (`Shadow::copy_back_page`, the page bitmaps of `victory_shader::emit` "Title memory");
+  (`Shadow::copy_back_page`, the page bitmaps of `baremetal_shader::emit` "Title memory");
 - `host.rs` waits for every submission (`shortcut: every submission is waited for`), 17-35 per
   frame, at about 5-8 ms each.
 
@@ -20,7 +20,7 @@ already assumes ("a resource's GPU address is its CPU address"). On Metal that c
 
 ## 1. D3D12 concepts onto Metal
 
-| victory-gpu (D3D12.X on host D3D12) | Metal |
+| baremetal-gpu (D3D12.X on host D3D12) | Metal |
 |---|---|
 | `host.rs`: one device, one direct queue | one `MTLDevice`, one or more `MTLCommandQueue` |
 | `queue.rs`, `hold.rs`: queues, Signals, memory-value waits across queues | `MTLCommandQueue`s; Signal/Wait on `MTLSharedEvent`, or `MTLEvent` within one device. Waits on memory values (`Wait32BitValueX`, a graphics list writes the word) stay a host-side hold (`hold.rs` logic) or become shared-event signals when both lists are known |
@@ -55,7 +55,7 @@ is the caller's memory. With `StorageModeShared` the buffer's `contents()` is th
 GPU reads and writes the same pages, and there is no copy and no synchronisation call
 (`didModifyRange` is for managed buffers on discrete GPUs; not needed).
 
-### What the prototype shows (`[1]`-`[4b]` of `cargo run --release -p victory-metal`)
+### What the prototype shows (`[1]`-`[4b]` of `cargo run --release -p baremetal-metal`)
 
 - `buffer.contents()` equals the host pointer, byte for byte.
 - A CPU write made after the buffer was created is seen by the next dispatch, with no call in between;
@@ -96,7 +96,7 @@ GPU reads and writes the same pages, and there is no copy and no synchronisation
   faults if a draw reaches it), GPU access while the CPU holds the same cache line through the aliased
   mapping (the same physical memory, so coherent, but unmeasured under contention).
 
-### What it removes from victory-gpu
+### What it removes from baremetal-gpu
 
 | Today | With zero-copy |
 |---|---|
@@ -127,13 +127,13 @@ object per pool, as agreed):
    process runs**, and that placeholders (reserved, nothing mapped) are not inside a pool.
 5. Ideally one contiguous range for all GPU-visible pools (an arena of up to ~28 GiB): then the shader
    address is `title_va - arena_base` for a single raw buffer view and the page table in
-   `victory_shader::emit` becomes one subtraction. If the title VA layout is sparse, make the arena a
+   `baremetal_shader::emit` becomes one subtraction. If the title VA layout is sparse, make the arena a
    second, contiguous `mach_vm_remap` alias of the pools and keep a per-64 KiB-page offset table.
 
 ## 3. Shader path
 
-`victory-shader` already ends at DXIL (an `SM 6.6` container: heap-indexed resources, wave ops, mesh
-shaders), and `victory-gpu` hands that to D3D12. Two ways to reach Metal:
+`baremetal-shader` already ends at DXIL (an `SM 6.6` container: heap-indexed resources, wave ops, mesh
+shaders), and `baremetal-gpu` hands that to D3D12. Two ways to reach Metal:
 
 **A. Metal Shader Converter (MSC) on the DXIL we already emit.** Apple's `metal-shaderconverter` /
 `libmetalirconverter`: DXIL container in, `.metallib` out. Supports SM 6.0-6.6 (wave intrinsics, 64-bit
@@ -141,7 +141,7 @@ ints, ray tracing, mesh and amplification shaders, dynamic resources), version 4
 is what D3DMetal is built on, so it is the path that handles D3D12 semantics (root signatures,
 descriptor heaps, resource binding model) on Metal.
 
-**B. Emit MSL or AIR from victory-shader.** A second back end next to `emit/`: no external dependency, full
+**B. Emit MSL or AIR from baremetal-shader.** A second back end next to `emit/`: no external dependency, full
 control (title memory loads as real 64-bit pointers, 64-bit image atomics, no page table). But all the
 D3D12 semantics MSC already implements (binding model, descriptor heaps, UAV barriers, wave semantics, mesh
 pipelines) must be re-done, MSL needs the `metal` compiler at run time (or AIR emitted by hand, an
@@ -155,7 +155,7 @@ is tested; MSC takes it as it is. Prototype results:
 - An end-to-end shader (HLSL compiled to DXIL by dxc, `cs_6_0`, root signature `RootConstants(2),
   SRV(t0), UAV(u0)`) converted and ran over a `bytesNoCopy` buffer: root SRV and UAV are 64-bit GPU
   addresses in the top-level argument buffer, root constants inline. 4096 of 4096 outputs correct
-  (`victory-metal --demo`). That is the no-copy path for shaders: a root view *is* a title address plus a
+  (`baremetal-metal --demo`). That is the no-copy path for shaders: a root view *is* a title address plus a
   delta.
 - Later, B can replace MSC for the hot or unsupported pieces (page table loads, 64-bit atomics) without
   changing the host side.
@@ -173,23 +173,23 @@ buffers tier 2 (every Apple Silicon Mac).
 
 Installed here by Apple's package: `/usr/local/lib/libmetalirconverter.dylib` (a universal binary,
 arm64 and x86_64), `/usr/local/bin/metal-shaderconverter`, headers in `/usr/local/include/metal_irconverter*`.
-`victory-metal` loads `/usr/local/lib/libmetalirconverter.dylib` natively by `dlopen`; `VICTORY_MSC_DYLIB` overrides the
+`baremetal-metal` loads `/usr/local/lib/libmetalirconverter.dylib` natively by `dlopen`; `BAREMETAL_MSC_DYLIB` overrides the
 path. (The copy inside D3DMetal.framework is x86_64 only and was what the first prototype ran under Rosetta;
 no longer needed. `--demo` still needs the x86_64 `libdxcompiler` of that bundle to make its HLSL
 shader, so it is the one thing that runs under Rosetta; the test shader is now committed as a fixture.)
 The library's licence is Apple's: nothing of it, nor its headers, is vendored. Conversion could also run
-offline in `victory translate --cache`, caching `.metallib`s.
+offline in `baremetal translate --cache`, caching `.metallib`s.
 
 For this workspace's native mesh tests, the unpacked MSC 4.0 beta 3 library is universal:
 
 ```sh
-export VICTORY_MSC_DYLIB=<folder>/MetalShaderConverter.pkg/Payload/usr/local/lib/libmetalirconverter.dylib
+export BAREMETAL_MSC_DYLIB=<folder>/MetalShaderConverter.pkg/Payload/usr/local/lib/libmetalirconverter.dylib
 ```
 
 Use it for both `--target aarch64-apple-darwin` and `--target x86_64-apple-darwin`.
 See [native mesh diagnostics](native-host.md#native-mesh-pipelines-known-containers-raw-0x1c8-layout-still-open) for the execution,
 rasterization, culling and amplification tests. Fixture compilation still uses the
-separate `VICTORY_DXC_DYLIB`; running committed fixtures does not require DXC.
+separate `BAREMETAL_DXC_DYLIB`; running committed fixtures does not require DXC.
 
 Facts read from the installed headers (`metal_irconverter.h`, `metal_irconverter_runtime.h`):
 
@@ -209,16 +209,16 @@ Facts read from the installed headers (`metal_irconverter.h`, `metal_irconverter
 - `IRStageInCodeGenerationMode`: 0 UseMetalVertexFetch (default, a `MTLVertexDescriptor` at pipeline creation),
   1 UseSeparateStageInFunction.
 
-## Prototype: `crates/victory-metal`
+## Prototype: `crates/baremetal-metal`
 
 macOS-only (target-gated dependencies and modules; builds as an empty binary on the Windows targets, so
 the D3D12 workspace and its clippy gate are untouched). `objc2-metal` 0.3, `libc`.
 
 ```
-cargo run --release -p victory-metal                       # memory + latency probe
-cargo run --release -p victory-metal -- shader.dxil...     # convert, load, build a compute PSO
-cargo run --release -p victory-metal -- --corpus <cache>/shaders [--threads 8] [--fails out.txt]
-cargo test -p victory-metal                                # compute, heap/texture and render tests (skip if MSC is not installed)
+cargo run --release -p baremetal-metal                       # memory + latency probe
+cargo run --release -p baremetal-metal -- shader.dxil...     # convert, load, build a compute PSO
+cargo run --release -p baremetal-metal -- --corpus <cache>/shaders [--threads 8] [--fails out.txt]
+cargo test -p baremetal-metal                                # compute, heap/texture and render tests (skip if MSC is not installed)
 ```
 
 Submit-to-complete latency (3000 iterations, release, native arm64; Wine/D3D12 today ~5000-8000 us):
@@ -238,12 +238,12 @@ pipelining removes: a frame of 35 submissions with one wait is about 0.35 ms of 
 
 ## Shader corpus
 
-`victory-metal --corpus <cache dir>` walks a victory shader cache (`<build>/<xx>/<hash>`; each file is
-`VSH1 stage dxil...` or `VSHE reason`, `victory-gpu/src/shader_cache.rs`), counts each container once (the
+`baremetal-metal --corpus <cache dir>` walks a baremetal shader cache (`<build>/<xx>/<hash>`; each file is
+`VSH1 stage dxil...` or `VSHE reason`, `baremetal-gpu/src/shader_cache.rs`), counts each container once (the
 DXBC digest and length, across the cache's builds), converts it and builds the pipeline state its stage
 allows. It prints counts only, writes nothing but stats (optionally a list of failing hashes with `--fails`)
 and keeps no shader or converted output. Run on the cache of the Wine prefix
-(`target/wineprefix-play/.../victory/cache/shaders`, written by earlier runs and warm-ups: 29 614 entries
+(`target/wineprefix-play/.../baremetal/cache/shaders`, written by earlier runs and warm-ups: 29 614 entries
 from 12 translator builds; the title was not launched). That is every shader the title has asked for so far,
 not necessarily the whole game. Entries are the Wine-flavoured translation (view marks, atomic locks,
 narrow waves where those options were on), which is what the host would be given today.
@@ -299,7 +299,7 @@ a fresh name per library, or `newLibraryWithData`.
 
 ## Compute backend, first slice (`backend.rs`, `metal.rs`)
 
-`victory_metal::backend::ComputeBackend` is the seam: a platform-neutral trait (no Metal types) with
+`baremetal_metal::backend::ComputeBackend` is the seam: a platform-neutral trait (no Metal types) with
 `create_queue`, `create_fence`, `wrap_title_memory`, `gpu_address`, `create_compute_pipeline(dxil)`,
 `submit(queue, Submission)`, `signal`, `completed`, `wait`. A `Submission` is what one
 `ExecuteCommandLists` is: fence waits, dispatches (pipeline, root arguments, resident buffers, group counts),
@@ -314,7 +314,7 @@ fence signals. `submit` never waits for the GPU. `metal::Metal` implements it:
 | `submit` | one command buffer: waits, one compute encoder with every dispatch in order, signals, `commit` |
 | dispatch | `RootArgs` (inline root constants, root SRV/UAV/CBV as 64-bit GPU addresses, in root-parameter order) set with `setBytes` at slot 2; `useResource` for the wrapped buffers |
 
-Tests (`cargo test -p victory-metal`, `src/metal.rs`; the shader is `tests/affine.dxil`, 3.4 KB made by dxc
+Tests (`cargo test -p baremetal-metal`, `src/metal.rs`; the shader is `tests/affine.dxil`, 3.4 KB made by dxc
 from the HLSL of `--demo`, our own, not a title shader; skipped when the converter is not installed):
 
 - `queue_b_waits_for_queue_a_over_the_same_buffer`: the D3D12 pattern. Queue B is submitted first, waits for
@@ -328,13 +328,13 @@ from the HLSL of `--demo`, our own, not a title shader; skipped when the convert
   64 on every element (about 20 ms in all including first use; a queue runs its command buffers in order,
   so submission is in order and only the fence orders across queues).
 
-### Where victory-gpu calls it
+### Where baremetal-gpu calls it
 
 `host.rs` today owns one D3D12 device and direct queue and waits after every submission; `queue.rs` holds
 Signals and memory-value waits (`hold.rs`); `fence.rs` keeps the 64-bit value and the waiting events. The
 title-facing COM objects stay; what they call changes:
 
-| victory-gpu | calls on the backend |
+| baremetal-gpu | calls on the backend |
 |---|---|
 | `host.rs` device and queues; `queue::create` (`ID3D12CommandQueue`, a per-type queue: direct, compute, copy) | `create_queue` per title queue (the title's four compute queues become four Metal queues) |
 | `fence::create`; `Fence` value | `create_fence(initial)` next to the `Fence` struct; the title may still read the value from memory, so the struct keeps its own atomic and the shared event is the GPU-visible twin |
@@ -344,8 +344,8 @@ title-facing COM objects stay; what they call changes:
 | `shader_cache.rs` `HostShader` | `create_compute_pipeline(dxil)` (cache the metallib beside it) |
 | `shadow.rs`/`watch.rs`/`memory.rs` | `wrap_title_memory` and `gpu_address` for each pool, from the native host's map events |
 
-The trait would move to a small crate both backends depend on, once victory-gpu uses it; for now it lives
-beside the Metal implementation and victory-gpu is untouched.
+The trait would move to a small crate both backends depend on, once baremetal-gpu uses it; for now it lives
+beside the Metal implementation and baremetal-gpu is untouched.
 
 Not in this slice (the next section adds heaps, textures and render passes): static samplers,
 `MTLResidencySet` for the title pools, command-buffer error and timeout handling (a GPU fault is only
@@ -362,14 +362,14 @@ descriptor writes, textures, views, samplers) and `GraphicsBackend: ResourceBack
 ### Fixtures
 
 `tests/fixtures/*.hlsl` are our own shaders; the `.dxil` beside each is what dxc made of it and is
-committed (3-4 KB each; `.gitignore` has a `!crates/victory-metal/tests/**/*.dxil` exception: the
+committed (3-4 KB each; `.gitignore` has a `!crates/baremetal-metal/tests/**/*.dxil` exception: the
 `affine.dxil` of the first slice had been ignored and never committed). Regenerate with the x86_64 build
 under Rosetta, which can `dlopen` the x86_64 `libdxcompiler` of the D3DMetal bundle:
 
 ```
-cargo build --target x86_64-apple-darwin -p victory-metal      # toolchain 1.98.1 has the x86_64 std
-VICTORY_DXC_DYLIB=<D3DMetal.framework>/Versions/A/Resources/libdxcompiler.dylib \
-  target/x86_64-apple-darwin/debug/victory-metal --dxc in.hlsl out.dxil cs_6_0
+cargo build --target x86_64-apple-darwin -p baremetal-metal      # toolchain 1.98.1 has the x86_64 std
+BAREMETAL_DXC_DYLIB=<D3DMetal.framework>/Versions/A/Resources/libdxcompiler.dylib \
+  target/x86_64-apple-darwin/debug/baremetal-metal --dxc in.hlsl out.dxil cs_6_0
 ```
 
 No title shader or title code is used anywhere.
@@ -392,7 +392,7 @@ A root descriptor table is the **GPU address of its first entry** in the top-lev
 (`heap_address(heap, i)` pushed with `RootArgs::address`, like a root view); `DescriptorTable(SRV(t0),
 UAV(u0))` is two adjacent entries and a second `DescriptorTable(Sampler(s0))` points into the sampler
 heap. The heaps are also bound at slots 0 and 1 for shaders that index `ResourceDescriptorHeap[i]`, for
-every stage (`victory-gpu`'s `native::heap_tests` draw with vertex, mesh and pixel shaders that do). Typed buffer views and 4-, 8-, and 16-byte structured buffer views (`Metal::write_typed_buffer`) lazily populate `textureViewID` (`MTLTextureTypeTextureBuffer` over the pool `MTLBuffer`) alongside `gpuVA` only when a bound shader uses DXIL `TypedBuffer` operations, while keeping only the pool `MTLBuffer` in `alloc_counts` / `MTLResidencySet`.
+every stage (`baremetal-gpu`'s `native::heap_tests` draw with vertex, mesh and pixel shaders that do). Typed buffer views and 4-, 8-, and 16-byte structured buffer views (`Metal::write_typed_buffer`) lazily populate `textureViewID` (`MTLTextureTypeTextureBuffer` over the pool `MTLBuffer`) alongside `gpuVA` only when a bound shader uses DXIL `TypedBuffer` operations, while keeping only the pool `MTLBuffer` in `alloc_counts` / `MTLResidencySet`.
 
 Proven by `srv_and_uav_through_a_descriptor_table` (a compute shader reads an SRV and writes a UAV, both
 zero-copy buffers, through a table at heap entry 5; then entry 5 is rewritten to point elsewhere and the
@@ -405,7 +405,7 @@ residency set nor `useResource`, every heap test returns wrong data (Apple Silic
 unnamed resource work by luck).
 
 On a Mac with 32 GiB of memory or more (`hw.memsize`), and on any Mac with
-`VICTORY_METAL_RESIDENCY_SETS=heap`, a heap carries its own `MTLResidencySet`: the heap buffer and
+`BAREMETAL_METAL_RESIDENCY_SETS=heap`, a heap carries its own `MTLResidencySet`: the heap buffer and
 each allocation its entries name. After deferred entry-level adds/removes preceded an IOGPUGroupMemory
 kernel panic ("Memory object not found in fMemoryCountedSet or fPendingMemorySet"), entry edits now
 only update `alloc_counts` and retain retired allocations/views; at the next `use_heap_cb` (or above
@@ -417,7 +417,7 @@ residency follows the frame. `clear_entry` empties an
 entry (zero bytes, nothing kept): the host clears the entries of a texture the title released, so
 what the heap keeps alive and wired does not grow with play time.
 
-`VICTORY_METAL_RESIDENCY_SETS=0` names every allocation a heap names to every encoder with
+`BAREMETAL_METAL_RESIDENCY_SETS=0` names every allocation a heap names to every encoder with
 `useResource` instead, which is also what a Mac with less than 32 GiB does when the switch is unset.
 The 32 GiB line is a guess, not a measurement: the world's heap set holds 17 to 18 GB (`heap_set_mb`
 on the frame line), more than all the memory of a 16 or 18 GB Mac, and no such Mac has run it yet;
@@ -438,7 +438,7 @@ only those entries, and genuinely bindless passes submit cached contiguous slice
 `useResources:count:usage:` (`Read` for non-`ShaderWrite` textures, `Read | Write` only where UAVs are
 written).
 
-`VICTORY_METAL_RESIDENCY_SETS=1` also puts the title's pool buffers in one set on every queue (below).
+`BAREMETAL_METAL_RESIDENCY_SETS=1` also puts the title's pool buffers in one set on every queue (below).
 That keeps all of title memory (about 6.7 GB on a Series S profile) resident for the whole process:
 on an M3 Pro with 18 GB, command buffers began to time out after the world load
 (`kIOGPUCommandBufferCallbackErrorTimeout`, and `...OutOfMemory` with the host's texture copies). So
@@ -449,7 +449,7 @@ With a heap's set, Metal's hazard tracking no longer sees what a pass reaches th
 host orders the queue's work itself (the queue event and the fence under **Residency** below).
 The heap tests run in all three modes (`common::backends()`).
 
-`VICTORY_METAL_REQUEST_RESIDENCY=1` (off by default) makes each heap's set ask to stay resident
+`BAREMETAL_METAL_REQUEST_RESIDENCY=1` (off by default) makes each heap's set ask to stay resident
 (`requestResidency` when it is made and after each commit; `endResidency` when the heap goes), so
 the system does not make it non-resident between the command buffers that use it and resident
 again for the next. In a 330 s run on a 48 GB Mac the wired memory fell from about 22 GB to 6 GB
@@ -491,7 +491,7 @@ Findings:
   title memory after the texture exists is seen by the next dispatch. Mips, arrays, 3D, BC and the
   console's tiled layouts are not linear, so those still need the compute detile into an `MTLTexture`.
 
-**Dropping top mips for memory (`VICTORY_TEXTURE_DROP_TOP_MIP=1` or `2`, off by default).** For hosts whose
+**Dropping top mips for memory (`BAREMETAL_TEXTURE_DROP_TOP_MIP=1` or `2`, off by default).** For hosts whose
 unified memory cannot hold the title's full texture set (an iPad keeps about 9 GiB before it swaps), a
 sampled-only 2D or array texture whose larger side is at least 1024 texels and that has a level below
 its top is made without that top level (half the width and height, one level fewer: about 75% of the
@@ -550,7 +550,7 @@ optional amplification stage) both go through it and through `mesh_pipeline_stat
 build with a limit, remembered compiler failures, the pipeline archive). On the host both are
 `Pipe::Render`, and `native::glue::dispatch_mesh_from` records direct and indirect mesh dispatches
 of either.
-Test: `victory-gpu` `native::tests::mesh_tests::a_mesh_style_vertex_program_makes_a_mesh_pipeline`.
+Test: `baremetal-gpu` `native::tests::mesh_tests::a_mesh_style_vertex_program_makes_a_mesh_pipeline`.
 A mesh pipeline draws with `DrawCall::Mesh { groups }` (`NativeList::dispatch_mesh`):
 `drawMeshThreadgroups` with that thread-group size and no object stage, or, for an `ExecuteIndirect`
 record (three group counts, Metal's `MTLDispatchThreadgroupsIndirectArguments` word for word),
@@ -560,9 +560,9 @@ record (three group counts, Metal's `MTLDispatchThreadgroupsIndirectArguments` w
 arguments with `setMeshBytes` at slot 2, the heaps with `setMeshBuffer` at 0 and 1, and every resource
 and static-sampler table used for the mesh stage (`mesh_tests::a_mesh_shader_reads_its_root_constants`).
 
-### Mapping into victory-gpu (not done; victory-gpu is untouched)
+### Mapping into baremetal-gpu (not done; baremetal-gpu is untouched)
 
-| victory-gpu today | calls on `ResourceBackend` / `GraphicsBackend` |
+| baremetal-gpu today | calls on `ResourceBackend` / `GraphicsBackend` |
 |---|---|
 | `descriptor.rs` / host heap (`CreateDescriptorHeap`, `HostHeap` writes of RDNA descriptors) | `create_heap(kind, count)`; each title descriptor write becomes `write_buffer` / `write_texture` / `write_sampler` at the heap index. The title writes 32-byte RDNA descriptors itself, so the host decodes them (base, size, format, tiling) into one of the three calls, as `HostHeap` already does for D3D12 |
 | `root.rs` / `pipeline/host.rs` root parameters | `RootArgs`: constants inline, views as addresses, tables as `heap_address(heap, first)` |
@@ -580,35 +580,35 @@ and static-sampler table used for the mesh stage (`mesh_tests::a_mesh_shader_rea
    synthetic partner), stage-in layout, blend and target formats, then mesh and amplification pipelines.
 3. Add the host interface above to the native-host agent's work, then wrap real pools and re-run the
    probe on them (memory entry mappings, guard pages, 64 KiB mapping granularity on 16 KiB pages).
-4. Implement the seam in victory-gpu behind a feature: D3D12 and Metal implementations of `ComputeBackend`,
+4. Implement the seam in baremetal-gpu behind a feature: D3D12 and Metal implementations of `ComputeBackend`,
    `queue.rs`/`fence.rs` calling it, with `hold.rs` keeping only memory-value waits.
 5. Descriptor heaps are in the backend (second slice); remaining: decode the title's 32-byte RDNA
    descriptors into the three `write_*` calls, typed buffer views, `MTLHeap` placement.
-6. Replace the page-table "Title memory" contract in `victory_shader::emit` by the arena/offset one,
+6. Replace the page-table "Title memory" contract in `baremetal_shader::emit` by the arena/offset one,
    and delete copy-back, view marks and the shadow (`shadow.rs`, `watch.rs`) behind a feature once the
    Metal path runs.
 7. Compute detile of the console texture layouts reading title memory; present on `CAMetalLayer`.
 
-## The seam in victory-gpu (branch `native/gpu-seam`)
+## The seam in baremetal-gpu (branch `native/gpu-seam`)
 
-What landed, and what did not. The D3D12 path is unchanged: the only edits to existing victory-gpu
+What landed, and what did not. The D3D12 path is unchanged: the only edits to existing baremetal-gpu
 files are in `sampler.rs` (the console sampler fields, now platform neutral; `host()`, `console()` and
 the tests stay `cfg(windows)`), `descriptor.rs` (`record` and `increment` are `pub(crate)`) and
 `lib.rs` (`mod sampler` always built, `pub mod native`).
 
-- **`crates/victory-backend`**: the traits (`ComputeBackend`, `ResourceBackend`, `GraphicsBackend`) moved
-  out of `victory-metal`, which re-exports them as `victory_metal::{backend, resources}`. victory-gpu
-  depends on it on every target and on `victory-metal` on macOS only. New: `Pass::Blit(Vec<BlitOp>)`
+- **`crates/baremetal-backend`**: the traits (`ComputeBackend`, `ResourceBackend`, `GraphicsBackend`) moved
+  out of `baremetal-metal`, which re-exports them as `baremetal_metal::{backend, resources}`. baremetal-gpu
+  depends on it on every target and on `baremetal-metal` on macOS only. New: `Pass::Blit(Vec<BlitOp>)`
   (`CopyBufferRegion` and byte fills on title memory, `MTLBlitCommandEncoder`, ordered with the
   passes around it).
-- **`victory-gpu/src/native`**, generic over `GraphicsBackend`, so it is built and linted on the
+- **`baremetal-gpu/src/native`**, generic over `GraphicsBackend`, so it is built and linted on the
   Windows target as well; `native::Host` is `NativeHost<Metal>` on macOS. Module selection is by
   `cfg`: `host.rs` and everything that touches `shadow`/`watch` is Windows only and cannot be
   reached from `native`.
   - `memory`: `PoolTable`, the title page to `(pool, offset)` table. `PoolInfo` / `PoolObserver` have
-    exactly the shape of `victory_hle::modules::xmem_physical` (`pool_created`, `pool_released`,
+    exactly the shape of `baremetal_hle::modules::xmem_physical` (`pool_created`, `pool_released`,
     `mapped`, `unmapped`; `native/xmem-rest` has them), so the host wires them with a forwarding
-    `impl` (victory-gpu does not depend on victory-hle). Pools are wrapped lazily, one buffer per pool,
+    `impl` (baremetal-gpu does not depend on baremetal-hle). Pools are wrapped lazily, one buffer per pool,
     and dropped on `pool_released`. **Bypass of shadow copies, copy-back and write guards**: there is
     no code path from `native` to them; a buffer is the pool's own mapping, the title's address is an
     alias of it, and `PoolTable::resolve` is the only thing between a title address and a GPU
@@ -627,7 +627,7 @@ the tests stay `cfg(windows)`), `descriptor.rs` (`record` and `increment` are `p
   - `host`: queues, fences, pipelines, heaps, textures; `execute(queue, lists, waits, signals)`
     resolves every address, groups commands into compute / blit / render passes and calls
     `submit_passes`. It never waits; completion is a fence value.
-- **Tests** (`cargo test -p victory-gpu`, macOS arm64, skipped without the Metal Shader Converter): a
+- **Tests** (`cargo test -p baremetal-gpu`, macOS arm64, skipped without the Metal Shader Converter): a
   list recorded as a title would record it, title memory shown at an alias address of the pool, run
   through `NativeHost`, results read back through the title's alias:
   `compute_dispatch_writes_title_memory` (GPU copy, GPU fill, root constants and views, a dispatch
@@ -640,7 +640,7 @@ the tests stay `cfg(windows)`), `descriptor.rs` (`record` and `increment` are `p
 ### The title-facing objects on the native host (branch `native/gpu-wire`)
 
 On macOS `queue.rs`, `fence.rs`, `list.rs`, `descriptor.rs` and `resource.rs` call
-`crates/victory-gpu/src/native/glue.rs` where they call `crate::host` on Windows (the D3D12 path is
+`crates/baremetal-gpu/src/native/glue.rs` where they call `crate::host` on Windows (the D3D12 path is
 unchanged). `glue` holds the one `Title<Metal>` (`native/title.rs`, generic over the backend) behind a lock:
 the backend's objects and the `Rc`s in recorded lists are not thread safe, so every call that touches them
 takes it (before a list's own lock), lists are dropped under it, and a timer thread (1 ms) moves held work
@@ -659,8 +659,8 @@ and raises fence values.
   atomic (titles read it from memory) which the timer and every poll raise to the event's value; `Signal`
   from the CPU signals the event; `SetEventOnCompletion` with no event blocks while pumping held work, with
   an event it calls the hook set with `native::set_event_hook`.
-- **Pool observer**: `victory_gpu::native::pool_observer()` returns an `Arc<dyn PoolObserver>` over the pool
-  table; `victory-hle`'s observer forwards `pool_created`, `pool_released`, `mapped`, `unmapped` to it.
+- **Pool observer**: `baremetal_gpu::native::pool_observer()` returns an `Arc<dyn PoolObserver>` over the pool
+  table; `baremetal-hle`'s observer forwards `pool_created`, `pool_released`, `mapped`, `unmapped` to it.
 - **Shaders** (`native/shaders.rs`, `native/state.rs`): a title pipeline's containers are translated with
   `Options { wave32_host: true, .. }` on first use, DXIL goes to the converter through the backend (one
   library file name per library, pipelines cached by the BLAKE3 of their DXIL), graphics state is read from
@@ -697,21 +697,21 @@ and raises fence values.
   - `Options::zero_copy_memory` (on for the host, off for D3D12): the shader marks no pages, so there is
     no bitmap, no `u0` and no atomics per store: shadow copies are gone, nothing needs to know what was
     written. Misses are not recorded;
-  - translated shaders carry no root signature, so `victory_backend::RootLayout` tells the converter
+  - translated shaders carry no root signature, so `baremetal_backend::RootLayout` tells the converter
     (`IRCompilerSetGlobalRootSignature`, heaps directly indexed) the layout `NativeHost::translated_args`
     fills: the user-data constants, root CBVs, SRVs and UAVs, then the table.
   A global load and store (SGPR base and VGPR-pair address), a scalar load through a pointer loaded from
   memory, and an atomic add run on the GPU at title addresses no CPU pointer is at, with remaps, a title
   heap and the host's own, and misses (`native/addr_tests.rs`).
 - **Textures** (`native/textures.rs`): a title texture object gets a host texture when a view, render target
-  or clear first names it; its tiled memory (`victory_formats::texture`, the addressable modes: linear, the S
+  or clear first names it; its tiled memory (`baremetal_formats::texture`, the addressable modes: linear, the S
   and D modes, and the XOR modes `_X` and `_T`, below) is detiled on the CPU, mip by mip, when a hash of the memory changed at a
   submission; block-compressed formats as blocks; textures named by address and description
   (`CreateShaderResourceViewPlaced`) are made by the view; layouts the host cannot address are counted.
 - **Present**: `native::set_layer(CAMetalLayer*)` (the app's, or `native::create_layer` for one without a
   window) and `PresentX` draws the first resource of the largest plane over the next drawable with a
   full-screen triangle, after the queue's earlier work (`PresentBackend`).
-- **Residency**: with `VICTORY_METAL_RESIDENCY_SETS=1`, pool buffers join one `MTLResidencySet` when first
+- **Residency**: with `BAREMETAL_METAL_RESIDENCY_SETS=1`, pool buffers join one `MTLResidencySet` when first
   used by a submission, the set is added to each queue once, and encoders skip `useResource` for them; a
   buffer leaves the set when dropped. By default they are named by the encoders (see "Residency (what a
   heap needs)"). `useResource` also told Metal's hazard tracking which buffers an encoder touches by GPU
@@ -730,7 +730,7 @@ and raises fence values.
    buffer), heap indexing by a compute shader, view addresses and write marks. The table is rebuilt whole when a
    mapping changes (incremental update is the next step), and the null view relies on the converter's
    bounds check, which was verified for loads and stores of a 64-lane compute shader only.
-2. Textures: the XOR modes are addressed by addrlib's RB+ equations (`victory_formats::texture`, tables
+2. Textures: the XOR modes are addressed by addrlib's RB+ equations (`baremetal_formats::texture`, tables
    generated by `tools/swizzle/gen_xor_tables.py`, checked against the modes without XOR and against a
    reference evaluated from the header's text by `tools/swizzle/xor_reference.py`), so a texture in
    `_X` or `_T` that the title writes with the CPU or a copy is no longer empty. They depend on the GPU's
