@@ -23,6 +23,10 @@ const ROWS: usize = 2048;
 /// Dwords a row holds: 8 of the record, 8 of the count (each from its 16-byte unit down).
 const WORDS: usize = 16;
 
+pub(super) fn is_enabled() -> bool {
+    filter().is_some()
+}
+
 /// `None` off; `Some(empty)` every program; else the hashes followed (prefixes of 8+ digits).
 fn filter() -> Option<&'static Vec<String>> {
     static F: OnceLock<Option<Vec<String>>> = OnceLock::new();

@@ -81,11 +81,15 @@ Mirrors remain eager: heap-indexing shaders and auxiliary heap tables can observ
 entries outside bound tables, so deferring arbitrary writes is not justified.
 
 Pipeline/topology/viewport/scissor/blend/stencil/index/vertex setters, scalar root
-updates, and plain buffer-copy/value-write recording use the list mutex alone.
-`list_local` counts these calls. Replacing a root table can drop a shared `Rc` and
-falls back to the ordered global-plus-list locks (`list_fallback`). Draw preparation,
-table/heap binding, list reset/destruction, and fence queries retain their shared
-state locks. Fence queries also perform completion/copy-back work.
+updates, plain buffer-copy/value-write/memory-wait recording, `SetDescriptorHeaps`,
+`Set*RootDescriptorTable`, list `Reset`, and warm-cache draw/dispatch/indirect
+pipeline hits (`BAREMETAL_LIST_BINDS_LOCAL`, on unless `0`) use the list mutex alone.
+`list_local` counts these calls. Published heaps and pipelines wrap their `Title`-owned
+`Rc` handles inside `Arc<TitleOwned<T>>` so worker threads only touch atomic `Arc`
+refcounts; overwritten root tables, reset lists, and last-dropped wrappers move onto
+`RETIRED` for drop under `TITLE`, eliminating `list_fallback`. Cold pipeline/heap
+misses, render-target binds, clears, texture copies, list destruction, and fence
+queries retain `TITLE`. Fence queries also perform completion/copy-back work.
 
 Texture probes snapshot CPU metadata under `TITLE`, read/hash title memory outside
 it, then apply only still-current results. Serial, last-upload hash, upload count,
@@ -121,6 +125,7 @@ All changes default on. Each switch below set to `0` restores its reference path
 | `BAREMETAL_TABLE_CLEAN` | Scan every bound table at every remirror |
 | `BAREMETAL_MIRROR_BATCH` | One acquisition per copied descriptor |
 | `BAREMETAL_LIST_LOCAL` | All list recording takes `TITLE` |
+| `BAREMETAL_LIST_BINDS_LOCAL` | Root-table/heap binds, list reset, and pipeline cache hits take `TITLE` |
 | `BAREMETAL_SYNC_PROBES_OFFLOCK` | Probe reads under `TITLE` |
 | `BAREMETAL_TIMER_IDLE` | Every timer tick acquires `TITLE` |
 | `BAREMETAL_MIRROR_CACHE` | Disable decoded snapshot replay, including typed snapshots |
@@ -187,3 +192,13 @@ comparison. No Metal-dependent test or game was run. Changes remain uncommitted.
 ## Per-frame probe budget on the off-lock path (#111, #23)
 
 When texture probes moved outside `TITLE` (`BAREMETAL_SYNC_PROBES_OFFLOCK`, on unless `0`), `BAREMETAL_PROBE_PER_FRAME=1` stayed wired only to the locked fallback (`Title::sync_jobs_within`). `BAREMETAL_PROBE_PER_FRAME` is now a `textures::switch` flag (`=1` on, `=0` or unset off) shared by `sync_jobs_within` and `probe_jobs` (`Title::round_probe_budget`, `Title::record_probe_time`). `ProbeJobs` carries the frame number and remaining per-round budget, capping each round's snapshot under `TITLE` at `MIN_SYNC_HOT` (32) once the frame's `2 * PROBE_BUDGET` is spent; `read_probes` enforces `jobs.budget` and returns per-round elapsed durations; `apply_probes` records the frame's probe time and reports `SyncCost` when `BAREMETAL_TRACE_TEXTURE_SYNC=1`. Measured on an M5 Pro, 48 GB (Series S, headless settled world frames with `BAREMETAL_TEXTURE_SCAN_MBPS=300`, 28 November): median `sync_probe` drops from 87.7 to 12.4 ms/frame (`probe_reads` 30,617 to 2,667), `hold_sync` under `TITLE` drops from 32.0 to 15.8 ms/frame, and settled frame wall time drops from 249.4 ms (4.01 fps) to 210.0 ms (4.76 fps). Test: `offlock_probe_tests::offlock_probe_per_frame_shares_one_budget_per_frame_and_caps_exhausted_rounds`.
+
+## List-local binds, resets, and warm pipeline hits (#127, #23)
+
+`BAREMETAL_LIST_BINDS_LOCAL` (on unless `0`, disabled when `BAREMETAL_LIST_LOCAL=0`; `native/list_local.rs`) moves `Set*RootDescriptorTable`, `SetDescriptorHeaps`, `Reset`, `IASetIndexBuffer`, `Wait*ValueX`, scalar root overwrites of tables, and warm-cache pipeline hits (`Dispatch`, `DispatchX`, `DispatchMesh`, `DrawInstanced`, `DrawIndexedInstanced`, `ExecuteIndirect`) off `TITLE` onto each list's own mutex:
+
+- **Safe `Rc` ownership (`TitleOwned<T>` + `RETIRED`):** `NativeHeap`, `ComputePso`, `MetalRenderPipeline`, and `Binding` use non-atomic `Rc` internally. `TitleOwned<T>` wraps each `Rc<T>` inside an `Arc` so worker threads only clone/drop atomic `Arc`s; if the last `Arc` drops outside `TITLE`, `Drop` moves the `Rc<T>` by value onto `RETIRED` without touching its `Rc` refcount. `reset_list` moves the previous `MetalList` onto `RETIRED` via `std::mem::take`, and `lock()`, `try_lock()`, and `TitleGuard::drop` drain `RETIRED` in a cascading loop while `TITLE` is held.
+- **Published heap and pipeline mirrors (`PUBLISHED_HEAPS`, `PUBLISHED_PIPES`):** realized descriptor heaps and compiled/refused pipelines (`t.pipelines`, `t.console_pipes`, `t.rect_pipes`, `t.thread_pipes`, and `Guessed::made`, excluding `put_off` entries) are published under `RwLock` mirrors keyed by stack-allocated `CompactTargets` and `CompactStrides` keys with zero heap allocation on lookup.
+- **Single-pass segment assembly (`with_list_raw` + `build_segments`):** render-target binds, clears, and texture copies leave `FastState` untouched (`with_list_raw`, updating `sync_targets` on `OMSetRenderTargets`), and `submit` merges plain `Cmd`s and `FastCmd`s by `(segment, plain_cmd_pos)` in a single pass directly into the submission snapshot without mutating or double-cloning list state. Eager `flow_words` (`mach_vm_read_overwrite`) and `format!` work in `execute_indirect`, string keys in `Guessed::made`, and per-record `DREW` mutex acquisitions in indirect/mesh dispatches are also gated or deduplicated.
+
+Measured on `dev` (`e176667f`) on an M5 Pro, 48 GB (Series S, paired 220 s headless runs with `BAREMETAL_TEXTURE_SCAN_MBPS=300` and `BAREMETAL_TRACE_FRAME_TIME=1`, settled lit-world frames `draws >= 2000`, `wall < 600 ms`, `submits = 28`): median `hold_list` drops from 14.50 to 0.40 ms/frame (-97.2%), `lock_takes` from 36,848 to 18,288.5 (-50.4%), `list_local` rises from 13,431 to 32,027 (+138.5%), `list_fallback` drops from 43 to 0, `lock_held` from 231.00 to 211.45 ms/frame (mean 246.35 to 223.01 ms), summed `lock_wait` from 1,054.20 to 884.85 ms/frame (mean 1,132.08 to 930.83 ms, -17.8%), and settled frame `wall` drops from 320.00 ms (3.12 fps) to 288.25 ms (3.47 fps) (-31.75 ms, +11.2%; mean 338.56 to 301.73 ms, -36.83 ms, +12.2%). Test: `list_local::tests::root_table_reset_and_interleaved_commands_record_while_title_is_held`.
