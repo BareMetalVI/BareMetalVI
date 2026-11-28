@@ -2109,7 +2109,8 @@ mod tests {
                 249 | 599 << 14,
                 0xFAC | 2 << 12 | 4 << 16 | 9 << 28,
                 0,
-                3 << 4 | 4 << 20,
+                // The last level relative to the first (2 for levels 2-4) and the tuning value.
+                2 << 4 | 4 << 20,
                 0,
                 0,
             ]
