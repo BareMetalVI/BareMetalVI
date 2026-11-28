@@ -53,8 +53,8 @@ const INVALID: u32 = u32::MAX;
 
 /// Child pointers relative to the structure: byte offset / 8, the node type in the low 3 bits.
 const TRI_A: u32 = 128 / 8; // type 0 at +128
-const TRI_B: u32 = 192 / 8 | 1; // type 1 at +192
-const BOX16: u32 = 256 / 8 | 4; // box16 at +256
+const TRI_B: u32 = (192 / 8) | 1; // type 1 at +192
+const BOX16: u32 = (256 / 8) | 4; // box16 at +256
 
 fn f(x: f32) -> u32 {
     x.to_bits()
@@ -125,8 +125,11 @@ enum Second {
     Hit(f32, f32, f32),
 }
 
-/// The rays: origin, direction, extent, the root's sorted children, the first child's result.
-fn rays() -> Vec<([f32; 3], [f32; 3], f32, [u32; 4], Second)> {
+/// A ray: origin, direction, extent, the root's sorted children, the first child's result.
+type Ray = ([f32; 3], [f32; 3], f32, [u32; 4], Second);
+
+/// The rays.
+fn rays() -> Vec<Ray> {
     let inf = f32::INFINITY;
     vec![
         // Up the axis: triangle A's box (4.9), then the box16 node's (14).
