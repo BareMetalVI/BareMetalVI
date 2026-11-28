@@ -1041,15 +1041,37 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
     }
 }
 
+/// The scanner's rate in MiB a second from `BAREMETAL_TEXTURE_SCAN_MBPS`: 300 when unset or
+/// empty, none (as fast as it can) for 0 or a value that is not a number.
+fn scan_rate(var: Option<&str>) -> Option<u64> {
+    match var {
+        None | Some("") => Some(300),
+        Some(v) => v.trim().parse::<u64>().ok().filter(|&n| n > 0),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_scan_rate_defaults_to_300_and_0_means_no_limit() {
+    assert_eq!(scan_rate(None), Some(300));
+    assert_eq!(scan_rate(Some("")), Some(300));
+    assert_eq!(scan_rate(Some("0")), None);
+    assert_eq!(scan_rate(Some("120")), Some(120));
+    assert_eq!(scan_rate(Some("fast")), None);
+}
+
 /// `BAREMETAL_TEXTURE_SCAN_MBPS=<n>`: the scanner reads at most `n` MiB of title memory a second
-/// (unset or 0: as fast as it can, as before). The scanner touches every watched texture's
+/// (300 when unset or empty; 0: as fast as it can, as before; tests keep no limit). Measured on an
+/// M5 Max (Series S, lit world, 3 alternating runs each): 442 -> 365 ms a settled world frame,
+/// `sync_prepare` ~120 -> ~28 ms. The scanner touches every watched texture's
 /// memory each round; on a Mac near its memory limit that keeps pulling the title's cold texture
 /// pages back out of the compressor. With a limit, a write to a texture that is neither hot nor
 /// blank is seen later (a round takes the watched bytes divided by the rate).
 fn scan_pace(bytes: usize) {
     static RATE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let Some(rate) = *RATE.get_or_init(|| {
-        std::env::var("BAREMETAL_TEXTURE_SCAN_MBPS").ok()?.parse::<u64>().ok().filter(|&n| n > 0)
+        // Tests keep no limit (they time the scanner); the game gets the default.
+        if cfg!(test) { None } else { scan_rate(std::env::var("BAREMETAL_TEXTURE_SCAN_MBPS").ok().as_deref()) }
     }) else {
         return;
     };
