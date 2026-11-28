@@ -1314,6 +1314,52 @@ mod over_limit {
         assert_eq!(made(&mut t, &passes[..1]), 1);
         assert_eq!((t.shaders.pipelines, t.shaders.cached), (2, 1));
     }
+
+    /// Past the frame's pipeline budget, an unlinked `(mesh, pixel)` pair is handed to a
+    /// `shader-put-off` worker (`why::PUT_OFF_TRANSLATION`) instead of translating synchronously
+    /// under the host lock; once ready, a subsequent bind builds the render pipeline (#112).
+    #[test]
+    fn a_cold_linked_mesh_pair_past_frame_budget_is_put_off_then_made() {
+        let Some(mut t) = title() else { return };
+        let (ms_bytes, mut ps_bytes) = synthetic::grid_pair(6, false, 64);
+        // Append trailing padding to give this test a unique `(mesh, pixel)` link key.
+        ps_bytes.extend_from_slice(b"put-off-unique-112");
+        let mesh = std::sync::Arc::new(crate::pipeline::Shader::for_test("mesh", &ms_bytes));
+        let pixel = std::sync::Arc::new(crate::pipeline::Shader::for_test("pixel", &ps_bytes));
+        assert!(!mesh.linked_ready(Some(&pixel)));
+
+        let state = Graphics::guess_base().for_draw(vec![Format::Rgba32Float], None, vec![], &[], false);
+        let first = crate::native::glue::with_spent_frame_budget(|| {
+            crate::native::glue::make_host_pipe_for_test(
+                &mut t,
+                vec![("mesh", std::sync::Arc::clone(&mesh)), ("pixel", std::sync::Arc::clone(&pixel))],
+                Some(state.clone()),
+            )
+        });
+        assert!(
+            matches!(first, Pipe::Refused(w) if crate::native::title::why::is_put_off(w)),
+            "expected put-off refusal, got: {:?}",
+            t.shaders
+        );
+        assert_eq!((t.shaders.put_off, t.shaders.refusals()), (1, 0));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !mesh.linked_ready(Some(&pixel)) {
+            assert!(std::time::Instant::now() < deadline, "background linked translation timed out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        t.compile_wait = std::time::Duration::from_secs(30);
+        let second = crate::native::glue::with_spent_frame_budget(|| {
+            crate::native::glue::make_host_pipe_for_test(
+                &mut t,
+                vec![("mesh", mesh), ("pixel", pixel)],
+                Some(state),
+            )
+        });
+        assert!(matches!(second, Pipe::Render(..)), "made once linked_ready: {:?}", t.shaders);
+        assert_eq!(t.shaders.refusals(), 0);
+    }
 }
 
 /// The title's meshlet structure (vertex `8bb97616`, a character's suit): 128 lanes in two
