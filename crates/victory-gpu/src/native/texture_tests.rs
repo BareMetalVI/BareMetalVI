@@ -1878,8 +1878,9 @@ fn described_stage_in_rectangle_lists_are_drawn_as_strip_instances() {
 }
 
 /// `DispatchMeshX` with an argument address, called through the list's method table: it records a
-/// mesh draw whose group counts are the record at that address, read on the GPU. A record of one
-/// group colours the target; a record of zero groups draws nothing.
+/// mesh draw whose group count is the record at that address, read on the GPU. The console's
+/// record is 16 bytes and only its first word is a count: one group (a reserved 0 and payload words
+/// after it) colours the target; zero groups (with non-zero words after) draw nothing.
 #[test]
 fn an_indirect_dispatch_mesh_x_draws_the_groups_its_record_holds() {
     use super::mesh_tests::{RED, TRIANGLE, translate};
@@ -1897,14 +1898,14 @@ fn an_indirect_dispatch_mesh_x_draws_the_groups_its_record_holds() {
     let heap = crate::descriptor::test_heap(false, 4);
     let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
     let records = 0x8000;
-    pool.write(records, &[1u32, 1, 1, 0, 0, 0]);
+    pool.write(records, &[1u32, 0, 0x5, 0x1234_5678, 0, 3, 3, 0]);
     for (i, want) in [(0usize, [255u8, 128, 128, 255]), (1, [0; 4])] {
         let rt = crate::resource::test_texture_at(pool.va(0x2000 * i), (16, 16), 1, 28, Swizzle::SW_64KB_R_X.0, 1);
         crate::descriptor::create_rtv(std::ptr::null(), rt, std::ptr::null(), handle);
         let list = crate::list::test_list(false, std::ptr::null());
         glue::set_pipeline(list, pipe_key as This);
         slot::<extern "system" fn(This, u32, *const u64, i32, *const u64)>(list, 0x190)(list, 1, &handle, 0, std::ptr::null());
-        let record = pool.va(records + 12 * i);
+        let record = pool.va(records + 16 * i);
         // DispatchMeshX(x, flags, indirect arguments, payload): x is unused with an address.
         slot::<extern "system" fn(This, u32, u64, u64, u64)>(list, 0x310)(list, 7, 0, record, 0);
         let recorded = with_list(list, |_, l| match l.list.cmds.last() {

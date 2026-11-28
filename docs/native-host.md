@@ -984,13 +984,19 @@ Why the wired memory flips (#79, 48 GB M5 Pro, `VICTORY_METAL_REQUEST_RESIDENCY=
 runs as a one-record `ExecuteIndirect` of a mesh dispatch: on the native host through
 `glue::execute_indirect` (a Metal indirect mesh draw reading the record in title memory), on the
 D3D12 host through `State::execute_indirect` (kind 10). GPU addresses are title addresses, so
-`indirect` is used as it is. Guesses, not confirmed on a console: the record is
-`D3D12_DISPATCH_MESH_ARGUMENTS` (three 32-bit group counts, 12 bytes), `x` is unused when
-`indirect` is set, and `flags` and `payload` change nothing the host needs. "indirect mesh
-dispatches dropped" (D3D12) and "an indirect mesh dispatch" (native) now mean the host could not
+`indirect` is used as it is. The console kit's headers settle the record: 16 bytes, the group
+count X, a reserved word (meant for later use), then the parent group id and the payload address
+the mesh program's `GetPayload` reads (the latter two overlay the base vertex and base instance
+slots of a draw record). Only X is a count. The native host reads it so: the gate kernel of an
+indirect mesh draw (`DrawCall::Mesh { groups: [0, 1, 1] }`, gate kind 4) takes word 0 and runs Y
+and Z as 1. Before, words 1 and 2 were multiplied in: a reserved 0 drew nothing, a payload address
+asked for huge grids. The payload itself is not passed on: our mesh programs have no way to read a
+console payload yet (`VICTORY_TRACE_KIT=1` logs the payload words seen). The D3D12 host still runs
+the record as three counts. `x` is unused when `indirect` is set. "indirect mesh dispatches
+dropped" (D3D12) and "an indirect mesh dispatch" (native) now mean the host could not
 run it.
 
-Direct mesh dispatches run too (#353): `DispatchMesh(x, y, z)` (method 0x3f8) and `DispatchMeshX` with `indirect` 0 go to `glue::dispatch_mesh`, which checks the bound pipeline as the indirect path does (`graphics(.., mesh = true)`) and encodes `NativeList::dispatch_mesh`. `DispatchMeshX` runs `[x, 1, 1]` groups, the D3D12 host's guess (`flags` and `payload` ignored). Without a mesh pipeline the dispatch is dropped for the reason `graphics` logs and counted in the frame line's `mesh=`. Before this, every direct one was dropped: a tester's prologue run (#343, Series S) counted `mesh=5` by frame 2048. Tests: `a_direct_dispatch_mesh_x_draws_its_groups`, `a_direct_dispatch_mesh_draws_its_groups`.
+Direct mesh dispatches run too (#353): `DispatchMesh(x, y, z)` (method 0x3f8) and `DispatchMeshX` with `indirect` 0 go to `glue::dispatch_mesh`, which checks the bound pipeline as the indirect path does (`graphics(.., mesh = true)`) and encodes `NativeList::dispatch_mesh`. `DispatchMeshX` runs `[x, 1, 1]` groups, as its indirect record does (`flags` and `payload` ignored). Without a mesh pipeline the dispatch is dropped for the reason `graphics` logs and counted in the frame line's `mesh=`. Before this, every direct one was dropped: a tester's prologue run (#343, Series S) counted `mesh=5` by frame 2048. Tests: `a_direct_dispatch_mesh_x_draws_its_groups`, `a_direct_dispatch_mesh_draws_its_groups`.
 
 #### Dropped work is logged loudly
 

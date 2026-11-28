@@ -1749,10 +1749,11 @@ mod state {
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
-    /// `DispatchMeshX(x, flags, indirect arguments, payload)`. With `indirect`, the group counts
-    /// are the record at that GPU (title) address, run as a one-record `ExecuteIndirect`.
-    /// Guess (`docs/native-host.md`): the record is `D3D12_DISPATCH_MESH_ARGUMENTS` and `x` is
-    /// then unused; flags and payload are ignored.
+    /// `DispatchMeshX(x, flags, indirect arguments, payload)`. With `indirect`, the group count
+    /// is the record at that GPU (title) address, run as a one-record `ExecuteIndirect`, and `x`
+    /// is unused; flags and payload are ignored.
+    /// shortcut: the console's record is 16 bytes and holds x only (the native host reads it so,
+    /// `native_mesh_x`); this D3D12 host still runs it as a three-count `DispatchMesh` record.
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
@@ -2025,7 +2026,12 @@ extern "system" fn native_mesh_x(this: This, x: u32, flags: u64, indirect: u64, 
         crate::native::glue::refuse_mesh(crate::native::title::MeshRefusal::NoPipeline, indirect != 0);
         return;
     }
-    crate::native::glue::dispatch_mesh(this, [x, 1, 1], (indirect != 0).then_some(indirect));
+    // The indirect record (16 bytes) holds the group count x, a reserved word, then the parent
+    // group and payload address words: only x is a count, so y and z are 1 (`DrawCall::Mesh`).
+    match indirect {
+        0 => crate::native::glue::dispatch_mesh(this, [x, 1, 1], None),
+        _ => crate::native::glue::dispatch_mesh(this, [0, 1, 1], Some(indirect)),
+    }
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,

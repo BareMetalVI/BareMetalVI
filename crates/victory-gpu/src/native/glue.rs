@@ -2166,7 +2166,11 @@ fn trace_mesh_counts(groups: [u32; 3], record: Option<u64>, count: Option<(u64, 
         let mut b = [0u8; 12];
         super::safe_read(at as *const u8, &mut b).then(|| [0, 4, 8].map(|i| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])))
     };
-    let asked = match record { Some(at) => read3(at), None => Some(groups) };
+    // Indirect, a non-zero `groups` word is fixed (a `DispatchMeshX` record holds x only).
+    let asked = match record {
+        Some(at) => read3(at).map(|r| [0, 1, 2].map(|w| if groups[w] != 0 { groups[w] } else { r[w] })),
+        None => Some(groups),
+    };
     let limit = count.and_then(|(at, _)| {
         let mut b = [0u8; 4];
         super::safe_read(at as *const u8, &mut b).then(|| u32::from_le_bytes(b))
@@ -2232,7 +2236,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                 }
                 let [x, y, z] = groups;
                 let result = match record {
-                    Some(record) => l.list.indirect_records(record, stride, n, count, |l, r, c| l.dispatch_mesh_indirect(r, c)),
+                    Some(record) => l.list.indirect_records(record, stride, n, count, |l, r, c| l.dispatch_mesh_indirect(r, c, groups)),
                     None => l.list.dispatch_mesh(x, y, z),
                 };
                 match result {

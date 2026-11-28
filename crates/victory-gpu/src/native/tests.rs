@@ -1908,7 +1908,7 @@ fn an_indirect_mesh_reads_a_record_written_earlier_on_the_gpu() {
     l.clear_render_target(&color, [0.; 4]);
     l.set_vertex_buffer(0, 0xDEAD_0000);
     l.set_index_buffer(0xDEAD_0000, true);
-    l.dispatch_mesh_indirect(pool.va(64), None).unwrap();
+    l.dispatch_mesh_indirect(pool.va(64), None, [0; 3]).unwrap();
     // Recording must own the old graphics arguments.
     l.set_graphics_root_constants(0, &[1f32, 0., 0., 1.].map(f32::to_bits));
     run(&h, &[&l]);

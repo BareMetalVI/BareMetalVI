@@ -637,7 +637,9 @@ pub enum DrawCall {
         first_instance: u32,
         wide: bool,
     },
-    /// `DispatchMesh` of a mesh pipeline: thread groups in x, y, z.
+    /// `DispatchMesh` of a mesh pipeline: thread groups in x, y, z. Indirect, `[0, 0, 0]` reads
+    /// all three from the record and `[0, 1, 1]` only x (the console's 16-byte `DispatchMeshX`
+    /// record, whose other words are not counts).
     Mesh { groups: [u32; 3] },
     /// `ExecuteIndirect` of a rectangle list (indirect only): the record (`D3D12_DRAW_ARGUMENTS`)
     /// counts the vertices of three-corner rectangles, and is drawn as a direct rectangle list is,
