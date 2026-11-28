@@ -4,7 +4,7 @@
 # rustup anywhere (returns 1). Run: /bin/bash tools/macos/tests/rustup-path.sh
 set -euo pipefail
 source "$(cd "$(dirname "$0")/.." && pwd)/native-binary.sh"
-root=$(mktemp -d "${TMPDIR:-/tmp}/victory rustup.XXXXXX")
+root=$(mktemp -d "${TMPDIR:-/tmp}/baremetal rustup.XXXXXX")
 saved_path="$PATH"
 cleanup() { export PATH="$saved_path"; rm -rf "$root"; }
 trap cleanup EXIT

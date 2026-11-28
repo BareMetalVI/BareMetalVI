@@ -46,5 +46,5 @@ native_binary() {
     echo "Cargo metadata did not provide an absolute target directory." >&2
     return 1
   fi
-  printf '%s/x86_64-apple-darwin/release/victory\n' "$target_dir"
+  printf '%s/x86_64-apple-darwin/release/baremetal\n' "$target_dir"
 }
