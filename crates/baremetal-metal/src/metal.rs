@@ -712,7 +712,7 @@ impl Compiler {
         d.setComputeFunction(Some(&f));
         match &self.archive {
             Some(a) => a.compute(&self.dev, &d, &crash_key),
-            None => crate::archive::compile_compute(&self.dev, &d, &crash_key),
+            None => crate::archive::compile_compute(&self.dev, &d, &crash_key, None),
         }
     }
 }
