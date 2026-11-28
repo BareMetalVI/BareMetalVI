@@ -3565,10 +3565,10 @@ fn trace_root_memory(t: &MetalTitle, l: &MetalList) {
 /// `BAREMETAL_TRACE_TABLE_WORD=<hash>:<entry>:<byte>` (diagnostics, #67): for the first 4 draws
 /// in each of 64 presents, from the first that draws it, whose pipeline has the shader of that
 /// 16-digit hash, the
-/// 32-bit word at `byte` (decimal, or hex with `0x`) of the constant buffer at entry `entry` of
-/// each descriptor table the draw binds (`table word`). Shows whether a constant a shader reads,
+/// 32-bit word at `byte` (decimal, or hex with `0x`) of the constant or buffer view at entry
+/// `entry` of each descriptor table the draw binds (`table word`). Shows whether a constant a shader reads,
 /// such as a frame index or a noise offset, changes between frames. Off unless set.
-fn trace_table_word(l: &MetalList) {
+fn trace_table_word(t: &MetalTitle, l: &MetalList) {
     static SPEC: OnceLock<Option<(String, u64, u64)>> = OnceLock::new();
     let spec = SPEC.get_or_init(|| {
         let v = std::env::var("BAREMETAL_TRACE_TABLE_WORD").ok()?;
@@ -3602,19 +3602,32 @@ fn trace_table_word(l: &MetalList) {
     if present - first >= 64 || draw > 4 {
         return;
     }
-    let (root, _) = l.list.graphics_args();
+    let (root, binding) = l.list.graphics_args();
+    if !root.iter().any(|r| matches!(r, Some(super::list::Root::Table(..)))) {
+        let user_data = binding.and_then(|b| b.ps.as_ref()).map(|p| p.user_data.clone());
+        tracing::info!(present, draw, shaders = ?names, roots = root.len(), ?user_data, "table word: no table bound");
+    }
     for (slot, r) in root.iter().enumerate() {
         let Some(super::list::Root::Table(h, at)) = r else { continue };
         let step = u64::from(crate::descriptor::increment(u32::from(h.kind == baremetal_backend::resources::HeapKind::Sampler)).unwrap_or(32));
         let handle = h.start + (*at as u64 + entry) * step;
-        let Some(crate::descriptor::View::Constant(a, size)) = crate::descriptor::view(handle) else { continue };
-        if byte + 4 > u64::from(size) {
+        let view = crate::descriptor::view(handle);
+        let kind = match &view {
+            Some(crate::descriptor::View::Constant(..)) => "constant",
+            Some(crate::descriptor::View::Shader(..)) => "srv",
+            Some(crate::descriptor::View::Unordered(..)) => "uav",
+            Some(crate::descriptor::View::Placed(..)) => "placed",
+            Some(_) => "sampler",
+            None => "none",
+        };
+        let Some(a) = view.as_ref().and_then(|v| t.host.buffer_view_address(v)) else {
+            tracing::info!(present, draw, shaders = ?names, slot, entry, kind, "table word: not a buffer view");
             continue;
-        }
+        };
         let mut w = [0u8; 4];
         let ok = super::safe_read((a + byte) as *const u8, &mut w);
         let word = u32::from_le_bytes(w);
-        tracing::info!(present, draw, shaders = ?names, slot, entry, address = format!("{a:#x}"), byte, ok, word = format!("{word:#x}"), low6 = word & 63, "table word");
+        tracing::info!(present, draw, shaders = ?names, slot, entry, kind, address = format!("{a:#x}"), byte, ok, word = format!("{word:#x}"), low6 = word & 63, "table word");
     }
 }
 
@@ -3694,7 +3707,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) 
         return None;
     }
     trace_root_memory(t, l);
-    trace_table_word(l);
+    trace_table_word(t, l);
     if !l.targets_ready {
         dropped("a draw of a pass whose render targets the host cannot make");
         trace_drop(l);
