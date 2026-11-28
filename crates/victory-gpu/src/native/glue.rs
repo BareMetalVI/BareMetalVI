@@ -2345,6 +2345,7 @@ fn flow_dxgi_format(format: victory_backend::resources::Format) -> u32 {
         R32Float => 41,
         D32Float => 40,
         D32FloatS8 => 20,
+        X32Stencil8 => 22,
         Bc1 => 71,
         Bc2 => 74,
         Bc3 => 77,
