@@ -81,6 +81,10 @@ struct Inner {
     released: Vec<usize>,
     /// Counts every change to pools and mappings ([`PoolTable::generation`]).
     generation: u64,
+    /// [`PoolTable::signature`]s computed at generation `.0`, by range: a world frame asks for
+    /// the same large views' signatures thousands of times between two changes of the table, and
+    /// each walks every mapping the view spans (`mir_resolve` about 50 ms a frame).
+    signatures: (u64, std::collections::HashMap<(usize, usize), Option<u64>>),
 }
 
 impl Inner {
@@ -235,20 +239,34 @@ impl PoolTable {
         use std::hash::{Hash, Hasher};
         let (addr, len) = (usize::try_from(addr).ok()?, usize::try_from(len.max(1)).ok()?);
         let end = addr.checked_add(len)?;
-        let g = self.lock();
-        let (&at, m) = g.maps.range(..=addr).next_back()?;
-        if addr >= at + m.len {
-            return None;
+        let mut g = self.lock();
+        let generation = g.generation;
+        if g.signatures.0 != generation {
+            g.signatures = (generation, Default::default());
         }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (at, m.len, m.pool, m.offset).hash(&mut h);
-        let mut title_end = at + m.len;
-        while end > title_end {
-            let next = g.maps.get(&title_end).filter(|n| n.len > 0)?;
-            (title_end, next.len, next.pool, next.offset).hash(&mut h);
-            title_end += next.len;
+        if let Some(&known) = g.signatures.1.get(&(addr, len)) {
+            return known;
         }
-        Some(h.finish())
+        let walk = |g: &Inner| -> Option<u64> {
+            let (&at, m) = g.maps.range(..=addr).next_back()?;
+            if addr >= at + m.len {
+                return None;
+            }
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (at, m.len, m.pool, m.offset).hash(&mut h);
+            let mut title_end = at + m.len;
+            while end > title_end {
+                let next = g.maps.get(&title_end).filter(|n| n.len > 0)?;
+                (title_end, next.len, next.pool, next.offset).hash(&mut h);
+                title_end += next.len;
+            }
+            Some(h.finish())
+        };
+        let signature = walk(&g);
+        if g.signatures.1.len() < 1 << 16 {
+            g.signatures.1.insert((addr, len), signature);
+        }
+        signature
     }
 
     /// A number that changes whenever a pool or a mapping does: what a table built from
