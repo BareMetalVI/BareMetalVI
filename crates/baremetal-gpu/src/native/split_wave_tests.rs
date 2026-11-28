@@ -1169,6 +1169,39 @@ fn a_joined_mask_spilled_to_a_lane_is_the_waves_number_in_a_32_lane_lockstep() {
 }
 
 #[test]
+fn a_mask_of_replicated_or_packed_constants_takes_the_lanes_in_both_halves() {
+    // Every lane puts its id in LDS; then EXEC is `s_bitreplicate_b64_b32` of 0x00010001 (lanes
+    // 0, 1, 32 and 33), or `s_pack_ll_b32_b16` of 1 and 1 in each dword (lanes 0, 16, 32 and 48),
+    // and those lanes read the id of the lane 32 away, in the other host wave, and store it
+    // (the tiled lighting's reductions, issue #1).
+    let exec: &[&[u32]] = &[
+        &[0xBEFE_3BFF, 0x0001_0001], // s_bitreplicate_b64_b32 exec, 0x00010001
+        &[0x997E_8181, 0x997F_8181], // s_pack_ll_b32_b16 exec_lo, 1, 1; exec_hi, 1, 1
+    ];
+    let lanes: [&[u32]; 2] = [&[0, 1, 32, 33], &[0, 16, 32, 48]];
+    for (exec, lanes) in exec.iter().zip(lanes) {
+        let mut w = vec![V_LSHLREV_V1_2_V0, DS_WRITE_V0_AT_V1[0], DS_WRITE_V0_AT_V1[1]];
+        w.extend(*exec);
+        w.extend([
+            0x3A06_02FF,
+            0x0000_0080, // v_xor_b32 v3, 0x80, v1
+            DS_READ_V2_AT_V3[0],
+            DS_READ_V2_AT_V3[1],
+            S_WAITCNT_LGKM,
+            GLOBAL_STORE_V2_AT_V1[0],
+            GLOBAL_STORE_V2_AT_V1[1],
+            S_ENDPGM,
+        ]);
+        let got = run(&w, 1, 0);
+        if got.is_empty() {
+            return;
+        }
+        let want: Vec<u32> = (0..64).map(|i| if lanes.contains(&i) { i ^ 32 } else { CANARY }).collect();
+        assert_eq!(got, want, "{exec:x?}");
+    }
+}
+
+#[test]
 fn each_32_lane_wave_of_a_group_follows_its_own_way_in_lockstep() {
     // The same program in a group of two waves: the first as above; the second (threads 32 to
     // 63) skips the outer if whole, reads back the lane as it was first set (0) and keeps every
