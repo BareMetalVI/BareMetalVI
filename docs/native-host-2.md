@@ -332,7 +332,7 @@ The class this opens is "a lane mask holding lanes elsewhere read as data: a pro
 
 Tests: `gfx_refusal_tests::a_32_lane_wave_translates_in_lockstep_where_the_fast_path_refuses`, `a_32_lane_program_runs_in_lockstep_with_a_barrier_every_wave_reaches_once`, `a_join_of_copies_of_two_values_is_refused_on_the_fast_path_and_runs_in_lockstep`; Metal (`split_wave_tests`): `a_joined_mask_spilled_to_a_lane_is_the_waves_number_in_a_32_lane_lockstep`, `each_32_lane_wave_of_a_group_follows_its_own_way_in_lockstep`, `a_register_two_ways_leave_differently_holds_what_the_wave_ran_last_in_a_32_lane_lockstep`.
 
-MEASURED
+Corpus counts (dev against #61 on the three corpora): pending the fast sweep tool (#62).
 
 ### Lockstep's paired form for groups of several console waves (#376, `BAREMETAL_PAIRED_WAVES=1`)
 
