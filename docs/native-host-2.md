@@ -443,3 +443,74 @@ The [round 3 report](shadow-lds-atomics.md) gives the phase/atomic proof, per-cl
 ordering findings, precise remaining refusals, cost accounting, synthetic value
 tests and exact coordinator GPU commands. GPU values, pipeline acceptance,
 resource limits, dispatch cost and rendered shadows remain unverified.
+
+## Shapes the translator accepted and computed wrongly (#5)
+
+Four shapes translated without a refusal but gave wrong values on Metal. A wrong result is worse
+than a refusal: it hides the cause, and the culling and light programs that use these shapes can
+give wrong counts. Each is now either exact or refused. Each has a synthetic GPU test, plus
+translator unit tests where the shape is a refusal.
+
+### First lane reads of a split console wave
+
+A wave64 compute program runs as two 32-lane host waves. Outside console flow and lockstep, which
+take groups of one console wave, `v_readfirstlane_b32` lowered to DXIL's `waveReadLaneFirst`. That
+reads the first lane of each host wave: its own half, whatever EXEC holds. The console reads the
+first lane on in its 64-lane EXEC, and every lane sees that value. In a group of two console waves
+(128 threads) on Metal, before the change:
+
+* with every lane on, lanes 32-63 read lane 32's value instead of lane 0's;
+* with EXEC set to lanes 8 and 9, every lane read lane 0's or lane 32's value, not lane 8's.
+
+The tails of the culling compute programs end in such a read.
+
+`Lower::split_first_lane` (`lower/halves.rs`) now takes one of three routes. This is a port to
+`dev` of marcus-4's fix on the public repository (`fix/readfirstlane-split-wave`):
+
+* **A value the same in every lane of the console wave** (`Lower::wave_uniform`) keeps the
+  per-half read, which is then exact. Uniform here means:
+  * constants, and SGPR inputs (user data);
+  * scalar instructions and scalar loads of uniform values. A lane mask a scalar instruction
+    reads as a number counts too: with the halves on it is the console's 64 bits in both.
+  * first lane reads, except a waterfall loop's;
+  * values an earlier whole-wave section left the same in every lane;
+  * scalar joins of uniform values where every lane enters by the wave's edge
+    (`uniform_join`). At a join some lanes reach by a per-lane branch, a lane holds what its own
+    edge brought, so every edge must bring the same value. This condition was added in the port:
+    `dev` lowers per lane.
+  * VALU instructions of uniform values with no DPP and no lane mask operand, made under the
+    read's own EXEC or the entry EXEC. Their read of their destination's old value does not
+    count: only lanes outside EXEC keep it.
+* **Otherwise, where both halves arrive together** (`exchange_site`), the lane is the lowest bit
+  of EXEC as the instruction reads it, and the value is read across the halves (`wide_read_lane`).
+  An EXEC that a scalar move narrows leaves every thread running, so the repro takes this route.
+* **Otherwise it is refused** as any exchange in divergent code ("a cross-lane operation between
+  host waves in divergent code"). An acyclic group of several console waves is then retried with
+  predication, and a group of one with console flow; both read it exactly.
+
+A first lane read of a VGPR now turns on the console's lane numbering (`console_lanes`) and the
+halves. The exceptions are a waterfall loop's read, and a read of a VGPR just moved from a scalar
+or a constant under the same EXEC. That costs 4 bytes of group-shared memory per thread, plus two
+barriers per exchanged read and two per ballot of its EXEC.
+
+* **guess:** the entry EXEC of a compute wave holds every lane any later EXEC turns on.
+* **An empty EXEC** reads lane 0, as the RDNA 2 ISA gives (`v_readfirstlane_b32`). The lane
+  selector `lockstep_first_lane` already did not wrap to lane 31 on `dev`. evan-kolberg found that
+  wrap in review: `FirstbitLo(0)` is all ones, which plus 32 gives 31. There was no test for it
+  until this change.
+* **Not changed:** `split_scc` still counts an SCC made from a first lane read as split, which the
+  per-half reads of mesh programs need. So in a group of several console waves, nothing behind a
+  branch on one exchanges. For compute that is now conservative, not wrong.
+* **The old shader test** `wave32_tests::a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves`
+  failed on `dev` already (CI does not run `victory-shader`). Its one-wave programs now take
+  console flow, which exchanges. It now expects that, plus a two-wave read that exchanges (4
+  barriers).
+* **Tested** (`split_wave_tests`, Metal, two console waves per group):
+
+  | Test | `dev` | Now |
+  | --- | --- | --- |
+  | `a_first_lane_read_with_every_lane_on_reads_lane_0_in_both_halves` | 32 in lanes 32-63 | 0 (64 in the second wave) |
+  | `a_first_lane_read_under_a_narrowed_exec_reads_the_first_lane_on` (the repro) | 0 and 32 | 8 (72) |
+  | `a_first_lane_read_with_exec_empty_reads_lane_0` | 0 and 32 | 0 (64) |
+  | `a_first_lane_read_in_a_branch_some_lanes_skip_is_the_console_waves` | lanes 32-39 read 32 | 0, through predication |
+  | `a_first_lane_read_of_a_wave_uniform_value_stays_in_its_half` | right | still per half, not exchanged |

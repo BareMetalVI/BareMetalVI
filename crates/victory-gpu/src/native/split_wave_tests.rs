@@ -2880,3 +2880,114 @@ fn whole_wave_const_uniform_prefixes_integer_products_and_readfirstlane_run_acro
         .collect();
     assert_eq!(got, want);
 }
+
+// `v_readfirstlane_b32` of a wave64 program split into two host waves reads the first lane of
+// the console's 64-lane EXEC in both halves, as the console does (#5). Groups of two console
+// waves (128 threads): a group of one console wave runs console flow, which read it exactly
+// already. Assembled with llvm-mc (gfx1030, wavefrontsize64).
+const V_READFIRSTLANE_S12_V0: u32 = 0x7E18_0500;
+const V_MOV_V2_S12: u32 = 0x7E04_020C;
+const S_MOV_EXEC_LANES_8_9: [u32; 2] = [0xBEFE_04FF, 0x0000_0300];
+const S_MOV_EXEC_ALL: u32 = 0xBEFE_04C1;
+const S_MOV_EXEC_NONE: u32 = 0xBEFE_0480;
+
+/// `prefix`, then `v_readfirstlane_b32 s12, v0` (the thread's index in the group), EXEC back to
+/// every lane, and `s12` stored by every thread.
+fn first_lane_of_v0(prefix: &[u32]) -> Vec<u32> {
+    let mut w = prefix.to_vec();
+    w.extend([V_READFIRSTLANE_S12_V0, S_MOV_EXEC_ALL, V_MOV_V2_S12, V_LSHLREV_V1_2_V0]);
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Every lane on: each console wave's lane 0, in its upper half too (each half read its own
+/// first lane, so lanes 32-63 read 32).
+#[test]
+fn a_first_lane_read_with_every_lane_on_reads_lane_0_in_both_halves() {
+    let w = first_lane_of_v0(&[]);
+    assert_eq!(refusal(&w), None, "a group of two console waves translates it exactly");
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..64], [0; 64]);
+    assert_eq!(got[64..], [64; 64]);
+}
+
+/// EXEC set to lanes 8 and 9 (the repro of #5): every lane reads lane 8's value (Metal gave 0 in
+/// lanes 0-31 and 32 in lanes 32-63). An EXEC a scalar move sets leaves every thread running, so
+/// the halves meet.
+#[test]
+fn a_first_lane_read_under_a_narrowed_exec_reads_the_first_lane_on() {
+    let w = first_lane_of_v0(&S_MOV_EXEC_LANES_8_9);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..64], [8; 64]);
+    assert_eq!(got[64..], [72; 64]);
+}
+
+/// With EXEC empty the console's first lane read reads lane 0 (RDNA 2 ISA, `v_readfirstlane_b32`).
+/// The lowest set bit of an empty EXEC must not come out as lane 31 (`FirstbitLo(0)` is all ones,
+/// plus 32; found by evan-kolberg).
+#[test]
+fn a_first_lane_read_with_exec_empty_reads_lane_0() {
+    let w = first_lane_of_v0(&[S_MOV_EXEC_NONE]);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..64], [0; 64]);
+    assert_eq!(got[64..], [64; 64]);
+}
+
+/// A value every lane of the console wave holds (a user SGPR moved to a VGPR) needs no exchange:
+/// each half reads its own first lane, which holds it, under any EXEC.
+#[test]
+fn a_first_lane_read_of_a_wave_uniform_value_stays_in_its_half() {
+    let mut w = vec![0x7E06_0204]; // v_mov_b32 v3, s4
+    w.extend(S_MOV_EXEC_LANES_8_9);
+    w.extend([0x7E1A_0503, S_MOV_EXEC_ALL, 0x7E04_020D, V_LSHLREV_V1_2_V0]); // v_readfirstlane_b32 s13, v3; ..; v_mov_b32 v2, s13
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 77);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, vec![77; 128]);
+}
+
+/// Inside a branch that lanes 40 and up skip, the halves of a group of two console waves do not
+/// meet on the per-lane path: the read is refused there (a cross-lane operation in divergent
+/// code) rather than read each half's first lane (lanes 32-39 read 32), and the program, acyclic,
+/// is retried with predication, where every thread reaches the read. A group of one console wave
+/// takes console flow. Both read lane 0's value.
+#[test]
+fn a_first_lane_read_in_a_branch_some_lanes_skip_is_the_console_waves() {
+    let body = [
+        V_READFIRSTLANE_S12_V0,
+        V_MOV_V2_S12,
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+    ];
+    let mut w = LANES_BELOW_40.to_vec();
+    w.push(skip_execz(body.len() as u32));
+    w.extend(body);
+    w.push(S_ENDPGM);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..40], [0; 40]);
+    assert_eq!(got[40..], [CANARY; 88]);
+    let got = run(&w, 0, 0);
+    assert_eq!(got[..40], [0; 40]);
+    assert_eq!(got[40..], [CANARY; 24]);
+}

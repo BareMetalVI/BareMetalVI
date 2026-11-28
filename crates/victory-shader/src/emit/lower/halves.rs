@@ -8,8 +8,10 @@
 //! also makes the host lane the console's). What stays inside 32 lanes is
 //! the host's own: DPP rows and quads, `ds_swizzle` (its masks keep bit 5),
 //! `ds_bpermute_b32`, `v_mbcnt`, `v_writelane`, and lane-bit tests of numeric masks.
-//! In the per-lane fast path `v_readfirstlane` reads per half, so a value that
-//! differs between halves is where it differs from a console-wide first lane.
+//! In the per-lane fast path `v_readfirstlane` reads per half only a value the
+//! same in every lane of the console wave ([`Lower::wave_uniform`]); any other
+//! reads the first lane of the console's 64-lane EXEC across the halves, or is
+//! refused (#5, [`Lower::split_first_lane`]).
 //!
 //! What reaches across halves uses group-shared memory between barriers:
 //! masks read as data, named lane reads, and whole-wave reductions. In a
@@ -37,17 +39,16 @@
 //! live wave there together, and the host's group barrier for it already
 //! relies on that (not past a branch on an SCC from a `v_readfirstlane`,
 //! unless of an LDS word read alike in a barrier phase: `barrier_reads`).
-//! An SCC computed from a `v_readfirstlane` is not uniform here: each half
-//! reads its own first lane. Elsewhere (in a branch of EXEC, a
+//! An SCC computed from a `v_readfirstlane` is still counted as split here
+//! (`split_scc`, which the per-half reads of mesh programs need): conservative
+//! for compute, where the read is the console wave's. Elsewhere (in a branch of EXEC, a
 //! per-lane loop) the translation is refused. Cost: two barriers and a
 //! shared-memory round trip per such operation, 4 bytes per thread of
 //! group-shared memory in all, and `WaveSize(32)` in place of 64.
 //!
 //! Lanes the group lacks (a group whose lanes are not a multiple of 64)
 //! write no exchange slot: their ballot bits are 0, a missing upper half
-//! adds nothing to a reduction, and a lane read of one gives 0. An SCC
-//! computed from a `v_readfirstlane` is not uniform outside console flow:
-//! each half reads its own first lane.
+//! adds nothing to a reduction, and a lane read of one gives 0.
 //!
 //! LDS shared by one console wave gets barriers between accesses in console
 //! flow. The existing narrow-wave barrier analysis is retained elsewhere.
@@ -386,8 +387,167 @@ impl Lower<'_> {
         Ok(result)
     }
 
+    /// `v_readfirstlane_b32` of a console wave split into two host waves, outside console flow
+    /// and lockstep (#5). The console reads the first lane of its 64-lane EXEC, and every lane
+    /// sees that value; `waveReadLaneFirst` reads the first lane of each host wave, its own half.
+    ///
+    /// - A value the same in every lane of the console wave ([`Self::wave_uniform`]) is read per
+    ///   half as before (`None`): each half's first lane holds it.
+    /// - Otherwise, where both halves arrive together ([`Self::exchange_site`]), the lane is the
+    ///   lowest bit of EXEC as `inst` reads it, read across the halves ([`Self::wide_read_lane`]).
+    /// - Otherwise the program is refused as any exchange in divergent code; a group of one
+    ///   console wave is then retried with console flow, and an acyclic group of several with
+    ///   predication, which read it exactly.
+    pub(super) fn split_first_lane(&mut self, inst: &crate::ir::Inst, a: V) -> Result<Option<V>, Why> {
+        use crate::gfx10::{Fields, Operand};
+        use crate::ir::Reg;
+        if !self.host32 || !self.halves {
+            return Ok(None);
+        }
+        let source = match &inst.fields {
+            Fields::Valu(f) => match f.src.first() {
+                Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)).map(|v| (Reg::V(reg), v)),
+                Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)).map(|v| (Reg::S(code), v)),
+                // A constant is the same in every lane.
+                Some(Operand::Const(_) | Operand::Literal(_)) => return Ok(None),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((reg, v)) = source
+            && self.wave_uniform(inst, reg, v)
+        {
+            return Ok(None);
+        }
+        // Refused as any exchange in divergent code ([`super::DIVERGENT_EXCHANGE`]), so a
+        // program the predication or console flow takes is retried there.
+        self.exchange_site(self.cur_ir)?;
+        let lane = self.lockstep_first_lane(inst)?;
+        Ok(Some(self.wide_read_lane(a, lane)?))
+    }
+
+    /// Whether `v`, what `reg` holds where `at` reads it, is provably the same in every lane that
+    /// is on in `at`'s EXEC, in both halves of the console wave. Conservative: what it cannot show
+    /// is not uniform. Uniform are constants; program inputs in SGPRs (user data); scalar
+    /// instructions of uniform values; first-lane reads (the console wave's, or refused), a
+    /// waterfall loop's aside; values an earlier whole-wave section left the same in every lane;
+    /// scalar joins of uniform values where every lane takes the wave's edge
+    /// ([`Self::uniform_join`]); and VALU instructions of uniform values, made under `at`'s own
+    /// EXEC or under the program's entry EXEC, with no DPP and no lane mask read per lane.
+    /// guess: the entry EXEC of a compute wave holds every lane any later EXEC turns on.
+    pub(super) fn wave_uniform(&self, at: &crate::ir::Inst, reg: crate::ir::Reg, v: crate::ir::Value) -> bool {
+        use crate::ir::{EXEC, Reg};
+        let execs = (at.read(Reg::S(EXEC)), at.read(Reg::S(EXEC + 1)));
+        let mut seen = std::collections::HashSet::new();
+        self.uniform_in(execs, reg, v, &mut seen, 0)
+    }
+
+    fn uniform_in(
+        &self,
+        execs: (Option<crate::ir::Value>, Option<crate::ir::Value>),
+        reg: crate::ir::Reg,
+        v: crate::ir::Value,
+        seen: &mut std::collections::HashSet<crate::ir::Value>,
+        depth: u32,
+    ) -> bool {
+        use crate::gfx10::{Fields, Operand};
+        use crate::ir::{EXEC, Reg, VCC};
+        if depth > 48 {
+            return false;
+        }
+        if !seen.insert(v) {
+            // Only phis close a cycle, and each of their other arguments is checked.
+            return true;
+        }
+        if self.section_uniform(v) {
+            return true;
+        }
+        let mask = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1 || c == VCC || c == VCC + 1);
+        if mask(reg) {
+            // A lane mask read as a number: with the halves on, the console's 64 bits in both
+            // (a ballot across the halves, or refused).
+            return self.halves;
+        }
+        let p = self.x.p;
+        let Some(inst) = self.def_inst(v) else {
+            let Some(&b) = self.def_block.get(&v) else {
+                // A program input: user data in SGPRs is the wave's; VGPR inputs are per lane.
+                return matches!(reg, Reg::S(_));
+            };
+            let Some(phi) = p.blocks[b].phis.iter().find(|ph| ph.value == v) else {
+                return false;
+            };
+            // A scalar join where every lane enters by the wave's edge holds that edge's value:
+            // uniform when every edge brings a uniform value. A join some lanes enter by a
+            // per-lane branch (an EXEC skip, a loop's per-lane exit) holds, in each lane, what
+            // its own edge brought; like a vector join, uniform only when every edge brings the
+            // same value.
+            let args: Vec<_> = phi.args.iter().copied().filter(|&x| x != v).collect();
+            let Some(&first) = args.first() else {
+                return false;
+            };
+            if matches!(phi.reg, Reg::S(_)) && self.uniform_join(b, |_| true) {
+                return args.iter().all(|&x| self.uniform_in(execs, phi.reg, x, seen, depth + 1));
+            }
+            return args.iter().all(|&x| x == first) && self.uniform_in(execs, phi.reg, first, seen, depth + 1);
+        };
+        let name = inst.name();
+        // `vector`: a VALU instruction, which reads a lane mask per lane (a lane's own bit), so a
+        // mask operand is not uniform there; its EXEC is checked apart, and so is its read of its
+        // destination's old value, which only the lanes outside EXEC keep (and `at` reads none of
+        // those: its EXEC is the same, or within the entry EXEC).
+        let dst = match &inst.fields {
+            Fields::Valu(f) => match f.dst {
+                Some(Operand::Vector { reg, dwords }) => Some((reg, dwords.max(1))),
+                _ => None,
+            },
+            _ => None,
+        };
+        let old = |r: Reg| matches!((r, dst), (Reg::V(x), Some((d, n))) if x >= d && x < d.saturating_add(n));
+        let reads_ok = |l: &Self, seen: &mut std::collections::HashSet<crate::ir::Value>, vector: bool| {
+            inst.reads.iter().all(|&(r, x)| {
+                if vector && (matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) || old(r)) {
+                    return true;
+                }
+                !(vector && mask(r)) && l.uniform_in(execs, r, x, seen, depth + 1)
+            })
+        };
+        match &inst.fields {
+            // A first-lane read is the console wave's first lane (exact, or refused); a waterfall
+            // loop's read is the lane's own.
+            Fields::Valu(_) if name == "v_readfirstlane_b32" => {
+                !inst.writes.iter().any(|w| self.waterfall_reads.contains(&w.1))
+            }
+            Fields::Valu(f) => {
+                if f.dpp.is_some()
+                    || name.starts_with("v_mbcnt")
+                    || name.starts_with("v_cmp")
+                    || name.starts_with("v_readlane")
+                    || name.starts_with("v_writelane")
+                    || name.starts_with("v_interp")
+                    || f.src.iter().any(|o| matches!(o, Operand::Attr { .. }))
+                {
+                    return false;
+                }
+                // Made where at least `at`'s lanes are on: the same EXEC, or the entry EXEC.
+                let def = (inst.read(Reg::S(EXEC)), inst.read(Reg::S(EXEC + 1)));
+                let entry = |x: Option<crate::ir::Value>| {
+                    x.is_some_and(|x| self.def_inst(x).is_none() && !self.def_block.contains_key(&x))
+                };
+                if def != execs && !(entry(def.0) && entry(def.1)) {
+                    return false;
+                }
+                reads_ok(self, seen, true)
+            }
+            // Scalar ALU and scalar loads of uniform operands.
+            Fields::Sop { .. } | Fields::Smem { .. } => reads_ok(self, seen, false),
+            _ => false,
+        }
+    }
+
     /// The console lane `v_readfirstlane_b32` reads in lockstep (`lockstep.rs`): the lowest bit of
-    /// EXEC as `inst` reads it, as a number (0 when none is set).
+    /// EXEC as `inst` reads it, as a number (0 when none is set, as the console reads lane 0:
+    /// `FirstbitLo(0)` is all ones, which plus 32 would come out as lane 31).
     pub(super) fn lockstep_first_lane(&mut self, inst: &crate::ir::Inst) -> Result<V, Why> {
         use crate::ir::{EXEC, Reg};
         let c = self.cur;

@@ -3421,4 +3421,5 @@ up, a garden wall), not the cell.
 
 To keep this file under the repository's size limit for one file, these sections are in
 [native-host-2.md](native-host-2.md): the shader and pipeline cache on disk, the ray-tracing
-structure builder's defaults, and the native loader.
+structure builder's defaults, the native loader, and the shapes the translator accepted and
+computed wrongly (#5).
