@@ -1072,16 +1072,13 @@ fn a_size_query_of_a_view_at_a_descriptor_index_reads_the_table() {
     }
     // A reader the table cannot feed keeps the refusal: dword 1's top bits (a buffer's swizzle).
     let prefix = "a view address field the table gives as 0: ";
-    for (read, scaled, why) in [
-        (and(25, 0xC000_FFFF), true, "a buffer's swizzle (or a texture's dword 1, #407)"),
-    ] {
-        let err = translate_with(&program(&read, scaled), Options::default()).err();
-        assert!(
-            matches!(err, Some(ShaderError::Unsupported { what, .. })
-                if what.strip_prefix(prefix) == Some(why)),
-            "{read:x?}: {err:?}"
-        );
-    }
+    let (read, why) = (and(25, 0xC000_FFFF), "a buffer's swizzle (or a texture's dword 1, #407)");
+    let err = translate_with(&program(&read, true), Options::default()).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. })
+            if what.strip_prefix(prefix) == Some(why)),
+        "{read:x?}: {err:?}"
+    );
 }
 
 /// The tail dwords of an image descriptor the program also samples from (a whole eight-dword
