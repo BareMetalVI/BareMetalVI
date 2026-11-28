@@ -1078,7 +1078,7 @@ pub(crate) fn pipeline_released(pipeline: This) {
     let key = pipeline as usize;
     with_title_kind(Metric::HoldResource, |t| {
         t.pipelines.remove(&key);
-        t.rect_pipes.retain(|(k, _), _| *k != key);
+        t.rect_pipes.retain(|(k, _, _), _| *k != key);
         t.console_pipes.retain(|(k, _), _| *k != key);
         t.thread_pipes.remove(&key);
     });
@@ -1389,8 +1389,9 @@ pub(crate) fn set_pipeline(this: This, pipeline: This) {
 
 /// The host pipeline of title pipeline `key` for a draw into `targets`, made at first use. A
 /// console pipeline's state names no target formats, so it is made again for each set of targets.
-fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool) -> Pipe<Metal> {
-    if rect && let Some(p) = t.rect_pipes.get(&(key, targets.clone())) {
+/// `one`: a rectangle list's variant for instances of one rectangle ([`state::Graphics::one_rect`]).
+fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one: bool) -> Pipe<Metal> {
+    if rect && let Some(p) = t.rect_pipes.get(&(key, targets.clone(), one)) {
         return p.clone();
     }
     if !rect && let Some(p) = t.pipelines.get(&key) {
@@ -1422,12 +1423,12 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool) -> 
     // A pipeline Metal is still compiling when the budget ends is put off the same way.
     t.compile_wait = compile_wait(t);
     let put_off = t.shaders.put_off;
-    let (made, console) = make_pipe(t, key, targets, rect);
+    let (made, console) = make_pipe(t, key, targets, rect, one);
     if t.shaders.put_off != put_off {
         return made;
     }
     if rect {
-        t.rect_pipes.insert(console_key, made.clone());
+        t.rect_pipes.insert((key, targets.clone(), one), made.clone());
     } else if console {
         t.console_pipes.insert(console_key, made.clone());
     } else {
@@ -1959,8 +1960,8 @@ pub(crate) fn log_draw_counts(frame: u64) {
     super::descriptor_trace::log(frame);
     // What copying GPU-written textures back costs (all of it under the title lock).
     if let Some(s) = with_title(|t| t.host.collecting_written().then(|| t.stats.clone())).flatten() {
-        let (kib, us) = (s.copied_back_bytes >> 10, s.copy_back_time.as_micros() as u64);
-        tracing::info!(frame, textures = s.copied_back, checks = s.copy_back_checks, kib, us, "textures copied back so far");
+        let (kib, cached_kib, us) = (s.copied_back_bytes >> 10, s.copied_back_cached_bytes >> 10, s.copy_back_time.as_micros() as u64);
+        tracing::info!(frame, textures = s.copied_back, checks = s.copy_back_checks, kib, cached_kib, us, "textures copied back so far");
     }
 }
 
@@ -1979,7 +1980,7 @@ fn debug_depth_always(stages: &[(&'static str, std::sync::Arc<crate::pipeline::S
 
 /// A title pipeline object's host pipeline: its shaders translated for the host, then converted.
 /// The second result says the pipeline depends on the draw's targets.
-fn make_pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool) -> (Pipe<Metal>, bool) {
+fn make_pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one: bool) -> (Pipe<Metal>, bool) {
     let Some((stages, graphics)) = crate::pipeline::native_stages(key as This) else {
         return (Pipe::Refused(why::NO_SHADERS), false);
     };
@@ -1997,6 +1998,9 @@ fn make_pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool
     let mut graphics = graphics.map(|g| g.0);
     if let (Some(g), Some(write)) = (graphics.as_mut(), debug_depth_always(&stages)) {
         g.debug_depth_always(write);
+    }
+    if let Some(g) = graphics.as_mut().filter(|_| rect && one) {
+        g.one_rect();
     }
     (make_host_pipe(t, stages, graphics, rect), console)
 }
@@ -2131,6 +2135,24 @@ pub fn shader_stats() -> Option<super::shaders::ShaderStats> {
     with_title(|t| t.shaders.clone())
 }
 
+/// Makes the compute pipelines of `shaders` (the name a dispatch gives one, its translation) before
+/// the title runs, into the library its dispatches look in, so its first frames compile none of
+/// them (`baremetal`'s prewarm before the title). The compiles run side by side on the
+/// `pipeline-compile` threads; the title lock is taken a round at a time. `done` counts the ones
+/// finished. Returns how many were made and how many failed (the title's own use refuses those).
+pub fn prepare_compute(shaders: &[(String, baremetal_shader::emit::HostShader)], done: &std::sync::atomic::AtomicUsize) -> (usize, usize) {
+    let (mut left, mut made, mut failed): (Vec<_>, _, _) = (shaders.iter().collect(), 0, 0);
+    while !left.is_empty() {
+        let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break };
+        (left, made, failed) = (still, made + m, failed + f);
+        done.store(shaders.len() - left.len(), Ordering::Relaxed);
+        if !left.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    (made, failed)
+}
+
 /// Makes title pipeline `key` the compute pipeline of a pre-translated DXIL container with the
 /// given group size (what a translated shader's pipeline is made of); for diagnostics and tests.
 pub fn install_compute_pipeline(key: usize, dxil: &[u8], threads: [usize; 3]) -> Result<(), String> {
@@ -2207,7 +2229,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
         if skipped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]")) {
             return;
         }
-        match pipe(t, l.pipeline, &TargetFormats::default(), false) {
+        match pipe(t, l.pipeline, &TargetFormats::default(), false, false) {
             Pipe::Compute(pso) => {
                 trace_record_dispatch(t, l, "ran");
                 if pass_on() {
@@ -2322,7 +2344,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         // A described mesh stage (a stream pipeline) is made by `pipe`; a guessed pipeline whose
         // vertex program exports primitives is made for this dispatch's targets by `guess`.
         // Both are mesh pipelines of the host: `Pipe::Render` with a mesh thread-group size.
-        let made = match pipe(t, l.pipeline, &targets, false) {
+        let made = match pipe(t, l.pipeline, &targets, false, false) {
             Pipe::Guess(g) if l.targets_ready => guess(t, l, &g, false),
             p => p,
         };
@@ -3276,6 +3298,40 @@ fn refused_why(p: &Pipe<Metal>) -> &'static str {
     }
 }
 
+/// `BAREMETAL_TRACE_RECTS=1`: the first 16 indexed rectangle-list draws the host drops, with
+/// their shaders, targets, arguments (`how`) and the first 12 indices from `first` as title memory
+/// holds them now. Off unless set.
+fn trace_rect_drop(l: &MetalList, first: u32, how: &str) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !env_set!("BAREMETAL_TRACE_RECTS") || N.fetch_add(1, Ordering::Relaxed) >= 16 {
+        return;
+    }
+    let indices = l.list.index_buffer().map(|(at, size, wide)| {
+        let width = if wide { 4 } else { 2 };
+        let at = at + u64::from(first) * width;
+        let bytes = super::textures::read_memory(at as *const u8, (12 * width) as usize);
+        let ix: Vec<u32> = bytes
+            .chunks_exact(width as usize)
+            .map(|c| if wide { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) } else { u32::from(u16::from_le_bytes([c[0], c[1]])) })
+            .collect();
+        format!("{at:#x} size {size} wide {wide} first {ix:?}")
+    });
+    tracing::info!(shaders = ?stage_hashes(l.pipeline), targets = ?l.targets, how, ?indices, "dropped indexed rectangle list");
+}
+
+/// Whether the bound index buffer holds one rectangle, its 3 to 5 indices counting up from 0: an
+/// indexed rectangle list of it is instances of that rectangle (`DrawCall::InstancedRect`).
+/// Guess: the title's instanced tiles bind an 8-byte buffer of `[0, 1, 2, 3]`; a larger buffer
+/// would need the vertex program to read its indices, and stays dropped.
+fn one_rect_indices(l: &MetalList) -> bool {
+    let Some((at, size, wide)) = l.list.index_buffer() else { return false };
+    let width = if wide { 4 } else { 2 };
+    let count = size / width;
+    let mut bytes = vec![0u8; size as usize];
+    (3..=5).contains(&count) && super::safe_read(at as *const u8, &mut bytes) && super::state::one_rect(&bytes, wide)
+}
+
+
 /// The stages of title pipeline `pipeline` with their shader hashes (for traces).
 fn stage_hashes(pipeline: usize) -> Vec<String> {
     crate::pipeline::native_stages(pipeline as This)
@@ -3496,12 +3552,13 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
 /// Sets pipeline, topology and bindings. Returns whether the draw uses guessed rectangle strips.
 /// `mesh`: the call is a mesh dispatch, which only a mesh pipeline runs (and a draw only a vertex
 /// pipeline).
-fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
+/// `one`: an indexed rectangle-list draw of one rectangle ([`one_rect_indices`]).
+fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) -> Option<bool> {
     if !pass_on() {
-        return graphics_inner(t, l, mesh);
+        return graphics_inner(t, l, mesh, one);
     }
     LAST_WHY.with(|w| w.set(""));
-    let r = graphics_inner(t, l, mesh);
+    let r = graphics_inner(t, l, mesh, one);
     let why = LAST_WHY.with(|w| w.get());
     let out = match r {
         Some(true) => "ran-rect",
@@ -3613,7 +3670,7 @@ fn skip_hashes(v: &str) -> Vec<String> {
         .collect()
 }
 
-fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
+fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) -> Option<bool> {
     if skipped_pipeline(l.pipeline) {
         dropped("a draw skipped by BAREMETAL_SKIP_PIPELINES");
         trace_drop(l);
@@ -3634,7 +3691,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<b
     // vertex program and complete its outputs; the backend expands their draw arguments.
     let rect = l.topology == 17;
     let targets = l.targets.clone();
-    let (made, strip) = match pipe(t, l.pipeline, &targets, rect) {
+    let (made, strip) = match pipe(t, l.pipeline, &targets, rect, one) {
         Pipe::Guess(g) => (guess(t, l, &g, rect), rect),
         Pipe::Skipped => {
             warn_once("a draw of a guessed pipeline without a vertex stage (a mesh pipeline)");
@@ -3733,7 +3790,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
         return;
     }
     with_list(this, |t, l| {
-        let made = graphics(t, l, false);
+        let made = graphics(t, l, false, false);
         trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("draw vertices {vertices} instances {instances} first {first} first_instance {first_instance}"));
         if let Some(rect) = made {
             if rect && env_set!("BAREMETAL_TRACE_RECTS") {
@@ -3777,11 +3834,25 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
         with_list(this, |_, l| trace_draw_arguments(l, [indices.into(), instances.into(), first.into(), base.into(), first_instance.into()]));
     }
     with_list(this, |t, l| {
-        let made = graphics(t, l, false);
+        let one = l.topology == 17 && one_rect_indices(l);
+        let made = graphics(t, l, false, one);
         trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("indexed indices {indices} instances {instances} first {first} base {base}"));
         if let Some(rect) = made {
+            // Instances of the index buffer's one rectangle, as the gate draws an indirect one.
+            if one && rect && (3..=5).contains(&indices) && i64::from(first) + i64::from(base) == 0 {
+                match l.list.draw_instanced(4, instances, 0, first_instance) {
+                    Ok(()) => {
+                        ENCODED.fetch_add(1, Ordering::Relaxed);
+                        trace_present_draw(t, l);
+                        l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
+                    }
+                    Err(e) => tracing::warn!(error = %e, "indexed rectangle draw"),
+                }
+                return;
+            }
             if rect || l.topology == 17 {
                 // Indexed expansion also needs the other two indices, not just a vertex ID.
+                trace_rect_drop(l, first, &format!("direct indices {indices} instances {instances} first {first} base {base} first_instance {first_instance}"));
                 dropped("an indexed rectangle-list draw");
                 if pass_on() {
                     pass_note_op(l, "DROPPED-indexed-rect-list", None, None);
@@ -3843,7 +3914,7 @@ pub(crate) fn execute_indirect(
                 if skipped_dispatch(t, l, "indirect") {
                     return;
                 }
-                match pipe(t, l.pipeline, &TargetFormats::default(), false) {
+                match pipe(t, l.pipeline, &TargetFormats::default(), false, false) {
                     Pipe::Compute(pso) => {
                         let found = std::time::Instant::now();
                         let _timed = Defer(|| note_indirect(max, start, found));
@@ -3913,9 +3984,14 @@ pub(crate) fn execute_indirect(
         Command::Draw | Command::DrawIndexed => {
             RECORDED.fetch_add(u64::from(max), Ordering::Relaxed);
             let mut start = std::time::Instant::now();
-            with_list(this, |t, l| match (start = std::time::Instant::now(), graphics(t, l, false)).1 {
-                // shortcut: an indexed rectangle list is not drawn, as directly.
-                Some(rect) if (rect || l.topology == 17) && command == Command::DrawIndexed => {
+            let one = |l: &MetalList| command == Command::DrawIndexed && l.topology == 17 && one_rect_indices(l);
+            with_list(this, |t, l| match (start = std::time::Instant::now(), graphics(t, l, false, one(l))).1 {
+                // shortcut: an indexed rectangle list is drawn only when its index buffer holds one
+                // rectangle (`one_rect_indices`), as directly.
+                Some(rect) if (rect || l.topology == 17) && command == Command::DrawIndexed && !(rect && one(l)) => {
+                    let words = flow_words(records).zip(flow_words(records + 12));
+                    let first = words.map_or(0, |(a, _)| a[2]);
+                    trace_rect_drop(l, first, &format!("indirect max {max} stride {stride} counted {} record {records:#x} words now {words:?}", count.is_some()));
                     dropped("an indirect rectangle-list draw");
                     if pass_on() {
                         pass_note_op(l, &format!("DROPPED-indirect-rect-list n={max}"), None, None);
@@ -3928,11 +4004,13 @@ pub(crate) fn execute_indirect(
                     let _timed = Defer(|| note_indirect(max, start, found));
                     trace_flow_draw(t, l, "encoded", &format!("indirect max {max} records {records:#x} now {:?}", flow_words(records)));
                     let indexed = command == Command::DrawIndexed;
+                    let one = rect && one(l);
                     // The snapshots are after one record's draw: each is then its own command.
                     if flow_snapping() {
                         for i in 0..max {
                             let r = match count {
                                 // As a direct one: four-vertex instances, the record rewritten on the GPU.
+                                _ if one => l.list.draw_one_rect_indirect(at(i), count.map(|c| (c, i))),
                                 _ if rect => l.list.draw_rects_indirect(at(i), count.map(|c| (c, i))),
                                 Some(c) => l.list.draw_indirect_counted(at(i), indexed, c, i),
                                 None => l.list.draw_indirect(at(i), indexed),
@@ -3950,6 +4028,7 @@ pub(crate) fn execute_indirect(
                     }
                     let r = l.list.indirect_records(at(0), stride, max, count, |l, r, c| match c {
                         // As a direct one: four-vertex instances, the record rewritten on the GPU.
+                        _ if one => l.draw_one_rect_indirect(r, c),
                         _ if rect => l.draw_rects_indirect(r, c),
                         Some((c, i)) => l.draw_indirect_counted(r, indexed, c, i),
                         None => l.draw_indirect(r, indexed),

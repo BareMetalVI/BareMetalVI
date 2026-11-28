@@ -421,7 +421,7 @@ fn push_stage_heap_ranges<B: GraphicsBackend>(
 /// The bytes of an `ExecuteIndirect` argument record of `cmd`'s kind.
 fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
     match cmd {
-        Cmd::Draw { call: DrawCall::Indexed { .. }, .. } => 20,
+        Cmd::Draw { call: DrawCall::Indexed { .. } | DrawCall::InstancedRect, .. } => 20,
         Cmd::Draw { call: DrawCall::Arrays { .. } | DrawCall::Rects, .. } => 16,
         _ => 12,
     }
@@ -646,7 +646,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     texture
                 } else {
                     let own = info_format(resource)?;
-                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY }).ok()?)
+                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own, dim: None, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY }).ok()?)
                 };
                 Some((ClearTarget::Texture(target), format!("texture of format {format} level {mip}"), size))
             }
@@ -2389,6 +2389,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             Decoded::Image {
                 resource,
+                dim,
                 mips,
                 slices,
                 format,
@@ -2436,12 +2437,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) {
                     self.unordered.borrow_mut().insert(resource);
                 }
-                // A view with a component mapping but no mip range is the whole texture, mapped.
-                let mips = mips.or((swizzle != ViewDesc::IDENTITY).then_some((0, u32::MAX)));
+                let format = format.or_else(|| info_format(resource));
+                // A view with an explicit dimension, slice range or component mapping but no mip
+                // range is the whole texture with that override.
+                let mips = mips.or((dim.is_some() || slices.is_some() || swizzle != ViewDesc::IDENTITY).then_some((0, u32::MAX)));
                 match (mips, format) {
                     _ if plane.is_some() => {
                         let (texture, format) = plane.as_ref().expect("a plane");
-                        let v = self.backend.create_texture_view(texture, &ViewDesc { format: *format, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY })?;
+                        let v = self.backend.create_texture_view(texture, &ViewDesc { format: *format, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY })?;
                         self.backend.write_texture(&heap.heap, index, &v, 0.0);
                     }
                     (Some((first, count)), Some(format)) if count > 0 => {
@@ -2451,6 +2454,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             tex,
                             &ViewDesc {
                                 format,
+                                dim,
                                 mips,
                                 slices: slices.map_or((0, usize::MAX), |(first, count)| {
                                     (first as usize, count as usize)
@@ -4610,7 +4614,6 @@ pub(crate) enum ClearTarget<B: GraphicsBackend> {
 }
 
 /// The host format of title texture `r`.
-#[cfg(target_os = "macos")]
 fn info_format(r: usize) -> Option<Format> {
     texture_info_of(r)?.desc().map(|d| d.format)
 }

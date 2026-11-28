@@ -122,6 +122,8 @@ pub struct Graphics {
     /// A guessed pipeline (`BAREMETAL_GUESS_GRAPHICS`, [`Graphics::guess_base`]): its vertex layout
     /// and strides come from the draw ([`Graphics::for_draw`]).
     guess: Option<Guess>,
+    /// A rectangle strip drawn as instances of one rectangle ([`Graphics::one_rect`]).
+    one_rect: bool,
 }
 
 /// What a draw gives a guessed pipeline that the description does not.
@@ -156,6 +158,7 @@ impl Default for Graphics {
             samples: 1,
             bound: None,
             guess: None,
+            one_rect: false,
         }
     }
 }
@@ -493,6 +496,7 @@ impl Graphics {
                     slot: e.slot as usize,
                     stride: end,
                     per_instance: e.per_instance,
+                    constant: false,
                 }),
             }
         }
@@ -515,6 +519,8 @@ impl Graphics {
             for s in &mut streams {
                 s.stride *= 3;
                 s.per_instance = true;
+                // The one rectangle's corners for every instance, which the program tells apart itself.
+                s.constant = self.one_rect;
             }
         }
         Some((attributes, streams))
@@ -545,6 +551,16 @@ impl Graphics {
     /// Debugging (`BAREMETAL_DEBUG_DEPTH_ALWAYS`): the depth test always passes, and writes the
     /// fragments' depth if `write` (the depth target then shows where the draws rasterised and
     /// the very depth they had).
+    /// A rectangle strip whose draws are instances of one rectangle (an indexed rectangle list
+    /// whose index buffer holds one, [`baremetal_backend::resources::DrawCall::InstancedRect`]):
+    /// its streams are constant, so each instance reads the rectangle's three corners.
+    /// shortcut: the program's console vertex ids are still the strip's (`3 * instance + corner`,
+    /// not the corner); the title's program of such draws does not read its vertex id. To be
+    /// upgraded when one that does is seen.
+    pub fn one_rect(&mut self) {
+        self.one_rect = true;
+    }
+
     pub fn debug_depth_always(&mut self, write: bool) {
         self.depth_enable = true;
         self.depth_func = 8;
@@ -770,6 +786,15 @@ pub fn topology(d3d: u32) -> Option<Topology> {
         4 => Topology::Triangles,
         5 => Topology::TriangleStrip,
         _ => return None,
+    })
+}
+
+/// Whether an index buffer's bytes count up from 0 (`glue::one_rect_indices`: one rectangle).
+pub fn one_rect(bytes: &[u8], wide: bool) -> bool {
+    let width = if wide { 4 } else { 2 };
+    bytes.chunks_exact(width).enumerate().all(|(i, c)| {
+        let v = if wide { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) } else { u32::from(u16::from_le_bytes([c[0], c[1]])) };
+        v as usize == i
     })
 }
 
@@ -1180,6 +1205,13 @@ mod tests {
         let (attrs, streams) = g.vertex_layout(&reads).unwrap();
         assert_eq!(attrs.iter().map(|a| a.offset).collect::<Vec<_>>(), [0, 12, 20, 40, 32, 52]);
         assert_eq!((streams.len(), streams[0].stride, streams[0].per_instance), (1, 60, true));
+        assert!(!streams[0].constant);
+        // Instances of one rectangle: the same offsets, every instance reading them.
+        let mut one = g.clone();
+        one.one_rect();
+        let (one_attrs, one_streams) = one.vertex_layout(&reads).unwrap();
+        assert_eq!(one_attrs.iter().map(|a| a.offset).collect::<Vec<_>>(), [0, 12, 20, 40, 32, 52]);
+        assert!(one_streams[0].constant);
         // An element the layout lacks is still refused.
         assert!(g.vertex_layout(&[("NORMAL".to_owned(), corner(1))]).is_none());
     }

@@ -327,6 +327,15 @@ fn lower_program(parts: &Parts, guessed: bool, console_cf: bool, keep: Option<&K
     }
 }
 
+/// A scalar register a lane-divergent join brings two values ([`Lower::fill_phis`]).
+pub(crate) const SCALAR_LANE_JOIN: Why = "a scalar register joined where lanes part";
+
+thread_local! {
+    /// Set while `emit_kept` takes the fast path's per-lane reading of such a join after the
+    /// lockstep retry refused the program: each lane keeps the value of the edge it took.
+    pub(super) static PER_LANE_SCALAR_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
@@ -17856,6 +17865,22 @@ impl<'a> Lower<'a> {
             let bit = phi.reg == Reg::Scc;
             let mut half_only: Option<Option<bool>> = None;
             let mut incoming = Vec::new();
+            // Values the lanes coming along each edge read (below).
+            let mut read_vals = Vec::new();
+            // In a wave32 compute program a console wave is a host wave: a scalar written on
+            // one arm is the wave's, not the lanes' that took that arm (a `v_readlane_b32` in a
+            // branch one lane enters). The lockstep form (`lockstep::fits`) keeps it; this one
+            // would not, so it is refused here for the lockstep retry. Lane masks are per-lane
+            // booleans here by design: only plain data.
+            let scalar = matches!(phi.reg, Reg::S(_))
+                && self.x.wave32_host
+                && !self.x.st.lockstep
+                && self.x.native.stage == HwStage::Cs
+                && !self.x.native.wave64
+                && !PER_LANE_SCALAR_JOINS.get()
+                && phi.args.iter().all(|a| {
+                    !self.x.st.masks.contains_key(a) && !self.x.st.highs.contains_key(a)
+                });
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
@@ -17933,7 +17958,18 @@ impl<'a> Lower<'a> {
                     _ if bit => self.s.m.bool(false),
                     _ => self.s.m.i32(0),
                 };
+                if read && scalar && !self.never_taken(q, b) && !self.dead_on_edge(b, n, phi.reg) {
+                    read_vals.push(x);
+                }
                 incoming.push((x, qb));
+            }
+            if read_vals.iter().any(|&x| x != read_vals[0])
+                && !self.uniform_join(b, |_| true)
+                // Copies of one value round every edge: the same whichever edge a lane took.
+                && self.copy_leaf(phi.value).is_none()
+            {
+                retry.push((phi.value, SCALAR_LANE_JOIN));
+                continue 'phi;
             }
             self.s.m.set_phi(v, incoming);
         }

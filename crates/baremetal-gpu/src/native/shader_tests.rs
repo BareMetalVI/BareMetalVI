@@ -99,6 +99,32 @@ fn a_compute_pipeline_put_off_is_made_by_a_later_use() {
     assert_eq!((t.shaders.put_off, t.shaders.pipelines, t.shaders.refusals()), (asks, 1, 0));
 }
 
+/// Compute pipelines made before the title runs (`prepare_compute_round`) are the ones its first
+/// dispatch finds: nothing compiled or put off then. Making them counts nothing as the title's own
+/// work, and a shader the host refuses is left for the title's use to refuse.
+#[test]
+fn compute_pipelines_made_before_the_title_serve_its_first_dispatch() {
+    let Some(mut t) = title() else { return };
+    let cs = ("compute a".to_owned(), host_shader(HwStage::Cs, read("tests/affine.dxil")));
+    let mut paged = ("compute b".to_owned(), host_shader(HwStage::Cs, read("tests/affine.dxil")));
+    paged.1.memory_writes = true;
+    let (mut left, mut rounds, mut made) = (vec![&cs, &paged], 0, 0);
+    while !left.is_empty() {
+        let (still, m, failed) = t.prepare_compute_round(left);
+        (left, made) = (still, made + m);
+        assert_eq!(failed, 0);
+        rounds += 1;
+        assert!(rounds < 3000, "never made");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(made, 1, "the refused shader is skipped");
+    assert_eq!((t.shaders.pipelines, t.shaders.put_off, t.shaders.refusals()), (0, 0, 0));
+    t.compile_wait = std::time::Duration::ZERO;
+    assert!(matches!(t.compute_pipe(&cs.1, "compute a"), Pipe::Compute(_)), "made at once, with no wait");
+    assert_eq!((t.shaders.cached, t.shaders.put_off), (1, 0));
+    assert!(t.prepare_compute_round(vec![&cs]).0.is_empty(), "made once");
+}
+
 /// What the host cannot give a shader is refused, counted by reason, and logged once; nothing
 /// fails.
 #[test]
@@ -417,4 +443,47 @@ fn check_compute_gradient_mips(threads: [u32; 3], wave64: bool) {
             assert_eq!(f32::from_bits(bits), want, "lane {lane}, scales {x}, {y}");
         }
     }
+}
+
+/// Across a translator change, containers are re-translated into the new build's `translated`
+/// folder, while any shader whose translated DXIL is byte-identical hits the shared `metal`
+/// library and crash cache instead of re-converting (#19).
+#[test]
+fn byte_identical_dxil_across_translator_builds_reuses_metal_library_and_crash_cache() {
+    let Ok(msc) = baremetal_metal::msc::Msc::try_open_default() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let (build_a, build_b) = ([0xAA; 32], [0xBB; 32]);
+    let (_, trans_a, metal_a) = crate::shader_cache::native_cache_paths(dir.path(), &build_a);
+    let (_, trans_b, metal_b) = crate::shader_cache::native_cache_paths(dir.path(), &build_b);
+    assert_ne!(trans_a, trans_b);
+    assert_eq!(metal_a, metal_b);
+    std::fs::create_dir_all(&metal_a).unwrap();
+
+    let unchanged_dxil = read("tests/affine.dxil");
+    let changed_v1_dxil = read("tests/fixtures/tri_ps.dxil");
+    let changed_v2_dxil = read("tests/fixtures/heap_rw.dxil");
+
+    // Build A converts `unchanged` and `changed_v1` into the shared `metal` directory, and records
+    // a compiler crash on an unchanged crashing stage.
+    let (stage, lib) = msc.convert(&unchanged_dxil, None).unwrap();
+    let unchanged_key = baremetal_metal::disk::key(&[b"unchanged", &unchanged_dxil]);
+    baremetal_metal::disk::write(
+        &metal_a,
+        &unchanged_key,
+        &[&stage.to_le_bytes()[..], &lib].concat(),
+    );
+    let changed_v1_key = baremetal_metal::disk::key(&[b"changed", &changed_v1_dxil]);
+    baremetal_metal::disk::write(&metal_a, &changed_v1_key, b"v1");
+    baremetal_metal::disk::remember_crash_in(&metal_a, &unchanged_dxil);
+
+    // Build B produces byte-identical DXIL for `unchanged`, and new DXIL for `changed`:
+    // `unchanged` hits the cached Metal library and crash record, while `changed_v2` misses both.
+    let hit = baremetal_metal::disk::read(&metal_b, &unchanged_key)
+        .expect("unchanged DXIL hits shared metal cache");
+    assert_eq!(&hit[4..], &lib[..]);
+    assert!(baremetal_metal::disk::crashed_in(&metal_b, &unchanged_dxil));
+
+    let changed_v2_key = baremetal_metal::disk::key(&[b"changed", &changed_v2_dxil]);
+    assert_eq!(baremetal_metal::disk::read(&metal_b, &changed_v2_key), None);
+    assert!(!baremetal_metal::disk::crashed_in(&metal_b, &changed_v2_dxil));
 }
