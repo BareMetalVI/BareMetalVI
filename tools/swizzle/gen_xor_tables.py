@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Generates crates/victory-formats/src/texture_xor.rs from AMD's gfx10SwizzlePattern.h (addrlib, MIT).
+"""Generates crates/baremetal-formats/src/texture_xor.rs from AMD's gfx10SwizzlePattern.h (addrlib, MIT).
 
-Usage: gen_xor_tables.py <gfx10SwizzlePattern.h> > crates/victory-formats/src/texture_xor.rs
+Usage: gen_xor_tables.py <gfx10SwizzlePattern.h> > crates/baremetal-formats/src/texture_xor.rs
 
 The header is part of addrlib (Mesa: src/amd/addrlib/src/gfx10/, or AMD's PAL: imported/addrlib). Only the RB+ tables
 (RDNA2) of the modes the texture layouts use are kept, and the nibble rows they refer to, renumbered.
