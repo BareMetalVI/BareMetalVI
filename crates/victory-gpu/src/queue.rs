@@ -436,7 +436,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 /// The queue's later work waits until the fence reaches `value`.
 ///
 /// shortcut: the fence is not kept alive while the queue waits for it;
-/// Grand Theft Auto VI makes no queue wait for a fence.
+/// The title makes no queue wait for a fence.
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
@@ -666,11 +666,8 @@ fn pick_plane(want: Option<usize>, areas: &[u64]) -> usize {
     best
 }
 
-/// Shows the first resource of one plane in our window (the largest
-/// plane unless `VICTORY_PRESENT_PLANE` picks another).
-///
-/// shortcut: one plane, no scaling or placement, the source expected in
-/// the common state.
+/// Shows each native picture plane in order, with later planes blended over earlier ones,
+/// unless `VICTORY_PRESENT_PLANE` selects a single plane. Windows keeps its own compositor.
 extern "system" fn present(
     this: This,
     planes: u32,
@@ -765,7 +762,7 @@ extern "system" fn present(
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
-    // On the native host: the first resource of the shown plane goes to the app's layer.
+    // The native display path scales the picture and UI planes into the app's layer.
     #[cfg(target_os = "macos")]
     {
         let found = plane_resources(planes, plane_parameters);
@@ -835,7 +832,7 @@ const PAGE: u64 = 64 << 10;
 
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
-/// batches' addresses. Grand Theft Auto VI streams textures into pool pages
+/// batches' addresses. The title streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
 /// one constant page or of unmapped pages). Done at once.
 ///
@@ -928,7 +925,7 @@ const METHODS: [(usize, *const ()); 16] = [
 /// Newer titles' queues have two more methods before Signal, which moved
 /// from 0x70 to 0x80: every slot from 0x70 on is two later (taken here as
 /// starting exactly at 0x70, the methods before it kept in place).
-/// Inferred from Grand Theft Auto VI's calls: Signal 0x80 `(fence,
+/// Inferred from the title's calls: Signal 0x80 `(fence,
 /// value)`, timestamp frequency 0x90 (title+0x24841a6), suspend and resume
 /// 0xb8/0xc0, PresentX 0x100, the frame-token submission 0x118 `(count,
 /// lists, token, flags)` (title+0x24821dd).
@@ -1065,7 +1062,7 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
     }
 
-    /// Grand Theft Auto VI's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
+    /// The title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
     #[test]
     fn console_queues_are_created_as_on_pc() {
         let null = std::ptr::null();

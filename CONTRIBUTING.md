@@ -1,6 +1,6 @@
-# Contributing to Native VIctory for macOS
+# Contributing to Leonida Native
 
-Thanks for helping. The goal: GTA VI running natively on an Apple Silicon Mac, from a copy the player owns. There is work for testers, Rust programmers, graphics people, reverse engineers and compiler people.
+The goal: the title running natively on an Apple Silicon Mac, from a copy the player owns. This repository is private: do not share the code, builds, logs or pictures outside the team.
 
 ## The one rule
 
@@ -8,7 +8,7 @@ Thanks for helping. The goal: GTA VI running natively on an Apple Silicon Mac, f
 
 ## Set up
 
-Follow the [Quick start](README.md#quick-start). The native probe tests build a small Windows program, and the clippy gate checks a Windows target, so also install the cross tools and that target:
+Follow [Get it running](README.md#get-it-running) in the README. The native probe tests build a small Windows program, and the clippy gate checks a Windows target, so also install the cross tools and that target:
 
 ```bash
 brew install llvm lld mingw-w64 && rustup target add --toolchain 1.98.1 x86_64-pc-windows-gnullvm
@@ -24,7 +24,7 @@ rustup run 1.98.1 cargo test --target x86_64-apple-darwin -p victory-hle -p vict
 rustup run 1.98.1 cargo test -p victory-shader -p victory-hle
 ```
 
-The native host tests translate shaders and need Apple's Metal Shader Converter; this wrapper fails fast with the install steps when it is missing, instead of letting the tests panic inside the converter's `dlopen` (#379):
+The native host tests translate shaders and need Apple's Metal Shader Converter; this wrapper fails fast with the install steps when it is missing, instead of letting the tests panic inside the converter's `dlopen`:
 
 ```bash
 tools/macos/test-native.sh -p victory-hle -p victory -p victory-gpu -p xtask
@@ -38,27 +38,21 @@ rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_6
 
 ## Find something to work on
 
-- [docs/ROADMAP.md](docs/ROADMAP.md) lists the open problems, with what is already known about each.
-- Issues labelled `good first issue` are small and self-contained, and `help wanted` marks where help moves things most.
+- The [issues](../../issues) are the task list, ranked `P0` to `P2` and labelled by area. [docs/ROADMAP.md](docs/ROADMAP.md) lists them in order.
+- The [board](https://github.com/users/LakshanSivakumar/projects/1) shows every task by status, priority and owner.
+- Issues labelled `good first issue` are small and self-contained.
 
 ## Claim it before you start
 
-The issue tracker is the task queue. Two people have fixed the same thing on the same day more than once, so every piece of work is booked on an issue first.
+Tasks are the issues of this repository, and each has one assignee.
 
-1. **Check that it is free.** The issue has no assignee and no `claimed` label, and no open pull request mentions it:
+1. **Take one.** Work on the issue you are assigned, or assign an open, unassigned issue to yourself (or comment on it that you want it). No issue for it yet? Open one, with what is wrong and what you plan to do.
+2. **Open a draft pull request early**, from a branch off `dev` and against `dev`, with `Refs #<issue>` in its description, at your first commit.
+3. **Labels show the state:** `in progress` while you work on it, `needs owner` when it waits on the owner.
 
-   ```bash
-   gh pr list --state open --search "<issue number> in:title,body"
-   ```
+Then the loop is: develop, test, push, take the next issue.
 
-2. **No issue for it yet?** Open one, with what is wrong and what you plan to do.
-3. **Claim it.** Comment `/claim` on the issue. That assigns it to you and adds the `claimed` label. If someone else holds it, you are told so; pick another, or ask them in the thread.
-4. **Open a draft pull request early**, with `Refs #<issue>` in its description, as soon as you have a first commit. The draft is what tells everyone the work is real.
-5. **Claims expire.** With no pull request that mentions the issue after 24 hours, or no activity on that pull request for 72 hours, the claim is removed and the issue is free again. Comment `/release` to give one up sooner.
-
-Then the loop is: develop, test, push, pick the next task, check that it is free, claim it, start.
-
-One issue is one task. If an issue covers several pieces of work (a tracking issue), say in your `/claim` comment which piece you are taking, or open a smaller issue for it and claim that.
+One issue is one task. If an issue covers several pieces of work (a tracking issue), say which piece you are taking, or open a smaller issue for it.
 
 ## How the code is laid out
 
@@ -86,6 +80,8 @@ Every diagnostic is an environment variable, documented in [docs/native-host.md]
 
 ## Pull requests
 
+- Branch from `dev` in this repository (name the branch `<your login>/<short-slug>`) and open the pull request against `dev`. No forks are needed: collaborators can push branches here.
+- Never push to `dev` or `main` directly, and never push to someone else's branch.
 - Keep each pull request to one change, with a test where it is testable without the game.
 - Run the tests and the clippy gate above.
 - Gate new diagnostics behind a `VICTORY_*` variable and document them in docs/native-host.md.

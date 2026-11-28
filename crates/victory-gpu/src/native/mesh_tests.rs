@@ -73,6 +73,24 @@ fn a_mesh_style_vertex_program_makes_a_mesh_pipeline() {
     assert_eq!(pso.mesh_threads(), Some([128, 1, 1]));
 }
 
+#[test]
+fn an_over_limit_mesh_keeps_its_dispatch_refusal_reason() {
+    use crate::native::title::MeshRefusal;
+    let mut ms = translate(HwStage::Vs, TRIANGLE);
+    // Raise the declared maximum in our synthetic shader so no conversion is attempted.
+    let offset = {
+        let c = victory_shader::Container::parse(&ms.dxil).unwrap();
+        c.part(victory_shader::FourCC::PSV0).unwrap().data.as_ptr() as usize - ms.dxil.as_ptr() as usize
+    };
+    ms.dxil[offset + 16..offset + 18].copy_from_slice(&4096u16.to_le_bytes());
+    assert!(shaders::metal_mesh_bytes(&ms.dxil).unwrap() > victory_shader::emit::METAL_MESH_OUTPUT_BYTES);
+    let Some(mut t) = title() else { return };
+    let guessed = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    for state in [Graphics::default(), guessed] {
+        assert!(matches!(t.render_pipe(&ms, None, &state, "large mesh"), Pipe::MeshRefused(MeshRefusal::OverLimit)));
+    }
+}
+
 /// An 8x8 RGBA8 target cleared to black, `pso` and `binding` set on a list.
 fn list_into(
     t: &Title<Metal>,
@@ -452,6 +470,48 @@ fn halves_of_many_parameters_stay_within_the_mesh_size() {
     };
 }
 
+/// Halves a pixel program reads that the mesh program's guess left out for room (those of the
+/// last of ten parameters) link once the mesh program exports what the pixel program reads
+/// (`Options::pixel_reads`, as the guessed pipeline asks): before, the converter refused the
+/// pair, the fragment inputs mismatching the mesh outputs.
+#[test]
+fn halves_left_out_for_room_are_exported_for_the_pixel_program_that_reads_them() {
+    let mut words = TRIANGLE.to_vec();
+    let at = words.iter().position(|&w| w == 0xF800_08CF).unwrap(); // before exp pos0
+    words.splice(at..at, [0x7E10_02FF, 0x3C00_3800]); // v_mov_b32 v8, 0x3c003800 (0.5 low, 1.0 high)
+    let at = at + 2;
+    // exp param<n> v8, v8, v8, v8
+    words.splice(at..at, (0..10u32).flat_map(|n| [0xF800_020F | n << 4, 0x0808_0808]));
+    let ps_words = [
+        0xD742_0002, 0x0202_0009, // v_interp_p1ll_f16 v2, v0, attr9.x
+        0xD75A_0003, 0x040A_0209, // v_interp_p2_f16 v3, v1, attr9.x, v2
+        0x7E06_1703, // v_cvt_f32_f16 v3, v3
+        0xF800_180F, 0x0303_0303, // exp mrt0 v3, v3, v3, v3 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let ps = translate(HwStage::Ps, &ps_words);
+    let mut meta = [0; 0x10];
+    meta[12] = 0x40;
+    let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let c = victory_shader::emit::graphics::container(HwStage::Vs, &bytes, &meta).unwrap();
+    let ms = shaders::translate(&c).unwrap();
+    let halves = crate::native::state::halves(&ps.dxil, victory_shader::FourCC::ISG1);
+    assert_eq!(halves, 1 << 18); // HALF18: the low half of param 9
+    assert_eq!(halves & crate::native::state::halves(&ms.dxil, victory_shader::FourCC::OSG1), 0, "the guess has room for them now");
+    let Some(mut t) = title() else { return };
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    assert!(matches!(t.render_pipe(&ms, Some(&ps), &state, "guess"), Pipe::MeshRefused(crate::native::title::MeshRefusal::ConversionFailed)), "the guess alone links");
+    let reads = (crate::native::state::texcoords(&ps.dxil, victory_shader::FourCC::ISG1), halves);
+    let ms = shaders::translate_extra(&c, false, 0, [0; 32], Some(reads)).unwrap();
+    let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "mesh") else {
+        panic!("{:?}", t.shaders.refused);
+    };
+    let (color, mut list) = list_into(&t, &pso, binding);
+    list.dispatch_mesh(1, 1, 1).unwrap();
+    super::run(&t.host, &[&list]);
+    assert!(pixels(&t, &color).iter().all(|p| *p == [128; 4]), "{:?}", pixels(&t, &color));
+}
+
 /// A parameter only a packing instruction makes (`v_cvt_pkrtz_f16_f32`: 0.5 low, 1.0 high) is
 /// exported as its halves alone, and the pixel program's f16 interpolations of both halves of
 /// x read them.
@@ -801,9 +861,10 @@ fn a_pixel_program_writes_exact_bits_to_an_r32uint_target() {
     let ms = translate(HwStage::Vs, TRIANGLE);
     let Some(mut t) = title() else { return };
     let state = Graphics::guess_base().for_draw(formats.to_vec(), None, vec![], &[], false);
-    // Translated as today (float outputs), Metal refuses it.
+    // Float outputs mismatch the integer attachment: a mesh conversion refusal.
     let float = shaders::translate(&c).unwrap();
-    assert!(matches!(t.render_pipe(&ms, Some(&float), &state, "float"), Pipe::Refused));
+    assert!(matches!(t.render_pipe(&ms, Some(&float), &state, "float"),
+        Pipe::MeshRefused(crate::native::title::MeshRefusal::ConversionFailed)));
     assert!(t.shaders.refused.iter().any(|(why, _)| why.contains("color attachment")), "{:?}", t.shaders.refused);
     let ps = shaders::translate_targets(&c, integer).unwrap();
     let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "integer") else {
@@ -882,6 +943,99 @@ fn a_pixel_program_reads_its_fixed_point_position_where_the_register_image_says(
 fn a_pixel_program_reads_a_zero_line_stipple_coordinate_on_a_triangle() {
     let Some(words) = exported_input(0x80, 0) else { return };
     assert_eq!(words, vec![0; 64]);
+}
+
+/// Over a perspective triangle whose corners have `w = 1, 2, 4` at NDC `(-1, -1)`, `(3, -1)`,
+/// `(-1, 3)`, pull-model barycentrics (`SPI_PS_INPUT_ENA` bit 3) read `<I / W, J / W, 1 / W>` even
+/// when `SV_Position` was not otherwise enabled, and `POS_W_FLOAT` (bit 11) supplies `1 / W` so a
+/// console pixel shader's `v_rcp_f32` recovers `W` (#557).
+#[test]
+fn pull_model_barycentrics_and_pixel_pos_w_match_perspective_weights() {
+    let mut ms_words = TRIANGLE.to_vec();
+    let at = ms_words.iter().position(|&w| w == 0xF800_08CF).unwrap();
+    ms_words.splice(
+        at..at,
+        [
+            0x7E10_02F4, // v_mov_b32 v8, 2.0
+            0x7E12_02F6, // v_mov_b32 v9, 4.0
+            0x7D84_0281, // v_cmp_eq_u32 vcc, 1, v1
+            0x020C_1106, // v_cndmask_b32 v6, v6, v8, vcc
+            0x7D84_0282, // v_cmp_eq_u32 vcc, 2, v1
+            0x020C_1306, // v_cndmask_b32 v6, v6, v9, vcc
+            0x1004_0506, // v_mul_f32 v2, v6, v2
+            0x1006_0706, // v_mul_f32 v3, v6, v3
+        ],
+    );
+    let ms = translate(HwStage::Vs, &ms_words);
+    let Some(mut t) = title() else { return };
+
+    let mut meta = [0; 0x10];
+    meta[12] = 0x40;
+    for (ena, code) in [
+        (
+            1u32 << 3,
+            vec![
+                0x7E06_5502u32, // v_rcp_f32 v3, v2 (recover W from pull-model 1/W)
+                0xF800_180F,
+                0x0302_0100, // exp mrt0 v0, v1, v2, v3 done vm
+                0xBF81_0000,
+            ],
+        ),
+        (
+            (1u32 << 3) | (1u32 << 11),
+            vec![
+                0x7E06_5503u32, // v_rcp_f32 v3, v3 (recover W from POS_W_FLOAT)
+                0xF800_180F,
+                0x0302_0100, // exp mrt0 v0, v1, v2, v3 done vm
+                0xBF81_0000,
+            ],
+        ),
+    ] {
+        let bytes: Vec<_> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let c = victory_shader::emit::graphics::container_with_inputs(
+            HwStage::Ps,
+            &bytes,
+            &meta,
+            Some(ena),
+            None,
+        )
+        .unwrap();
+        let ps = shaders::translate(&c).unwrap();
+        let state =
+            Graphics::guess_base().for_draw(vec![Format::Rgba32Float], None, vec![], &[], false);
+        let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "pull model") else {
+            panic!("ena={ena:#x}: {:?}", t.shaders);
+        };
+        let mut desc = TextureDesc::d2(Format::Rgba32Float, 8, 8);
+        desc.render_target = true;
+        let out = t.host.texture(&desc).unwrap();
+        let mut list = NativeList::default();
+        list.set_render_targets(std::slice::from_ref(&out), None);
+        list.clear_render_target(&out, [0.0; 4]);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(binding);
+        list.dispatch_mesh(1, 1, 1).unwrap();
+        super::run(&t.host, &[&list]);
+        let mut raw = [0u8; 8 * 8 * 16];
+        t.host.backend.read_texture(&out, 0, 0, &mut raw, 8 * 16, 0);
+        for (n, texel) in raw.chunks_exact(16).enumerate() {
+            let got: [f32; 4] = std::array::from_fn(|k| {
+                f32::from_le_bytes(texel[k * 4..k * 4 + 4].try_into().unwrap())
+            });
+            let (px, py) = ((n % 8) as f32 + 0.5, (n / 8) as f32 + 0.5);
+            let (x, y) = (px / 4.0 - 1.0, 1.0 - py / 4.0);
+            let (l1, l2) = ((x + 1.0) / 4.0, (y + 1.0) / 4.0);
+            let l0 = 1.0 - l1 - l2;
+            let rcp_w = l0 + l1 / 2.0 + l2 / 4.0;
+            let want = [l1 / 2.0, l2 / 4.0, rcp_w, 1.0 / rcp_w];
+            for k in 0..4 {
+                assert!(
+                    (got[k] - want[k]).abs() <= 1e-3,
+                    "ena={ena:#x} texel {n} ch {k}: got {got:?}, want {want:?}"
+                );
+            }
+        }
+    }
 }
 
 /// A pixel program that packs its colour as the title's do. It interpolates param0 with the
@@ -964,4 +1118,330 @@ fn barycentrics_read_as_data_weigh_the_second_and_third_corners() {
         }
         assert_eq!(&p[2..], &[0, 255], "texel {n}");
     }
+}
+
+/// Mesh programs over Metal's mesh output limit (32,768 bytes of outputs a thread group), linked
+/// to their pixel programs and made to fit (`victory_shader::emit::translate_fitted`): what
+/// they draw is compared, bit for bit, with the same programs declared small enough to fit as
+/// they are. Our own programs (`victory_shader::native::synthetic`): 56 triangles that overlap
+/// nowhere, whose pixel program weighs every channel of every parameter differently.
+mod over_limit {
+    use super::*;
+    use crate::native::title::MeshRefusal;
+    use victory_shader::emit::{Fitted, HostShader, METAL_MESH_OUTPUT_BYTES, metal_mesh_bytes};
+    use victory_shader::native::synthetic;
+
+    const SIDE: usize = 16;
+
+    /// One group of mesh program `passes` (drawn one after the other when there are several)
+    /// with pixel program `ps`, into a 16 x 16 float target cleared to zero: the target's bytes
+    /// and the pipeline's passes.
+    fn drawn(t: &mut Title<Metal>, passes: &[&HostShader], ps: &HostShader) -> Result<(Vec<u8>, usize), Pipe<Metal>> {
+        let state = Graphics::guess_base().for_draw(vec![Format::Rgba32Float], None, vec![], &[], false);
+        let (pso, binding) = match t.render_pipe_passes(passes[0], &passes[1..], Some(ps), &state, "mesh over the limit") {
+            Pipe::Render(pso, binding) => (pso, binding),
+            other => return Err(other),
+        };
+        let mut desc = TextureDesc::d2(Format::Rgba32Float, SIDE, SIDE);
+        desc.render_target = true;
+        let color = t.host.texture(&desc).unwrap();
+        let mut list = NativeList::default();
+        list.set_render_targets(std::slice::from_ref(&color), None);
+        list.clear_render_target(&color, [0.0; 4]);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(binding);
+        list.dispatch_mesh(1, 1, 1).unwrap();
+        super::super::run(&t.host, &[&list]);
+        let mut bytes = vec![0; SIDE * SIDE * 16];
+        t.host.backend.read_texture(&color, 0, 0, &mut bytes, SIDE * 16, 0);
+        Ok((bytes, pso.mesh_passes()))
+    }
+
+    /// The grid pair of `rows` parameter rows declared with `max_vertices` vertices, linked (and
+    /// fitted, if `fit`) as the host links a pipeline's mesh and pixel programs.
+    fn linked(rows: u8, split: bool, max_vertices: u16, fit: bool) -> crate::pipeline::Linked {
+        let (ms, ps) = synthetic::grid_pair(rows, split, max_vertices);
+        crate::pipeline::link(&ms, Some(&ps), fit).unwrap()
+    }
+
+    fn picture(t: &mut Title<Metal>, l: &crate::pipeline::Linked) -> (Vec<u8>, usize) {
+        let passes: Vec<&HostShader> = l.passes.iter().map(|p| &**p).collect();
+        match drawn(t, &passes, l.pixel.as_deref().unwrap()) {
+            Ok(made) => made,
+            Err(_) => panic!("{:?}", t.shaders),
+        }
+    }
+
+    /// The pixels a picture's triangles cover (the target was cleared to zero, and every
+    /// triangle writes something else), and that the picture is a picture: finite values that
+    /// differ from pixel to pixel.
+    fn covered(bytes: &[u8]) -> Vec<bool> {
+        let pixels: Vec<[f32; 4]> = bytes
+            .chunks_exact(16)
+            .map(|p| std::array::from_fn(|c| f32::from_le_bytes(p[4 * c..4 * c + 4].try_into().unwrap())))
+            .collect();
+        assert!(pixels.iter().flatten().all(|v| v.is_finite()));
+        pixels.iter().map(|p| *p != [0.0; 4]).collect()
+    }
+
+    /// The reference: the program declared with the 64 vertices it stores fits as linked, and
+    /// draws its grid (four of the seven columns of cells, all seven rows).
+    fn reference(t: &mut Title<Metal>, rows: u8, split: bool) -> Vec<u8> {
+        let l = linked(rows, split, 64, true);
+        assert_eq!(l.fit, Fitted::AsLinked);
+        let (bytes, passes) = picture(t, &l);
+        assert_eq!(passes, 1);
+        let covered = covered(&bytes);
+        let count = covered.iter().filter(|c| **c).count();
+        assert!((120..=160).contains(&count), "the grid covers 4/7 of the target: {count} of 256 pixels");
+        let distinct: std::collections::HashSet<&[u8]> = bytes.chunks_exact(16).collect();
+        assert!(distinct.len() > count / 2, "interpolated values differ: {} distinct", distinct.len());
+        bytes
+    }
+
+    /// Outputs that are over the limit only through the padding of their declared order (eleven
+    /// rows of a float3 and a float: 280 bytes a vertex, 35,840 a group) are declared in the
+    /// tightest order (192 bytes, 24,576) and draw what the in-limit program draws.
+    #[test]
+    fn reordered_outputs_draw_what_the_declared_order_draws() {
+        let Some(mut t) = title() else { return };
+        let expected = reference(&mut t, 11, true);
+        let l = linked(11, true, 128, true);
+        assert_eq!(l.fit, Fitted::Reordered { from: 35_840, bytes: 24_576 });
+        let (bytes, passes) = picture(&mut t, &l);
+        assert_eq!(passes, 1);
+        assert!(bytes == expected, "the reordered program draws another picture");
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    }
+
+    /// Outputs over the limit in any order are drawn in four passes of fewer vertices: sixteen
+    /// float4 rows (272 bytes a vertex), and sixteen rows of a float3 and a float (400 bytes as
+    /// declared, 272 reordered). The four passes together draw what the in-limit program draws;
+    /// each pass alone draws a part of it, no two of them the same pixel.
+    #[test]
+    fn a_program_split_in_passes_draws_what_the_whole_program_draws() {
+        let Some(mut t) = title() else { return };
+        for split in [false, true] {
+            let expected = reference(&mut t, 16, split);
+            let l = linked(16, split, 128, true);
+            assert!(matches!(l.fit, Fitted::Split { excluded: 8, bytes: 32_640, .. }), "{:?}", l.fit);
+            assert_eq!(l.passes.len(), 4);
+            for pass in &l.passes {
+                assert!(metal_mesh_bytes(&pass.dxil).unwrap() <= METAL_MESH_OUTPUT_BYTES);
+            }
+            let (bytes, passes) = picture(&mut t, &l);
+            assert_eq!(passes, 4);
+            assert!(bytes == expected, "split {split}: the passes together draw another picture");
+            assert_eq!(t.shaders.mesh_split, 1 + u64::from(split));
+
+            // Each pass by itself, as a pipeline of one pass.
+            let whole = covered(&expected);
+            let mut seen = vec![false; whole.len()];
+            for (n, pass) in l.passes.iter().enumerate() {
+                let (part, _) = drawn(&mut t, &[&**pass], l.pixel.as_deref().unwrap()).ok().unwrap();
+                let part_covered = covered(&part);
+                assert!(part_covered.iter().any(|c| *c), "pass {n} draws nothing");
+                for (i, _) in part_covered.iter().enumerate().filter(|c| *c.1) {
+                    assert!(whole[i] && !seen[i], "pass {n} draws pixel {i} that is not its own");
+                    assert!(part[16 * i..16 * i + 16] == expected[16 * i..16 * i + 16], "pass {n}, pixel {i}");
+                    seen[i] = true;
+                }
+            }
+            assert!(seen == whole, "the passes leave pixels out");
+        }
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    }
+
+    /// With the fitting off (`VICTORY_MESH_FIT=0`) such a program is left as linked and refused
+    /// with its size, as before; so is a program whose outputs are too large even for passes.
+    #[test]
+    fn a_program_that_is_not_fitted_is_refused_with_its_size() {
+        let Some(mut t) = title() else { return };
+        let state = Graphics::guess_base().for_draw(vec![Format::Rgba32Float], None, vec![], &[], false);
+        for (rows, fit, bytes) in [(16, false, 128 * 272), (22, true, 128 * 368)] {
+            let l = linked(rows, false, 128, fit);
+            assert_eq!(l.passes.len(), 1);
+            assert_eq!(metal_mesh_bytes(&l.passes[0].dxil), Some(bytes));
+            assert_eq!(l.fit, if fit { Fitted::TooLarge { from: bytes, bytes } } else { Fitted::AsLinked });
+            let pipe = t.render_pipe(&l.passes[0], l.pixel.as_deref(), &state, &format!("mesh of {rows} rows"));
+            assert!(matches!(pipe, Pipe::MeshRefused(MeshRefusal::OverLimit)));
+            assert!(
+                t.shaders.refused.iter().any(|(why, _)| why.contains(&format!("mesh of {rows} rows: mesh outputs {bytes} bytes exceed"))),
+                "{:?}",
+                t.shaders.refused
+            );
+        }
+    }
+
+    /// A mesh program's linked translation is kept per pixel partner: what it keeps of its
+    /// outputs, their order and its passes depend on what the pixel program reads. One partner
+    /// here reads all sixteen rows (the mesh program is split), one reads four (it fits).
+    #[test]
+    fn a_linked_translation_is_kept_by_the_mesh_and_the_pixel_program() {
+        use crate::pipeline::{link, link_key};
+        let (ms, all) = synthetic::grid_pair(16, false, 128);
+        let few = synthetic::pixel(&synthetic::weighted_pixel_code(4), 4, &synthetic::row_elements(4, false, false));
+        let keys = [link_key(&ms, Some(&all)), link_key(&ms, Some(&few)), link_key(&ms, None)];
+        assert!(keys[0] != keys[1] && keys[0] != keys[2] && keys[1] != keys[2]);
+        assert_eq!(link_key(&ms, Some(&all)), keys[0]);
+        let (with_all, with_few) = (link(&ms, Some(&all), true).unwrap(), link(&ms, Some(&few), true).unwrap());
+        assert_eq!((with_all.passes.len(), with_few.passes.len()), (4, 1));
+        assert_eq!(with_few.fit, Fitted::AsLinked);
+        assert_ne!(with_all.passes[0].dxil, with_few.passes[0].dxil);
+        // The four-row partner's picture is drawn by the unsplit program.
+        let Some(mut t) = title() else { return };
+        let (_, passes) = picture(&mut t, &with_few);
+        assert_eq!(passes, 1);
+    }
+
+    /// A pipeline of passes is one pipeline of the host's library, kept by all its passes: the
+    /// first pass alone is another pipeline.
+    #[test]
+    fn a_pipeline_of_passes_is_kept_by_all_its_passes() {
+        let Some(mut t) = title() else { return };
+        let l = linked(16, false, 128, true);
+        let passes: Vec<&HostShader> = l.passes.iter().map(|p| &**p).collect();
+        let ps = l.pixel.as_deref().unwrap();
+        let state = Graphics::guess_base().for_draw(vec![Format::Rgba32Float], None, vec![], &[], false);
+        let mut made = |t: &mut Title<Metal>, passes: &[&HostShader]| match t.render_pipe_passes(passes[0], &passes[1..], Some(ps), &state, "passes") {
+            Pipe::Render(pso, _) => pso.mesh_passes(),
+            _ => panic!("{:?}", t.shaders),
+        };
+        assert_eq!(made(&mut t, &passes), 4);
+        assert_eq!((t.shaders.pipelines, t.shaders.cached), (1, 0));
+        assert_eq!(made(&mut t, &passes), 4);
+        assert_eq!((t.shaders.pipelines, t.shaders.cached), (1, 1));
+        assert_eq!(made(&mut t, &passes[..1]), 1);
+        assert_eq!((t.shaders.pipelines, t.shaders.cached), (2, 1));
+    }
+}
+
+/// The title's meshlet structure (vertex `8bb97616`, a character's suit): 128 lanes in two
+/// console waves. Lane 0 of each wave alone (EXEC = 1) shifts the group input into the meshlet
+/// index (wave 0, stored in LDS) or reads it back after a barrier (wave 1), and every lane takes it
+/// with `v_readfirstlane`; wave 0 then stores the counts and requests the allocation (wave 1's
+/// reads of them are left out: see docs/native-host.md). A 9x9 grid of vertices (81) and 128
+/// primitives, two per 2x2-pixel cell; each of two groups draws in its half of a 32x16 target,
+/// placed by its meshlet index. The count is 100 (a partial last meshlet) and every primitive `i`
+/// with `i % 7 == 3` is culled (bit 31): 172 pixels per group, as with a constant index.
+/// Lanes 32-63 and 96-127 are the upper host waves (32 lanes): their first lane is outside
+/// EXEC, so they read the unshifted input as the index and drew off the target (256 pixels).
+#[test]
+fn a_two_wave_meshlet_draws_each_primitive_below_its_count_not_culled() {
+    const MESHLET: &[u32] = &[
+        0xBEFE_0481, // s_mov_b64 exec, 1
+        0xBE88_047E, // s_mov_b64 s[8:9], exec
+        0x870A_FF03, 0x0F00_0000, // s_and_b32 s10, s3, 0xf000000
+        0xBF85_0007, // s_cbranch_scc1 HW1
+        0x2C0A_0A87, // v_lshrrev_b32_e32 v5, 7, v5
+        0x7E00_0280, // v_mov_b32_e32 v0, 0
+        0xD834_0008, 0x0000_0500, // ds_write_b32 v0, v5 offset:8
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0xBF82_0004, // s_branch HJOIN
+        0xBF8A_0000, // s_barrier
+        0x7E00_0280, // v_mov_b32_e32 v0, 0
+        0xD8D8_0008, 0x0500_0000, // ds_read_b32 v5, v0 offset:8
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xB027_0064, // s_movk_i32 s39, 0x64
+        0xB026_0051, // s_movk_i32 s38, 0x51
+        0x9396_FF03, 0x0004_0018, // s_bfe_u32 s22, s3, 0x40018
+        0x8F1C_8616, // s_lshl_b32 s28, s22, 6
+        0xD765_0000, 0x0200_38C1, // v_mbcnt_lo_u32_b32 v0, -1, s28
+        0xD766_0000, 0x0202_00C1, // v_mbcnt_hi_u32_b32 v0, -1, v0
+        0x7E10_0D00, // v_cvt_f32_u32_e32 v8, v0
+        0x0610_10F0, // v_add_f32_e32 v8, 0.5, v8
+        0x1010_10FF, 0x3DE3_8E39, // v_mul_f32_e32 v8, 0x3de38e39, v8
+        0x7E10_4908, // v_floor_f32_e32 v8, v8
+        0x7E12_0F08, // v_cvt_u32_f32_e32 v9, v8
+        0x1614_1289, // v_mul_u32_u24_e32 v10, 9, v9
+        0x4C14_1500, // v_sub_nc_u32_e32 v10, v0, v10
+        0x7E16_0D0A, // v_cvt_f32_u32_e32 v11, v10
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E24_0505, // v_readfirstlane_b32 s18, v5
+        0x7E3E_0C12, // v_cvt_f32_u32_e32 v31, s18
+        0xD54B_0002, 0x047D_FF0B, 0x3E00_0000, // v_fma_f32 v2, v11, 0x3e000000, v31
+        0x0604_04F3, // v_add_f32_e32 v2, -1.0, v2
+        0xD54B_0003, 0x03CD_FF08, 0x3E80_0000, // v_fma_f32 v3, v8, 0x3e800000, -1.0
+        0x7E08_0280, // v_mov_b32_e32 v4, 0
+        0x7E0C_02F2, // v_mov_b32_e32 v6, 1.0
+        0x2C18_0081, // v_lshrrev_b32_e32 v12, 1, v0
+        0x361A_1887, // v_and_b32_e32 v13, 7, v12
+        0x2C1C_1883, // v_lshrrev_b32_e32 v14, 3, v12
+        0xD543_000F, 0x0435_130E, // v_mad_u32_u24 v15, v14, 9, v13
+        0x4A20_1E81, // v_add_nc_u32_e32 v16, 1, v15
+        0x4A22_1E89, // v_add_nc_u32_e32 v17, 9, v15
+        0x4A24_1E8A, // v_add_nc_u32_e32 v18, 10, v15
+        0x3626_0081, // v_and_b32_e32 v19, 1, v0
+        0x7D84_2680, // v_cmp_eq_u32_e32 vcc, 0, v19
+        0x0228_1F10, // v_cndmask_b32_e32 v20, v16, v15, vcc
+        0x022A_2112, // v_cndmask_b32_e32 v21, v18, v16, vcc
+        0x342A_2A8A, // v_lshlrev_b32_e32 v21, 10, v21
+        0x342C_2294, // v_lshlrev_b32_e32 v22, 20, v17
+        0xD772_0007, 0x045A_2B14, // v_or3_b32 v7, v20, v21, v22
+        0x7E2E_0D00, // v_cvt_f32_u32_e32 v23, v0
+        0x062E_2EF0, // v_add_f32_e32 v23, 0.5, v23
+        0x102E_2EFF, 0x3E12_4925, // v_mul_f32_e32 v23, 0x3e124925, v23
+        0x7E2E_4917, // v_floor_f32_e32 v23, v23
+        0x7E2E_0F17, // v_cvt_u32_f32_e32 v23, v23
+        0x1630_2E87, // v_mul_u32_u24_e32 v24, 7, v23
+        0x4C30_3100, // v_sub_nc_u32_e32 v24, v0, v24
+        0x7D84_3083, // v_cmp_eq_u32_e32 vcc, 3, v24
+        0xD501_0007, 0x01A9_FF07, 0x8000_0000, // v_cndmask_b32_e64 v7, v7, 0x80000000, vcc
+        0xBF06_8016, // s_cmp_eq_u32 s22, 0
+        0xBF84_0012, // s_cbranch_scc0 BB_W1
+        0xB027_0064, // s_movk_i32 s39, 0x64
+        0xB026_0051, // s_movk_i32 s38, 0x51
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        0xBF88_0007, // s_cbranch_execz BB_W0X
+        0x7E38_0227, // v_mov_b32_e32 v28, s39
+        0x7E3A_0280, // v_mov_b32_e32 v29, 0
+        0x7E3C_0226, // v_mov_b32_e32 v30, s38
+        0xD834_0000, 0x0000_1C1D, // ds_write_b32 v29, v28
+        0xD834_0004, 0x0000_1E1D, // ds_write_b32 v29, v30 offset:4
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x8F08_8C27, // s_lshl_b32 s8, s39, 12
+        0x887C_2608, // s_or_b32 m0, s8, s38
+        0xBF90_0009, // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+        0xBF82_000A, // s_branch BB_EXP
+        0xBF8A_0000, // s_barrier
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        0xBF88_0006, // s_cbranch_execz BB_W1X
+        0x7E38_0280, // v_mov_b32_e32 v28, 0
+        0xD8D8_0000, 0x1D00_001C, // ds_read_b32 v29, v28
+        0xD8D8_0004, 0x1C00_001C, // ds_read_b32 v28, v28 offset:4
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x7D28_0026, // v_cmpx_gt_i32_e32 s38, v0
+        0xF800_08CF, 0x0604_0302, // exp pos0, v2, v3, v4, v6 done
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x7D28_0027, // v_cmpx_gt_i32_e32 s39, v0
+        0xF800_0941, 0x0000_0007, // exp prim, v7, off, off, off done
+        0xBF81_0000, // s_endpgm
+    ];
+    let (ms, ps) = (translate(HwStage::Vs, MESHLET), translate(HwStage::Ps, RED));
+    let Some(mut t) = title() else { return };
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "meshlet") else {
+        panic!("{:?}", t.shaders);
+    };
+    for _ in 0..8 {
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 32, 16);
+        desc.render_target = true;
+        let color = t.host.texture(&desc).unwrap();
+        let mut list = NativeList::default();
+        list.set_render_targets(std::slice::from_ref(&color), None);
+        list.clear_render_target(&color, [0.0; 4]);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(binding.clone());
+        list.dispatch_mesh(2, 1, 1).unwrap();
+        super::run(&t.host, &[&list]);
+        let mut p = [0; 32 * 16 * 4];
+        t.host.backend.read_texture(&color, 0, 0, &mut p, 32 * 4, 0);
+        let lit = p.chunks(4).filter(|c| c[0] != 0).count();
+        assert_eq!(lit, 344);
+    }
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }

@@ -204,7 +204,8 @@ fn translate_root_view(words: &[u32], kind: ResourceType) -> HostShader {
     try_translate_native(&native, shaders::options()).expect("emit")
 }
 
-fn try_translate_native(
+/// [`try_translate_wave`] of a program built by the caller (its own root layout and resources).
+pub(super) fn try_translate_native(
     native: &NativeProgram,
     options: victory_shader::emit::Options,
 ) -> Result<HostShader, victory_shader::ShaderError> {
@@ -570,7 +571,7 @@ fn compares_with_16bit_dpp_vcmpx_and_class_run_on_the_gpu() {
 }
 
 #[test]
-fn guessed_fragment_buffer_reads_the_pool_and_checks_record_bounds() {
+fn a_fragment_buffer_reads_the_pool_and_checks_record_bounds_in_guessed_and_described_pipelines() {
     let vertex = SCREEN_TRIANGLE;
     let pixel = [
         0x8004_9000, // s_add_u32 s4, s0, 16
@@ -617,24 +618,43 @@ fn guessed_fragment_buffer_reads_the_pool_and_checks_record_bounds() {
     f.put(36, &[0.5f32]); // base + 1 * stride + 4
     f.put(48, &[1.0f32]); // backing memory at the address of both out-of-bounds reads
 
-    let state = Graphics::guess_base()
+    let guessed = Graphics::guess_base()
         .for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
-    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "computed fragment") else {
-        panic!("{:?}", t.shaders);
-    };
-    let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
-    desc.render_target = true;
-    let color = t.host.texture(&desc).unwrap();
-    let mut list = NativeList::default();
-    list.set_render_targets(std::slice::from_ref(&color), None);
-    list.set_graphics_pipeline(&pso, Topology::Triangles);
-    list.set_graphics_binding(binding);
-    list.set_graphics_root_constants(0, &[VA_B as u32]);
-    list.draw_instanced(3, 1, 0, 0).unwrap();
-    super::run(&t.host, &[&list]);
-    let mut pixels = [0; 8 * 8 * 4];
-    t.host.backend.read_texture(&color, 0, 0, &mut pixels, 8 * 4, 0);
-    assert_eq!(&pixels[(4 * 8 + 4) * 4..][..4], [128, 0, 0, 255]);
+    // The same shaders in a pipeline the title describes (a stream naming one R8G8B8A8_UNORM
+    // target): it gets the page table too (was refused, "reads title memory through the page
+    // table in a graphics pipeline").
+    let mut rts = 15u32.to_le_bytes().to_vec();
+    for f in [28u32, 0, 0, 0, 0, 0, 0, 0, 1] {
+        rts.extend(f.to_le_bytes());
+    }
+    rts.extend([0; 4]);
+    // No culling (D3D12_RASTERIZER_DESC: solid fill, cull none, depth clip on).
+    let raster: Vec<u8> = [10u32, 3, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut described = Graphics::default();
+    // SAFETY: whole render-target-formats and rasterizer subobjects.
+    unsafe {
+        described.read(15, rts.as_ptr());
+        described.read(10, raster.as_ptr());
+    }
+    assert!(!described.is_guessed());
+    for state in [guessed, described] {
+        let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "computed fragment") else {
+            panic!("{:?}", t.shaders);
+        };
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.render_target = true;
+        let color = t.host.texture(&desc).unwrap();
+        let mut list = NativeList::default();
+        list.set_render_targets(std::slice::from_ref(&color), None);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(binding);
+        list.set_graphics_root_constants(0, &[VA_B as u32]);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        super::run(&t.host, &[&list]);
+        let mut pixels = [0; 8 * 8 * 4];
+        t.host.backend.read_texture(&color, 0, 0, &mut pixels, 8 * 4, 0);
+        assert_eq!(&pixels[(4 * 8 + 4) * 4..][..4], [128, 0, 0, 255], "guessed: {}", state.is_guessed());
+    }
 }
 
 /// A guessed vertex shader of the triangle over the whole target.
@@ -779,7 +799,7 @@ fn guessed_vertex_buffer_reads_the_pool() {
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
 
-/// A vertex shader fetching its positions through a root SRV (Grand Theft Auto VI's vertex fetch)
+/// A vertex shader fetching its positions through a root SRV (the title's vertex fetch)
 /// reads them at the title's addresses across two title pages that are not next to each other in
 /// the pool: the first vertex at the end of one 64 KiB page, the others at the start of the next,
 /// which the title mapped elsewhere in the pool (pages mapped in descending pool order). A view of
@@ -1124,7 +1144,7 @@ fn the_table_follows_remaps_and_a_title_heap_serves_as_well() {
 /// table changes meanwhile: a dispatch waits for a fence while the title moves a view twelve times,
 /// with a dispatch (and so a new table) each time. The host freed a table eight rebuilds after it
 /// was replaced, so the waiting dispatch read freed memory, or a later table's words in it, and
-/// wrote wherever those sent it (Grand Theft Auto VI's first world frame: its BVH builder's empty
+/// wrote wherever those sent it (the title's first world frame: its BVH builder's empty
 /// nodes over streamed resources, with a compute queue held for seconds).
 #[test]
 fn a_page_table_lasts_until_the_gpu_ran_the_work_submitted_with_it() {
@@ -1156,6 +1176,107 @@ fn a_page_table_lasts_until_the_gpu_ran_the_work_submitted_with_it() {
     t.host.backend.signal(&gate, 1);
     assert!(t.host.backend.wait(&done, 1, 10_000), "GPU did not finish");
     check_computed(&f, 0x2_0000, 0x6_0000);
+}
+
+/// A described pipeline (a stream's: not a guessed one, not a mesh one) whose vertex and pixel
+/// programs of `victory_shader::native::synthetic::memory_pair`, translated as the host
+/// translates, both read title memory through the page table, and its picture when the address in
+/// both stages' root constants is `VA_A`.
+fn described_memory_pipe(t: &mut Title<Metal>) -> (std::rc::Rc<<Metal as victory_backend::resources::GraphicsBackend>::RenderPipeline>, Option<std::rc::Rc<crate::native::list::Binding>>) {
+    let (vertex, pixel) = victory_shader::native::synthetic::memory_pair();
+    let (vs, ps) = (shaders::translate(&vertex).unwrap(), shaders::translate(&pixel).unwrap());
+    assert!(vs.memory && ps.memory && !vs.memory_writes && !ps.memory_writes);
+    let state = Graphics::default().with_targets(vec![Format::Rgba8Unorm], None);
+    assert!(!state.is_guessed());
+    match t.render_pipe(&vs, Some(&ps), &state, "described memory") {
+        Pipe::Render(pso, binding) => (pso, binding),
+        _ => panic!("{:?}", t.shaders),
+    }
+}
+
+/// The triangle of [`described_memory_pipe`] over an 8 x 8 target, reading at `VA_A`.
+fn described_memory_draw(
+    pipe: &(std::rc::Rc<<Metal as victory_backend::resources::GraphicsBackend>::RenderPipeline>, Option<std::rc::Rc<crate::native::list::Binding>>),
+    color: &std::rc::Rc<<Metal as ResourceBackend>::Texture>,
+) -> NativeList<Metal> {
+    let mut list = NativeList::default();
+    list.set_render_targets(std::slice::from_ref(color), None);
+    list.clear_render_target(color, [0.0; 4]);
+    list.set_graphics_pipeline(&pipe.0, Topology::Triangles);
+    list.set_graphics_binding(pipe.1.clone());
+    list.set_graphics_root_constants(0, &halves(VA_A));
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    list
+}
+
+/// What [`described_memory_draw`] shows when the three floats at the address are 0, 0, 1 and
+/// the dword at +16 is `green`: the third vertex's weight, (x + 0.5) / 16 in column x, as red.
+fn check_described_memory(t: &Title<Metal>, color: &std::rc::Rc<<Metal as ResourceBackend>::Texture>, green: u8) {
+    let mut pixels = [0; 8 * 8 * 4];
+    t.host.backend.read_texture(color, 0, 0, &mut pixels, 8 * 4, 0);
+    for (n, p) in pixels.chunks(4).enumerate() {
+        let red = ((n % 8) as f32 + 0.5) / 16.0 * 255.0;
+        assert!((f32::from(p[0]) - red).abs() <= 1.0 && p[1..] == [green, 0, 255], "pixel {n}: {p:?}, red {red}, green {green}");
+    }
+}
+
+/// The vertex shader and the pixel shader of a described graphics pipeline read title memory at
+/// addresses they compute: the page table is bound for both stages of a render pass, as for a
+/// compute pass. The vertex stage reads a float a vertex (interpolated: read as zeros, without
+/// the table, red would be 0 everywhere), the pixel stage a dword. The same again after the
+/// title mapped the address somewhere else in the pool.
+#[test]
+fn described_vertex_and_pixel_shaders_read_the_pool() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let pipe = described_memory_pipe(&mut t);
+    let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+    desc.render_target = true;
+    let color = t.host.texture(&desc).unwrap();
+    f.put(0x2_0000, &[0.0f32, 0.0, 1.0, 0.0]);
+    f.put(0x2_0010, &[128u32]);
+    super::run(&t.host, &[&described_memory_draw(&pipe, &color)]);
+    check_described_memory(&t, &color, 128);
+    // VA_A now shows the pool from 0x4_0000.
+    t.host.memory().mapped(VA_A as usize, 0x8_0000, &f.info, 0x4_0000);
+    f.put(0x4_0000, &[0.0f32, 0.0, 1.0, 0.0]);
+    f.put(0x4_0010, &[77u32]);
+    super::run(&t.host, &[&described_memory_draw(&pipe, &color)]);
+    check_described_memory(&t, &color, 77);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
+/// As for compute work ([`a_page_table_lasts_until_the_gpu_ran_the_work_submitted_with_it`]): a
+/// draw the GPU has not run yet reads the page table it was submitted with. It waits for a fence
+/// while the title moves the view twelve times, with a draw (and so a new table) each time;
+/// then it runs and still reads where its address was when it was submitted.
+#[test]
+fn a_page_table_lasts_until_the_gpu_ran_the_draw_submitted_with_it() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let pipe = described_memory_pipe(&mut t);
+    let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+    desc.render_target = true;
+    let (color, other) = (t.host.texture(&desc).unwrap(), t.host.texture(&desc).unwrap());
+    f.put(0x2_0000, &[0.0f32, 0.0, 1.0, 0.0]);
+    f.put(0x2_0010, &[128u32]);
+    let waiting = described_memory_draw(&pipe, &color);
+    use victory_metal::backend::ComputeBackend;
+    let backend = &t.host.backend;
+    let (q, gate, done) = (backend.create_queue().unwrap(), backend.create_fence(0).unwrap(), backend.create_fence(0).unwrap());
+    t.host.execute(&q, &[&waiting], &[(&gate, 1)], &[(&done, 1)]).unwrap();
+    // Draws into another target, each after VA_A moved in the pool (to bytes of other values).
+    for k in 0..12 {
+        let offset = if k % 2 == 0 { 0x4_0000 } else { 0 };
+        t.host.memory().mapped(VA_A as usize, 0x8_0000, &f.info, offset);
+        f.put(offset, &[0.0f32, 0.0, 1.0, 0.0]);
+        f.put(offset + 16, &[10 + k as u32]);
+        super::run(&t.host, &[&described_memory_draw(&pipe, &other)]);
+        check_described_memory(&t, &other, 10 + k as u8);
+    }
+    t.host.backend.signal(&gate, 1);
+    assert!(t.host.backend.wait(&done, 1, 10_000), "GPU did not finish");
+    check_described_memory(&t, &color, 128);
 }
 
 /// A released pool's view pair goes to the next pool, and a heap that wrote the old pair (the
@@ -1434,6 +1555,223 @@ fn a_descriptor_with_its_stride_cleared_reads_the_view_raw_on_the_gpu() {
     super::run(&t.host, &[&l]);
     assert_eq!(f.get(0x2_2000, 32), src[..32]);
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
+#[test]
+fn clamped_integer_carry_mad_sad_and_half_packs_saturate_on_the_gpu() {
+    const CLAMPED: &[u32] = &[
+        0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
+        0x7E08_02FF,
+        0x7FFF_FFF0, // v_mov_b32_e32 v4, 0x7ffffff0
+        0xD77F_8002,
+        0x0202_0104, // v_add_nc_i32 v2, v4, v0 clamp
+        0xDC70_8000,
+        0x0000_0201, // global_store_dword v1, v2, s[0:1] (offset 0)
+        0x7E08_02FF,
+        0x8000_0010, // v_mov_b32_e32 v4, 0x80000010
+        0xD776_8002,
+        0x0202_0104, // v_sub_nc_i32 v2, v4, v0 clamp
+        0xDC70_8080,
+        0x0000_0201, // global_store_dword v1, v2, s[0:1] offset:128
+        0x7E08_02D0, // v_mov_b32_e32 v4, -16
+        0xD70F_8A02,
+        0x0202_0104, // v_add_co_u32 v2, s10, v4, v0 clamp
+        0xDC70_8100,
+        0x0000_0201, // global_store_dword v1, v2, s[0:1] offset:256
+        0xD501_0003,
+        0x0029_288A, // v_cndmask_b32_e64 v3, 10, 20, s10
+        0xDC70_8180,
+        0x0000_0301, // global_store_dword v1, v3, s[0:1] offset:384
+        0xD710_8A02,
+        0x0201_2900, // v_sub_co_u32 v2, s10, v0, 20 clamp
+        0xDC70_8200,
+        0x0000_0201, // global_store_dword v1, v2, s[0:1] offset:512
+        0xD501_0003,
+        0x0029_288A, // v_cndmask_b32_e64 v3, 10, 20, s10
+        0xDC70_8280,
+        0x0000_0301, // global_store_dword v1, v3, s[0:1] offset:640
+        0x7E08_02FF,
+        0x0080_0000, // v_mov_b32_e32 v4, 0x800000
+        0x7E0C_02FF,
+        0xF800_0000, // v_mov_b32_e32 v6, 0xf8000000
+        0xD543_8002,
+        0x041A_0104, // v_mad_u32_u24 v2, v4, v0, v6 clamp
+        0xDC70_8300,
+        0x0000_0201, // global_store_dword v1, v2, s[0:1] offset:768
+        0x7E08_02FF,
+        0xFF80_0000, // v_mov_b32_e32 v4, 0xff800000
+        0x7E0C_02FF,
+        0x8800_0000, // v_mov_b32_e32 v6, 0x88000000
+        0xD542_8002,
+        0x041A_0104, // v_mad_i32_i24 v2, v4, v0, v6 clamp
+        0xDC70_8380,
+        0x0000_0201, // global_store_dword v1, v2, s[0:1] offset:896
+        0x3408_008C, // v_lshlrev_b32_e32 v4, 12, v0
+        0xD76A_0002,
+        0x0202_0104, // v_cvt_pk_u16_u32 v2, v4, v0
+        0xDC70_8400,
+        0x0000_0201, // global_store_dword v1, v2, s[0:1] offset:1024
+        0x7E0A_02FF,
+        0xFFFF_F830, // v_mov_b32_e32 v5, -2000
+        0xD569_0005,
+        0x0202_0105, // v_mul_lo_u32 v5, v5, v0
+        0xD76B_0002,
+        0x0202_0B04, // v_cvt_pk_i16_i32 v2, v4, v5
+        0xDC70_8480,
+        0x0000_0201, // global_store_dword v1, v2, s[0:1] offset:1152
+        0x4A08_00CC, // v_add_nc_u32_e32 v4, -12, v0
+        0x7E08_0B04, // v_cvt_f32_i32_e32 v4, v4
+        0x1008_08FF,
+        0x3E00_0000, // v_mul_f32_e32 v4, 0.125, v4
+        0x0A0A_08F2, // v_subrev_f32_e32 v5, 1.0, v4
+        0xD52F_8002,
+        0x0202_0B04, // v_cvt_pkrtz_f16_f32_e64 v2, v4, v5 clamp
+        0xDC70_8500,
+        0x0000_0201, // global_store_dword v1, v2, s[0:1] offset:1280
+        0x7E04_02FF,
+        0xABCD_0000, // v_mov_b32_e32 v2, 0xabcd0000
+        0xD58A_8002,
+        0x0201_0104, // v_cvt_f16_f32_e64 v2, v4 clamp
+        0xDC70_8580,
+        0x0000_0201, // global_store_dword v1, v2, s[0:1] offset:1408
+        0x7E08_02FF,
+        0x7FF0_FFF0, // v_mov_b32_e32 v4, 0x7ff0fff0
+        0x340A_0090, // v_lshlrev_b32_e32 v5, 16, v0
+        0x380A_0B00, // v_or_b32_e32 v5, v0, v5
+        0xCC0A_C002,
+        0x1A02_0B04, // v_pk_add_u16 v2, v4, v5 clamp
+        0xDC70_8600,
+        0x0000_0201, // global_store_dword v1, v2, s[0:1] offset:1536
+        0x7E08_02FF,
+        0x8010_7FF0, // v_mov_b32_e32 v4, 0x80107ff0
+        0xCC03_C002,
+        0x1A02_0B04, // v_pk_sub_i16 v2, v4, v5 clamp
+        0xDC70_8680,
+        0x0000_0201, // global_store_dword v1, v2, s[0:1] offset:1664
+        0x7E08_0290, // v_mov_b32_e32 v4, 16
+        0x7E0A_0280, // v_mov_b32_e32 v5, 0
+        0x4A0C_00FF,
+        0xFFFF_FFE8, // v_add_nc_u32_e32 v6, 0xffffffe8, v0
+        0xD55A_8002,
+        0x041A_0B04, // v_sad_u8 v2, v4, v5, v6 clamp
+        0xDC70_8700,
+        0x0000_0201, // global_store_dword v1, v2, s[0:1] offset:1792
+        0x7E08_02FF,
+        0x8000_0000, // v_mov_b32_e32 v4, 0x80000000 (-32768 in high half)
+        0x7E0C_02FF,
+        0x7FFF_0010, // v_mov_b32_e32 v6, 0x7fff0010
+        0xD775_9802,
+        0x041A_0904, // v_mad_i32_i16 v2, v4, v4, v6 op_sel:[1,1,0,0] clamp
+        0xDC70_8780,
+        0x0000_0201, // global_store_dword v1, v2, s[0:1] offset:1920
+        0xBF81_0000, // s_endpgm
+    ];
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    run_with_lds(&mut t, CLAMPED, false, 32);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+
+    let slot = |k: usize| f.get(0x2_0000 + k * 128, 32);
+    assert_eq!(
+        slot(0),
+        (0..32i32).map(|i| 0x7FFF_FFF0i32.saturating_add(i) as u32).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        slot(1),
+        (0..32i32).map(|i| (i32::MIN + 16).saturating_sub(i) as u32).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        slot(2),
+        (0..32u32).map(|i| 0xFFFF_FFF0u32.saturating_add(i)).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        slot(3),
+        (0..32u32).map(|i| if i >= 16 { 20 } else { 10 }).collect::<Vec<_>>(),
+        "v_add_co_u32 clamp must preserve un-clamped carry mask"
+    );
+    assert_eq!(slot(4), (0..32u32).map(|i| i.saturating_sub(20)).collect::<Vec<_>>());
+    assert_eq!(
+        slot(5),
+        (0..32u32).map(|i| if i < 20 { 20 } else { 10 }).collect::<Vec<_>>(),
+        "v_sub_co_u32 clamp must preserve un-clamped borrow mask"
+    );
+    assert_eq!(
+        slot(6),
+        (0..32u64)
+            .map(|i| (i * 0x80_0000 + 0xF800_0000).min(u64::from(u32::MAX)) as u32)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        slot(7),
+        (0..32i64)
+            .map(|i| (-i * 0x80_0000 + (-0x7800_0000i64)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32 as u32)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        slot(8),
+        (0..32u32).map(|i| ((i * 4096).min(0xFFFF)) | (i << 16)).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        slot(9),
+        (0..32i32)
+            .map(|i| {
+                let lo = (i * 4096).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as u32 & 0xFFFF;
+                let hi = (-2000 * i).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as u32 & 0xFFFF;
+                lo | (hi << 16)
+            })
+            .collect::<Vec<_>>()
+    );
+    // Exact powers/multiples of 0.125 clamped to [0.0, 1.0] in f16:
+    let f16_exact = |x: f32| -> u32 {
+        let x = x.clamp(0.0, 1.0);
+        if x == 0.0 {
+            return 0;
+        }
+        let bits = x.to_bits();
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let mant = (bits >> 13) & 0x3FF;
+        ((exp as u32) << 10) | mant
+    };
+    assert_eq!(
+        slot(10),
+        (0..32i32)
+            .map(|i| {
+                let v4 = (i - 12) as f32 * 0.125;
+                let v5 = v4 - 1.0;
+                f16_exact(v4) | (f16_exact(v5) << 16)
+            })
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        slot(11),
+        (0..32i32)
+            .map(|i| 0xABCD_0000 | f16_exact((i - 12) as f32 * 0.125))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        slot(12),
+        (0..32u32)
+            .map(|i| (0xFFF0u32 + i).min(0xFFFF) | (((0x7FF0u32 + i).min(0xFFFF)) << 16))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        slot(13),
+        (0..32i32)
+            .map(|i| {
+                let lo = (0x7FF0 - i).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as u32 & 0xFFFF;
+                let hi = (i32::from(i16::MIN) + 16 - i).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as u32 & 0xFFFF;
+                lo | (hi << 16)
+            })
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        slot(14),
+        (0..32u32)
+            .map(|i| 0xFFFF_FFE8u32.wrapping_add(i).saturating_add(16))
+            .collect::<Vec<_>>()
+    );
+    // (-32768) * (-32768) = +2^30 (0x4000_0000); + 0x7fff0010 overflows i32 -> saturates at 0x7fffffff.
+    assert_eq!(slot(15), vec![i32::MAX as u32; 32]);
 }
 
 /// A compute program's buffer descriptor built around an address it computes from its root

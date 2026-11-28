@@ -197,7 +197,7 @@ fn build(
         inputs: Vec::new(),
         outputs: Vec::new(),
         prims: Vec::new(),
-        mesh_stride: 0,
+        mesh_stride: 0, mesh_fit: Default::default(),
         atomic_locks: false,
         bias_as_gradients: false,
         narrow_waves: false,
@@ -205,6 +205,7 @@ fn build(
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        bvh_no_hit: false,
         view_marks: false,
     })
     .expect("lower");
@@ -712,7 +713,7 @@ fn run_tables(shader: &HostShader, views: &[View], strides: Vec<u32>) -> Vec<(&'
 /// 16-bit typed stores and loads (`_d16`) through views of integer formats
 /// pass the bits (the console's buffer format decides the conversion; d16
 /// only packs 16-bit results), and through float views convert as halves:
-/// Grand Theft Auto VI's face network keeps its halves in UINT views.
+/// The title's face network keeps its halves in UINT views.
 #[test]
 fn d16_typed_buffer_accesses_pass_bits_through_integer_views() {
     let shader = build(

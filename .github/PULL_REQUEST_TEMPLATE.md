@@ -1,6 +1,6 @@
 ## What this changes
 
-<!-- One change per pull request. Name the issue you claimed for it: Refs #123 (or Closes #123). -->
+<!-- One change per pull request, against `dev`. Name the issue it is for: Refs #123 (or Closes #123). -->
 
 ## How it was tested
 

@@ -306,15 +306,23 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         narrow_waves: narrow_waves(),
         // The host's waves are the console's size.
         wave32_host: false,
+        // The paired form is for 32-lane hosts.
+        paired_waves: false,
         // The D3D12 host copies title memory: it needs the pages marked.
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        bvh_no_hit: false,
+        // Multi-wave lowerings are for a 32-lane host only.
+        no_if_convert: false,
+        no_sync_loops: false,
+        no_comm_waves: false,
         extra_params: 0,
         // `DispatchX` runs thread counts as group counts here (`list::dispatch_x`).
         thread_counts: false,
         // shortcut: this key has no options; integer targets are made on the native host only.
         integer_targets: 0,
+        pixel_reads: None,
     };
     let translate =
         |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());

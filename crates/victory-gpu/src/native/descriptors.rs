@@ -9,7 +9,7 @@
 
 use crate::descriptor::View;
 use std::collections::HashMap;
-use victory_backend::resources::{Address, BorderColor, Filter, Format, SamplerDesc};
+use victory_backend::resources::{Address, BorderColor, Filter, Format, SamplerDesc, ViewDesc};
 
 /// A registered resource: title address and size for buffers, the native texture for images.
 pub(super) enum Res<T> {
@@ -20,7 +20,9 @@ pub(super) enum Res<T> {
 /// What a heap entry holds, in backend terms.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decoded {
-    /// A raw buffer SRV, UAV or CBV: `size` bytes at title address `addr`.
+    /// A buffer SRV, UAV or CBV: `size` bytes at title address `addr`, plus an optional
+    /// `(format, writable)` `texture_buffer` view for `buffer_load_format_*` /
+    /// `buffer_store_format_*`.
     Buffer {
         addr: u64,
         size: u32,
@@ -29,13 +31,15 @@ pub enum Decoded {
     /// ranges and an optional format override. A count of `u32::MAX` includes every remaining mip
     /// or slice; the backend clips it to the texture. With no mip, slice, or format override, bind
     /// the original texture, including every mip and slice. `min_lod`: the view's minimum LOD
-    /// clamp in its own mips ([`min_lod`]; 0 for none).
+    /// clamp in its own mips ([`min_lod`]; 0 for none). `swizzle`: its component mapping
+    /// ([`swizzle`]).
     Image {
         resource: usize,
         mips: Option<(u32, u32)>,
         slices: Option<(u32, u32)>,
         format: Option<Format>,
         min_lod: f32,
+        swizzle: [u8; 4],
     },
     Sampler {
         desc: SamplerDesc,
@@ -48,6 +52,7 @@ const BUFFER: u32 = 1;
 /// SRV `ViewDimension` of `Texture2D`; UAV's numbering is the same up to 3D.
 const TEXTURE_2D: u32 = 4;
 const TEXTURE_2D_ARRAY: u32 = 5;
+const TEXTURE_3D: u32 = 8;
 const FLAG_RAW: u32 = 1;
 
 /// Bytes per element of a buffer view and the range it covers from `base`.
@@ -68,6 +73,75 @@ fn buffer_view(
     };
     let size = (u64::from(count) * element).min(u64::from(u32::MAX));
     Some((base + first * element, size as u32))
+}
+
+/// The first three dwords of the console's buffer descriptor (V#) for a buffer view, as
+/// [`buffer_view`] reads it, and dword 3 as 0: the base address (dword 0, and dword 1 bits 0-15),
+/// the stride (dword 1 bits 16-29: the element size, 0 for a raw view) and `NUM_RECORDS` (dword 2:
+/// elements, or bytes for a raw view, as the hardware counts them). Programs read dword 2 as the
+/// buffer's size (`GetDimensions`).
+// Guess: the console's driver writes a structured view's stride and element count, a typed view's
+// element size and count, and a raw view's stride 0 and size in bytes, as RDNA's buffer
+// descriptors take them (docs/native-host.md, "View addresses").
+fn buffer_view_words(base: u64, format: u32, stride: u32, flags: u32, first: u64, count: u32) -> Option<[u32; 4]> {
+    let raw = stride == 0 && flags & FLAG_RAW != 0;
+    let (addr, size) = buffer_view(base, format, stride, flags, first, count)?;
+    let element = if raw { 0 } else { size.checked_div(count).unwrap_or(stride) };
+    let records = if raw { size } else { count };
+    Some([addr as u32, (addr >> 32) as u32 & 0xFFFF | (element & 0x3FFF) << 16, records, buffer_dword3(raw)])
+}
+
+/// Dword 3 of a buffer descriptor: the identity channel selects (DST_SEL x, y, z, w), a 32-bit
+/// float format, RESOURCE_LEVEL 1 and OOB_SELECT 3 for a raw view or 0 (structured) otherwise.
+// Guess: what the console's driver writes for a view the title made through D3D12 (the format
+// field is not the view's own; programs read it to rebuild the descriptor, as the raw view of a
+// structured one, not to choose a format).
+fn buffer_dword3(raw: bool) -> u32 {
+    const DST_SEL: u32 = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    const FORMAT_32_FLOAT: u32 = 22 << 12;
+    const RESOURCE_LEVEL: u32 = 1 << 24;
+    DST_SEL | FORMAT_32_FLOAT | RESOURCE_LEVEL | if raw { 3 << 28 } else { 0 }
+}
+
+/// [`buffer_view_words`] for `view`, when it is a buffer view (as [`decode`] takes them); a view
+/// of a whole buffer or a constant buffer is raw.
+#[allow(dead_code)] // shortcut: used by tests only while host.rs keeps 437's address words; use it there once mirror_tests agree.
+pub(super) fn buffer_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Option<[u32; 4]> {
+    let raw = |addr: u64, size: u64| {
+        let size = size.min(u64::from(u32::MAX)) as u32;
+        [addr as u32, (addr >> 32) as u32 & 0xFFFF, size, buffer_dword3(true)]
+    };
+    let buffer_base = |r: &usize| match resources.get(r)? {
+        Res::Buffer(addr, _) => Some(*addr),
+        Res::Texture(_) => None,
+    };
+    match view {
+        View::Constant(addr, size) => Some(raw(*addr, u64::from(*size))),
+        View::Shader(r, Some(d)) if d[1] == BUFFER => {
+            let first = u64::from(d[4]) | u64::from(d[5]) << 32;
+            buffer_view_words(buffer_base(r)?, d[0], d[7], d[8], first, d[6])
+        }
+        View::Unordered(r, _, Some(d)) if d[1] == BUFFER => {
+            let first = u64::from(d[2]) | u64::from(d[3]) << 32;
+            buffer_view_words(buffer_base(r)?, d[0], d[5], d[8], first, d[4])
+        }
+        View::Placed(unordered, res, d) if res[0] == BUFFER => {
+            let base = u64::from(d[10]) | u64::from(d[11]) << 32;
+            let w: &[u32] = &d[..10];
+            if *unordered {
+                let first = u64::from(w[2]) | u64::from(w[3]) << 32;
+                buffer_view_words(base, w[0], w[5], w[8], first, w[4])
+            } else {
+                let first = u64::from(w[4]) | u64::from(w[5]) << 32;
+                buffer_view_words(base, w[0], w[7], w[8], first, w[6])
+            }
+        }
+        View::Shader(r, None) | View::Unordered(r, _, None) => match *resources.get(r)? {
+            Res::Buffer(addr, size) => Some(raw(addr, size)),
+            Res::Texture(_) => None,
+        },
+        _ => None,
+    }
 }
 
 /// The DXGI formats of textures the native host knows.
@@ -133,10 +207,24 @@ pub fn format(dxgi: u32) -> Option<Format> {
 /// heap indices"; what `descriptor::host::view_stride` and `view_kind` give the D3D12 host): a
 /// buffer view's element size in bytes (its structure stride, 4 for a raw view or a constant
 /// buffer, else its format's element size; at least 1), with `VIEW_INTEGER` (and `VIEW_SIGNED`)
-/// for a typed view of an integer format. 0 for anything [`decode`] makes no buffer of: a shader
-/// that takes a buffer at a heap index it computes reads the null view there.
+/// for an integer format. Images have a zero stride with their component-kind bits; anything
+/// else decoded without a buffer has 0. A computed buffer index with zero stride reads null.
 pub(super) fn stride_word<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> u32 {
     use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+    // Images carry only component-kind bits, never a buffer stride. Packed image stores
+    // use these bits to distinguish integer channels from floats and normalized channels.
+    let image_format = match view {
+        View::Shader(_, Some(d)) | View::Unordered(_, _, Some(d)) if d[1] != BUFFER => Some(d[0]),
+        View::Placed(_, res, d) if res[0] != BUFFER => Some(d[0]),
+        _ => None,
+    };
+    if let Some(format) = image_format {
+        return match crate::resource::pc_format(format) {
+            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+            _ => 0,
+        };
+    }
     let buffer = |r: &usize| matches!(resources.get(r), Some(Res::Buffer(..)));
     let (format, stride, flags) = match view {
         View::Constant(..) => return 4,
@@ -185,6 +273,16 @@ pub(super) fn min_lod(d: &[u32; 10], first: u32) -> f32 {
     if clamp.is_finite() { clamp.max(0.0) } else { 0.0 }
 }
 
+/// A shader-resource view's `Shader4ComponentMapping` (description word 2) as the components
+/// red, green, blue and alpha read ([`ViewDesc::swizzle`]): three bits each, then the bit D3D12
+/// sets on every valid mapping. A word without that bit (a zeroed record) reads as the identity.
+pub(super) fn swizzle(mapping: u32) -> [u8; 4] {
+    if mapping & 1 << 12 == 0 {
+        return ViewDesc::IDENTITY;
+    }
+    std::array::from_fn(|i| (mapping >> (3 * i) & 7).min(5) as u8)
+}
+
 /// The view-stride table's dword `HEAP_VIEWS + i` for `view` at index `i`: a texture shader
 /// view's minimum LOD clamp in 256ths of a mip (`VIEW_MIN_LOD_STEPS`), for samples at an
 /// explicit level, which Metal does not clamp; 0 for anything else.
@@ -214,6 +312,9 @@ fn texture_view(resource: usize, unordered: bool, d: &[u32; 10]) -> Option<Decod
         }
         Some(layers)
     } else {
+        // TEXTURE3D UAV's d[3..5] are FirstWSlice/WSize, not array layers or a
+        // plane. Metal's 3D mip view keeps the full depth. W sub-ranges are not
+        // implemented: they currently expose the whole selected mip.
         None
     };
     Some(Decoded::Image {
@@ -222,6 +323,7 @@ fn texture_view(resource: usize, unordered: bool, d: &[u32; 10]) -> Option<Decod
         slices,
         format,
         min_lod: if unordered { 0.0 } else { min_lod(d, mips.0) },
+        swizzle: if unordered { ViewDesc::IDENTITY } else { swizzle(d[2]) },
     })
 }
 
@@ -234,6 +336,7 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
         View::Constant(addr, size) => Some(Decoded::Buffer {
             addr: *addr,
             size: *size,
+
         }),
         // SRV words: format, dimension, mapping, pad, then the union (buffer: first element (8
         // bytes), count, stride, flags; 2D: first mip, mip count).
@@ -274,6 +377,7 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
             Res::Buffer(addr, size) => Some(Decoded::Buffer {
                 addr,
                 size: size.min(u64::from(u32::MAX)) as u32,
+
             }),
             Res::Texture(_) if matches!(view, View::Shader(..)) => Some(Decoded::Image {
                 resource: *r,
@@ -281,13 +385,14 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
                 slices: None,
                 format: None,
                 min_lod: 0.0,
+                swizzle: ViewDesc::IDENTITY,
             }),
             Res::Texture(_) => None,
         },
-        View::Shader(r, Some(d)) if matches!(d[1], TEXTURE_2D | TEXTURE_2D_ARRAY) => {
+        View::Shader(r, Some(d)) if matches!(d[1], TEXTURE_2D | TEXTURE_2D_ARRAY | TEXTURE_3D) => {
             texture_view(*r, false, d)
         }
-        View::Unordered(r, _, Some(d)) if matches!(d[1], TEXTURE_2D | TEXTURE_2D_ARRAY) => {
+        View::Unordered(r, _, Some(d)) if matches!(d[1], TEXTURE_2D | TEXTURE_2D_ARRAY | TEXTURE_3D) => {
             texture_view(*r, true, d)
         }
         View::Shader(r, Some(d)) | View::Unordered(r, _, Some(d)) => Some(Decoded::Image {
@@ -297,6 +402,7 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
             format: format(d[0]),
             // The whole texture is bound: its mips are the resource's.
             min_lod: if matches!(view, View::Shader(..)) { min_lod(d, 0) } else { 0.0 },
+            swizzle: if matches!(view, View::Shader(..)) { swizzle(d[2]) } else { ViewDesc::IDENTITY },
         }),
         View::ConsoleSampler(w) => Some(sampler(&crate::sampler::console_fields(w))),
         // shortcut: the plain D3D12 sampler description (13 words) is not decoded; titles on this
@@ -519,6 +625,56 @@ mod tests {
     type Resources = HashMap<usize, Res<()>>;
 
     #[test]
+    fn volume_views_keep_mips_without_mistaking_w_slices_for_array_layers() {
+        let mut resource = [0; 14];
+        resource[0] = 4; // TEXTURE3D resource
+        for unordered in [false, true] {
+            // First W / W size are currently unsupported. Even a sub-range binds the
+            // full depth of the selected mip, never a 2D array or a single plane.
+            for (first_w, w_size) in [(0, 12), (4, 4), (0, u32::MAX)] {
+                let mut d = [0; 10];
+                d[..2].copy_from_slice(&[24, TEXTURE_3D]);
+                let object = if unordered {
+                    d[2..5].copy_from_slice(&[1, first_w, w_size]);
+                    View::Unordered(7, 0, Some(d))
+                } else {
+                    d[4..6].copy_from_slice(&[1, 2]);
+                    View::Shader(7, Some(d))
+                };
+                let mut placed = [0; 16];
+                placed[..10].copy_from_slice(&d);
+                for view in [object, View::Placed(unordered, resource, placed)] {
+                    let Some(Decoded::Image { mips, slices, format, .. }) = decode(&view, &Resources::new()) else { panic!("3D view") };
+                    assert_eq!(mips, Some((1, if unordered { 1 } else { 2 })));
+                    assert_eq!(slices, None);
+                    assert_eq!(format, Some(Format::Rgb10a2Unorm));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn image_component_kinds_do_not_make_images_look_like_buffers() {
+        use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+        for (format, kind) in [(24, 0), (26, 0), (42, VIEW_INTEGER), (43, VIEW_INTEGER | VIEW_SIGNED), (10, 0)] {
+            for unordered in [false, true] {
+                let mut d = [0; 10];
+                d[..2].copy_from_slice(&[format, TEXTURE_3D]);
+                let object = if unordered { View::Unordered(7, 0, Some(d)) } else { View::Shader(7, Some(d)) };
+                let mut resource = [0; 14];
+                resource[0] = 4;
+                let mut placed = [0; 16];
+                placed[..10].copy_from_slice(&d);
+                for view in [object, View::Placed(unordered, resource, placed)] {
+                    let word = stride_word(&view, &HashMap::<usize, Res<()>>::new());
+                    assert_eq!(word, kind);
+                    assert_eq!(word & VIEW_STRIDE_BITS, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn texture_srvs_keep_all_remaining_mips_from_the_first_requested() {
         let mut srv = [0; 10];
         (srv[0], srv[1], srv[4], srv[5]) = (28, TEXTURE_2D, 2, u32::MAX);
@@ -532,6 +688,27 @@ mod tests {
                 panic!("expected a texture view");
             };
             assert_eq!(mips, Some((2, u32::MAX)));
+        }
+    }
+
+    /// A shader-resource view's component mapping reaches the host view, for object and placed
+    /// views alike: the default and a zeroed word are the identity; forced 0 and 1 are kept.
+    #[test]
+    fn a_texture_views_component_mapping_is_its_swizzle() {
+        let mut resource = [0; 14];
+        resource[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        // Red reads alpha, green 1, blue red, alpha 0.
+        let mapped = 3 | 5 << 3 | 4 << 9 | 1 << 12; // blue: 0 (red) at bits 6-8
+        for (mapping, want) in [(0x1688, ViewDesc::IDENTITY), (0, ViewDesc::IDENTITY), (mapped, [3, 5, 0, 4])] {
+            let mut placed = [0; 16];
+            (placed[0], placed[1], placed[2], placed[5]) = (28, TEXTURE_2D, mapping, 1);
+            let srv: [u32; 10] = placed[..10].try_into().unwrap();
+            for view in [View::Shader(7, Some(srv)), View::Placed(false, resource, placed)] {
+                let Some(Decoded::Image { swizzle, .. }) = decode(&view, &Resources::new()) else {
+                    panic!("expected a texture view");
+                };
+                assert_eq!(swizzle, want, "{mapping:#x}");
+            }
         }
     }
 
@@ -576,7 +753,7 @@ mod tests {
         let resources = Resources::from([(7, Res::Texture(())), (8, Res::Buffer(0x1000, 256))]);
         assert_eq!(
             decode(&View::Shader(7, None), &resources),
-            Some(Decoded::Image { resource: 7, mips: None, slices: None, format: None, min_lod: 0.0 })
+            Some(Decoded::Image { resource: 7, mips: None, slices: None, format: None, min_lod: 0.0, swizzle: ViewDesc::IDENTITY })
         );
         assert_eq!(
             decode(&View::Shader(8, None), &resources),
@@ -666,6 +843,46 @@ mod tests {
     }
 
     #[test]
+    fn buffer_views_give_the_console_descriptor_words() {
+        let base = Resources::from([(7, Res::Buffer(0x12_3456_7000, 0x1_0000))]);
+        let structured = super::buffer_dword3(false);
+        let raw = super::buffer_dword3(true);
+        // OOB_SELECT (bits 28-29) tells raw (3) from structured (0); RESOURCE_LEVEL is set.
+        assert_eq!((structured >> 28 & 3, raw >> 28 & 3, raw >> 24 & 1), (0, 3, 1));
+        // A structured SRV: 100 elements of 16 bytes from element 2: the stride in dword 1
+        // bits 16-29, the element count in dword 2.
+        let mut srv = [0u32; 10];
+        srv[1] = BUFFER;
+        srv[4] = 2;
+        srv[6] = 100;
+        srv[7] = 16;
+        let addr = 0x12_3456_7000u64 + 32;
+        assert_eq!(
+            buffer_words(&View::Shader(7, Some(srv)), &base),
+            Some([addr as u32, (addr >> 32) as u32 | 16 << 16, 100, structured])
+        );
+        // A raw view: stride 0 and the size in bytes, as the hardware counts raw records.
+        srv[4] = 0;
+        srv[7] = 0;
+        srv[8] = FLAG_RAW;
+        assert_eq!(
+            buffer_words(&View::Shader(7, Some(srv)), &base),
+            Some([0x3456_7000, 0x12, 400, raw])
+        );
+        // A typed R32_FLOAT view: the element size is the stride, the count the records.
+        srv[0] = 41;
+        srv[8] = 0;
+        assert_eq!(
+            buffer_words(&View::Shader(7, Some(srv)), &base),
+            Some([0x3456_7000, 0x12 | 4 << 16, 100, structured])
+        );
+        // A view of the whole buffer and a constant buffer are raw; a texture view has none.
+        assert_eq!(buffer_words(&View::Shader(7, None), &base), Some([0x3456_7000, 0x12, 0x1_0000, raw]));
+        assert_eq!(buffer_words(&View::Constant(0x2000, 256), &base), Some([0x2000, 0, 256, raw]));
+        assert_eq!(buffer_words(&View::Shader(8, None), &base), None);
+    }
+
+    #[test]
     fn buffer_views_decode_to_raw_ranges() {
         let base = Resources::from([(7, Res::Buffer(0x1000_0000, 0x1_0000))]);
         // A raw SRV: 16 elements of 4 bytes from element 4.
@@ -678,7 +895,8 @@ mod tests {
             decode(&View::Shader(7, Some(srv)), &base),
             Some(Decoded::Buffer {
                 addr: 0x1000_0010,
-                size: 64
+                size: 64,
+
             })
         );
         // A structured UAV: 5 elements of 12 bytes.
@@ -690,10 +908,21 @@ mod tests {
             decode(&View::Unordered(7, 0, Some(uav)), &base),
             Some(Decoded::Buffer {
                 addr: 0x1000_0000,
-                size: 60
+                size: 60,
+
             })
         );
-        // A typed R32_FLOAT view: the format gives the element size.
+        // A 16-byte structured UAV also carries an Rgba32Float texture_buffer format.
+        uav[5] = 16;
+        assert_eq!(
+            decode(&View::Unordered(7, 0, Some(uav)), &base),
+            Some(Decoded::Buffer {
+                addr: 0x1000_0000,
+                size: 80,
+
+            })
+        );
+        // A typed R32_FLOAT view: the format gives the element size and texture_buffer format.
         srv[0] = 41;
         srv[4] = 0;
         srv[8] = 0;
@@ -701,7 +930,8 @@ mod tests {
             decode(&View::Shader(7, Some(srv)), &base),
             Some(Decoded::Buffer {
                 addr: 0x1000_0000,
-                size: 64
+                size: 64,
+
             })
         );
         assert_eq!(decode(&View::Shader(8, Some(srv)), &base), None);
@@ -709,7 +939,8 @@ mod tests {
             decode(&View::Constant(0x2000, 256), &base),
             Some(Decoded::Buffer {
                 addr: 0x2000,
-                size: 256
+                size: 256,
+
             })
         );
     }

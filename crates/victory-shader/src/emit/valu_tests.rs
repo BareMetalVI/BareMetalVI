@@ -139,7 +139,7 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
         inputs: Vec::new(),
         outputs: Vec::new(),
         prims: Vec::new(),
-        mesh_stride: 0,
+        mesh_stride: 0, mesh_fit: Default::default(),
         atomic_locks: false,
         bias_as_gradients: false,
         narrow_waves: false,
@@ -147,6 +147,7 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        bvh_no_hit: false,
         view_marks: false,
     })?;
 
@@ -1378,7 +1379,7 @@ fn lower_cs32_with(
         inputs: Vec::new(),
         outputs: Vec::new(),
         prims: Vec::new(),
-        mesh_stride: 0,
+        mesh_stride: 0, mesh_fit: Default::default(),
         atomic_locks,
         bias_as_gradients: super::host::under_wine(),
         narrow_waves: false,
@@ -1386,6 +1387,7 @@ fn lower_cs32_with(
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        bvh_no_hit: false,
         view_marks: false,
     })
     .expect("lower");
@@ -2024,4 +2026,101 @@ fn relative_moves_reach_only_what_their_clamped_index_can() {
         "{:?}",
         refused.err()
     );
+}
+
+#[test]
+fn clamped_integer_carry_mad_sad_and_half_packs_lower_while_bitwise_clamp_and_omod_stay_refused() {
+    let ok_ops: &[(&str, &[u32])] = &[
+        ("v_add_nc_i32 clamp", &[0xD77F_8000, 0x0202_0501]),
+        ("v_sub_nc_i32 clamp", &[0xD776_8000, 0x0202_0501]),
+        ("v_add_co_u32 clamp", &[0xD70F_8C00, 0x0202_0501]),
+        ("v_sub_co_u32 clamp", &[0xD710_8C00, 0x0202_0501]),
+        ("v_mad_u32_u24 clamp", &[0xD543_8000, 0x040E_0501]),
+        ("v_mad_i32_i24 clamp", &[0xD542_8000, 0x040E_0501]),
+        ("v_mad_u32_u16 clamp", &[0xD773_8000, 0x040E_0501]),
+        ("v_mad_i32_i16 op_sel clamp", &[0xD775_9800, 0x040E_0501]),
+        ("v_sad_u8 clamp", &[0xD55A_8000, 0x040E_0501]),
+        ("v_cvt_pkrtz_f16_f32 clamp", &[0xD52F_8000, 0x0202_0501]),
+        ("v_cvt_f16_f32 clamp", &[0xD58A_8000, 0x0201_0101]),
+        ("v_cvt_pknorm_u16_f32 clamp", &[0xD769_8000, 0x0202_0501]),
+        ("v_cvt_pknorm_i16_f32 clamp", &[0xD768_8000, 0x0202_0501]),
+        ("v_cvt_pk_u16_u32", &[0xD76A_0000, 0x0202_0501]),
+        ("v_cvt_pk_i16_i32", &[0xD76B_0000, 0x0202_0501]),
+        ("v_add_nc_u16 op_sel clamp", &[0xD703_C000, 0x0202_0501]),
+        ("v_sub_nc_u16 op_sel clamp", &[0xD704_C000, 0x0202_0501]),
+        ("v_pk_add_u16 clamp", &[0xCC0A_C000, 0x1A02_0501]),
+        ("v_pk_sub_u16 clamp", &[0xCC0B_C000, 0x1A02_0501]),
+        ("v_pk_add_i16 clamp", &[0xCC02_C000, 0x1A02_0501]),
+        ("v_pk_sub_i16 clamp", &[0xCC03_C000, 0x1A02_0501]),
+        ("v_pk_mad_i16 clamp", &[0xCC00_C000, 0x1C0E_0501]),
+    ];
+    for &(label, inst) in ok_ops {
+        try_build_valu_cs(inst).unwrap_or_else(|e| panic!("{label}: {e}"));
+    }
+
+    // Bitwise integer ops with `clamp`, `omod != 0`, and shift 16-bit/packed `clamp` stay refused.
+    let refused_ops: &[(&str, &[u32], &str)] = &[
+        // v_and_b32_e64 v0, v1, v2 clamp
+        ("v_and_b32 clamp", &[0xD51B_8000, 0x0202_0501], "integer output modifiers"),
+        // v_add_nc_u32_e64 v0, v1, v2 mul:2
+        ("v_add_nc_u32 omod", &[0xD525_0000, 0x0A02_0501], "integer output modifiers"),
+        // v_lshlrev_b16_e64 v0, v1, v2 op_sel:[0,0,1] clamp
+        ("v_lshlrev_b16 clamp", &[0xD714_C000, 0x0202_0501], "modifiers on a 16-bit integer operation"),
+        // v_pk_lshlrev_b16 v0, v1, v2 clamp
+        ("v_pk_lshlrev_b16 clamp", &[0xCC04_C000, 0x1A02_0501], "modifiers on a packed integer operation"),
+        // v_add_nc_i32 v0, v1, v2 with op_sel != 0
+        ("v_add_nc_i32 opsel", &[0xD77F_0800, 0x0202_0501], "op_sel or modifiers on a 32-bit operand"),
+    ];
+    for &(label, inst, want) in refused_ops {
+        let err = try_build_valu_cs(inst)
+            .err()
+            .unwrap_or_else(|| panic!("{label} should be refused"));
+        assert!(err.to_string().contains(want), "{label}: {err}");
+    }
+}
+
+/// `v_cvt_f32_f64` (#531), rounded on the double's bits since Apple GPUs run no doubles: the same
+/// as Rust's conversion (round to nearest even, denormals kept, too large an infinity), and a NaN
+/// keeps its sign and the top 22 bits of its payload, quieted. The Metal side, with many more
+/// doubles and the modifiers: victory-gpu `double_tests`.
+#[test]
+fn v_cvt_f32_f64_rounds_a_double_to_the_nearest_float() {
+    // v_cvt_f32_f64 v0, v[1:2]: the double's low dword in s0, its high dword in s1.
+    let shader = build_valu_cs(&[vop1(0x00F, 0, vgpr(1))]);
+    let max = f64::from(f32::MAX).to_bits();
+    let doubles: Vec<u64> = vec![
+        0,
+        1 << 63,
+        1.0f64.to_bits(),
+        (-2.5f64).to_bits(),
+        0.1f64.to_bits(),
+        std::f64::consts::PI.to_bits(),
+        f64::from(f32::MIN_POSITIVE).to_bits() - 1, // rounds up to the smallest normal
+        f64::from(f32::from_bits(1)).to_bits(),     // the smallest denormal
+        2.0f64.powi(-150).to_bits(),                // a tie between 0 and it: even, 0
+        2.0f64.powi(-150).to_bits() + 1,            // just above: the smallest denormal
+        (1.0f64 + 2.0f64.powi(-24)).to_bits(),      // a tie: even, 1.0
+        (1.0f64 + 3.0 * 2.0f64.powi(-24)).to_bits(), // a tie: even, up
+        max,
+        max + (1 << 28) - 1, // just below halfway to 2^128: f32::MAX
+        max + (1 << 28),     // halfway: infinity
+        f64::MAX.to_bits(),
+        f64::INFINITY.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        0x7FF4_5678_9ABC_DEF0, // a signalling NaN with a payload
+        0xFFF8_0000_0000_0001, // a negative quiet NaN
+        1e-300f64.to_bits(),
+    ];
+    let want = |x: u64| -> u32 {
+        let d = f64::from_bits(x);
+        if d.is_nan() {
+            (x >> 32) as u32 & 0x8000_0000 | 0x7FC0_0000 | (x >> 29) as u32 & 0x3F_FFFF
+        } else {
+            (d as f32).to_bits()
+        }
+    };
+    let cases: Vec<[u32; 4]> = doubles.iter().map(|&x| [x as u32, (x >> 32) as u32, 0, 0]).collect();
+    run_cases(&shader, &cases, |backend, i, _, got| {
+        assert_eq!(got, want(doubles[i]), "{backend}: {:#018x}", doubles[i]);
+    });
 }
