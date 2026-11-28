@@ -852,6 +852,15 @@ pub(crate) fn console_pipelines() -> bool {
     *ON.get_or_init(|| std::env::var_os("BAREMETAL_CONSOLE_PIPELINES").is_none_or(|v| v != "0"))
 }
 
+/// `BAREMETAL_CONSOLE_COMPUTE=1`: answer device method 0x218 (a compute pipeline from a console
+/// description) even with `BAREMETAL_CONSOLE_PIPELINES=0`. Compute pipelines carry all their
+/// pieces, so there is nothing to guess; without them the title takes a lighting path with no
+/// screen-probe tracing (#54, #1). Graphics stay on stream pipelines.
+pub(crate) fn console_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| console_pipelines() || std::env::var_os("BAREMETAL_CONSOLE_COMPUTE").is_some_and(|v| v == "1"))
+}
+
 /// Device methods 0x1c8 and 0x218: a pipeline state from a console description whose layout is
 /// not known yet (`(desc, iid, out)`, the pipeline state's IID; title+0x2477578 and +0x24800d5).
 /// With graphics inference enabled on macOS, read the shader pieces of the first slot.
@@ -975,7 +984,7 @@ pub(crate) extern "system" fn create_compute_pieces(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    if !console_pipelines() {
+    if !console_compute() {
         return object::E_NOTIMPL;
     }
     if desc.is_null() {

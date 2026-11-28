@@ -506,3 +506,16 @@ Reading a comparison: no regression is the bar, and every "output changed" shade
 The fingerprint is a hash (std's `DefaultHasher`) of the DXIL and of the `Debug` text of the rest of the `HostShader`. Two sweeps of one build are identical but for the times. Fingerprints compare only between builds of one toolchain with the same `HostShader` fields: a change that adds a field changes every fingerprint, and the comparison then reports every translated shader as "output changed". Give each tree its own target directory (cargo's default does that; one `CARGO_TARGET_DIR` for both does not): cargo decides what to rebuild from file times, and with one directory for two trees the second sweep can run the first tree's translator without saying so.
 
 Not swept: the host's other translations of a container (`thread_counts` dispatches, rectangle lists, vertex shaders widened with `extra_params`), and everything after translation (the Metal Shader Converter and pipeline creation; `baremetal-metal --corpus` in docs/metal-backend.md covers those for a shader cache).
+
+#### `BAREMETAL_CONSOLE_COMPUTE=1`: console compute pipelines with stream graphics (#54, #1)
+
+`BAREMETAL_CONSOLE_PIPELINES=0` (the lit-world switches) also makes device method 0x218, a
+compute pipeline from a console description, answer `E_NOTIMPL`. The title then takes a lighting
+path without screen-probe tracing: `2dc364df` and `34fb51b8` run, and the six screen-probe tracers
+(`418d9eee`, `57360fb0`, `67f67eda`, `4ed2a910`, `52a7a2d2`, `2b93182d`) and the tiled lighting
+(one indirect dispatch naming 108 programs) are never bound (Olima34, issue #1, 28 November).
+`BAREMETAL_CONSOLE_COMPUTE=1` answers 0x218 anyway (`pipeline::console_compute`), while graphics
+pipelines stay on stream pipelines (0x2b0). A compute description carries all its pieces, so
+nothing is guessed. Off by default: in that mode about 100 of the tiled-lighting programs are
+still refused (the translator's spilled-descriptor joins), and the first world frames are slow on
+a cold cache.
