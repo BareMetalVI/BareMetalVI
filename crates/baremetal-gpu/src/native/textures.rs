@@ -1791,6 +1791,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             let view = ViewDesc {
                 format,
+                dim: None,
                 mips: if base { (0, usize::MAX) } else { (mip, 1) },
                 slices: if base { (0, usize::MAX) } else { (slice, 1) },
                 swizzle: ViewDesc::IDENTITY,

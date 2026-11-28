@@ -1921,6 +1921,117 @@ fn a_compute_shader_reads_both_the_view_strides_and_the_view_addresses() {
     drop(records);
 }
 
+/// An FSPX compute shader loads a structured SRV at `+0x20` (`table_offset = 8` dwords) in table 0
+/// (`s0`) whose metadata record has no stride (`0`), reads dword 1 (`offset:4`) of element `lane`
+/// via `idxen`, and stores it to dword `lane` of a raw UAV in table 1 (`s1`). Running the same
+/// compiled pipeline over an 8-byte structured SRV (24 elements) and a 12-byte structured SRV (20
+/// elements), with a 4-byte decoy at entry 1, verifies that the element size comes from the host's
+/// `VIEW_STRIDES` table at `table_base + descriptor_offset` and reads `0` past `NumElements`.
+#[test]
+fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() {
+    const CS_INDEXED_TABLE_SRV: &[u32] = &[
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0020, // s_load_dwordx4 s[8:11], s[4:5], 0x20 (descriptor 1 in table 0)
+        0xBE86_0301, // s_mov_b32 s6, s1
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0403,
+        0xFA00_0000, // s_load_dwordx4 s[16:19], s[6:7], 0x0 (descriptor 0 in table 1)
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_2004,
+        0x8002_0200, // buffer_load_dword v2, v0, s[8:11], 0 idxen offset:4
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE070_1000,
+        0x8004_0201, // buffer_store_dword v2, v1, s[16:19], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut srv_rec = [0u8; 32];
+    srv_rec[0] = 0x41;
+    srv_rec[4..6].copy_from_slice(&[0, 3]); // SRV, root type Table
+    srv_rec[8..12].copy_from_slice(&8u32.to_le_bytes()); // +8 dwords = +0x20 bytes
+    srv_rec[16] = 1;
+    srv_rec[20..23].copy_from_slice(&[4, 0, 0]);
+    srv_rec[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    let mut uav_rec = [0u8; 32];
+    uav_rec[0] = 0x41;
+    uav_rec[4..6].copy_from_slice(&[1, 3]); // UAV, root type Table
+    uav_rec[16] = 1;
+    uav_rec[20..23].copy_from_slice(&[4, 1, 1]);
+    uav_rec[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    let c = crate::pipeline::test_compute_container(CS_INDEXED_TABLE_SRV, &[srv_rec, uav_rec], 2);
+    let cs = shaders::translate(&c).expect("translates");
+    assert_eq!(cs.root_srvs, [baremetal_shader::emit::VIEW_STRIDES]);
+
+    let Some(mut t) = title() else { return };
+    let f = super::addr_tests::Fixture::new(&t);
+
+    // Decoy at VA_A + 0x800 (pool 0x2_0800), 8-byte elements at VA_A + 0x1000 (pool 0x2_1000),
+    // 12-byte elements at VA_A + 0x2000 (pool 0x2_2000).
+    let decoy: Vec<u32> = vec![0xBAD0_BAD0; 64];
+    let elem8: Vec<u32> = (0..48u32).map(|i| 0x8000_0000 | i * 13 + 7).collect();
+    let elem12: Vec<u32> = (0..60u32).map(|i| 0xC000_0000 | i * 17 + 9).collect();
+    f.put(0x2_0800, &decoy);
+    f.put(0x2_1000, &elem8);
+    f.put(0x2_2000, &elem12);
+
+    let records = vec![0u32; 8 * 6];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 6).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+
+    // Entry 0: raw UAV of 32 dwords at VA_A (pool 0x2_0000).
+    let mut uav = [0u32; 16];
+    (uav[1], uav[4], uav[8]) = (1, 32, 1);
+    [uav[10], uav[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &uav, start);
+    assert!(t.host.mirror(start).unwrap());
+
+    let structured_srv = |address: u64, count: u32, stride: u32| {
+        let mut v = [0u32; 16];
+        (v[1], v[6], v[7]) = (1, count, stride);
+        [v[10], v[11]] = super::addr_tests::halves(address);
+        v
+    };
+    for (entry, view) in [
+        (1u64, structured_srv(super::addr_tests::VA_A + 0x800, 32, 4)),
+        (2, structured_srv(super::addr_tests::VA_A + 0x1000, 24, 8)),
+        (3, structured_srv(super::addr_tests::VA_A + 0x2000, 20, 12)),
+    ] {
+        let at = start + 32 * entry;
+        crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &view, at);
+        assert!(t.host.mirror(at).unwrap());
+    }
+
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "indexed table srv without stride") else {
+        panic!("{:?}", t.shaders)
+    };
+
+    for (table_base, count, words_per_elem, src) in [
+        (1usize, 24usize, 2usize, &elem8),
+        (2, 20, 3, &elem12),
+    ] {
+        f.put(0x2_0000, &[super::addr_tests::CANARY; 32]);
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_table(0, &heap, table_base);
+        l.set_compute_root_table(1, &heap, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        let want: Vec<u32> = (0..32)
+            .map(|lane| if lane < count { src[lane * words_per_elem + 1] } else { 0 })
+            .collect();
+        assert_eq!(f.get(0x2_0000, 32), want, "table_base={table_base}");
+    }
+    assert_eq!((t.host.unset_roots(), t.host.failed()), (0, 0));
+    drop(records);
+}
+
 
 /// The original whole-dword probe: the image descriptor at heap entry 1 (dwords 1-3) and
 /// the buffer descriptor at entry 2 (dwords 0-1), including fields the address table lacks,
