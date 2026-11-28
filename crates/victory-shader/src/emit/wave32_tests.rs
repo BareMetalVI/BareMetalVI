@@ -292,10 +292,7 @@ fn a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves() {
     ]);
     let l = host32(&readlane, 64);
     assert_eq!((l.barriers, l.exchanges), (6, true));
-    // Two console waves, no console flow: the first lane read alone is the console wave's too,
-    // through an exchange of its own (#5); it read each host wave's first lane, with none.
-    let alone = host32(&[FIRST[0], 0x7E0A_0202, S_ENDPGM], 128); // v_mov_b32 v5, s2
-    assert_eq!((alone.barriers, alone.exchanges), (4, true));
+    // Two console waves, no console flow: `split_wave_tests` (victory-gpu) runs those on Metal.
     // LDS written and read behind such a branch (over 6 words): console flow syncs it too.
     let mut lds = FIRST.to_vec();
     lds[2] = 0xBF84_0006; // s_cbranch_scc0 6

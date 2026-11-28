@@ -401,7 +401,9 @@ impl Lower<'_> {
     pub(super) fn split_first_lane(&mut self, inst: &crate::ir::Inst, a: V) -> Result<Option<V>, Why> {
         use crate::gfx10::{Fields, Operand};
         use crate::ir::Reg;
-        if !self.host32 || !self.halves {
+        // One host wave a group, or the paired form (one host wave a console wave): exact.
+        let lanes = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+        if !self.host32 || self.paired || lanes <= 32 {
             return Ok(None);
         }
         let source = match &inst.fields {
@@ -418,6 +420,10 @@ impl Lower<'_> {
             && self.wave_uniform(inst, reg, v)
         {
             return Ok(None);
+        }
+        if !self.halves {
+            // Lowered again with the console's lanes, which turn the halves on.
+            return Err(super::FIRST_LANE_ACROSS_HALVES);
         }
         // Refused as any exchange in divergent code ([`super::DIVERGENT_EXCHANGE`]), so a
         // program the predication or console flow takes is retried there.

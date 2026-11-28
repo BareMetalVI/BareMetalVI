@@ -289,7 +289,8 @@ fn lower_program(parts: &Parts, guessed: bool, console_cf: bool, keep: Option<&K
     PASSES.set(0);
     // Compute programs hold masks the structurisation cannot see into
     // (built from scalars, shifted) only with the console's lanes: asked
-    // for when the first try finds one used.
+    // for when the first try finds one used. So do first lane reads of a
+    // value that can differ between the halves of a console wave (#5).
     let mut console = false;
     // Pixel programs read their barycentric inputs as data from `SV_Barycentrics`: asked for
     // when the first try is refused for one.
@@ -312,9 +313,13 @@ fn lower_program(parts: &Parts, guessed: bool, console_cf: bool, keep: Option<&K
                 }
             }
             Err(Stop::Fail(ShaderError::Unsupported {
-                what: "an opaque lane mask" | "a constant lane mask",
+                what: "an opaque lane mask" | "a constant lane mask" | FIRST_LANE_ACROSS_HALVES,
                 ..
-            })) if !console && parts.native.stage == HwStage::Cs => console = true,
+            })) if !console && parts.native.stage == HwStage::Cs => {
+                console = true;
+                // Joins the first try gave up on for a first lane read have one now.
+                bad.retain(|_, why| *why != FIRST_LANE_ACROSS_HALVES);
+            }
             Err(Stop::Fail(ShaderError::Unsupported { what: BARYCENTRICS_READ, .. }))
                 if !barycentrics && parts.native.stage == HwStage::Ps =>
             {
@@ -1163,12 +1168,6 @@ impl<'a> Lower<'a> {
                         || n.starts_with("v_permlane")
                         || n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                        // The console wave's first lane, not each host wave's (#5), unless it
-                        // is a waterfall loop's read (the lane's own), or of a scalar, a constant
-                        // or a VGPR just moved from one (each half's first lane holds it).
-                        || (n == "v_readfirstlane_b32"
-                            && !i.writes.iter().any(|w| x.res.waterfall.reads.contains(&w.1))
-                            && !first_lane_of_a_scalar(p, i))
                         // One atomic per console wave; addresses by console lane.
                         || matches!(n, "ds_append" | "ds_consume")
                         || n.contains("addtid")
@@ -17662,6 +17661,11 @@ pub(crate) const PAIRED_THREAD_COUNTS: &str =
 
 /// The refusal of LDS a split console wave shares in divergent code.
 pub(crate) const SPLIT_LDS: &str = "LDS shared in a wave the host splits, in divergent code";
+/// A first lane read of a value that can differ between the halves of a console wave, in a
+/// program lowered without the console's lanes: lowered again with them (`lower_program`), so
+/// the halves can exchange it (#5).
+pub(crate) const FIRST_LANE_ACROSS_HALVES: &str =
+    "a first lane read across the two host waves of a console wave, without the console's lanes";
 /// The refusal of a cross-lane operation between host waves in divergent code.
 pub(crate) const DIVERGENT_EXCHANGE: &str = "a cross-lane operation between host waves in divergent code";
 /// A scheduled title barrier must occur once on every original exit path.
@@ -17868,31 +17872,6 @@ fn barrier_phases(p: &Program) -> Vec<Option<u64>> {
             return entry;
         }
     }
-}
-
-/// Whether `v_readfirstlane_b32` `i` reads a scalar, a constant, or a VGPR whose value a plain
-/// `v_mov_b32` moved from one under the same EXEC: every lane the read sees holds the same value,
-/// so each host half's first lane reads it.
-fn first_lane_of_a_scalar(p: &Program, i: &Inst) -> bool {
-    let Fields::Valu(v) = &i.fields else {
-        return false;
-    };
-    let reg = match v.src.first() {
-        Some(Operand::Vector { reg, .. }) => *reg,
-        Some(_) => return true,
-        None => return false,
-    };
-    let Some(value) = i.read(Reg::V(reg)) else {
-        return false;
-    };
-    p.blocks.iter().flat_map(|b| b.insts.iter()).any(|d| {
-        d.writes.iter().any(|w| w.1 == value)
-            && d.name() == "v_mov_b32"
-            && matches!(&d.fields, Fields::Valu(m) if m.dpp.is_none() && m.sdwa.is_none()
-                && matches!(m.src.first(), Some(Operand::Scalar { .. } | Operand::Const(_) | Operand::Literal(_))))
-            && d.read(Reg::S(EXEC)) == i.read(Reg::S(EXEC))
-            && d.read(Reg::S(EXEC + 1)) == i.read(Reg::S(EXEC + 1))
-    })
 }
 
 /// SCC values that can differ between the host waves of one console wave:
