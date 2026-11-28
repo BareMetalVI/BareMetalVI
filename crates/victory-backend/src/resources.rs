@@ -423,6 +423,8 @@ pub enum Cull {
     Front,
     #[default]
     Back,
+    /// Both faces (the console's cull mode 3): the draw rasterizes nothing.
+    All,
 }
 
 /// `D3D12_BLEND`.
@@ -522,6 +524,8 @@ pub struct StencilFace {
 pub struct StencilState {
     pub read_mask: u8,
     pub write_mask: u8,
+    /// The back face's read and write masks (the console has its own; D3D12 shares the front's).
+    pub back_masks: (u8, u8),
     pub front: StencilFace,
     pub back: StencilFace,
 }

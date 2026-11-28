@@ -315,7 +315,10 @@ pub struct Sampler(Retained<ProtocolObject<dyn MTLSamplerState>>);
 pub struct RenderPipeline {
     pso: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     depth: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
-    cull: MTLCullMode,
+    /// None: both faces are culled, so its draws are not encoded.
+    // shortcut: that also skips their vertex or mesh program, whose side effects (stores) a GPU
+    // culling both faces would still run; rasterization-disabled pipelines would keep them.
+    cull: Option<MTLCullMode>,
     raster: Raster,
     /// The pipeline's target has a stencil plane (the pass attaches it too).
     stencil: bool,
@@ -515,8 +518,9 @@ fn stencil_face(f: &StencilFace, s: &StencilState) -> Retained<MTLStencilDescrip
     d.setDepthFailureOperation(stencil_op(f.depth_fail));
     d.setDepthStencilPassOperation(stencil_op(f.pass));
     d.setStencilCompareFunction(compare(f.compare));
-    d.setReadMask(u32::from(s.read_mask));
-    d.setWriteMask(u32::from(s.write_mask));
+    let (read, write) = if std::ptr::eq(f, &s.back) { s.back_masks } else { (s.read_mask, s.write_mask) };
+    d.setReadMask(u32::from(read));
+    d.setWriteMask(u32::from(write));
     d
 }
 
@@ -2206,9 +2210,11 @@ impl Metal {
                 .expect("depth state")
         });
         let cull = match d.cull {
-            Cull::None => MTLCullMode::None,
-            Cull::Front => MTLCullMode::Front,
-            Cull::Back => MTLCullMode::Back,
+            Cull::None => Some(MTLCullMode::None),
+            Cull::Front => Some(MTLCullMode::Front),
+            Cull::Back => Some(MTLCullMode::Back),
+            // Metal has no mode for both: such a pipeline's draws are not encoded.
+            Cull::All => None,
         };
         Ok(RenderPipeline {
             pso,
@@ -4117,8 +4123,11 @@ impl Metal {
                 e.endEncoding();
                 return Err("rectangle output expansion requires a non-indexed draw".into());
             }
+            let Some(cull) = d.pipeline.cull else {
+                continue;
+            };
             e.setRenderPipelineState(&d.pipeline.pso);
-            e.setCullMode(d.pipeline.cull);
+            e.setCullMode(cull);
             let r = &d.pipeline.raster;
             e.setFrontFacingWinding(if r.front_ccw {
                 MTLWinding::CounterClockwise
@@ -4736,7 +4745,7 @@ mod render_target_tests {
         let pipeline = RenderPipeline {
             pso: metal.dev.newRenderPipelineStateWithDescriptor_error(&pipeline_desc).unwrap(),
             depth: None,
-            cull: MTLCullMode::None,
+            cull: Some(MTLCullMode::None),
             raster: Raster::default(),
             stencil: false,
             targetless: false,

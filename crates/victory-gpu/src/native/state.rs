@@ -107,6 +107,8 @@ pub struct Graphics {
     depth_func: u32,
     stencil_enable: bool,
     stencil_masks: (u8, u8),
+    /// The back face's, when it has its own (`DB_STENCILREFMASK_BF` with BACKFACE_ENABLE).
+    back_stencil_masks: Option<(u8, u8)>,
     /// Front then back: fail, depth fail, pass, compare.
     stencil_faces: [[u32; 4]; 2],
     inputs: Vec<Input>,
@@ -145,6 +147,7 @@ impl Default for Graphics {
             depth_func: 2,
             stencil_enable: false,
             stencil_masks: (0xff, 0xff),
+            back_stencil_masks: None,
             stencil_faces: [[1, 1, 1, 8]; 2],
             inputs: Vec::new(),
             topology_type: 0,
@@ -161,6 +164,9 @@ fn word(at: *const u8, byte: usize) -> u32 {
     // SAFETY: the caller passes a whole subobject, whose layout names `byte`.
     unsafe { at.add(byte).cast::<u32>().read_unaligned() }
 }
+
+/// Ours, past D3D12's cull modes (1 none, 2 front, 3 back): both faces ([`Cull::All`]).
+const CULL_ALL: u32 = 4;
 
 impl Graphics {
     /// Takes in one subobject of a stream: its type, then its data at +4 (+8 for those holding
@@ -313,9 +319,11 @@ impl Graphics {
         if mode & 3 == 3 {
             crate::kit::note("cull value 3 (both faces):", || format!("mode {mode:#x}"));
         }
+        // CULL_FRONT is bit 0 and CULL_BACK bit 1: both cull every triangle.
         g.cull = match mode & 3 {
             1 => 2,
             2 => 3,
+            3 => CULL_ALL,
             _ => 1,
         };
         // FACE 0: counter-clockwise is front.
@@ -345,6 +353,10 @@ impl Graphics {
         // Front, then back (the front's unless BACKFACE_ENABLE): fail, pass and depth fail ops.
         let front = (stencil & 0xfff, depth >> 8 & 7);
         let back = if depth & 0x80 != 0 { (stencil >> 12 & 0xfff, depth >> 20 & 7) } else { front };
+        // Its masks too: STENCILMASK and STENCILWRITEMASK, as in the front's register.
+        if depth & 0x80 != 0 {
+            g.back_stencil_masks = Some(((back_refmask >> 8) as u8, (back_refmask >> 16) as u8));
+        }
         for (face, (ops, func)) in g.stencil_faces.iter_mut().zip([front, back]) {
             *face = [stencil_op_hw(ops & 0xf), stencil_op_hw(ops >> 8 & 0xf), stencil_op_hw(ops >> 4 & 0xf), func + 1];
         }
@@ -558,6 +570,7 @@ impl Graphics {
         self.stencil_enable.then(|| StencilState {
             read_mask: self.stencil_masks.0,
             write_mask: self.stencil_masks.1,
+            back_masks: self.back_stencil_masks.unwrap_or(self.stencil_masks),
             front: face(self.stencil_faces[0]),
             back: face(self.stencil_faces[1]),
         })
@@ -567,6 +580,7 @@ impl Graphics {
         match self.cull {
             1 => Cull::None,
             2 => Cull::Front,
+            CULL_ALL => Cull::All,
             _ => Cull::Back,
         }
     }
@@ -954,6 +968,7 @@ mod tests {
             image[at - 6] = 0x0020_02e7;
             image[at - 5] = 0x0003_0030;
             image[at - 4] = 0x0180_ff00;
+            image[at - 3] = 0x0180_ff00;
             image[at - 1] = 0xf000_001f;
             // Polygon offset: clamp 0.003, slope scale 16 (1.0 in D3D12's units), bias 29.
             image[at - 9] = 0.003f32.to_bits();
@@ -973,6 +988,18 @@ mod tests {
             assert_eq!(g.bias, (29, 0.003, 1.0));
             // Metal's order: bias, slope scale, clamp.
             assert_eq!(g.raster().depth_bias, (29.0, 1.0, 0.003));
+            // BACKFACE_ENABLE is set (0x80 of DB_DEPTH_CONTROL): the back face's own masks.
+            assert_eq!(g.stencil().map(|s| s.back_masks), Some((0xff, 0x80)));
+            // Both faces culled: nothing is drawn. Back-face masks 0x0f and 0x3c.
+            image[at - 12] = 0x0020_1a43;
+            image[at - 3] = 0x013c_0f00;
+            let g = Graphics::guess_from(&image);
+            assert_eq!(g.cull(), Cull::All);
+            let s = g.stencil().unwrap();
+            assert_eq!(((s.read_mask, s.write_mask), s.back_masks), ((0xff, 0x80), (0x0f, 0x3c)));
+            // Without BACKFACE_ENABLE the back face takes the front's.
+            image[at - 6] &= !0x80;
+            assert_eq!(Graphics::guess_from(&image).stencil().map(|s| s.back_masks), Some((0xff, 0x80)));
             // Without POLY_OFFSET_FRONT_ENABLE there is no bias.
             image[at - 12] &= !(1 << 11);
             assert_eq!(Graphics::guess_from(&image).bias, (0, 0.0, 0.0));

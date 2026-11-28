@@ -359,6 +359,7 @@ fn stencil_test_and_reference_are_applied() {
     let stencil = |compare, pass| StencilState {
         read_mask: 0xff,
         write_mask: 0xff,
+        back_masks: (0xff, 0xff),
         front: face(compare, pass),
         back: face(compare, pass),
     };
@@ -417,6 +418,7 @@ fn depth_only_clear_preserves_stencil() {
         StencilState {
             read_mask: 0xff,
             write_mask: 0xff,
+            back_masks: (0xff, 0xff),
             front: face,
             back: face,
         }
@@ -459,6 +461,7 @@ fn stencil_clears_select_the_requested_planes_and_value() {
         d.stencil = Some(StencilState {
             read_mask: 0xff,
             write_mask: 0xff,
+            back_masks: (0xff, 0xff),
             front: face,
             back: face,
         });
@@ -593,7 +596,7 @@ fn depth_a_compute_shader_writes_is_what_draws_test_equal_against() {
     let face = StencilFace { fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Keep, compare: Compare::Equal };
     let pso = r.pipeline(Some(Format::D32FloatS8), &[], |d| {
         d.depth_test = Some((false, Compare::Equal));
-        d.stencil = Some(StencilState { read_mask: 0xff, write_mask: 0, front: face, back: face });
+        d.stencil = Some(StencilState { read_mask: 0xff, write_mask: 0, back_masks: (0xff, 0), front: face, back: face });
     });
     let whole = |c| [vertex(-1.0, -1.0, c), vertex(3.0, -1.0, c), vertex(-1.0, 3.0, c)];
     let mut l = r.list(&color, None, [0.0, 0.0, 1.0, 1.0]);
