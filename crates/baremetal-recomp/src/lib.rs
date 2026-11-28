@@ -20,15 +20,13 @@ type Tables = BTreeMap<u64, Vec<u64>>;
 
 fn tables_for(img: &Image, f: &Func, ins: &[iced_x86::Instruction]) -> Tables {
     let base = img.info.image_base;
-    analyze::find_jump_tables(img, f, ins)
-        .iter()
-        .map(|t| {
-            (
-                base + t.jmp_rva as u64,
-                t.targets.iter().map(|&r| base + r as u64).collect(),
-            )
-        })
-        .collect()
+    // A jump can have several tables (an interpreter's alternative handler tables): its cases are all of theirs.
+    let mut m = Tables::new();
+    for t in analyze::find_jump_tables(img, f, ins) {
+        let v: &mut Vec<u64> = m.entry(base + t.jmp_rva as u64).or_default();
+        v.extend(t.targets.iter().map(|&r| base + r as u64).filter(|x| !v.contains(x)).collect::<Vec<_>>());
+    }
+    m
 }
 
 /// Entry-point functions with their chained `.pdata` parts attached (cold blocks and funclets

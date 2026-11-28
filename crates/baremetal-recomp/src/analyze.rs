@@ -180,15 +180,19 @@ pub fn find_jump_tables_ext(
     for (n, j) in ins.iter().enumerate() {
         if j.code() == Code::Jmp_rm64 && j.op0_kind() == OpKind::Memory {
             // `jmp qword ptr [base + 8*idx]`: a table of 64-bit addresses (an interpreter's handlers, each ending in
-            // the same dispatch: rva 0x3de2612, 530 of them), its base an `lea base, [rip + table]` of the function,
-            // the last one before (else the first after: the interpreter sets the register once, at its top).
+            // the same dispatch: rva 0x3de2612, 530 of them), its base an `lea base, [rip + table]` of the function.
+            // Every such `lea` of the function is a table: an interpreter can pick one of several tables of handlers
+            // on entry (rva 0x5141259: `lea rdx` of two side-by-side tables on two paths into one dispatch), and only
+            // taking the nearest one left the other's handlers with no entry.
             let b = j.memory_base();
             if j.memory_index_scale() == 8 && j.memory_index() != Register::None && b != Register::None && !j.is_ip_rel_memory_operand() {
-                let is_lea = |i: &&Instruction| i.code() == Code::Lea_r64_m && i.is_ip_rel_memory_operand() && i.op0_register() == b;
-                if let Some(lea) = ins[..n].iter().rev().find(is_lea).or_else(|| ins[n..].iter().find(is_lea)) {
+                let mut seen = HashSet::new();
+                for lea in ins.iter().filter(|i| i.code() == Code::Lea_r64_m && i.is_ip_rel_memory_operand() && i.op0_register() == b) {
                     let lea_rva = (lea.ip_rel_memory_address().wrapping_sub(base)) as u32;
                     let table_rva = lea_rva.wrapping_add(j.memory_displacement64() as u32);
-                    found.push(((j.ip() - base) as u32, table_rva, lea_rva, Entry::Abs64, None));
+                    if seen.insert(table_rva) {
+                        found.push(((j.ip() - base) as u32, table_rva, lea_rva, Entry::Abs64, None));
+                    }
                 }
             }
             continue;
@@ -1346,6 +1350,58 @@ mod tests {
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].targets, handlers);
         assert!(!tables[0].bounded);
+    }
+
+    /// An interpreter that picks one of two side-by-side tables of handlers on entry (rva 0x5141259: `lea rdx` of
+    /// either on two paths into one `jmp [rdx + 8*rax]`). The handlers only the first table names need cases too.
+    #[test]
+    fn an_interpreter_with_two_tables_gives_the_dispatch_the_handlers_of_both() {
+        let mut words: Vec<u64> = vec![0; 4];
+        for pass in 0..2 {
+            let mut a = CodeAssembler::new(64).unwrap();
+            let (mut t0, mut t1, mut other, mut dispatch) = (a.create_label(), a.create_label(), a.create_label(), a.create_label());
+            let (mut h0, mut h1, mut h2) = (a.create_label(), a.create_label(), a.create_label());
+            a.test(ecx, ecx).unwrap();
+            a.je(other).unwrap();
+            a.lea(rdx, ptr(t0)).unwrap();
+            a.jmp(dispatch).unwrap();
+            a.set_label(&mut other).unwrap();
+            a.lea(rdx, ptr(t1)).unwrap();
+            a.set_label(&mut dispatch).unwrap();
+            a.movzx(eax, byte_ptr(rsi)).unwrap();
+            a.inc(rsi).unwrap();
+            a.jmp(qword_ptr(rdx + rax * 8)).unwrap();
+            for h in [&mut h0, &mut h1] {
+                a.set_label(h).unwrap();
+                a.lea(rdx, ptr(t1)).unwrap();
+                a.jmp(dispatch).unwrap();
+            }
+            a.set_label(&mut h2).unwrap();
+            a.ret().unwrap();
+            a.set_label(&mut t0).unwrap();
+            a.dq(&words[..2]).unwrap();
+            a.set_label(&mut t1).unwrap();
+            a.dq(&words[2..]).unwrap();
+            let r = a.assemble_options(CODE, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+            let ip = |l: &CodeLabel| r.label_ip(l).unwrap();
+            if pass == 0 {
+                words = vec![ip(&h0), ip(&h2), ip(&h1), ip(&h2)];
+                continue;
+            }
+            let rva = |x: u64| (x - BASE) as u32;
+            let f = Func { begin: rva(CODE), end: rva(ip(&t0)), unwind: 0, chained: false };
+            let want = vec![rva(ip(&h0)), rva(ip(&h1)), rva(ip(&h2))];
+            let bytes = r.inner.code_buffer;
+            let read = |x: u32| {
+                let o = (x - f.begin) as usize;
+                bytes.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            };
+            let ins = decode(&bytes[..(f.end - f.begin) as usize]);
+            let mut cases: Vec<u32> = find_jump_tables_with(BASE, &read, &f, &ins).iter().flat_map(|t| t.targets.clone()).collect();
+            cases.sort_unstable();
+            cases.dedup();
+            assert_eq!(cases, want);
+        }
     }
 
     #[test]
