@@ -3111,13 +3111,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(())
     }
 
-    /// The four dwords of a heap entry in the view addresses: a buffer view's title address
-    /// (dword 0, and dword 1 bits 0-15), stride (dword 1 bits 16-29) and record count (dword 2)
-    /// ([`super::descriptors::buffer_words`]), a texture view's size fields
-    /// ([`crate::descriptor::texture_words`]), zeros for anything else.
-    fn address_words(&self, view: Option<&crate::descriptor::View>) -> [u32; 4] {
+    /// The eight dwords of a heap entry in the view addresses (32 bytes, as a heap record): a
+    /// view's title address in dword 0, then a texture view's size and array fields
+    /// ([`crate::descriptor::texture_words`], with its texture bit in dword 1 bit 0) or a buffer
+    /// view's address high (dword 1 bits 0-15), stride (bits 16-29), record count (dword 2) and a
+    /// nominal format and type word (dword 3) ([`super::descriptors::buffer_words`]); zeros for a
+    /// null view (address 0) and anything else.
+    fn address_words(&self, view: Option<&crate::descriptor::View>) -> [u32; 8] {
         use crate::descriptor::View;
-        let Some(view) = view else { return [0; 4] };
+        let Some(view) = view else { return [0; 8] };
         let resources = self.resources.borrow();
         // Native keys can be opaque (including placed hashes), and records can outlive
         // registrations. texture_words dereferences object views: only pass real Resources.
@@ -3131,18 +3133,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if texture && let Some(words) = crate::descriptor::texture_words(view) {
             return words;
         }
-        // 437's mirror gives the address words only (mirror_tests); 724f81e6's full words stay
-        // out of this path until those tests and the reference host agree.
-        match decode(view, &resources) {
-            Some(Decoded::Buffer { addr, .. }) => [addr as u32, (addr >> 32) as u32 & 0xFFFF, 0, 0],
-            _ => [0; 4],
+        // A buffer's dword 3 keeps its type field (bits 28-31) below 8, an image's 8 and up: the
+        // translator tells the two apart there. A null view reads all 0 (#545).
+        match super::descriptors::buffer_words(view, &resources) {
+            Some(w) if w[0] != 0 || w[1] & 0xFFFF != 0 => [w[0], w[1], w[2], w[3], 0, 0, 0, 0],
+            _ => [0; 8],
         }
     }
 
     /// The view addresses of `heap` (the translator's root SRV `t1` of the memory space,
     /// `victory_shader::emit`, "View addresses"): per title entry, four dwords of the console
     /// descriptor as far as the host knows them ([`Self::address_words`]), so a shader that walks
-    /// a BVH from its SRV's address, or sizes a texture from its descriptor, reads them. 16 bytes
+    /// a BVH from its SRV's address, or sizes a texture from its descriptor, reads them. 32 bytes
     /// an entry. Made at first use from the heap as the title's memory has it now and kept
     /// current by [`Self::mirror`]. shortcut: an entry the title copied as bytes outside a bound
     /// table keeps its old words until it is mirrored.
@@ -3150,12 +3152,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(made) = &*heap.addresses.borrow() {
             return Ok(made.clone());
         }
-        let pages = Rc::new(Pages::new(&self.backend, heap.count.max(1) * 16)?);
+        let pages = Rc::new(Pages::new(&self.backend, heap.count.max(1) * 32)?);
         let step = Self::step(heap.kind);
         for index in 0..heap.count {
             let view = crate::descriptor::view(heap.start + index as u64 * step);
             if view.is_some() {
-                pages.write_at(4 * index, &self.address_words(view.as_ref()));
+                pages.write_at(8 * index, &self.address_words(view.as_ref()));
             }
         }
         *heap.addresses.borrow_mut() = Some(pages.clone());
