@@ -1116,6 +1116,136 @@ fn a_buffer_store_straddling_title_pages_apart_in_the_pool_writes_each_dword_whe
     check_straddling_store(&translate_root_view(&store, ResourceType::Uav), true);
 }
 
+/// A half at `SPLIT + 0xFFFF`, the first page's last byte (0x44) and the next page's first (0x85),
+/// read unsigned and signed into `v2` and `v3` by `load` and stored by every lane at
+/// `VA_A + 8 * lane` (#5). Before, the high byte was read from the pool after the first page.
+fn check_straddling_half_load(cs: &HostShader, view: bool) {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    split_pages(&t, &f);
+    f.put(0x4_FFFF, &[0x44u8]);
+    f.put(0x8_0000, &[0x85u8]);
+    run_straddling(&mut t, cs, view);
+    assert_eq!(f.get(0x2_0000, 128), [0x8544, 0xFFFF_8544].repeat(64));
+}
+
+/// `v_lshlrev_b32 v1, 3, v0; v_mov_b32 v6, 0` before, and the store of `v[2:3]` after, `load`.
+fn half_load_program(load: &[u32], view: bool) -> Vec<u32> {
+    [
+        &[0x3402_0083, 0x7E0C_0280][..],
+        if view { &root_descriptor!()[..] } else { &[] },
+        load,
+        &[
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xDC74_8000, 0x0000_0201, // global_store_dwordx2 v1, v[2:3], s[0:1]
+            0xBF81_0000, // s_endpgm
+        ],
+    ]
+    .concat()
+}
+
+/// `global_load_ushort`/`sshort` of a half straddling two title pages apart in the pool.
+#[test]
+fn a_global_half_load_straddling_title_pages_apart_in_the_pool_reads_its_high_byte_where_the_title_has_it() {
+    let load = half_load_program(
+        &[
+            0xDC28_8007, 0x0202_0006, // global_load_ushort v2, v6, s[2:3] offset:7
+            0xDC2C_8007, 0x0302_0006, // global_load_sshort v3, v6, s[2:3] offset:7
+        ],
+        false,
+    );
+    check_straddling_half_load(&shader(&load, 4), false);
+}
+
+/// `buffer_load_ushort`/`sshort` through a root view, straddling two title pages apart in the pool.
+#[test]
+fn a_buffer_half_load_straddling_title_pages_apart_in_the_pool_reads_its_high_byte_where_the_title_has_it() {
+    let load = half_load_program(
+        &[
+            0xE028_1007, 0x8002_0206, // buffer_load_ushort v2, v6, s[8:11], 0 offen offset:7
+            0xE02C_1007, 0x8002_0306, // buffer_load_sshort v3, v6, s[8:11], 0 offen offset:7
+        ],
+        true,
+    );
+    check_straddling_half_load(&translate_root_view(&load, ResourceType::Srv), true);
+}
+
+/// `tbuffer_load_format_x` of 16_UINT and 16_SINT through a root view, straddling two title pages
+/// apart in the pool.
+#[test]
+fn a_typed_half_load_straddling_title_pages_apart_in_the_pool_reads_its_high_byte_where_the_title_has_it() {
+    let load = half_load_program(
+        &[
+            0xE858_1007, 0x8002_0206, // tbuffer_load_format_x v2, v6, s[8:11], 0 format:[BUF_FMT_16_UINT] offen offset:7
+            0xE860_1007, 0x8002_0306, // tbuffer_load_format_x v3, v6, s[8:11], 0 format:[BUF_FMT_16_SINT] offen offset:7
+        ],
+        true,
+    );
+    check_straddling_half_load(&translate_root_view(&load, ResourceType::Srv), true);
+}
+
+/// `buffer_store_short` of 0x8544 through a root UAV, straddling two title pages apart in the
+/// pool: its low byte ends the first page, its high byte starts the next, and the bytes around
+/// them and the pool after the first page are left alone (#5).
+#[test]
+fn a_buffer_half_store_straddling_title_pages_apart_in_the_pool_writes_its_high_byte_where_the_title_has_it() {
+    let store = [
+        &[
+            0x7E04_02FF, 0x0000_8544, // v_mov_b32 v2, 0x8544
+            0x7E0C_0280, // v_mov_b32 v6, 0
+        ][..],
+        &root_descriptor!(),
+        &[
+            0xE068_1007, 0x8002_0206, // buffer_store_short v2, v6, s[8:11], 0 offen offset:7
+            // global_store_dword v6, v2, s[0:1]: a program using title memory reads its root
+            // views through the page table.
+            0xDC70_8000, 0x0000_0206,
+            0xBF81_0000, // s_endpgm
+        ],
+    ]
+    .concat();
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    split_pages(&t, &f);
+    run_straddling(&mut t, &translate_root_view(&store, ResourceType::Uav), true);
+    assert_eq!(f.get(0x4_FFFC, 1), [0x44EE_EEEE]);
+    assert_eq!(f.get(0x8_0000, 1), [0xEEEE_EE85]);
+    assert_eq!(f.get(0x5_0000, 1), [CANARY], "written past the first page in the pool");
+}
+
+/// `buffer_store_short` of 0x8544 through a root UAV at byte offsets 0 to 3 of the first page's
+/// last two dwords (one page): its two bytes land there and only there, at 3 across the dwords.
+#[test]
+fn a_buffer_half_store_at_each_byte_of_a_dword_writes_its_two_bytes() {
+    for k in 0..4u32 {
+        let store = [
+            &[
+                0x7E04_02FF, 0x0000_8544, // v_mov_b32 v2, 0x8544
+                0x7E0C_0280, // v_mov_b32 v6, 0
+            ][..],
+            &root_descriptor!(),
+            &[
+                0xE068_1000 | k, 0x8002_0206, // buffer_store_short v2, v6, s[8:11], 0 offen offset:k
+                0xDC70_8000, 0x0000_0206, // global_store_dword v6, v2, s[0:1]
+                0xBF81_0000, // s_endpgm
+            ],
+        ]
+        .concat();
+        let Some(mut t) = title() else { return };
+        let f = Fixture::new(&t);
+        split_pages(&t, &f);
+        run_straddling(&mut t, &translate_root_view(&store, ResourceType::Uav), true);
+        let mut want = [0xEEu8; 8];
+        want[k as usize] = 0x44;
+        want[k as usize + 1] = 0x85;
+        let want = [
+            u32::from_le_bytes(want[..4].try_into().unwrap()),
+            u32::from_le_bytes(want[4..].try_into().unwrap()),
+        ];
+        assert_eq!(f.get(0x4_FFF8, 2), want, "at byte {k}");
+    }
+}
+
 /// The table follows the title's maps: the same dispatch, the same title addresses, after the title
 /// mapped the pages somewhere else.
 #[test]

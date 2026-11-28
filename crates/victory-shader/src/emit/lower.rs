@@ -1558,10 +1558,19 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let bytes = sub.map_or(4 * n, |(width, _)| width / 8);
+        let half = matches!(sub, Some((16, _)));
         let mut tail = None;
+        // A half at a dword's last byte: the next page's view for the next dword, where that
+        // lies on the next 64 KiB page (#5).
+        let mut half_tail = None;
         let (h, off) = if a.param == MEMORY {
             let (lo, hi) = self.global_address(inst)?;
             tail = self.memory_tail(lo, hi, bytes, false);
+            if half {
+                let not3 = self.s.m.i32(!3);
+                let aligned = self.s.m.bin(self.cur, Bin::And, lo, not3);
+                half_tail = self.memory_tail(aligned, hi, 8, false);
+            }
             let (h, off) = self.memory(lo, hi, bytes, false, guard);
             (Some(h), off)
         } else {
@@ -1579,6 +1588,11 @@ impl<'a> Lower<'a> {
                     words: [0, 0],
                 };
                 tail = self.raw_view_tail(&src, off, bytes, false);
+                if half {
+                    let not3 = self.s.m.i32(!3);
+                    let aligned = self.s.m.bin(self.cur, Bin::And, off, not3);
+                    half_tail = self.raw_view_tail(&src, aligned, 8, false);
+                }
                 let (h, off) = self.raw_view((b, i), &src, off, bytes, (11, 0), false, guard)?;
                 (Some(h), off)
             }
@@ -1614,7 +1628,8 @@ impl<'a> Lower<'a> {
                 Some((width, signed)) => {
                     // The dword holding the field's first byte; a 16-bit field at a dword's
                     // last byte continues in the next dword, read at `+ 4` the same way (so
-                    // through the same view), and its low byte is joined to the first's top.
+                    // through the same view, or the next page's where it lies there), and its
+                    // low byte is joined to the first's top.
                     let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
                     let at = self.s.m.bin(c, Bin::And, off, not3);
                     let w = dword(self, at)?;
@@ -1626,6 +1641,7 @@ impl<'a> Lower<'a> {
                             (self.s.m.i32(4), self.s.m.i32(8), self.s.m.i32(0));
                         let next = self.s.m.bin(c, Bin::Add, at, four);
                         let high = dword(self, next)?;
+                        let high = self.tail_pick(half_tail, 1, high);
                         let high = self.s.m.bin(c, Bin::Shl, high, eight);
                         let straddles = self.s.m.cmp(c, pred::EQ, byte, three);
                         let high = self.s.m.select(c, straddles, high, zero);
@@ -5025,6 +5041,54 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Shl, byte, three)
     }
 
+    /// For an LDS half at byte address `a + offset`: whether it straddles a dword (its first
+    /// byte is a dword's last), and the next dword's element, which is the last dword of LDS
+    /// where the next is past it (then `inside` is false).
+    fn lds_next(&mut self, a: V, offset: u32) -> (V, V, V) {
+        let c = self.cur;
+        let (o, three, two, one) = (self.s.m.i32(offset), self.s.m.i32(3), self.s.m.i32(2), self.s.m.i32(1));
+        let at = self.s.m.bin(c, Bin::Add, a, o);
+        let byte = self.s.m.bin(c, Bin::And, at, three);
+        let straddles = self.s.m.cmp(c, pred::EQ, byte, three);
+        let index = self.s.m.bin(c, Bin::LShr, at, two);
+        let next = self.s.m.bin(c, Bin::Add, index, one);
+        let count = self.s.m.i32(self.s.lds_dwords);
+        let inside = self.s.m.cmp(c, pred::IULT, next, count);
+        let last = self.s.m.i32(self.s.lds_dwords.saturating_sub(1));
+        let next = self.s.m.select(c, inside, next, last);
+        let lds = self.s.lds();
+        (straddles, inside, self.s.m.element(c, lds, next))
+    }
+
+    /// The next LDS dword's low byte, at bit 8, for a half at byte address `a + offset` that
+    /// straddles a dword; 0 otherwise, or past the end of LDS.
+    fn lds_next_byte(&mut self, a: V, offset: u32) -> V {
+        let (straddles, inside, p) = self.lds_next(a, offset);
+        let c = self.cur;
+        let w = self.s.m.load(c, p);
+        let (eight, zero) = (self.s.m.i32(8), self.s.m.i32(0));
+        let high = self.s.m.bin(c, Bin::Shl, w, eight);
+        let take = self.s.m.bin(c, Bin::And, straddles, inside);
+        self.s.m.select(c, take, high, zero)
+    }
+
+    /// For a write of half `x` at byte address `a + offset`: the next LDS dword and the AND and
+    /// OR that put `x`'s high byte in its low byte where the half straddles a dword (and the
+    /// next dword is inside LDS); masks that change nothing otherwise.
+    fn lds_next_dword(&mut self, a: V, offset: u32, x: V) -> (V, V, V) {
+        let (straddles, inside, p) = self.lds_next(a, offset);
+        let c = self.cur;
+        let take = self.s.m.bin(c, Bin::And, straddles, inside);
+        let (eight, byte, all, low) =
+            (self.s.m.i32(8), self.s.m.i32(0xFF), self.s.m.i32(u32::MAX), self.s.m.i32(!0xFF));
+        let high = self.s.m.bin(c, Bin::LShr, x, eight);
+        let high = self.s.m.bin(c, Bin::And, high, byte);
+        let zero = self.s.m.i32(0);
+        let keep = self.s.m.select(c, take, low, all);
+        let set = self.s.m.select(c, take, high, zero);
+        (p, keep, set)
+    }
+
     /// Whether constant mask data `lo` (and in wave64 the value `hi` of its
     /// high dword) holds every lane (`Some(true)`) or none (`Some(false)`).
     fn all_or_none(&self, lo: V, hi: Option<Value>) -> Option<bool> {
@@ -6437,7 +6501,9 @@ impl<'a> Lower<'a> {
         let a = self.vgprs(inst, addr.as_ref().ok_or_else(no_address)?, 1)?[0];
         // shortcut: LDS addresses are taken as aligned to what they access
         // and in bounds (out-of-bounds console accesses read 0 and drop
-        // writes).
+        // writes); a half at a dword's last byte reaches the next dword
+        // (guess: unaligned LDS access, as `SH_MEM_CONFIG.alignment_mode =
+        // UNALIGNED` gives, like the buffer halves).
         let dword = |l: &mut Self, bytes: u32| -> V {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
@@ -6482,7 +6548,14 @@ impl<'a> Lower<'a> {
                 let p = dword(self, offset);
                 let x = self.s.m.load(c, p);
                 let sh = self.lds_shift(a, offset);
-                let x = self.s.m.bin(c, Bin::LShr, x, sh);
+                let mut x = self.s.m.bin(c, Bin::LShr, x, sh);
+                if bits == 16 {
+                    // A half at a dword's last byte continues in the next dword's low byte
+                    // (#5); past the end of LDS that byte reads 0, as the console's
+                    // out-of-bounds LDS reads do.
+                    let high = self.lds_next_byte(a, offset);
+                    x = self.s.m.bin(c, Bin::Or, x, high);
+                }
                 let left = self.s.m.i32(32 - bits);
                 let x = self.s.m.bin(c, Bin::Shl, x, left);
                 let x = self
@@ -6559,10 +6632,17 @@ impl<'a> Lower<'a> {
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, part, ones);
                 let p = dword(self, offset);
+                // A half at a dword's last byte: its high byte goes to the next dword's low
+                // byte, by the same two atomics there (#5); no-ops elsewhere.
+                let next = (bits == 16).then(|| self.lds_next_dword(a, offset, x));
                 let at = self.begin_guarded(guard);
                 use super::bitcode::Rmw;
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, set);
+                if let Some((q, keep, set)) = next {
+                    self.s.m.atomic(self.cur, Rmw::And, q, keep);
+                    self.s.m.atomic(self.cur, Rmw::Or, q, set);
+                }
                 self.end_guarded(at, &[]);
                 return Ok(());
             };
@@ -8525,7 +8605,9 @@ impl<'a> Lower<'a> {
     // look up the page of their last dword too and use it for the dwords on
     // it: raw buffer loads of root views (`title_load_tail`), global, scalar,
     // scalar buffer and typed-format loads (`tail_pick`), global and raw
-    // buffer stores (`tail_store`). The rest cannot cross: single dwords and
+    // buffer stores (`tail_store`). Halves at a dword's last byte look up the
+    // page of the next dword too (global and buffer loads, typed 16-bit
+    // formats, buffer stores: #5). The rest cannot cross: single dwords and
     // the bytes and halves inside one, atomics (aligned to their size), and
     // BVH nodes (64-byte aligned, read 64 and 48 bytes at a time).
     pub(crate) fn memory(
@@ -9141,7 +9223,8 @@ impl<'a> Lower<'a> {
     /// typed loads do (channels past the format's read 0, 0, 0, 1).
     // shortcut: the descriptor's channel swizzle is taken as the identity
     // (it is for raw views and the descriptors code builds), elements of 4
-    // bytes or more as dword-aligned.
+    // bytes or more as dword-aligned. A 16-bit element at a dword's last
+    // byte reads the next dword too (`tail`: that pair's).
     fn format_load(&mut self, h: V, off: V, tail: Option<Tail>, format: u8, channels: u32) -> Result<Vec<V>, Why> {
         let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
         let c = self.cur;
@@ -9165,13 +9248,27 @@ impl<'a> Lower<'a> {
                 .collect()
         };
         let words = if total < 32 {
-            // A byte or half inside the dword that holds it.
+            // A byte or half from the dword that holds its first byte; a half at that dword's
+            // last byte continues in the next dword (through the next page's view where it lies
+            // there: `tail` is then the dword pair's), as `buffer_load_ushort` (#5).
             let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
             let at = self.s.m.bin(c, Bin::And, off, not3);
             let w = load(self, at, 1)[0];
             let byte = self.s.m.bin(c, Bin::And, off, three);
             let sh = self.s.m.bin(c, Bin::Shl, byte, three);
-            vec![self.s.m.bin(c, Bin::LShr, w, sh)]
+            let x = self.s.m.bin(c, Bin::LShr, w, sh);
+            if total == 16 {
+                let (four, eight, zero) = (self.s.m.i32(4), self.s.m.i32(8), self.s.m.i32(0));
+                let next = self.s.m.bin(c, Bin::Add, at, four);
+                let high = load(self, next, 1)[0];
+                let high = self.tail_pick(tail, 1, high);
+                let high = self.s.m.bin(c, Bin::Shl, high, eight);
+                let straddles = self.s.m.cmp(c, pred::EQ, byte, three);
+                let high = self.s.m.select(c, straddles, high, zero);
+                vec![self.s.m.bin(c, Bin::Or, x, high)]
+            } else {
+                vec![x]
+            }
         } else {
             let ws = load(self, off, total / 32);
             (0..total / 32).map(|k| self.tail_pick(tail, k, ws[k as usize])).collect()
@@ -15782,8 +15879,10 @@ impl<'a> Lower<'a> {
         }
         if let (true, Some((width, _))) = (store, sub) {
             // The field of the dword holding it, by two atomics on that dword
-            // (clear, then set): other lanes' fields in it are left alone.
-            // shortcut: the field is taken not to cross a dword.
+            // (clear, then set): other lanes' fields in it are left alone. A
+            // half at a dword's last byte puts its high byte in the next
+            // dword's low byte the same way (#5), through the next 64 KiB
+            // title page's view where that dword lies there.
             if index.is_some() {
                 return Err("a byte or half buffer store by index");
             }
@@ -15794,20 +15893,60 @@ impl<'a> Lower<'a> {
             let byte = self.s.m.bin(c, Bin::And, off, three);
             let sh = self.s.m.bin(c, Bin::Shl, byte, three);
             let field = self.s.m.i32(if width == 8 { 0xFF } else { 0xFFFF });
-            let x = self.s.m.bin(c, Bin::And, x, field);
-            let x = self.s.m.bin(c, Bin::Shl, x, sh);
+            let value = self.s.m.bin(c, Bin::And, x, field);
+            let x = self.s.m.bin(c, Bin::Shl, value, sh);
             let mask = self.s.m.bin(c, Bin::Shl, field, sh);
             let all = self.s.m.i32(u32::MAX);
             let keep = self.s.m.bin(c, Bin::Xor, mask, all);
-            let (h, at) = self.raw_view(site, src, at, 4, (11 | 0x1000, 0), true, guard)?;
+            let half = width == 16;
+            let tail = if half { self.raw_view_tail(src, at, 8, true) } else { None };
+            let span = if half { 8 } else { 4 };
+            let (h, at) = self.raw_view(site, src, at, span, (11 | 0x1000, 0), true, guard)?;
+            let c = self.cur;
+            // The next dword's AND and OR: its low byte gets the half's high byte where the
+            // half straddles, nothing changes elsewhere.
+            let next = half.then(|| {
+                let (eight, low, zero) = (self.s.m.i32(8), self.s.m.i32(!0xFF), self.s.m.i32(0));
+                let straddles = self.s.m.cmp(c, pred::EQ, byte, three);
+                let high = self.s.m.bin(c, Bin::LShr, value, eight);
+                (
+                    self.s.m.select(c, straddles, low, all),
+                    self.s.m.select(c, straddles, high, zero),
+                )
+            });
             let begin = self.begin_guarded(guard);
             let i32t = self.s.t.i32;
-            for (op, v) in [(1, keep), (2, x)] {
-                let args = [h, self.s.m.i32(op), at, iu, iu, v];
-                self.s
-                    .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+            let four = self.s.m.i32(4);
+            let after = self.s.m.bin(self.cur, Bin::Add, at, four);
+            // Each dword through one view, sent out of bounds of the other (as `tail_store`).
+            let outside = self.s.m.i32(u32::MAX - 15);
+            let mut sites = vec![(h, at, keep, x)];
+            if let Some((keep2, set2)) = next {
+                match tail {
+                    Some(t) => {
+                        let on_next = self.on_next_page(t.lo, 1);
+                        let cur = self.cur;
+                        let there = self.s.m.bin(cur, Bin::Add, t.base, four);
+                        let here = self.s.m.select(cur, on_next, outside, after);
+                        let there = self.s.m.select(cur, on_next, there, outside);
+                        sites.push((h, here, keep2, set2));
+                        sites.push((t.h, there, keep2, set2));
+                    }
+                    None => sites.push((h, after, keep2, set2)),
+                }
             }
-            self.mark_view_write(h, at, 4, None);
+            for &(view, byte_at, keep, set) in &sites {
+                for (op, v) in [(1, keep), (2, set)] {
+                    let args = [view, self.s.m.i32(op), byte_at, iu, iu, v];
+                    self.s
+                        .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+                }
+            }
+            self.mark_view_write(h, at, span, None);
+            if let (Some(t), true) = (tail, half) {
+                let there = self.s.m.bin(self.cur, Bin::Add, t.base, four);
+                self.mark_view_write(t.h, there, 4, None);
+            }
             self.end_guarded(begin, &[]);
             return Ok(());
         }
@@ -15933,7 +16072,15 @@ impl<'a> Lower<'a> {
                 return Err("a typed-format load by index");
             }
             let bytes = buffer_format(f).map_or(4, |(bits, _)| bits.iter().sum::<u32>() / 8);
-            let tail = self.raw_view_tail(src, off, bytes, false);
+            let tail = if bytes == 2 {
+                // A 16-bit element at a dword's last byte: its dword pair, whose second dword
+                // may lie on the next 64 KiB title page (#5).
+                let not3 = self.s.m.i32(!3);
+                let aligned = self.s.m.bin(self.cur, Bin::And, off, not3);
+                self.raw_view_tail(src, aligned, 8, false)
+            } else {
+                self.raw_view_tail(src, off, bytes, false)
+            };
             let (h, off) = self.raw_view(site, src, off, 4 * count, (11 | u, 0), false, guard)?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
@@ -15957,6 +16104,8 @@ impl<'a> Lower<'a> {
             let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
             let at = self.s.m.bin(c, Bin::And, off, not3);
             let span = if width == 16 { 8 } else { 4 };
+            // The next dword on the next 64 KiB title page is read through that page (#5).
+            let half_tail = if width == 16 { self.raw_view_tail(src, at, 8, false) } else { None };
             let (h, at) = self.raw_view(site, src, at, span, (11 | u, 0), false, guard)?;
             let c = self.cur;
             let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
@@ -15980,6 +16129,8 @@ impl<'a> Lower<'a> {
                 let (four, eight, zero) = (self.s.m.i32(4), self.s.m.i32(8), self.s.m.i32(0));
                 let next = self.s.m.bin(c, Bin::Add, at, four);
                 let high = dword(self, next);
+                let high = self.tail_pick(half_tail, 1, high);
+                let c = self.cur;
                 let high = self.s.m.bin(c, Bin::Shl, high, eight);
                 let straddles = self.s.m.cmp(c, pred::EQ, byte, three);
                 let high = self.s.m.select(c, straddles, high, zero);
