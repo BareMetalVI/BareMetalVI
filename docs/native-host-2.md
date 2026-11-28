@@ -1022,3 +1022,7 @@ What it showed on the path with console compute pipelines (`BAREMETAL_CONSOLE_CO
 754,883 groups in 888 runs; `0c565c326d2764ae` and `20db23d0b37f4e9e` had 92,810 and 63,675;
 `6b9a7a8c152de2d7` had 35,412. 85 of the 86 refused tiled-lighting variants that write the
 427x240 lighting targets had 0 groups in that scene.
+
+## Switches
+
+- `BAREMETAL_MIRROR_DEFER=1`: on macOS, the mirrors of descriptor copies into view and sampler heaps made while another thread holds the host lock are queued and made by the next holder, first, instead of waiting; a view's creation is never queued. Off by default; see [Host-lock second pass](host-lock-second-pass.md).
