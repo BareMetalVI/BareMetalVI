@@ -1483,8 +1483,12 @@ struct Upload {
     at: usize,
     #[cfg(windows)]
     len: usize,
+    /// The host's heap, when there are no graphics blocks (`resource::use_graphics_blocks`).
     #[cfg(not(windows))]
     block: Vec<u8>,
+    /// A graphics block and the routine that frees it.
+    #[cfg(not(windows))]
+    graphics: Option<(*mut u8, crate::resource::GraphicsFree)>,
 }
 
 impl Upload {
@@ -1526,10 +1530,21 @@ impl Upload {
         Some(Upload { at, len })
     }
 
+    /// Graphics memory the native host's GPU reaches at the same address, else the host's heap.
     #[cfg(not(windows))]
     fn new(len: usize) -> Option<Upload> {
+        if let Some((alloc, free)) = crate::resource::graphics_blocks() {
+            let at = alloc(len, 16);
+            if at.is_null() {
+                return None;
+            }
+            // SAFETY: a block of `len` bytes, reused, so zeroed here.
+            unsafe { at.write_bytes(0, len) };
+            return Some(Upload { block: Vec::new(), graphics: Some((at, free)) });
+        }
         Some(Upload {
             block: vec![0; len],
+            graphics: None,
         })
     }
 
@@ -1537,7 +1552,19 @@ impl Upload {
         #[cfg(windows)]
         return self.at as *mut u8;
         #[cfg(not(windows))]
-        return self.block.as_ptr().cast_mut();
+        return match self.graphics {
+            Some((at, _)) => at,
+            None => self.block.as_ptr().cast_mut(),
+        };
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for Upload {
+    fn drop(&mut self) {
+        if let Some((at, free)) = self.graphics {
+            free(at);
+        }
     }
 }
 
@@ -1556,7 +1583,6 @@ impl Drop for Upload {
 }
 
 // SAFETY: plain memory, handed out once.
-#[cfg(windows)]
 unsafe impl Send for Upload {}
 
 /// Live list upload blocks and their bytes (the statistics).
@@ -2445,6 +2471,49 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tracing::{Event, Metadata, Subscriber, span};
+
+    /// A list's upload memory is a graphics block when the runtime gives them: the native host's
+    /// GPU reads it at its CPU address (the ray-tracing structure builder's geometry descriptions;
+    /// from the host heap they lay above 2^40, where it read zeros). Zeroed, and given back with
+    /// the upload.
+    #[cfg(not(windows))]
+    #[test]
+    fn upload_memory_is_a_graphics_block_and_is_zeroed() {
+        use std::sync::Mutex;
+        static HANDED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        static FREED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        // A block with its length in the 16 bytes before it, dirty, as a reused one is.
+        fn alloc(len: usize, _align: usize) -> *mut u8 {
+            let layout = std::alloc::Layout::from_size_align(len + 16, 16).unwrap();
+            // SAFETY: a non-zero layout.
+            let at = unsafe { std::alloc::alloc(layout) };
+            // SAFETY: `len + 16` bytes.
+            unsafe {
+                at.cast::<usize>().write(len);
+                at.add(16).write_bytes(0xAB, len);
+            }
+            HANDED.lock().unwrap().push(at as usize + 16);
+            // SAFETY: inside the block.
+            unsafe { at.add(16) }
+        }
+        fn free(at: *mut u8) {
+            FREED.lock().unwrap().push(at as usize);
+            // SAFETY: as `alloc` made it.
+            unsafe {
+                let start = at.sub(16);
+                let len = start.cast::<usize>().read();
+                std::alloc::dealloc(start, std::alloc::Layout::from_size_align(len + 16, 16).unwrap());
+            }
+        }
+        crate::resource::use_graphics_blocks(alloc, free);
+        let upload = Upload::new(100).unwrap();
+        let at = upload.start();
+        assert!(HANDED.lock().unwrap().contains(&(at as usize)), "not a graphics block: {at:p}");
+        // SAFETY: 100 bytes of the upload.
+        assert!(unsafe { std::slice::from_raw_parts(at, 100) }.iter().all(|&b| b == 0));
+        drop(upload);
+        assert!(FREED.lock().unwrap().contains(&(at as usize)));
+    }
 
     #[test]
     fn dispatch_x_flags_say_when_the_counts_are_threads() {
