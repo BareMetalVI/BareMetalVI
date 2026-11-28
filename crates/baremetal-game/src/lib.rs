@@ -23,6 +23,17 @@ pub struct KnownBuild {
     /// not finished a frame for 30 checks, which a world load streamed from
     /// slow storage and the first world frames outlast (#135).
     pub hang_watchdog: &'static [CodePatch],
+    /// Title loops that never end once entered with the wrong data, for the spin trace
+    /// (`BAREMETAL_TRACE_SPIN`, #9).
+    pub spin_sites: &'static [CodeRange],
+}
+
+/// A named range of the image's code, by RVA (`start..end`).
+#[derive(Debug, Clone, Copy)]
+pub struct CodeRange {
+    pub name: &'static str,
+    pub start: u32,
+    pub end: u32,
 }
 
 /// Bytes to replace at an RVA of the mapped image, applied only where the
@@ -59,6 +70,13 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             replacement: &[0x66, 0x90],
         },
     ],
+    // The object lookup's probe loop, through its step to the next group (#9): it has no exit
+    // for a handle that is in no group, so a lookup of a freed object never ends.
+    spin_sites: &[CodeRange {
+        name: "the object lookup",
+        start: 0x50eb80f,
+        end: 0x50eb9d8,
+    }],
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.

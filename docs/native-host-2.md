@@ -606,3 +606,25 @@ test of the real container, 39 ms in the game. In the game source and destinatio
 the steady state half of the dispatches find a huge dword there (a value like a finished node's child pointer
 where a count is expected). What gives the console a count there is not known; skipping the program
 (`BAREMETAL_SKIP_PIPELINES`) brings GPU time back to 114 ms a frame.
+
+## A lookup that never ends: a job holds a freed object (#9)
+
+About 2 to 4 minutes into the world, or at world entry when a save loads, a title job thread spins
+for good in the title's object lookup (image+0x50eb80f..0x50eb9d8), the job that empties the table
+waits for it, and the main thread waits behind that job. The lookup probes an open-addressing
+table in groups and has no exit for a handle that is in no group. It rebuilds the handle from the
+object pointer: pool slot, pool id (bits 17 to 21) and the generation the pool's array holds now
+(bits 22 up). The objects the spinners hold are pool-4 objects freed after they went into the table,
+so the rebuilt handle (generation + 1) is never found. Since the hang watchdog is patched off
+(`hang_watchdog`), the run no longer ends with the watchdog's fault: the picture stops.
+
+- **`BAREMETAL_TRACE_SPIN=<ms>`** (off by default; on macOS): samples every title thread's `rip`
+  at that interval (a bad number: 1000). A thread inside a known endless loop on 5 samples in a row
+  is logged once, `spin: thread <id> in <site> (title image+<start>..<end>) for 5 samples of <ms> ms,
+  <s> s into the run (<n> so far): <its dump line>`, and at the first one every thread's line
+  follows as `spin dump: ...` (as `BAREMETAL_DUMP_THREADS` writes them). The sites are per build,
+  `KnownBuild::spin_sites` in `baremetal-game` (only the object lookup so far); for an unknown build
+  the switch logs that it has nothing to watch. Each sample stops each thread only for one
+  `thread_get_state`. `run-summary.sh` names the first spinner under "how it ended", and
+  `--compare` has a "spinning threads" row. Tests: `native::dump::tests::a_spinner_is_reported_once_per_stay_in_its_site`,
+  `a_thread_spinning_in_a_site_is_found_and_a_waiting_one_is_not`.

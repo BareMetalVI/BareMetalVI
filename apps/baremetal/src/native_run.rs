@@ -273,6 +273,18 @@ pub fn run(
                 None => println!("hang watchdog  left on: unknown build"),
             }
         }
+        if let Some(build) = known {
+            let sites: Vec<native::dump::SpinSite> = build
+                .spin_sites
+                .iter()
+                .map(|r| native::dump::SpinSite {
+                    name: r.name,
+                    start: image.base() + r.start as usize,
+                    end: image.base() + r.end as usize,
+                })
+                .collect();
+            native::dump::add_spin_sites(&sites);
+        }
         // SAFETY: before bind/finalize, TLS callbacks, DllMain and the title entry point.
         unsafe {
             baremetal_loader::resolution::apply_asked(

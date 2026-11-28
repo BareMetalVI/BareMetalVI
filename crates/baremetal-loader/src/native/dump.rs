@@ -458,6 +458,130 @@ fn read_all_bases(chain: &[usize]) -> bool {
     !chain.iter().any(|&pc| pc.wrapping_sub(base) == 0x1d83996)
 }
 
+/// A title code range the spin trace watches: a loop that, entered with the wrong data, never
+/// leaves (#9: the title's object lookup, which has no exit for a handle that is in no group).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpinSite {
+    pub name: &'static str,
+    /// Absolute addresses, `start..end`.
+    pub start: usize,
+    pub end: usize,
+}
+
+static SPIN_SITES: std::sync::Mutex<Vec<SpinSite>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers the code ranges `BAREMETAL_TRACE_SPIN` watches (`baremetal-game`'s per-build list).
+pub fn add_spin_sites(sites: &[SpinSite]) {
+    SPIN_SITES.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(sites);
+}
+
+/// How many samples in a row a thread must be inside a site before it is reported.
+const SPIN_SAMPLES: u32 = 5;
+
+/// `BAREMETAL_TRACE_SPIN=<ms>`'s interval, if set (0 or junk: 1000 ms).
+fn spin_interval() -> Option<Duration> {
+    let v = std::env::var("BAREMETAL_TRACE_SPIN").ok()?;
+    let ms = v.trim().parse::<u64>().ok().filter(|&ms| ms > 0).unwrap_or(1000);
+    Some(Duration::from_millis(ms))
+}
+
+/// Per thread, how many samples in a row found it in which site. A thread is reported once, when
+/// its run reaches [`SPIN_SAMPLES`]; it is reported again only after it has left the site.
+#[derive(Default)]
+struct SpinTracker {
+    runs: std::collections::HashMap<u32, (usize, u32)>,
+}
+
+impl SpinTracker {
+    /// One sample of thread `id`: the index of the site its `rip` is in, if any. True when this
+    /// sample makes the thread a spinner.
+    fn observe(&mut self, id: u32, site: Option<usize>) -> bool {
+        let Some(site) = site else {
+            self.runs.remove(&id);
+            return false;
+        };
+        let run = self.runs.entry(id).or_insert((site, 0));
+        if run.0 != site {
+            *run = (site, 0);
+        }
+        run.1 = run.1.saturating_add(1);
+        run.1 == SPIN_SAMPLES
+    }
+
+    /// Forgets threads that are gone.
+    fn keep(&mut self, live: &[u32]) {
+        self.runs.retain(|id, _| live.contains(id));
+    }
+}
+
+fn site_of(sites: &[SpinSite], rip: u64) -> Option<usize> {
+    sites.iter().position(|s| (s.start..s.end).contains(&(rip as usize)))
+}
+
+/// Samples every title thread's `rip` once; returns the threads this sample made spinners, with
+/// their site's index.
+fn spin_sample(sites: &[SpinSite], tracker: &mut SpinTracker) -> Vec<(usize, super::threadctl::ThreadPort, u32, usize)> {
+    let me = super::threadctl::ThreadPort::current();
+    let threads = super::teb::live_threads();
+    let mut found = Vec::new();
+    for &(teb, port, id) in &threads {
+        if port == me || !port.suspend() {
+            continue;
+        }
+        let rip = port.rip();
+        port.resume();
+        let site = rip.and_then(|rip| site_of(sites, rip));
+        if tracker.observe(id, site) {
+            found.push((teb, port, id, site.unwrap_or(0)));
+        }
+    }
+    tracker.keep(&threads.iter().map(|t| t.2).collect::<Vec<_>>());
+    found
+}
+
+/// `BAREMETAL_TRACE_SPIN=<ms>`: samples every title thread's `rip` at that interval. A thread
+/// found inside one of the registered sites ([`add_spin_sites`]) on [`SPIN_SAMPLES`] samples in a
+/// row is logged once (`spin: thread <id> in <site> ...`, with its title call chain), and the
+/// first time this happens every thread's line is logged as `BAREMETAL_DUMP_THREADS` does.
+pub fn start_spin_trace() {
+    let Some(every) = spin_interval() else { return };
+    let sites = SPIN_SITES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if sites.is_empty() {
+        tracing::warn!("BAREMETAL_TRACE_SPIN: no spin sites known for this build; nothing to watch");
+        return;
+    }
+    tracing::warn!("BAREMETAL_TRACE_SPIN: watching {} site(s) every {} ms", sites.len(), every.as_millis());
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let mut tracker = SpinTracker::default();
+        let mut raw = vec![0u64; STACK_WORDS];
+        let mut spinners = 0usize;
+        loop {
+            std::thread::sleep(every);
+            for (teb, port, id, site) in spin_sample(&sites, &mut tracker) {
+                let s = &sites[site];
+                spinners += 1;
+                let line = snapshot(teb, port, &mut raw).map_or(String::new(), |snap| describe(id, &snap));
+                tracing::warn!(
+                    "spin: thread {id} in {} (title image+{:#x}..{:#x}) for {} samples of {} ms, \
+                     {:.1} s into the run ({spinners} so far): {line}",
+                    s.name,
+                    s.start - unwind::image_base_of(s.start).unwrap_or(0),
+                    s.end - unwind::image_base_of(s.start).unwrap_or(0),
+                    SPIN_SAMPLES,
+                    every.as_millis(),
+                    start.elapsed().as_secs_f64(),
+                );
+                if spinners == 1 {
+                    for line in collect() {
+                        tracing::warn!("spin dump: {line}");
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// `BAREMETAL_TRAP_WRITES=<hex page address>,<hex watched address>,...`: the page is kept read-only
 /// and each title write to it faults here; a write to a watched address is logged with the
 /// writer's title call chain. The page is opened for the faulting write and closed again a moment
@@ -569,6 +693,74 @@ mod tests {
         assert!(line.contains("in host code at"), "{line}");
         drop(release_tx);
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn a_spinner_is_reported_once_per_stay_in_its_site() {
+        let mut t = SpinTracker::default();
+        for _ in 0..SPIN_SAMPLES - 1 {
+            assert!(!t.observe(7, Some(0)));
+        }
+        assert!(t.observe(7, Some(0)));
+        // Still there: not again.
+        assert!(!t.observe(7, Some(0)));
+        // Left, and came back: counted from the start.
+        assert!(!t.observe(7, None));
+        for _ in 0..SPIN_SAMPLES - 1 {
+            assert!(!t.observe(7, Some(0)));
+        }
+        assert!(t.observe(7, Some(0)));
+        // Another site starts another run; other threads count on their own.
+        assert!(!t.observe(7, Some(1)));
+        assert!(!t.observe(8, Some(1)));
+        // A thread that went away is forgotten.
+        t.keep(&[8]);
+        assert!(!t.runs.contains_key(&7));
+    }
+
+    #[inline(never)]
+    fn spin_until(stop: &AtomicBool) {
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[test]
+    fn a_thread_spinning_in_a_site_is_found_and_a_waiting_one_is_not() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let spinner = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                tx.send(super::super::teb::current() as usize).unwrap();
+                spin_until(&stop);
+            })
+        };
+        let (wtx, wrx) = channel();
+        let (release, held) = channel::<()>();
+        let waiter = std::thread::spawn(move || {
+            wtx.send(super::super::teb::current() as usize).unwrap();
+            let _ = held.recv();
+        });
+        let (spin_teb, wait_teb) = (rx.recv().unwrap(), wrx.recv().unwrap());
+        let f = spin_until as usize;
+        let sites = [SpinSite { name: "test loop", start: f, end: f + 0x80 }];
+        let mut t = SpinTracker::default();
+        let tid = |teb| super::super::teb::live_threads().into_iter().find(|x| x.0 == teb).unwrap().2;
+        let (spin_id, wait_id) = (tid(spin_teb), tid(wait_teb));
+        let mut found = Vec::new();
+        for _ in 0..SPIN_SAMPLES + 2 {
+            found.extend(spin_sample(&sites, &mut t).into_iter().map(|f| f.2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Relaxed);
+        release.send(()).unwrap();
+        spinner.join().unwrap();
+        waiter.join().unwrap();
+        assert_eq!(found.iter().filter(|&&id| id == spin_id).count(), 1, "{found:?}");
+        assert!(!found.contains(&wait_id));
     }
 
     #[test]
