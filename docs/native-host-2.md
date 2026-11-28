@@ -518,9 +518,9 @@ Not swept: the host's other translations of a container (`thread_counts` dispatc
 
 The host drew no indexed rectangle list (topology 17). Indexed expansion needs the three indices
 of each rectangle, and a strip's vertex program only has a vertex ID. `BAREMETAL_TRACE_RECTS=1`
-named the ones a world run still dropped (369 in a 480 s run, all of them in the world's frames):
+named the ones a world run still dropped (369 in a 480 s run, 128 of them in world frames):
 one vertex and pixel program pair. Every draw was an `ExecuteIndirect` of one record: 4 indices,
-600 to 1,700 instances, first index 0, base vertex 0. The bound index buffer held 8 bytes, the
+0 to 1,620 instances, first index 0, base vertex 0. The bound index buffer held 8 bytes, the
 16-bit indices `[0, 1, 2, 3]`. The vertex program reads its stage-in corner attribute and picks
 its tile from a buffer by its instance ID. It never reads its vertex ID.
 
