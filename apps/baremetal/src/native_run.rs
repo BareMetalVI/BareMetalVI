@@ -283,7 +283,7 @@ pub fn run(
                     end: image.base() + r.end as usize,
                 })
                 .collect();
-            native::dump::add_spin_sites(&sites);
+            native::dump::add_spin_sites((image.base(), image.info().size_of_image as usize), &sites);
         }
         // SAFETY: before bind/finalize, TLS callbacks, DllMain and the title entry point.
         unsafe {

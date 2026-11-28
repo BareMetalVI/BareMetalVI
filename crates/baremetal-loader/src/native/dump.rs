@@ -469,9 +469,12 @@ pub struct SpinSite {
 }
 
 static SPIN_SITES: std::sync::Mutex<Vec<SpinSite>> = std::sync::Mutex::new(Vec::new());
+static SPIN_IMAGE: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
 
-/// Registers the code ranges `BAREMETAL_TRACE_SPIN` watches (`baremetal-game`'s per-build list).
-pub fn add_spin_sites(sites: &[SpinSite]) {
+/// Registers the code ranges `BAREMETAL_TRACE_SPIN` watches (`baremetal-game`'s per-build list) in
+/// the image at `image` (base, length).
+pub fn add_spin_sites(image: (usize, usize), sites: &[SpinSite]) {
+    *SPIN_IMAGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(image);
     SPIN_SITES.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(sites);
 }
 
@@ -539,6 +542,121 @@ fn spin_sample(sites: &[SpinSite], tracker: &mut SpinTracker) -> Vec<(usize, sup
     found
 }
 
+/// A pooled-object handle as the title's lookup builds it (#9, read from runs, not documented):
+/// the slot in the low 17 bits, the pool id in bits 17 to 21, the generation from bit 22.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Handle {
+    slot: u32,
+    pool: u32,
+    generation: u32,
+}
+
+impl Handle {
+    fn of(k: u32) -> Handle {
+        Handle { slot: k & 0x1_ffff, pool: (k >> 17) & 0x1f, generation: k >> 22 }
+    }
+}
+
+/// A pool descriptor as the lookup reads it (#9, from runs): the slots' base at +0, the slot
+/// stride at +8 and the generation words (32-bit, one a slot) through the pointer at +0x28.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PoolDesc {
+    at: usize,
+    base: usize,
+    stride: usize,
+    generations: usize,
+}
+
+fn pool_desc(at: usize, read: &dyn Fn(usize) -> Option<usize>) -> Option<PoolDesc> {
+    if at < 0x1_0000 || !at.is_multiple_of(8) {
+        return None;
+    }
+    let (base, stride, generations) = (read(at)?, read(at + 8)?, read(at + 0x28)?);
+    let plausible = (8..=1 << 20).contains(&stride)
+        && base >= 0x1_0000
+        && generations >= 0x1_0000
+        && generations.is_multiple_of(4)
+        && read(base & !7).is_some();
+    plausible.then_some(PoolDesc { at, base, stride, generations })
+}
+
+/// Which (handle, descriptor) pairs among the stopped thread's values agree with each other as
+/// the lookup builds its key: the handle's slot's generation word holds the handle's generation
+/// in its high bits. `values` are its registers and stack words. A live slot's word has its low 17
+/// bits all set; a freed one holds a free-list link there (#9, from runs).
+fn lookups(values: &[usize], read: &dyn Fn(usize) -> Option<usize>) -> Vec<(u32, Handle, PoolDesc, u32)> {
+    let read32 = |at: usize| read(at & !7).map(|q| (q >> (8 * (at & 7))) as u32);
+    let descs: Vec<PoolDesc> = values.iter().filter_map(|&v| pool_desc(v, read)).collect();
+    let mut out = Vec::new();
+    for &v in values {
+        let k = v as u32;
+        let h = Handle::of(k);
+        if h.generation == 0 || h.generation > 0x3ff || h.slot == 0 {
+            continue;
+        }
+        for d in &descs {
+            let Some(word) = read32(d.generations + 4 * h.slot as usize) else { continue };
+            if word >> 17 == h.generation && !out.iter().any(|o: &(u32, Handle, PoolDesc, u32)| o.0 == k && o.2 == *d) {
+                out.push((k, h, *d, word));
+            }
+        }
+    }
+    out
+}
+
+/// Image offsets of the qwords in the image that hold `value`.
+fn image_refs(value: usize, (base, len): (usize, usize)) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut chunk = vec![0u64; 0x2_0000];
+    let mut at = base;
+    while at < base + len && found.len() < 8 {
+        let n = (base + len - at).min(chunk.len() * 8) / 8;
+        if n == 0 {
+            break;
+        }
+        if read_into(at, &mut chunk[..n]) {
+            found.extend(chunk[..n].iter().enumerate().filter(|w| *w.1 as usize == value).map(|(i, _)| at - base + 8 * i));
+        }
+        at += n * 8;
+    }
+    found.truncate(8);
+    found
+}
+
+/// The pool probe's lines for a spinner (`BAREMETAL_TRACE_SPIN`): numbers and addresses only.
+fn pool_probe(s: &Snapshot, image: Option<(usize, usize)>) -> Vec<String> {
+    let Some(ctx) = s.ctx else { return vec!["pool probe: no registers".into()] };
+    let mut values: Vec<usize> = ctx.gpr.iter().map(|&v| v as usize).collect();
+    values.extend(s.stack.iter().take(256).map(|&v| v as usize));
+    let hits = lookups(&values, &|at| read_checked(at));
+    if hits.is_empty() {
+        return vec!["pool probe: no handle and pool descriptor among the registers and stack agree".into()];
+    }
+    hits.iter()
+        .map(|(k, h, d, word)| {
+            let refs = |v| image.map_or(Vec::new(), |i| image_refs(v, i));
+            format!(
+                "pool probe: handle {k:#x} (pool {} slot {:#x} generation {}): the slot's generation word {word:#x} \
+                 (generation {}, {}) at {:#x}; descriptor {:#x} (slots {:#x}, stride {:#x}, generation words {:#x}); \
+                 object {:#x}; image qwords holding the descriptor at image+ {:x?}, the generation words' address at image+ {:x?}",
+                h.pool,
+                h.slot,
+                h.generation,
+                word >> 17,
+                if word & 0x1_ffff == 0x1_ffff { "live".to_string() } else { format!("free, link {:#x}", word & 0x1_ffff) },
+                d.generations + 4 * h.slot as usize,
+                d.at,
+                d.base,
+                d.stride,
+                d.generations,
+                d.base + d.stride * h.slot as usize,
+                refs(d.at),
+                refs(d.generations),
+            )
+        })
+        .collect()
+}
+
 /// `BAREMETAL_TRACE_SPIN=<ms>`: samples every title thread's `rip` at that interval. A thread
 /// found inside one of the registered sites ([`add_spin_sites`]) on [`SPIN_SAMPLES`] samples in a
 /// row is logged once (`spin: thread <id> in <site> ...`, with its title call chain), and the
@@ -546,6 +664,7 @@ fn spin_sample(sites: &[SpinSite], tracker: &mut SpinTracker) -> Vec<(usize, sup
 pub fn start_spin_trace() {
     let Some(every) = spin_interval() else { return };
     let sites = SPIN_SITES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let image = *SPIN_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
     if sites.is_empty() {
         tracing::warn!("BAREMETAL_TRACE_SPIN: no spin sites known for this build; nothing to watch");
         return;
@@ -561,7 +680,8 @@ pub fn start_spin_trace() {
             for (teb, port, id, site) in spin_sample(&sites, &mut tracker) {
                 let s = &sites[site];
                 spinners += 1;
-                let line = snapshot(teb, port, &mut raw).map_or(String::new(), |snap| describe(id, &snap));
+                let (line, probe) = snapshot(teb, port, &mut raw)
+                    .map_or((String::new(), Vec::new()), |snap| (describe(id, &snap), pool_probe(&snap, image)));
                 tracing::warn!(
                     "spin: thread {id} in {} (title image+{:#x}..{:#x}) for {} samples of {} ms, \
                      {:.1} s into the run ({spinners} so far): {line}",
@@ -572,6 +692,9 @@ pub fn start_spin_trace() {
                     every.as_millis(),
                     start.elapsed().as_secs_f64(),
                 );
+                for line in probe {
+                    tracing::warn!("spin: thread {id} {line}");
+                }
                 if spinners == 1 {
                     for line in collect() {
                         tracing::warn!("spin dump: {line}");
@@ -716,6 +839,33 @@ mod tests {
         // A thread that went away is forgotten.
         t.keep(&[8]);
         assert!(!t.runs.contains_key(&7));
+    }
+
+    #[test]
+    fn the_probe_pairs_a_handle_with_the_descriptor_whose_generation_word_agrees() {
+        // Made-up memory: a descriptor at 0x10000 for slots at 0x20000 (stride 0x40) whose
+        // generation words are at 0x30000; slot 3's word holds generation 2 and a link (freed).
+        let mut mem = std::collections::HashMap::new();
+        mem.insert(0x10000usize, 0x20000usize);
+        mem.insert(0x10008, 0x40);
+        mem.insert(0x10028, 0x30000);
+        mem.insert(0x20000, 0);
+        mem.insert(0x30008, ((2u64 << 17 | 0x5) as usize) << 32 | (1 << 17 | 0x1ffff));
+        let read = |at: usize| mem.get(&at).copied();
+        let freed = (2 << 22) | (4 << 17) | 3; // pool 4, slot 3, generation 2
+        let stale = (1 << 22) | (4 << 17) | 3; // generation 1: not what the word holds now
+        let hits = lookups(&[0x99, stale, 0x10000, freed], &read);
+        assert_eq!(hits.len(), 1, "{hits:x?}");
+        let (k, h, d, word) = hits[0];
+        assert_eq!(k as usize, freed);
+        assert_eq!(h, Handle { slot: 3, pool: 4, generation: 2 });
+        assert_eq!((d.at, d.base, d.stride, d.generations), (0x10000, 0x20000, 0x40, 0x30000));
+        assert_eq!(word, 2 << 17 | 5);
+        // Slot 2's word (the low half of the same qword) is a live generation-1 slot.
+        let live = (1 << 22) | (4 << 17) | 2;
+        assert_eq!(lookups(&[0x10000, live], &read)[0].3, 1 << 17 | 0x1ffff);
+        // No descriptor among the values: nothing.
+        assert!(lookups(&[freed], &read).is_empty());
     }
 
     #[inline(never)]
