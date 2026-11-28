@@ -1040,15 +1040,31 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
     }
 }
 
+/// `BAREMETAL_PROBE_PER_FRAME`: on unless `=0` (tests keep the old per-submission budget).
+fn probe_per_frame() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("BAREMETAL_PROBE_PER_FRAME") {
+        Ok(v) => v != "0",
+        Err(_) => !cfg!(test),
+    })
+}
+
 /// `BAREMETAL_TEXTURE_SCAN_MBPS=<n>`: the scanner reads at most `n` MiB of title memory a second
-/// (unset or 0: as fast as it can, as before). The scanner touches every watched texture's
+/// (300 when unset; 0: as fast as it can, as before). Measured with `BAREMETAL_PROBE_PER_FRAME`
+/// on an M5 Max (Series S, lit world): 439 -> 290 ms a settled world frame, `sync_prepare` ~105
+/// -> ~20 ms. Tests keep the old default (no limit). The scanner touches every watched texture's
 /// memory each round; on a Mac near its memory limit that keeps pulling the title's cold texture
 /// pages back out of the compressor. With a limit, a write to a texture that is neither hot nor
 /// blank is seen later (a round takes the watched bytes divided by the rate).
 fn scan_pace(bytes: usize) {
     static RATE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let Some(rate) = *RATE.get_or_init(|| {
-        std::env::var("BAREMETAL_TEXTURE_SCAN_MBPS").ok()?.parse::<u64>().ok().filter(|&n| n > 0)
+        let default = if cfg!(test) { 0 } else { 300 };
+        match std::env::var("BAREMETAL_TEXTURE_SCAN_MBPS") {
+            Ok(v) => v.parse::<u64>().ok(),
+            Err(_) => Some(default),
+        }
+        .filter(|&n| n > 0)
     }) else {
         return;
     };
@@ -2771,13 +2787,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // a time budget so world streaming (thousands of blank textures) never stalls submissions;
         // the ones that changed lately first, then the blank ones.
         let started = std::time::Instant::now();
-        // BAREMETAL_PROBE_PER_FRAME=1: the probes' time is a budget per presented frame (two of
+        // BAREMETAL_PROBE_PER_FRAME (on by default outside tests; `=0` off): the probes' time is a
+        // budget per presented frame (two of
         // `PROBE_BUDGET`, one per round) instead of per submission: a world frame makes ~17
         // submissions, and the probes under the host lock cost about 55 ms of it. A submission
         // after the frame's budget is spent probes only the `MIN_SYNC_HOT` minimum.
         // shortcut: a texture write is noticed up to a frame late (the scanner may catch it first).
         let budget = match budget {
-            Some(b) if env_set!("BAREMETAL_PROBE_PER_FRAME") => {
+            Some(b) if probe_per_frame() => {
                 let frame = crate::frame::current();
                 if self.probe_frame.0 != frame {
                     self.probe_frame = (frame, std::time::Duration::ZERO);
