@@ -2101,6 +2101,11 @@ impl<B: GraphicsBackend> NativeList<B> {
         }
     }
 
+    /// The bound index buffer: address, size and whether indices are 32-bit.
+    pub fn index_buffer(&self) -> Option<(u64, u32, bool)> {
+        self.state.index
+    }
+
     pub fn clear_index_buffer(&mut self) {
         self.state.index = None;
     }
@@ -2114,7 +2119,7 @@ impl<B: GraphicsBackend> NativeList<B> {
                 index_count == 0 || instance_count == 0
             }
             DrawCall::Mesh { groups } => groups.contains(&0),
-            DrawCall::Rects => false,
+            DrawCall::Rects | DrawCall::InstancedRect => false,
         };
         let capped = draw_over_cap(&call);
         if empty || capped.is_some() {
@@ -2152,6 +2157,12 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// address `record`, with `count` as [`Self::draw_indirect_counted`]'s.
     pub fn draw_rects_indirect(&mut self, record: u64, count: Option<(u64, u32)>) -> Result<(), String> {
         self.draw_from(DrawCall::Rects, Some(record), count)
+    }
+
+    /// One indexed rectangle-list draw of `ExecuteIndirect` whose index buffer holds one
+    /// rectangle (`DrawCall::InstancedRect`), with `count` as [`Self::draw_indirect_counted`]'s.
+    pub fn draw_one_rect_indirect(&mut self, record: u64, count: Option<(u64, u32)>) -> Result<(), String> {
+        self.draw_from(DrawCall::InstancedRect, Some(record), count)
     }
 
     fn draw_indirect_from(
