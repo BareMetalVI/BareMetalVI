@@ -502,6 +502,8 @@ fn ps_prim_mask(p: &Program, user: u32, guessed: bool) -> Option<u8> {
 pub(crate) struct PrimMaskUses<'a> {
     phis: Map<Value, Vec<&'a Phi>>,
     insts: Map<Value, Vec<&'a Inst>>,
+    /// The instruction writing each value.
+    defs: Map<Value, &'a Inst>,
     #[cfg(test)]
     visits: std::cell::Cell<usize>,
 }
@@ -510,6 +512,7 @@ impl<'a> PrimMaskUses<'a> {
     pub(crate) fn new(p: &'a Program) -> Self {
         let mut phis: Map<Value, Vec<&'a Phi>> = Map::default();
         let mut insts: Map<Value, Vec<&'a Inst>> = Map::default();
+        let mut defs: Map<Value, &'a Inst> = Map::default();
         for block in &p.blocks {
             for phi in &block.phis {
                 for (i, &arg) in phi.args.iter().enumerate() {
@@ -524,11 +527,15 @@ impl<'a> PrimMaskUses<'a> {
                         insts.entry(val).or_default().push(inst);
                     }
                 }
+                for &(_, val) in &inst.writes {
+                    defs.insert(val, inst);
+                }
             }
         }
         Self {
             phis,
             insts,
+            defs,
             #[cfg(test)]
             visits: Default::default(),
         }
@@ -562,6 +569,17 @@ impl<'a> PrimMaskUses<'a> {
                 for &phi in self.phis_of(v) {
                     #[cfg(test)]
                     self.visits.set(self.visits.get() + 1);
+                    // A join of the mask with a value the program made from other data (a load
+                    // into the register after the mask's last use) is the register reused: the
+                    // mask is dead on that path, so the phi's readers read the program's value.
+                    let foreign = |a: &Value| {
+                        self.defs.get(a).is_some_and(|d| {
+                            !d.reads.iter().any(|(_, r)| scalar_vals.contains(r) || spilled.iter().any(|s| s.0 == *r))
+                        })
+                    };
+                    if matches!(phi.reg, Reg::S(_)) && phi.args.iter().any(foreign) {
+                        continue;
+                    }
                     match phi.reg {
                         Reg::S(d) if d < 106 => {
                             if scalar_vals.insert(phi.value) {
@@ -1200,6 +1218,31 @@ mod tests {
         let v128 = chain(128);
         // Doubling the diamond count must only double the visited sites (linear, not quadratic).
         assert!(v128 <= 2 * v64 + 8, "v64={v64}, v128={v128}");
+    }
+
+    /// The register of the mask reused for a load after its move to M0 (pixel
+    /// `8cb18f43378f99c9`): the join of the mask with the loaded value is the
+    /// program's value, read as data, not the mask.
+    #[test]
+    fn prim_mask_register_reused_after_m0() {
+        let mask_only = |branch: [u32; 2]| {
+            let mut w = vec![
+                0xBEFC_0303u32, // s_mov_b32 m0, s3
+                0xC808_0000,    // v_interp_p1_f32 v2, v0, attr0.x
+                0xC809_0001,    // v_interp_p2_f32 v2, v1, attr0.x
+                0xBF06_8000,    // s_cmp_eq_u32 s0, 0
+                0xBF85_0002,    // s_cbranch_scc1 +2
+            ];
+            w.extend(branch);
+            w.extend([0x800A_8103, S_ENDPGM]); // s_add_u32 s10, s3, 1
+            let p = program(&w);
+            let s3 = p.inputs.iter().find(|(r, _)| *r == Reg::S(3)).unwrap().1;
+            super::PrimMaskUses::new(&p).is_prim_mask_only(s3, true)
+        };
+        assert!(mask_only([0xF400_00C2, 0xFA00_0000])); // s_load_dword s3, s[4:5], 0x0
+        assert!(mask_only([0xBE83_0381, 0xBF80_0000])); // s_mov_b32 s3, 1; s_nop
+        // The mask shifted joins the mask: still the mask, read as data.
+        assert!(!mask_only([0x8F03_8103, 0xBF80_0000])); // s_lshl_b32 s3, s3, 1; s_nop
     }
 
     /// Every `SPI_PS_INPUT_ADDR` system bit maps to its input, as `PS_VGPRS`

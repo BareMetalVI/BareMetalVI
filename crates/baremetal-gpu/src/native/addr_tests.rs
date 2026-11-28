@@ -1462,7 +1462,7 @@ fn a_shader_that_marks_pages_is_refused() {
     let Some(mut t) = title() else { return };
     let mut cs = shader(COMPUTED, 4);
     cs.memory_writes = true;
-    assert!(matches!(t.compute_pipe(&cs, "marking"), Pipe::Refused));
+    assert!(matches!(t.compute_pipe(&cs, "marking"), Pipe::Refused(_)));
     assert!(t.shaders.refused.iter().any(|(why, _)| why.contains("marks the pages")));
 }
 
