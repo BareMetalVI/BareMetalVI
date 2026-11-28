@@ -19000,7 +19000,7 @@ pub(crate) fn barrier_blocks(p: &Program, st: &Structured) -> Vec<bool> {
 /// brings every live thread to phase n with the same LDS, a wave that ended writes nothing more,
 /// and a write of another phase is ordered by the barriers around it, so nothing changes the
 /// word while any thread may read it in phase n (the G-buffer cullers' group flag, #182).
-fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
+pub(crate) fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
     let phases = barrier_phases(p);
     let barriers = |b: usize, i: usize| {
         p.blocks[b].insts[..i].iter().filter(|x| x.name() == "s_barrier").count() as u32
@@ -19059,6 +19059,60 @@ fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             .checked_add(u32::from(offset0) | u32::from(offset1) << 8)?;
         Some((at, size))
     };
+    // An upper bound of a VGPR value in every lane: a compute thread id (v0-v2 on entry, below
+    // 1024), a constant, and products, shifts and sums of such.
+    fn most(p: &Program, st: &Structured, defs: &Map<Value, (usize, usize)>, v: Value, depth: u32) -> Option<u64> {
+        if p.inputs.iter().any(|&(r, x)| x == v && matches!(r, Reg::V(0..=2))) {
+            return Some(1023);
+        }
+        let &(b, i) = defs.get(&v)?;
+        let inst = &p.blocks[b].insts[i];
+        let Fields::Valu(f) = &inst.fields else { return None };
+        if depth == 0 || f.dpp.is_some() || f.sdwa.is_some() || st.guards[b][i].is_some() {
+            return None;
+        }
+        let src = |k: usize| -> Option<u64> {
+            match *f.src.get(k)? {
+                Operand::Const(c @ 128..=192) => Some(u64::from(c) - 128),
+                Operand::Literal(x) => Some(u64::from(x)),
+                Operand::Vector { reg, .. } => most(p, st, defs, inst.read(Reg::V(reg))?, depth - 1),
+                _ => None,
+            }
+        };
+        let m = match inst.name() {
+            "v_mov_b32" => src(0)?,
+            "v_mul_u32_u24" => src(0)?.min(0xFF_FFFF) * src(1)?.min(0xFF_FFFF),
+            "v_lshlrev_b32" => src(1)?.checked_shl(u32::try_from(src(0)?).ok().filter(|&s| s < 32)?)?,
+            "v_add_nc_u32" | "v_add_u32" => src(0)? + src(1)?,
+            _ => return None,
+        };
+        (m <= u64::from(u32::MAX)).then_some(m)
+    }
+    // The LDS bytes an access may cover, from an upper bound of its address: (first, end).
+    let span = |inst: &Inst| -> Option<(u64, u64)> {
+        let Fields::Ds { addr: Some(Operand::Vector { reg, .. }), offset0, offset1, gds: false, .. } = inst.fields else {
+            return None;
+        };
+        let name = inst.name();
+        if ["st64", "addtid", "_d16", "_hi"].iter().any(|k| name.contains(k)) {
+            return None;
+        }
+        let top = most(p, st, &defs, inst.read(Reg::V(reg))?, 8)?;
+        let size = ["8", "16", "32", "64", "96", "128"]
+            .iter()
+            .zip([1u64, 2, 4, 8, 12, 16])
+            .find(|(k, _)| ["b", "u", "i", "f"].iter().any(|t| name.ends_with(&format!("_{t}{k}"))))
+            .map(|(_, n)| n)?;
+        let (lo, hi) = if name.contains("2_") {
+            let (a, b) = (u64::from(offset0) * size, u64::from(offset1) * size);
+            (a.min(b), a.max(b))
+        } else {
+            let o = u64::from(offset0) | u64::from(offset1) << 8;
+            (o, o)
+        };
+        // Past 4 GiB the address would wrap.
+        (top + hi + size <= 1 << 32).then_some((lo, top + hi + size))
+    };
     let writes_lds = |inst: &Inst| {
         matches!(inst.fields, Fields::Ds { gds: false, .. })
             && !["ds_read", "ds_swizzle", "ds_permute", "ds_bpermute"]
@@ -19082,6 +19136,7 @@ fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
                     !writes_lds(w)
                         || phase(q, j).is_some_and(|m| m & n == 0)
                         || bytes(w).is_some_and(|(at, size)| at + size <= word || word + 4 <= at)
+                        || span(w).is_some_and(|(first, end)| end <= u64::from(word) || u64::from(word) + 4 <= first)
                 })
             });
             if ok {
