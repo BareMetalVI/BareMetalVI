@@ -65,6 +65,18 @@ unsafe extern "C" {
     fn pthread_main_np() -> i32;
 }
 
+/// Header prefix for the window title (`baremetal  |  Series S (41d6563)`).
+fn window_prefix(console: baremetal_hle::console::Console, commit: &str) -> String {
+    let model = match console {
+        baremetal_hle::console::Console::SeriesX => "Series X",
+        baremetal_hle::console::Console::SeriesS => "Series S",
+    };
+    match commit {
+        "" | "unknown" => format!("baremetal  |  {model}"),
+        short => format!("baremetal  |  {model} ({short})"),
+    }
+}
+
 /// The application, its menu (Quit) and the window, shown.
 unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
     // SAFETY: documented AppKit calls; every receiver is a class or an object just made.
@@ -98,7 +110,11 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
             backing: 2usize,
             defer: Bool::NO
         ];
-        let _: () = msg_send![&*window, setTitle: &*NSString::from_str("baremetal")];
+        let title = window_prefix(baremetal_hle::console::current(), env!("BAREMETAL_GIT_COMMIT"));
+        let _: () = msg_send![&*window, setTitle: &*NSString::from_str(&title)];
+        // NSWindowCollectionBehaviorFullScreenPrimary (1 << 7): enables Full Screen Spaces so
+        // macOS Game Mode engages when the bundled host enters full screen (#29).
+        let _: () = msg_send![&*window, setCollectionBehavior: 1usize << 7];
         // The view hosts our layer: set the layer first, then ask for layers.
         let view: *mut AnyObject = msg_send![&*window, contentView];
         let layer = layer.cast::<AnyObject>();
@@ -423,13 +439,34 @@ impl TitleStats {
     }
 }
 
-/// "baremetal  |  2.9 fps  |  345 ms avg  |  610 ms worst" (no times before the first frame).
-fn title_text(frames: u64, secs: f64, worst_ms: f64) -> String {
+/// "baremetal  |  Series S (41d6563)  |  2.9 fps  |  345.0 ms avg  |  610.0 ms worst"
+/// (no frame times before the first frame).
+fn title_text_for(
+    console: baremetal_hle::console::Console,
+    commit: &str,
+    frames: u64,
+    secs: f64,
+    worst_ms: f64,
+) -> String {
+    let prefix = window_prefix(console, commit);
     if frames == 0 {
-        return "baremetal  |  0 fps".into();
+        return format!("{prefix}  |  0 fps");
     }
     let fps = frames as f64 / secs;
-    format!("baremetal  |  {fps:.1} fps  |  {:.1} ms avg  |  {worst_ms:.1} ms worst", 1000.0 / fps)
+    format!(
+        "{prefix}  |  {fps:.1} fps  |  {:.1} ms avg  |  {worst_ms:.1} ms worst",
+        1000.0 / fps
+    )
+}
+
+fn title_text(frames: u64, secs: f64, worst_ms: f64) -> String {
+    title_text_for(
+        baremetal_hle::console::current(),
+        env!("BAREMETAL_GIT_COMMIT"),
+        frames,
+        secs,
+        worst_ms,
+    )
 }
 
 /// Runs the loop until `finished`, or the window is gone.
@@ -493,9 +530,20 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn title_shows_fps_and_frame_times() {
-        assert_eq!(super::title_text(30, 1.0, 50.0), "baremetal  |  30.0 fps  |  33.3 ms avg  |  50.0 ms worst");
-        assert_eq!(super::title_text(0, 0.5, 0.0), "baremetal  |  0 fps");
+    fn title_shows_console_commit_fps_and_frame_times() {
+        use baremetal_hle::console::Console;
+        assert_eq!(
+            super::title_text_for(Console::SeriesS, "41d6563", 30, 1.0, 50.0),
+            "baremetal  |  Series S (41d6563)  |  30.0 fps  |  33.3 ms avg  |  50.0 ms worst"
+        );
+        assert_eq!(
+            super::title_text_for(Console::SeriesX, "41d6563", 0, 0.5, 0.0),
+            "baremetal  |  Series X (41d6563)  |  0 fps"
+        );
+        assert_eq!(
+            super::title_text_for(Console::SeriesS, "unknown", 0, 0.5, 0.0),
+            "baremetal  |  Series S  |  0 fps"
+        );
     }
 
     use super::*;
@@ -663,5 +711,48 @@ mod tests {
             unsafe { super::poll_controller() };
             baremetal_hle::modules::gameinput::release_live_pad();
         });
+    }
+
+    #[test]
+    fn staged_bundle_exposes_game_mode_info_dictionary_to_nsbundle() {
+        let dir = std::env::temp_dir().join(format!("baremetal-bundle-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("baremetal");
+        std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/macos/native-binary.sh");
+        let out = std::process::Command::new("/bin/bash")
+            .args([
+                "-c",
+                "chmod +x \"$1\" && source \"$2\" && stage_native_bundle \"$1\"",
+                "bash",
+                bin.to_str().unwrap(),
+                script.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let bundle_path = dir.join("baremetal.app");
+        super::autoreleasepool(|_| {
+            // SAFETY: documented Foundation NSBundle queries on a real bundle folder on disk.
+            unsafe {
+                let ns_path = NSString::from_str(bundle_path.to_str().unwrap());
+                let bundle: *mut AnyObject = msg_send![class!(NSBundle), bundleWithPath: &*ns_path];
+                assert!(!bundle.is_null());
+                let id: *mut NSString = msg_send![bundle, bundleIdentifier];
+                assert_eq!((&*id).to_string(), "dev.baremetal.native");
+                let cat_key = NSString::from_str("LSApplicationCategoryType");
+                let cat: *mut NSString =
+                    msg_send![bundle, objectForInfoDictionaryKey: &*cat_key];
+                assert_eq!((&*cat).to_string(), "public.app-category.games");
+                let gm_key = NSString::from_str("LSSupportsGameMode");
+                let gm: *mut AnyObject = msg_send![bundle, objectForInfoDictionaryKey: &*gm_key];
+                assert!(!gm.is_null());
+                let gm_bool: Bool = msg_send![gm, boolValue];
+                assert!(gm_bool.as_bool());
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

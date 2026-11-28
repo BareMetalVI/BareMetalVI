@@ -267,6 +267,9 @@ fn a_thread_returns_its_exit_code_and_has_its_own_id() {
     let main_id = thread::current_id();
     let (tx, rx) = std::sync::mpsc::channel();
     let t = thread::spawn("probe", 1 << 20, move || {
+        thread::set_user_interactive();
+        #[cfg(target_os = "macos")]
+        assert_eq!(thread::current_qos_class(), thread::QOS_CLASS_USER_INTERACTIVE);
         tx.send(thread::current_id()).unwrap();
         42
     })
@@ -275,6 +278,55 @@ fn a_thread_returns_its_exit_code_and_has_its_own_id() {
     assert_ne!(inside, main_id);
     assert_eq!(inside, t.id());
     assert_eq!(t.join(), 42);
+}
+
+#[test]
+fn title_qos_modes_parse_and_scope_promotion() {
+    use thread::TitleQos;
+    assert_eq!(TitleQos::from_env_value(None), TitleQos::Frame);
+    assert_eq!(TitleQos::from_env_value(Some("")), TitleQos::Frame);
+    assert_eq!(TitleQos::from_env_value(Some("frame")), TitleQos::Frame);
+    assert_eq!(TitleQos::from_env_value(Some("0")), TitleQos::Off);
+    assert_eq!(TitleQos::from_env_value(Some("OFF")), TitleQos::Off);
+    assert_eq!(TitleQos::from_env_value(Some("all")), TitleQos::All);
+    assert_eq!(TitleQos::from_env_value(Some("1")), TitleQos::All);
+
+    #[cfg(target_os = "macos")]
+    {
+        // Default `Frame` leaves general workers below `QOS_CLASS_USER_INTERACTIVE` while
+        // promoting frame-driving threads; `Off` leaves frame threads untouched; `All` promotes workers.
+        let worker_default = thread::spawn("worker-frame", 1 << 20, || {
+            thread::apply_worker_thread_qos_for(TitleQos::Frame);
+            thread::current_qos_class()
+        })
+        .unwrap()
+        .join();
+        assert_ne!(worker_default, thread::QOS_CLASS_USER_INTERACTIVE);
+
+        let frame_off = thread::spawn("frame-off", 1 << 20, || {
+            thread::apply_frame_thread_qos_for(TitleQos::Off);
+            thread::current_qos_class()
+        })
+        .unwrap()
+        .join();
+        assert_ne!(frame_off, thread::QOS_CLASS_USER_INTERACTIVE);
+
+        let frame_default = thread::spawn("frame-default", 1 << 20, || {
+            thread::apply_frame_thread_qos_for(TitleQos::Frame);
+            thread::current_qos_class()
+        })
+        .unwrap()
+        .join();
+        assert_eq!(frame_default, thread::QOS_CLASS_USER_INTERACTIVE);
+
+        let worker_all = thread::spawn("worker-all", 1 << 20, || {
+            thread::apply_worker_thread_qos_for(TitleQos::All);
+            thread::current_qos_class()
+        })
+        .unwrap()
+        .join();
+        assert_eq!(worker_all, thread::QOS_CLASS_USER_INTERACTIVE);
+    }
 }
 
 #[test]

@@ -86,3 +86,18 @@ pub fn sleep(time: Duration) {
     // SAFETY: no preconditions.
     unsafe { Sleep(time.as_millis().min(u128::from(u32::MAX - 1)) as u32) };
 }
+
+/// No-op on Windows (macOS QoS class promotion for title threads).
+pub fn set_user_interactive() {}
+
+/// No-op on Windows.
+pub fn apply_frame_thread_qos_for(_mode: super::TitleQos) {}
+
+/// No-op on Windows.
+pub fn promote_frame_thread() {}
+
+/// No-op on Windows.
+pub fn apply_worker_thread_qos_for(_mode: super::TitleQos) {}
+
+/// No-op on Windows.
+pub fn promote_worker_thread() {}

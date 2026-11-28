@@ -208,6 +208,7 @@ pub unsafe fn spawn_title_thread_with(
     on_exit: impl FnOnce(u32) + Send + 'static,
 ) -> std::io::Result<Thread> {
     thread::spawn(name, stack_size, move || {
+        thread::promote_worker_thread();
         on_start();
         notify_threads(DLL_THREAD_ATTACH);
         // SAFETY: forwarded from the caller.
@@ -259,6 +260,7 @@ pub unsafe fn run_entry_with(
     let failure = std::sync::Arc::new(Mutex::new(None::<String>));
     let failed = failure.clone();
     let thread = thread::spawn("title-main", stack, move || {
+        thread::promote_frame_thread();
         // SAFETY: forwarded from the caller.
         unsafe {
             for (i, dll) in dlls.iter().enumerate() {
@@ -287,5 +289,43 @@ pub unsafe fn run_entry_with(
     match failure.lock().unwrap_or_else(|e| e.into_inner()).take() {
         Some(message) => Err(anyhow::anyhow!(message)),
         None => Ok(code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "win64" fn noop_entry(arg: usize) -> u32 {
+        arg as u32
+    }
+
+    #[test]
+    fn frame_thread_promotes_to_user_interactive_while_workers_follow_mode() {
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen_start = seen.clone();
+        // SAFETY: `noop_entry` is a pure `extern "win64"` function of one `usize` argument.
+        let handle = unsafe {
+            spawn_title_thread_with(
+                "qos-probe",
+                1 << 20,
+                noop_entry as *const () as usize,
+                7,
+                move || {
+                    thread::apply_frame_thread_qos_for(thread::TitleQos::Frame);
+                    seen_start.store(
+                        thread::current_qos_class(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                },
+                |_| {},
+            )
+            .unwrap()
+        };
+        assert_eq!(handle.join(), 7);
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            thread::QOS_CLASS_USER_INTERACTIVE
+        );
     }
 }
