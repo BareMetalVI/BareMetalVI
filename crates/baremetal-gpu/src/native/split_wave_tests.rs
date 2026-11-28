@@ -1109,6 +1109,115 @@ fn a_lane_read_behind_an_exec_branch_runs_in_lockstep() {
     assert_eq!(got[104..], [CANARY; 24]);
 }
 
+/// `gfx_refusal_tests::SPILLED_JOIN_32` of `baremetal_shader`: a 32-lane program whose inner if
+/// rewrites a mask register (`s8`: lanes below 5, then below 2) for the lanes that run it; the
+/// join is spilled to lane 2 of `v10` and read back where the outer if's skip joins, to take its
+/// lanes out of EXEC. The lanes that stay store the number read back.
+const SPILLED_JOIN_32: &[u32] = &[
+    V_LSHLREV_V1_2_V0,
+    0x7E14_0280, // v_mov_b32 v10, 0
+    0xD4C4_0006,
+    0x0202_0094, // v_cmp_gt_u32 s6, 20, v0
+    0xBE87_3C06, // s_and_saveexec_b32 s7, s6
+    0xBF88_0009, // s_cbranch_execz JOIN
+    0xD4C4_0008,
+    0x0202_0085, // v_cmp_gt_u32 s8, 5, v0
+    0xBE8A_3C08, // s_and_saveexec_b32 s10, s8
+    0xBF88_0002, // s_cbranch_execz SKIP
+    0xD4C4_0008,
+    0x0202_0082, // v_cmp_gt_u32 s8, 2, v0
+    0xBEFE_030A, // SKIP: s_mov_b32 exec_lo, s10
+    0xD761_000A,
+    0x0201_0408, // v_writelane_b32 v10, s8, 2
+    0xD760_0009,
+    0x0201_050A, // JOIN: v_readlane_b32 s9, v10, 2
+    0xBE8B_0309, // s_mov_b32 s11, s9
+    0x8C09_7E09, // s_nand_b32 s9, s9, exec_lo
+    0xBEFE_0307, // s_mov_b32 exec_lo, s7
+    0x877E_7E09, // s_and_b32 exec_lo, s9, exec_lo
+    0xBF88_0003, // s_cbranch_execz END
+    0x7E04_020B, // v_mov_b32 v2, s11
+    GLOBAL_STORE_V2_AT_V1[0],
+    GLOBAL_STORE_V2_AT_V1[1],
+    S_ENDPGM, // END
+];
+
+/// A group of `threads` running 32-lane waves, `threads` dwords read back from `dst`.
+fn run_waves32(words: &[u32], threads: u32) -> Vec<u32> {
+    let Some(mut t) = title() else { return Vec::new() };
+    let f = Fixture::new(&t);
+    let cs = translate_wave(words, 5, 0, threads, false, shaders::options());
+    let [c, d] = halves(VA_A + 0x4_0000);
+    dispatch(&mut t, &cs, &[0, 0, c, d, 0], false);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    f.get(DST, threads as usize)
+}
+
+#[test]
+fn a_joined_mask_spilled_to_a_lane_is_the_waves_number_in_a_32_lane_lockstep() {
+    // `SPILLED_JOIN_32`: the inner if rewrites the mask for the lanes below 5 (to the lanes
+    // below 2) and the join is spilled and read back. The wave ran the inner if, so its mask is
+    // the number, 3, for every lane: lanes 0 and 1 leave, lanes 2 to 31 store 3 (on their own
+    // way, lanes 2 to 4 would keep the first compare's bit and leave too).
+    assert!(refusal32(SPILLED_JOIN_32).is_none(), "{:?}", refusal32(SPILLED_JOIN_32));
+    let got = run_waves32(SPILLED_JOIN_32, 32);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..2], [CANARY; 2]);
+    assert_eq!(got[2..], [3; 30]);
+}
+
+#[test]
+fn each_32_lane_wave_of_a_group_follows_its_own_way_in_lockstep() {
+    // The same program in a group of two waves: the first as above; the second (threads 32 to
+    // 63) skips the outer if whole, reads back the lane as it was first set (0) and keeps every
+    // lane, which stores that 0.
+    let got = run_waves32(SPILLED_JOIN_32, 64);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..2], [CANARY; 2]);
+    assert_eq!(got[2..32], [3; 30]);
+    assert_eq!(got[32..], [0; 32]);
+}
+
+#[test]
+fn a_register_two_ways_leave_differently_holds_what_the_wave_ran_last_in_a_32_lane_lockstep() {
+    // `s21` is 8 before an if of the lanes below `k`, whose body leaves 7 in it through two swaps
+    // of three XORs with a mask's register (`gfx_refusal_tests::SWAPPED_COPIES` of
+    // `baremetal_shader`, with 8 for the first copy). Every lane stores `s21` after the join: 7
+    // where the wave ran the body, for the lanes that skipped it too; 8 where no lane ran it.
+    for (k, stored) in [(20, 7), (0, 8)] {
+        let w = [
+            0xD4C4_000A,
+            0x0002_0090, // v_cmp_gt_u32 s10, 16, v0
+            V_LSHLREV_V1_2_V0,
+            0xBE94_0387, // s_mov_b32 s20, 7
+            0xBE95_0388, // s_mov_b32 s21, 8
+            0x7D88_0080 | k, // v_cmp_gt_u32 vcc_lo, k, v0
+            0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+            skip_execz(6),
+            0x890A_140A, // s_xor_b32 s10, s10, s20
+            0x8914_140A, // s_xor_b32 s20, s10, s20
+            0x890A_140A, // s_xor_b32 s10, s10, s20 (s10: 7)
+            0x8915_0A15, // s_xor_b32 s21, s21, s10
+            0x890A_0A15, // s_xor_b32 s10, s21, s10
+            0x8915_0A15, // s_xor_b32 s21, s21, s10 (s21: what s10 held, 7)
+            0x887E_067E, // s_or_b32 exec_lo, exec_lo, s6
+            0x7E04_0215, // v_mov_b32 v2, s21
+            GLOBAL_STORE_V2_AT_V1[0],
+            GLOBAL_STORE_V2_AT_V1[1],
+            S_ENDPGM,
+        ];
+        let got = run_waves32(&w, 32);
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got, [stored; 32], "{k}");
+    }
+}
+
 #[test]
 fn a_first_lane_read_in_lockstep_is_the_console_waves_first_lane() {
     // Lanes 10..63 read the first lane EXEC leaves on (10: `v3` 1010), not each host wave's own
@@ -1450,17 +1559,20 @@ fn a_mask_swapped_into_a_pair_by_64_bit_xors_in_a_32_lane_wave_is_that_mask_at_a
     let mut w = swapped_mask(0x8988_0008).to_vec(); // s_xor_b64 s[8:9], s[8:9], s[0:1]
     w.push(S_ENDPGM);
     assert_eq!(refusal32(&w), None);
-    // Look-alike: a third XOR with another pair is no swap; `s8` is the mask XORed with data.
+    // Look-alike: a third XOR with another pair is no swap the fast path recognises (it refused
+    // it, "data, at a join of several edges"). Since #57 a 32-lane wave runs in lockstep, where
+    // `s8` is a number: after the second XOR `s[0:1]` holds `s[2:3]`, so `s8` is the mask again.
     let mut other = swapped_mask(0x8988_0208).to_vec(); // s_xor_b64 s[8:9], s[8:9], s[2:3]
     other.push(S_ENDPGM);
-    let why = refusal32(&other);
-    assert!(why.as_ref().is_some_and(|r| r.contains("at a join of several edges")), "{why:?}");
-    let got = run32(&w, 0);
-    if got.is_empty() {
-        return;
+    assert_eq!(refusal32(&other), None);
+    for words in [&w, &other] {
+        let got = run32(words, 0);
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got[..10], [1; 10]);
+        assert_eq!(got[10..], [0; 22]);
     }
-    assert_eq!(got[..10], [1; 10]);
-    assert_eq!(got[10..], [0; 22]);
 }
 
 #[test]
@@ -2879,4 +2991,165 @@ fn whole_wave_const_uniform_prefixes_integer_products_and_readfirstlane_run_acro
         .map(|i| if i < 40 && i % 8 == 0 { 720 } else { CANARY })
         .collect();
     assert_eq!(got, want);
+}
+
+/// Lanes below 40, then three whole-wave sections as the volumetrics make them
+/// (`CS_TransmissionVolumetrics_Tiled`, 5dc3b25986622949; `baremetal_shader`'s
+/// `wave32_tests::DOUBLE_SUMS`): a float sum of 1.0, then the sums of the doubles 1.0 and 2.0
+/// (`v_add_f64` with DPP8, a row mirror, `v_permlanex16_b32` and lane 32's sum, after the
+/// compiler's MODE write), each section starting with writes to the scratch registers the one
+/// before left. The doubles go to floats (`v_cvt_f32_f64`).
+const DOUBLE_SUMS: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+    0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+    0xBF88_0083, // s_cbranch_execz END (+131)
+    0xBE88_25C1, // s_or_saveexec_b64 s[8:9], -1
+    0xD501_0002, 0x0021_E480, // v_cndmask_b32_e64 v2, 0, 1.0, s[8:9]
+    0x0604_04E9, 0xDE54_C102, // v_add_f32_dpp v2, v2, v2 dpp8:[1,0,3,2,5,4,7,6]
+    0x0604_04E9, 0x9360_1202, // v_add_f32_dpp v2, v2, v2 dpp8:[2,2,0,0,6,6,4,4]
+    0x0604_04E9, 0x0009_2402, // v_add_f32_dpp v2, v2, v2 dpp8:[4,4,4,4,0,0,0,0]
+    0x0604_04FA, 0xFF09_4002, // v_add_f32_dpp v2, v2, v2 row_mirror bound_ctrl:1
+    0xD778_0003, 0x0201_0102, // v_permlanex16_b32 v3, v2, 0, 0
+    0x0604_0503, // v_add_f32 v2, v3, v2
+    0xD760_000A, 0x0201_4102, // v_readlane_b32 s10, v2, 32
+    0x0604_040A, // v_add_f32 v2, s10, v2
+    0xD760_000A, 0x0201_0102, // v_readlane_b32 s10, v2, 0
+    0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+    0x7E08_0280, // v_mov_b32 v4, 0
+    0x7E0A_02FF, 0x3FF0_0000, // v_mov_b32 v5, 0x3ff00000
+    0xBE88_25C1, // s_or_saveexec_b64 s[8:9], -1
+    0x7E04_0280, // v_mov_b32 v2, 0
+    0x7E06_0280, // v_mov_b32 v3, 0
+    0xD501_0002, 0x0022_0902, // v_cndmask_b32_e64 v2, v2, v4, s[8:9]
+    0xD501_0003, 0x0022_0B03, // v_cndmask_b32_e64 v3, v3, v5, s[8:9]
+    0x7E0C_02E9, 0xDE54_C102, // v_mov_b32_dpp v6, v2 dpp8:[1,0,3,2,5,4,7,6]
+    0x7E0E_02E9, 0xDE54_C103, // v_mov_b32_dpp v7, v3 dpp8:[1,0,3,2,5,4,7,6]
+    0xBA80_0881, 0x0000_0000, // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 0
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0x7E0C_02E9, 0x9360_1202, // v_mov_b32_dpp v6, v2 dpp8:[2,2,0,0,6,6,4,4]
+    0x7E0E_02E9, 0x9360_1203, // v_mov_b32_dpp v7, v3 dpp8:[2,2,0,0,6,6,4,4]
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0x7E0C_02E9, 0x0009_2402, // v_mov_b32_dpp v6, v2 dpp8:[4,4,4,4,0,0,0,0]
+    0x7E0E_02E9, 0x0009_2403, // v_mov_b32_dpp v7, v3 dpp8:[4,4,4,4,0,0,0,0]
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0x7E0C_02FA, 0xFF09_4002, // v_mov_b32_dpp v6, v2 row_mirror bound_ctrl:1
+    0x7E0E_02FA, 0xFF09_4003, // v_mov_b32_dpp v7, v3 row_mirror bound_ctrl:1
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0xD778_0006, 0x0201_0102, // v_permlanex16_b32 v6, v2, 0, 0
+    0xD778_0007, 0x0201_0103, // v_permlanex16_b32 v7, v3, 0, 0
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0xD760_000C, 0x0201_4102, // v_readlane_b32 s12, v2, 32
+    0xD760_000D, 0x0201_4103, // v_readlane_b32 s13, v3, 32
+    0xD564_0002, 0x0202_040C, // v_add_f64 v[2:3], s[12:13], v[2:3]
+    0xD760_000C, 0x0201_0102, // v_readlane_b32 s12, v2, 0
+    0xD760_000D, 0x0201_0103, // v_readlane_b32 s13, v3, 0
+    0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+    0x7E08_0280, // v_mov_b32 v4, 0
+    0x7E0A_02F4, // v_mov_b32 v5, 0x40000000
+    0xBE88_25C1, // s_or_saveexec_b64 s[8:9], -1
+    0x7E04_0280, // v_mov_b32 v2, 0
+    0x7E06_0280, // v_mov_b32 v3, 0
+    0xD501_0002, 0x0022_0902, // v_cndmask_b32_e64 v2, v2, v4, s[8:9]
+    0xD501_0003, 0x0022_0B03, // v_cndmask_b32_e64 v3, v3, v5, s[8:9]
+    0x7E0C_02E9, 0xDE54_C102, // v_mov_b32_dpp v6, v2 dpp8:[1,0,3,2,5,4,7,6]
+    0x7E0E_02E9, 0xDE54_C103, // v_mov_b32_dpp v7, v3 dpp8:[1,0,3,2,5,4,7,6]
+    0xBA80_0881, 0x0000_0000, // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 0
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0x7E0C_02E9, 0x9360_1202, // v_mov_b32_dpp v6, v2 dpp8:[2,2,0,0,6,6,4,4]
+    0x7E0E_02E9, 0x9360_1203, // v_mov_b32_dpp v7, v3 dpp8:[2,2,0,0,6,6,4,4]
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0x7E0C_02E9, 0x0009_2402, // v_mov_b32_dpp v6, v2 dpp8:[4,4,4,4,0,0,0,0]
+    0x7E0E_02E9, 0x0009_2403, // v_mov_b32_dpp v7, v3 dpp8:[4,4,4,4,0,0,0,0]
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0x7E0C_02FA, 0xFF09_4002, // v_mov_b32_dpp v6, v2 row_mirror bound_ctrl:1
+    0x7E0E_02FA, 0xFF09_4003, // v_mov_b32_dpp v7, v3 row_mirror bound_ctrl:1
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0xD778_0006, 0x0201_0102, // v_permlanex16_b32 v6, v2, 0, 0
+    0xD778_0007, 0x0201_0103, // v_permlanex16_b32 v7, v3, 0, 0
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0xD760_0010, 0x0201_4102, // v_readlane_b32 s16, v2, 32
+    0xD760_0011, 0x0201_4103, // v_readlane_b32 s17, v3, 32
+    0xD564_0002, 0x0202_0410, // v_add_f64 v[2:3], s[16:17], v[2:3]
+    0xD760_0010, 0x0201_0102, // v_readlane_b32 s16, v2, 0
+    0xD760_0011, 0x0201_0103, // v_readlane_b32 s17, v3, 0
+    0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+    0x7E10_1E0C, // v_cvt_f32_f64 v8, s[12:13]
+    0x7E12_1E10, // v_cvt_f32_f64 v9, s[16:17]
+    0x0610_1109, // v_add_f32 v8, v9, v8
+    0x0610_100A, // v_add_f32 v8, s10, v8
+    0xDC70_8000, 0x0002_0801, // global_store_dword v1, v8, s[2:3]
+    0xBF81_0000, // END: s_endpgm
+];
+
+#[test]
+fn whole_wave_double_sums_in_divergent_code_match_the_console_in_lockstep() {
+    // On the console the 40 lanes count themselves three times: 40, 40 and twice 40, so every
+    // lane below 40 stores 160.0; the others store nothing. Refused before ("v_add_f64 is not
+    // supported").
+    let got = run_lockstep(DOUBLE_SUMS, 0, 64);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..40], [160f32.to_bits(); 40]);
+    assert_eq!(got[40..], [CANARY; 24]);
+}
+
+/// Lanes below 40, then twice round a uniform loop a whole-wave sum of the double 1.0, each
+/// pass adding it as a float (`baremetal_shader`'s `wave32_tests::DOUBLE_SUM_LOOP`). The loop's
+/// header joins the section's scratch registers, which nothing reads.
+const DOUBLE_SUM_LOOP: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+    0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+    0xBF88_003E, // s_cbranch_execz END (+62)
+    0x7E10_0280, // v_mov_b32 v8, 0
+    0xBE94_0380, // s_mov_b32 s20, 0
+    0x7E08_0280, // LOOP: v_mov_b32 v4, 0
+    0x7E0A_02FF, 0x3FF0_0000, // v_mov_b32 v5, 0x3ff00000
+    0xBE88_25C1, // s_or_saveexec_b64 s[8:9], -1
+    0x7E04_0280, // v_mov_b32 v2, 0
+    0x7E06_0280, // v_mov_b32 v3, 0
+    0xD501_0002, 0x0022_0902, // v_cndmask_b32_e64 v2, v2, v4, s[8:9]
+    0xD501_0003, 0x0022_0B03, // v_cndmask_b32_e64 v3, v3, v5, s[8:9]
+    0x7E0C_02E9, 0xDE54_C102, // v_mov_b32_dpp v6, v2 dpp8:[1,0,3,2,5,4,7,6]
+    0x7E0E_02E9, 0xDE54_C103, // v_mov_b32_dpp v7, v3 dpp8:[1,0,3,2,5,4,7,6]
+    0xBA80_0881, 0x0000_0000, // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 0
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0x7E0C_02E9, 0x9360_1202, // v_mov_b32_dpp v6, v2 dpp8:[2,2,0,0,6,6,4,4]
+    0x7E0E_02E9, 0x9360_1203, // v_mov_b32_dpp v7, v3 dpp8:[2,2,0,0,6,6,4,4]
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0x7E0C_02E9, 0x0009_2402, // v_mov_b32_dpp v6, v2 dpp8:[4,4,4,4,0,0,0,0]
+    0x7E0E_02E9, 0x0009_2403, // v_mov_b32_dpp v7, v3 dpp8:[4,4,4,4,0,0,0,0]
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0x7E0C_02FA, 0xFF09_4002, // v_mov_b32_dpp v6, v2 row_mirror bound_ctrl:1
+    0x7E0E_02FA, 0xFF09_4003, // v_mov_b32_dpp v7, v3 row_mirror bound_ctrl:1
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0xD778_0006, 0x0201_0102, // v_permlanex16_b32 v6, v2, 0, 0
+    0xD778_0007, 0x0201_0103, // v_permlanex16_b32 v7, v3, 0, 0
+    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
+    0xD760_000C, 0x0201_4102, // v_readlane_b32 s12, v2, 32
+    0xD760_000D, 0x0201_4103, // v_readlane_b32 s13, v3, 32
+    0xD564_0002, 0x0202_040C, // v_add_f64 v[2:3], s[12:13], v[2:3]
+    0xD760_000C, 0x0201_0102, // v_readlane_b32 s12, v2, 0
+    0xD760_000D, 0x0201_0103, // v_readlane_b32 s13, v3, 0
+    0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+    0x7E12_1E0C, // v_cvt_f32_f64 v9, s[12:13]
+    0x0610_1109, // v_add_f32 v8, v9, v8
+    0x8014_8114, // s_add_u32 s20, s20, 1
+    0xBF0A_8214, // s_cmp_lt_u32 s20, 2
+    0xBF85_FFC6, // s_cbranch_scc1 LOOP (-58)
+    0xDC70_8000, 0x0002_0801, // global_store_dword v1, v8, s[2:3]
+    0xBF81_0000, // END: s_endpgm
+];
+
+#[test]
+fn a_loop_of_whole_wave_double_sums_matches_the_console_in_lockstep() {
+    // Each lane below 40 adds 40.0 twice. Refused before ("v_add_f64 is not supported").
+    let got = run_lockstep(DOUBLE_SUM_LOOP, 0, 64);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..40], [80f32.to_bits(); 40]);
+    assert_eq!(got[40..], [CANARY; 24]);
 }
