@@ -515,3 +515,28 @@ Not swept: the host's other translations of a container (`thread_counts` dispatc
 * **UAV `MipSlice` in `descriptor::image_words`.** In `D3D12_UNORDERED_ACCESS_VIEW_DESC`, `MipSlice` is at word 2 (`d[4]` holds `ArraySize` / `WSize` / 0). `image_words` now encodes `d[2]` so descriptor-word size queries on `RWTexture2D` (`mip > 0`), `RWTexture2DArray` and `RWTexture3D` read the view's mip level.
 * **Heap comparison samplers, LOD clamps and `D3D12_SAMPLER_DESC`.** `SamplerDesc` and `dynamic_sampler_descriptor` carry `compare` (`MTLSamplerDescriptor` defaults to `Never`), `lod_min`, `lod_max` (clamping `lod_max = lod_min` when `mip == 0`), and `Address::MirrorOnce` (`MirrorClampToEdge`), and `descriptors::decode` decodes 13-dword `View::Sampler` (`sampler::d3d12_fields`) alongside 27-word `View::ConsoleSampler`.
 * **Checked on the GPU and in game (28 November, M5 Pro 48 GB, #16).** `native::tests::cube_tests` runs end-to-end GFX10 -> MSC -> Metal shaders sampling all six faces of a `TextureCube` with a `D3D12_SAMPLER_DESC`, sampling a mip-1 `Texture3D` view and a mip-1 `Texture1D` view, and evaluating `image_sample_c_lz` shadow comparisons with both `ConsoleSampler` and `D3D12_SAMPLER_DESC`. `gfx::heap_usage_tests::texture_views_reinterpret_cube_and_array_dimensions_and_refuse_invalid_shapes` and `descriptor::tests::image_words_encode_uav_mip_slice_from_word_two` cover view validation and UAV mip words. In game (Series S, headless), a 70 s world-entry run (`BAREMETAL_CONSOLE_PIPELINES=0`, 1,434 frames, 1,865 first binds) had 0 refused shaders and 0 GPU errors, and fresh-profile runs (`BAREMETAL_DATA_DIR`) on both `BAREMETAL_CONSOLE_PIPELINES=1` and `BAREMETAL_CONSOLE_PIPELINES=0` draw the full Brightness calibration box and publisher logo (`vertex f272259e344bd8d9` / `pixel 87141c47c3443436`) with bit-for-bit identical 1920x1080 targets covering all four quadrants and both diagonal triangles.
+
+## Indexed rectangle lists of one rectangle (#13)
+
+The host drew no indexed rectangle list (topology 17). Indexed expansion needs the three indices
+of each rectangle, and a strip's vertex program only has a vertex ID. `BAREMETAL_TRACE_RECTS=1`
+named the ones a world run still dropped (369 in a 480 s run, 128 of them in world frames):
+one vertex and pixel program pair. Every draw was an `ExecuteIndirect` of one record: 4 indices,
+0 to 1,620 instances, first index 0, base vertex 0. The bound index buffer held 8 bytes, the
+16-bit indices `[0, 1, 2, 3]`. The vertex program reads its stage-in corner attribute and picks
+its tile from a buffer by its instance ID. It never reads its vertex ID.
+
+Such a draw is instances of the index buffer's one rectangle. When the bound index buffer holds 3
+to 5 indices counting up from 0 (`glue::one_rect_indices`), the host makes the strip pipeline's
+one-rectangle variant (`Graphics::one_rect`). Its vertex streams use Metal's constant step
+function, so every instance reads the same three corners, and the instance ID is the console's.
+A direct draw becomes `(4, instances, 0, first instance)`. An indirect record goes to the gate as
+`DrawCall::InstancedRect` (kind 5), which writes the same words from the record on the GPU.
+
+* A record of more than one rectangle (over 5 indices), or one that does not start at vertex 0
+  (first index plus base vertex), draws nothing. The host cannot index such a draw, and the
+  record is only known on the GPU. A direct draw like that is still dropped.
+* Guess: an index buffer that holds anything else stays dropped. Drawing it would need the
+  vertex program to read its indices.
+* Shortcut: the one-rectangle variant's console vertex IDs are still the strip's,
+  `3 * instance + corner`. The title's program of these draws does not read them.
