@@ -347,6 +347,14 @@ Host to title (`call_win64(fn, &[u64])`): four register arguments, the rest on t
 
 The HLE functions are `extern "system"`, which is System V on macOS (x86-64 and arm64 alike), so no change to the 100+ existing HLE modules is needed to bridge them. The ones that compile on macOS today (the portable modules: `kernel`, `xgameruntime`, `gameinput`, `d3d12x`, `audio`, `dsp`, `xg`, `rpcrt4`) are in the registry; `files`, `xmem`, `lifecycle`, `net`, `media`, `dstorage`, `apu`, `xsystem` and `fidelityfx` are `cfg(windows)` and are the porting backlog.
 
+### Load-time patching of Rosetta cache-line loops (#110)
+
+On by default (`BAREMETAL_PATCH_ROSETTA_LOOPS=0` opts out so `seh::signal` handles every loop trap as before, skipping a whole `clwb`/`clflushopt` flush loop in one signal and zeroing the whole `clzero` clearing loop; `dump.rs` logs both `EMULATED` and `CACHE_HINTS_SKIPPED`). While an image is still `READ_WRITE` at the start of `NativeImage::finalize` (`baremetal_loader::rosetta_loops`), whole executable sections (`IMAGE_SCN_MEM_EXECUTE`, covering leaf helpers with no `.pdata` entry) are scanned:
+
+- **13–14-byte `clwb [p]` / `clflushopt [p]; add p, 0x40; cmp p, limit; jbe/jb` flush loops** (8 sites in the main image) have their 4- or 5-byte hint instruction replaced in place with a multi-byte `nop`, leaving the loop's own `add`, `cmp` and `jb`/`jbe` intact.
+- **12-byte `clzero; add rax, 0x40; cmp rax, <limit>; jb` clearing loops** (6 sites in the main image) have only their leading 7 bytes (`clzero; add rax, 0x40`) replaced with `jmp rel32; 66 90` to per-site stubs mapped within ±2 GiB of the image (protected `READ_EXECUTE` before any jump is written into the image, and released in `NativeImage::unmap`), leaving `cmp rax, <limit>; jb` at `site + 7..12` intact for rotated `while` loops entering at `cmp`. Assumptions: no caller branches into `site + 3..7`, and the stub pool has no `.pdata` unwind entries, so a fault inside a stub stops `walk_frames` there (never reaching an enclosing `__try`) and the unaligned stub path temporarily pushes one scratch register.
+- Tests: `rosetta_loops::tests`, `native::image::tests::finalize_patches_clzero_and_cache_hint_loops_and_runs_without_sigill`.
+
 ## Lockstep: refused one-wave compute on a 32-lane host
 
 The fast translation runs a program as one lane does (`structure`, decision 0003): a branch on EXEC is a branch on the lane's own bit. On a 32-lane host a console wave of 64 lanes is two host waves, and a cross-lane operation reaching across them (`lower/halves.rs`) needs both at a group barrier, which lanes that went separate ways never reach together; each such shape needed its own proof, and the rest were refused ("a cross-lane operation between host waves in divergent code", "LDS shared in a wave the host splits, in divergent code" and others).

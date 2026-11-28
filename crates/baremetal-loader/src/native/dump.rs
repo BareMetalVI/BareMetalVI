@@ -119,8 +119,9 @@ fn claim(taken: &std::sync::atomic::AtomicBool, code: u32, unhandled: bool) -> b
 fn report() {
     {
         tracing::warn!(
-            "clzero emulations so far: {}",
-            super::seh::signal::EMULATED.load(std::sync::atomic::Ordering::Relaxed)
+            "clzero/sse4a emulations so far: {}, cache-hint SIGILLs skipped: {}",
+            super::seh::signal::EMULATED.load(std::sync::atomic::Ordering::Relaxed),
+            super::seh::signal::CACHE_HINTS_SKIPPED.load(std::sync::atomic::Ordering::Relaxed),
         );
         if let Some((at, n)) = std::env::var("BAREMETAL_DUMP_MEM").ok().and_then(|v| {
             let (a, n) = v.split_once(',')?;
