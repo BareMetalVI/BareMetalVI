@@ -4079,15 +4079,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _counted = super::descriptor_trace::Submission;
         self.submissions.set(self.submissions.get() + 1);
         self.refresh_spans();
+        #[cfg(target_os = "macos")]
+        let released = Timer::new(Metric::Released);
         // Pools released since the last look are held from here (`forget_released`).
         self.forget_released();
         self.let_go_of_pools();
+        #[cfg(target_os = "macos")]
+        drop(released);
         // `BAREMETAL_SUBMIT_TIMING=1`: this submission's CPU time, entry to commit, split into
         // prep (everything before encoding: page following and per-command preparation) and
         // encode+commit (#461).
         let timing = env_set!("BAREMETAL_SUBMIT_TIMING");
         let t0 = timing.then(std::time::Instant::now);
+        #[cfg(target_os = "macos")]
+        let follow = Timer::new(Metric::Follow);
         self.follow_title_pages();
+        #[cfg(target_os = "macos")]
+        drop(follow);
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
@@ -4099,8 +4107,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // A dropped command still ends the pass it would have ended: the commands either side of it
         // that it kept apart stay in two passes (`cut`), so the backend still orders their
         // accesses to pool buffers. `BAREMETAL_TRACE_TARGETS=1` warns at the first drop of each kind.
+        // `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` (diagnostics, with `BAREMETAL_PASS_TIMING=1`): a
+        // compute pass ends where the program changes, so the timing ranks programs, not passes.
+        let by_program = env_set!("BAREMETAL_PASS_TIMING_BY_PROGRAM");
         let same = |a: &Cmd<B>, b: &Cmd<B>| match (a, b) {
-            (Cmd::Dispatch { .. }, Cmd::Dispatch { .. }) => true,
+            (Cmd::Dispatch { pso: x, .. }, Cmd::Dispatch { pso: y, .. }) => !by_program || Rc::ptr_eq(x, y),
             (
                 Cmd::Copy { .. }
                 | Cmd::Fill { .. }
@@ -4281,6 +4292,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // side it uses up to date (`super::twin`), in a pass of their own.
         let pre = self.twin_copies_before(&cmds, &mut cut);
 
+        // From here to the backend: the kept commands grouped into passes (`build`).
+        #[cfg(target_os = "macos")]
+        let build = Timer::new(Metric::Build);
         let mut groups = vec![];
         let mut i = 0;
         while i < cmds.len() {
@@ -4314,9 +4328,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             buffers.extend(p.indirect.iter().map(|b| &*b.0));
             buffers.extend(p.count.iter().map(|b| &*b.0));
         }
+        #[cfg(target_os = "macos")]
+        let resident = Timer::new(Metric::Resident);
         if let Err(e) = self.backend.make_resident(queue, &buffers) {
             tracing::warn!(error = %e, "pool buffers were not made resident");
         }
+        #[cfg(target_os = "macos")]
+        drop(resident);
 
         let compute: Vec<Vec<Dispatch<'_, B>>> = groups
             .iter()
@@ -4559,6 +4577,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             });
         }
         self.passes.set(self.passes.get() + passes.len() as u64);
+        #[cfg(target_os = "macos")]
+        drop(build);
         #[cfg(target_os = "macos")]
         let _backend = Timer::new(Metric::Backend);
         let t_encode = t0.map(|_| std::time::Instant::now());

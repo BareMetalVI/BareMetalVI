@@ -11,7 +11,7 @@
 
 use super::memory::{PoolObserver, PoolTable};
 use super::state::Graphics;
-use super::title::{Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
+use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1418,7 +1418,7 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one
         if n.is_power_of_two() {
             tracing::info!(frame, put_off = n, "pipelines put off for their translations so far");
         }
-        return Pipe::Refused;
+        return Pipe::Refused(why::PUT_OFF_TRANSLATION);
     }
     // A pipeline Metal is still compiling when the budget ends is put off the same way.
     t.compile_wait = compile_wait(t);
@@ -1845,12 +1845,37 @@ pub(crate) fn trace_reason(why: &'static str) {
 
 /// Counts a draw or dispatch the host drops, and warns the first time for each `why`.
 fn dropped(why: &'static str) {
+    dropped_for(why, "");
+}
+
+/// Work dropped so far by what it was and why, for the "dropped work by reason" line.
+static DROP_TOTALS: Mutex<Vec<(&'static str, &'static str, u64)>> = Mutex::new(Vec::new());
+
+/// Draws and dispatches dropped because their pipeline was put off (a later one makes it), also
+/// in `no_pipeline`: `no_pipeline - put_off` is what refusals cost.
+static PUT_OFF_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`dropped`] work `what` whose pipeline is missing for reason `why` (a [`why`] constant):
+/// warned the first time for each pair, and counted by pair.
+fn dropped_for(what: &'static str, why: &'static str) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
-    if pass_on() {
-        LAST_WHY.with(|w| w.set(why));
+    if why::is_put_off(why) {
+        PUT_OFF_DRAWS.fetch_add(1, Ordering::Relaxed);
     }
-    warn_once(why);
-    trace_reason(why);
+    let reason = if why.is_empty() { what } else { why };
+    if pass_on() {
+        LAST_WHY.with(|w| w.set(reason));
+    }
+    trace_reason(reason);
+    let mut d = DROP_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+    match d.iter_mut().find(|(w, y, _)| *w == what && *y == why) {
+        Some((_, _, n)) => *n += 1,
+        None => {
+            d.push((what, why, 1));
+            let sep = if why.is_empty() { "" } else { ": " };
+            tracing::warn!("native host drops work: {what}{sep}{why} (first time; counted in \"native draws so far\")");
+        }
+    }
 }
 
 /// A warning logged once per distinct `what` for the run.
@@ -1894,6 +1919,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let mesh_split_drawn = MESH_SPLIT_DRAWN.load(Ordering::Relaxed);
     let indirect = crate::list::indirect_dropped();
     let bvh_builder_skipped = BVH_BUILDER_SKIPPED.load(Ordering::Relaxed);
+    let put_off = PUT_OFF_DRAWS.load(Ordering::Relaxed);
     let (r, heap_cleared, [dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, twin_copies], metal_mb) = with_title(|t| {
         let h = &t.host;
         (h.backend.residency_counts(), h.cleared(), [h.unset_roots(), h.unmapped(), h.failed(), h.typed_views(), h.resource_heaps() as u64, h.twin_copies()], baremetal_backend::backend::ComputeBackend::allocated_bytes(&h.backend) >> 20)
@@ -1904,7 +1930,12 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let footprint_mb = baremetal_platform::mem::footprint() >> 20;
     #[cfg(not(target_os = "macos"))]
     let footprint_mb = 0usize;
-    tracing::info!(frame, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, mesh_drawn, mesh_split_drawn, mesh_refused_over_limit, mesh_refused_conversion, mesh_refused_no_pipeline, bvh_builder_skipped, twin_copies, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, "native draws so far");
+    tracing::info!(frame, recorded, encoded, no_pipeline, put_off, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, mesh_drawn, mesh_split_drawn, mesh_refused_over_limit, mesh_refused_conversion, mesh_refused_no_pipeline, bvh_builder_skipped, twin_copies, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, "native draws so far");
+    let totals = DROP_TOTALS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !totals.is_empty() {
+        let by: Vec<String> = totals.iter().map(|(what, why, n)| format!("{n} {what}{}{why}", if why.is_empty() { "" } else { ": " })).collect();
+        tracing::info!(frame, "dropped work by reason so far: {}", by.join("; "));
+    }
     if let Some(n) = super::host::heap_set_trace()
         && let Some([all, idle, never]) = with_title(|t| t.host.heap_set_report(n)).flatten()
     {
@@ -1951,7 +1982,7 @@ fn debug_depth_always(stages: &[(&'static str, std::sync::Arc<crate::pipeline::S
 /// The second result says the pipeline depends on the draw's targets.
 fn make_pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one: bool) -> (Pipe<Metal>, bool) {
     let Some((stages, graphics)) = crate::pipeline::native_stages(key as This) else {
-        return (Pipe::Refused, false);
+        return (Pipe::Refused(why::NO_SHADERS), false);
     };
     let graphics = graphics.map(|g| {
         if g.names_targets() {
@@ -1985,7 +2016,7 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
         && !s.threads_ready()
     {
         put_off(format!("{} threads", s.hash), move || drop(s.native_threads_shader()));
-        return Pipe::Refused;
+        return Pipe::Refused(why::PUT_OFF_TRANSLATION);
     }
     let (hash, shader) = crate::pipeline::native_threads(key as This);
     let name = format!("compute {hash} by thread counts");
@@ -1995,7 +2026,7 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
         Ok(cs) => t.compute_pipe(&cs, &name),
         Err(e) => {
             t.refused_translation(&name, e);
-            Pipe::Refused
+            Pipe::Refused(why::TRANSLATION)
         }
     };
     if t.shaders.put_off == put_off {
@@ -2048,7 +2079,7 @@ fn make_host_pipe(
             let shader = shader.clone();
             put_off(format!("{} rect", shader.hash), move || { let _ = shader.native_rect(); });
             t.shaders.put_off += 1;
-            return Pipe::Refused;
+            return Pipe::Refused(why::PUT_OFF_TRANSLATION);
         }
         let made = (if rectangle { shader.native_rect() } else { shader.native() }).map(Arc::clone).map_err(str::to_owned);
         let made = match made {
@@ -2058,7 +2089,7 @@ fn make_host_pipe(
                     put_off(format!("{} targets {integer}", s.hash), move || drop(s.translate_targets(integer)));
                     // Counted as put off, so `pipe` does not keep the refusal.
                     t.shaders.put_off += 1;
-                    return Pipe::Refused;
+                    return Pipe::Refused(why::PUT_OFF_TRANSLATION);
                 }
                 shader.translate_targets(integer).map_err(|e| format!("integer targets {integer:#b}: {e}"))
             }
@@ -2068,7 +2099,7 @@ fn make_host_pipe(
             Ok(h) => hosts.push((*stage, h)),
             Err(e) => {
                 t.refused_translation(&name, e.to_string());
-                return Pipe::Refused;
+                return Pipe::Refused(why::TRANSLATION);
             }
         }
     }
@@ -2076,7 +2107,7 @@ fn make_host_pipe(
     match graphics {
         None => match find("compute") {
             Some(cs) => t.compute_pipe(cs, &name),
-            None => Pipe::Refused,
+            None => Pipe::Refused(why::NO_COMPUTE),
         },
         Some(g) if g.is_guessed() => match hosts.iter().find(|h| h.0 == "vertex") {
             Some((_, vs)) => Pipe::Guess(Rc::new(Guessed {
@@ -2087,13 +2118,13 @@ fn make_host_pipe(
                 state: g.clone(),
                 made: Default::default(),
             })),
-            None => Pipe::Refused,
+            None => Pipe::Refused(why::NO_VERTEX),
         },
         Some(g) => match find("vertex") {
             Some(vs) => t.render_pipe(vs, find("pixel"), &g, &name),
             None => {
                 t.refused_translation(&name, "a graphics pipeline without a vertex shader".into());
-                Pipe::Refused
+                Pipe::Refused(why::NO_VERTEX)
             }
         },
     }
@@ -2201,6 +2232,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
         match pipe(t, l.pipeline, &TargetFormats::default(), false, false) {
             Pipe::Compute(pso) => {
                 trace_record_dispatch(t, l, "ran");
+                trace_compute_root(t, l, [x, y, z]);
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1);
                 }
@@ -2212,8 +2244,8 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 }
             }
             p => {
-                flow_snap_compute_missed(l, if matches!(p, Pipe::Refused) { "refused" } else { "dropped" });
-                dropped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]"), None);
+                flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
+                dropped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]"), None, &p);
             }
         }
     });
@@ -2347,6 +2379,10 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                 MeshRefusal::NoPipeline
             }
             Pipe::MeshRefused(r) => r,
+            Pipe::Refused(why) if why::is_put_off(why) => {
+                PUT_OFF_DRAWS.fetch_add(records, Ordering::Relaxed);
+                MeshRefusal::NoPipeline
+            }
             Pipe::Skipped => {
                 warn_once("a mesh dispatch whose guessed 0x1c8 stage registers are undecoded");
                 MeshRefusal::NoPipeline
@@ -3232,8 +3268,8 @@ fn trace_flow_compute(t: &MetalTitle, l: &MetalList, entries: Option<&[(u8, usiz
 /// A dispatch dropped for want of a host compute pipeline; with `BAREMETAL_TRACE_TARGETS`, counted
 /// by its shader, `how` (group counts, or indirect) and the textures its tables hold as
 /// unordered-access views (what it may have written) for the frame line.
-fn dropped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str, record: Option<u64>) {
-    dropped("a dispatch without a host compute pipeline");
+fn dropped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str, record: Option<u64>, p: &Pipe<Metal>) {
+    dropped_for("a dispatch without a host compute pipeline", refused_why(p));
     trace_flow_compute(t, l, None, "dropped", how, record);
     if pass_on() {
         pass_note(t, l, &format!("dispatch {how}"), "a dispatch without a host compute pipeline", true, 1);
@@ -3251,6 +3287,15 @@ fn dropped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str, record: Option
             })
             .collect();
         trace_drop_pipe(format!("{:?} {how} uavs {uavs:?}", stage_hashes(l.pipeline)));
+    }
+}
+
+/// Why `p`, not a compute pipeline, runs no dispatch.
+fn refused_why(p: &Pipe<Metal>) -> &'static str {
+    match p {
+        Pipe::Refused(why) => why,
+        Pipe::Compute(_) => "",
+        _ => "a graphics pipeline",
     }
 }
 
@@ -3345,11 +3390,11 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
                 }
             }
             p => {
-                dropped("a dispatch of thread counts without a host compute pipeline");
+                dropped_for("a dispatch of thread counts without a host compute pipeline", refused_why(&p));
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch-threads{threads:?}"), "a dispatch of thread counts without a host compute pipeline", true, 1);
                 }
-                flow_snap_compute_missed(l, if matches!(p, Pipe::Refused) { "refused" } else { "dropped" });
+                flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
             }
         }
     });
@@ -3439,14 +3484,14 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
     if spent && rect && !g.vs_source.rect_ready() {
         let s = g.vs_source.clone();
         put_off(format!("{} rect", s.hash), move || drop(s.native_rect()));
-        return Pipe::Refused;
+        return Pipe::Refused(why::PUT_OFF_TRANSLATION);
     }
     let rect_vs = if rect {
         match g.vs_source.native_rect() {
             Ok(h) => Some(h.clone()),
             Err(e) => {
                 t.refused_translation(&g.name, format!("rectangle list: {e}"));
-                return Pipe::Refused;
+                return Pipe::Refused(why::TRANSLATION);
             }
         }
     } else {
@@ -3476,13 +3521,13 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
         if spent && !g.vs_source.extra_cached(rect, extra, copy, reads) {
             let s = g.vs_source.clone();
             put_off(format!("{} {rect} {extra} {copy:?} {reads:?}", s.hash), move || drop(s.translate_extra(rect, extra, copy, reads)));
-            return Pipe::Refused;
+            return Pipe::Refused(why::PUT_OFF_TRANSLATION);
         }
         match g.vs_source.translate_extra(rect, extra, copy, reads) {
             Ok(h) => Some(h),
             Err(e) => {
                 t.refused_translation(&g.name, format!("extra outputs: {e}"));
-                return Pipe::Refused;
+                return Pipe::Refused(why::TRANSLATION);
             }
         }
     } else {
@@ -3638,6 +3683,38 @@ fn trace_table_word(t: &MetalTitle, l: &MetalList) {
     }
 }
 
+/// `BAREMETAL_TRACE_ROOT_MEMORY` for the first 400 direct dispatches of those programs: the compute
+/// root as the title set it (`compute root`, a line a parameter): constants as they are, a table's
+/// first entry, and for a root view its title address, whether a pool maps it and its first
+/// eight dwords as title memory holds them when the dispatch is recorded (the GPU reads them
+/// later). A program handed title addresses in root views (the ray-tracing structure builder's)
+/// names no view the pass trace can list: this is where its buffers and counts show.
+fn trace_compute_root(t: &MetalTitle, l: &MetalList, groups: [u32; 3]) {
+    static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(names) = root_traced(l.pipeline) else { return };
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    if n >= 400 {
+        return;
+    }
+    let memory = t.host.memory();
+    for (slot, root) in l.list.compute_args().iter().enumerate() {
+        match root {
+            Some(super::list::Root::Constants(c)) => {
+                let constants: Vec<String> = c.iter().map(|w| format!("{w:08x}")).collect();
+                tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, ?constants, "compute root");
+            }
+            Some(super::list::Root::View(address)) => {
+                let mut bytes = [0u8; 32];
+                let read = super::safe_read(*address as *const u8, &mut bytes);
+                let head: Vec<String> = bytes.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
+                tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, address = format!("{address:#x}"), mapped = memory.resolve(*address, 32).is_some(), read, ?head, "compute root");
+            }
+            Some(super::list::Root::Table(_, index)) => tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, table = index, "compute root"),
+            None => {}
+        }
+    }
+}
+
 /// The stage names of `pipeline` when it has a shader `BAREMETAL_TRACE_ROOT_MEMORY` names.
 fn root_traced(pipeline: usize) -> Option<Vec<String>> {
     let hashes = root_trace_hashes();
@@ -3739,7 +3816,12 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) 
         }
     };
     let Pipe::Render(pso, binding) = made else {
-        dropped("a draw without a host render pipeline (refused or not translated)");
+        dropped_for("a draw without a host render pipeline", match made {
+            Pipe::Refused(why) => why,
+            Pipe::MeshRefused(_) => "a mesh pipeline the host refused",
+            Pipe::Compute(_) => "a compute pipeline",
+            _ => "a guessed pipeline that made none",
+        });
         trace_drop(l);
         if tracing_targets() {
             trace_drop_pipe(format!("{:?} into {:?}", stage_hashes(l.pipeline), l.targets));
@@ -4001,9 +4083,9 @@ pub(crate) fn execute_indirect(
                     p => {
                         // A zero maximum records no dispatch, so it cannot consume the hash's snapshot.
                         if max > 0 {
-                            flow_snap_compute_missed(l, if matches!(p, Pipe::Refused) { "refused" } else { "dropped" });
+                            flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
                         }
-                        dropped_dispatch(t, l, "indirect", Some(records));
+                        dropped_dispatch(t, l, "indirect", Some(records), &p);
                     }
                 }
             });
