@@ -966,6 +966,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
     pass_present(resource);
     let shown = with_title(|t| {
+        super::ic_trace::present(t);
         let _ = t.ensure_queue(queue as usize);
         let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
         t.present(queue as usize, &keys)
@@ -2190,6 +2191,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), ![x, y, z].contains(&0), |l| l.list.dispatch(x, y, z)) {
                     tracing::warn!(error = %e, "dispatch");
                 }
+                super::ic_trace::after(t, l, &pso);
             }
             p => {
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused) { "refused" } else { "dropped" });
@@ -3285,6 +3287,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
                 if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), !threads.contains(&0), |l| l.list.dispatch_threads(threads)) {
                     tracing::warn!(error = %e, "dispatch of thread counts");
                 }
+                super::ic_trace::after(t, l, &pso);
             }
             p => {
                 dropped("a dispatch of thread counts without a host compute pipeline");
@@ -3847,6 +3850,7 @@ pub(crate) fn execute_indirect(
                                 tracing::warn!(error = %e, "indirect dispatch");
                             }
                         }
+                        super::ic_trace::after(t, l, &pso);
                     }
                     p => {
                         // A zero maximum records no dispatch, so it cannot consume the hash's snapshot.
