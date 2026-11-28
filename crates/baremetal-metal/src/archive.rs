@@ -16,6 +16,14 @@ use std::time::{Duration, Instant};
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 
+/// Maximum size of the shared `MTLBinaryArchive` file before [`Archive::open_in`] starts a fresh
+/// one. Because `metal/` outlives translator builds (#19), every translator change whose DXIL
+/// differs adds pipelines while `MTLBinaryArchive` has no entry eviction; left unbounded, start-up
+/// loads and the 5 s background serialisations grow forever. One world run is ~30-80 MiB, so 512
+/// MiB holds several distinct translator iterations before resetting (converted Metal libraries in
+/// `metal/` stay warm across a reset).
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
 pub(crate) struct Archive {
     archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
     list: Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>,
@@ -45,8 +53,26 @@ impl Archive {
     }
 
     fn open_in(dev: &Dev, dir: &std::path::Path) -> Option<Arc<Archive>> {
+        Self::open_in_capped(dev, dir, MAX_ARCHIVE_BYTES)
+    }
+
+    fn open_in_capped(dev: &Dev, dir: &std::path::Path, max_bytes: u64) -> Option<Arc<Archive>> {
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
         let path = dir.join(format!("pipelines-{}.metalarchive", &gpu[..8]));
+        let load_existing = match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > max_bytes => {
+                eprintln!(
+                    "metal: pipeline archive {} ({} MiB) exceeds {} MiB cap; starting a fresh archive",
+                    path.display(),
+                    meta.len() >> 20,
+                    max_bytes >> 20,
+                );
+                let _ = std::fs::remove_file(&path);
+                false
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        };
         let make = |load: bool| {
             let d = MTLBinaryArchiveDescriptor::new();
             if load {
@@ -54,7 +80,7 @@ impl Archive {
             }
             dev.newBinaryArchiveWithDescriptor_error(&d)
         };
-        let archive = match path.exists().then(|| make(true)) {
+        let archive = match load_existing.then(|| make(true)) {
             Some(Ok(a)) => a,
             _ => {
                 let _ = std::fs::remove_file(&path);
@@ -499,6 +525,37 @@ mod tests {
         m.dev
             .newComputePipelineStateWithDescriptor_options_reflection_error(&d, MTLPipelineOption::FailOnBinaryArchiveMiss, None)
             .expect("the pipeline kept late is in the reopened archive");
+    }
+
+    #[test]
+    fn an_archive_over_the_size_cap_starts_fresh() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let first = Archive::open_in_capped(&dev, dir.path(), u64::MAX).unwrap();
+        first.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        first.save();
+        let path = first.path.clone();
+        drop(first);
+
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size > 1);
+
+        // At the cap (`len <= max_bytes`), the cached pipeline stays.
+        let kept = Archive::open_in_capped(&dev, dir.path(), size).unwrap();
+        assert!(kept.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some());
+        drop(kept);
+
+        // Past the cap (`len > max_bytes`), `open_in` removes the file and opens an empty archive
+        // that still compiles, stores and saves new pipelines cleanly.
+        let reset = Archive::open_in_capped(&dev, dir.path(), size - 1).unwrap();
+        assert!(!path.exists());
+        assert!(reset.archived_mesh(&dev, &mesh_descriptor(&dev)).is_none());
+        reset.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        reset.save();
+        drop(reset);
+
+        let reopened = Archive::open_in_capped(&dev, dir.path(), u64::MAX).unwrap();
+        assert!(reopened.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some());
     }
 
     #[test]
