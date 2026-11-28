@@ -323,9 +323,10 @@ fn lds_a_wave_shares_in_divergent_code_takes_console_flow() {
 
 #[test]
 fn a_branch_on_a_first_lane_read_stays_one_wave_wide_through_console_flow() {
-    // `v_readfirstlane` reads each host wave's own first lane (0 and 32 here), so the branch can
-    // go each way per host wave: the console flow (lower/console.rs) runs both halves down both
-    // ways under EXEC, and the lane read at 40 exchanges through group-shared memory.
+    // Per lane, `v_readfirstlane` would need an exchange to be the console wave's first lane (#5;
+    // each host wave read its own, 0 and 32 here), and the branch could go each way per host wave:
+    // the console flow (lower/console.rs) runs both halves down both ways under EXEC, and the lane
+    // read at 40 exchanges through group-shared memory.
     const FIRST: [u32; 3] = [
         0x7E04_0500, // v_readfirstlane_b32 s2, v0
         0xBF06_8002, // s_cmp_eq_u32 s2, 0

@@ -863,11 +863,10 @@ fn refusal1_console_layout_dependent_masks_remain_refused() {
 // Refusal #2: "a pixel system input the signature lacks"
 // =========================================================================
 
-/// A descriptor's dword that is no size, read as data, is refused naming it: the host has no
-/// value for the high address bits and stride, or the format (dword 0 is the view's address in
-/// title memory and is served).
+/// A buffer descriptor's dwords read as data are served: dword 0 and 1 from the view's address
+/// and stride, dword 3 as the host's nominal format and type word.
 #[test]
-fn descriptor_dwords_read_as_data_say_which() {
+fn descriptor_dwords_read_as_data_are_served() {
     use crate::native::tests::{fspx, fspx_resource};
     let program = |read: u32| {
         let code = [
@@ -891,20 +890,13 @@ fn descriptor_dwords_read_as_data_say_which() {
         let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
-    let prefix = "a descriptor's address or format read as data: ";
     // Dwords 0 and 1 are the view's address in memory, which the table holds and the
-    // translator's binding completes: both are served.
-    for read in [0x7E04_020C, 0x7E04_020D] {
+    // translator's binding completes; dword 3 (format and type) is the host's nominal word, which
+    // the console compiler reads to rebuild a raw twin of a structured view: all are served.
+    for read in [0x7E04_020C, 0x7E04_020D, 0x7E04_020F] {
         let ok = translate_with(&program(read), Options::default());
         assert!(ok.as_ref().is_ok_and(|s| s.view_addresses), "{read:x}: {:?}", ok.err());
     }
-    // Its dword 3 (format and type) is not.
-    let err = translate_with(&program(0x7E04_020F), Options::default()).err();
-    assert!(
-        matches!(err, Some(ShaderError::Unsupported { what, .. })
-            if what.strip_prefix(prefix) == Some("a buffer's dword 3 (format and type)")),
-        "{err:?}"
-    );
 }
 
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a

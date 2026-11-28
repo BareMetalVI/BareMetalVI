@@ -571,10 +571,315 @@ and, on Metal, `cube_tests::a_cube_descriptor_read_as_data_gives_its_size_and_ty
 
 **Barriers behind branches the whole group takes alike (issue #1).** Lockstep refused a title `s_barrier` in a group of several console waves unless every thread reaches it once (`once_blocks`). The tiled lighting's two most dispatched refused programs (`898d9c1a5605ad81`, 754,883 groups in a 330 s run, and `6b9a7a8c152de2d7`, 35,412: the lighting session's dispatch counts) put their barriers behind branches: on a constant buffer's flag bits, on a group OR that every lane puts in LDS word 0 and reads back after a barrier, and, in the second, behind `s_cbranch_execz` to `s_endpgm` for a wave with no lane on screen. `lockstep::group_blocks` now also takes a barrier in a block outside any cycle whose reach condition tests only SCCs that are the same in every wave of the group (`group_split` has none of them), or that are early exits: every branch on it has one way that runs to the end with no barrier. The same in every wave: user SGPRs and group ids on entry, constants, scalar ALU and memory work on them, and `v_readfirstlane_b32` of an LDS word all threads read alike after a barrier (`barrier_reads`); different: what a vector instruction gives an SGPR, EXEC, the group info SGPR, timers and hardware registers, and a join after a branch that differs. Guess, marked in the code: a scalar load of one address reads the same value in every wave of the group (none writes it meanwhile). A wave that ended is not waited for by the console's barrier, and the host's group barrier relies on the same, as it already did for the G-buffer cullers (#182). `barrier_reads` also proves a word untouched by a write whose address has an upper bound: a compute thread id (below 1024), constants, and products, shifts and sums of them, with its offset (898d9c1a writes each thread's dwords at `12 * thread id + 4` in the phase where it reads word 0). Both programs translate offline (paired waves on, as the game runs, and off). Swept against `dev` 45507202 (paired waves on; the first two sets off as well): a set of ten programs refused for a barrier (2 more translate: `898d9c1a` and `7675b795738af176`; `6b9a7a8c` is not in it and translates when swept alone), the 782 world compute programs, the global-illumination set (576) and the quick sample: 0 regressions, 0 changed outputs. Tests: `gfx_refusal_tests::a_barrier_behind_a_branch_the_whole_group_takes_alike_runs_in_lockstep`, `a_flag_word_past_a_per_thread_array_is_read_alike_by_the_group`, `a_32_lane_program_runs_in_lockstep_with_a_barrier_every_wave_reaches_once` (a barrier behind an early exit now taken; with another at the end, refused), and on Metal `split_wave_tests::a_32_lane_wave_that_ends_early_leaves_the_others_at_their_barrier_in_lockstep` (the second wave ends before the barrier; the first's lanes read their neighbours' LDS words).
 
+**A buffer's dword 3 read as data (issue #1).** A buffer descriptor loaded with a scalar load and
+also read as a number had no value for its dword 3 in `Lower::descriptor_data`, and a program that
+used it was refused as "a buffer's dword 3 (format and type)". It now gets the host's nominal word,
+the one the view address table holds (`descriptors::buffer_dword3`): the identity channel selects,
+a 32-bit float format, RESOURCE_LEVEL 1, and OOB_SELECT 3 for a raw view (0 for a structured or
+typed one), `0x3101_6FAC` raw. The console compiler reads it to rebuild a raw twin of a structured
+view (`and 0xcfffffff`, `or 0x30000000`), not for its format; programs that build a raw descriptor
+themselves write the same `0x3101_6FAC`. Guess, marked in the code: the console's driver writes
+this word for a view made through D3D12. The constant is only made when the dword is read by a
+scalar or vector instruction or reaches a join, since every buffer descriptor load reaches this
+code. Measured offline on 50d42976 plus the cube change above, wave32 host, zero-copy memory:
+- the 576 tiled-lighting programs: 108 more translate (139 with the cube change), 0 regressions;
+- the lighting session's 86 programs that write the room's lighting targets: 18 translate (4 with
+  the cube change alone);
+- the quick sample: 11 more translate, 0 regressions, 1605 outputs changed;
+- the 782 world compute programs: 0 more, 0 regressions, 18 outputs changed.
+The changed outputs read dword 3 only to copy or rebuild the descriptor and then load through it:
+in the quick sample 1586 rebuild the raw twin and 12 of the other 19 move it whole; in the world
+set 5 of the 18 move it, and the 3 others traced spill it to a VGPR lane or carry it through a join
+(17 were not looked at one by one). The resource analysis already follows these back to the bound
+view (`Tracer::made_raw` for the twin), so the load is the same; the copied dword 3 now has a value
+and is computed, unused. Tests: `gfx_refusal_tests::descriptor_dwords_read_as_data_are_served` (dword 3
+was refused without the change).
+
+## Shapes the translator accepted and computed wrongly (#5)
+
+Four shapes translated without a refusal but gave wrong values on Metal. A wrong result is worse
+than a refusal: it hides the cause, and the culling and light programs that use these shapes can
+give wrong counts. Each is now either exact or refused, with a synthetic GPU test per shape. Each
+test fails on `dev` from before the change, except where a test name says it guards what stays.
+
+### First lane reads of a split console wave
+
+A wave64 compute program runs as two 32-lane host waves. Outside console flow and lockstep, which
+take groups of one console wave, `v_readfirstlane_b32` lowered to DXIL's `waveReadLaneFirst`. That
+reads the first lane of each host wave: its own half, whatever EXEC holds. The console reads the
+first lane on in its 64-lane EXEC, and every lane sees that value. In a group of two console waves
+(128 threads) on Metal, before the change:
+
+* with every lane on, lanes 32-63 read lane 32's value instead of lane 0's;
+* with EXEC set to lanes 8 and 9, every lane read lane 0's or lane 32's value, not lane 8's.
+
+The tails of the culling compute programs end in such a read.
+
+`waveReadLaneFirst` also ignores EXEC where a scalar move or `v_cmpx` narrowed it with no branch
+around: every thread still runs, and the first host thread can be outside EXEC. That holds in a
+32-lane program too (one host wave a console wave): with EXEC set to lanes 8 and 9 and a user
+SGPR written to a VGPR there, every lane read thread 0's old value, 0, where the console gives
+the SGPR.
+
+`Lower::split_first_lane` (`lower/halves.rs`) is a port to `dev` of marcus-4's fix on the public
+repository (`fix/readfirstlane-split-wave`), extended to the narrowed EXEC of one host wave. It
+takes one of five routes:
+
+* **A value the same in every host thread of the console wave** (`Lower::wave_uniform`) keeps
+  the plain read, which is then exact: each host wave's first thread holds it, whichever lanes
+  EXEC holds. Uniform here means:
+  * constants, and SGPR inputs (user data);
+  * scalar instructions and scalar loads of uniform values. A lane mask a scalar instruction
+    reads as a number counts too, but only with the halves on: then it is the console's 64 bits
+    in both.
+  * first lane reads, except a waterfall loop's;
+  * values an earlier whole-wave section left the same in every lane;
+  * scalar joins of uniform values where every lane enters by the wave's edge
+    (`uniform_join`). At a join some lanes reach by a per-lane branch, a lane holds what its own
+    edge brought, so every edge must bring the same value. This condition was added in the port:
+    `dev` lowers per lane.
+  * VALU instructions of uniform values with no DPP and no lane mask operand, written with no
+    guard (`Lower::whole_writes`): every thread that ran them holds the new value. A write
+    under a narrowed EXEC with no branch around it leaves the old value in the threads outside,
+    so it is not uniform. The destination's old value counts as a source only for
+    instructions that use it (`reads_own_dst`: accumulators such as `v_fmac_f32`, swaps, lane
+    writes, 16-bit and packed results, SDWA and `op_sel` destinations).
+  * nothing made in a loop the lanes leave at different passes (`lane_loops`), read after it:
+    each lane holds what its own last pass made, a scalar too.
+* **In a console wave of one host wave, under a narrowed EXEC** (the structure's guard, which
+  a scalar result does not take), the lane is the lowest bit of EXEC, read in the host wave
+  (`wide_read_lane`).
+* **Otherwise, with the halves off,** the read is refused with `FIRST_LANE_ACROSS_HALVES`.
+  `lower_program` then lowers the program again with the console's lanes, which turn the halves
+  on, as it does for masks it cannot see into. A program none of whose reads needs the exchange
+  is lowered as before. A first version turned the halves on for every first lane read of a VGPR;
+  that changed the output of 167 programs of the corpus below and refused two for an unrelated
+  mask reason.
+* **Otherwise, where both halves arrive together** (`exchange_site`), the lane is the lowest bit
+  of EXEC as the instruction reads it, and the value is read across the halves (`wide_read_lane`).
+  An EXEC that a scalar move narrows leaves every thread running, so the repro takes this route.
+  Cost: 4 bytes of group-shared memory per thread, plus two barriers per exchanged read and two
+  per ballot of its EXEC.
+* **Otherwise it is refused** as any exchange in divergent code ("a cross-lane operation between
+  host waves in divergent code"). An acyclic group of several console waves is then retried with
+  predication, and a group of one with console flow; both read it exactly.
+
+Notes:
+
+* **An empty EXEC** reads lane 0, as the RDNA 2 ISA gives (`v_readfirstlane_b32`). The lane
+  selector `lockstep_first_lane` already did not wrap to lane 31 on `dev`. evan-kolberg found that
+  wrap in review: `FirstbitLo(0)` is all ones, which plus 32 gives 31. There was no test for it
+  until this change.
+* **Not changed:** `split_scc` still counts an SCC made from a first lane read as split, which the
+  per-half reads of mesh programs need. So in a group of several console waves, nothing behind a
+  branch on one exchanges. For compute that is now conservative, not wrong.
+* **Wave64 groups of one console wave** with a first lane read take console flow
+  (`console::preferred`), which already read it exactly:
+  `wave32_tests::a_branch_on_a_first_lane_read_stays_one_wave_wide_through_console_flow`.
+  Wave32 programs are not eligible and take the routes above.
+* **Tested** (`split_wave_tests`, Metal, two console waves per group):
+
+  | Test | `dev` | Now |
+  | --- | --- | --- |
+  | `a_first_lane_read_with_every_lane_on_reads_lane_0_in_both_halves` | 32 in lanes 32-63 | 0 (64 in the second wave) |
+  | `a_first_lane_read_under_a_narrowed_exec_reads_the_first_lane_on` (the repro) | 0 and 32 | 8 (72) |
+  | `a_first_lane_read_with_exec_empty_reads_lane_0` | 0 and 32 | 0 (64) |
+  | `a_first_lane_read_in_a_branch_some_lanes_skip_is_the_console_waves` | lanes 32-39 read 32 | 0, through predication |
+  | `a_first_lane_read_of_a_wave_uniform_value_stays_in_its_half` (guards the per-half read) | right | still per half, not exchanged |
+  | `a_first_lane_read_of_an_accumulator_reads_lane_0_in_both_halves` (`v_fmac_f32`) | 32.0 in lanes 32-63 | 0.0 (64.0) |
+  | `a_first_lane_read_of_a_uniform_value_written_under_a_narrowed_exec_is_the_first_lane_ons` | 0 and 32 | the SGPR |
+  | `a_first_lane_read_under_a_narrowed_exec_in_a_32_lane_wave_is_the_first_lane_ons` (one 32-lane wave) | 0 | the SGPR |
+
+  The last three were found in review of the first version, which took the first two as
+  uniform (made under the read's own EXEC; the accumulator's own read not counted) and did not
+  cover one host wave.
+
+### A guarded write that keeps a value with no DXIL form
+
+`Lower::write_placed` lowers a VGPR write under a guard (EXEC narrower than the lanes that reach
+the instruction) as `select(guard, new, old)`. Since a7fc47af, keeping a phi as `old` did not make
+it read. So `fill_phis` put 0 on an edge that brings a value with no DXIL form (a timestamp, a
+mask it cannot express). A kept value that itself had no form (a phi already marked bad) also
+became 0. Lanes outside the guard then read 0 where they should read what they held.
+
+The result of a guarded write now remembers what it kept and the writer's EXEC (`Lower::kept`).
+Reading it reads the kept value in the lanes outside every guard on the chain
+(`Lower::read_kept`): their phis become read, and a kept value with no form refuses with its own
+reason. `live_edges` also follows a result that reaches a phi, and `fill_phis` refuses such an
+edge. The rule applies only where some lane outside the guards reads:
+
+* an instruction that reads a VGPR only in EXEC's lanes (`exec_reader`: VALU without DPP, lane
+  reads, first lane reads or permutes; memory accesses; exports) reads past a write only in its
+  lanes outside each guard up to there. A first lane read is not one: outside lockstep it can
+  take a thread outside EXEC.
+* this is asked of the structuriser's lane masks (`Bools::meet`). So a read under the write's own
+  EXEC, or under one inside it, keeps nothing. Two writes under complementary guards, an if/else
+  made straight, keep nothing for a read under their join's EXEC, nor for a join after them
+  (`kept_chain`; the first version refused that join).
+* a DPP write's guard is EXEC and its row and bank masks, so it is recorded as unknown: no read
+  is taken to see only lanes it wrote.
+
+Tests: `lower::tests::a_guarded_writes_kept_value_read_outside_the_guard_is_read` (refused
+outside; translated under the same EXEC and under complementary guards, read directly or stored
+through a join; refused through the join with one guard), and on Metal
+`split_wave_tests::a_guarded_write_keeping_a_value_with_no_form_read_outside_it_is_refused`
+(translated with 0 on `dev`) and `a_guarded_write_keeps_a_join_in_the_lanes_outside_it` (7 and 5
+kept through a join, not 0).
+
+### A lane mask read after a loop its lanes leave apart
+
+Per-lane control flow lets each lane leave a loop at its own pass, with every value as its own
+last pass left it. A lane mask the loop writes, read after it, is then wrong in two ways:
+
+* **Read as data,** its ballot is taken in the loop, over the lanes still looping at that pass,
+  not the console's final register.
+* **Read as a lane's own bit,** it is right only if later passes leave a departed lane's bit
+  alone. The compiler's masks do: gathered exits (`s_or s, s, vcc`) and masks merged under EXEC.
+  A mask recomputed from EXEC (`s_not s, exec`) or a fresh compare does not: on Metal, lane 0
+  read 0 where the console gives 1.
+
+`Lower::left_loop_mask` refuses those reads outside console flow with "a lane mask read after a
+loop its lanes leave at different passes". These are the loops with a per-lane exit
+(`lane_loops`), read from outside, as data, by `v_cndmask` or a carry-in, as EXEC (an
+instruction's guard) or as a per-lane branch's condition:
+
+* a ballot taken in such a loop;
+* any read of a mask whose bit can change in a lane that has left (`left_bit`). A loop header's
+  join keeps the bit when its back edges bring it back unchanged, taking the join's own as kept
+  on the way round (`s_or s, s, exec` gathers).
+
+Whether the mask comes from the loop is asked of its atoms and of the register's own making,
+through scalar instructions and joins of lane masks after the loop (`made_in_loop`). The atoms
+alone miss `~EXEC` made EXEC after the loop: per lane its bit from the lane's last pass is 0, so
+the structuriser folds it to no lane, and on Metal no lane wrote where the console's early
+leavers do. Two limits keep this to the loop's lane masks; without them, 28 more programs of
+the corpus below were refused for no lane mask of the loop's:
+
+* scalar data and SCC are not followed (2 of them: a mask `s_cselect` makes from a compare of a
+  counter the loop counts);
+* a join on the loop's exits is read through the edges out of the loop, each lane leaving along
+  one, and joins further on are taken as kept (26 of them: a register the loop wrote, joined
+  far down the program with its other uses before its use as a mask).
+
+A ballot of a mask made after the loop (a copy) is taken where every lane is, of each lane's own
+bit, so it stands when those bits are kept. Console flow and lockstep leave loops wave-wide, so a
+wave64 group of one console wave is retried with console flow (`console::retry_reason`), and a
+wave32 compute program with lockstep (`lockstep::fits`), and both read the console's value.
+
+* **guess:** in a lane outside EXEC, a VALU instruction's mask result (a compare's bit, a carry) is
+  0. This is the RDNA 2 ISA's reading for compares (VOPC), taken here for carries too.
+
+Tests: `lower::tests::a_mask_read_after_a_loop_its_lanes_leave_apart_is_refused` (refused as
+data; translated with EXEC put back from the gathered mask, for a copy after the loop, and for a
+uniform exit; refused for `~EXEC` made EXEC, and for `~EXEC` joined at a loop of two exits,
+which the first version translated). On Metal, `split_wave_tests`:
+
+* `a_mask_a_loop_lanes_leave_apart_writes_read_after_it_is_the_waves`: a 32-lane wave, retried
+  with lockstep. The ballot reads every lane (on `dev` 133ee878 each lane read the lanes still
+  looping at its own last pass) and `~EXEC`'s bit is 0 only in the last pass's lanes. The
+  gathered mask's own bit stays on the fast path and reads 1 in every lane.
+* `a_mask_a_loop_lanes_leave_apart_writes_is_the_waves_after_it_in_console_flow`: wave64, 64
+  threads. Each lane's bit of `~EXEC` read 0 on `dev`.
+* `a_mask_a_loop_lanes_leave_apart_writes_made_exec_after_it_is_the_waves`: `~EXEC` made EXEC
+  after the loop, 32 lanes, retried with lockstep: the lanes that left early write. No lane
+  wrote before (found in review of the first version, which checked only data, `v_cndmask` and
+  carry-in reads).
+
+### 16-bit accesses at a dword's last byte
+
+6be6ab39 made `global_load_ushort`/`sshort` and `buffer_load_ushort`/`sshort` through a raw view
+read the next dword for a half at byte address `& 3 == 3`: before, they read only the dword
+holding the field's first byte, so the half lost its high byte (it read 0, or the sign of 0).
+Both loads read the next dword at `+ 4` in the same view (so through the same page lookup for
+title memory) and join `(w0 >> 24) | (w1 << 8)` before extending from 16 bits; byte loads and
+halves at bytes 0 to 2 take the same value as before. `half_load_tests` checks them on the GPU (a
+global and a buffer case, offsets 0 to 3, unsigned and signed). The other 16-bit accesses took the
+field from one dword: the high byte read 0, a signed load got the wrong sign, a store dropped it.
+Now:
+
+* `ds_read_u16`/`i16` and their `_d16` and `_d16_hi` forms join the next LDS dword's low byte, or
+  0 past the end of LDS (`lds_next_byte`).
+* `ds_write_b16` and `_d16_hi` put the high byte in the next dword by a second pair of atomics.
+  These are no-ops where the half does not straddle (`lds_next_dword`).
+* Typed 16-bit formats (`format_load`, `buffer_load_format_*`/`tbuffer_load_format_*` of `16`,
+  `8_8` and kin) join the next dword.
+* `buffer_store_short` writes the next dword by a second pair of atomics.
+* **A half at a 64 KiB title page's last byte** read (or wrote) its high byte in the pool after
+  the page, which the title maps elsewhere. Global and buffer half loads, 16-bit typed loads and
+  `buffer_store_short` now look up the next page for the next dword (`memory_tail` of the dword
+  pair, `tail_pick`). A store's second dword goes through one view and out of bounds of the
+  other, as `tail_store` does.
+
+Cost: one more page-table lookup per 16-bit load or store through title memory, and two more
+atomics per 16-bit store.
+
+* **guess:** LDS accesses are unaligned, as `SH_MEM_CONFIG.alignment_mode = UNALIGNED` gives. The
+  buffer halves already make the same guess.
+
+Tests (Metal):
+
+* `half_load_tests`:
+  * `a_half_at_a_dwords_last_byte_reads_the_next_dword_in_an_lds_read_on_the_gpu`: offsets 0 to
+    3, signed.
+  * `a_half_at_a_dwords_last_byte_writes_the_next_dword_in_an_lds_store_on_the_gpu`: byte 3 and
+    `_d16_hi`, bytes 0 to 2 staying in their dword, and `_d16`/`_d16_hi` reads.
+* `addr_tests`, two title pages apart in the pool:
+  * `a_{global,buffer,typed}_half_load_straddling_title_pages_apart_in_the_pool_*`;
+  * `a_buffer_half_store_straddling_title_pages_apart_in_the_pool_*`;
+  * `a_buffer_half_store_at_each_byte_of_a_dword_writes_its_two_bytes` (offsets 0 to 3, one page;
+    at 3 the high byte was dropped).
+
+### Over a shader corpus
+
+The corpus is one headless run of 180 seconds (28 November 2026): 2,352 shaders,
+setup screens and the story load. It is much smaller than the 21,579-shader world corpus of #517,
+so the world's culling and light programs may not be in it. Swept with `dev` (5e9cd324, again at
+b92032f5, 133ee878 and 797c35af, and last at f43f4889 after merging each) and with this change.
+At f43f4889: 2,233 then 2,226 translated (#115 translates two more on both sides), nothing newly
+translated, the same 56 outputs changed and the same 7 newly refused as at 133ee878. By fix, each checked by switching that fix off (at 133ee878):
+
+| Change | Output changed | Newly refused |
+| --- | --- | --- |
+| First lane read | 28 compute (27 with the read exchanged or console flow retried, 1 reading EXEC's first lane in one host wave), 7 vertex (EXEC's first lane in one host wave) | 4 compute |
+| Guarded write | 6 pixel (a kept join now carries its value), 1 compute (lockstep) | 1 compute, 1 pixel, 1 vertex |
+| Loop mask | 3 compute (retried with console flow) | none |
+| 16-bit at byte 3 | 9 compute, 2 vertex | none |
+
+After review of the first version (51 outputs changed): the one-host-wave route changed 8 more
+(`cc41e8be7814d10f` and seven vertex programs), and 3 compute programs
+(`39321a95223001ed`, `77360df21e12ea43`, `9fc111d3be79364f`) translate as on `dev` again: their
+first lane read's value is written with no guard before it, now uniform, where the first version
+asked for the read's own EXEC or the entry EXEC and exchanged it.
+
+The compute program the guarded write sends to lockstep, `b5938a0a42c7ede0`, changed only at
+133ee878: the kept value its lanes outside the guard now read is built from a scalar joined where
+lanes part, which `dev`'s fast path refuses (fe551edf) for the exact lockstep form. On `dev` those
+lanes read 0 and the join was never read.
+
+The seven newly refused programs translated to a value the change shows can be wrong:
+
+* **First lane read, four compute programs.** A first lane read not proven uniform needs the
+  console's lanes, and they then stop at another limit.
+  * `4e2edbd69fe414f1` and `f44473ebe75e0047`: "a title barrier not proved exactly once on every
+    group path". This is the predication retry of the read in divergent code.
+  * `d44aa4cdbfb7d229` and `d6a9a11ff71e32fc`: "a register joining a lane mask and data, read as
+    data", with the console's lanes.
+  * Before, each host half read its own first lane. That is exact only if the value is the same
+    in both halves, which the translator cannot show.
+* **Guarded write, three programs.** An EXEC-respecting read outside every guard on the chain
+  reaches a kept value with no form. Before, those lanes read 0.
+  * `compute_5fd877ee998f6c60`: "a carry-in from an untracked mask" ("a constant lane mask"
+    before 133ee878).
+  * `pixel_fe42de34222ba196`: "the first half of an interpolation".
+  * `vertex_880dde2fefcb14b9`: "a lane mask read as data".
+
+A first version of the loop-mask check refused ten more programs. Six read the gathered exit mask's
+own bit, and four ballot a mask made after the loop. Both are right per lane, and all ten now
+translate as on `dev`, with the same output.
+
 ## A half left from a first interpolation half
 
 Guess (`emit/lower.rs`, the export of a half): a pixel program interpolates an f16 attribute (`v_interp_p1ll_f16` into a register, `v_interp_p2_f16` reading it), then writes one half of that register with `v_fma_mixlo_f16` or `v_fma_mixhi_f16`, and a compressed colour export (`exp ... compr`) sends both halves. The other half still holds part of the first half's partial f32 result, which the host never forms (it interpolates in one step), so these programs were refused as "the first half of an interpolation". That half is exported as 0: it is the low or high bits of a partial interpolation, no colour a program means, so the channel is one the target ignores or the title does not read. On the corpus of `dev` 61a3004b this translates 63 of the 85 pixel programs refused so; the other 22 carry such a register through a join, which still refuses.
-
 
 ## Indexed rectangle lists of one rectangle (#13)
 
@@ -699,3 +1004,23 @@ run. Set it by hand for a run that stalls for good. Tests:
 - `title::timer_cpu_tests::the_hold_limit_is_off_unless_set`
 
 Which command buffer the GPU never finishes is still open (#10).
+
+#### `BAREMETAL_TRACE_RECORDS`: indirect work as the GPU has it at the dispatch
+
+`BAREMETAL_TRACE_RECORDS=<hash>[,<hash>...]` (or `1` for every compute program; off unless set;
+`native::rec_trace`): for each indirect compute dispatch, including those the host drops for
+want of a host pipeline, the host copies the first record (3 dwords) and the count dword, if
+there is one, on the GPU in queue order right before the dispatch. It reads them back two
+presents later and counts by program and state (`ran` or `dropped`): runs, runs with no groups,
+groups (a count of 0 makes none). Every 64 presents one line `BAREMETAL_TRACE_RECORDS at present
+<n>: <hash> <state> runs N zero N groups N | ...`, largest first (160 at most). Records read when
+the frame is done (`BAREMETAL_TRACE_INDIRECT_GPU`, the flow trace) miss what the title writes
+again or clears later in the frame. This title clears its tiled-lighting records within the
+frame, so only this trace gives their group counts. Shortcut: only the first record of a
+dispatch is counted. Test: `rec_trace::tests::a_record_makes_its_groups_unless_its_count_is_zero`.
+
+What it showed on the path with console compute pipelines (`BAREMETAL_CONSOLE_COMPUTE=1`, 330 s,
+2026-11-29): of about 235 dropped compute programs, four had work. `898d9c1a5605ad81` had
+754,883 groups in 888 runs; `0c565c326d2764ae` and `20db23d0b37f4e9e` had 92,810 and 63,675;
+`6b9a7a8c152de2d7` had 35,412. 85 of the 86 refused tiled-lighting variants that write the
+427x240 lighting targets had 0 groups in that scene.
