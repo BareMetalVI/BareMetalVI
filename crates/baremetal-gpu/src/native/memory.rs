@@ -85,9 +85,25 @@ struct Inner {
     /// the same large views' signatures thousands of times between two changes of the table, and
     /// each walks every mapping the view spans (`mir_resolve` about 50 ms a frame).
     signatures: (u64, std::collections::HashMap<(usize, usize), Option<u64>>),
+    /// The title ranges mappings changed over, with the generation of each change, oldest first
+    /// ([`PoolTable::changed_since`]); at most [`CHANGES_KEPT`]. `changes_floor`: the generation
+    /// from which the log is whole.
+    changes: std::collections::VecDeque<(u64, usize, usize)>,
+    changes_floor: u64,
 }
 
+const CHANGES_KEPT: usize = 16_384;
+
 impl Inner {
+    fn note_change(&mut self, start: usize, end: usize) {
+        if self.changes.len() == CHANGES_KEPT
+            && let Some((g, ..)) = self.changes.pop_front()
+        {
+            self.changes_floor = g;
+        }
+        self.changes.push_back((self.generation, start, end));
+    }
+
     /// Removes `[at, at + len)` from the mappings, keeping what is left of any it cuts.
     fn cut(&mut self, at: usize, len: usize) {
         self.generation += 1;
@@ -272,6 +288,30 @@ impl PoolTable {
     /// A number that changes whenever a pool or a mapping does: what a table built from
     /// [`PoolTable::mappings`] is current for.
     pub fn generation(&self) -> u64 {
+        self.generation_published()
+    }
+
+    /// The title ranges whose mappings changed after generation `since` (merged, sorted), or
+    /// `None` when the log no longer reaches back that far.
+    pub fn changed_since(&self, since: u64) -> Option<Vec<(usize, usize)>> {
+        let g = self.lock();
+        if since < g.changes_floor {
+            return None;
+        }
+        let mut r: Vec<(usize, usize)> = g.changes.iter().filter(|c| c.0 > since).map(|c| (c.1, c.2)).collect();
+        drop(g);
+        r.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(r.len());
+        for (a, b) in r {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        Some(merged)
+    }
+
+    fn generation_published(&self) -> u64 {
         self.published_generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -424,6 +464,10 @@ impl PoolObserver for PoolTable {
         let mut g = self.lock();
         g.generation += 1;
         g.pools.remove(&pool.id);
+        let gone: Vec<(usize, usize)> = g.maps.iter().filter(|(_, m)| m.pool == pool.id).map(|(&at, m)| (at, at + m.len)).collect();
+        for (a, b) in gone {
+            g.note_change(a, b);
+        }
         g.maps.retain(|_, m| m.pool != pool.id);
         g.released.push(pool.id);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
@@ -433,6 +477,7 @@ impl PoolObserver for PoolTable {
         let mut g = self.lock();
         g.pools.entry(pool.id).or_insert_with(|| pool.clone());
         g.cut(at, len);
+        g.note_change(at, at + len);
         g.maps.insert(
             at,
             Map {
@@ -447,6 +492,7 @@ impl PoolObserver for PoolTable {
     fn unmapped(&self, at: usize, len: usize) {
         let mut g = self.lock();
         g.cut(at, len);
+        g.note_change(at, at + len);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 }
@@ -576,6 +622,19 @@ mod tests {
         // An address in the empty mapping is in no mapping.
         t.unmapped(0x7000_0000, 0x1_0000);
         assert!(t.resolve(0x7001_0000, 1).is_none());
+    }
+
+    #[test]
+    fn changed_since_lists_the_ranges_changed_after_a_generation_merged() {
+        let t = PoolTable::default();
+        let pool = pool(1);
+        t.mapped(0x10000, 0x1000, &pool, 0);
+        let g = t.generation();
+        t.mapped(0x20000, 0x1000, &pool, 0x1000);
+        t.unmapped(0x20800, 0x1000);
+        t.mapped(0x40000, 0x1000, &pool, 0x2000);
+        assert_eq!(t.changed_since(g), Some(vec![(0x20000, 0x21800), (0x40000, 0x41000)]));
+        assert_eq!(t.changed_since(t.generation()), Some(vec![]));
     }
 
     #[test]
