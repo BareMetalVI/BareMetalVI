@@ -474,11 +474,16 @@ The timeouts are at 120 s. Two shaders (`216c04a7`, `eac03f28`) are a timeout in
     * descriptor fields read as numbers: `cea489b7`, `fa229615`, `7a9921fa`.
 
     The paired form translates all 5. Two of them are the other two of the four largest.
-  * 2 keep the message: `3eb987c4`, `785aac59` (below).
+  * 2 kept the message, at a divergent `ds_append`: `3eb987c4`, `785aac59`. With the schedule taking it (below), `3eb987c4` translates and `785aac59` moves on to "a register joining a lane mask and data, read as data" (#12). The paired form refuses it at the append.
 * Default against paired: 5 more translated and no changed outputs.
 * Neither switch makes a shader that translated with the forms off refuse or change its output.
 
-**What still refuses with the message, and why.** `VICTORY_TRACE_CONSOLE_FLOW` now also says why if-conversion was not tried (`predicate::ineligible`, `console if-conversion: not tried: <why>`). The reason is the first rule that fails: group size, a waterfall, the keep-lanes retry going first, an indirect branch, or the first instruction outside the proof and its offset. Both remaining programs first go to the keep-lanes retry, which keeps the refusal. On the kept program, if-conversion stops at a divergent `ds_append`. The schedule does not take `ds_append`/`ds_consume`, and its LDS ordering would need one atomic per console wave (as in `wide_append`, an election by full EXEC) behind the LDS phase fences. Not done.
+**Why if-conversion was not tried.** `VICTORY_TRACE_CONSOLE_FLOW` now also says why (`predicate::ineligible`, `console if-conversion: not tried: <why>`). The reason is the first rule that fails: group size, a waterfall, the keep-lanes retry going first, an indirect branch, or the first instruction outside the proof and its offset.
+
+**A divergent `ds_append` in the schedule.** Both programs above first go to the keep-lanes retry, which keeps the refusal. In the communicating schedule they stopped at a `ds_append` that some console waves skip. The schedule now takes `ds_append` and `ds_consume` (`predicate.rs`). The 64-lane form (`wide_append`) already takes a guard: the ballot counts only guarded lanes, the console wave's first guarded lane does the atomic once, and lanes outside it keep their register. It also meets both halves at exchanges, so it cannot run inside a guarded block (the generic LDS path there refused it as "a synchronized loop exchange inside an instruction guard"). It runs outside one, with the guard being wave reach and EXEC. Its order against the other LDS accesses is the LDS phase fences' (`lds_phase_barriers` fences before it as an atomic, and the next access fences itself). Its exchanges add barriers but never remove one.
+
+* Values on Metal: `a_ds_append_some_console_waves_skip_counts_each_wave_once_on_the_default_path`. Append and consume, wave 0 skipping, wave 1 with lanes only in its upper half and later waves whole, in groups of 112 (a last wave of 48 lanes), 128, 256, 512 and 1,024 threads. Each wave gets one old value in all its lanes, and the waves' counts step the counter from its start without a gap, in whatever order they added. Lanes outside keep their value. It runs at 1 to 4,096 groups, about 5 ms a dispatch. Without the change the default path refuses it.
+* Corpus: one more translated (`3eb987c4`), no regression and no changed output. `785aac59` has a new reason (above). `216c04a7` and `eac03f28` swap timeout and refusal again (timing, above). No shader in the corpus is refused with this issue's message on the default path now.
 
 **In game** (three headless runs on `dev` code, Series X).
 

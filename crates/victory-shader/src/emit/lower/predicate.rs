@@ -178,6 +178,10 @@ pub(super) fn ineligible(x: &Parts) -> Option<String> {
                         | "ds_max_rtn_u32"
                         | "ds_cmpst_b32"
                         | "ds_cmpst_rtn_b32"
+                        // One atomic per console wave (`wide_append`), its exchanges
+                        // outside the lane guard (`predicate_inst`).
+                        | "ds_append"
+                        | "ds_consume"
                 ),
                 Fields::Ds { .. } => false,
                 Fields::Exp { .. } | Fields::Vintrp { .. } => false,
@@ -280,6 +284,16 @@ impl Lower<'_> {
     /// check refuses any access whose operand lowering needs an exchange inside it.
     pub(super) fn predicate_inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst = &self.x.p.blocks[b].insts[i];
+        if self.synchronized && matches!(inst.name(), "ds_append" | "ds_consume") {
+            // `wide_append` meets both halves at exchanges, so it cannot run inside a
+            // guarded block. It takes the guard (wave reach and EXEC) itself: the ballot
+            // counts only guarded lanes, the atomic runs only when one is, and lanes
+            // outside it keep their old value. Its order against the other LDS accesses
+            // is the phase fences' (`lds_phase_barriers`), placed before this call.
+            self.inst(b, i)?;
+            self.floats.clear();
+            return Ok(());
+        }
         if self.synchronized && lds_memory(inst) {
             // Both halves finish the previous LDS access before either starts
             // this one. All operand exchanges precede the lane/resource guard.
@@ -497,7 +511,8 @@ mod tests {
         mode.splice(5..5, [0xBA80_0881, 3]); // s_setreg_imm32_b32: FP rounding
         let why_mode = why(&mode, 128, 0).unwrap();
         assert!(why_mode.starts_with("s_setreg_imm32_b32 at 0x"), "{why_mode}");
-        // A divergent `ds_append` (the two programs a prologue run still refuses this way).
+        // A divergent `ds_append` is taken (by the communicating schedule); the first
+        // instruction outside the list still names the rule.
         let append = [
             0xBEFC_0380, // s_mov_b32 m0, 0
             0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
@@ -507,7 +522,10 @@ mod tests {
             0x0100_0000, // ds_append v1
             0xBEFE_040C, // s_mov_b64 exec, s[12:13]
         ];
-        let why_append = why(&append, 128, 512).unwrap();
-        assert!(why_append.starts_with("ds_append at 0x"), "{why_append}");
+        assert_eq!(why(&append, 128, 512), None);
+        let mut gws = append;
+        gws[4] = 0xD874_0000; // ds_gws_barrier
+        let why_gws = why(&gws, 128, 512).unwrap();
+        assert!(why_gws.starts_with("ds_gws_barrier at 0x"), "{why_gws}");
     }
 }

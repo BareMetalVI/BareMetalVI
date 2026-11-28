@@ -2672,9 +2672,19 @@ fn default_forms() -> victory_shader::emit::Options {
 /// `threads` dwords read back (every group stores the same values to the same place). `None`
 /// without a Metal device or converter.
 fn run_default(words: &[u32], threads: u32, groups: u32) -> Option<(std::time::Duration, Vec<u32>)> {
+    run_default_with(words, 0, threads, groups)
+}
+
+/// [`run_default`] with `rsrc2`'s LDS field and the rest of it.
+fn run_default_with(
+    words: &[u32],
+    rsrc2: u32,
+    threads: u32,
+    groups: u32,
+) -> Option<(std::time::Duration, Vec<u32>)> {
     let mut t = title()?;
     let f = Fixture::new(&t);
-    let cs = try_translate_wave(words, 5, 0, threads, true, default_forms())
+    let cs = try_translate_wave(words, 5, rsrc2, threads, true, default_forms())
         .unwrap_or_else(|e| panic!("the default path refuses it: {e}"));
     let Pipe::Compute(pso) = t.compute_pipe(&cs, "vote") else { panic!("not made: {:?}", t.shaders) };
     let [c, d] = halves(VA_A + 0x4_0000);
@@ -2811,6 +2821,95 @@ fn the_vote_shapes_on_the_default_path_run_at_world_scale() {
             let (d, got) = run_default(&mask_anded_with_an_empty_lower_half(), threads, groups).unwrap();
             check_upper_half_only(&got, n, 1067);
             eprintln!("{groups:5} groups of {threads}: {a:?} {b:?} {c:?} {d:?}");
+        }
+    }
+}
+
+// A `ds_append` in code some console waves skip (#2: two programs of the title's are still refused
+// this way). Each console wave that has lanes there adds its 64-lane count to the counter once and
+// gets the old value in every lane it has there. The fast path refuses it (both halves meet at an
+// exchange inside the branch). The communicating schedule runs the exchanges outside the lane
+// guard (`emit/lower/predicate.rs`).
+
+/// 512 bytes of LDS, as `rsrc2` holds it.
+const LDS_512: u32 = 1 << 15;
+
+/// The counter at LDS 0 set to [`counter_start`] and `v2 = 0xDEAD`. Then threads 96 and up (wave 0
+/// none, wave 1 its upper host half, later waves whole) `ds_append v2` (`ds_consume v2`), and every
+/// thread stores `v2` after the join.
+fn append_some_waves_skip(consume: bool) -> Vec<u32> {
+    let mut w = vec![
+        V_LSHLREV_V1_2_V0,
+        0x7E04_02FF,
+        0xDEAD,      // v_mov_b32 v2, 0xDEAD
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0A_02FF,
+        counter_start(consume), // v_mov_b32 v5, start
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0xD834_0000,
+        0x0000_0504, // ds_write_b32 v4, v5
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x7D82_00FF,
+        95,          // v_cmp_lt_u32 vcc, 95, v0
+        0xBE88_246A, // s_and_saveexec_b64 s[8:9], vcc
+        skip_execz(2),
+        if consume { 0xD8F4_0000 } else { 0xD8F8_0000 },
+        0x0200_0000, // ds_append v2 (ds_consume v2)
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        S_WAITCNT_LGKM,
+    ];
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    w
+}
+
+fn counter_start(consume: bool) -> u32 {
+    if consume { 4096 } else { 0 }
+}
+
+/// One group's values of [`append_some_waves_skip`]: lanes outside keep 0xDEAD. Each wave with
+/// lanes there has one old value in all of them. Their counts (wave 1: its lanes from 96; later
+/// waves: all their lanes), taken in the order of the old values, step the counter from its start
+/// without a gap (the waves may add in any order).
+fn check_append(got: &[u32], threads: usize, consume: bool) {
+    assert_eq!(got[..96], [0xDEAD; 96], "wave 0 and wave 1's lower half do not append");
+    let mut steps = Vec::new();
+    for wave in 1..threads.div_ceil(64) {
+        let lanes = (wave * 64).max(96)..(wave * 64 + 64).min(threads);
+        let old = got[lanes.start];
+        assert!(got[lanes.clone()].iter().all(|&x| x == old), "wave {wave}: one old value: {:x?}", &got[lanes.clone()]);
+        steps.push((old, lanes.len() as u32));
+    }
+    steps.sort();
+    if consume {
+        steps.reverse();
+    }
+    let mut next = counter_start(consume);
+    for (old, count) in steps {
+        assert_eq!(old, next, "the counter as each wave found it: {got:x?}");
+        next = if consume { next - count } else { next + count };
+    }
+}
+
+#[test]
+fn a_ds_append_some_console_waves_skip_counts_each_wave_once_on_the_default_path() {
+    for consume in [false, true] {
+        let w = append_some_waves_skip(consume);
+        // 112: a last console wave of 48 lanes, 16 of them here.
+        for threads in [112u32, 128, 256, 512, 1024] {
+            let fast = victory_shader::emit::Options { no_comm_waves: true, ..default_forms() };
+            let why = try_translate_wave(&w, 5, LDS_512, threads, true, fast).err().map(|e| e.to_string());
+            assert!(why.as_deref().is_some_and(|w| w.contains("between host waves")), "{threads}: {why:?}");
+            // Every group writes the same place, so only one group's values are checked; the
+            // others show it does not hang at world scale.
+            for groups in [1u32, 64, 1024, 4096] {
+                let Some((took, got)) = run_default_with(&w, LDS_512, threads, groups) else { return };
+                if groups == 1 {
+                    check_append(&got, threads as usize, consume);
+                }
+                eprintln!("consume {consume}: {groups:5} groups of {threads}: {took:?}");
+            }
         }
     }
 }
