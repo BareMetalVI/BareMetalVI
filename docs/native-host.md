@@ -2750,6 +2750,13 @@ run's actual peak Metal memory.
 Tests: `baremetal_metal::metal::tests::recommended_working_set_is_nonzero_on_real_hardware` (the
 real device on whatever Mac runs the test suite; on this M2 Pro it reported 12,124 MiB).
 
+### Each submission drains its own autorelease pool
+
+The title's threads have no autorelease pool, so the command buffer and encoders Metal
+autoreleases in `submit_passes` lived until the thread exited: about 1.8 KB per submission in a
+40,000-submission soak (M1 Max, no game). `SubmitPool` (`gfx.rs`) now drains them on every return;
+the soak stays flat. At most a small part of #8. Test: `a_submission_drains_what_metal_autoreleases`.
+
 ## Reverb and convolution DSP (`chad.dll`), a CPU fallback (`BAREMETAL_GUESS_DSP=1`)
 
 The title's audio DSP coprocessor convolves blocks of float samples with an impulse response

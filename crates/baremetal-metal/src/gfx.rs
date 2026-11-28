@@ -2095,6 +2095,8 @@ impl GraphicsBackend for Metal {
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        // First, so it drains last, after every local, on each return.
+        let _pool = SubmitPool::push();
         self.let_go_of_done();
         self.log_gate_stats();
         if self.trace_fails {
@@ -2485,6 +2487,30 @@ impl Metal {
         // SAFETY: the buffer holds `len` bytes the GPU has finished writing.
         out[..len].copy_from_slice(unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), len) });
         true
+    }
+}
+
+/// An autorelease pool for one [`GraphicsBackend::submit_passes`], drained when dropped. The
+/// title's threads submit and have no pool of their own (only the pipeline-compile threads and the
+/// window loop do), so the command buffers and encoders Metal hands back autoreleased stayed alive
+/// until the thread exited: two objects or more per submission. A guard rather than
+/// `autoreleasepool(|_| ..)` so the body keeps its early returns; nothing autoreleased escapes it
+/// (the body holds what it keeps as `Retained`, and returns only Rust data). Not `Send`: a pool
+/// is popped on the thread that pushed it.
+struct SubmitPool(*mut std::ffi::c_void);
+
+impl SubmitPool {
+    fn push() -> SubmitPool {
+        // SAFETY: popped once, by `drop`, on this thread (the guard is not `Send`), and pools
+        // pushed inside it are popped first (they are scoped the same way).
+        SubmitPool(unsafe { objc2::ffi::objc_autoreleasePoolPush() })
+    }
+}
+
+impl Drop for SubmitPool {
+    fn drop(&mut self) {
+        // SAFETY: the token `push` returned, popped once.
+        unsafe { objc2::ffi::objc_autoreleasePoolPop(self.0) }
     }
 }
 
