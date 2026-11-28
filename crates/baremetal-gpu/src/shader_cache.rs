@@ -48,8 +48,27 @@ pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
 /// The native host's translations: a folder of their own ([`use_native_cache`]).
 static NATIVE: OnceLock<Cache> = OnceLock::new();
 
+/// Paths under the native shader cache root `parent` for translator key `build`: the build's own
+/// folder (for [`LAST_USED`] and pruning), its `translated` store, and the shared `metal` folder.
+///
+/// `metal` sits beside the build folders (with [`FIRST_BINDS_FILE`] and `containers`), not inside
+/// `build`: `baremetal_metal::disk` keys libraries by DXIL, root layout and converter, and crash
+/// markers by OS build and stage DXIL, and `MTLBinaryArchive` keys compiled pipelines from those
+/// converted libraries. Sharing `metal` keeps every pipeline whose translated DXIL is
+/// byte-identical warm across a translator change (#19).
+pub(crate) fn native_cache_paths(
+    parent: &std::path::Path,
+    build: &[u8; 32],
+) -> (PathBuf, PathBuf, PathBuf) {
+    let dir = parent.join(&blake3::Hash::from(*build).to_hex()[..16]);
+    let translated = dir.join("translated");
+    let metal = parent.join("metal");
+    (dir, translated, metal)
+}
+
 /// Keeps the native host's translations in a folder of `dir` from now on (one per translator,
-/// like [`use_shader_cache`]), and the Metal libraries made from them beside it. Does nothing
+/// like [`use_shader_cache`]), and the Metal libraries and binary pipeline archive in `<dir>/metal`
+/// beside the build folders so unchanged DXIL stays warm across translator changes. Does nothing
 /// with `BAREMETAL_NO_SHADER_CACHE` set. `None` if it is off or the folder cannot be opened.
 pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
     if std::env::var_os("BAREMETAL_NO_SHADER_CACHE").is_some_and(|v| !v.is_empty() && v != "0") {
@@ -57,20 +76,26 @@ pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
         return None;
     }
     let parent = dir;
-    let dir = parent.join(&blake3::Hash::from(*build()).to_hex()[..16]);
-    match Cache::open(dir.join("translated")) {
+    let (dir, translated, metal) = native_cache_paths(&parent, build());
+    #[cfg(not(target_os = "macos"))]
+    let _ = &metal;
+    match Cache::open(translated) {
         Ok(cache) => {
             tracing::info!(dir = %dir.display(), "native shader cache");
             let _ = NATIVE.set(cache);
             let _ = FIRST_BINDS.set(parent.join(FIRST_BINDS_FILE));
             let _ = std::fs::write(dir.join(LAST_USED), b"");
+            #[cfg(target_os = "macos")]
+            baremetal_metal::disk::use_dir(metal.clone());
             // Deleting a build's ~20,000 entries takes a while: not on the start-up path.
             let (keep, current) = (parent.clone(), dir.clone());
             let _ = std::thread::Builder::new()
                 .name("shader-cache-prune".into())
-                .spawn(move || prune(&keep, &current, KEEP_BUILDS));
-            #[cfg(target_os = "macos")]
-            baremetal_metal::disk::use_dir(dir.join("metal"));
+                .spawn(move || {
+                    prune(&keep, &current, KEEP_BUILDS);
+                    #[cfg(target_os = "macos")]
+                    baremetal_metal::disk::prune(&metal);
+                });
             Some(dir)
         }
         Err(e) => {
@@ -93,7 +118,7 @@ pub fn first_binds_file() -> Option<&'static std::path::Path> {
 
 /// Written into a build folder each time a run opens it: its time orders the folders for [`prune`].
 const LAST_USED: &str = "last-used";
-/// Build folders kept: this build's and the newest others (about 400 MB each).
+/// Build folders kept: this build's and the newest others.
 const KEEP_BUILDS: usize = 3;
 
 /// A folder stamped this recently is never deleted: another run (the other `game-run.sh` slot
@@ -816,6 +841,50 @@ mod tests {
         let left: Vec<bool> = builds.iter().map(|b| b.exists()).collect();
         assert_eq!(left, [true, false, false, true, true]);
         assert!(dir.path().join("not-a-build").exists() && dir.path().join(FIRST_BINDS_FILE).exists());
+    }
+
+    /// Changing the translator moves `translated` to a fresh build folder so old `HostShader`
+    /// outputs are never served, while `metal` stays shared beside the build folders and survives
+    /// [`prune_at`].
+    #[test]
+    fn native_cache_separates_translations_by_build_and_shares_metal_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (build_a, build_b) = ([1u8; 32], [2u8; 32]);
+        let (dir_a, trans_a, metal_a) = native_cache_paths(dir.path(), &build_a);
+        let (dir_b, trans_b, metal_b) = native_cache_paths(dir.path(), &build_b);
+        assert_ne!(dir_a, dir_b);
+        assert_ne!(trans_a, trans_b);
+        assert_eq!(metal_a, dir.path().join("metal"));
+        assert_eq!(metal_a, metal_b);
+
+        let cache_a = Cache::open(&trans_a).unwrap();
+        let cache_b = Cache::open(&trans_b).unwrap();
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        assert!(!cached(&cache_a, &build_a, b"container", translate).1);
+        assert!(cached(&cache_a, &build_a, b"container", translate).1);
+        // Build B has its own `translated` store: it re-translates rather than reading build A's.
+        assert!(!cached(&cache_b, &build_b, b"container", translate).1);
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+
+        std::fs::create_dir_all(&metal_a).unwrap();
+        std::fs::write(metal_a.join("pipelines-deadbeef.metalarchive"), b"kept").unwrap();
+        let t = |s: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + s);
+        for (n, b) in (0..5).map(|n| dir.path().join(format!("{n:016x}"))).enumerate() {
+            std::fs::create_dir_all(b.join("translated")).unwrap();
+            std::fs::File::create(b.join(LAST_USED))
+                .unwrap()
+                .set_modified(t(n as u64))
+                .unwrap();
+        }
+        prune_at(dir.path(), &dir_b, KEEP_BUILDS, t(4 + 2 * 3600));
+        assert_eq!(
+            std::fs::read(metal_b.join("pipelines-deadbeef.metalarchive")).unwrap(),
+            b"kept"
+        );
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
