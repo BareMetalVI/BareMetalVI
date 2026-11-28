@@ -3,7 +3,7 @@
 # Run: /bin/bash tools/macos/tests/probe-prerequisites.sh
 set -euo pipefail
 script="$(cd "$(dirname "$0")/.." && pwd)/build-native-probe.sh"
-root=$(mktemp -d "${TMPDIR:-/tmp}/victory probe.XXXXXX")
+root=$(mktemp -d "${TMPDIR:-/tmp}/baremetal probe.XXXXXX")
 trap 'rm -rf "$root"' EXIT
 
 # A stand-in for Homebrew's LLVM, lld and mingw-w64 without `missing`.
