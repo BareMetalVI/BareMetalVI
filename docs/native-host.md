@@ -631,32 +631,7 @@ Instructions Rosetta does not run are skipped or emulated by the SIGILL path in 
 
 ## Sweeping a shader corpus
 
-A translator change can be checked against every shader a title registers without running the title again: dump the containers once, translate them all with the tree before the change and with the tree after it, and compare what came out. Counts alone hide a wrong accept (a shader that still translates, to something else), so a sweep keeps a fingerprint of each translation's output beside its outcome.
-
-**The corpus is game data.** The dumped containers are the title's shaders: the folder lives outside the repo and is never committed, attached to an issue or pull request, or sent to any service. Sweep files and `--show` output describe those shaders and stay outside the repo too. What goes in an issue or pull request is counts, shader hashes and refusal messages.
-
-1. **Dump your own corpus** (needs the game; once per title build). Run with `BAREMETAL_DUMP_ALL_SHADERS=1 BAREMETAL_DUMP_REFUSED=<folder>`, the folder made beforehand: each shader the host translates is written there as `<stage>_<hash>.bin` (`Shader::native`, `baremetal-gpu`'s `pipeline.rs`). The prewarm threads translate every shader as the title creates it, so a run leaves all the shaders registered up to where it got, bound or not.
-2. **Sweep each build**, in that build's tree (a `git worktree` for the base and one for the change):
-
-   ```bash
-   cargo run --release -p baremetal-shader --example sweep -- <folder> -j 4 > <outside the repo>/base.tsv
-   ```
-
-   The example (`crates/baremetal-shader/examples/sweep.rs`) is built with the translator of the tree it sits in and translates each container with the native host's options (`native::shaders::options`: `wave32_host`, `zero_copy_memory`). It prints one line a shader, sorted by name: `<file> \t ok|refused|panic|timeout|missing \t <fingerprint or reason> \t <ms>`, and the counts on stderr. `--list FILE` sweeps only the files named in `FILE`, one a line (the shaders of one refusal take seconds; `compare.sh --names` makes such a list). `--timeout SECONDS` (default 120) is how long one shader may take: past it its line says `timeout` and the sweep goes on without it. `--show` prints the host-side description (the `HostShader` but its DXIL) in place of the fingerprint.
-
-   **What makes a sweep fast.** Most of a sweep's time is a few shaders, but none is near the timeout: on the 4,921 of one corpus (dev a3a53ad6), the slowest 500 take 91 % of the CPU time and the slowest one 9 s, and at `-j 8` a sweep already keeps its threads busy (132 s of wall time for 1,047 s of CPU). What saves time is not translating what was translated before, and three things do that without changing a line of the output:
-   - *A cache of results*, outside the repo in `~/.cache/baremetal-sweep-cache` (`--cache DIR` for another folder, `--no-cache` for none). A result is kept under its container's content hash in a file named after a key: the translator's `SOURCE_HASH` (its sources, the dependencies in the lock file and the compiler), this example's own source (the fingerprint and the line), the options and loop limit, and every `BAREMETAL_*` variable set. So the base side of a comparison is translated once per base commit and served from the cache to every later change on that commit, a sweep run again on an unchanged tree translates nothing, and a corpus swept after another translates only the containers the first did not have (the three local corpora hold 30,650 files and 25,341 distinct containers). Timeouts and missing files are swept again every time; `--show` neither reads nor writes the cache. A cache hit replays the time the result took when it was made. Only the 32 result files written last are kept; `rm -rf ~/.cache/baremetal-sweep-cache` empties it.
-   - *Each distinct container once*: files of one content in a folder are translated once and each gets its own line.
-   - *The slowest first*: the cache's `times.tsv` keeps the last time each container took (under any key), and a sweep starts with the containers never timed, then the slowest, so the end is not one long shader on one core.
-
-   The second stderr line says how many containers were distinct, how many came from the cache and how many were translated. For a quick signal while iterating, `--sample N` sweeps a fixed one in N of the folder's files (chosen by name, the same in every tree), alone or added to `--list` (for example the names `compare.sh --names` gives for the refusal being worked on); sweep both trees with the same flags. The full sweep stays the rule before a change is merged.
-3. **Compare.** `tools/corpus/compare.sh base.tsv` tallies one sweep: outcomes per stage, and the refusal reasons by count (code offsets and the numbers of a range taken out, so one reason is one line). `tools/corpus/compare.sh base.tsv new.tsv` says what changed, in four groups: **newly translated**; **REGRESSIONS** (translated before; refused, panicking or timing out now); **output changed** (translated before and after, with another fingerprint); **other reason now**. `--world FILE` takes the names of the shaders a reference run bound (`<stage>_<hash>.bin`, one a line) and adds how many of each count are among them: a change that helps those shows in the game at once. `--names TEXT` lists the files whose reason contains `TEXT`, `--show N` sets how many names a group lists, and `--self-test` runs the script on made-up sweeps (CI runs it).
-
-Reading a comparison: no regression is the bar, and every "output changed" shader needs an explanation. It is either the point of the change or a side effect to understand before the change is kept.
-
-The fingerprint is a hash (std's `DefaultHasher`) of the DXIL and of the `Debug` text of the rest of the `HostShader`. Two sweeps of one build are identical but for the times. Fingerprints compare only between builds of one toolchain with the same `HostShader` fields: a change that adds a field changes every fingerprint, and the comparison then reports every translated shader as "output changed". Give each tree its own target directory (cargo's default does that; one `CARGO_TARGET_DIR` for both does not): cargo decides what to rebuild from file times, and with one directory for two trees the second sweep can run the first tree's translator without saying so.
-
-Not swept: the host's other translations of a container (`thread_counts` dispatches, rectangle lists, vertex shaders widened with `extra_params`), and everything after translation (the Metal Shader Converter and pipeline creation; `baremetal-metal --corpus` in docs/metal-backend.md covers those for a shader cache).
+Moved to [native-host-2.md](native-host-2.md#sweeping-a-shader-corpus) (the corpus, the sweep, its result cache and `compare.sh`).
 
 ## Lane masks joined with data
 
@@ -3528,4 +3503,4 @@ up, a garden wall), not the cell.
 
 To keep this file under the repository's size limit for one file, these sections are in
 [native-host-2.md](native-host-2.md): the shader and pipeline cache on disk, the ray-tracing
-structure builder's defaults, and the native loader.
+structure builder's defaults, the native loader and the shader corpus sweep.
