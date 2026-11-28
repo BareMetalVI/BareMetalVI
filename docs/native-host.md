@@ -1625,23 +1625,7 @@ console has no refused submissions. Tests:
 
 #### A split submission still pays its fence signals
 
-Issue #10 asked to confirm that a refused submission still commits and signals. On the default path (one command buffer a submission) it does:
-
-- A pass `submit_passes` cannot encode is dropped.
-- The command buffer still commits, and its fence signals and order event are encoded after the passes that ran. Test: `tests/render.rs` `a_refused_pass_keeps_its_fence_signal_and_the_passes_after_it`.
-- Title fences are safe in any case. `ID3D12CommandQueue::Signal` goes alone in a submission with no passes, and `Title::pump` keeps it for retry on any error.
-- Empty draws, and draws with no render targets, are skipped, not refused. The host drops a draw with no colour or depth target unless its pipeline can run without attachments, and the backend drops a draw with zero counts (`empty_draw`).
-
-Two holes were left on the split path (`VICTORY_PASSES_PER_BUFFER`; off by default, and `run-native.sh` does not set it):
-
-- **The next piece cannot start.** If `next_piece` gets no command buffer, the passes from there on are lost. Their fills were paid after the last committed piece, but the fence signals and the queue's order event were not: those are encoded only by the last piece, which never existed. Every later command buffer of the queue then waits for the order value until `recover_lost` pays it 30 s later, and a fence's waiters wait until the title's watchdog. Now they are attached to the last committed piece's `Owed` with the fills, and paid from its completion handler after them (`Owed::attach_refund`, `pay_refund`): fills first, a release fence, then the events raised, never lowered. That is the console's order. Fills and events share one lock, so a payer never raises an event before the fills attached with it are written. A last committed piece that the GPU never reports on, or that was left at a stop, has no completion handler. Its recovery (`Owed::recover`, from `recover_lost` or the stop) now pays the refund too, and counts the piece as done, so a later attach pays at once. Before, refunded fills were not paid on that path either.
-- **No piece event.** The piece event was made after the queue's order value was raised. If it could not be made, the submission returned as never committed with that value lost (the same 30 s wait). It is now made before anything else, so the failure touches no queue or fence state.
-
-`Fence::encode_signal` failing on the committed path is retry-safe as it was: only a rewound or repeated fence needs a new event, its epoch is pushed only once the event exists, and the title queues its lone Signal again. Host policy, like the recoveries above: the console has no refused submissions. Tests (`victory-metal` `owed_tests`; both fail without the change):
-
-- `a_piece_that_cannot_start_still_raises_the_fence_and_order_event`
-- `a_split_submission_without_its_piece_event_leaves_the_queue_order_untouched`
-- `recovery_pays_the_refund_of_pieces_that_never_started`
+Moved to [native-host-2.md](native-host-2.md#a-split-submission-still-pays-its-fence-signals) (#10: what a refused submission still signals, and the split-path fixes).
 
 #### A pass refused mid-encoding ends its encoder
 
