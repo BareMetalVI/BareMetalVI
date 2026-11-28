@@ -2379,6 +2379,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some((_, _, explicit)) => (true, explicit),
                     None => (false, false),
                 };
+                if super::descriptors::tracing_formats() {
+                    super::descriptors::note_untyped(heap.start, index, &view, is_typed);
+                }
                 heap.typed_pending
                     .borrow_mut()
                     .set(index, is_typed, is_explicit);
@@ -2822,6 +2825,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             let check = table_check_count(slot, binding, Self::TABLE_CHECK);
             let end = (*at + check).min(h.count);
+            if super::descriptors::tracing_formats() {
+                super::descriptors::note_typed_use(h.start, *at, end, binding.map_or("?", |b| &b.name));
+            }
             indices.clear();
             h.typed_pending.borrow_mut().drain_range(*at, end, &mut indices);
             for &index in &indices {

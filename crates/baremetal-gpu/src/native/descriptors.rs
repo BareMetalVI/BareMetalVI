@@ -212,9 +212,51 @@ pub fn format(dxgi: u32) -> Option<Format> {
 /// `BAREMETAL_TRACE_FORMATS=1`: logs each DXGI format the title uses that [`format`] does not
 /// map, once, with how often it was asked for at counts 1, 10, 100 and so on. An unmapped view
 /// format falls back to its texture's own format (a stencil view once read depth that way).
-fn note_unmapped(dxgi: u32, pc: u32) {
+pub(super) fn tracing_formats() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_FORMATS").is_some_and(|v| v != "0")) {
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_FORMATS").is_some_and(|v| v != "0"))
+}
+
+/// Typed buffer views (no stride, not raw) that got no `texture_buffer` because their format
+/// has none on the host, by (heap start, index), with their DXGI format.
+static UNTYPED: std::sync::Mutex<Option<HashMap<(u64, usize), u32>>> = std::sync::Mutex::new(None);
+
+/// `BAREMETAL_TRACE_FORMATS`: remembers a typed buffer view written as a plain buffer entry.
+pub(super) fn note_untyped(heap: u64, index: usize, view: &View, typed: bool) {
+    let mut map = UNTYPED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    let typed_view = match view {
+        View::Shader(_, Some(d)) if d[1] == BUFFER && d[7] == 0 && d[8] & FLAG_RAW == 0 => Some(d[0]),
+        View::Unordered(_, _, Some(d)) if d[1] == BUFFER && d[5] == 0 && d[8] & FLAG_RAW == 0 => Some(d[0]),
+        _ => None,
+    };
+    match typed_view {
+        Some(dxgi) if !typed => {
+            map.insert((heap, index), dxgi);
+        }
+        _ => {
+            map.remove(&(heap, index));
+        }
+    }
+}
+
+/// `BAREMETAL_TRACE_FORMATS`: a pipeline whose shaders use typed buffer loads or stores is bound
+/// with a table over `at..end`: logs it once per pipeline if the table holds such a view, whose
+/// typed reads then return 0 (no `texture_buffer`).
+pub(super) fn note_typed_use(heap: u64, at: usize, end: usize, pipeline: &str) {
+    let map = UNTYPED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = map.as_ref() else { return };
+    let Some((index, dxgi)) = (at..end).find_map(|i| map.get(&(heap, i)).map(|d| (i - at, *d))) else { return };
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 200 && !seen.iter().any(|p| p == pipeline) {
+        seen.push(pipeline.to_string());
+        tracing::info!(pipeline, table_entry = index, dxgi, "a typed-buffer shader is bound with a typed view the host could not type");
+    }
+}
+
+fn note_unmapped(dxgi: u32, pc: u32) {
+    if !tracing_formats() {
         return;
     }
     static SEEN: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
