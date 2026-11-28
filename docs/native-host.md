@@ -1767,6 +1767,44 @@ there).
   height and descriptor height - 1, the query fix alone `[16, 8, 16383]`, and both fixes
   `[16, 8, 7]`. **Not tested:** a game run; the shadow edges themselves.
 
+#### A loop left lane by lane before a null export is no discard
+
+The GPU hang at the first world frame of the prologue came from the light-proxy draw (vertex
+`022926508d7aa8ba`, pixel `c3f65a5eb6b8cbb3`): with that pixel shader skipped
+(`VICTORY_SKIP_PIPELINES`) no command buffer failed, and with `VICTORY_SHADER_LOOP_LIMIT=64` (a
+`diagnostics` build) none failed either, but the world ran at 0.5 to 0.7 fps. So a loop was running to
+its limit. The program walks depth slices in two loops of at most 32 passes, each lane its own count:
+the lanes that are done leave EXEC with `v_cmpx` and the mask of lanes left with
+`s_andn2_b64 left, left, exec`, and `s_cbranch_scc1` goes back while some are left. The second loop
+falls through into `exp null … done vm; s_endpgm`.
+
+The structurisation took that loop end for a pixel's discard (`s_andn2 live, live, exec`, then an
+exit to a null export once no lane is live: `structure.rs`, `kill_exit` and `discard_def`). Read
+that way, the lanes done were discarded, and the exit was never taken by a lane (a discard's exit
+needs a wave with no lane live). On the host, a discarded lane runs on as a helper, so every lane went
+round the loop to `LOOP_LIMIT` (16384 passes, each with up to five atomic ORs into the light-tile
+masks), and Metal ended the command buffer. The Metal IR of the translation showed it:
+`irconverter_discard(done)` in the loop, with no branch out.
+
+A discard's exit is taken once no lane is live, while the live lanes go on forward: the console
+compiler puts its early exit in a block of its own at the end of the program, reached by
+`s_cbranch_scc0`. A branch back to the code before it while lanes are left is a loop, so a branch
+whose way on is backwards is no longer read as a discard. Tests: `structure::tests::
+a_loop_left_lane_by_lane_before_a_null_export_is_no_discard` (one discard found before), and
+`loop_exit_tests::pixels_that_leave_a_loop_through_a_null_export_write_depth` on Metal (a pixel
+program with this loop and a null export writes depth; before, every pixel was discarded and a red
+triangle drawn behind it covered the 8x8 target).
+
+Measured (28 November, Series S, windowed, 300 s, cold shader cache): with the draw on, the run that
+hung at its first world frame every time now binds the program at that frame and goes on to the end
+(frame 1910) with no GPU error, at 3.2 fps over its last 40 s, against 3.1 for a run with the program
+skipped and 2.0 for the `LOOP_LIMIT=64` run. Of 19,103 shaders of a world run, only this one's
+translation changed.
+
+What it is not, ruled out on the way: the number of passes (a NaN bound gives 0 passes on Metal, as
+on the console), the bounds of the image writes, the loop in compute or in a pixel program that
+exports colour after it (`loop_exit_tests`, both pass before and after).
+
 #### Texture formats the host lacked
 
 The title's texture formats are DXGI numbers (`resource::pc_format` only renames the console's depth views 118 to 120). The first warnings ("a title texture format the host does not represent") named ten of them; once those were mapped, the run reached more textures and named fifteen more. All of them but two now map to a Metal format of the same element size (`descriptors::format`, tested against `resource::element` in `host_formats_have_the_title_formats_element_size`):
