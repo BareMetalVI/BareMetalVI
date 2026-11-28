@@ -1106,7 +1106,7 @@ mod tests {
 
         // Removing with different case removes the variable completely.
         assert_eq!(
-            _putenv_s(c"ViCtOrY_CaSe_TeSt".as_ptr().cast(), c"".as_ptr().cast()),
+            _putenv_s(c"BaReMeTaL_CaSe_TeSt".as_ptr().cast(), c"".as_ptr().cast()),
             0
         );
         assert!(getenv(c"BAREMETAL_CASE_TEST".as_ptr().cast()).is_null());
