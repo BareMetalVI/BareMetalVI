@@ -15,9 +15,11 @@ use std::time::{Duration, SystemTime};
 /// Names the file format: part of every key, and the start of every file.
 const MAGIC: &[u8; 4] = b"VML1";
 
-/// Converted library files kept when [`prune`] runs: several times what a world run converts, so
-/// libraries shared across translator builds stay while abandoned outputs are eventually removed.
-const KEEP_LIBRARIES: usize = 8_192;
+/// Converted library files kept when [`prune`] runs: a world run caches ~2,730 libraries and a
+/// full two-set warm-up of 40,644 kept containers converts 25,246 distinct libraries (#19, #86),
+/// so 65,536 keeps a full warm-up plus draw-variant translations across recent translator changes
+/// while bounding abandoned outputs.
+const KEEP_LIBRARIES: usize = 65_536;
 
 /// Entries modified within this window are never deleted by [`prune`], and [`read`] restamps an
 /// older entry at most once per window so active libraries stay ahead of abandoned ones without
@@ -28,14 +30,103 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
-/// Keeps converted libraries in `dir` from now on.
+/// Keeps converted libraries in `dir` from now on. When `dir` is `<parent>/metal` and does not
+/// exist yet, seeds it once from the newest non-empty `<translator>/metal` build folder so a cache
+/// created before `metal/` was shared across builds stays warm on upgrade.
 pub fn use_dir(dir: PathBuf) {
+    seed_shared_dir(&dir);
     match std::fs::create_dir_all(&dir) {
         Ok(()) => {
             let _ = DIR.set(dir);
         }
         Err(e) => eprintln!("metal: no library cache at {}: {e}", dir.display()),
     }
+}
+
+/// Atomically seeds `<parent>/metal` from the newest non-empty `<16-hex>/metal` build folder when
+/// `<parent>/metal` does not exist yet. Entries are hard-linked (falling back to copy) into a
+/// sibling staging folder and renamed into place so another process sees either all of the seed or
+/// none, and later writes or archive saves replace entries via rename without mutating the source.
+fn seed_shared_dir(dir: &Path) {
+    if dir.exists() || dir.file_name().is_none_or(|n| n != "metal") {
+        return;
+    }
+    let Some(parent) = dir.parent() else { return };
+    let Some(old_metal) = newest_build_metal(parent) else { return };
+    let Ok(entries) = std::fs::read_dir(&old_metal) else { return };
+    static SEED_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let staging = parent.join(format!("metal.seed-{}-{seq}.tmp", std::process::id()));
+    if std::fs::create_dir_all(&staging).is_err() {
+        return;
+    }
+    let mut seeded = 0usize;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !is_seedable_entry(s) {
+            continue;
+        }
+        let src = entry.path();
+        let dst = staging.join(&name);
+        if std::fs::hard_link(&src, &dst)
+            .or_else(|_| std::fs::copy(&src, &dst).map(|_| ()))
+            .is_ok()
+        {
+            seeded += 1;
+        }
+    }
+    if std::fs::rename(&staging, dir).is_ok() {
+        if seeded > 0 {
+            eprintln!(
+                "metal: seeded {seeded} cached entries into {} from {}",
+                dir.display(),
+                old_metal.display(),
+            );
+        }
+    } else {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+}
+
+fn newest_build_metal(parent: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(parent)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+                && has_seedable_entry(&p.join("metal"))
+        })
+        .max_by_key(|p| {
+            std::fs::metadata(p.join("last-used"))
+                .or_else(|_| std::fs::metadata(p))
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        })
+        .map(|p| p.join("metal"))
+}
+
+fn has_seedable_entry(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.any(|e| {
+            let Ok(e) = e else { return false };
+            e.file_type().is_ok_and(|t| t.is_file())
+                && e.file_name().to_str().is_some_and(is_seedable_entry)
+        })
+    })
+}
+
+fn is_seedable_entry(name: &str) -> bool {
+    is_library_name(name)
+        || (name.starts_with("crash-") && !name.ends_with(".tmp"))
+        || (name.starts_with("pipelines-") && name.ends_with(".metalarchive"))
 }
 
 /// The folder, if libraries are kept.
@@ -309,5 +400,73 @@ mod tests {
         assert_eq!(left, [true, false, false, true, true]);
         assert!(archive.exists());
         assert!(crashed_in(d.path(), b"bad-pso"));
+    }
+
+    #[test]
+    fn shared_metal_folder_seeds_once_from_the_newest_nonempty_build_folder() {
+        let parent = tempfile::tempdir().unwrap();
+        let t = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + s);
+        let stamp = |build: &Path, when: SystemTime| {
+            let marker = build.join("last-used");
+            std::fs::write(&marker, b"").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&marker)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        };
+
+        let older = parent.path().join("1111111111111111");
+        let older_metal = older.join("metal");
+        std::fs::create_dir_all(&older_metal).unwrap();
+        let k_old = key(&[b"old"]);
+        write(&older_metal, &k_old, b"old-lib");
+        stamp(&older, t(10));
+
+        let warm = parent.path().join("2222222222222222");
+        let warm_metal = warm.join("metal");
+        std::fs::create_dir_all(&warm_metal).unwrap();
+        let k_warm = key(&[b"warm"]);
+        write(&warm_metal, &k_warm, b"warm-lib");
+        std::fs::write(warm_metal.join("pipelines-12345678.metalarchive"), b"archive-bytes")
+            .unwrap();
+        remember_crash_in(&warm_metal, b"bad-pso");
+        std::fs::write(warm_metal.join(format!("{k_warm}.99-0.tmp")), b"partial").unwrap();
+        std::fs::write(warm_metal.join("pipelines-12345678.99.tmp"), b"partial-archive").unwrap();
+        std::fs::write(warm_metal.join("notes.txt"), b"ignore").unwrap();
+        stamp(&warm, t(20));
+
+        // A newer build folder whose metal/ has no entries does not shadow the warm one.
+        let empty = parent.path().join("3333333333333333");
+        std::fs::create_dir_all(empty.join("metal")).unwrap();
+        stamp(&empty, t(30));
+
+        let shared = parent.path().join("metal");
+        seed_shared_dir(&shared);
+        assert!(shared.is_dir());
+        assert_eq!(read(&shared, &k_warm).as_deref(), Some(&b"warm-lib"[..]));
+        assert_eq!(
+            std::fs::read(shared.join("pipelines-12345678.metalarchive")).unwrap(),
+            b"archive-bytes"
+        );
+        assert!(crashed_in(&shared, b"bad-pso"));
+        assert_eq!(read(&shared, &k_old), None);
+        assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 3);
+
+        // Replacing a seeded entry goes through rename without mutating the source folder's link.
+        write(&shared, &k_warm, b"updated-lib");
+        assert_eq!(read(&shared, &k_warm).as_deref(), Some(&b"updated-lib"[..]));
+        assert_eq!(read(&warm_metal, &k_warm).as_deref(), Some(&b"warm-lib"[..]));
+
+        // Once shared metal/ exists, later calls do not re-seed over it.
+        let later = parent.path().join("4444444444444444");
+        let later_metal = later.join("metal");
+        std::fs::create_dir_all(&later_metal).unwrap();
+        let k_later = key(&[b"later"]);
+        write(&later_metal, &k_later, b"later-lib");
+        stamp(&later, t(40));
+        seed_shared_dir(&shared);
+        assert_eq!(read(&shared, &k_later), None);
     }
 }
