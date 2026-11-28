@@ -617,7 +617,7 @@ Tests (Metal):
   * `a_{global,buffer,typed}_half_load_straddling_title_pages_apart_in_the_pool_*`;
   * `a_buffer_half_store_straddling_title_pages_apart_in_the_pool_*`;
   * `a_buffer_half_store_at_each_byte_of_a_dword_writes_its_two_bytes` (offsets 0 to 3, one page;
-    guards what stays).
+    at 3 the high byte was dropped).
 
 ### Over a shader corpus
 
