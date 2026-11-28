@@ -540,3 +540,31 @@ A direct draw becomes `(4, instances, 0, first instance)`. An indirect record go
   vertex program to read its indices.
 * Shortcut: the one-rectangle variant's console vertex IDs are still the strip's,
   `3 * instance + corner`. The title's program of these draws does not read them.
+
+## Checking a light's screen-fixed noise (#67)
+
+`BAREMETAL_TRACE_TABLE_WORD=<hash>:<entries>:<byte>` (entries comma-separated, byte decimal or
+`0x` hex) traces the descriptor tables of the draws of one shader. For 64 presents, counted from
+the first present that draws it, it logs the first 4 such draws in each. For every table root it
+looks up each entry (step 32 bytes, 16 for samplers). A constant or buffer view gives a `table
+word` line: the view's address and the u32 at `address + byte` (and its low 6 bits). Any other
+view gives `table word: not a buffer view`, with the view and the resource's own format. A draw
+that binds no table gives `table word: no table bound`, with the root count and the pixel
+program's user data.
+
+What it settled for the light draw whose pixel program first writes the screen-fixed part of the
+grain (`48e74d16`):
+
+* The program's interleaved gradient noise adds 5.588 times a frame word's low 6 bits to the
+  pixel position. That word, at table entry 24 byte `0x5f0`, is read through a placed buffer view
+  whose address alternates between two copies. It goes 0 to 7, one step per frame. It moves; it
+  is not stuck at one value.
+* `addr_tests::noise_from_a_frame_word_picks_values_as_the_console_does_on_the_gpu` runs our own
+  program of the same form on Metal: `v_cvt_f32_ubyte0` of the word, legacy multiplies, two
+  fracts, a clamped VOP3 add with abs, then a compare and a select. It matches a CPU model.
+* The program also takes bit fields apart (`v_bfe_u32`, `v_and_b32 63`) from a gather of a packed
+  integer texture. Our lowering reads every texture through a float-typed handle.
+  `gather_tests` checks `image_gather4_lz` and `image_load` of an R16_UINT texture on Metal: both
+  return the texel's integer bits, in the console's gather order.
+* Still open: in those tests a `buffer_store_dwordx4` to the placed output view drops its last
+  dword, as in `volume_tests`' ignored load test. The tests store channel 3 again on its own.

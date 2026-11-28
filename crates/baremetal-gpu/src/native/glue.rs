@@ -3569,20 +3569,20 @@ fn trace_root_memory(t: &MetalTitle, l: &MetalList) {
 /// `entry` of each descriptor table the draw binds (`table word`). Shows whether a constant a shader reads,
 /// such as a frame index or a noise offset, changes between frames. Off unless set.
 fn trace_table_word(t: &MetalTitle, l: &MetalList) {
-    static SPEC: OnceLock<Option<(String, u64, u64)>> = OnceLock::new();
+    static SPEC: OnceLock<Option<(String, Vec<u64>, u64)>> = OnceLock::new();
     let spec = SPEC.get_or_init(|| {
         let v = std::env::var("BAREMETAL_TRACE_TABLE_WORD").ok()?;
         let mut p = v.split(':');
         let hash = p.next()?.trim().to_ascii_lowercase();
-        let entry = p.next()?.trim().parse().ok()?;
+        let entries = p.next()?.split(',').map(|e| e.trim().parse().ok()).collect::<Option<Vec<u64>>>()?;
         let byte = p.next()?.trim();
         let byte = match byte.strip_prefix("0x") {
             Some(h) => u64::from_str_radix(h, 16).ok()?,
             None => byte.parse().ok()?,
         };
-        Some((hash, entry, byte))
+        Some((hash, entries, byte))
     });
-    let Some((hash, entry, byte)) = spec else { return };
+    let Some((hash, entries, byte)) = spec else { return };
     let names = stage_hashes(l.pipeline);
     if !names.iter().any(|s| s.split(' ').nth(1) == Some(hash.as_str())) {
         return;
@@ -3609,6 +3609,7 @@ fn trace_table_word(t: &MetalTitle, l: &MetalList) {
     }
     for (slot, r) in root.iter().enumerate() {
         let Some(super::list::Root::Table(h, at)) = r else { continue };
+        for &entry in entries {
         let step = u64::from(crate::descriptor::increment(u32::from(h.kind == baremetal_backend::resources::HeapKind::Sampler)).unwrap_or(32));
         let handle = h.start + (*at as u64 + entry) * step;
         let view = crate::descriptor::view(handle);
@@ -3621,13 +3622,19 @@ fn trace_table_word(t: &MetalTitle, l: &MetalList) {
             None => "none",
         };
         let Some(a) = view.as_ref().and_then(|v| t.host.buffer_view_address(v)) else {
-            tracing::info!(present, draw, shaders = ?names, slot, entry, kind, "table word: not a buffer view");
+            // The resource's own format (DXGI), for a view whose description leaves it out.
+            let format = match &view {
+                Some(crate::descriptor::View::Shader(r, _) | crate::descriptor::View::Unordered(r, _, _)) => crate::resource::title_format(*r as _),
+                _ => None,
+            };
+            tracing::info!(present, draw, shaders = ?names, slot, entry, kind, ?format, ?view, "table word: not a buffer view");
             continue;
         };
         let mut w = [0u8; 4];
         let ok = super::safe_read((a + byte) as *const u8, &mut w);
         let word = u32::from_le_bytes(w);
-        tracing::info!(present, draw, shaders = ?names, slot, entry, kind, address = format!("{a:#x}"), byte, ok, word = format!("{word:#x}"), low6 = word & 63, "table word");
+        tracing::info!(present, draw, shaders = ?names, slot, entry, kind, address = format!("{a:#x}"), byte, ok, word = format!("{word:#x}"), low6 = word & 63, ?view, "table word");
+        }
     }
 }
 

@@ -42,6 +42,8 @@ mod stale_tests;
 mod state_tests;
 #[path = "stencil_view_tests.rs"]
 mod stencil_view_tests;
+#[path = "gather_tests.rs"]
+mod gather_tests;
 #[path = "loop_exit_tests.rs"]
 mod loop_exit_tests;
 #[path = "texture_tests.rs"]
