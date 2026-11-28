@@ -2919,7 +2919,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if keys.is_empty() { *cursor = 0; } else { *cursor %= keys.len(); }
         }
         if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
-            SyncCost { probe: results.elapsed, hot: self.hot_keys.len() as u64, ..Default::default() }
+            SyncCost { probe_offlock: results.elapsed, hot: self.hot_keys.len() as u64, ..Default::default() }
                 .log(self.shared.len());
         }
         self.jobs(dirty.into_iter().collect())
@@ -3334,6 +3334,8 @@ struct SyncCost {
     hot: u64,
     /// Under the host's lock: probing hot textures and blank ones, and uploading.
     probe: [std::time::Duration; 2],
+    /// Without the host's lock: probing hot textures and blank ones (`read_probes`).
+    probe_offlock: [std::time::Duration; 2],
     upload: std::time::Duration,
     /// What the reading took the submission, without the host's lock.
     prepare: std::time::Duration,
@@ -3345,13 +3347,14 @@ struct SyncCost {
 
 impl SyncCost {
     fn log(self, aliases: usize) {
-        static SUM: std::sync::Mutex<Option<(std::time::Instant, [u64; 14])>> = std::sync::Mutex::new(None);
+        static SUM: std::sync::Mutex<Option<(std::time::Instant, [u64; 16])>> = std::sync::Mutex::new(None);
         let mut sum = SUM.lock().unwrap_or_else(|e| e.into_inner());
-        let (since, s) = sum.get_or_insert_with(|| (std::time::Instant::now(), [0; 14]));
+        let (since, s) = sum.get_or_insert_with(|| (std::time::Instant::now(), [0; 16]));
         let us = |d: std::time::Duration| d.as_micros() as u64;
         let add = [
             self.batches, self.textures, self.first, self.unchanged, self.blank, self.unreadable, self.bytes,
             us(self.probe[0]), us(self.probe[1]), us(self.upload), us(self.prepare), us(self.read), us(self.hash), us(self.detile),
+            us(self.probe_offlock[0]), us(self.probe_offlock[1]),
         ];
         s.iter_mut().zip(add).for_each(|(s, a)| *s += a);
         static HOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3361,10 +3364,10 @@ impl SyncCost {
         if since.elapsed().as_secs() >= 1 {
             let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, std::sync::atomic::Ordering::Relaxed);
             tracing::info!(
-                "texture sync in the last {:.1} s: {} batches, {} textures ({} for the first time, {} unchanged, {} blank, {} partly unreadable), {} MiB; under the lock: probes of {} hot textures {} ms ({} read whole, {} MiB), of blank ones {} ms, uploads {} ms; off it: {} ms (on its threads: read {} ms, hash {} ms, detile {} ms); placements replaced {} ({} by one that was there before), {} live aliases",
+                "texture sync in the last {:.1} s: {} batches, {} textures ({} for the first time, {} unchanged, {} blank, {} partly unreadable), {} MiB; under the lock: probes of {} hot textures {} ms ({} read whole, {} MiB), of blank ones {} ms, uploads {} ms; off it: probes of hot {} ms and blank {} ms, reads {} ms (on its threads: read {} ms, hash {} ms, detile {} ms); placements replaced {} ({} by one that was there before), {} live aliases",
                 since.elapsed().as_secs_f32(), s[0], s[1], s[2], s[3], s[4], s[5], s[6] >> 20,
                 take(&HOT), s[7] / 1000, take(&WHOLE_PROBES[0]), take(&WHOLE_PROBES[1]) >> 20, s[8] / 1000, s[9] / 1000,
-                s[10] / 1000, s[11] / 1000, s[12] / 1000, s[13] / 1000,
+                s[14] / 1000, s[15] / 1000, s[10] / 1000, s[11] / 1000, s[12] / 1000, s[13] / 1000,
                 take(&REPLACED[0]), take(&REPLACED[1]), aliases
             );
             *sum = None;
@@ -5077,6 +5080,7 @@ mod offlock_probe_tests {
         }
 
         // Default (`BAREMETAL_PROBE_PER_FRAME` off): prior frame time does not throttle snapshots.
+        let off = switch::force_off(switch::PROBE_PER_FRAME);
         t.probe_frame = (10, PROBE_BUDGET * 2);
         let (_, unthrottled) = t.probe_jobs_for_frame(10);
         assert_eq!(unthrottled.budget, PROBE_BUDGET);
@@ -5089,6 +5093,7 @@ mod offlock_probe_tests {
         assert_eq!(capped_read.rounds[0].len(), MIN_SYNC_HOT);
         assert_eq!(capped_read.rounds[1].len(), MIN_SYNC_HOT);
         t.apply_probes(capped_read);
+        drop(off);
 
         // `BAREMETAL_PROBE_PER_FRAME=1`: first submission of frame 11 gets full `PROBE_BUDGET`,
         // subsequent submissions after the frame's 2 * `PROBE_BUDGET` is spent snapshot and probe
