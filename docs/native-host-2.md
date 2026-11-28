@@ -463,17 +463,31 @@ The paired-form tests of the same shapes are unchanged (they now share the bodie
 | Default | 3,080 | 155 | 8 |
 | `VICTORY_PAIRED_WAVES=1` | 3,085 | 150 | 8 |
 
-The timeouts are at 120 s; one shader is a refusal in one sweep and a timeout in another.
+The timeouts are at 120 s. Two shaders (`216c04a7`, `eac03f28`) are a timeout in one sweep and a refusal in another: with `--timeout 900`, both refuse for a lane-mask join after about 108 s, so this is timing.
 
-* With the forms off, 19 programs are refused with that message.
-* With them on:
-  * 8 translate (`08b62ac5` and `ab95b63f` among them);
-  * 4 reach "a title barrier not proved exactly once on every group path";
-  * 5 move to other refusals. 2 are "a register joining a lane mask and data, read as data" (`eee76bf6`, `22bac47e`), 3 are descriptor fields read as numbers. The paired form translates 4 of these 5;
-  * 2 keep the message (`3eb987c4`, `785aac59`).
+* With the forms off, 19 programs are refused with that message. By instruction count: 4 have 7,000 to 8,500, 6 have 2,600 to 3,700, 9 have under 900. Only those 4 are in the size range of the issue's 16 large programs (4,000 to 29,000 instructions), which came from other runs; this corpus does not hold all 16.
+* With the forms on:
+  * 8 translate: `00fc302d`, `08b62ac5`, `46130467`, `67a13ba4`, `ab95b63f`, `e265a835`, `e2a55bc9`, `facae4e1`. Two of the four largest are among them.
+  * 4 reach "a title barrier not proved exactly once on every group path" (`607fa9c7`, `7675b795`, `898d9c1a`, `95d5d072`). These are cyclic title barriers, as in the round 3 report. The paired form refuses them too ("an s_barrier the console waves of a lockstep group may reach unevenly").
+  * 5 move to refusals that belong to other open issues:
+    * "a register joining a lane mask and data, read as data": `eee76bf6`, `22bac47e`;
+    * descriptor fields read as numbers: `cea489b7`, `fa229615`, `7a9921fa`.
+
+    The paired form translates all 5. Two of them are the other two of the four largest.
+  * 2 keep the message: `3eb987c4`, `785aac59` (below).
 * Default against paired: 5 more translated and no changed outputs.
 * Neither switch makes a shader that translated with the forms off refuse or change its output.
 
 **What still refuses with the message, and why.** `VICTORY_TRACE_CONSOLE_FLOW` now also says why if-conversion was not tried (`predicate::ineligible`, `console if-conversion: not tried: <why>`). The reason is the first rule that fails: group size, a waterfall, the keep-lanes retry going first, an indirect branch, or the first instruction outside the proof and its offset. Both remaining programs first go to the keep-lanes retry, which keeps the refusal. On the kept program, if-conversion stops at a divergent `ds_append`. The schedule does not take `ds_append`/`ds_consume`, and its LDS ordering would need one atomic per console wave (as in `wide_append`, an election by full EXEC) behind the LDS phase fences. Not done.
 
-**In game** (two headless runs on `dev` code, Series X, Enter pressed every 3 s up to 300 s). The world loads at about 150 s. The lighting computes above translate and bind at the first world frame. Their first dispatches are dropped: that frame put off about 32,000 pipelines once its compile budget was spent (`pipe`, "pipelines put off for their translations"). Then the title stops presenting within about 20 frames, in both runs, so no later dispatch builds them. There were no GPU errors and no refusal with this message among the lighting computes. Whether the light targets become non-zero is open until the world runs past that freeze.
+**In game** (three headless runs on `dev` code, Series X).
+
+* The world loads at about 125 to 155 s. Enter is pressed every 3 s up to 300 s, or in the third run only up to 139 s.
+* 5 of the 8 programs if-conversion translates bind at the first world frame in every run: `08b62ac5`, `46130467`, `ab95b63f`, `e2a55bc9`, `facae4e1`. The other 3 are not bound in these runs.
+* `785aac59` is refused in game with this message. It is in the vote family: its refusal is at 0x288, and the `ds_append` that keeps it out of the fallback is at 0x8b4.
+* There were no GPU errors.
+* By that frame or a few after it, at least 32,768 pipelines had been put off in each run (the count is logged at powers of two) once its compile budget was spent (`pipe`, "pipelines put off for their translations"). Under `VICTORY_TRACE_TARGETS`, each of the bound programs has one "draws dropped" line across the frames that follow.
+* The title stops presenting within about 20 frames of the first world frame in every run. That includes the run whose presses ended before the world loaded, so the presses are not the cause.
+* A pass trace from the first world present (`VICTORY_TRACE_PASSES=<dir>,0,24`) recorded 26 submissions, all draws and clears, before presents stopped.
+
+Not established: whether those programs run on any later dispatch, and whether the light targets become non-zero. That waits for a world that keeps presenting.
