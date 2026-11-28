@@ -199,7 +199,7 @@ pub fn find_jump_tables_ext(
         let win = &ins[n.saturating_sub(40)..n];
         // The scaled load from the table, then the rip-relative `lea` of its base register: close by in compiler
         // switches, but MSVC's memmove loads `__ImageBase` once at the entry for all its tables.
-        let Some((ld, lea)) = win.iter().rev().find_map(|ld| {
+        let Some((ld, lea, add_va)) = win.iter().rev().find_map(|ld| {
             if !(is_cmov_free_load(ld.code())
                 && ld.op1_kind() == OpKind::Memory
                 && ld.memory_index_scale() == 4)
@@ -211,11 +211,15 @@ pub fn find_jump_tables_ext(
             let lea_at = ins[..ld_at]
                 .iter()
                 .rposition(|i| i.code() == Code::Lea_r64_m && i.is_ip_rel_memory_operand() && i.op0_register() == base_reg)?;
-            feeds_jump(ins, ld_at, n, base_reg, &labels, &mut InstructionInfoFactory::new()).then(|| (ld, &ins[lea_at]))
+            let lea = &ins[lea_at];
+            feeds_jump(ins, ld_at, n, base_reg, lea.ip_rel_memory_address(), &labels, &mut InstructionInfoFactory::new())
+                .map(|add_va| (ld, lea, add_va))
         }) else {
             continue;
         };
         let lea_rva = (lea.ip_rel_memory_address().wrapping_sub(base)) as u32;
+        // What the cases are relative to: the base the `add` takes, the load's own one or another `lea` of it.
+        let add_rva = (add_va.wrapping_sub(base)) as u32;
         let table_rva = lea_rva.wrapping_add(ld.memory_displacement64() as u32);
         // The size from the range check `cmp idx, N` / `ja default` on the value the load takes as its index, or,
         // for MSVC's two-level switch (`movzx eax, byte [base+idx+bytes]` then `mov ecx, [base+4*rax+table]`), from
@@ -234,7 +238,7 @@ pub fn find_jump_tables_ext(
         .filter(|b| (1..=65536).contains(b));
         // `movsxd`: offsets from the base; `mov`: RVAs (the base is `__ImageBase`).
         let entry = if matches!(ld.code(), Code::Mov_r32_rm32 | Code::Mov_r64_rm64) { Entry::Rva32 } else { Entry::Rel32 };
-        found.push(((j.ip() - base) as u32, table_rva, lea_rva, entry, bound));
+        found.push(((j.ip() - base) as u32, table_rva, add_rva, entry, bound));
     }
     // A table ends where the function's next table starts: tables sit side by side in .rdata (and MSVC's byte table
     // right after its offsets), and reading on would take the next one's entries for cases. A range check that
@@ -284,23 +288,29 @@ pub fn find_jump_tables_ext(
 /// included). Else the jump is another one through a register: a virtual call in tail position right after a
 /// switch (rva 0x1ffa572, `mov rax, [rcx]` / `mov rax, [rax + 0x78]` / `jmp rax` behind the switch's own `jmp rax`)
 /// was taken for the switch, and its target trapped as a case out of the table.
+///
+/// The added base can also be another register set by `lea r, [rip + x]` (MSVC loads into the base register itself,
+/// `mov edx, [rdx + 4*rcx + table]`, then takes `__ImageBase` again: `lea rcx, [rip - x]` / `add rdx, rcx` /
+/// `jmp rdx`, Bink rva 0x1751d). Returns the address the cases are relative to: `base_va` (the load's base) or that
+/// `lea`'s.
 fn feeds_jump(
     ins: &[Instruction],
     ld_at: usize,
     n: usize,
     base_reg: Register,
+    base_va: u64,
     labels: &HashSet<u64>,
     facts: &mut InstructionInfoFactory,
-) -> bool {
+) -> Option<u64> {
     let (off, base, jr) = (
         ins[ld_at].op0_register().full_register(),
         base_reg.full_register(),
         ins[n].op0_register().full_register(),
     );
-    let mut added = false;
-    for i in &ins[ld_at + 1..=n] {
+    let mut added = None;
+    for (k, i) in ins.iter().enumerate().take(n + 1).skip(ld_at + 1) {
         if labels.contains(&i.ip()) {
-            return false;
+            return None;
         }
         if i.ip() == ins[n].ip() {
             break;
@@ -309,31 +319,53 @@ fn feeds_jump(
             i.flow_control(),
             FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return | FlowControl::Interrupt
         ) {
-            return false;
+            return None;
         }
-        let add = !added
+        if added.is_none()
             && i.mnemonic() == Mnemonic::Add
             && i.op0_kind() == OpKind::Register
             && i.op1_kind() == OpKind::Register
-            && {
-                let (d, s) = (i.op0_register().full_register(), i.op1_register().full_register());
-                (d == off && s == base && jr == off) || (d == base && s == off && jr == base)
+        {
+            let (d, s) = (i.op0_register().full_register(), i.op1_register().full_register());
+            // The other operand is the base: the target lands in the jump's register, either order.
+            let other = match () {
+                _ if d == off && jr == off => Some(s),
+                _ if s == off && jr == d => Some(d),
+                _ => None,
             };
-        if add {
-            added = true;
-            continue;
+            if let Some(o) = other.filter(|&o| o != off) {
+                // The load's base, still as the `lea` set it (the load did not overwrite it), or another `lea`.
+                let va = if o == base && off != base { Some(base_va) } else { lea_value(ins, k, o, facts) };
+                if va.is_some() {
+                    added = va;
+                    continue;
+                }
+            }
         }
         // Before the add, the offset and the base must stay; after it, the target.
-        let watched: &[Register] = if added { &[jr] } else { &[off, base] };
+        let watched: &[Register] = if added.is_some() { &[jr] } else if off == base { &[off] } else { &[off, base] };
         let writes = facts.info(i).used_registers().iter().any(|u| {
             matches!(u.access(), OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite)
                 && watched.contains(&u.register().full_register())
         });
         if writes {
-            return false;
+            return None;
         }
     }
     added
+}
+
+/// The address `lea r, [rip + x]` put in `r` if that is the last write to `r` before `ins[at]` (in address order, as
+/// the load's own base is found).
+fn lea_value(ins: &[Instruction], at: usize, r: Register, facts: &mut InstructionInfoFactory) -> Option<u64> {
+    let w = ins[..at].iter().rev().find(|i| {
+        facts.info(i).used_registers().iter().any(|u| {
+            matches!(u.access(), OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite)
+                && u.register().full_register() == r
+        })
+    })?;
+    (w.code() == Code::Lea_r64_m && w.is_ip_rel_memory_operand() && w.op0_register().full_register() == r)
+        .then(|| w.ip_rel_memory_address())
 }
 
 /// How a jump table's entries name their cases.
@@ -472,6 +504,14 @@ fn index_bound(
                 if let (Some(of), true) = (of, u.register().full_register() == i.op0_register().full_register()) {
                     byte_of.insert(v, (i.memory_displacement64() as u32, of));
                 }
+            }
+        }
+        // `and ecx, 0x1f`: the value is below the mask plus one (Bink rva 0x174fe, ahead of a byte table).
+        if i.mnemonic() == M::And && i.op0_kind() == OpKind::Register && matches!(i.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate32 | OpKind::Immediate8 | OpKind::Immediate8to64 | OpKind::Immediate32to64) {
+            let m = i.immediate(1) & 0xffff;
+            if i.immediate(1) == m && (m + 1).is_power_of_two() {
+                let v = num(&mut value, i.op0_register().full_register());
+                bounds.insert(v, m as usize + 1);
             }
         }
     }
@@ -1353,6 +1393,59 @@ mod tests {
         assert_eq!(tables.len(), 1, "{tables:x?}");
         assert_eq!(tables[0].jmp_rva, switch);
         assert_eq!(tables[0].targets[0], case0);
+    }
+
+    /// MSVC's switch that loads into its own base register (Bink rva 0x1751d): `and ecx, 3`, `mov edx, [rdx + 4*rcx]`,
+    /// the base again from another `lea`, `add`, `jmp` (in either operand order). Entries are offsets from the base.
+    #[test]
+    fn a_switch_that_reloads_its_base_into_another_register_is_a_table() {
+        for swapped in [false, true] {
+            let mut words: Vec<u32> = vec![0; 4];
+            let (bytes, f, cases) = loop {
+                let mut a = CodeAssembler::new(64).unwrap();
+                let mut table = a.create_label();
+                let mut labs: Vec<CodeLabel> = (0..4).map(|_| a.create_label()).collect();
+                a.lea(rdx, ptr(table)).unwrap();
+                a.and(ecx, 3).unwrap();
+                a.mov(edx, dword_ptr(rdx + rcx * 4)).unwrap();
+                a.lea(rcx, ptr(table)).unwrap();
+                if swapped {
+                    a.add(rcx, rdx).unwrap();
+                    a.jmp(rcx).unwrap();
+                } else {
+                    a.add(rdx, rcx).unwrap();
+                    a.jmp(rdx).unwrap();
+                }
+                for (k, c) in labs.iter_mut().enumerate() {
+                    a.set_label(c).unwrap();
+                    a.mov(eax, k as u32).unwrap();
+                    a.ret().unwrap();
+                }
+                a.set_label(&mut table).unwrap();
+                a.dd(&words).unwrap();
+                a.dd(&[0xdead_0000; 4]).unwrap();
+                let r = a.assemble_options(CODE, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+                let ip = |l: &CodeLabel| r.label_ip(l).unwrap();
+                let t = ip(&table);
+                let want: Vec<u32> = labs.iter().map(|c| ip(c).wrapping_sub(t) as u32).collect();
+                if want == words {
+                    let rva = |x: u64| (x - BASE) as u32;
+                    let f = Func { begin: rva(CODE), end: rva(t), unwind: 0, chained: false };
+                    let cases: Vec<u32> = labs.iter().map(|c| rva(ip(c))).collect();
+                    break (r.inner.code_buffer, f, cases);
+                }
+                words = want;
+            };
+            let read = |rva: u32| {
+                let o = (rva - f.begin) as usize;
+                bytes.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            };
+            let ins = decode(&bytes[..(f.end - f.begin) as usize]);
+            let tables = find_jump_tables_with(BASE, &read, &f, &ins);
+            assert_eq!(tables.len(), 1, "swapped {swapped}: {tables:x?}");
+            assert!(tables[0].bounded, "the `and` bounds it");
+            assert_eq!(tables[0].targets, cases);
+        }
     }
 
     #[test]
