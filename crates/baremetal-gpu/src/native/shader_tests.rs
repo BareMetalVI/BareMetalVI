@@ -444,3 +444,46 @@ fn check_compute_gradient_mips(threads: [u32; 3], wave64: bool) {
         }
     }
 }
+
+/// Across a translator change, containers are re-translated into the new build's `translated`
+/// folder, while any shader whose translated DXIL is byte-identical hits the shared `metal`
+/// library and crash cache instead of re-converting (#19).
+#[test]
+fn byte_identical_dxil_across_translator_builds_reuses_metal_library_and_crash_cache() {
+    let Ok(msc) = baremetal_metal::msc::Msc::try_open_default() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let (build_a, build_b) = ([0xAA; 32], [0xBB; 32]);
+    let (_, trans_a, metal_a) = crate::shader_cache::native_cache_paths(dir.path(), &build_a);
+    let (_, trans_b, metal_b) = crate::shader_cache::native_cache_paths(dir.path(), &build_b);
+    assert_ne!(trans_a, trans_b);
+    assert_eq!(metal_a, metal_b);
+    std::fs::create_dir_all(&metal_a).unwrap();
+
+    let unchanged_dxil = read("tests/affine.dxil");
+    let changed_v1_dxil = read("tests/fixtures/tri_ps.dxil");
+    let changed_v2_dxil = read("tests/fixtures/heap_rw.dxil");
+
+    // Build A converts `unchanged` and `changed_v1` into the shared `metal` directory, and records
+    // a compiler crash on an unchanged crashing stage.
+    let (stage, lib) = msc.convert(&unchanged_dxil, None).unwrap();
+    let unchanged_key = baremetal_metal::disk::key(&[b"unchanged", &unchanged_dxil]);
+    baremetal_metal::disk::write(
+        &metal_a,
+        &unchanged_key,
+        &[&stage.to_le_bytes()[..], &lib].concat(),
+    );
+    let changed_v1_key = baremetal_metal::disk::key(&[b"changed", &changed_v1_dxil]);
+    baremetal_metal::disk::write(&metal_a, &changed_v1_key, b"v1");
+    baremetal_metal::disk::remember_crash_in(&metal_a, &unchanged_dxil);
+
+    // Build B produces byte-identical DXIL for `unchanged`, and new DXIL for `changed`:
+    // `unchanged` hits the cached Metal library and crash record, while `changed_v2` misses both.
+    let hit = baremetal_metal::disk::read(&metal_b, &unchanged_key)
+        .expect("unchanged DXIL hits shared metal cache");
+    assert_eq!(&hit[4..], &lib[..]);
+    assert!(baremetal_metal::disk::crashed_in(&metal_b, &unchanged_dxil));
+
+    let changed_v2_key = baremetal_metal::disk::key(&[b"changed", &changed_v2_dxil]);
+    assert_eq!(baremetal_metal::disk::read(&metal_b, &changed_v2_key), None);
+    assert!(!baremetal_metal::disk::crashed_in(&metal_b, &changed_v2_dxil));
+}
