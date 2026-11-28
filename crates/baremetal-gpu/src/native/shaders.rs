@@ -198,6 +198,71 @@ fn refusal(vs: &HostShader, ps: Option<&HostShader>, memory: bool) -> Option<&'s
     None
 }
 
+/// Metal library lookups so far that found their entry on disk, and those that did not.
+#[cfg(target_os = "macos")]
+pub use baremetal_metal::disk::counts as library_counts;
+
+/// The Metal library a run converts for `shader`, made ahead of the run into the disk cache
+/// (`baremetal_metal::disk`): the converter call, DXIL and root layout of `make_render` (vertex,
+/// pixel, mesh) and of the backend's compute path, so the run's lookup hits. A pixel shader is
+/// converted as a pipeline without dual-source blending converts it. `Ok(false)`: a shader a run
+/// makes no library of (refused, another stage, or a compute shader with no group size).
+#[cfg(target_os = "macos")]
+pub fn convert_ahead(shader: &HostShader) -> Result<bool, String> {
+    use baremetal_shader::HwStage;
+    static MSC: std::sync::OnceLock<Result<baremetal_metal::msc::Msc, String>> = std::sync::OnceLock::new();
+    let msc = MSC.get_or_init(baremetal_metal::msc::Msc::try_open_default).as_ref().map_err(Clone::clone)?;
+    let compute_without_group = shader.stage == HwStage::Cs && threads_of(&shader.dxil).is_none();
+    if unsupported(shader, true).is_some() || compute_without_group {
+        return Ok(false);
+    }
+    let layout = Binding::of(shader).layout();
+    match shader.stage {
+        HwStage::Cs | HwStage::Vs | HwStage::Ps => msc.convert_with(&shader.dxil, None, layout.as_ref(), false).map(drop),
+        HwStage::Ms => msc.convert_mesh_with(&shader.dxil, layout.as_ref(), false).map(drop),
+        _ => return Ok(false),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// The compute pipelines of `shaders` made ahead of a run, into the backend's pipeline archive, as
+/// `Title::prepare_compute_round` makes them before the title: on the backend's compile threads,
+/// side by side, on a Metal device of its own. Counts each shader in `done`; returns how many
+/// were made and failed. The archive is written when the device goes, at the end.
+#[cfg(target_os = "macos")]
+pub fn compile_compute_ahead(
+    shaders: &[(String, HostShader)],
+    done: &std::sync::atomic::AtomicUsize,
+) -> Result<(usize, usize), String> {
+    use baremetal_backend::backend::ComputeBackend;
+    use std::sync::atomic::Ordering;
+    let backend = baremetal_metal::metal::Metal::new()?;
+    let (mut made, mut failed) = (0, 0);
+    let mut left: Vec<&HostShader> = shaders
+        .iter()
+        .map(|(_, s)| s)
+        .filter(|s| threads_of(&s.dxil).is_some() && unsupported(s, true).is_none())
+        .collect();
+    done.fetch_add(shaders.len() - left.len(), Ordering::Relaxed);
+    while !left.is_empty() {
+        left.retain(|s| {
+            let layout = Binding::of(s).layout();
+            match backend.create_compute_pipeline_within(&s.dxil, layout.as_ref(), std::time::Duration::ZERO) {
+                Ok(None) => return true,
+                Ok(Some(_)) => made += 1,
+                Err(_) => failed += 1,
+            }
+            done.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        if !left.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    Ok((made, failed))
+}
+
 /// The thread-group size a compute container declares (`PSV0`'s runtime info).
 pub fn threads_of(dxil: &[u8]) -> Option<[usize; 3]> {
     use baremetal_shader::{Container, FourCC};

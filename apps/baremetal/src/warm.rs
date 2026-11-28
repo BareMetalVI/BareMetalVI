@@ -35,14 +35,44 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
     );
     let threads = jobs.unwrap_or_else(cores);
     let started = Instant::now();
-    let ([cached, translated, refused, damaged], _) =
-        translate(&files, threads, true, &Progress::new(), false);
+    // Each translation's Metal library is made on its worker, as a run converts it; the compute
+    // shaders a run bound also get their pipelines in the archive afterwards. Render and mesh
+    // pipelines need a run's state (targets, blend, vertex layout), which no file records.
+    let first = first_binds();
+    let bound: std::collections::HashSet<&str> = first.lines().map(str::trim).collect();
+    let compute = Bound::default();
+    let libraries = [const { AtomicUsize::new(0) }; 3];
+    let each = |name: &str, h: HostShader| {
+        let k = match shaders::convert_ahead(&h) {
+            Ok(true) => 0,
+            Ok(false) => 1,
+            Err(_) => 2,
+        };
+        libraries[k].fetch_add(1, Ordering::Relaxed);
+        compute.keep(&bound, name, h);
+    };
+    let [cached, translated, refused, damaged] =
+        translate(&files, threads, true, &Progress::new(), Some(&each));
     println!("cache        {}", cache.display());
     println!(
         "containers   {} in {:.1} s: {cached} already cached, {translated} translated, {refused} refused, {damaged} damaged",
         files.len(),
         started.elapsed().as_secs_f64()
     );
+    let [libs, none, failed] = libraries.map(AtomicUsize::into_inner);
+    let (hits, misses) = shaders::library_counts();
+    println!(
+        "libraries    {libs} ({hits} already on disk, {misses} converted), {failed} failed, {none} with no library (refused or another stage)"
+    );
+    let compute = compute.take();
+    let compiling = Instant::now();
+    let (made, failed) = shaders::compile_compute_ahead(&compute, &AtomicUsize::new(0)).map_err(anyhow::Error::msg)?;
+    println!(
+        "compute      {} of the first binds in {:.1} s: {made} pipelines in the archive, {failed} failed",
+        compute.len(),
+        compiling.elapsed().as_secs_f64()
+    );
+    println!("total        {:.1} s", started.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -168,9 +198,7 @@ pub fn before_title() {
     let dated = shaders::kept()
         .into_iter()
         .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)));
-    let first = baremetal_gpu::shader_cache::first_binds_file()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .unwrap_or_default();
+    let first = first_binds();
     let first: Vec<&str> = first.lines().map(str::trim).collect();
     let files = select(dated.map(|(t, p)| (p, t)).collect(), &first);
     if files.is_empty() {
@@ -178,15 +206,13 @@ pub fn before_title() {
     }
     let started = Instant::now();
     PROGRESS.start(1, files.len());
-    let ([cached, translated, refused, damaged], mut compute) =
-        translate(&files, cores(), true, &PROGRESS, true);
     // Only those a run bound: a run makes a few hundred compute pipelines of some 2,700 compute
     // shaders it registers, and the others cost about 1 s of Metal's compiler each.
     let bound: std::collections::HashSet<&str> = first.iter().copied().collect();
-    compute.retain(|(name, _)| {
-        name.strip_prefix("compute ")
-            .is_some_and(|h| bound.contains(h))
-    });
+    let compute = Bound::default();
+    let [cached, translated, refused, damaged] =
+        translate(&files, cores(), true, &PROGRESS, Some(&|name, h| compute.keep(&bound, name, h)));
+    let compute = compute.take();
     tracing::info!(
         containers = files.len(),
         cached,
@@ -212,18 +238,17 @@ pub fn before_title() {
 
 /// Translates the kept containers in `files` on `threads` workers, counting each in `progress`.
 /// Returns how many the cache held already, were translated now, were refused now, and did not
-/// read back; with `compute`, also every compute shader's translation, named as a dispatch names
-/// it.
+/// read back. With `each`, every translation is also handed to it on its worker, with the
+/// container's file name (its short hash, as the list of first binds names it).
 fn translate(
     files: &[PathBuf],
     threads: usize,
     log: bool,
     progress: &Progress,
-    compute: bool,
-) -> ([usize; 4], Vec<(String, HostShader)>) {
+    each: Option<&(dyn Fn(&str, HostShader) + Sync)>,
+) -> [usize; 4] {
     let counts = [const { AtomicUsize::new(0) }; 4];
     let next = AtomicUsize::new(0);
-    let kept = Mutex::new(Vec::new());
     let started = Instant::now();
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads.clamp(1, files.len().max(1)))
@@ -234,20 +259,14 @@ fn translate(
                             None => 3,
                             Some(container) => {
                                 let cached = shaders::cached(&container);
-                                if cached && !compute {
+                                if cached && each.is_none() {
                                     0
                                 } else {
                                     match shaders::translate(&container) {
                                         Ok(h) => {
-                                            if compute && h.stage == HwStage::Cs {
-                                                let name = file
-                                                    .file_name()
-                                                    .map_or_else(String::new, |n| {
-                                                        n.to_string_lossy().into_owned()
-                                                    });
-                                                kept.lock()
-                                                    .unwrap_or_else(|e| e.into_inner())
-                                                    .push((format!("compute {name}"), h));
+                                            if let Some(each) = each {
+                                                let name = file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                                                each(&name, h);
                                             }
                                             usize::from(!cached)
                                         }
@@ -281,10 +300,30 @@ fn translate(
             }
         }
     });
-    (
-        counts.map(AtomicUsize::into_inner),
-        kept.into_inner().unwrap_or_else(|e| e.into_inner()),
-    )
+    counts.map(AtomicUsize::into_inner)
+}
+
+/// The compute shaders of the list of first binds, named as a dispatch names them, gathered by
+/// [`translate`]'s `each`.
+#[derive(Default)]
+struct Bound(Mutex<Vec<(String, HostShader)>>);
+
+impl Bound {
+    fn keep(&self, first: &std::collections::HashSet<&str>, name: &str, h: HostShader) {
+        if h.stage == HwStage::Cs && first.contains(name) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push((format!("compute {name}"), h));
+        }
+    }
+
+    fn take(self) -> Vec<(String, HostShader)> {
+        self.0.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn first_binds() -> String {
+    baremetal_gpu::shader_cache::first_binds_file()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -323,10 +362,11 @@ mod tests {
 
         assert!(!shaders::cached(&container));
         let progress = Progress::new();
-        let ([cached, translated, refused, damaged], compute) =
-            translate(&files, 2, false, &progress, true);
+        let (compute, bound) = (Bound::default(), std::collections::HashSet::from([""]));
+        let [cached, translated, refused, damaged] =
+            translate(&files, 2, false, &progress, Some(&|_, h| compute.keep(&bound, "", h)));
         assert_eq!((cached, translated + refused, damaged), (0, 1, 1));
-        assert!(compute.is_empty(), "a pixel shader");
+        assert!(compute.take().is_empty(), "a pixel shader");
         assert_eq!(
             progress.done.load(Ordering::Relaxed),
             2,
@@ -337,7 +377,7 @@ mod tests {
             "where a run's `translate` looks"
         );
         assert_eq!(
-            translate(&files, 2, false, &progress, false).0,
+            translate(&files, 2, false, &progress, None),
             [1, 0, 0, 1]
         );
         let _ = std::fs::remove_dir_all(&dir);

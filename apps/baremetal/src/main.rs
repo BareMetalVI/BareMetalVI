@@ -283,11 +283,12 @@ fn main() -> Result<()> {
             {
                 translate::warm(paths, jobs, pipelines)
             }
-            // The native host's warm-up goes from the containers earlier runs
-            // kept, and its Metal libraries and pipelines are made in the run.
+            // The native host's warm-up goes from the containers earlier runs kept: their
+            // translations and Metal libraries, and the bound compute shaders' pipelines, always
+            // (`--pipelines` changes nothing); render and mesh pipelines are made in the run.
             #[cfg(target_os = "macos")]
             {
-                anyhow::ensure!(!pipelines, "--pipelines needs a Windows host for now");
+                let _ = pipelines;
                 anyhow::ensure!(
                     paths.is_empty(),
                     "on a Mac the warm-up translates the containers earlier runs kept, not files: give no paths"
