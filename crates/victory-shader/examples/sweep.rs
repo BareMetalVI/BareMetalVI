@@ -1,5 +1,6 @@
 //! Translates every shader container of a folder as the native host does, one line each:
 //! `cargo run --release -p victory-shader --example sweep -- <folder> [-j N] [--list FILE] [--show] [--timeout SECONDS] > sweep.tsv`.
+//! `VICTORY_PAIRED_WAVES=1` sweeps with lockstep's paired form, as the native host translates with it.
 //! A line is `<file> \t ok|refused|panic|timeout|missing \t <output fingerprint or reason> \t <ms>`;
 //! `tools/corpus/compare.sh` tallies one sweep or compares two (docs/native-host.md, "Sweeping a
 //! shader corpus"). The folder holds game data: keep it and `--show` output outside the repo.
@@ -24,6 +25,8 @@ fn main() {
     let Some(dir) = args.next().filter(|a| !a.starts_with('-')) else { usage() };
     let (mut jobs, mut list, mut show, mut limit) = (4usize, None, false, 120u64);
     let mut options = Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
+    // VICTORY_PAIRED_WAVES=1 as the game reads it (#527).
+    options.paired_waves = std::env::var("VICTORY_PAIRED_WAVES").is_ok_and(|v| v.trim() == "1");
     while let Some(a) = args.next() {
         let mut number = || args.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| usage());
         match a.as_str() {
