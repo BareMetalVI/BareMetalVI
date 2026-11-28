@@ -1625,10 +1625,11 @@ fn pass_tex(k: usize) -> String {
 }
 
 /// One piece of work, as it is recorded: its shaders, targets and the textures its tables name.
-fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compute: bool, n: u32) {
+/// `entries`: a dispatch that ran, its pipeline's table entries (else 24 per table).
+fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compute: bool, n: u32, entries: Option<&[(u8, usize)]>) {
     let sh = stage_hashes(l.pipeline);
     let (reads, writes, none, keys) = if compute {
-        t.host.pass_views(l.list.compute_args(), &[])
+        t.host.pass_views(l.list.compute_args(), entries.filter(|e| !e.is_empty()).unwrap_or(&[]))
     } else {
         let (root, binding) = l.list.graphics_args();
         let mut limits: Vec<(u8, usize)> = Vec::new();
@@ -2234,7 +2235,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 trace_record_dispatch(t, l, "ran");
                 trace_compute_root(t, l, [x, y, z]);
                 if pass_on() {
-                    pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1);
+                    pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1, pso.binding.as_ref().map(|b| b.table_entries.as_slice()));
                 }
                 trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &format!("groups [{x}, {y}, {z}]"), None);
                 debug_fill_input(t, l);
@@ -2358,7 +2359,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                 let found = std::time::Instant::now();
                 let _timed = Defer(|| if record.is_some() { note_indirect(n, start, found) });
                 if pass_on() {
-                    pass_note(t, l, &format!("mesh{groups:?} record={record:?}"), "ran", false, n);
+                    pass_note(t, l, &format!("mesh{groups:?} record={record:?}"), "ran", false, n, None);
                 }
                 let [x, y, z] = groups;
                 let result = match record {
@@ -2391,7 +2392,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         };
         // The frame trace's "dropped" of the targets this dispatch would have drawn into.
         if pass_on() {
-            pass_note(t, l, "mesh", &format!("refused {failure:?}"), false, n);
+            pass_note(t, l, "mesh", &format!("refused {failure:?}"), false, n, None);
         }
         for _ in 0..n {
             trace_drop(l);
@@ -3272,7 +3273,7 @@ fn dropped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str, record: Option
     dropped_for("a dispatch without a host compute pipeline", refused_why(p));
     trace_flow_compute(t, l, None, "dropped", how, record);
     if pass_on() {
-        pass_note(t, l, &format!("dispatch {how}"), "a dispatch without a host compute pipeline", true, 1);
+        pass_note(t, l, &format!("dispatch {how}"), "a dispatch without a host compute pipeline", true, 1, None);
     }
     trace_record_dispatch(t, l, "dropped");
     if tracing_targets() {
@@ -3361,7 +3362,7 @@ fn skipped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str) -> bool {
     }
     dropped("a dispatch skipped by BAREMETAL_SKIP_PIPELINES");
     if pass_on() {
-        pass_note(t, l, &format!("dispatch {how}"), "skipped by BAREMETAL_SKIP_PIPELINES", true, 1);
+        pass_note(t, l, &format!("dispatch {how}"), "skipped by BAREMETAL_SKIP_PIPELINES", true, 1, None);
     }
     true
 }
@@ -3381,7 +3382,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
         match thread_pipe(t, l.pipeline) {
             Pipe::Compute(pso) => {
                 if pass_on() {
-                    pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", true, 1);
+                    pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", true, 1, pso.binding.as_ref().map(|b| b.table_entries.as_slice()));
                 }
                 trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &format!("threads {threads:?}"), None);
                 l.list.set_compute_pipeline(&pso);
@@ -3392,7 +3393,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
             p => {
                 dropped_for("a dispatch of thread counts without a host compute pipeline", refused_why(&p));
                 if pass_on() {
-                    pass_note(t, l, &format!("dispatch-threads{threads:?}"), "a dispatch of thread counts without a host compute pipeline", true, 1);
+                    pass_note(t, l, &format!("dispatch-threads{threads:?}"), "a dispatch of thread counts without a host compute pipeline", true, 1, None);
                 }
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
             }
@@ -3567,7 +3568,7 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) -> Opt
         None if why.is_empty() => "dropped: a mesh pipeline without a vertex stage",
         None => why,
     };
-    pass_note(t, l, if mesh { "mesh" } else { "draw" }, out, false, 1);
+    pass_note(t, l, if mesh { "mesh" } else { "draw" }, out, false, 1, None);
     r
 }
 
@@ -4030,7 +4031,7 @@ pub(crate) fn execute_indirect(
                         let _timed = Defer(|| note_indirect(max, start, found));
                         trace_record_dispatch(t, l, "ran");
                         if pass_on() {
-                            pass_note(t, l, "indirect dispatch", "ran", true, max);
+                            pass_note(t, l, "indirect dispatch", "ran", true, max, pso.binding.as_ref().map(|b| b.table_entries.as_slice()));
                         }
                         trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", "indirect", Some(records));
                         l.list.set_compute_pipeline(&pso);
