@@ -38,6 +38,8 @@ mod split_wave_tests;
 mod stale_tests;
 #[path = "state_tests.rs"]
 mod state_tests;
+#[path = "loop_exit_tests.rs"]
+mod loop_exit_tests;
 #[path = "texture_tests.rs"]
 mod texture_tests;
 #[path = "tile_wave_tests.rs"]

@@ -687,10 +687,15 @@ impl<'a> Lanes<'a> {
             kills: HashSet::new(),
             lockstep: false,
         };
+        // A discard's exit is taken once no lane is live while the live lanes go on, forward (the
+        // console compiler's early exit is a block of its own at the end). A branch back to the code
+        // before it while lanes are left, falling into a null export, is a loop whose lanes leave
+        // one at a time (`s_andn2 left, left, exec` of the lanes done): no discard.
+        let back = |from: &Inst, to: usize| blocks[to].insts.first().is_some_and(|i| i.machine.offset < from.machine.offset);
         for block in blocks {
             if let Exit::Branch { taken, not_taken } = block.exit
                 && let Some(last) = block.insts.last()
-                && (l.kill_exit(taken) || l.kill_exit(not_taken))
+                && (l.kill_exit(taken) && !back(last, not_taken) || l.kill_exit(not_taken) && !back(last, taken))
                 && let Some(def) = l.discard_def(last)
             {
                 l.kills.insert(def);
@@ -2862,6 +2867,35 @@ mod tests {
         let s = structure(&p).unwrap();
         assert!(!has_any_opaque(&s));
         assert_eq!(guarded(&s), 0);
+    }
+
+    /// A loop whose lanes leave one at a time (the lanes done taken out of the lanes left with
+    /// `s_andn2`, back while some are left), then a null export: every lane reaches the export.
+    /// Taken for a discard, each lane was discarded as it finished and, kept on as a helper by the
+    /// host's discard, ran on round the loop to its iteration limit (a light-proxy draw of
+    /// 16384 passes a pixel: the GPU hang at the first world frame).
+    #[test]
+    fn a_loop_left_lane_by_lane_before_a_null_export_is_no_discard() {
+        let p = build(
+            &[
+                0x7E0C_0280, // v_mov_b32 v6, 0
+                0xBE88_047E, // s_mov_b64 s[8:9], exec (lanes left)
+                0xBF82_0002, // s_branch BODY
+                0x87FE_0802, // BACK: s_and_b64 exec, s[2:3], s[8:9]
+                0x7E0C_0335, // v_mov_b32 v6, v53
+                0x4A6A_0C81, // BODY: v_add_nc_u32 v53, 1, v6
+                0xBE82_047E, // s_mov_b64 s[2:3], exec
+                0x7DA8_0135, // v_cmpx_gt_u32 v53, v0 (EXEC: the lanes done)
+                0x8A88_7E08, // s_andn2_b64 s[8:9], s[8:9], exec
+                0xBF85_FFF9, // s_cbranch_scc1 BACK
+                0xF800_1890,
+                0x0000_0000, // exp null off, off, off, off done vm
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        assert!(s.discards.is_empty(), "{:?}", s.discards);
     }
 
     #[test]
