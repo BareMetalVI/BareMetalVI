@@ -170,3 +170,7 @@ compilation without execution; 69 selected CPU tests, including residency and
 frame accounting; the 33 host mirror tests also with mirror cache, table clean,
 and buffer fast paths disabled; three CPU benchmarks and the table-clean-off
 comparison. No Metal-dependent test or game was run. Changes remain uncommitted.
+
+## Deferred descriptor mirrors
+
+`BAREMETAL_MIRROR_DEFER=0` turns off deferred descriptor mirrors (on by default). A title thread that mirrors a descriptor (`CreateShaderResourceView`, `CopyDescriptors`...) while another thread holds the host lock queues it and goes on; whoever takes the lock next mirrors the queue first, in order, so every submission, sync and heap release still sees every descriptor written before it (`heap_released` takes the lock, so a heap's queued mirrors are made before it goes). A world frame had ~19,000 mirrors; title threads spent ~420 ms a frame (summed) in them, ~29 ms mirroring and the rest waiting for the lock behind submissions. `mirrors_deferred` counts the queued ones with `BAREMETAL_TRACE_FRAME_TIME=1`. Tests keep it off (they free records without releasing a heap); the queue's own test turns it on for its thread.

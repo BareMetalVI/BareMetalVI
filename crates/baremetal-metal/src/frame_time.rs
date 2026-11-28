@@ -115,6 +115,7 @@ metrics! {
     ListFallback => ("list_fallback", Count),
     ListLocal => ("list_local", Count),
     MirrorBatches => ("mirror_batches", Count),
+    MirrorsDeferred => ("mirrors_deferred", Count),
     DeviceMirrors => ("device_mirrors", Count),
     DeviceMirror => ("device_mirror", Ms),
     Realize => ("realize", Ms),

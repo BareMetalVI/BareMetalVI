@@ -99,7 +99,78 @@ fn lock() -> TitleGuard {
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     let held = waiting.map(frame_time::lock_acquired);
-    TitleGuard { guard, held, kind: Metric::HoldOther }
+    let mut guard = TitleGuard { guard, held, kind: Metric::HoldOther };
+    drain_deferred(&mut guard);
+    guard
+}
+
+/// `BAREMETAL_MIRROR_DEFER` (on by default; `=0` turns it off): a title thread that mirrors a
+/// descriptor while another holds
+/// `TITLE` (a submission holds it for most of a world frame) queues it in [`DEFERRED`] and goes
+/// on, instead of waiting; whoever takes `TITLE` next mirrors the queue first, in order, before
+/// anything else it does under the lock. So every submission, sync and release still sees every
+/// descriptor the title wrote before it; only GPU work already submitted could see a slot later
+/// than before, which the title cannot order against its own CPU writes anyway.
+/// Measured before: title threads spent ~420 ms a world frame (summed) in mirrors, ~29 ms of it
+/// mirroring and the rest waiting for the lock. A/B on an M5 Max (Series S, alternating runs,
+/// world seconds 20 to 60): 377 -> 274 ms a frame (median of 4 each); settled world, with
+/// `BAREMETAL_FOLLOW_CHANGED`, 306 -> 257 ms.
+fn mirror_defer() -> bool {
+    // Tests free their records as soon as they are done, without releasing a heap (which takes the
+    // lock, and so drains the queue first): a mirror queued for one could read freed memory. Only
+    // the test of the queue itself defers, on its own thread.
+    #[cfg(test)]
+    {
+        TEST_DEFER.with(|d| d.get())
+    }
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_DEFER").as_deref() != Ok("0"))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DEFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mirrors queued by [`mirror_defer`]: (handle, placement), in the order the title wrote them.
+static DEFERRED: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+static DEFERRED_ANY: AtomicBool = AtomicBool::new(false);
+
+fn defer_mirrors(items: impl IntoIterator<Item = (u64, bool)>) {
+    let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    let before = q.len();
+    q.extend(items);
+    frame_time::count(Metric::MirrorsDeferred, (q.len() - before) as u64);
+    DEFERRED_ANY.store(true, Ordering::Release);
+}
+
+fn drain_deferred(guard: &mut TitleGuard) {
+    if !DEFERRED_ANY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let queued = std::mem::take(&mut *DEFERRED.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(t) = guard.guard.as_mut() {
+        for (handle, placement) in queued {
+            mirror_in(&mut t.0, handle, placement);
+        }
+    }
+}
+
+/// `TITLE` if no other thread holds it (with the deferred mirrors drained), else `None`.
+fn try_lock() -> Option<TitleGuard> {
+    let waiting = frame_time::start();
+    let guard = match TITLE.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let held = waiting.map(frame_time::lock_acquired);
+    let mut guard = TitleGuard { guard, held, kind: Metric::HoldMirror };
+    drain_deferred(&mut guard);
+    Some(guard)
 }
 
 use super::textures::{lock_traced, SYNC_PHASES};
@@ -850,6 +921,41 @@ fn records_in(buffers: &std::collections::BTreeSet<(u64, u64)>, executions: &std
 
 #[cfg(test)]
 #[test]
+fn a_mirror_while_another_thread_holds_the_title_is_queued_and_made_first_at_the_next_hold() {
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+    TEST_DEFER.with(|d| d.set(true));
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        with_title(|_| {
+            held_tx.send(()).unwrap();
+            // Held until the other thread's mirror has returned (or a generous timeout).
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+    });
+    held_rx.recv().unwrap();
+    // A zeroed record in no heap: mirroring it changes nothing, but it is queued like any other.
+    let record = Box::new([0u32; 8]);
+    let handle = record.as_ptr() as u64;
+    let asked = std::time::Instant::now();
+    mirror(handle, false);
+    let took = asked.elapsed();
+    let queued = DEFERRED.lock().unwrap().iter().any(|&(h, _)| h == handle);
+    done_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(took < std::time::Duration::from_secs(5), "the mirror waited for the lock ({took:?})");
+    assert!(queued, "the mirror was not queued");
+    // The next holder mirrors the queue before anything else.
+    with_title(|_| ());
+    assert!(!DEFERRED.lock().unwrap().iter().any(|&(h, _)| h == handle), "the queue was not drained");
+    TEST_DEFER.with(|d| d.set(false));
+    drop(record);
+}
+
+#[cfg(test)]
+#[test]
 fn records_are_counted_for_the_buffers_that_hold_their_first_record() {
     let executions = [(0x1000, [4, 4]), (0x1ff4, [2, 1]), (0x2000, [8, 0])].into_iter().collect();
     assert_eq!(records_in(&[(0x1000, 0x1000)].into_iter().collect(), &executions), [6, 5]);
@@ -1310,6 +1416,17 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
 /// The title created a view (`placement`) or copied an existing descriptor to `handle`.
 pub(crate) fn mirror(handle: u64, placement: bool) {
     let _mirror = Timer::counted(Metric::DeviceMirror, Metric::DeviceMirrors);
+    if mirror_defer() {
+        match try_lock() {
+            Some(mut guard) if guard.is_some() => {
+                mirror_in(&mut guard.as_mut().expect("checked").0, handle, placement);
+                return;
+            }
+            // Not made yet: the usual path makes it.
+            Some(guard) => drop(guard),
+            None => return defer_mirrors([(handle, placement)]),
+        }
+    }
     with_title_kind(Metric::HoldMirror, |t| mirror_in(t, handle, placement));
 }
 
@@ -1327,6 +1444,20 @@ pub(crate) fn mirror_ranges(ranges: &[(u64, u32, u64)]) {
     let _mirror = Timer::new(Metric::DeviceMirror);
     frame_time::count(Metric::DeviceMirrors, ranges.iter().map(|r| u64::from(r.1)).sum());
     frame_time::count(Metric::MirrorBatches, 1);
+    let each = || ranges.iter().flat_map(|&(start, count, step)| (0..u64::from(count)).map(move |i| (start + i * step, false)));
+    if mirror_defer() {
+        match try_lock() {
+            Some(mut guard) if guard.is_some() => {
+                let t = &mut guard.as_mut().expect("checked").0;
+                for (handle, placement) in each() {
+                    mirror_in(t, handle, placement);
+                }
+                return;
+            }
+            Some(guard) => drop(guard),
+            None => return defer_mirrors(each()),
+        }
+    }
     with_title_kind(Metric::HoldMirror, |t| {
         for &(start, count, step) in ranges {
             for i in 0..u64::from(count) { mirror_in(t, start + i * step, false); }
