@@ -422,6 +422,7 @@ fn pixel_format(f: Format) -> MTLPixelFormat {
         Format::R16Snorm => MTLPixelFormat::R16Snorm,
         Format::R8Snorm => MTLPixelFormat::R8Snorm,
         Format::Rgb10a2Uint => MTLPixelFormat::RGB10A2Uint,
+        Format::X32Stencil8 => MTLPixelFormat::X32_Stencil8,
     }
 }
 
@@ -1427,15 +1428,21 @@ impl ResourceBackend for Metal {
         // over a depth buffer): it keeps its own, and shaders read it as the
         // float it holds.
         let source = t.tex.pixelFormat();
-        let format = if is_depth(source) {
+        // A stencil view (DXGI 22, 47, the console's 120) of a depth-stencil texture reads its
+        // stencil plane, which Metal shows through an `X32_Stencil8` view, in red; D3D and the
+        // console put the stencil in green, so the view moves it there.
+        let stencil = v.format == Format::X32Stencil8 && source == MTLPixelFormat::Depth32Float_Stencil8;
+        let format = if stencil {
+            MTLPixelFormat::X32_Stencil8
+        } else if is_depth(source) {
             source
         } else {
             pixel_format(v.format)
         };
-        let title_format = if is_depth(source) { t.format } else { v.format };
+        let title_format = if is_depth(source) && !stencil { t.format } else { v.format };
         // Metal asserts on a format it cannot cast the texture to, too: a title view left in a
         // heap over a resource object the title has since made anew, with another format.
-        if format != source && !castable(t.format, v.format) {
+        if format != source && !stencil && !castable(t.format, v.format) {
             return Err(format!("a {:?} view of a {:?} texture", v.format, t.format));
         }
         // Metal asserts (it does not return nil) on a range past the texture, which a
@@ -1464,7 +1471,14 @@ impl ResourceBackend for Metal {
             4 => MTLTextureSwizzle::Zero,
             _ => MTLTextureSwizzle::One,
         };
-        let swizzle = if is_depth(source) { ViewDesc::IDENTITY } else { v.swizzle };
+        // The stencil (red in an `X32_Stencil8` view) goes to green, where D3D shows it.
+        let swizzle = if stencil {
+            [0, 0, 4, 5]
+        } else if is_depth(source) {
+            ViewDesc::IDENTITY
+        } else {
+            v.swizzle
+        };
         let key = (format.0, ty.0, levels.location, levels.length, layers.location, layers.length, swizzle);
         let mut views = t.views.borrow_mut();
         let tex = if let Some(tex) = views.get(&key) {
