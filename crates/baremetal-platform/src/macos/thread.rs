@@ -69,9 +69,13 @@ pub fn sleep(time: Duration) {
 /// Schedules the calling thread at `QOS_CLASS_USER_INTERACTIVE` so macOS treats
 /// frame-driving title threads as interactive work (#29).
 pub fn set_user_interactive() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     // SAFETY: documented libSystem call for the calling thread only.
-    unsafe {
-        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    let rc = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    if rc != 0 && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "baremetal: pthread_set_qos_class_self_np({QOS_CLASS_USER_INTERACTIVE:#x}) returned {rc}"
+        );
     }
 }
 

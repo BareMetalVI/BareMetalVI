@@ -281,6 +281,21 @@ UPDATED
   run_script run-native.sh --console series-s "$input"
   [[ "$rc" == 0 ]] || fail "re-run failed: $rc"
   [[ $(cat "$RECORD") == "updated:$default/x86_64-apple-darwin/release/baremetal.app/Contents/MacOS/baremetal" ]] || fail "bundle copy was not refreshed"
+
+  # On a real Mach-O binary, ad-hoc codesign rewrites Contents/MacOS/baremetal so `cmp -s`
+  # differs; the SHA-256 stamp must keep subsequent launches from re-copying and re-signing.
+  local macho_dir="$root/macho-check"
+  mkdir -p "$macho_dir"
+  cp /usr/bin/true "$macho_dir/baremetal"
+  local staged1 staged2 inode1 inode2
+  staged1=$(source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal") || fail "macho stage 1 failed"
+  if [[ -x /usr/bin/codesign ]] && cmp -s "$macho_dir/baremetal" "$staged1"; then
+    fail "expected codesign to rewrite the ad-hoc signature of Mach-O bundle binary"
+  fi
+  inode1=$(stat -f '%i' "$staged1")
+  staged2=$(source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal") || fail "macho stage 2 failed"
+  inode2=$(stat -f '%i' "$staged2")
+  [[ "$inode1" == "$inode2" ]] || fail "unchanged Mach-O binary was deleted and re-signed ($inode1 != $inode2)"
 }
 
 # Optional names allow the central regression to be checked against old scripts.

@@ -60,6 +60,9 @@ stage_native_bundle() {
   local macos="$contents/MacOS"
   local app_bin="$macos/baremetal"
   local plist="$contents/Info.plist"
+  local stamp="$contents/.source-sha256"
+  local src_hash
+  src_hash=$(/usr/bin/shasum -a 256 "$bin" | /usr/bin/awk '{print $1}') || return 1
   local changed=0
   mkdir -p "$macos" || return 1
   cat > "$plist.tmp" <<'PLIST' || return 1
@@ -100,7 +103,9 @@ PLIST
   else
     rm -f "$plist.tmp"
   fi
-  if [[ ! -x "$app_bin" ]] || ! cmp -s "$bin" "$app_bin"; then
+  # Track the source binary with a SHA-256 stamp rather than `cmp -s "$bin" "$app_bin"`,
+  # because `codesign --force` rewrites Mach-O signatures inside `$app_bin`.
+  if [[ ! -x "$app_bin" || ! -f "$stamp" || "$(cat "$stamp" 2>/dev/null)" != "$src_hash" ]]; then
     # Remove before copying so Apple Silicon never sees an in-place Mach-O
     # overwrite against a cached vnode code signature.
     rm -f "$app_bin"
@@ -108,8 +113,11 @@ PLIST
     chmod +x "$app_bin" || return 1
     changed=1
   fi
-  if (( changed )) && [[ -x /usr/bin/codesign ]]; then
-    /usr/bin/codesign --force --sign - "$bundle" >/dev/null 2>&1 || true
+  if (( changed )); then
+    if [[ -x /usr/bin/codesign ]]; then
+      /usr/bin/codesign --force --sign - "$bundle" >/dev/null 2>&1 || true
+    fi
+    printf '%s\n' "$src_hash" > "$stamp" || return 1
   fi
   printf '%s\n' "$app_bin"
 }

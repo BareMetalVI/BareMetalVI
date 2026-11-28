@@ -283,11 +283,12 @@ fn a_thread_returns_its_exit_code_and_has_its_own_id() {
 #[test]
 fn title_qos_modes_parse_and_scope_promotion() {
     use thread::TitleQos;
-    assert_eq!(TitleQos::from_env_value(None), TitleQos::Frame);
-    assert_eq!(TitleQos::from_env_value(Some("")), TitleQos::Frame);
-    assert_eq!(TitleQos::from_env_value(Some("frame")), TitleQos::Frame);
+    assert_eq!(TitleQos::from_env_value(None), TitleQos::Off);
+    assert_eq!(TitleQos::from_env_value(Some("")), TitleQos::Off);
     assert_eq!(TitleQos::from_env_value(Some("0")), TitleQos::Off);
     assert_eq!(TitleQos::from_env_value(Some("OFF")), TitleQos::Off);
+    assert_eq!(TitleQos::from_env_value(Some("frame")), TitleQos::Frame);
+    assert_eq!(TitleQos::from_env_value(Some("FRAME")), TitleQos::Frame);
     assert_eq!(TitleQos::from_env_value(Some("all")), TitleQos::All);
     assert_eq!(TitleQos::from_env_value(Some("1")), TitleQos::All);
 
