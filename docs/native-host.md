@@ -1578,7 +1578,7 @@ Issue #10: windowed runs (M1 Max 64 GB and M3 Max 36 GB, Series X) die entering 
 mission, at frames 799 and 807 on the M1 Max. The GPU stops reporting on a command buffer
 (`never reported on by the GPU`). Queues stay held behind fences 4 to 5 signals behind, and audio
 drops to 0. About 25 to 30 s later the title stops itself: it writes to address 0 at
-`image+0x23cf683`. Its crash reporter then faults at `image+0x55e56f8`. Headless runs on an M5 Max
+`image+0x23cf683`. Its crash reporter then faults at `image+0x55e56f8`. Windowed runs on an M5 Max
 (2026-11-28, `dev`) show the same holds without the crash: a barrier word read `now Some(0)` for
 7 s with 15 segments queued behind it, and fences one to four signals behind. Nothing on the macOS
 path broke a held wait: the Windows path's 10 s valve (`queue.rs`) was never ported, and
@@ -1594,7 +1594,10 @@ held for `VICTORY_HOLD_LIMIT` (default 20 s) before testing the queues:
 - A Signal or present is never broken: it is retried, and dropping it would lose a signal.
 
 Each break is logged as an error, with what held the head and its value now. `Stats::broken`
-counts the breaks. `stuck()` (the `pending queue work or incomplete fence` warning) times heads
+counts the breaks. A title fence left behind by a command buffer the GPU never reports on is not
+a queue head, so no break raises it. Raising it is still left to `recover_lost`, 30 s after the
+commit; only the queues held behind it go on. So whether the break keeps a run past the title's
+watchdog is not shown. `stuck()` (the `pending queue work or incomplete fence` warning) times heads
 the same way and names fence-wait heads (`fence <key> wait for <value>, GPU at <reached>`), where
 they used to show `waits []`.
 
@@ -1610,8 +1613,7 @@ from the #404 reports, not from reading the title. Tests:
 - `title::timer_cpu_tests::a_wait_nothing_satisfies_is_broken_after_the_limit`
 - `title::timer_cpu_tests::the_hold_limit_defaults_to_20_s_and_0_turns_it_off`
 
-The break only keeps the run going. Which command buffer the GPU never finishes is still open
-(#10).
+Which command buffer the GPU never finishes is still open (#10).
 
 #### A refused submission still pays its value writes
 
