@@ -144,10 +144,13 @@ impl Cache {
         text.lines().filter_map(|l| l.split_once('\t')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
 
-    /// Written whole and renamed into place: a sweep running beside this one loses entries at
-    /// worst (a miss later), never reads half a file.
+    /// `map` added to what the file holds now (a sweep beside this one may have written since),
+    /// written whole and renamed into place: a reader never sees half a file, and two sweeps
+    /// writing at once lose entries at worst (a miss later).
     fn write(path: &Path, map: &HashMap<String, String>) {
-        let mut text: Vec<String> = map.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
+        let mut all = Cache::read(path);
+        all.extend(map.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let mut text: Vec<String> = all.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
         text.sort();
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         if std::fs::create_dir_all(path.parent().unwrap_or(path)).is_ok() && std::fs::write(&tmp, text.concat()).is_ok() {
