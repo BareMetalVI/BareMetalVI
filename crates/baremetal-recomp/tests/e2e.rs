@@ -60,6 +60,14 @@ fn testpe_recompiled_output_matches_x86() {
         unit.lifted.contains(&target),
         "the thunk only `lea` names is not lifted"
     );
+    // A runtime seed inside a function (not at an instruction a direct branch names) becomes an entry there.
+    let groups = baremetal_recomp::groups(&img, &[]).unwrap();
+    let (f, _) = groups.iter().find(|(f, _)| f.begin == thunk).unwrap();
+    let (ins, _) = baremetal_recomp::analyze::decode_function(&img, f);
+    let seed = (ins[1].ip() - img.info.image_base) as u32;
+    let entries = baremetal_recomp::inner_entries(&img, &groups, &[seed]);
+    assert_eq!(entries.get(&thunk), Some(&vec![ins[1].ip()]), "the runtime seed got no entry");
+    assert_eq!(baremetal_recomp::check_image(&img, &[seed]).unwrap().hard.len(), 0);
     std::fs::write(dir.join("unit.c"), &unit.c).unwrap();
 
     // Flat image (what the host loader would map) and the export table.

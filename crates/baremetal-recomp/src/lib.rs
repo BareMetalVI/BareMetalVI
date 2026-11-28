@@ -147,7 +147,9 @@ fn reachable_targets(img: &Image, groups: &[(Func, Vec<Func>)]) -> (HashSet<u64>
 /// for those of its instructions; not for functions with landing pads.
 /// A target that gets no entry (its function has landing pads, or it is inside an instruction) stays with the
 /// dispatcher; reachable code jumping there is a hard finding of [`check_image`].
-pub fn inner_entries(img: &Image, groups: &[(Func, Vec<Func>)]) -> HashMap<u32, Vec<u64>> {
+/// `extra` (the runtime seeds: targets a run reached through the dispatcher) inside a function always ask for an
+/// entry, whether or not code names them; [`check_image`] reports one that gets none.
+pub fn inner_entries(img: &Image, groups: &[(Func, Vec<Func>)], extra: &[u32]) -> HashMap<u32, Vec<u64>> {
     let base = img.info.image_base;
     // Every extent (a function and its chained parts) with the group it belongs to, by begin.
     let mut extents: Vec<(u32, u32, usize)> = groups
@@ -184,6 +186,12 @@ pub fn inner_entries(img: &Image, groups: &[(Func, Vec<Func>)]) -> HashMap<u32, 
             let va = base + t as u64;
             targeted.contains(&va) && !table_bases.contains(&va)
         });
+    }
+    // A run reached these, so they are code whatever the static pass saw.
+    for &t in extra.iter().filter(|t| !starts.contains(t)) {
+        if let Some(g) = group_of(t) {
+            wanted.entry(g).or_default().insert(t);
+        }
     }
     let mut out = HashMap::new();
     for (g, ts) in wanted {
@@ -353,7 +361,7 @@ pub fn lift_image_split(
         groups(img, &[])?.iter().map(|(f, _)| f.begin).collect()
     };
     let base = img.info.image_base;
-    let entries = inner_entries(img, &funcs);
+    let entries = inner_entries(img, &funcs, extra);
     eprintln!(
         "{} entries inside {} functions (jumps into the middle of them)",
         entries.values().map(Vec::len).sum::<usize>(),
@@ -653,13 +661,18 @@ pub fn check_image(img: &Image, extra: &[u32]) -> Result<CheckReport> {
     let base = img.info.image_base;
     // The targets that get no entry come from a linear sweep (junk included); the ones reachable code jumps to are
     // found below as direct targets with no function.
-    let entries = inner_entries(img, &groups);
+    let entries = inner_entries(img, &groups, extra);
     let starts: HashSet<u64> = groups
         .iter()
         .map(|(f, _)| base + f.begin as u64)
         .chain(entries.values().flatten().copied())
         .collect();
     let is_func = |va: u64| starts.contains(&va);
+    // A runtime seed that is neither a start nor an entry (in a function with landing pads, inside an instruction, in
+    // no function) would reach the dispatcher again and stop the run there.
+    for &t in extra.iter().filter(|&&t| !is_func(base + t as u64)) {
+        r.hard.push((t, "runtime seed with no function or entry".into()));
+    }
     let ctx = lift::Ctx { image_base: base, is_func: &is_func };
     let mut extents: Vec<(u32, u32)> = groups.iter().flat_map(|(f, p)| std::iter::once((f.begin, f.end)).chain(p.iter().map(|p| (p.begin, p.end)))).collect();
     extents.sort_unstable();
