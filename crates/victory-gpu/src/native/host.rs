@@ -7,13 +7,17 @@
 
 use super::addr::{self, Mapping, Pages, Pairs};
 use super::descriptors::{Decoded, Res, decode, typed_buffer};
-use super::list::{Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, Targets};
+use super::list::{
+    Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, StageHeapAccess, StageHeapElem, Targets,
+};
 use super::memory::PoolTable;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use victory_backend::backend::{Dispatch, Heaps, RootArgs};
+use victory_backend::backend::{
+    Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
+};
 use victory_backend::resources::*;
 use super::twin::{self, Twin};
 #[cfg(target_os = "macos")]
@@ -26,8 +30,9 @@ thread_local! {
 }
 
 /// Buffers over ranges of the title's own addresses, by `(start, end)`: the signature of the
-/// mappings they were made over, when they were last used, and the buffer.
-type TitleAliases<Buf> = RefCell<HashMap<(u64, u64), (u64, u64, Rc<Buf>)>>;
+/// mappings they were made over, the pool-table generation last verified against, when they were
+/// last used, and the buffer.
+type TitleAliases<Buf> = RefCell<HashMap<(u64, u64), (u64, u64, u64, Rc<Buf>)>>;
 
 /// Buffers in the host's own memory by `(start, key)`: their end and their wrap once made.
 type OwnBuffers<Buf> = RefCell<std::collections::BTreeMap<(u64, usize), (u64, Option<Rc<Buf>>)>>;
@@ -197,7 +202,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     wanted: RefCell<Vec<usize>>,
     /// Textures a heap entry showed through an unordered access view: what a shader may write,
     /// so the host texture may hold what title memory does not and is never given up.
-    unordered: RefCell<std::collections::HashSet<usize>>,    /// The depth textures among the title's, by key, as their descriptions say
+    unordered: RefCell<std::collections::HashSet<usize>>,
+    /// The depth textures among the title's, by key, as their descriptions say
     /// ([`Self::register_depth`]).
     depths: DepthTextures<B::Texture>,
     /// Their writable twins ([`super::twin`]), each made at the first unordered access view of
@@ -321,6 +327,9 @@ impl<B: GraphicsBackend> Clone for Prep<B> {
             indirect: self.indirect.clone(),
             count: self.count.clone(),
             heap: self.heap.clone(),
+            heap_all_stages: self.heap_all_stages,
+            heap_all_writes: self.heap_all_writes,
+            heap_ranges: self.heap_ranges,
         }
     }
 }
@@ -341,6 +350,72 @@ struct Prep<B: GraphicsBackend> {
     count: Option<(Rc<B::Buffer>, *const u8, u32)>,
     /// The resource heap the work needs in place of the one the title bound (none bound).
     heap: Option<Rc<NativeHeap<B>>>,
+    /// Unbounded stage bits (`STAGE_FIRST`, `STAGE_FRAGMENT`), whether any unbounded stage may
+    /// write to the resource heap, and `[start, end)` into `execute`'s shared `HeapRange` buffer.
+    heap_all_stages: u8,
+    heap_all_writes: bool,
+    heap_ranges: (usize, usize),
+}
+
+fn push_stage_heap_ranges<B: GraphicsBackend>(
+    stage: &StageHeapAccess,
+    fragment: bool,
+    root: &[Option<Root<B>>],
+    bound_heap: Option<&Rc<NativeHeap<B>>>,
+    p: &mut Prep<B>,
+    ranges_from: usize,
+    ranges: &mut Vec<HeapRange>,
+) {
+    if stage.unbounded {
+        p.heap_all_stages |= if fragment { STAGE_FRAGMENT } else { STAGE_FIRST };
+        p.heap_all_writes |= stage.unbounded_writes;
+        if stage.unbounded_writes {
+            return;
+        }
+    }
+    let max_idx = victory_shader::emit::HEAP_VIEWS as usize - 1;
+    let mut push = |start: usize, end: usize, writes: bool| {
+        if start >= end || (stage.unbounded && !writes) {
+            return;
+        }
+        if ranges.len() > ranges_from
+            && let Some(last) = ranges.last_mut()
+            && last.end == start
+            && last.writes == writes
+            && last.fragment == fragment
+        {
+            last.end = end;
+        } else {
+            ranges.push(HeapRange {
+                start,
+                end,
+                writes,
+                fragment,
+            });
+        }
+    };
+    for &elem in &stage.bounded {
+        match elem {
+            StageHeapElem::Table { slot, offset, writes } => {
+                if let Some(Some(Root::Table(h, at))) = root.get(usize::from(slot))
+                    && h.kind == HeapKind::Resource
+                {
+                    let idx = (*at + offset as usize).min(max_idx);
+                    push(idx, idx + 1, writes);
+                }
+            }
+            StageHeapElem::Pairs { writes } => {
+                if let Some(bh) = bound_heap {
+                    let pairs = bh.pairs.get().1;
+                    push(bh.count, bh.count + 2 * pairs, writes);
+                }
+            }
+            StageHeapElem::Fixed { index, writes } => {
+                let idx = (index as usize).min(max_idx);
+                push(idx, idx + 1, writes);
+            }
+        }
+    }
 }
 
 /// The bytes of an `ExecuteIndirect` argument record of `cmd`'s kind.
@@ -1042,6 +1117,45 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok((buf, base.wrapping_add(a - start).cast_const(), ((start, size), made)))
     }
 
+
+
+    /// As [`Self::resolve`], falling back to [`Self::title_alias`] when `[addr, addr + len)` is
+    /// mapped without gaps across non-adjacent pool pages or multiple pools.
+    pub fn resolve_or_alias(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), String> {
+        self.resolve(addr, len).or_else(|e| {
+            self.title_alias(addr, len)
+                .map(|(b, p, _)| (b, p))
+                .ok_or(e)
+        })
+    }
+
+    /// Resolves the mapped prefix of `[addr, addr + len)` for a hardware vertex or index buffer
+    /// view: uses the pool buffer directly when all mapped pages of the view follow linearly in one
+    /// pool, wraps the title's own virtual pages via [`Self::title_alias`] when the mapped prefix
+    /// spans descending or scattered pool pages (even if a reserved buffer's `SizeInBytes` extends
+    /// past its mapped tail), and falls back to [`Self::own_buffer`] outside every pool.
+    pub fn resolve_span(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), String> {
+        let len = len.max(1);
+        crate::native::freed::check(addr, len, "resolve");
+        self.forget_released();
+        match self.memory.resolve_prefix(addr, len) {
+            Some(super::memory::ResolvedPrefix::Linear(pool, ptr)) => {
+                Ok((self.pool_buffer(pool.id, pool.base, pool.len)?, ptr))
+            }
+            Some(super::memory::ResolvedPrefix::Scattered(covered)) => {
+                if let Some((buf, ptr, _)) = self.title_alias(addr, covered) {
+                    Ok((buf, ptr))
+                } else {
+                    self.resolve(addr, 1)
+                }
+            }
+            None => self
+                .own_buffer(addr, len)
+                .or_else(|| self.own_buffer(addr, 1))
+                .ok_or_else(|| format!("title address {addr:#x}+{len:#x} {NOT_MAPPED}")),
+        }
+    }
+
     /// The wrap of the host-memory buffer ([`Self::register_own_buffer`]) holding all of
     /// `[addr, addr + len)`, made at first use and dropped when the buffer is released. It is kept
     /// out of the pool table, so the page table, the view pairs, the pool generation and the
@@ -1076,7 +1190,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // mirrors make new ones. The others stay, so a heap entry mirrored again reuses its wrap
         // (dropping them all made a new 174 MB wrap at each release, while the old ones stayed
         // alive in the heap entries and in-flight work: Metal's count rose by gigabytes).
-        self.aliases.borrow_mut().retain(|&(base, end), (sig, _, _)| self.memory.signature(base, end - base) == Some(*sig));
+        // `generation` (above) is the table's now: a wrap that still matches is current again.
+        self.aliases.borrow_mut().retain(|&(base, end), (sig, g, _, _)| {
+            let ok = self.memory.signature(base, end - base) == Some(*sig);
+            if ok {
+                *g = generation;
+            }
+            ok
+        });
         *self.last_pool.borrow_mut() = Default::default();
         let mut kept = Vec::new();
         {
@@ -1128,7 +1249,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// their instances through a heap view of 174 MB whose pages the title mapped from scattered
     /// pool pages (#258); the null view gave them zeros. A wrap is reused while the mappings under
     /// it are the same ([`PoolTable::signature`]), made again when they change; every wrap a heap
-    /// entry shows is kept and 64 others at most, and those over a released pool's pages are
+    /// entry shows is kept, plus up to 1024 small wraps (`< 16 MiB`, e.g. multi-page vertex/index
+    /// buffers) and 64 large wraps (`>= 16 MiB`), and those over a released pool's pages are
     /// dropped. A range with a gap stays the null view. A wrap keeps
     /// the physical pages it was made over, so the heap entries that show one are mirrored again
     /// when the title's mappings under them change ([`Self::follow_title_pages`]).
@@ -1137,9 +1259,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
     // its own with zero pages in the holes if a title reads a view it maps sparsely.
     fn title_alias(&self, addr: u64, len: u64) -> Option<(Rc<B::Buffer>, *const u8, u64)> {
         // Wraps kept for reuse: the heap entries that show one keep it alive themselves.
-        const KEPT: usize = 64;
+        const KEPT_SMALL: usize = 1024;
+        const KEPT_LARGE: usize = 64;
+        const LARGE_BYTES: u64 = 16 << 20;
         static USE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let (base, end) = Self::alias_range(addr, len)?;
+        let generation = self.memory.generation();
+        let now = USE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut aliases = self.aliases.borrow_mut();
+            if let Some((sig, g, used, b)) = aliases.get_mut(&(base, end))
+                && *g == generation
+            {
+                *used = now;
+                return Some((b.clone(), addr as *const u8, *sig));
+            }
+        }
         let Some(sig) = self.alias_signature(base, end - base) else {
             // A real gap: the title maps nothing at part of the view. It stays the null view.
             static GAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1148,13 +1283,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             return None;
         };
-        let now = USE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut aliases = self.aliases.borrow_mut();
-        if let Some((s, used, b)) = aliases.get_mut(&(base, end))
-            && *s == sig
         {
-            *used = now;
-            return Some((b.clone(), addr as *const u8, sig));
+            let mut aliases = self.aliases.borrow_mut();
+            if let Some((s, g, used, b)) = aliases.get_mut(&(base, end))
+                && *s == sig
+            {
+                *g = generation;
+                *used = now;
+                return Some((b.clone(), addr as *const u8, sig));
+            }
         }
         // What a large wrap costs (#267 review): the process footprint and Metal's own count.
         #[cfg(target_os = "macos")]
@@ -1162,7 +1299,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(not(target_os = "macos"))]
         let footprint = || 0usize;
         let measure = || (footprint(), self.backend.allocated_bytes());
-        let before = (len >= 16 << 20).then(measure);
+        let before = (len >= LARGE_BYTES).then(measure);
         let buf = Rc::new(self.backend.wrap_title_memory(base as *mut u8, (end - base) as usize).ok()?);
         if let Some(before) = before {
             static BIG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1171,7 +1308,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 tracing::info!(addr = format!("{addr:#x}"), len, signature = format!("{sig:#x}"), footprint_before = before.0, footprint_after = after.0, metal_before = before.1, metal_after = after.1, "a large buffer view wraps the title's own pages");
             }
         }
-        if aliases.len() >= KEPT {
+        let large = end - base >= LARGE_BYTES;
+        let mut aliases = self.aliases.borrow_mut();
+        let over = if large {
+            aliases.keys().filter(|&&(b, e)| e - b >= LARGE_BYTES).count() >= KEPT_LARGE
+        } else {
+            aliases.len() >= KEPT_SMALL
+        };
+        if over {
             // Only a wrap no heap entry shows goes: one that is shown would be made again, and the
             // entry's copy would stay alive beside it.
             let shown: std::collections::HashSet<(u64, u64, u64)> = self
@@ -1189,14 +1333,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .collect();
             if let Some(&oldest) = aliases
                 .iter()
-                .filter(|&(&(b, e), &(s, _, _))| !shown.contains(&(b, e, s)))
-                .min_by_key(|(_, (_, used, _))| *used)
+                .filter(|&(&(b, e), &(s, _, _, _))| {
+                    (e - b >= LARGE_BYTES) == large && !shown.contains(&(b, e, s))
+                })
+                .min_by_key(|(_, (_, _, used, _))| *used)
                 .map(|(k, _)| k)
             {
                 aliases.remove(&oldest);
             }
         }
-        aliases.insert((base, end), (sig, now, buf.clone()));
+        aliases.insert((base, end), (sig, generation, now, buf.clone()));
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::info!(addr = format!("{addr:#x}"), len, "a buffer view not linear in its pool reads the title's own mapping (first time)");
@@ -3411,7 +3557,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// that is non-zero, and (8-bit colour textures) the title memory detiled and the host
     /// texture, written as `<dir>/c<n>_<entry>_{title,host}.ppm`.
     #[inline(never)]
-    fn trace_content(&self, root: &[Option<Root<B>>], vertex: &[(usize, u64)], call: &victory_backend::resources::DrawCall, binding: Option<&Binding>, targets: &Targets<B>) {
+    fn trace_content(&self, root: &[Option<Root<B>>], vertex: &[(usize, u64, u32)], call: &victory_backend::resources::DrawCall, binding: Option<&Binding>, targets: &Targets<B>) {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
         static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -3481,7 +3627,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 None => "unset".into(),
             })
             .collect();
-        let head = vertex.first().map(|&(_, a)| {
+        let head = vertex.first().map(|&(_, a, _)| {
             let mut b = [0u8; 32];
             super::safe_read(a as *const u8, &mut b);
             b
@@ -3672,7 +3818,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         (1..*n)
             .map(|i| {
                 let mut q = p.clone();
-                q.indirect = Some(self.resolve(first + u64::from(i) * u64::from(*stride), indirect_size(cmd))?);
+                q.indirect = Some(self.resolve_or_alias(first + u64::from(i) * u64::from(*stride), indirect_size(cmd))?);
                 if let (Some((b, at, _)), Some((_, index))) = (&p.count, count) {
                     q.count = Some((b.clone(), *at, index + i));
                 }
@@ -3681,7 +3827,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .collect()
     }
 
-    fn prep(&self, cmd: &Cmd<B>) -> Result<Prep<B>, String> {
+    fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>) -> Result<Prep<B>, String> {
+        let range_start = ranges.len();
         let mut p = Prep {
             root: RootArgs::default(),
             ps_root: None,
@@ -3692,6 +3839,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             indirect: None,
             count: None,
             heap: None,
+            heap_all_stages: 0,
+            heap_all_writes: false,
+            heap_ranges: (range_start, range_start),
         };
         self.forget_released();
         match cmd {
@@ -3706,10 +3856,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 ..
             } => {
                 if let Some(a) = indirect {
-                    p.indirect = Some(self.resolve(*a, 12)?);
+                    p.indirect = Some(self.resolve_or_alias(*a, 12)?);
                 }
                 if let Some((a, index)) = count {
-                    let (b, at) = self.resolve(*a, 4)?;
+                    let (b, at) = self.resolve_or_alias(*a, 4)?;
                     p.count = Some((b, at, *index));
                 }
                 tracing::debug!(?groups, "dispatch");
@@ -3734,8 +3884,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if b.view_addresses {
                         self.view_address_args(heaps.0.as_ref(), &mut p)?;
                     }
+                    let bh = p.heap.clone().or_else(|| heaps.0.clone());
+                    push_stage_heap_ranges(
+                        &b.heap_access,
+                        false,
+                        root,
+                        bh.as_ref(),
+                        &mut p,
+                        range_start,
+                        ranges,
+                    );
+                    p.heap_ranges = (range_start, ranges.len());
                 }
-                None => self.root_args(root, &mut p)?,
+                None => {
+                    self.root_args(root, &mut p)?;
+                    p.heap_all_stages = STAGE_FIRST;
+                    p.heap_all_writes = true;
+                }
             }},
             Cmd::Draw {
                 root,
@@ -3750,10 +3915,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 ..
             } => {
                 if let Some(a) = indirect {
-                    p.indirect = Some(self.resolve(*a, indirect_size(cmd))?);
+                    p.indirect = Some(self.resolve_or_alias(*a, indirect_size(cmd))?);
                 }
                 if let Some((a, index)) = count {
-                    let (b, at) = self.resolve(*a, 4)?;
+                    let (b, at) = self.resolve_or_alias(*a, 4)?;
                     p.count = Some((b, at, *index));
                 }
                 if !vertex.is_empty() {
@@ -3791,30 +3956,68 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     None => self.root_args(root, &mut p)?,
                 }
-                for &(slot, address) in vertex {
-                    let (buffer, ptr) = self.resolve(address, 1)?;
-                    p.vertex.push((slot, buffer, ptr));
+                if !matches!(call, DrawCall::Mesh { .. }) {
+                    for &(slot, address, size) in vertex {
+                        let (buffer, ptr) = self.resolve_span(address, u64::from(size))?;
+                        p.vertex.push((slot, buffer, ptr));
+                    }
+                    if matches!(call, DrawCall::Indexed { .. })
+                        && let Some((a, size, _)) = index
+                    {
+                        p.index = Some(self.resolve_span(*a, u64::from(*size))?);
+                    }
                 }
-                if let Some((a, _)) = index {
-                    p.index = Some(self.resolve(*a, 1)?);
+                match binding {
+                    Some(b) => {
+                        let bh = p.heap.clone().or_else(|| heaps.0.clone());
+                        push_stage_heap_ranges(
+                            &b.heap_access,
+                            false,
+                            root,
+                            bh.as_ref(),
+                            &mut p,
+                            range_start,
+                            ranges,
+                        );
+                        if let Some(ps_access) = b
+                            .ps_heap_access
+                            .as_ref()
+                            .or_else(|| b.ps.as_ref().map(|ps| &ps.heap_access))
+                        {
+                            push_stage_heap_ranges(
+                                ps_access,
+                                true,
+                                root,
+                                bh.as_ref(),
+                                &mut p,
+                                range_start,
+                                ranges,
+                            );
+                        }
+                        p.heap_ranges = (range_start, ranges.len());
+                    }
+                    None => {
+                        p.heap_all_stages = STAGE_FIRST | STAGE_FRAGMENT;
+                        p.heap_all_writes = true;
+                    }
                 }
             }
             Cmd::Copy { dst, src, len } => {
-                p.blit.push(self.resolve(*src, *len as u64)?);
-                p.blit.push(self.resolve(*dst, *len as u64)?);
+                p.blit.push(self.resolve_or_alias(*src, *len as u64)?);
+                p.blit.push(self.resolve_or_alias(*dst, *len as u64)?);
             }
             Cmd::Fill { dst, len, .. } => {
-                let r = self.resolve(*dst, *len as u64)?;
+                let r = self.resolve_or_alias(*dst, *len as u64)?;
                 if self.backend.traces_fills() {
                     self.backend.note_fill(r.1, self.describe_title(*dst, *len));
                 }
                 p.blit.push(r);
             }
             Cmd::CopyBufferToTexture { src, len, .. } => {
-                p.blit.push(self.resolve(*src, *len as u64)?);
+                p.blit.push(self.resolve_or_alias(*src, *len as u64)?);
             }
             Cmd::CopyTextureToBuffer { dst, len, .. } => {
-                p.blit.push(self.resolve(*dst, *len as u64)?);
+                p.blit.push(self.resolve_or_alias(*dst, *len as u64)?);
             }
             Cmd::CopyTexture { .. } | Cmd::Clear { .. } => {}
         }
@@ -3838,6 +4041,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Pools released since the last look are held from here (`forget_released`).
         self.forget_released();
         self.let_go_of_pools();
+        // `VICTORY_SUBMIT_TIMING=1`: this submission's CPU time, entry to commit, split into
+        // prep (everything before encoding: page following and per-command preparation) and
+        // encode+commit (#461).
+        let timing = env_set!("VICTORY_SUBMIT_TIMING");
+        let t0 = timing.then(std::time::Instant::now);
         self.follow_title_pages();
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);
@@ -3870,6 +4078,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let trace = env_set!("VICTORY_TRACE_TARGETS");
         let mut cmds: Vec<&Cmd<B>> = Vec::new();
         let mut preps = Vec::new();
+        let mut heap_ranges: Vec<HeapRange> = Vec::new();
         // Whether a pass ends before the kept command of that index, and the commands dropped since
         // the last kept one.
         let mut cut: Vec<bool> = Vec::new();
@@ -3925,7 +4134,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             // Reported from this one preparation: preparing again for the trace would mirror tables
             // and write view pairs twice.
-            let prepared = self.prep(c);
+            let prepared = self.prep(c, &mut heap_ranges);
             #[cfg(target_os = "macos")]
             if noted {
                 self.pass_at_submit(exec, &lists[li].notes, li, ci, c);
@@ -4092,6 +4301,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     sampler: h.1.as_ref().map(|s| &s.heap),
                                 },
                                 None => heaps(h),
+                            },
+                            heap_access: HeapAccess {
+                                all_stages: preps[k].heap_all_stages,
+                                all_writes: preps[k].heap_all_writes,
+                                ranges: &heap_ranges[preps[k].heap_ranges.0..preps[k].heap_ranges.1],
                             },
                             groups: *groups,
                             threads_per_group: pso.threads,
@@ -4281,6 +4495,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                         },
                                         None => heaps(h),
                                     },
+                                    heap_access: HeapAccess {
+                                        all_stages: preps[k].heap_all_stages,
+                                        all_writes: preps[k].heap_all_writes,
+                                        ranges: &heap_ranges[preps[k].heap_ranges.0..preps[k].heap_ranges.1],
+                                    },
                                     resources: preps[k].bufs.iter().map(|b| &**b).collect(),
                                     vertex_buffers: preps[k]
                                         .vertex
@@ -4301,6 +4520,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.passes.set(self.passes.get() + passes.len() as u64);
         #[cfg(target_os = "macos")]
         let _backend = Timer::new(Metric::Backend);
+        let t_encode = t0.map(|_| std::time::Instant::now());
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {
@@ -4309,22 +4529,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 signals,
             },
         );
+        if let Some(t0) = t0 {
+            let total = t0.elapsed();
+            let submit = t_encode.map(|t| t.elapsed()).unwrap_or_default();
+            let prep = total.checked_sub(submit).unwrap_or_default();
+            tracing::info!("{}", submit_timing_line(lists.len(), cmds.len(), prep, submit));
+        }
         // A refused submission must not lose its bottom-of-pipe value writes: another queue waits
         // on one of them with no other way to go on, and a lost write is the title's
-        // `Unsignaled CrossQueueBarrier`, which kills it (#80). Only the lost passes' fills are
-        // made here on the CPU: a committed submission's kept passes still run on the GPU (paying
-        // their fills too could let a waiting queue go on before earlier GPU passes have run, and
-        // the GPU's later fill would overwrite a newer value the title wrote), and a submission
-        // that never committed lost every pass. Pass `n` is group `n` below.
-        if let Err(f) = &submitted {
-            let lost: Vec<usize> = if f.committed {
-                f.refused.iter().copied().filter(|&n| n < groups.len()).collect()
-            } else {
-                (0..groups.len()).collect()
-            };
+        // `Unsignaled CrossQueueBarrier`, which kills it (#80).
+        //
+        // A command buffer that committed carries the refused passes' fills itself: the backend
+        // re-encodes them as a blit pass of the same command buffer, in the GPU's order (after
+        // the passes that ran, before the fence signals), so a queue the fence releases or a
+        // value wait the CPU polls sees the writes only once this submission's earlier GPU passes
+        // have run. Paying them here instead would let a waiting queue go on before those passes
+        // ran, and a GPU fill that did run would then overwrite a newer value the title wrote.
+        //
+        // A submission that never committed lost every pass, and no GPU work of its is in
+        // flight: its fills are paid here on the CPU. Pass `n` is group `n` below.
+        if let Err(f) = &submitted
+            && !f.committed
+        {
             let mut paid = 0usize;
-            for n in lost {
-                let Group::Blit(a, b) = &groups[n] else { continue };
+            for group in &groups {
+                let Group::Blit(a, b) = group else { continue };
                 for k in *a..*b {
                     if let Cmd::Fill { len, value, .. } = cmds[k] {
                         let (_, ptr) = &preps[k].blit[0];
@@ -4338,9 +4567,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
-                    tracing::warn!("native host pays a lost pass's value writes on the CPU (first time; each after at debug level)");
+                    tracing::warn!("native host pays a lost submission's value writes on the CPU (first time; each after at debug level)");
                 });
-                tracing::debug!("native host paid {paid} value writes of lost passes on the CPU: {f}");
+                tracing::debug!("native host paid {paid} value writes of a submission that never committed on the CPU: {f}");
             }
         }
         submitted.map_err(|e| e.to_string())
@@ -4380,6 +4609,37 @@ fn texture_info_of(_: usize) -> Option<super::textures::TextureInfo> {
 #[cfg(any(test, target_os = "macos"))]
 fn changed_entries<'a>(note: &str, now: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
     now.filter(|e| !note.contains(&format!("\"{e}\""))).collect()
+}
+
+/// The `VICTORY_SUBMIT_TIMING=1` line for one `ExecuteCommandLists` (#461): the submission's
+/// CPU time from entry to commit, split into prep (page following and per-command preparation:
+/// translation, descriptor remirror, memory syncs) and encode+commit.
+fn submit_timing_line(
+    lists: usize,
+    cmds: usize,
+    prep: std::time::Duration,
+    submit: std::time::Duration,
+) -> String {
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    format!(
+        "submit timing: lists={lists} cmds={cmds} prep={:.1}ms encode_commit={:.1}ms total={:.1}ms",
+        ms(prep),
+        ms(submit),
+        ms(prep + submit)
+    )
+}
+
+#[test]
+fn submit_timing_line_splits_prep_from_encode_commit() {
+    use std::time::Duration;
+    assert_eq!(
+        submit_timing_line(2, 17, Duration::from_micros(1500), Duration::from_micros(300)),
+        "submit timing: lists=2 cmds=17 prep=1.5ms encode_commit=0.3ms total=1.8ms"
+    );
+    assert_eq!(
+        submit_timing_line(0, 0, Duration::ZERO, Duration::ZERO),
+        "submit timing: lists=0 cmds=0 prep=0.0ms encode_commit=0.0ms total=0.0ms"
+    );
 }
 
 #[test]

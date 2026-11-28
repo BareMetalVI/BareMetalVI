@@ -900,14 +900,14 @@ fn copied_wraps_follow_remaps_and_gaps_with_one_comparison_walk() {
     walks();
     h.follow_title_pages();
     assert_eq!(walks(), 1);
-    let old = h.aliases.borrow()[&(VA as u64, (VA + 2 * PAGE) as u64)].2.clone();
+    let old = h.aliases.borrow()[&(VA as u64, (VA + 2 * PAGE) as u64)].3.clone();
     let writes = h.backend.writes.get();
     h.memory.mapped(VA + PAGE, PAGE, &pool, 3 * PAGE);
     h.follow_title_pages();
     assert_eq!(walks(), if h.cache_mirrors { 2 } else { 4 }, "one comparison walk; cached copies reuse the first fresh wrap validation");
     assert_eq!(h.backend.writes.get() - writes, 3);
     let aliases = h.aliases.borrow();
-    let (signature, _, new) = &aliases[&(VA as u64, (VA + 2 * PAGE) as u64)];
+    let (signature, _, _, new) = &aliases[&(VA as u64, (VA + 2 * PAGE) as u64)];
     assert!(!Rc::ptr_eq(&old, new));
     assert!(heap.title_views.borrow().values().all(|v| v.2 == Some(*signature)));
     drop(aliases);
@@ -1132,6 +1132,7 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
     let mut p = Prep {
         root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
         index: None, blit: vec![], indirect: None, count: None, heap: None,
+        heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
     };
     h.view_address_args(Some(&heap), &mut p).unwrap();
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
@@ -1185,7 +1186,7 @@ fn view_addresses_never_dereference_native_resource_keys() {
                 // Force the initial heap walk through dispatch preparation, before any mirror.
                 *heap.addresses.borrow_mut() = None;
                 crate::descriptor::record(start, view.clone());
-                let prepared = h.prep(&list.cmds[0]).unwrap();
+                let prepared = h.prep(&list.cmds[0], &mut Vec::new()).unwrap();
                 let table = heap.addresses.borrow().as_ref().unwrap().clone();
                 assert_eq!(prepared.root.0, (table.ptr() as u64).to_le_bytes());
                 // SAFETY: the CPU backend owns four initialized dwords; no GPU work is run.

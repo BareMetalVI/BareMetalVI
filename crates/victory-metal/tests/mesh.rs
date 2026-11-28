@@ -70,6 +70,7 @@ fn triangle_direct_and_indirect(amplified: bool) {
                 fragment_root: None,
                 object_root: amplified
                     .then(|| RootArgs::default().constants(&tint.map(f32::to_bits))),
+                heap_access: Default::default(),
                 heaps: Heaps {
                     resource: None,
                     sampler: None,
@@ -141,6 +142,7 @@ fn mesh_draw(pipe: &victory_metal::gfx::RenderPipeline) -> Draw<'_, Metal> {
         root: RootArgs::default(),
         fragment_root: None,
         object_root: None,
+        heap_access: Default::default(),
         heaps: Heaps {
             resource: None,
             sampler: None,

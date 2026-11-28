@@ -291,7 +291,7 @@ impl TextureInfo {
     /// Top mip levels left off the host texture (0 or 1; see [`drop_top_mip`]).
     pub fn dropped_levels(&self) -> usize {
         dropped_levels(
-            drop_top_mip(),
+            drop_top_mip_levels(),
             self.render_target() || self.flags & UNORDERED_ACCESS != 0,
             self.dimension == Dimension::Tex3d,
             self.layout.mips.len(),
@@ -317,26 +317,34 @@ impl TextureInfo {
 
 /// Largest side (texels) from which a sampled texture loses its top level under [`drop_top_mip`].
 const DROP_TOP_MIP_MIN_SIDE: u32 = 1024;
+/// Largest side (texels) from which, with `VICTORY_TEXTURE_DROP_TOP_MIP=2`, a second level goes too.
+const DROP_SECOND_MIP_MIN_SIDE: u32 = 4096;
 
-/// `VICTORY_TEXTURE_DROP_TOP_MIP=1`: large sampled textures are made on the host without their
-/// top mip (a quarter of the memory of that level, about 75% of the texture's): for hosts whose
-/// unified memory cannot hold the title's full set (an iPad's ~9 GiB before it swaps).
-/// Sampling with implicit LOD then uses the next level, a little blurrier up close. Shortcut, not
-/// console behaviour: explicit-LOD samples come out one level blurrier and integer texel loads
-/// address the smaller texture; render targets, UAV and 3D textures are never touched.
-pub fn drop_top_mip() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// `VICTORY_TEXTURE_DROP_TOP_MIP=<n>` (off by default): large sampled textures are made on the host
+/// without their top levels, for hosts whose unified memory cannot hold the title's full set (an
+/// iPad's ~9 GiB before it swaps). `1`: the top level of textures whose larger side is at least
+/// 1024 texels (about 75% of each one's memory). `2`: also a second level of those at least 4096
+/// (about 94% of each of those). Sampling with implicit LOD then uses the next level kept, blurrier
+/// up close. Shortcut, not console behaviour: explicit-LOD samples come out that many levels
+/// blurrier and integer texel loads address the smaller texture; render targets, UAV and 3D
+/// textures are never touched.
+pub fn drop_top_mip_levels() -> usize {
+    static LEVELS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     #[cfg(test)]
     if DROP_TOP_MIP_FORCED.with(std::cell::Cell::get) {
-        return true;
+        return 1;
     }
-    *ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_DROP_TOP_MIP").is_ok_and(|v| v == "1"))
+    *LEVELS.get_or_init(|| match std::env::var("VICTORY_TEXTURE_DROP_TOP_MIP").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
 }
 
 #[cfg(test)]
 thread_local! { static DROP_TOP_MIP_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
-/// [`drop_top_mip`] on for this thread until the guard goes.
+/// [`drop_top_mip_levels`] at 1 for this thread until the guard goes.
 #[cfg(all(test, target_os = "macos"))]
 pub(super) fn force_drop_top_mip() -> impl Drop {
     struct Guard;
@@ -349,10 +357,18 @@ pub(super) fn force_drop_top_mip() -> impl Drop {
     Guard
 }
 
-/// Levels to leave off: one for a large, sampled-only 2D texture that has a level below its top.
-fn dropped_levels(enabled: bool, written_by_gpu: bool, volume: bool, mips: usize, largest_side: u32) -> usize {
-    let eligible = enabled && !written_by_gpu && !volume && mips >= 2 && largest_side >= DROP_TOP_MIP_MIN_SIDE;
-    usize::from(eligible)
+/// Levels to leave off a sampled-only 2D texture, given the setting (0 to 2): one when it is
+/// large and has a level below its top, two when the setting allows it and it is very large with
+/// two levels below its top. A texture always keeps at least one level.
+fn dropped_levels(setting: usize, written_by_gpu: bool, volume: bool, mips: usize, largest_side: u32) -> usize {
+    if setting == 0 || written_by_gpu || volume {
+        return 0;
+    }
+    if setting >= 2 && mips >= 3 && largest_side >= DROP_SECOND_MIP_MIN_SIDE {
+        2
+    } else {
+        usize::from(mips >= 2 && largest_side >= DROP_TOP_MIP_MIN_SIDE)
+    }
 }
 
 /// A view's title mip range `(first, count)` on a host texture made without its top `dropped`
@@ -1366,6 +1382,32 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         // Through the pool's own mapping; `None` when the title unmapped the memory meanwhile.
         let Ok((_buffer, at)) = self.host.resolve(info.memory as u64, info.size as u64) else { return };
+        // The title may have unmapped the range and remapped it into another pool since the view
+        // was placed: copying back would then write over whatever holds it now, one way a freed
+        // block's link ends up with a garbage offset (#339).
+        let address = info.memory as u64;
+        if let Some(&(_, pool)) = self.placed.get(&address).filter(|&&(k, _)| k == key) {
+            let mapped = self.host.memory().resolve(address, info.size as u64).map(|(p, _)| p.id);
+            if Some(pool) != mapped {
+                if self.back.logged.insert(key) {
+                    tracing::warn!(
+                        texture = key,
+                        ?described,
+                        "a GPU-written texture's title memory is not the pool its view was placed in any more: not copied back (#339)"
+                    );
+                }
+                return;
+            }
+        }
+        // With VICTORY_TRACE_FREED=1, a copy-back into a range the title's allocator freed is
+        // logged and skipped (#339): writing over a freed block corrupts whatever holds it now.
+        if crate::native::freed::overlaps(address, info.size as u64) {
+            crate::native::freed::check(address, info.size as u64, "texture copy-back");
+            if self.back.logged.insert(key) {
+                tracing::warn!(texture = key, ?described, "a GPU-written texture's copy-back was skipped: its title memory is in a freed range (#339)");
+            }
+            return;
+        }
         // SAFETY: `resolve` gives `size` mapped, writable bytes of the pool; the buffer is kept.
         unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at.cast_mut(), tiled.len()) };
         // What the host texture holds, so the scanner's sighting of this write uploads nothing.
@@ -4340,13 +4382,24 @@ mod drop_top_mip_tests {
 
     #[test]
     fn only_large_sampled_2d_textures_with_a_lower_level_lose_their_top() {
-        assert_eq!(dropped_levels(true, false, false, 11, 2048), 1);
-        assert_eq!(dropped_levels(true, false, false, 2, 1024), 1);
-        assert_eq!(dropped_levels(false, false, false, 11, 2048), 0, "off unless asked for");
-        assert_eq!(dropped_levels(true, true, false, 11, 2048), 0, "render targets and UAVs keep it");
-        assert_eq!(dropped_levels(true, false, true, 11, 2048), 0, "3D textures keep it");
-        assert_eq!(dropped_levels(true, false, false, 1, 4096), 0, "no lower level to fall back on");
-        assert_eq!(dropped_levels(true, false, false, 10, 1023), 0, "small textures keep it");
+        assert_eq!(dropped_levels(1, false, false, 11, 2048), 1);
+        assert_eq!(dropped_levels(1, false, false, 2, 1024), 1);
+        assert_eq!(dropped_levels(0, false, false, 11, 2048), 0, "off unless asked for");
+        assert_eq!(dropped_levels(1, true, false, 11, 2048), 0, "render targets and UAVs keep it");
+        assert_eq!(dropped_levels(1, false, true, 11, 2048), 0, "3D textures keep it");
+        assert_eq!(dropped_levels(1, false, false, 1, 4096), 0, "no lower level to fall back on");
+        assert_eq!(dropped_levels(1, false, false, 10, 1023), 0, "small textures keep it");
+        assert_eq!(dropped_levels(1, false, false, 13, 8192), 1, "setting 1 never drops two");
+    }
+
+    #[test]
+    fn setting_two_drops_a_second_level_only_from_very_large_textures() {
+        assert_eq!(dropped_levels(2, false, false, 13, 4096), 2);
+        assert_eq!(dropped_levels(2, false, false, 13, 8192), 2);
+        assert_eq!(dropped_levels(2, false, false, 12, 2048), 1, "large, not very large: one");
+        assert_eq!(dropped_levels(2, false, false, 2, 4096), 1, "keeps at least one level");
+        assert_eq!(dropped_levels(2, false, false, 3, 4096), 2, "two levels below the top: both may go");
+        assert_eq!(dropped_levels(2, true, false, 13, 4096), 0, "GPU-written textures keep everything");
     }
 
     #[test]
@@ -4361,6 +4414,11 @@ mod drop_top_mip_tests {
         assert_eq!(host_mip_range(3, 2, 1, 10), (2, 2));
         // A count past the end is clamped to the host's levels.
         assert_eq!(host_mip_range(5, 99, 1, 10), (4, 6));
+        // Two dropped (13 title levels, 11 on the host): views of either dropped level see the
+        // host's top; lower levels move two down.
+        assert_eq!(host_mip_range(0, 13, 2, 11), (0, 11));
+        assert_eq!(host_mip_range(1, 1, 2, 11), (0, 1));
+        assert_eq!(host_mip_range(4, 3, 2, 11), (2, 3));
     }
 }
 

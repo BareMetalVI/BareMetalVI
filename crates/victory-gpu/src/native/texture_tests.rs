@@ -151,6 +151,33 @@ fn a_texture_made_without_its_top_level_gets_the_lower_levels() {
     .unwrap();
 }
 
+/// `VICTORY_TEXTURE_DROP_TOP_MIP=2`: a host texture made without two levels receives the title's
+/// level 2 as its level 0.
+#[test]
+fn a_texture_made_without_two_levels_gets_the_levels_below() {
+    let Some(pool) = pool(9302, 8) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (64, 32), 4, 28, Swizzle::SW_64KB_D.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    tile(&pool, 0, &info.layout);
+    let tiled = super::super::textures::read_memory(info.memory, info.size);
+    let mut desc = info.desc().unwrap();
+    (desc.width, desc.height, desc.mips) = (16, 8, 2);
+    with_title(|t| {
+        let tex = t.host.backend.create_texture(&desc).unwrap();
+        super::super::textures::upload_from(&t.host.backend, &tex, &info, &tiled, 2).unwrap();
+        for host_mip in 0..2usize {
+            let (w, h) = (16 >> host_mip, 8 >> host_mip);
+            let mut out = vec![0u8; w * h * 4];
+            t.host.backend.read_texture(&tex, host_mip, 0, &mut out, w * 4, 0);
+            for (x, y) in [(0, 0), (w - 1, h - 1), (w / 2, h / 2)] {
+                let at = (y * w + x) * 4;
+                assert_eq!(out[at..at + 4], texel(host_mip as u32 + 2, x as u32, y as u32), "host mip {host_mip} at {x},{y}");
+            }
+        }
+    })
+    .unwrap();
+}
+
 /// Held by the tests that count on a texture staying hot: the many submissions of
 /// `a_texture_blank_for_thousands_of_submissions_is_still_probed` and
 /// `hot_textures_cool_by_submissions_even_when_probe_round_is_capped` cool every other test's
@@ -225,6 +252,42 @@ fn a_texture_blank_for_thousands_of_submissions_is_still_probed() {
         t.sync_dirty_without_probe_deadline();
         assert_eq!(t.uploads_of(key), 2, "still probed: the first frame is uploaded at the next submission");
     });
+}
+
+/// A blank texture written in the same submission as other blank textures is still probed in it:
+/// one leaving the round after the wrap moved the last key into its place, which was probed a
+/// second time if the round had probed it already, and the key just before the round's start not
+/// at all.
+#[test]
+fn a_blank_texture_leaving_after_the_wrap_does_not_skip_another() {
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    const SIZE: usize = 64 * 64 * 4;
+    let Some(pool) = pool(9141, 8 * SIZE / page_size().max(16384) + 1) else { return };
+    // Four blank textures, only they in the list in this order, the round starting at the last:
+    // it probes 3, wraps to 0. Writing 1 and 2: 1 leaves and its place takes 3, probed already.
+    // Writing 0, 1 and 2: 0 leaves (3 takes its place, probed), then 1 leaves and 2 takes its
+    // place, not probed yet.
+    for (case, written, uploads) in [(0, &[1, 2][..], [1, 2, 2, 1]), (1, &[0, 1, 2][..], [2, 2, 2, 1])] {
+        let at = |i: usize| (4 * case + i) * SIZE;
+        let keys: Vec<usize> = (0..4)
+            .map(|i| crate::resource::test_texture_at(pool.va(at(i)), (64, 64), 1, 28, Swizzle::LINEAR.0, 0) as usize)
+            .collect();
+        with_title(|t| {
+            for &key in &keys {
+                assert!(t.realize(key));
+            }
+            t.sync_dirty_without_probe_deadline();
+            let others = std::mem::replace(&mut t.blank_keys, keys.clone());
+            t.blank_cursor = 3;
+            for &i in written {
+                pool.write(at(i), &[1u8; SIZE]);
+            }
+            t.sync_dirty_without_probe_deadline();
+            let got: Vec<u64> = keys.iter().map(|&k| t.uploads_of(k)).collect();
+            t.blank_keys.extend(others);
+            assert_eq!(got, uploads, "every written texture is uploaded at the next submission (writing {written:?})");
+        });
+    }
 }
 
 /// A texture rewritten whole (a movie's chroma plane) is not read whole at every submission, yet
@@ -2348,11 +2411,10 @@ fn a_depth_twin_and_its_depth_plane_hold_the_same_texels() {
     }
 }
 
-
-/// A mip-streamed 64 KiB XOR-tiled texture placed in an unmapped reservation (`NO_ACCESS`) and
-/// populated step by step across scattered 64 KiB physical pages (tail mips first, then mid mips,
-/// then mip 0): each residency step is caught on the next submission by the mip-aware probes
-/// without forcing immediate unchanged whole-texture re-reads while fine mips remain unmapped.
+/// Multi-mip (`D32_FLOAT_S8X24_UINT`, 4 mips) and 2D-array (`D16_UNORM`, 2 layers x 3 mips) depth
+/// twins keep every mip and array layer, mirror high-mip UAVs and DXGI 21/119 full-chain SRVs,
+/// create twins on placed UAVs, immediately re-mirror pre-existing heap entries onto the twin, and
+/// round-trip every `(slice, mip)` subresource through the depth plane bit for bit.
 #[test]
 fn streamed_mips_across_scattered_pool_pages_upload_each_step_without_whole_rereads() {
     use victory_platform::mem::{Protect, protect};
