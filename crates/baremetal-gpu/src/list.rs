@@ -328,6 +328,29 @@ fn leave(to: Option<std::sync::Arc<crate::host::HostList>>, uploads: Vec<Upload>
     }
 }
 
+/// What a list's reset or release gives up of its upload memory (list 0x4a0): kept for
+/// [`RETIRE_FRAMES`] presented frames, since the work it recorded may be held for a fence or still
+/// running on the GPU (Windows keeps it with the host list that runs it, [`leave`]).
+/// shortcut: frames, not the GPU's completion of that work; key it on completion if a frame's
+/// work is ever seen to run later than that.
+#[cfg(not(windows))]
+fn retire(uploads: Vec<Upload>) {
+    use std::collections::VecDeque;
+    static RETIRED: std::sync::Mutex<VecDeque<(u64, Vec<Upload>)>> = std::sync::Mutex::new(VecDeque::new());
+    let now = crate::frame::current();
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    while retired.front().is_some_and(|(at, _)| now >= at + RETIRE_FRAMES) {
+        retired.pop_front();
+    }
+    if !uploads.is_empty() {
+        retired.push_back((now, uploads));
+    }
+}
+
+/// Presented frames a list's upload memory outlives its list's reset ([`retire`]).
+#[cfg(not(windows))]
+const RETIRE_FRAMES: u64 = 8;
+
 pub(crate) extern "system" fn create_allocator(
     _: This,
     kind: u32,
@@ -502,6 +525,12 @@ extern "system" fn list_release(this: This) -> u32 {
             leave(held, uploads, state);
         }
     }
+    #[cfg(not(windows))]
+    if !this.is_null() && object::refs(this) == 1 {
+        // SAFETY: the title passes one of our lists.
+        let list = unsafe { &*this.cast::<List>() };
+        retire(std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner())));
+    }
     // Its recording holds `Rc`s of the native host: dropped under the host's lock.
     #[cfg(target_os = "macos")]
     return crate::native::glue::locked(|| object::release_boxed::<List>(this));
@@ -538,7 +567,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         leave(held, uploads, old);
     }
     #[cfg(not(windows))]
-    drop(uploads);
+    retire(uploads);
     crate::pipeline::bound(pipeline);
     #[cfg(target_os = "macos")]
     {
@@ -2513,6 +2542,11 @@ mod tests {
         assert!(unsafe { std::slice::from_raw_parts(at, 100) }.iter().all(|&b| b == 0));
         drop(upload);
         assert!(FREED.lock().unwrap().contains(&(at as usize)));
+        // A list's reset keeps it: the work it recorded may still read it.
+        let kept = Upload::new(64).unwrap();
+        let at = kept.start() as usize;
+        retire(vec![kept]);
+        assert!(!FREED.lock().unwrap().contains(&at), "freed at the reset");
     }
 
     #[test]

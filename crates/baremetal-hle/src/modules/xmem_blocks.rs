@@ -11,7 +11,8 @@
 //!
 //! Memory comes from [`graphics_alloc`] (committed `XMemVirtualAlloc` graphics memory) in chunks
 //! of [`CHUNK`]. Blocks up to [`LARGE`] are size-classed: a class carves spans of whole 64 KiB
-//! granules into blocks kept on an intrusive free list; each granule records its span's class and
+//! granules into blocks kept on a free list of its own (outside the blocks: a late write into a
+//! freed block spoils only its bytes); each granule records its span's class and
 //! start, so a pointer anywhere in a block finds the block (an aligned block is handed out inside
 //! a larger one). Larger blocks get graphics memory of their own. One lock for all of it.
 //!
@@ -58,8 +59,8 @@ struct Chunk {
 #[derive(Default)]
 struct Heap {
     chunks: Vec<Chunk>,
-    /// Per class: the first free block (0: none); a free block's first word is the next.
-    free: Vec<usize>,
+    /// Per class: its free blocks.
+    free: Vec<Vec<usize>>,
     /// Blocks with memory of their own: base and length.
     large: BTreeMap<usize, usize>,
 }
@@ -84,15 +85,12 @@ impl Heap {
     /// A block of class `k`, carving a new span when its list is empty.
     fn take(&mut self, k: usize) -> Option<usize> {
         if self.free.len() < classes().len() {
-            self.free.resize(classes().len(), 0);
+            self.free.resize_with(classes().len(), Vec::new);
         }
-        if self.free[k] == 0 {
+        if self.free[k].is_empty() {
             self.carve(k)?;
         }
-        let b = self.free[k];
-        // SAFETY: a free block of ours: its first word is the next free one.
-        self.free[k] = unsafe { (b as *const usize).read() };
-        Some(b)
+        self.free[k].pop()
     }
 
     fn carve(&mut self, k: usize) -> Option<()> {
@@ -115,12 +113,7 @@ impl Heap {
         let at = c.base + c.used;
         c.used += span;
         // Pushed last to first, so blocks go out in address order.
-        for i in (0..span / size).rev() {
-            let b = at + i * size;
-            // SAFETY: inside the span just taken from our chunk.
-            unsafe { (b as *mut usize).write(self.free[k]) };
-            self.free[k] = b;
-        }
+        self.free[k].extend((0..span / size).rev().map(|i| at + i * size));
         Some(())
     }
 }
@@ -165,9 +158,7 @@ fn free(p: usize) -> bool {
     let Some(h) = guard.as_mut() else { return false };
     if let Some((b, size)) = h.block(p) {
         let k = classes().partition_point(|&c| c < size);
-        // SAFETY: a block of ours the title gave back.
-        unsafe { (b as *mut usize).write(h.free[k]) };
-        h.free[k] = b;
+        h.free[k].push(b);
         return true;
     }
     if h.large.remove(&p).is_some() {
