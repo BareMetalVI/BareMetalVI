@@ -5,7 +5,7 @@ the player character wears the prison top (same garment, only the albedo differs
 with its outlines visible, some materials come out exactly black from run to run. NOT FIXED: the
 switches below are off by default and no game run has judged them yet.
 
-## What the title does (run logs, `VICTORY_TRACE_TARGETS` pipeline binds and copy kinds)
+## What the title does (run logs, `BAREMETAL_TRACE_TARGETS` pipeline binds and copy kinds)
 
 Shader names from the title's effect list; frame numbers from runs O1 and an earlier
 native-merge run (the same order in both).
@@ -27,7 +27,7 @@ are the `Mip0` variants: the copies write level 0.
 
 ## What our host did with it
 
-* `VICTORY_TEXTURE_DROP_TOP_MIP=1` (on in every run of the user's) makes a sampled 2D texture of
+* `BAREMETAL_TEXTURE_DROP_TOP_MIP=1` (on in every run of the user's) makes a sampled 2D texture of
   1024 texels or more with a lower level WITHOUT its top level. The encoders' destinations can be
   such textures (sampled only, never targets). A `CopyTextureRegion` into level 0 of one had no
   host level to go to and was skipped without a word (the copy paths in `glue.rs`), so the texture kept what
@@ -39,18 +39,18 @@ are the `Mip0` variants: the copies write level 0.
   which never receives the GPU's result (`Title::alias_placed` shared only R9G9B9E5 views of
   R32_UINT objects).
 * A decoration bake reads its sources through heap indices in its constants, no table: the host
-  cannot tell which entries it reads, and covered-clear (`VICTORY_COVERED_CLEAR`, default on) or
+  cannot tell which entries it reads, and covered-clear (`BAREMETAL_COVERED_CLEAR`, default on) or
   the texture budget may have left those entries null (exact black in O1).
 
 ## The switches (each `=1`; read once; logged as "texture switches on")
 
-* `VICTORY_COPY_FULL` (ON by default since run T1, 2026-11-27: faces with eyes and hair; `=0`
+* `BAREMETAL_COPY_FULL` (ON by default since run T1, 2026-11-27: faces with eyes and hair; `=0`
   turns it off): a GPU copy to or from a level its host texture was made without gives
   that texture every level (`Title::full_levels`): a new host texture under every key that
   showed the old one, entries written again, filled from title memory at the next submission,
   before the copy runs. Not for a texture the GPU wrote already (its levels are not in title
   memory): that copy is still skipped and logged.
-* `VICTORY_PLACED_SHARE`: a placed view over the memory of a texture the GPU writes shows that
+* `BAREMETAL_PLACED_SHARE`: a placed view over the memory of a texture the GPU writes shows that
   texture when one host texture can show both (same format or its sRGB partner; Metal aborts on
   a block-compressed view of another compression, as pragya's #499 found on D3DMetal), whichever
   of the two the host met first. A block-compressed view of plain texels of the block's size
@@ -60,7 +60,7 @@ are the `Mip0` variants: the copies write level 0.
   the object (`Title::alias_copy_list`); the view is not filled from title memory after its first
   upload. Logged: "a placed view shares the texture the GPU writes at its memory", "a placed
   block-compressed view over plain texels the GPU writes".
-* `VICTORY_BAKE_SOURCES`: before a draw whose shaders take views from the heap at indices they
+* `BAREMETAL_BAKE_SOURCES`: before a draw whose shaders take views from the heap at indices they
   compute (`HostShader::heap`), every word of its root constants and of the first 4 KiB of each
   root constant buffer that is an index of a texture record in the bound heap is made sure of:
   a texture missing on the host (covered, evicted, never made) is made again and its entry
@@ -72,9 +72,9 @@ are the `Mip0` variants: the copies write level 0.
   draw names a texture its entry did not show" (with the pipeline's shader hashes, index, key,
   covered / evicted), "... not uploaded yet", and a summary at power-of-two draw counts with the
   time spent (`ms`).
-* `VICTORY_REMIRROR`: a texture made again is shown again by every entry that showed it.
+* `BAREMETAL_REMIRROR`: a texture made again is shown again by every entry that showed it.
 
-`VICTORY_TRACE_TARGETS=1` also logs the first 256 copies between plain texels and compressed
+`BAREMETAL_TRACE_TARGETS=1` also logs the first 256 copies between plain texels and compressed
 blocks: both textures (size, levels), title and host levels (`None`: skipped), the destination's
 memory and whether a placed view there shares its host texture.
 
@@ -85,10 +85,10 @@ memory and whether a placed view there shares its host texture.
   it also clears the entries of cold heap-shown copies once their last table-named submission
   retired, and heap-indexed reads name no table. Its sharing of identical textures by pool
   offset would lower memory under any rule.
-* `VICTORY_PLACED_AT_ONCE=keep` (pragya #539) keeps a rewritten slot's old view until the new
+* `BAREMETAL_PLACED_AT_ONCE=keep` (pragya #539) keeps a rewritten slot's old view until the new
   texture is ready. The native host makes and registers a placed texture when the record is
   mirrored and uploads it before the work that reads it runs, so it has no such gap; its nulls
-  come from covered-clear and the budget, which `VICTORY_BAKE_SOURCES` answers for the draws it
+  come from covered-clear and the budget, which `BAREMETAL_BAKE_SOURCES` answers for the draws it
   sees.
 
 ## Tests (synthetic texels)

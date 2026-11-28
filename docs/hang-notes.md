@@ -10,7 +10,7 @@ opening cutscene starts, Metal fails a command buffer with "Caused GPU Hang Erro
 answers every later command buffer of the process with "Ignored (for causing prior/excessive GPU
 errors)". Nothing the GPU should do after that is done, so the cutscene stays on one camera.
 
-macOS writes a report for each restart (`/Library/Logs/DiagnosticReports/gpuEvent-victory-*.ips`,
+macOS writes a report for each restart (`/Library/Logs/DiagnosticReports/gpuEvent-baremetal-*.ips`,
 bug type 284). It names only a reason and a data master: "firmware-detected lockup" (reason 4),
 "CDM Kill timeout" (reason 9) or "MMU interrupt" (seen once, H5). No shader or address is in it.
 
@@ -18,16 +18,16 @@ bug type 284). It names only a reason and a data master: "firmware-detected lock
 
 | Run | Switches beyond the baseline | Failed command buffers |
 |---|---|---|
-| O1, O3, O4, O5, n88 (19:14-20:16 local) | `VICTORY_TRACE_TARGETS=1`, target dumps | 1 to 5, at +92..+112 s |
-| n87 (18:59) | `VICTORY_TRACE_TARGETS=1` | 0 |
-| H1, H2, H3 | `VICTORY_TRACE_GPU_FAILS` (`=1`, `=1`, `=names`) | 0 |
-| H4 | `VICTORY_TRACE_GATE=1` | 0 |
-| H5 | n88's switches + `VICTORY_TRACE_GATE=1` | 1 at +103.0 s ("MMU interrupt") |
+| O1, O3, O4, O5, n88 (19:14-20:16 local) | `BAREMETAL_TRACE_TARGETS=1`, target dumps | 1 to 5, at +92..+112 s |
+| n87 (18:59) | `BAREMETAL_TRACE_TARGETS=1` | 0 |
+| H1, H2, H3 | `BAREMETAL_TRACE_GPU_FAILS` (`=1`, `=1`, `=names`) | 0 |
+| H4 | `BAREMETAL_TRACE_GATE=1` | 0 |
+| H5 | n88's switches + `BAREMETAL_TRACE_GATE=1` | 1 at +103.0 s ("MMU interrupt") |
 | H6 | as H5, with the lifetime fix below | 1 at +96.0 s, then 4 at +102.6 s |
 
-Baseline everywhere: `VICTORY_METAL_RESIDENCY_SETS=1 VICTORY_TEXTURE_DROP_TOP_MIP=1`.
+Baseline everywhere: `BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1`.
 
-- The command buffer that failed in H5 held **no compute dispatch** (`VICTORY_TRACE_GATE` lists
+- The command buffer that failed in H5 held **no compute dispatch** (`BAREMETAL_TRACE_GATE` lists
   them): only render and blit passes, with 12 fills. The first failed buffer of n88, O4 and O5 also
   owed 12 fills ("paid 0 fence signals and 12 value writes").
 - No indirect dispatch record the gates let run was large: 14,899 groups at most in H4, 1,300 in the
@@ -42,7 +42,7 @@ Baseline everywhere: `VICTORY_METAL_RESIDENCY_SETS=1 VICTORY_TEXTURE_DROP_TOP_MI
 
 ## A lead that did not hold: objects let go while queued work may read them
 
-With `VICTORY_METAL_RESIDENCY_SETS=1` nothing retains what a heap entry names: encoders do not name
+With `BAREMETAL_METAL_RESIDENCY_SETS=1` nothing retains what a heap entry names: encoders do not name
 it (`useResource` would make the command buffer retain it) and an `MTLResidencySet` retains nothing.
 Two host paths let such objects go without waiting for the GPU:
 
@@ -67,28 +67,28 @@ that run. Kept because the rule is right for residency sets (the experiment abov
 costs little.
 
 
-- `victory-backend`: `ComputeBackend::work_mark` / `work_done` (default: unknown, done).
+- `baremetal-backend`: `ComputeBackend::work_mark` / `work_done` (default: unknown, done).
   Metal: the next command buffer serial, and whether every committed command buffer below it has
   been reported on (`gfx.rs`, `flights()`).
-- `victory-metal`: what `commit_set` lets go is kept by `Metal::keep_until_done` with the mark and
+- `baremetal-metal`: what `commit_set` lets go is kept by `Metal::keep_until_done` with the mark and
   let go at a later submission once that work is done (`let_go_of_done`). Without residency sets
   nothing changes (objects go at once; encoders retain them).
-- `victory-gpu`: a replaced span buffer waits for `work_done` of the mark taken when it was
+- `baremetal-gpu`: a replaced span buffer waits for `work_done` of the mark taken when it was
   replaced; only a backend that cannot tell keeps the 64-submission count. A line is logged when
   the count alone would have let one go while earlier work was unfinished ("a replaced span buffer
   outlives the 64-submission count").
-- Tests: `victory-metal` `heap_set_tests::a_retired_texture_outlives_the_command_buffers_committed_before`;
-  `victory-gpu` `mirror_tests::a_replaced_span_waits_for_the_work_submitted_before_it` and
+- Tests: `baremetal-metal` `heap_set_tests::a_retired_texture_outlives_the_command_buffers_committed_before`;
+  `baremetal-gpu` `mirror_tests::a_replaced_span_waits_for_the_work_submitted_before_it` and
   `a_span_goes_by_its_mark_or_without_one_by_the_count` (both fail with the old rules). Four
   heap-set lifetime tests now wait for earlier work before expecting the release.
 - Cost: retired objects live about one GPU latency longer (normally one frame); no extra GPU work.
 
 ## Diagnostics added
 
-- `VICTORY_TRACE_GPU_FAILS=names`: the labels and failure reports of `VICTORY_TRACE_GPU_FAILS=1`
+- `BAREMETAL_TRACE_GPU_FAILS=names`: the labels and failure reports of `BAREMETAL_TRACE_GPU_FAILS=1`
   without encoder execution status (`MTLCommandBufferErrorOption::EncoderExecutionStatus`), which
   changes how the GPU runs the work. H1-H3 (all traced) did not hang.
-- `VICTORY_TRACE_GATE=1`: the gates of indirect dispatch and mesh dispatch records keep, in a shared
+- `BAREMETAL_TRACE_GATE=1`: the gates of indirect dispatch and mesh dispatch records keep, in a shared
   buffer, the largest record they let run and the largest they stopped, logged once a second
   (`gate: largest run ...`). Each command buffer also keeps the list of its compute dispatches
   (pipeline, group counts; indirect ones as zeros); a failed one is logged by name
@@ -109,7 +109,7 @@ costs little.
 
 The first failed command buffer of H5 and H6 held only render and blit work with exactly 12 buffer
 fills (`ClearUnorderedAccessView` on buffers, `glue.rs` -> `NativeList::fill`); n88, O4 and O5's
-first failures also owed 12 fills. `VICTORY_TRACE_COMMITS` in H1 shows such a command buffer every
+first failures also owed 12 fills. `BAREMETAL_TRACE_COMMITS` in H1 shows such a command buffer every
 frame, often a lone blit pass of 12 fills. A fill that writes memory with no GPU translation fits
 "MMU interrupt". To check: log each fill's destination (title address, length, pool or span buffer,
 offset in it) in that command buffer at the failure; and whether a title pool can be released
@@ -133,12 +133,12 @@ command buffers queued behind slow frames. Now:
   `mirror_tests::a_released_pool_waits_for_the_work_submitted_before_it`,
   `a_pool_goes_by_its_mark_or_at_once_without_one`.
 
-Diagnostic: with `VICTORY_TRACE_GATE=1` every fill also records what it writes (`NativeHost::
+Diagnostic: with `BAREMETAL_TRACE_GATE=1` every fill also records what it writes (`NativeHost::
 describe_title`: title address and length, pool id and offset or span buffer; then the Metal
 buffer's base, length, pool flag, offset and the value), and a failed command buffer's fills are
 logged: `gate: failed command buffer #n held k fills: ...`.
 
-`VICTORY_TRACE_MEMORY=<seconds>` (10 if not a number): two lines "memory by kind: textures: ..."
+`BAREMETAL_TRACE_MEMORY=<seconds>` (10 if not a number): two lines "memory by kind: textures: ..."
 and "memory by kind: buffers: ..." (`Title::trace_memory`, `NativeHost::buffer_breakdown`):
 texture copies by kind, format and size, with Metal's own size of each; copies over the same
 title range, the same start, or with identical bytes; covered copies; span buffers, wraps,

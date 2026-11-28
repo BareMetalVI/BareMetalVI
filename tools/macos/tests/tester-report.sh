@@ -23,30 +23,30 @@ stub sysctl 'case $2 in machdep.cpu.brand_string) echo "Apple M9 Test" ;; hw.mem
 stub sw_vers 'case $1 in -productName) echo macOS ;; -productVersion) echo 99.1 ;; esac'
 
 # Synthetic log in the shape run-native.sh writes, with the logger's colours (@ESC@).
-log="$root/victory.log"
+log="$root/baremetal.log"
 sed -e "s/@ESC@/$(printf '\033')/g" -e "s|@HOME@|$home|g" -e "s/@HOST@/$host/g" \
   -e "s/@COMPUTER@/$computer/g" -e "s/@LOCAL@/$local_host/g" -e "s/@USER@/$user/g" > "$log" <<'LOG'
 # macOS 99.1, Apple M9 Test, 16 GB, console=series-s
 # commit 0000000
 console        Series S
-@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory::run: image path=@HOME@/Games/title.exe user=@USER@
-@ESC@[2m2026-01-01T00:00:00.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_metal::msc: metal: shader converter 3.0.4 (from VICTORY_MSC_DYLIB)
-@ESC@[2m2026-01-01T00:00:00.100100Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_metal::msc: metal: the shader converter is not /usr/local/lib/libmetalirconverter.dylib; a copy other than Apple's package may convert shaders differently
-@ESC@[2m2026-01-01T00:00:01.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_hle::host: host=@HOST@ name="@COMPUTER@" bonjour=@LOCAL@.local release build
-@ESC@[2m2026-01-01T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::glue: native draws so far frame=64 recorded=1
-@ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::glue: native draws so far frame=128 recorded=1
+@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::run: image path=@HOME@/Games/title.exe user=@USER@
+@ESC@[2m2026-01-01T00:00:00.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_metal::msc: metal: shader converter 3.0.4 (from BAREMETAL_MSC_DYLIB)
+@ESC@[2m2026-01-01T00:00:00.100100Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_metal::msc: metal: the shader converter is not /usr/local/lib/libmetalirconverter.dylib; a copy other than Apple's package may convert shaders differently
+@ESC@[2m2026-01-01T00:00:01.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_hle::host: host=@HOST@ name="@COMPUTER@" bonjour=@LOCAL@.local release build
+@ESC@[2m2026-01-01T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=64 recorded=1
+@ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=128 recorded=1
 LOG
 cp "$log" "$root/original"
 
 export HOME="$home" USER="$user" LOGNAME="$user" PATH="$root/bin:/usr/bin:/bin"
-export VICTORY_MSC_DYLIB="$home/lib/libmetalirconverter.dylib"
+export BAREMETAL_MSC_DYLIB="$home/lib/libmetalirconverter.dylib"
 /bin/bash "$repo/tools/macos/tester-report.sh" "$log" > "$root/output" 2>&1 || fail "exited $?"
 
 cmp -s "$log" "$root/original" || fail "the original log changed"
 gz=$(sed -n 's/^Scrubbed log: //p' "$root/output")
 sha=$(sed -n 's/^sha256: //p' "$root/output")
 [ -f "$gz" ] || fail "no report file: $gz"
-case "$gz" in "$home/victory-reports/"*) ;; *) fail "report not in ~/victory-reports: $gz" ;; esac
+case "$gz" in "$home/baremetal-reports/"*) ;; *) fail "report not in ~/baremetal-reports: $gz" ;; esac
 [ "$(shasum -a 256 "$gz" | awk '{print $1}')" = "$sha" ] || fail "printed sha256 does not match $gz"
 gzip -dc "$gz" > "$root/scrubbed"
 sed '1,/^----- issue body -----$/d' "$root/output" > "$root/body"
@@ -65,8 +65,8 @@ labels=$(sed -n 's/^ *label: *//p' "$repo/.github/ISSUE_TEMPLATE/tester-report.y
 while IFS= read -r label; do
   grep -Fx "### $label" "$root/body" >/dev/null || fail "body lacks section: $label"
 done <<< "$labels"
-for want in 'Apple M9 Test, 16 GB, macOS 99.1' 'Console: series-s' 'Shader converter: 3.0.4 (from VICTORY_MSC_DYLIB) (warned' \
-  'VICTORY_MSC_DYLIB=<home>/lib/libmetalirconverter.dylib' '<pick one: Setup or build failed / ' \
+for want in 'Apple M9 Test, 16 GB, macOS 99.1' 'Console: series-s' 'Shader converter: 3.0.4 (from BAREMETAL_MSC_DYLIB) (warned' \
+  'BAREMETAL_MSC_DYLIB=<home>/lib/libmetalirconverter.dylib' '<pick one: Setup or build failed / ' \
   'last frame reached: 128' "$(basename "$gz") (sha256 $sha)" '0000000 (from the log; the checkout is now at'; do
   grep -F -- "$want" "$root/body" >/dev/null || fail "body lacks: $want"
 done

@@ -170,8 +170,8 @@ Cyclic candidates that enter this lowering report their precise failed proof:
 - Growth, carried-state and non-numeric-state failures have distinct messages;
   the final emitted checks report `a synchronized loop failed its barrier or SSA proof`.
 
-`VICTORY_NO_CONSOLE_FLOW=1` also disables this fallback. The existing off-by-default
-`VICTORY_TRACE_CONSOLE_FLOW` reports `console schedule: translated`/the refusal
+`BAREMETAL_NO_CONSOLE_FLOW=1` also disables this fallback. The existing off-by-default
+`BAREMETAL_TRACE_CONSOLE_FLOW` reports `console schedule: translated`/the refusal
 and the candidate's region and live-instruction counts. No new diagnostic switch
 or guessed console synchronization primitive is introduced.
 
@@ -204,20 +204,20 @@ validator emulation. Tests run in both host-wave arrival orders and cover:
   joins, guarded barriers, escaping SSA values and excessive code growth.
 
 Six GPU fixtures are supplied in
-`crates/victory-shader/tests/fixtures/synchronized_gpu.rs`. Their native root
+`crates/baremetal-shader/tests/fixtures/synchronized_gpu.rs`. Their native root
 constant/address bindings are checked by a shader lowering test. The fixture
 file was also syntax/type-checked with a local stub of its harness; it was **not
 executed on Metal**. The coordinator should append this test-only include to
-`crates/victory-gpu/src/native/split_wave_tests.rs`:
+`crates/baremetal-gpu/src/native/split_wave_tests.rs`:
 
 ```rust
-include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../victory-shader/tests/fixtures/synchronized_gpu.rs"));
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-shader/tests/fixtures/synchronized_gpu.rs"));
 ```
 
 Run on native arm64, not under Rosetta (the GPU tests crash there):
 
 ```bash
-CARGO_TARGET_DIR=target cargo test -j4 --offline --release -p victory-gpu synchronized_multi_wave -- --nocapture
+CARGO_TARGET_DIR=target cargo test -j4 --offline --release -p baremetal-gpu synchronized_multi_wave -- --nocapture
 ```
 
 A `SKIPPED: Metal/MSC unavailable` message is not a pass on GPU values. Run the
@@ -248,19 +248,19 @@ Use the pinned Rust 1.98.1 toolchain. In this clone, offline crates are under
 `CARGO_HOME="$PWD/../xcl-tools/cargo"`. Set `CARGO_TARGET_DIR=target` throughout.
 
 ```bash
-cargo build -j4 --offline --release --target x86_64-apple-darwin -p victory
-cargo test -j4 --offline --release --target x86_64-apple-darwin -p victory-shader
-cargo test -j4 --offline --release --target x86_64-apple-darwin -p victory-shader -- \
+cargo build -j4 --offline --release --target x86_64-apple-darwin -p baremetal
+cargo test -j4 --offline --release --target x86_64-apple-darwin -p baremetal-shader
+cargo test -j4 --offline --release --target x86_64-apple-darwin -p baremetal-shader -- \
   --skip emit::wave32_tests::a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves
 git diff --check
 
-VICTORY_CACHE_DIR=/tmp/native-shader-loop-native-cache \
-  target/x86_64-apple-darwin/release/victory translate --list --jobs 4 \
-  ../victory-test/crosslane-containers
+BAREMETAL_CACHE_DIR=/tmp/native-shader-loop-native-cache \
+  target/x86_64-apple-darwin/release/baremetal translate --list --jobs 4 \
+  ../baremetal-test/crosslane-containers
 
 cargo run -j4 --offline --release --target x86_64-apple-darwin \
-  -p victory-shader --example sweep -- \
-  "$HOME/.cache/victory/cache/native-shaders/containers" -j 4 \
+  -p baremetal-shader --example sweep -- \
+  "$HOME/.cache/baremetal/cache/native-shaders/containers" -j 4 \
   --list /tmp/native-shader-loop-files.txt > /tmp/native-shader-loop-final.tsv
 ```
 
