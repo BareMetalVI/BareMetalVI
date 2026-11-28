@@ -626,6 +626,8 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
         return;
     }
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    // Which frame the dumps are of, and whether `VICTORY_SKIP_DRAWS` dropped its draws.
+    tracing::info!(present = PRESENTS.load(Ordering::Relaxed), skip_draws = skipping().is_some(), secs = now, "targets dumped of this frame");
     with_title(|t| {
         for (n, key) in stats.keys().enumerate() {
             let Some(info) = crate::resource::texture_info(*key as This) else { continue };
@@ -961,6 +963,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     if tracing_targets() {
         trace_present(resource, planes);
     }
+    PRESENTS.fetch_add(1, Ordering::Relaxed);
     pass_present(resource);
     let shown = with_title(|t| {
         let _ = t.ensure_queue(queue as usize);
@@ -1513,6 +1516,22 @@ fn pass_config(v: &str) -> (String, u64, i64) {
     let skip = parts.next().and_then(|s| s.trim().parse().ok()).unwrap_or(100);
     let presents = parts.next().and_then(|s| s.trim().parse().ok()).unwrap_or(4);
     (dir, skip, presents)
+}
+
+#[cfg(test)]
+#[test]
+fn skip_draws_takes_full_hashes_only() {
+    assert_eq!(skip_hashes(" 99EFD78FE89B1349,abc,0f8f96e17fabe141x,0f8f96e17fabe141 "), ["99efd78fe89b1349", "0f8f96e17fabe141"]);
+    assert!(skip_hashes("").is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn root_mapped_finds_where_the_mapping_ends() {
+    assert_eq!(root_mapped(|_| false, 1 << 24), 0);
+    assert_eq!(root_mapped(|_| true, 1 << 24), 1 << 24);
+    let got = root_mapped(|len| len <= 300_000, 1 << 24);
+    assert!((300_000 - 4096..=300_000).contains(&got), "{got}");
 }
 
 #[cfg(test)]
@@ -3302,19 +3321,26 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
         super::state::texcoords(&ps.dxil, victory_shader::FourCC::ISG1)
             & !super::state::texcoords(&base_vs.dxil, victory_shader::FourCC::OSG1)
     });
-    let widened = if extra != 0 {
+    // Halves the pixel shader reads and the vertex shader's guess left out for room: exported
+    // instead of the halves and parameters the pixel shader does not read.
+    let reads = g.ps.as_ref().and_then(|ps| {
+        let halves = super::state::halves(&ps.dxil, victory_shader::FourCC::ISG1);
+        (halves & !super::state::halves(&base_vs.dxil, victory_shader::FourCC::OSG1) != 0)
+            .then(|| (super::state::texcoords(&ps.dxil, victory_shader::FourCC::ISG1), halves))
+    });
+    let widened = if extra != 0 || reads.is_some() {
         let mut copy = [0u8; 32];
         for &(orig, new) in g.ps.as_ref().map_or(&[][..], |ps| &ps.splits[..]) {
             if orig < 32 && new < 32 {
                 copy[new as usize] = orig as u8 + 1;
             }
         }
-        if spent && !g.vs_source.extra_cached(rect, extra, copy) {
+        if spent && !g.vs_source.extra_cached(rect, extra, copy, reads) {
             let s = g.vs_source.clone();
-            put_off(format!("{} {rect} {extra} {copy:?}", s.hash), move || drop(s.translate_extra(rect, extra, copy)));
+            put_off(format!("{} {rect} {extra} {copy:?} {reads:?}", s.hash), move || drop(s.translate_extra(rect, extra, copy, reads)));
             return Pipe::Refused;
         }
-        match g.vs_source.translate_extra(rect, extra, copy) {
+        match g.vs_source.translate_extra(rect, extra, copy, reads) {
             Ok(h) => Some(h),
             Err(e) => {
                 t.refused_translation(&g.name, format!("extra outputs: {e}"));
@@ -3361,12 +3387,118 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
     r
 }
 
+/// Presents so far ([`skipped_draw`]).
+static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_SKIP_DRAWS=<16-digit hash>,...` (diagnostics): whether a draw whose pipeline has
+/// one of those shaders is dropped; with `VICTORY_SKIP_DRAWS_ALTERNATE=1`, only in frames after
+/// an even number of presents, so that one run's consecutive frames show the scene with and
+/// without them.
+fn skipped_draw(pipeline: usize) -> bool {
+    skipping().is_some_and(|hashes| {
+        stage_hashes(pipeline).iter().any(|s| s.split(' ').nth(1).is_some_and(|h| hashes.iter().any(|x| x == h)))
+    })
+}
+
+/// `VICTORY_TRACE_ROOT_MEMORY=<hash>,...` (diagnostics): for the first 400 draws whose pipeline
+/// has one of those shaders, each root view's title address and how much title memory after it
+/// the host's pools map: the bytes in one pool from the address (`mapped`, up to 16 MiB), and the
+/// 64 KiB pages of the 16 MiB from the address's page that no pool maps (`unmapped`, with the first
+/// eight as page offsets). A program that reads title memory through the page table reads 0 there.
+fn trace_root_memory(t: &MetalTitle, l: &MetalList) {
+    static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(names) = root_traced(l.pipeline) else { return };
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    if n >= 400 {
+        return;
+    }
+    const SPAN: u64 = 16 << 20;
+    let memory = t.host.memory();
+    for (slot, address) in l.list.graphics_root_views() {
+        let mapped = root_mapped(|len| memory.resolve(address, len).is_some(), SPAN);
+        let page = address & !0xFFFF;
+        let unmapped: Vec<u64> = (0..SPAN >> 16).map(|k| page + (k << 16)).filter(|&p| memory.resolve(p, 1).is_none()).collect();
+        let first: Vec<String> = unmapped.iter().take(8).map(|p| format!("+{:#x}", p - page)).collect();
+        tracing::info!(draw = n, present = PRESENTS.load(Ordering::Relaxed), shaders = ?names, slot, address = format!("{address:#x}"), mapped, unmapped = unmapped.len(), first = ?first, "root view memory");
+    }
+}
+
+/// The stage names of `pipeline` when it has a shader `VICTORY_TRACE_ROOT_MEMORY` names.
+fn root_traced(pipeline: usize) -> Option<Vec<String>> {
+    let hashes = root_trace_hashes();
+    if hashes.is_empty() {
+        return None;
+    }
+    let names = stage_hashes(pipeline);
+    names.iter().any(|s| s.split(' ').nth(1).is_some_and(|h| hashes.iter().any(|x| x == h))).then_some(names)
+}
+
+fn root_trace_hashes() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| skip_hashes(&std::env::var("VICTORY_TRACE_ROOT_MEMORY").unwrap_or_default()))
+}
+
+/// `VICTORY_TRACE_ROOT_MEMORY` also logs the first 400 draws' arguments of those pipelines
+/// (`draw arguments`): a guessed vertex program that splits `SV_VertexID` itself depends on the
+/// first vertex and instance.
+fn trace_draw_arguments(l: &MetalList, args: [i64; 5]) {
+    static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(names) = root_traced(l.pipeline) else { return };
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    if n < 400 {
+        let [count, instances, first, base, first_instance] = args;
+        tracing::info!(draw = n, shaders = ?names, count, instances, first, base, first_instance, "draw arguments");
+    }
+}
+
+/// The largest length up to `most` (to 4 KiB) for which `covered(len)` holds, `covered` holding
+/// for every length below one it holds for; 0 when it does not hold for 1 byte.
+fn root_mapped(covered: impl Fn(u64) -> bool, most: u64) -> u64 {
+    if !covered(1) {
+        return 0;
+    }
+    if covered(most) {
+        return most;
+    }
+    let (mut lo, mut hi) = (1, most);
+    while hi - lo > 4096 {
+        let mid = lo + (hi - lo) / 2;
+        if covered(mid) { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The hashes `VICTORY_SKIP_DRAWS` names when this frame's draws of them are dropped.
+fn skipping() -> Option<&'static [String]> {
+    static SKIP: OnceLock<(Vec<String>, bool)> = OnceLock::new();
+    let (hashes, alternate) = SKIP.get_or_init(|| {
+        let v = std::env::var("VICTORY_SKIP_DRAWS").unwrap_or_default();
+        (skip_hashes(&v), env_set!("VICTORY_SKIP_DRAWS_ALTERNATE"))
+    });
+    (!hashes.is_empty() && (!alternate || PRESENTS.load(Ordering::Relaxed) % 2 == 0)).then_some(&hashes[..])
+}
+
+/// The 16-digit hex hashes of a comma list, lower case; anything else is left out.
+fn skip_hashes(v: &str) -> Vec<String> {
+    v.split(',')
+        .map(str::trim)
+        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
 fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
     if skipped_pipeline(l.pipeline) {
         dropped("a draw skipped by VICTORY_SKIP_PIPELINES");
         trace_drop(l);
         return None;
     }
+    if skipped_draw(l.pipeline) {
+        dropped("a draw VICTORY_SKIP_DRAWS names");
+        trace_drop(l);
+        return None;
+    }
+    trace_root_memory(t, l);
     if !l.targets_ready {
         dropped("a draw of a pass whose render targets the host cannot make");
         trace_drop(l);
@@ -3448,6 +3580,9 @@ fn heap_draw_sources(t: &mut MetalTitle, l: &MetalList) {
 
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     RECORDED.fetch_add(1, Ordering::Relaxed);
+    if !root_trace_hashes().is_empty() {
+        with_list(this, |_, l| trace_draw_arguments(l, [vertices.into(), instances.into(), first.into(), 0, first_instance.into()]));
+    }
     if tracing_targets() {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -3507,6 +3642,9 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
 
 pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     RECORDED.fetch_add(1, Ordering::Relaxed);
+    if !root_trace_hashes().is_empty() {
+        with_list(this, |_, l| trace_draw_arguments(l, [indices.into(), instances.into(), first.into(), base.into(), first_instance.into()]));
+    }
     with_list(this, |t, l| {
         let made = graphics(t, l, false);
         trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("indexed indices {indices} instances {instances} first {first} base {base}"));

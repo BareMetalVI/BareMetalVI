@@ -1594,18 +1594,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.textures.get(&key).and_then(|t| t.info.desc()).map(|d| d.format)
     }
 
-    /// The realized texture description, also for a shared placed copy.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn texture_desc(&self, key: usize) -> Option<TextureDesc> {
-        let key = self.sharing_object(key).unwrap_or(key);
-        self.copies_of.get(&key).map(|(_, i)| i).or_else(|| self.textures.get(&self.owner_of(key)).map(|t| &t.info)).and_then(TextureInfo::host_desc)
-    }
-
     /// The description the host keeps of title texture `key` (a placed one too, which no resource
     /// object describes).
     #[cfg(target_os = "macos")]
     pub(super) fn info_of(&self, key: usize) -> Option<&TextureInfo> {
         self.textures.get(&key).map(|t| &t.info)
+    }
+
+    /// The realized texture description, also for a shared placed copy.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn texture_desc(&self, key: usize) -> Option<TextureDesc> {
+        let key = self.sharing_object(key).unwrap_or(key);
+        self.copies_of.get(&key).map(|(_, i)| i).or_else(|| self.textures.get(&self.owner_of(key)).map(|t| &t.info)).and_then(TextureInfo::host_desc)
     }
 
     /// The host texture of title texture `key`.
@@ -1650,6 +1650,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 format,
                 mips: if base { (0, usize::MAX) } else { (mip, 1) },
                 slices: if base { (0, usize::MAX) } else { (slice, 1) },
+                swizzle: ViewDesc::IDENTITY,
             };
             if let Some((_, texture)) = t.target_views.iter().find(|(cached, _)| *cached == view) {
                 return Some((texture.clone(), format));

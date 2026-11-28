@@ -646,7 +646,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     texture
                 } else {
                     let own = info_format(resource)?;
-                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own, mips: (mip, 1), slices: (0, usize::MAX) }).ok()?)
+                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY }).ok()?)
                 };
                 Some((ClearTarget::Texture(target), format!("texture of format {format} level {mip}"), size))
             }
@@ -2390,6 +2390,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 slices,
                 format,
                 min_lod,
+                swizzle,
             } => {
                 let Some(Res::Texture(tex)) = resources.get(&resource) else {
                     if self.is_covered(resource) {
@@ -2408,6 +2409,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         self.backend.clear_entry(&heap.heap, index);
                         heap.shows(index, None);
                     }
+                    // A view of no resource (D3D12's null descriptor): reads 0 and sizes 0, as the
+                    // zeroed entry does, not as the view shown there before.
+                    if resource == 0 {
+                        self.backend.clear_entry(&heap.heap, index);
+                        heap.shows(index, None);
+                        heap.typed_pending.borrow_mut().set(index, false, false);
+                        heap.pending_mirror.borrow_mut().remove(&index);
+                        heap.mirrored.borrow_mut().insert(index, stamp);
+                        return Ok(true);
+                    }
                     return Ok(false);
                 };
                 // A depth texture: an unordered access view shows a plane of its writable twin
@@ -2422,10 +2433,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) {
                     self.unordered.borrow_mut().insert(resource);
                 }
+                // A view with a component mapping but no mip range is the whole texture, mapped.
+                let mips = mips.or((swizzle != ViewDesc::IDENTITY).then_some((0, u32::MAX)));
                 match (mips, format) {
                     _ if plane.is_some() => {
                         let (texture, format) = plane.as_ref().expect("a plane");
-                        let v = self.backend.create_texture_view(texture, &ViewDesc { format: *format, mips: (0, 1), slices: (0, 1) })?;
+                        let v = self.backend.create_texture_view(texture, &ViewDesc { format: *format, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY })?;
                         self.backend.write_texture(&heap.heap, index, &v, 0.0);
                     }
                     (Some((first, count)), Some(format)) if count > 0 => {
@@ -2439,6 +2452,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 slices: slices.map_or((0, usize::MAX), |(first, count)| {
                                     (first as usize, count as usize)
                                 }),
+                                swizzle,
                             },
                         )?;
                         self.backend.write_texture(&heap.heap, index, &v, min_lod);
@@ -3415,7 +3429,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             None => format!("{r:#x}:buf"),
         };
         // A shader-resource view's minimum LOD clamp (in the resource's mips), and its component
-        // mapping when not the default (the host does not apply one).
+        // mapping when not the default.
         let clamp = |v: &[u32; 10]| {
             let map = if v[2] == 0x1688 { String::new() } else { format!(":map{:#x}", v[2]) };
             match super::descriptors::min_lod(v, 0) {

@@ -604,6 +604,8 @@ The G-buffer passes' pixel programs interpolate attributes with `v_interp_p1ll_f
 
 `HALF` and `TEXCOORD` elements have different names but overlapping indices: `HALF<2n>` is param n's low half, not `TEXCOORD<2n>`. An extra `TEXCOORD` is added beside a `HALF` of its index (`emit::mod`, by name). Its values are copied from the original parameter (`Options::copy_params`), and that copy took `HALF` elements of the original index as sources too: it then wrote the original's `HALF` over the `HALF` of the new index, so the pixel shader read another parameter's half whenever that export came last. The copy now takes `TEXCOORD`s only (`Lower`'s copies; `heap_tests::an_extra_parameter_beside_a_half_of_its_index_links_with_its_own_values` checks the values on Metal).
 
+A mesh program's halves are limited by room (16 elements for 128 vertices), so the guess drops the halves of the parameters it ranks last, and a pixel program that reads those was refused by the converter ("Fragment input(s) `user(half16),user(half17)` mismatching mesh shader output type(s) or not written by mesh shader": vertex 4d6904cfd6333fb1 with pixel 70f71c139ea48ac3, 7cc6a519d48ea775 with 2846720137c74a95, 421d204321c4c4c1 with ec7a82737e469daa). The guessed pipeline knows both stages: when its pixel shader reads a `HALF` the vertex or mesh shader lacks, that shader is translated again exporting the `HALF`s its pixel shader reads and no others, and only the `TEXCOORD`s it reads (or that `Options::copy_params` copies) (`Options::pixel_reads`, `glue::guess`). The new `HALF` rows start past every row the program had, since an export finds its parameter's element by row. Test: `mesh_tests::halves_left_out_for_room_are_exported_for_the_pixel_program_that_reads_them`.
+
 ## Bring-up diagnostics (native path)
 
 Off by default, environment variables of the host process. The native host's switches that draws and submissions check are read once, at their first check (`env_set!`, and `VICTORY_TRACE_CONTENT`'s options), so setting one after the process started has no effect:
@@ -637,6 +639,8 @@ Off by default, environment variables of the host process. The native host's swi
 - `VICTORY_TRACE_RECORD_WRITERS=1`: for indirect mesh draws that leave no pixels. At each present with indirect mesh executions it logs `mesh records` (the frame's records, and how many had a group count of 0 in title memory as the execution was recorded; a culling pass that ran fills them on the GPU later, one that was dropped never does), `mesh record buffer holder` for each compute program, `ran` or `dropped`, whose descriptor tables hold a record buffer for unordered access (with the records in those buffers and the textures it reads), and `texture read by a mesh record buffer holder` with the compute programs that hold that texture for unordered access. Tables are read 64 entries deep whatever their length, so a holder is a candidate writer, not a proven one; the texture keys are those of the `VICTORY_TRACE_TARGETS` frame line. With compute shader hashes for a value (`VICTORY_TRACE_RECORD_WRITERS=<hash>[,<hash>...]`) the records watched are those of these shaders' indirect dispatches instead of the mesh records: the holders are then the candidate writers of their group counts.
 - `VICTORY_SKIP_PIPELINES=<hash>[,<hash>...]`: drops every draw and dispatch of a pipeline with a shader of one of the listed 16-digit hashes (the hashes shader logs and traces name), on macOS as on the D3D12 path, to find which work puts a fault in the picture by taking it away. Each dropped one is counted in "native draws so far" ("a draw skipped by ...", "a dispatch skipped by ..."), and the pass trace notes it as skipped. Hashes of another length are warned about and left out. Off unless set; read once.
 - `VICTORY_TRACE_PASSES=<dir>,<skip>,<presents>`: on macOS, an ordered trace of a few world frames, to find the first pass that writes nothing (`dive-lighting` research). It lets `<skip>` world presents go by (a present after 500 or more recorded draws; default 100), then for the next `<presents>` presents (default 4) writes to stderr, in the order each submission queues the work: `PASS exec=<submission> q=<queue> li=<list> ci=<command> kind=<draw|mesh|dispatch[..]|clear-rtv|copy-region|...> out=<"ran" or the drop reason> sh=[shaders] tg=[targets] rd=[shader-resource views] wr=[unordered-access views] none=<empty table entries> topo=<topology>` for every draw, dispatch, clear and copy recorded in the window; `PASSFAIL exec= li= ci= err=` for each of those the submission could not prepare (dropped then, e.g. "not in a mapped pool"); `PASSSUB exec= li= ci= changed=[entries]` when a noted draw's or dispatch's table entries read differently at submission than when it was recorded (the title rewrote them in between; D3D12 reads them at execution); `PASSUPLOAD` for each upload of title memory over a render-target or unordered-access texture; and, at the window's last present, `PASSTEX key= fmt= WxH at= nonzero=` (plus range, mean and non-finite counts for DXGI 2, 10, 24, 26) for every texture the window named, with a `.ppm` of each in `<dir>` (only formats the dump decodes; arrays skipped). A texture is written `<key>:f<DXGI format>:<W>x<H>@<title address>`, a shader-resource view of a buffer the host knows `<key>:buf`, of a null resource `null:f<format>:dim<view dimension>` (from its view description; it reads as zeros), and of anything else without a host texture `<key>:untracked`; a shader-resource view of a texture with a minimum LOD clamp is followed by `:clamp<n>` (in the resource's mips), and one with a component mapping other than the default (`0x1688`) by `:map<hex>` (the native host does not apply mappings); a texture `PASSTEX` decodes no image of (block-compressed formats, placed textures too, which the listing now names), when it is a single 2D texture, gets `mips_nonzero=[..]` (the share of non-zero blocks in each mip of the host texture) and `title_mips_nonzero=[..]` (the same in title memory, mips before the tail); a view of placed memory that is a buffer `placed:buf`, and of any other dimension that is not a texture `placed-dim<dimension>`; tables are read to the entries the shader's binding names (24 for a dropped draw or a dispatch, and never past the heap). Set `VICTORY_TRACE_PASSES_DUMP_EACH=1` to dump at every present of the window. The listing also writes a constant-buffer view as `cbv:<address>+<size>:<dwords>` and a placed buffer view as `placed:buf:<address>+<size>:desc[<first ten description words>]:<dwords>` (the first 512 bytes, in hex), and `<slot>.past-heap=<n>@<index>/<heap size>` when a table names entries past its heap; `PASSTEX` reads a 3D texture whole and adds `depth=`, `slices_nonzero=` and `distinct_texels=`, and for a DXGI 2 texture of 16 texels or fewer, `values=[...]`. Constant buffers and buffer contents are game data too. Off unless set: the switch is read once, at the first present; outside the window every hook is one relaxed load of a flag and nothing is formatted or kept, and the commands are prepared once either way (a failure is reported from the submission's own preparation). Images hold game content: keep `<dir>` outside the repository. `<dir>` is made if it does not exist (as for `VICTORY_DUMP_TARGETS` and `VICTORY_DUMP_TITLE`); before that, a missing folder silently wrote no images (#532), and now the first image that cannot be written is logged as a warning. Runs that end with exit code 134 a minute or two after the window were seen with and without the trace on the same build (the dive's runs and the untraced c2comb run), so that abort is not the trace's.
+- `VICTORY_TRACE_ROOT_MEMORY=<hash>,...`: on macOS, for the first 400 draws whose pipeline has one of those shaders, a `root view memory` line per graphics root view: its title address, `mapped` (the bytes from that address one pool maps, up to 16 MiB) and `unmapped` (how many 64 KiB pages of the 16 MiB from its page no pool maps, the first eight as offsets). A program that reads title memory through the page table (a root view of a guessed pipeline) reads 0 on an unmapped page. For the forward pass's mesh program `99efd78f`, whose vertex positions come from its root view: a vertex read as 0 lands on the mesh's offset point, and its triangles fan out from there. It also logs the first 400 draws' arguments of those pipelines (`draw arguments`: count, instances, first, base vertex, first instance). The forward pass's vertex program `d95786a1` splits `SV_VertexID` into a corner and an instance itself, so it depends on the first vertex the host adds.
+- `VICTORY_SKIP_DRAWS=<hash>,...`: on macOS, drops every draw whose pipeline has one of those shaders (16-digit hashes as the traces print them), to see what a group of draws puts on screen; with `VICTORY_SKIP_DRAWS_ALTERNATE=1` only in the frames recorded after an even number of presents, so one run's consecutive dumps show the scene with and without them. Dropped draws count as dropped work ("a draw VICTORY_SKIP_DRAWS names"). `VICTORY_DUMP_TARGETS` logs `targets dumped of this frame` with the present count and `skip_draws` (whether the dumped frame dropped them).
 - `VICTORY_TRACE_DISPATCH_FLAGS=1`: logs the first `DispatchX` with each flags value (`DispatchX: the first dispatch with these flags`, with its counts and the bits the host does not know: it knows 0x20 and 0x8000, see "`DispatchX` with thread counts"), and the first `ExecuteIndirect` of a type-105 dispatch, whose counts run as group counts; and the first three indirect dispatches of each pipeline (`an indirect dispatch`: its shader, the record's title address and the three words title memory holds there as the call is recorded, which is before the GPU writes them).
 - `VICTORY_TRACE_IMPORTS=1`: the same for every import bound to a host function (name and DLL), whatever the result. Slow (millions of lines in a title's startup).
 - `VICTORY_KEYS=<seconds>:<key>,...`: on macOS, scripted input next to the live keyboard (below; the two are OR-ed): each key is held for 0.2 s that long after `GameInputCreate`, and drives the stand-in pad (`Enter` is A, `Esc` is B, `Tab` is Menu; letters, digits, `Tab`, `Back` and the arrows as in the README). **Live keys (windowed run):** `window.rs` takes key-down and key-up events (macOS key codes, not characters; Cmd shortcuts are left to AppKit) and calls `gameinput::set_live_key` with the Windows virtual key; the macOS `Source::keys` returns them with the scripted ones, so the stand-in pad (`FALLBACK_BUTTONS`, shared with Windows) sees both. Held while down, released on key-up or when the window loses key status. Enter or Space is A, Esc or Backspace B, X, Y, arrows the D-pad, W/A/S/D the left stick (I/J/K/L the right, F/H the stick clicks), Tab Menu, V View, Q/E the shoulders, Z/C the triggers. **Controllers (windowed run):** while the window has key status, each loop turn `window.rs` reads one `GCController`: `GCController.current` (the one used last) when it has an `extendedGamepad`, otherwise the first connected one that has. The Xbox layout comes from the extended gamepad's elements, so a DualShock 4 (`GCDualShockGamepad`) and a DualSense (`GCDualSenseGamepad`) are read like an Xbox pad: Cross/Circle/Square/Triangle are A/B/X/Y, Options (`buttonMenu`) is Menu, Share (`buttonOptions`) is View. Those two profiles also have `touchpadButton` (found with `respondsToSelector:`), and its click is View too: our choice, as PlayStation titles use the touchpad for back and map. The PS button (`buttonHome`) is not mapped: GameInput has no Guide bit for titles, and macOS keeps it for its own overlay. `gameinput::set_live_pad` OR-s the result with the keyboard's stand-in pad. Each change of controller is logged once at info level (`controller: drives the pad`, with `vendor`, `category` such as `DualShock 4`, and `touchpad`). The window tests read a software gamepad (`+[GCController controllerWithExtendedGamepad]`, whose elements take `setValue:`), so the read path is checked without hardware. A headless run needs it to get past the title's engagement screen (below); `VICTORY_KEYS=$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)` presses Enter every 2 s.
@@ -729,6 +733,37 @@ translate (compute `28a2afab9c479d55`, `825365a94651e7ea`, `9171e6576a99ef14`,
 now numbers: copies of an EXEC mask in `0ef1184e45342d20`, of a constant-buffer dword in two
 vertex programs), and 137 compute programs move on to "a descriptor read only as data". Tests: `gfx_refusal_tests::a_join_of_swapped_copies_of_one_value_is_that_value`,
 `a_join_of_copies_of_two_values_stays_refused`.
+
+Three more forms of a per-lane join, ported from VIctory-macOS 6f8fe556 (the ray-traced shadow
+traces' BVH walks, `CS_RTShadowTrace32*`):
+- An edge that brings a join of masks (a loop's back edge carrying what an inner region left in
+  the register: that region's compare for the lanes that ran it, the header's mask for the
+  others), or a mask spilled to VGPR lanes and read back, is that join (`Lower::restored_mask`).
+- An edge whose lanes are in none of the masks the other edges bring, those masks being joins of
+  masks a region made, reads 0 (`no_mask_lane_through_joins`): `no_mask_lane_on_edge` through
+  joins, with the same reasoning (the compiler merges no value for those lanes, so where the
+  whole wave skips the region the data there is a reused register).
+- In compute, wave32, data written along the edge only (a region the other lanes skip reused
+  the register for a constant-buffer or descriptor-table dword) is no mask for that edge's lanes:
+  with the console's lanes, the lane's bit of the number, as at a uniform join, else 0. Only data
+  made from no mask counts (`made_without_masks`: loads, inputs, and scalar work on them); data
+  from before the region (it dominates the join, `dominates_join`) stays refused, and so does a
+  mask XORed with data (`split_wave_tests::a_mask_swapped_into_a_pair_by_64_bit_xors_in_a_32_lane_wave_is_that_mask_at_a_join`).
+Guesses: in the second form, where the whole wave skips the region, the data the skipping lanes
+bring is never read as a mask; in the third, the mask was dead where the compiler reused its
+register, so what the other edges' lanes read from it (their mask here; on the console, where the
+region's write is the whole wave's, the data's bits) changes no result. Neither was checked on the
+GPU against the console.
+On the r81 corpus (19,127 containers, Series S, the native host's options), 22 more compute
+programs translate (19,011 to 19,033): 19 by the first form (`0a5ecfee6b79e13b`,
+`17af15c4015cb4b6`, `a53a7977fe762268`, ...) and 3 of the 7 traces, which need all three
+(`534b3645dd344ab2`, `d50c03da6d935d87`, `ffd9788ba9fec033`); none regress and no output
+changes. Two other traces now stop at a later join. Tests (`emit::lower::tests`):
+`a_loops_mask_its_back_edge_brings_as_a_join_of_masks_lowers`,
+`a_join_of_masks_a_region_made_is_no_mask_for_the_lanes_that_skipped_it`,
+`a_mask_register_reused_for_data_a_region_loads_is_no_mask_for_its_lanes` (each fails without its
+arm), and `a_mask_joined_with_a_reused_registers_data_lowers` (data from before the region stays
+refused).
 
 The resource tracer follows a descriptor spilled to VGPR lanes the same way (`Tracer::restored`,
 `spilled`). When the VGPR is a phi, its edges agree when the values they spilled have one origin
@@ -909,7 +944,7 @@ Without ground truth for the 0x1c8 register image, `VICTORY_GUESS_GRAPHICS=1` bu
 
 * **Pixel primitive mask.** Scalar masks, shifts and unsigned bit-field extraction (`s_bfe_u32`) may feed M0 for interpolation. When the resulting value and SCC have no other use, the inferred primitive-mask SGPR anchors the existing POPS collision-id mapping in the next SGPR. A hand-assembled regression covers extraction and rejects exports of either the original or extracted mask, as well as observable SCC. This extends the guessed-path heuristic; it has not been verified against the seven remaining title shaders in issue #4.
 * **Sample and gather variants.** Each `image_sample*` and `image_gather4*` suffix adds address VGPRs in the order of the RDNA2 ISA (section 8.2.5, "VGPR Usage"; LLVM's `AMDGPUSampleVariant` agrees): offset, bias, z-compare, derivatives, then the coordinates and the level or clamp. With `a16` the coordinates, level and clamp are f16 pairs and the derivatives stay 32-bit, one VGPR each: only the `_g16` opcodes (not translated) pack derivatives, each direction from a new VGPR. LLVM sizes the address so from gfx1010 to gfx1030; before #320 the derivatives were read as f16 pairs, and 1D and 3D gradient samples with `a16` were refused. The offset word holds three 6-bit signed offsets (x in bits 0-5, y 8-13, z 16-21). So `_o` is accepted on every sample the translator takes (`sampleLevel`, `sampleBias`, `sampleCmp`, `sampleCmpLevelZero`, `sampleGrad`): the offsets must be constant and within DXIL's -8..7, and a cube sample with offsets is refused. `image_gather4_c_lz` and `_c_lz_o` become `textureGatherCmp` (DXIL op 74). Guess: a comparison gather compares the channel its dmask picks, as a plain gather gathers it; DXIL compares red only, so any other channel is refused. Still refused: comparisons at an explicit level or with bias or gradients (`image_sample_c_l`, `_c_b`, `_c_d`: DXIL 1.7 and 1.8 operations), and comparison gathers at a computed level (`image_gather4_c`, `_c_l`, `_c_b`).
-* **Computed pixel and vertex buffers.** In a guessed pixel or vertex shader, scalar and vector dword loads through linear descriptors with a known control word use the pool page table at the computed address. The descriptor supplies the stride, record count and bounds mode. The Metal host binds that table for both render stages, as for compute: each stage's root arguments get the table's address (`memory_args` in `native/host.rs`), and the heap and the pool buffers are made resident for the vertex and fragment stages (`bind_root_render` in `victory-metal`'s `gfx.rs`). Vertex shaders were refused ("a buffer descriptor built around a computed address") until the tester log in #123 showed four guessed ones; `addr_tests::guessed_vertex_buffer_reads_the_pool` draws with positions read this way. The translator requires proof that the descriptor's swizzle flags are clear. Vector byte/halfword loads (`buffer_load_ubyte`, `sbyte`, `ushort`, `sshort`) also use this path, with zero/sign extension and bounds checked at the element width. Each byte is resolved separately, so halfwords can cross dword/page boundaries and carry into the address high word. Bounds mode 0 checks each component's starting offset against the stride; mode 3 checks its end. Bounds mode 2 skips range checks but still treats a zero record count as out of bounds. Alignment is a guess: these subword reads assume `SH_MEM_CONFIG.alignment_mode = UNALIGNED`; the register is not yet decoded, so DWORD/strict modes are not emulated. See the [AMD RDNA2 ISA](https://docs.amd.com/v/u/en-US/rdna2-shader-instruction-set-architecture), sections 8.1.5 and 8.1.7 and the MUBUF opcode table. Hand-assembled translation tests and Windows GPU/WARP value tests cover this extension; it is not evidence that any of issue #4's seven title shaders now works. Any four SGPR dwords the translator cannot trace (last dword constant) are classed this way, so an image instruction can meet one too: as its sampler it is refused with "a sampler built from computed words" (all 17 such shaders of a story-load run, 27 November, built a constant sampler with `s_bfm_b64` and a 64-bit literal move; the descriptor tracer now folds `s_bfm_b64` of inline constants as it did `s_bfm_b32`, so those samplers are immediate ones), as a 128-bit image descriptor with "a computed buffer descriptor used as a view". Buffer accesses never give the second message. A refusal of an instruction without side effects is reported at the first instruction that needs its result, not at the image instruction.
+* **Computed pixel and vertex buffers.** In a guessed pixel or vertex shader, scalar and vector dword loads through linear descriptors with a known control word use the pool page table at the computed address. The descriptor supplies the stride, record count and bounds mode. The Metal host binds that table for both render stages, as for compute: each stage's root arguments get the table's address (`memory_args` in `native/host.rs`), and the heap and the pool buffers are made resident for the vertex and fragment stages (`bind_root_render` in `victory-metal`'s `gfx.rs`). Vertex shaders were refused ("a buffer descriptor built around a computed address") until the tester log in #123 showed four guessed ones; `addr_tests::guessed_vertex_buffer_reads_the_pool` draws with positions read this way. A pipeline the title describes (console state, not guessed) gets the table the same way: it was refused ("reads title memory through the page table in a graphics pipeline", one or two draws a world frame, shader 8157a974) only because the check allowed the table for guessed pipelines alone; `addr_tests::a_fragment_buffer_reads_the_pool_and_checks_record_bounds_in_guessed_and_described_pipelines` draws through both. The translator requires proof that the descriptor's swizzle flags are clear. Vector byte/halfword loads (`buffer_load_ubyte`, `sbyte`, `ushort`, `sshort`) also use this path, with zero/sign extension and bounds checked at the element width. Each byte is resolved separately, so halfwords can cross dword/page boundaries and carry into the address high word. Bounds mode 0 checks each component's starting offset against the stride; mode 3 checks its end. Bounds mode 2 skips range checks but still treats a zero record count as out of bounds. Alignment is a guess: these subword reads assume `SH_MEM_CONFIG.alignment_mode = UNALIGNED`; the register is not yet decoded, so DWORD/strict modes are not emulated. See the [AMD RDNA2 ISA](https://docs.amd.com/v/u/en-US/rdna2-shader-instruction-set-architecture), sections 8.1.5 and 8.1.7 and the MUBUF opcode table. Hand-assembled translation tests and Windows GPU/WARP value tests cover this extension; it is not evidence that any of issue #4's seven title shaders now works. Any four SGPR dwords the translator cannot trace (last dword constant) are classed this way, so an image instruction can meet one too: as its sampler it is refused with "a sampler built from computed words" (all 17 such shaders of a story-load run, 27 November, built a constant sampler with `s_bfm_b64` and a 64-bit literal move; the descriptor tracer now folds `s_bfm_b64` of inline constants as it did `s_bfm_b32`, so those samplers are immediate ones), as a 128-bit image descriptor with "a computed buffer descriptor used as a view". Buffer accesses never give the second message. A refusal of an instruction without side effects is reported at the first instruction that needs its result, not at the image instruction.
 * **Buffer loads through a descriptor around the code's constant table.** The console compiler builds a raw buffer descriptor around the table it appends to the code (`s_getpc_b64`, `s_add_u32` of the table's offset, a byte count in dword 2, control word `0x31016fac`) and reads it per lane with `buffer_load_dword ... offen` (the spline tables of an ACES output transform: the world's 64^3 display LUT, compute `1b1365c6711630be`). The translator read such tables through scalar and global loads but refused this vector buffer load. A load has no side effect, so the refusal was not reported: its result became a missing value and the program ran on without the table, writing one value (0.2278) to all 262,144 texels of the LUT; the tone-map then turned the whole world into a flat grey. `code_buffer_load` in `lower.rs` now reads the table's dwords, and 0 for a dword whose end passes the byte count (RDNA2 ISA table 35, mode 3; SOFFSET does not move the bound). Shortcut: every bounds mode is taken as mode 3, and an indexed (`idxen`) load is still refused. `addr_tests::a_buffer_load_through_a_descriptor_around_the_code_table_reads_it_on_the_gpu` covers it.
 * **Thread-group info SGPR.** The compute system SGPR `COMPUTE_PGM_RSRC2` bit 10 enables (`TG_SIZE`) is synthesised: bits 0-5 the group's console wave count, bits 6-11 the console wave's index in the group (from the console-lane flat id when lanes are relabelled), the rest 0. Guess: the bit layout is RADV's reading of the register (`ac_unpack_param(tg_size, 6, 6)` for the wave index); the title's shaders only mask bits 6-11 and add `v_mbcnt` to get the thread's index. Before, these were refused as "the thread-group info SGPR" (5 unique shaders in a story-load run, 27 November). Tested on the GPU: `split_wave_tests::the_thread_group_info_sgpr_numbers_the_console_waves`.
 * **Computed compute buffers.** A compute shader's buffer descriptor built around an address it computes (loaded from memory or passed in root constants) is treated like the pixel case above (same limits: loads only, linear, no swizzle) when the host uses title memory (`zero_copy_memory`). Before, such a load was refused ("a buffer descriptor built around a computed address"). Guess: compute shaders get the same subword alignment assumption (UNALIGNED). `addr_tests::a_compute_buffer_descriptor_around_a_computed_address_loads_title_memory` (`victory-gpu`) runs it on Metal through the host's own translation of an FSPX container. A raw descriptor (bounds mode 3) over a root-constant address above 4 GiB, plus 16, is loaded per lane by byte offset: each lane reads its dword of title memory, and past the byte count 0. The translation is also tested in `gfx_refusal_tests.rs`. A descriptor whose control word leaves bounds mode 0 with stride 0 reads 0 in every lane, as the ISA's mode 0 checks each offset against the stride. Stores, atomics and typed access through such a descriptor stay refused. Root constants in FSPX compute metadata (root type 0) are accepted as in graphics; a trailing block fills the user SGPRs up to the count `COMPUTE_PGM_RSRC2` declares (guess, see `native::constants_to_the_end`: the words after the first were read as "a hardware SGPR input", 19 unique shaders in a story-load run of 27 November, all past it now).
@@ -1464,6 +1499,39 @@ copies per new byte in the last 12 s, until macOS ran out of memory (#301). Two 
 * Tests (`texture_tests`): `an_identical_texture_over_the_same_memory_shares_its_copy`,
   `a_texture_sharing_a_released_copy_takes_it_over`,
   `a_placed_copy_another_placement_covers_is_given_up_once_unused`.
+
+#### A view's component mapping
+
+A shader-resource view's `Shader4ComponentMapping` (description word 2: three bits per output
+component, 0-3 a source component, 4 zero, 5 one, then bit 12, set on every valid mapping) was
+ignored: every view read its components unchanged. `descriptors::swizzle` now decodes it, for
+object and placed views (a word without bit 12, as in a zeroed record, is the identity), and the
+host makes a Metal texture view with that swizzle (`ViewDesc::swizzle`; a view that names no mip
+range is made over the whole texture). shortcut: views of depth textures stay unswizzled (which
+plane a mapping names there is not modelled); a title mapping one would read the depth as is.
+Tests: `a_texture_views_component_mapping_is_its_swizzle` (`descriptors.rs`) and
+`a_view_samples_through_its_component_mapping` (`victory-metal/tests/resources.rs`). The pass trace
+writes a non-default mapping after the view (`:map<hex>`). Whether the title uses any is not
+known yet (no run has had the trace field).
+
+#### BCPack index order in BC1 three-colour and BC4 six-value blocks
+
+The BCPack decoder (`victory-formats/src/bcpack.rs`) turns each block's indices, stored in order
+along the endpoint line, into BC codes with one table per format (`BC1_CODE`, `BC4_CODE`),
+whatever the block's mode. Guess: that the encoder used the same order in BC1's three-colour mode
+(colour0 <= colour1: codes c0, c1, midpoint, transparent) and BC4's six-value mode (e0 <= e1:
+codes e0, e1, four steps, 0, 255). Either order is lossless, so nothing in the format's tables
+settles it (the dictionaries' blocks do not discriminate even in the plain modes), and there are
+no reference decodes on this machine (`reference_chunks` wants a console's output beside each
+packed chunk). A wrong order would swap transparent and colour1 texels in BC1 cut-outs, and 0,
+255 and e1 in BC4-family alpha. `VICTORY_DUMP_BCPACK=<dir>` (off by default) writes the first 400
+BC1, BC3, BC4 and BC5 chunks a run unpacks, packed (`<n>.bc<k>`) and as decoded (`<n>.out`):
+game data, outside the repository. A check outside the repository compares in-block smoothness
+of those modes' blocks under each order, calibrated on the plain modes.
+Result (tex2 run, 400 chunks): the plain modes calibrate it (BC1 four-colour: the decoder's order
+smoother in 563,156 blocks, the mode-aware one in 159,977; BC4-family eight-value: 514,950 to
+321,607), and the special modes back the decoder's single order (BC1 three-colour: 13,020 to 93
+of 68,039 blocks; six-value: 11,476 to 14 of 23,572; the rest tie). The order stays as it is.
 
 #### A view's minimum LOD clamp
 
@@ -2771,9 +2839,90 @@ passes the stale value on as scalar arithmetic does, and a result the path fixes
 holds nothing of it. Corpus: 651 programs gained (493 pixel, 158 vertex), 0 lost, 0 changed; of
 the world run's 14,508 pixel draws dropped for these two reasons, 12,156 were of pipelines whose
 every stage now translates. Tests (`victory-gpu`, Metal): `stale_tests`. Still refused, rightly
-for now: texture size queries in a waterfall loop that test dword 1 against 0 for a null view
-(the view-address table holds dword 1 as width bits only, so a texture of width 4k + 1 would
-read as null); buffer dwords 2-3 and image dwords 5-7, which no host table holds.
+for now (null tests of dword 1 were fixed later, "Null tests of image dword 1"): buffer dwords 2-3 and image dwords 5-7, which no host table holds.
+
+**Null tests of image dword 1.** Before it sizes an image from its descriptor the console
+compiler tests dword 1 against 0 (`s_cmp_eq_i32 d1, 0; s_cselect_b32 size, 0, size`): a null
+descriptor is all zeros, and a view's dword 1 is never 0, since its format field (bits 20-28) is
+nonzero for every image format (RDNA2 `IMG_FORMAT` 0 is invalid). The rebuilt dword 1 of
+`Lower::descriptor_data` held only the width bits (30-31, width - 1), so a view of width 4k + 1
+read as null and was sized 0, and a null view (host size 0) read as one of width 65,536. When the
+code tests the dword against 0 and otherwise reads only its width bits (`s_bfe_u32` or
+`s_lshr_b32` from bit 30) or passes it to an image instruction as the descriptor, and no join
+takes it (`Lower::width_bits_or_null_test`), dword 1 is now 0 for a view of size 0 and has
+format bit 20 set otherwise: exact for such code, which sees no other bit. Anything else that
+reads it keeps the old dword. The view-address table path (`view_addresses`, a whole image
+loaded only to read its size fields) does the same from the table's four dwords: dword 1 is 0
+when the entry's dword 3 is 0 and has bit 20 set otherwise. The host writes dword 3 of every
+texture entry with the identity swizzle (`descriptor::image_words`, 0xFAC), and a null, never
+written or buffer entry as 0. Test (`victory-gpu`, Metal):
+`heap_tests::a_null_test_of_view_addresses_tells_a_view_from_an_empty_entry` (a 5x8 placed view
+read as null before; corpus: 0 outputs changed, no program reaches it today). Test (`victory-gpu`,
+Metal): `heap_tests::an_image_whose_width_bits_in_dword_1_are_0_is_no_null_descriptor` (a 5x8 image
+read as null before). Corpus (tmi-agent, 21,600): 0 newly translated, 0 regressed, 2,739 outputs
+changed (94 compute, 589 pixel, 2,056 vertex), each a program whose rebuilt dword 1 is tested
+against 0.
+
+**A size-only waterfall loop over a shifted heap index.** Many world compute programs (light and
+volume passes) size a 1D image in one waterfall loop and read it in a second: each loop reads the
+first lane's heap index (`v_readfirstlane_b32`), shifts it left by 5 to the byte offset of whole
+descriptors (`s_lshl_b32 s, s, 5`) and loads the descriptor at that offset, the sizing loop only
+its first four dwords. A load read only as data takes its view kind from another load of the
+same descriptor; the two were the same only when the offset was the first-lane read itself, so
+the sizing load fell to the view-address table, which holds no dword 2 or 3 for a four-dword
+load, and the program was refused ("a descriptor read only as data", 705 compute programs). Two
+offsets are now the same also when each is the first-lane read of one VGPR value shifted left by
+one constant: every lane of both loops then names the same heap entry. Test:
+`lower::tests::a_waterfall_loop_that_sizes_by_a_shifted_index_takes_the_kind_of_the_sampled_one`.
+Corpus against the null-test commit: 358 newly translated (355 compute, 3 pixel), 0 regressed, 6
+compute outputs changed (sizes now from the view itself, not the view-address table), 350 refused
+for another reason (153 "a lane-mask join of an untracked mask: data, at a join of several
+edges", 93 "a lane mask holding lanes elsewhere read as data: a program input", 74 "an image's
+dwords N to N", 28 "a value the translation could not make", 2 others). Of the windowed world
+run's 677 dropped compute dispatches a frame (20261127-235056), the 85 programs now translated
+made 181.
+
+**What the host reports as a null image's size.** A texture entry of a resource heap that no
+view was written to is the zeroed entry the backend made the heap with (`create_heap`), as is
+one whose texture was released or evicted (`clear_entry`); a size query of it reads 0 by 0 on
+Metal, which is what the null test above takes for a null view. A view of no resource
+(`create_srv` with a null resource, D3D12's null descriptor) used to leave the entry as it was,
+so a size query read the size of the texture shown there before; `NativeHost::mirror` now clears
+the entry for it. Test (Metal): `heap_tests::a_texture_entry_never_written_or_null_has_size_0`
+(0 by 0 never written, 5 by 8 for a view, 0 by 0 again after a null view; the last refused to
+mirror before). Still not 0: a record the title zeroes with plain stores keeps its old entry
+(as for buffers, see the stride table), so a size query there reads the old view's size.
+
+**Descriptors spilled on several paths.** The console compiler spills descriptor dwords to lanes
+of a VGPR (`v_writelane_b32`) and reads them back (`v_readlane_b32`) after joins where the arms
+spilled different descriptors to the same lanes (a register allocator's spill slots: one VGPR
+holds hundreds). `restored` takes a read-back only when every edge brings one SGPR value, so
+these were "a descriptor neither loaded nor built" (305 compute programs, 111 of the world's,
+210 dispatches a frame). `Tracer::phi` now takes a read-back whose VGPR, past writes to other
+lanes, is a phi (`spill_phi`) as a phi of that block too: on each edge the dword is the SGPR
+written to that lane on the edge's path (`slot`; a further join must agree on it, else "a
+spilled descriptor joined twice"), and the descriptor is classified per edge as for SGPR phis,
+which lowering then joins as a heap index at the join. Not a guess: `v_writelane_b32` writes the
+lane whatever EXEC is and `v_readlane_b32` reads it, so the dword read back is the SGPR the path
+taken spilled there, as for SGPR joins. Tests:
+`lower::tests::a_descriptor_spilled_on_two_paths_is_the_one_of_the_path_taken` (refused without
+the rule) and `a_descriptor_spilled_on_only_one_path_stays_refused`. Corpus against the
+shifted-index commit: 4 vertex programs newly translated, 0 regressed, 0 outputs changed, and
+the 305 compute programs now stop later: 123 "an image's dwords N to N", 114 "a lane mask
+holding lanes elsewhere read as data: a program input", 65 "a buffer's dword 1", 3 "a register
+joining a lane mask and data".
+
+**Spilled dwords the host has no value for.** World compute programs that size an image from its
+descriptor (so `Lower::descriptor_data` rebuilds dwords 1-4) also spill the whole descriptor to
+VGPR lanes and reload it before the image instruction. Dwords 5-7 (and a buffer's address) have
+no host value, so the `v_writelane_b32` of them failed and took the whole spill VGPR, read for
+its other lanes, with it: refused as "an image's dwords 5 to 7". The lane now keeps its old value
+when nothing reads it but `v_readlane_b32` that the structure pass restores to the spilled SGPR
+(`Lower::spill_of_missing`: through joins and writes of other lanes; any other read of the VGPR,
+a per-lane copy say, keeps the refusal), and such a reload is that SGPR, still with no value, so
+reading it as data stays refused and only the image instruction (whose descriptor the host binds)
+uses it. Tests: `lower::tests::a_descriptor_dword_with_no_host_value_spilled_and_restored_is_no_data_read`
+(refused without the rule) and `a_descriptor_dword_with_no_host_value_spilled_and_read_per_lane_stays_refused`.
 
 **Null tests of image dword 1.** Before it sizes an image from its descriptor the console
 compiler tests dword 1 against 0 (`s_cmp_eq_i32 d1, 0; s_cselect_b32 size, 0, size`): a null
@@ -2921,6 +3070,29 @@ macOS stops a command buffer that runs too long on the GPU (`kIOGPUCommandBuffer
 The earlier pieces are committed as they fill: each gets the submission's waits again (values already reached, since the host keeps unsatisfied waits on the CPU) and the heaps' residency sets again (`Metal::next_piece`): a residency set keeps its allocations resident only for the command buffers it is given to. A first version that attached them to the first piece alone faulted the GPU (`kIOGPUCommandBufferCallbackErrorPageFault`) in the world's later passes, the tiled cascade shadows and the final gather, 90 to 135 s into every run; it did not with every submission waited for on the CPU, and two runs of 307 and 339 s with the sets attached per piece had no fault; encoders stay in order across pieces through the order fence where it is in play, and through Metal's tracking otherwise.
 
 What a submission owes if the GPU fails it (`Owed`: its bottom-of-pipe value writes, its fence signals, the queue's order event) is split among its pieces. Each piece owes the value writes of its own passes and ends by raising the submission's piece event to its number; the next piece waits for that value. The last piece owes the fence signals and the order event too. A piece the GPU fails pays its own share on the CPU, once (the writes, then the event), so the next piece still runs, the later pieces' writes and signals come from the GPU, and nothing is paid twice. Each piece is in flight on its own (`recover_lost` pays one Metal never reports on, which also lets the next piece go). Guess: a failed piece does not raise the piece event itself; if Metal did run that signal, the next piece could start before the CPU has written the failed piece's values. Tests: `owed_tests::a_long_submission_is_cut_into_command_buffers_of_at_most_n_passes`, `owed_tests::a_failed_earlier_piece_pays_its_own_writes_and_the_later_pieces_still_run` (the test drops the first piece's command buffer, as the GPU would fail it: no real GPU failure is made), `heap_set_tests::the_next_piece_of_a_split_submission_attaches_the_heaps_again`.
+
+### The G-buffer's shards: a mesh program's first-lane read was each host wave's (#517)
+
+With the world drawing, the G-buffer held long fans and sheets on every kind of mesh geometry
+(characters, cars, buildings): some triangles right, others spread from a point. They were there
+before lighting. The common G-buffer mesh programs are wave64 NGG groups of 128 threads, and their
+threads are console lanes (`lane_index_at`), so each 32-lane host wave is half a console wave.
+They take wave-wide values with `v_readfirstlane_b32` (7 to 10 per program), several from values
+that differ per lane: meshlets packed several to a group give each lane its own meshlet's vertex
+and primitive counts. That lowered to `waveReadLaneFirst`, the host wave's own first lane, so lanes
+32 to 63 of each console wave read lane 32's value, not lane 0's, and built their vertices and
+primitives from the wrong meshlet.
+
+A wave64 mesh program's `v_readfirstlane_b32` now reads the console wave's first active lane where
+every thread runs the block once (`once_blocks`): each host wave finds its own first lane on and
+that lane's value, its lane 0 stores the value and its lane 1 whether any lane was on, and after a
+group barrier every thread takes the lower half's value if it had a lane on, else the upper half's
+(`mesh_first_lane`, `halves.rs`; the same exchange #302 proposes for compute). Elsewhere the read
+stays per host wave. Cost: two group barriers and 4 bytes of group-shared memory per thread.
+Test: `export_tests::a_wave64_mesh_programs_first_lane_read_is_its_console_waves`. Over the
+21,579-shader corpus nothing is newly refused or newly translated, and the output of 6,959 vertex
+(mesh) programs changes. On an M3 Max (Series X, preview `b3c1a1b0`, `VICTORY_GUESS_GRAPHICS=1`),
+G-buffer dumps from 140 to 290 s show no fans, where every run before had them.
 
 ### The G-buffer's shards: a mesh program's first-lane read was each host wave's (#517)
 
