@@ -2824,6 +2824,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         watch(|w| std::mem::take(&mut w.dirty))
     }
 
+    /// What a submission syncs without probing (`BAREMETAL_PROBES_ASYNC` while the probe worker
+    /// is busy): the textures the scanner or a write mark found changed, and those not loaded yet.
+    #[cfg(target_os = "macos")]
+    pub(super) fn dirty_jobs(&mut self) -> Vec<Job> {
+        let dirty = self.begin_sync();
+        let unloaded = std::mem::take(&mut self.unloaded);
+        self.jobs(keys_to_sync(&unloaded, &dirty))
+    }
+
     /// Snapshot only CPU metadata. No Rc or Metal object may cross the unlocked interval.
     #[cfg(target_os = "macos")]
     pub(super) fn probe_jobs(&mut self) -> (Vec<Job>, ProbeJobs) {
