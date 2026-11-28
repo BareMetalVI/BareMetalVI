@@ -418,6 +418,22 @@ mod tests {
         }
     }
 
+    /// The root signature trace (#15) reads what this serializer writes, in both versions.
+    #[test]
+    fn the_root_signature_trace_reads_both_versions() {
+        use crate::root_trace::{Param, descriptors, parse};
+        for version in [1, 2] {
+            let p = parse(&Sample::blob(version)).expect("our own blob");
+            assert_eq!((p.version, p.flags, p.params.len()), (version, 1, 3));
+            let Param::Table(r) = &p.params[0] else { panic!("a table first") };
+            assert_eq!((r[0].kind, r[0].count, r[1].kind, r[1].count, r[1].base, r[1].offset), (0, 4, 1, 2, 1, 4));
+            let flags = (version == 2).then_some(8);
+            assert_eq!(p.params[2], Param::Other { kind: 2, flags });
+            let want = if version == 1 { ["volatile (1.0)"; 2] } else { ["volatile", "static"] };
+            assert_eq!([descriptors(&r[0]), descriptors(&r[1])], want);
+        }
+    }
+
     /// What a 1.0 reader gives for [`Sample`], whichever the version.
     fn expected() -> Vec<u32> {
         let max = f32::MAX.to_bits();

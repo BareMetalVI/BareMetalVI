@@ -1239,7 +1239,7 @@ mod tests {
     #[test]
     fn thread_count_translation_preserves_compute_refusals() {
         for wave32 in [true, false] {
-            let c = branching_compute(wave32, &[0x7E00_020B]); // v_mov_b32 v0, s11 (UAV dword 3)
+            let c = branching_compute(wave32, &[0x9486_FF00, 0x0008_0008, 0x7E00_0206]); // s_bfe_u64 s[6:7], s[0:1], 0x80008; v_mov_b32 v0, s6
             for thread_counts in [false, true] {
                 let options = Options {
                     thread_counts,
@@ -1250,7 +1250,7 @@ mod tests {
                     matches!(
                         expected,
                         ShaderError::Unsupported {
-                            what: "a descriptor's address or format read as data: a buffer's dword 3 (format and type)",
+                            what: "s_bfe_u64",
                             ..
                         }
                     ),

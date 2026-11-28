@@ -1014,6 +1014,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     note_present_gap();
     pass_present(resource);
     let shown = with_title(|t| {
+        super::rec_trace::present(t);
         let _ = t.ensure_queue(queue as usize);
         let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
         t.present(queue as usize, &keys)
@@ -2054,7 +2055,20 @@ fn make_host_pipe(
             t.refused_translation(&name, "console amplification/other stages are not translated".into());
             return Pipe::MeshRefused(super::title::MeshRefusal::ConversionFailed);
         }
-        let pixel = stages.iter().find(|s| s.0 == "pixel").map(|s| s.1.as_ref());
+        let pixel_arc = stages.iter().find(|s| s.0 == "pixel").map(|s| Arc::clone(&s.1));
+        let pixel = pixel_arc.as_deref();
+        if frame_left().is_zero() && !mesh.linked_ready(pixel) {
+            let mesh = Arc::clone(mesh);
+            let label = match &pixel_arc {
+                Some(p) => format!("{} {} linked", mesh.hash, p.hash),
+                None => format!("{} linked", mesh.hash),
+            };
+            put_off(label, move || {
+                let _ = mesh.native_linked(pixel_arc.as_deref());
+            });
+            t.shaders.put_off += 1;
+            return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+        }
         return match (graphics.as_ref(), mesh.native_linked(pixel)) {
             // Use the source mesh identity for the once-per-shader output-limit warning,
             // regardless of the stream's stage order or which pixel shader it pairs with.
@@ -2232,6 +2246,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
         match pipe(t, l.pipeline, &TargetFormats::default(), false, false) {
             Pipe::Compute(pso) => {
                 trace_record_dispatch(t, l, "ran");
+                trace_compute_root(t, l, [x, y, z]);
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1);
                 }
@@ -3606,6 +3621,38 @@ fn trace_root_memory(t: &MetalTitle, l: &MetalList) {
     }
 }
 
+/// `BAREMETAL_TRACE_ROOT_MEMORY` for the first 400 direct dispatches of those programs: the compute
+/// root as the title set it (`compute root`, a line a parameter): constants as they are, a table's
+/// first entry, and for a root view its title address, whether a pool maps it and its first
+/// eight dwords as title memory holds them when the dispatch is recorded (the GPU reads them
+/// later). A program handed title addresses in root views (the ray-tracing structure builder's)
+/// names no view the pass trace can list: this is where its buffers and counts show.
+fn trace_compute_root(t: &MetalTitle, l: &MetalList, groups: [u32; 3]) {
+    static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(names) = root_traced(l.pipeline) else { return };
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    if n >= 400 {
+        return;
+    }
+    let memory = t.host.memory();
+    for (slot, root) in l.list.compute_args().iter().enumerate() {
+        match root {
+            Some(super::list::Root::Constants(c)) => {
+                let constants: Vec<String> = c.iter().map(|w| format!("{w:08x}")).collect();
+                tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, ?constants, "compute root");
+            }
+            Some(super::list::Root::View(address)) => {
+                let mut bytes = [0u8; 32];
+                let read = super::safe_read(*address as *const u8, &mut bytes);
+                let head: Vec<String> = bytes.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
+                tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, address = format!("{address:#x}"), mapped = memory.resolve(*address, 32).is_some(), read, ?head, "compute root");
+            }
+            Some(super::list::Root::Table(_, index)) => tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, table = index, "compute root"),
+            None => {}
+        }
+    }
+}
+
 /// The stage names of `pipeline` when it has a shader `BAREMETAL_TRACE_ROOT_MEMORY` names.
 fn root_traced(pipeline: usize) -> Option<Vec<String>> {
     let hashes = root_trace_hashes();
@@ -3923,6 +3970,7 @@ pub(crate) fn execute_indirect(
                             pass_note(t, l, "indirect dispatch", "ran", true, max);
                         }
                         trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", "indirect", Some(records));
+                        super::rec_trace::note(t, l, &stage_hashes(l.pipeline), records, count, "ran");
                         l.list.set_compute_pipeline(&pso);
                         // The snapshots bracket one record: each is then its own command.
                         let each = flow_snapping();
@@ -3975,6 +4023,7 @@ pub(crate) fn execute_indirect(
                         if max > 0 {
                             flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
                         }
+                        super::rec_trace::note(t, l, &stage_hashes(l.pipeline), records, count, "dropped");
                         dropped_dispatch(t, l, "indirect", Some(records), &p);
                     }
                 }
@@ -4602,6 +4651,29 @@ impl<F: FnMut()> Drop for Defer<F> {
     fn drop(&mut self) {
         (self.0)()
     }
+}
+
+#[cfg(test)]
+pub(crate) fn with_spent_frame_budget<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
+        }
+    }
+    let _title = lock();
+    let _reset = Reset;
+    spend_frame_budget();
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn make_host_pipe_for_test(
+    t: &mut MetalTitle,
+    stages: Vec<(&'static str, Arc<crate::pipeline::Shader>)>,
+    graphics: Option<Graphics>,
+) -> Pipe<Metal> {
+    make_host_pipe(t, stages, graphics, false)
 }
 
 #[cfg(test)]
