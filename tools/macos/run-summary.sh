@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Summarise a run log: fps, shader work, dropped work, audio, GPU errors, how it ended.
-# Usage: run-summary.sh [runs/<date>/victory.log]   (default: newest log under runs/)
+# Usage: run-summary.sh [runs/<date>/baremetal.log]   (default: newest log under runs/)
 #        run-summary.sh --compare <before.log> <after.log>   (a before/after table for an issue)
 #        run-summary.sh --self-test
 set -u
@@ -39,7 +39,7 @@ function tomsec(v,   n) {
     }
     if (f > curframe && ts != "") curframe = f
   }
-  if (line ~ /victory_gpu::pipeline: first bind/) {
+  if (line ~ /baremetal_gpu::pipeline: first bind/) {
     nbind++
     if (match(line, /(took|stall|elapsed|translat[a-z]*)[a-z_]*=[0-9.]+(us|ms|s)?/)) {
       kv = substr(line, RSTART, RLENGTH); sub(/^[^=]*=/, "", kv); ms = tomsec(kv)
@@ -58,7 +58,7 @@ function tomsec(v,   n) {
     if (!pre_seen) { pre_seen = 1; pre_from = t - t0 }
     pre_to = t - t0
   }
-  # VICTORY_SUBMIT_TIMING=1 (#461): one line per ExecuteCommandLists.
+  # BAREMETAL_SUBMIT_TIMING=1 (#461): one line per ExecuteCommandLists.
   if (line ~ /submit timing: /) {
     nsub++
     if (match(line, /prep=[0-9.]+ms/)) sub_prep += substr(line, RSTART + 5, RLENGTH - 7) + 0
@@ -69,7 +69,7 @@ function tomsec(v,   n) {
       if (v > sub_max) sub_max = v
     }
   }
-  # VICTORY_TRACE_UNMAPPED_LEVELS=1 (#458): one line per 64 submissions; keep the last, sans prefix.
+  # BAREMETAL_TRACE_UNMAPPED_LEVELS=1 (#458): one line per 64 submissions; keep the last, sans prefix.
   if (line ~ /unmapped levels: /) {
     nunm++
     x = line
@@ -104,7 +104,7 @@ function tomsec(v,   n) {
   if (line ~ /unhandled exception/) { exc = line; excf = curframe; exct = lastt - t0 }
   # The host fatal-signal line (app::log_fatal_signals, #392): written straight to stderr with no
   # timestamp, before the process dies by the fault. It names what the exit status alone cannot.
-  if (line ~ /victory: fatal signal / && fatal == "") { fatal = line; fatalf = curframe; fatalt = lastt - t0 }
+  if (line ~ /baremetal: fatal signal / && fatal == "") { fatal = line; fatalf = curframe; fatalt = lastt - t0 }
   if (line ~ /no audio device: sound is mixed and dropped/) {
     naud++
     aerr = line; sub(/.*error=/, "", aerr)
@@ -171,7 +171,7 @@ function metrics(   i, k, w, nw, v, r, u, kd, d, end) { # the --compare rows, on
   for (kd in gk) if (kd != "Timeout" && kd != "OutOfMemory") emit("gpu", kd, gk[kd])
   for (d in drop) emit("drop", d, drop[d])
   if (exc != "") { end = exc; sub(/.* at /, "", end); sub(/ .*/, "", end); end = "fault at " end }
-  else if (fatal != "") { end = fatal; sub(/^victory: /, "", end); sub(/ at address /, " at ", end) }
+  else if (fatal != "") { end = fatal; sub(/^baremetal: /, "", end); sub(/ at address /, " at ", end) }
   else if (exitcode == 139) end = "SIGSEGV"
   else if (timedout) end = "time limit"
   else if (nend) end = "watchdog/kill line"
@@ -219,8 +219,8 @@ END {
   nr = 0; for (r in refc) { rc[++nr] = refc[r]; rk[nr] = r }
   k = top(rc, nr, 12, ix)
   for (i = 1; i <= k; i++) printf "    %5d  %s\n", rc[ix[i]], rk[ix[i]]
-  if (nsub) printf "\n  submit timing (VICTORY_SUBMIT_TIMING): %d submissions, total %.1f ms (prep %.1f ms, encode+commit %.1f ms), slowest %.1f ms\n", nsub, sub_tot, sub_prep, sub_enc, sub_max
-  if (nunm) printf "\n  unmapped mip levels (VICTORY_TRACE_UNMAPPED_LEVELS): %d lines, last: %s\n", nunm, substr(unm_last, 1, 150)
+  if (nsub) printf "\n  submit timing (BAREMETAL_SUBMIT_TIMING): %d submissions, total %.1f ms (prep %.1f ms, encode+commit %.1f ms), slowest %.1f ms\n", nsub, sub_tot, sub_prep, sub_enc, sub_max
+  if (nunm) printf "\n  unmapped mip levels (BAREMETAL_TRACE_UNMAPPED_LEVELS): %d lines, last: %s\n", nunm, substr(unm_last, 1, 150)
   print ""
 
   print "-- dropped work / warnings (by template)"
@@ -257,7 +257,7 @@ END {
   printf "  last frame reached: %d\n\n", curframe
 
   if (prof != "") {
-    print "-- VICTORY_PROFILE (last dump: " substr(prof, index(prof, "profile at"), 40) ")"
+    print "-- BAREMETAL_PROFILE (last dump: " substr(prof, index(prof, "profile at"), 40) ")"
     for (i = 1; i <= np && i <= 10; i++) { x = pl[i]; sub(/^[^ ]+ +[A-Z]+ +[^ ]+ +/, "", x); print "  " substr(x, 1, 140) }
   }
 }'
@@ -331,25 +331,25 @@ self_test() {
   esc=$(printf '\033')
   sed "s/@ESC@/${esc}/g" > "$f" <<'LOG'
 # fake header
-@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::glue: native draws so far frame=64 recorded=1
-@ESC@[2m2026-01-01T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::glue: native draws so far frame=128 recorded=1
-@ESC@[2m2026-01-01T00:00:03.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::pipeline: first bind pipeline=0x1 frame=100 stage="pixel" size=1 hash=abc took=12.5ms
-@ESC@[2m2026-01-01T00:00:03.050000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::pipeline: shaders prewarmed n=8192 pending=8 dxil_mb=31
-@ESC@[2m2026-01-01T00:00:03.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::native::shaders: title shader refused; its work is dropped shader="vertex aa pixel bb" reason=translation: code at 0x10: a thing
-@ESC@[2m2026-01-01T00:00:03.200000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::list: indirect execution dropped (first time) stride=12 address=Some("0xdead")
-@ESC@[2m2026-01-01T00:00:03.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::list: indirect execution dropped (first time) stride=16 address=Some("0xbeef")
+@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=64 recorded=1
+@ESC@[2m2026-01-01T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=128 recorded=1
+@ESC@[2m2026-01-01T00:00:03.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: first bind pipeline=0x1 frame=100 stage="pixel" size=1 hash=abc took=12.5ms
+@ESC@[2m2026-01-01T00:00:03.050000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: shaders prewarmed n=8192 pending=8 dxil_mb=31
+@ESC@[2m2026-01-01T00:00:03.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::shaders: title shader refused; its work is dropped shader="vertex aa pixel bb" reason=translation: code at 0x10: a thing
+@ESC@[2m2026-01-01T00:00:03.200000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::list: indirect execution dropped (first time) stride=12 address=Some("0xdead")
+@ESC@[2m2026-01-01T00:00:03.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::list: indirect execution dropped (first time) stride=16 address=Some("0xbeef")
 metal: command buffer failed: NSError { code: 2, "Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang)" }
-@ESC@[2m2026-01-01T00:00:03.500000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_hle::host_posix::coreaudio: no audio device: sound is mixed and dropped error=AudioQueueStart failed with OSStatus 2003329396
-@ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_hle::host_posix::wasapi::spatial: WASAPI: spatial audio stream activated static_mask=6
-@ESC@[2m2026-01-01T00:00:04.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_hle::host_posix::wasapi: WASAPI: render client released frames in the last second frames=48000
-@ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_hle::x: profile at 4.0s: 1 methods
-@ESC@[2m2026-01-01T00:00:04.000100Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_hle::x: profile k!f0x1 calls 3 total 9.0 ms max 4.00 ms
-@ESC@[2m2026-01-01T00:00:05.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::host: submit timing: lists=2 cmds=17 prep=1.5ms encode_commit=0.3ms total=1.8ms
-@ESC@[2m2026-01-01T00:00:05.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::host: submit timing: lists=1 cmds=9 prep=2.5ms encode_commit=0.5ms total=3.0ms
-@ESC@[2m2026-01-01T00:00:05.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::native::textures: unmapped levels: 12.0MB in 3 levels of 2 textures (f28=10.0MB f45=2.0MB)
-@ESC@[2m2026-01-01T00:00:05.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::native::glue: pending queue work or incomplete fence: ["queue 0x1: 2 held, head for 2.0s, waits []"]
-VIctory: unhandled exception 0xc0000005 at image+0x1234 [0]
-victory: fatal signal 11 (code 1) at address 0x7ff8deadbeef
+@ESC@[2m2026-01-01T00:00:03.500000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_hle::host_posix::coreaudio: no audio device: sound is mixed and dropped error=AudioQueueStart failed with OSStatus 2003329396
+@ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_hle::host_posix::wasapi::spatial: WASAPI: spatial audio stream activated static_mask=6
+@ESC@[2m2026-01-01T00:00:04.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_hle::host_posix::wasapi: WASAPI: render client released frames in the last second frames=48000
+@ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_hle::x: profile at 4.0s: 1 methods
+@ESC@[2m2026-01-01T00:00:04.000100Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_hle::x: profile k!f0x1 calls 3 total 9.0 ms max 4.00 ms
+@ESC@[2m2026-01-01T00:00:05.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::host: submit timing: lists=2 cmds=17 prep=1.5ms encode_commit=0.3ms total=1.8ms
+@ESC@[2m2026-01-01T00:00:05.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::host: submit timing: lists=1 cmds=9 prep=2.5ms encode_commit=0.5ms total=3.0ms
+@ESC@[2m2026-01-01T00:00:05.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::textures: unmapped levels: 12.0MB in 3 levels of 2 textures (f28=10.0MB f45=2.0MB)
+@ESC@[2m2026-01-01T00:00:05.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::glue: pending queue work or incomplete fence: ["queue 0x1: 2 held, head for 2.0s, waits []"]
+baremetal: unhandled exception 0xc0000005 at image+0x1234 [0]
+baremetal: fatal signal 11 (code 1) at address 0x7ff8deadbeef
 LOG
   out=$(summarise "$f")
   rm -f "$f"
@@ -362,9 +362,9 @@ LOG
   chk 'at frame~128..128 (first t=+3.1s)'
   chk 'output fell back to silence t=+3.5s frame~128 (AudioQueueStart failed with OSStatus N)'
   chk 'mixer seconds: 1, spatial stream activations: 1, DSP connects: 0, DSP streams: 0'
-  chk 'victory: fatal signal 11 (code 1) at address 0x7ff8deadbeef'
-  chk 'submit timing (VICTORY_SUBMIT_TIMING): 2 submissions, total 4.8 ms (prep 4.0 ms, encode+commit 0.8 ms), slowest 3.0 ms'
-  chk 'unmapped mip levels (VICTORY_TRACE_UNMAPPED_LEVELS): 1 lines, last: victory_gpu::native::textures: unmapped levels: 12.0MB in 3 levels of 2 textures'
+  chk 'baremetal: fatal signal 11 (code 1) at address 0x7ff8deadbeef'
+  chk 'submit timing (BAREMETAL_SUBMIT_TIMING): 2 submissions, total 4.8 ms (prep 4.0 ms, encode+commit 0.8 ms), slowest 3.0 ms'
+  chk 'unmapped mip levels (BAREMETAL_TRACE_UNMAPPED_LEVELS): 1 lines, last: baremetal_gpu::native::textures: unmapped levels: 12.0MB in 3 levels of 2 textures'
   [ "$ok" = 1 ] && echo "self-test ok" || { printf '%s\n' "$out"; exit 1; }
 }
 
@@ -379,8 +379,8 @@ esac
 log=${1:-}
 if [ -z "$log" ]; then
   root=$(cd "$(dirname "$0")/../.." && pwd)
-  log=$(ls -t "$root"/runs/*/victory.log 2>/dev/null | head -1)
-  [ -n "$log" ] || { echo "no runs/*/victory.log found" >&2; exit 2; }
+  log=$(ls -t "$root"/runs/*/baremetal.log 2>/dev/null | head -1)
+  [ -n "$log" ] || { echo "no runs/*/baremetal.log found" >&2; exit 2; }
 fi
 [ -f "$log" ] || { echo "not a file: $log" >&2; exit 2; }
 summarise "$log"
