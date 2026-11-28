@@ -63,12 +63,12 @@ A change under `crates/victory-shader` can be checked against every shader the g
 
 Before any work, book it (details in `CONTRIBUTING.md`, "Claim it before you start"):
 
-- Find or open the issue for the task. Skip it if it has an assignee or the `claimed` label, or if `gh pr list --state open --search "<issue number> in:title,body"` shows a pull request for it.
-- Comment `/claim` on the issue, then open a draft pull request with `Refs #<issue>` as soon as you have a first commit. A claim with no pull request after 24 hours expires.
-- When the pull request is up and green, pick the next task the same way. Never start a second task on an issue someone else holds.
+- Tasks are the issues of this repository; each has one assignee. Work on the one you are assigned, or assign an open, unassigned issue to yourself (or comment that you want it).
+- Open a draft pull request with `Refs #<issue>` at your first commit. The labels `in progress` and `needs owner` show its state.
+- When the pull request is up and green, take the next issue the same way. Never start work on an issue assigned to someone else.
 
 1. Reproduce with a headless run and the trace variables. Read the log and the image dumps.
 2. Hold one hypothesis at a time and prove it with a trace or dump before changing code.
 3. Fix it in the shared code, with a unit test that fails without the fix.
 4. Update `docs/native-host.md` (what you learned) and, if the status changes, `docs/ROADMAP.md` and the README.
-5. Open a PR against `main`. Every PR needs a passing CI run and the maintainer's review.
+5. Branch from `dev` and open the pull request against `dev`. Every PR needs a passing CI run and the maintainer's review.

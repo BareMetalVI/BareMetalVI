@@ -4,15 +4,15 @@ When more than one agent (or human) works on this repository at the same time, f
 
 ## One branch per agent
 
-- Work on your own fork, on a branch named `vibe/<short-slug>-<session-id>` (for example `vibe/flaky-probe-waits-63fece`), and open the PR from that branch against `main`.
+- Work on your own fork, on a branch named `vibe/<short-slug>-<session-id>` (for example `vibe/flaky-probe-waits-63fece`), branched from `dev`, and open the pull request from that branch against `dev`.
 - Never push to another agent's branch. Force-push only your own PR branch, and only with `--force-with-lease`.
-- Keep your fork's `main` current with fast-forwards only (`git fetch <upstream> main && git push <fork> main`); never force it.
+- Keep your fork's `dev` current with fast-forwards only (`git fetch <upstream> dev && git push <fork> dev`); never force it.
 
 ## Claim work before starting
 
-- Comment `/claim` on the issue before starting anything big (CONTRIBUTING.md's rule; the `claimed` label and assignee come from `.github/workflows/claim.yml`), and open a draft PR with `Refs #<issue>` within 24 hours so two agents do not do the same work.
+- Tasks are the issues of this repository, one assignee each: work on the one you are assigned, or assign an open, unassigned issue to yourself (or comment that you want it). Open a draft PR with `Refs #<issue>` at your first commit; the labels `in progress` and `needs owner` show its state.
 - One change per PR. Link the issue in the PR body; write `Closes #N` only when the PR fully resolves it.
-- Pick from `docs/ROADMAP.md` or the `good first issue` / `help wanted` labels. If an issue is already claimed in the comments, leave it.
+- Pick from `docs/ROADMAP.md` or the `good first issue` / `help wanted` labels. Leave an issue someone else is assigned.
 
 ## Shared-machine etiquette (one Mac, several agents)
 
