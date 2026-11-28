@@ -697,3 +697,23 @@ run. Set it by hand for a run that stalls for good. Tests:
 - `title::timer_cpu_tests::the_hold_limit_is_off_unless_set`
 
 Which command buffer the GPU never finishes is still open (#10).
+
+#### `BAREMETAL_TRACE_RECORDS`: indirect work as the GPU has it at the dispatch
+
+`BAREMETAL_TRACE_RECORDS=<hash>[,<hash>...]` (or `1` for every compute program; off unless set;
+`native::rec_trace`): for each indirect compute dispatch, including those the host drops for
+want of a host pipeline, the host copies the first record (3 dwords) and the count dword, if
+there is one, on the GPU in queue order right before the dispatch. It reads them back two
+presents later and counts by program and state (`ran` or `dropped`): runs, runs with no groups,
+groups (a count of 0 makes none). Every 64 presents one line `BAREMETAL_TRACE_RECORDS at present
+<n>: <hash> <state> runs N zero N groups N | ...`, largest first (160 at most). Records read when
+the frame is done (`BAREMETAL_TRACE_INDIRECT_GPU`, the flow trace) miss what the title writes
+again or clears later in the frame. This title clears its tiled-lighting records within the
+frame, so only this trace gives their group counts. Shortcut: only the first record of a
+dispatch is counted. Test: `rec_trace::tests::a_record_makes_its_groups_unless_its_count_is_zero`.
+
+What it showed on the path with console compute pipelines (`BAREMETAL_CONSOLE_COMPUTE=1`, 330 s,
+2026-11-29): of about 235 dropped compute programs, four had work. `898d9c1a5605ad81` had
+754,883 groups in 888 runs; `0c565c326d2764ae` and `20db23d0b37f4e9e` had 92,810 and 63,675;
+`6b9a7a8c152de2d7` had 35,412. 85 of the 86 refused tiled-lighting variants that write the
+427x240 lighting targets had 0 groups in that scene.
