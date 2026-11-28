@@ -64,7 +64,7 @@ impl<'a> Scene<'a> {
             streams: &[VertexStream {
                 slot: 0,
                 stride: 32,
-                per_instance: false,
+                per_instance: false, constant: false,
             }],
             color: &[Format::Rgba8Unorm],
             depth: Some(Format::D32Float),
@@ -733,7 +733,7 @@ fn heap_sampled(m: &Metal, ps: &str, index: usize, sampler: [u32; 10]) -> [u8; 4
             streams: &[VertexStream {
                 slot: 0,
                 stride: 32,
-                per_instance: false,
+                per_instance: false, constant: false,
             }],
             color: &[Format::Rgba8Unorm],
             depth: Some(Format::D32Float),

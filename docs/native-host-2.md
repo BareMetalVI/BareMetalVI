@@ -524,3 +524,28 @@ With libtest's default thread count (one per core), `cargo test -p baremetal-gpu
 - `baremetal_metal::metal::queues_made()` counts the command queues the process made (`create_queue` and the texture read-back's one-off queue). From 64 on, each power of two logs a warning `Metal command queues made in this process`: a game run makes a handful, so the warning means something is making queues per call or tests run in parallel. Test: `metal::tests::command_queues_are_counted`.
 
 Not done: sharing one device and queue across the GPU tests (the other option #20 names). Serial runs already pass, and many tests make their own `Metal` (`Metal::new()` in about ten places), so it would be a larger change for no current failure.
+
+## Indexed rectangle lists of one rectangle (#13)
+
+The host drew no indexed rectangle list (topology 17). Indexed expansion needs the three indices
+of each rectangle, and a strip's vertex program only has a vertex ID. `BAREMETAL_TRACE_RECTS=1`
+named the ones a world run still dropped (369 in a 480 s run, 128 of them in world frames):
+one vertex and pixel program pair. Every draw was an `ExecuteIndirect` of one record: 4 indices,
+0 to 1,620 instances, first index 0, base vertex 0. The bound index buffer held 8 bytes, the
+16-bit indices `[0, 1, 2, 3]`. The vertex program reads its stage-in corner attribute and picks
+its tile from a buffer by its instance ID. It never reads its vertex ID.
+
+Such a draw is instances of the index buffer's one rectangle. When the bound index buffer holds 3
+to 5 indices counting up from 0 (`glue::one_rect_indices`), the host makes the strip pipeline's
+one-rectangle variant (`Graphics::one_rect`). Its vertex streams use Metal's constant step
+function, so every instance reads the same three corners, and the instance ID is the console's.
+A direct draw becomes `(4, instances, 0, first instance)`. An indirect record goes to the gate as
+`DrawCall::InstancedRect` (kind 5), which writes the same words from the record on the GPU.
+
+* A record of more than one rectangle (over 5 indices), or one that does not start at vertex 0
+  (first index plus base vertex), draws nothing. The host cannot index such a draw, and the
+  record is only known on the GPU. A direct draw like that is still dropped.
+* Guess: an index buffer that holds anything else stays dropped. Drawing it would need the
+  vertex program to read its indices.
+* Shortcut: the one-rectangle variant's console vertex IDs are still the strip's,
+  `3 * instance + corner`. The title's program of these draws does not read them.
