@@ -421,7 +421,7 @@ fn push_stage_heap_ranges<B: GraphicsBackend>(
 /// The bytes of an `ExecuteIndirect` argument record of `cmd`'s kind.
 fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
     match cmd {
-        Cmd::Draw { call: DrawCall::Indexed { .. }, .. } => 20,
+        Cmd::Draw { call: DrawCall::Indexed { .. } | DrawCall::InstancedRect, .. } => 20,
         Cmd::Draw { call: DrawCall::Arrays { .. } | DrawCall::Rects, .. } => 16,
         _ => 12,
     }
