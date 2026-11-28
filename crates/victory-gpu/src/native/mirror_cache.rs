@@ -70,7 +70,7 @@ pub(super) struct CachedMirror<E> {
     stride: u32,
     /// The view-stride table's minimum LOD clamp word (`descriptors::min_lod_word`).
     min_lod: u32,
-    address: [u32; 4],
+    address: [u32; 8],
 }
 
 impl<E> CachedMirror<E> {
@@ -106,7 +106,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.observe_cache_record(record);
         self.backend.write_descriptor(&heap.heap, index, &c.entry);
         if let Some(pages) = &*heap.addresses.borrow() {
-            pages.write_at(4 * index, &c.address);
+            pages.write_at(8 * index, &c.address);
         }
         if let Some(pages) = &*heap.strides.borrow() {
             Self::write_stride_words(pages, index, c.stride, c.min_lod);
