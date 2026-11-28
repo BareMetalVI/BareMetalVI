@@ -1559,17 +1559,20 @@ fn a_mask_swapped_into_a_pair_by_64_bit_xors_in_a_32_lane_wave_is_that_mask_at_a
     let mut w = swapped_mask(0x8988_0008).to_vec(); // s_xor_b64 s[8:9], s[8:9], s[0:1]
     w.push(S_ENDPGM);
     assert_eq!(refusal32(&w), None);
-    // Look-alike: a third XOR with another pair is no swap; `s8` is the mask XORed with data.
+    // Look-alike: a third XOR with another pair is no swap the fast path recognises (it refused
+    // it, "data, at a join of several edges"). Since #57 a 32-lane wave runs in lockstep, where
+    // `s8` is a number: after the second XOR `s[0:1]` holds `s[2:3]`, so `s8` is the mask again.
     let mut other = swapped_mask(0x8988_0208).to_vec(); // s_xor_b64 s[8:9], s[8:9], s[2:3]
     other.push(S_ENDPGM);
-    let why = refusal32(&other);
-    assert!(why.as_ref().is_some_and(|r| r.contains("at a join of several edges")), "{why:?}");
-    let got = run32(&w, 0);
-    if got.is_empty() {
-        return;
+    assert_eq!(refusal32(&other), None);
+    for words in [&w, &other] {
+        let got = run32(words, 0);
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got[..10], [1; 10]);
+        assert_eq!(got[10..], [0; 22]);
     }
-    assert_eq!(got[..10], [1; 10]);
-    assert_eq!(got[10..], [0; 22]);
 }
 
 #[test]
