@@ -175,8 +175,16 @@ fn stop_gpu_on_signals() {
     #[cfg(target_arch = "x86_64")]
     victory_loader::native::seh::set_fatal_hook(|| {
         tracing::warn!("stopping on a fatal fault: waking and draining the GPU's queued work first");
-        let (in_flight, left) = victory_gpu::stop_gpu(std::time::Duration::from_secs(3), std::time::Duration::from_secs(20));
-        tracing::warn!(in_flight, left, "stopped the GPU's work");
+        // The fault may come from host code holding a lock the drain needs: drain on another
+        // thread and wait at most 6 s for it (5 s of drain), so the exit cannot hang.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("stop-on-fault".into()).spawn(move || {
+            let _ = tx.send(victory_gpu::stop_gpu(std::time::Duration::from_secs(3), std::time::Duration::from_secs(5)));
+        });
+        match spawned.ok().map(|_| rx.recv_timeout(std::time::Duration::from_secs(6))) {
+            Some(Ok((in_flight, left))) => tracing::warn!(in_flight, left, "stopped the GPU's work"),
+            _ => tracing::warn!("the GPU's work did not stop within 6 s; exiting without it"),
+        }
     });
     let spawned = std::thread::Builder::new().name("stop-on-signal".into()).spawn(move || {
         let mut sig = 0;
