@@ -29,7 +29,6 @@ fn mapped() -> std::sync::MutexGuard<'static, Vec<MappedMeta>> {
 
 /// Whether `base` is a currently mapped [`NativeImage`], and if so whether it
 /// has a static TLS directory.
-#[cfg(target_arch = "x86_64")]
 pub(super) fn has_tls(base: usize) -> Option<bool> {
     mapped().iter().find(|m| m.base == base).map(|m| m.has_tls)
 }

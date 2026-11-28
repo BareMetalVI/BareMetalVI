@@ -236,7 +236,7 @@ mod imp {
 /// `host_posix`'s, elsewhere there is no pass-through.
 #[cfg(not(windows))]
 mod imp {
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[cfg(target_os = "macos")]
     #[allow(clippy::too_many_arguments)]
     extern "system" fn mini_dump_write_dump(
         _process: *mut std::ffi::c_void,
@@ -254,16 +254,16 @@ mod imp {
 
     pub(super) fn resolve(_dll: &str, _symbol: &baremetal_pe::ImportSymbol) -> Option<usize> {
         // Ordinals look up `#n`, as in the HLE registry.
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        #[cfg(target_os = "macos")]
         {
             if _dll.eq_ignore_ascii_case("dbghelp.dll")
                 && matches!(_symbol, baremetal_pe::ImportSymbol::Name { name, .. } if name == "MiniDumpWriteDump")
             {
-                return Some(mini_dump_write_dump as *const () as usize);
+                return Some(crate::fn_addr!(mini_dump_write_dump));
             }
             crate::host_posix::lookup(_dll, &_symbol.to_string())
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        #[cfg(not(target_os = "macos"))]
         {
             None
         }
