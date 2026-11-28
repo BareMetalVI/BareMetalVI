@@ -2838,7 +2838,7 @@ impl crate::metal::Compiler {
         let crash_key = crash_key(d);
         match &self.archive {
             Some(a) => a.render(&self.dev, &pd, &crash_key),
-            None => crate::archive::compile_render(&self.dev, &pd, &crash_key),
+            None => crate::archive::compile_render(&self.dev, &pd, &crash_key, None),
         }
     }
 }
@@ -5108,7 +5108,7 @@ impl crate::metal::Compiler {
         let key = mesh_crash_key(d, ms);
         let built = match &self.archive {
             Some(a) => a.mesh(&self.dev, &pd, &key),
-            None => crate::archive::compile_mesh(&self.dev, &pd, &key),
+            None => crate::archive::compile_mesh(&self.dev, &pd, &key, None),
         };
         // `BAREMETAL_DUMP_MESH_PAIRS=<dir>`: the converted libraries and the descriptor's
         // essentials of every mesh pipeline with a pixel stage and no amplification stage,
