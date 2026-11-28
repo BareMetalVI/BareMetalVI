@@ -19,8 +19,9 @@ use victory_shader::native::HwStage;
 
 const W: usize = 4;
 
-/// The title objects and heap of one test: entry 1 the `R32_FLOAT` shader view of the depth
-/// texture, entry 2 left for the test, entry 3 the `R32_FLOAT` unordered view that makes the twin.
+/// The title objects and heap of one test: entry 0 the `R32_FLOAT` unordered view that makes the
+/// twin, entry 1 the `R32_FLOAT` shader view of the depth texture, entries 2 and 3 left for the
+/// test. A table from entry 2 spans neither view, so only the heap's own uses can move the twin.
 struct Depth {
     object: crate::object::This,
     depth: std::rc::Rc<<Metal as ResourceBackend>::Texture>,
@@ -39,8 +40,8 @@ impl Depth {
         assert_eq!(desc.format, Format::D32Float);
         let depth = t.host.texture(&desc).unwrap();
         t.host.register_texture(object as usize, &depth);
-        crate::descriptor::create_uav(std::ptr::null_mut(), object, std::ptr::null_mut(), &[41u32, 4, 0, 0, 0, 0, 0, 0, 0, 0], start + 96);
-        assert!(t.host.mirror(start + 96).unwrap());
+        crate::descriptor::create_uav(std::ptr::null_mut(), object, std::ptr::null_mut(), &[41u32, 4, 0, 0, 0, 0, 0, 0, 0, 0], start);
+        assert!(t.host.mirror(start).unwrap());
         // DXGI 41 (R32_FLOAT), TEXTURE2D, default mapping, level 0, one level.
         crate::descriptor::create_srv(std::ptr::null_mut(), object, &[41u32, 4, 5768, 0, 0, 1, 0, 0, 0, 0], start + 32);
         assert!(t.host.mirror(start + 32).unwrap());
