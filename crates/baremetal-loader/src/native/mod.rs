@@ -28,6 +28,8 @@ mod run;
 #[cfg(target_arch = "x86_64")]
 pub mod pool_watch;
 #[cfg(target_arch = "x86_64")]
+pub mod lookup_exit;
+#[cfg(target_arch = "x86_64")]
 pub mod teb;
 #[cfg(target_arch = "x86_64")]
 pub mod threadctl;
