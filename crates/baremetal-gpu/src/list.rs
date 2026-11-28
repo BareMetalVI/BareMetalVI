@@ -2185,12 +2185,62 @@ pub(crate) fn take_counts() -> (u64, u64) {
 }
 
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BarrierGroup {
+    kind: u32,
+    count: u32,
+    barriers: *const u8,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TextureBarrier {
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    layout_before: u32,
+    layout_after: u32,
+    resource: This,
+    subresources: [u32; 6],
+    flags: u32,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(size_of::<BarrierGroup>() == 16);
+#[cfg(target_os = "macos")]
+const _: () = assert!(size_of::<TextureBarrier>() == 64);
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    #[cfg(target_os = "macos")]
+    if count > 0 && !_groups.is_null() && crate::native::textures::barrier_ownership() {
+        const TEXTURE_GROUP: u32 = 1;
+        const LAYOUT_UNDEFINED: u32 = u32::MAX;
+        const FLAG_DISCARD: u32 = 0x1;
+        // SAFETY: the title passes `count` 16-byte barrier groups.
+        let groups = unsafe { std::slice::from_raw_parts(_groups.cast::<BarrierGroup>(), count as usize) };
+        for g in groups {
+            if g.kind == TEXTURE_GROUP && g.count > 0 && !g.barriers.is_null() {
+                // SAFETY: texture barrier group with `g.count` 64-byte entries.
+                let tbs = unsafe {
+                    std::slice::from_raw_parts(g.barriers.cast::<TextureBarrier>(), g.count as usize)
+                };
+                for tb in tbs {
+                    if tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & FLAG_DISCARD) != 0 {
+                        crate::native::glue::barrier_gpu_owned(tb.resource);
+                    }
+                }
+            }
+        }
+    }
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
