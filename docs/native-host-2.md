@@ -734,9 +734,14 @@ groups (a count of 0 makes none). Every 64 presents one line `BAREMETAL_TRACE_RE
 the frame is done (`BAREMETAL_TRACE_INDIRECT_GPU`, the flow trace) miss what the title writes
 again or clears later in the frame. This title clears its tiled-lighting records within the
 frame, so only this trace gives their group counts. Shortcut: only the first record of a
-dispatch is counted. Test: `rec_trace::tests::a_record_makes_its_groups_unless_its_count_is_zero`.
+dispatch is counted. The copies' texture starts filled with `0xFFFF_FFFF`, and a frame is read only
+once none of its rows still holds that: the GPU can run seconds behind presents (a world load), and
+a row read before its copy ran used to count as no groups. A frame still unwritten 120 presents
+later counts those rows as `unread`; dispatches past 2,048 in a frame are counted as `over_cap`.
+The line goes to the run log (`tracing`). Test: `rec_trace::tests::a_record_makes_its_groups_unless_its_count_is_zero`.
 
-What it showed on the path with console compute pipelines (`BAREMETAL_CONSOLE_COMPUTE=1`, 330 s,
+What it showed, before rows were checked for being written (so a 0 there may be a row read too
+early; to measure again) on the path with console compute pipelines (`BAREMETAL_CONSOLE_COMPUTE=1`, 330 s,
 2026-11-29): of about 235 dropped compute programs, four had work. `898d9c1a5605ad81` had
 754,883 groups in 888 runs; `0c565c326d2764ae` and `20db23d0b37f4e9e` had 92,810 and 63,675;
 `6b9a7a8c152de2d7` had 35,412. 85 of the 86 refused tiled-lighting variants that write the
