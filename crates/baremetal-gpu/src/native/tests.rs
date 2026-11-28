@@ -1036,7 +1036,7 @@ fn clear_and_draw_into_render_target() {
             streams: &[VertexStream {
                 slot: 0,
                 stride: 32,
-                per_instance: false,
+                per_instance: false, constant: false,
             }],
             color: &[Format::Rgba8Unorm],
             depth: None,
@@ -1114,7 +1114,7 @@ fn a_draw_tests_against_the_depth_compute_wrote_through_an_unordered_view() {
             vs_layout: None,
             ps_layout: None,
             attributes: &attrs,
-            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false }],
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
             color: &[Format::Rgba8Unorm],
             depth: Some(Format::D32Float),
             depth_test: Some((false, Compare::LessEqual)),
@@ -1203,7 +1203,7 @@ fn depth_plane_srvs_and_render_sampled_twins_read_compute_and_depth_writes() {
             vs_layout: None,
             ps_layout: None,
             attributes: &attrs,
-            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false }],
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
             color: &[Format::Rgba8Unorm],
             depth: None,
             depth_test: None,
@@ -1342,7 +1342,7 @@ fn a_draw_with_no_render_target_is_dropped_alone() {
             streams: &[VertexStream {
                 slot: 0,
                 stride: 32,
-                per_instance: false,
+                per_instance: false, constant: false,
             }],
             color: &[Format::Rgba8Unorm],
             depth: None,
@@ -1641,7 +1641,7 @@ fn triangle_pipeline(h: &Host) -> Rc<<Metal as GraphicsBackend>::RenderPipeline>
         streams: &[VertexStream {
             slot: 0,
             stride: 32,
-            per_instance: false,
+            per_instance: false, constant: false,
         }],
         color: &[Format::Rgba8Unorm],
         depth: None,
@@ -1963,7 +1963,7 @@ fn zero_count_commands_are_not_recorded_and_still_check_pipeline() {
             streams: &[VertexStream {
                 slot: 0,
                 stride: 32,
-                per_instance: false,
+                per_instance: false, constant: false,
             }],
             color: &[Format::Rgba8Unorm],
             depth: None,
@@ -2052,7 +2052,7 @@ fn descending_pool_page_vertex_index_and_blit_spans_render_and_follow_remaps() {
             streams: &[VertexStream {
                 slot: 0,
                 stride: 32,
-                per_instance: false,
+                per_instance: false, constant: false,
             }],
             color: &[Format::Rgba8Unorm],
             depth: None,

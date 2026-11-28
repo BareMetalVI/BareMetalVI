@@ -735,8 +735,19 @@ fn emit_kept(
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, ShaderError> {
     let r = match emit_fast(c, native, p, st, io, res, options, keep, fit) {
-        Err(ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
-            lockstep::retry(c, native, p, io, res, options)
+        Err(ShaderError::Unsupported { what, .. }) if lockstep::fits(native, st, &options) => {
+            let r = lockstep::retry(c, native, p, io, res, options);
+            if r.is_err() && what == lower::SCALAR_LANE_JOIN {
+                // shortcut: lanes that skipped an arm keep their own edge's scalar there, which
+                // is not the console's; until lockstep takes these programs it is what they had.
+                lower::PER_LANE_SCALAR_JOINS.set(true);
+                let fast = emit_fast(c, native, p, st, io, res, options, keep, fit);
+                lower::PER_LANE_SCALAR_JOINS.set(false);
+                // Still refused: lockstep's reason, as before.
+                fast.or(r)
+            } else {
+                r
+            }
         }
         r => r,
     };

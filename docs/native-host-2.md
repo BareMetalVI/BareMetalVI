@@ -345,6 +345,8 @@ The class this opens is "a lane mask holding lanes elsewhere read as data: a pro
 
 Tests: `gfx_refusal_tests::a_32_lane_wave_translates_in_lockstep_where_the_fast_path_refuses`, `a_32_lane_program_runs_in_lockstep_with_a_barrier_every_wave_reaches_once`, `a_join_of_copies_of_two_values_is_refused_on_the_fast_path_and_runs_in_lockstep`; Metal (`split_wave_tests`): `a_joined_mask_spilled_to_a_lane_is_the_waves_number_in_a_32_lane_lockstep`, `each_32_lane_wave_of_a_group_follows_its_own_way_in_lockstep`, `a_register_two_ways_leave_differently_holds_what_the_wave_ran_last_in_a_32_lane_lockstep`.
 
+
+A scalar written on one arm of a lane-divergent branch is the wave's, not only the lanes' that took the arm: the console runs the arm when any lane is on, so the lanes that skipped it read the arm's value after the join. The fast path is per lane, so those lanes kept the value of the edge they took. The irradiance cache's counter add (`3a3c2b3f2364d207`, #54) shows it: the one lane the program elects (`s_ff1` of EXEC, `v_cmpx`) turns every lane on, sums the lane count over the wave and reads it with `v_readlane_b32 s7`; every lane then stores s7, but on the fast path only the elected lane had 27 and the others 0. So in a wave32 compute program (`lockstep::fits`) the fast path now refuses an SGPR phi at a join that is not uniform (`Lower::uniform_join`) whose edges bring different values ("a scalar register joined where lanes part"), and lockstep, exact for wave32, translates it. Where lockstep refuses such a program, `emit_kept` translates it on the fast path again with the old per-lane reading (`lower::PER_LANE_SCALAR_JOINS`), so nothing translated before is refused now; those programs keep the per-lane reading until lockstep takes them. Wave64 and graphics programs are unchanged. Test (Metal): `split_wave_tests::a_wave32_sum_of_one_lanes_count_over_the_whole_wave_reads_it_at_lane_0` (lane 5 had 27 and lanes 6 to 31 had 0 before).
 Corpus counts (dev against #61 on the three corpora): pending the fast sweep tool (#62).
 
 ### Lockstep's paired form for groups of several console waves (#376, `BAREMETAL_PAIRED_WAVES=1`)
@@ -518,3 +520,28 @@ Not swept: the host's other translations of a container (`thread_counts` dispatc
 
 Guess (`emit/lower.rs`, the export of a half): a pixel program interpolates an f16 attribute (`v_interp_p1ll_f16` into a register, `v_interp_p2_f16` reading it), then writes one half of that register with `v_fma_mixlo_f16` or `v_fma_mixhi_f16`, and a compressed colour export (`exp ... compr`) sends both halves. The other half still holds part of the first half's partial f32 result, which the host never forms (it interpolates in one step), so these programs were refused as "the first half of an interpolation". That half is exported as 0: it is the low or high bits of a partial interpolation, no colour a program means, so the channel is one the target ignores or the title does not read. On the corpus of `dev` 61a3004b this translates 63 of the 85 pixel programs refused so; the other 22 carry such a register through a join, which still refuses.
 
+
+## Indexed rectangle lists of one rectangle (#13)
+
+The host drew no indexed rectangle list (topology 17). Indexed expansion needs the three indices
+of each rectangle, and a strip's vertex program only has a vertex ID. `BAREMETAL_TRACE_RECTS=1`
+named the ones a world run still dropped (369 in a 480 s run, 128 of them in world frames):
+one vertex and pixel program pair. Every draw was an `ExecuteIndirect` of one record: 4 indices,
+0 to 1,620 instances, first index 0, base vertex 0. The bound index buffer held 8 bytes, the
+16-bit indices `[0, 1, 2, 3]`. The vertex program reads its stage-in corner attribute and picks
+its tile from a buffer by its instance ID. It never reads its vertex ID.
+
+Such a draw is instances of the index buffer's one rectangle. When the bound index buffer holds 3
+to 5 indices counting up from 0 (`glue::one_rect_indices`), the host makes the strip pipeline's
+one-rectangle variant (`Graphics::one_rect`). Its vertex streams use Metal's constant step
+function, so every instance reads the same three corners, and the instance ID is the console's.
+A direct draw becomes `(4, instances, 0, first instance)`. An indirect record goes to the gate as
+`DrawCall::InstancedRect` (kind 5), which writes the same words from the record on the GPU.
+
+* A record of more than one rectangle (over 5 indices), or one that does not start at vertex 0
+  (first index plus base vertex), draws nothing. The host cannot index such a draw, and the
+  record is only known on the GPU. A direct draw like that is still dropped.
+* Guess: an index buffer that holds anything else stays dropped. Drawing it would need the
+  vertex program to read its indices.
+* Shortcut: the one-rectangle variant's console vertex IDs are still the strip's,
+  `3 * instance + corner`. The title's program of these draws does not read them.

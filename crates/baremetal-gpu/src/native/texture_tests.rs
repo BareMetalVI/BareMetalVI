@@ -1435,84 +1435,128 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
     if super::host().is_none() {
         return;
     }
-    let dxil = include_bytes!("../../../baremetal-metal/tests/fixtures/tex_fill.dxil");
+    let float_fill = include_bytes!("../../../baremetal-metal/tests/fixtures/tex_fill.dxil");
+    let uint_fill = include_bytes!("../../../baremetal-metal/tests/fixtures/water_minmax_fill.dxil");
     const W: u32 = 64;
     // A title host of its own: no timer thread, and a pool no other test shares.
     let mut t = Title::new(baremetal_metal::metal::Metal::new().unwrap(), Default::default());
-    let mem = Alias::new((64 << 10).max(page_size())).unwrap();
-    let info = PoolInfo { id: 9131, base: mem.primary as usize, len: mem.len, memory_entry: None };
-    t.host.memory().pool_created(&info);
-    t.host.memory().mapped(mem.alias as usize, mem.len, &info, 0);
+    let mem = Alias::new((512 << 10).max(page_size())).unwrap();
+    let pool_info = PoolInfo { id: 9131, base: mem.primary as usize, len: mem.len, memory_entry: None };
+    t.host.memory().pool_created(&pool_info);
+    t.host.memory().mapped(mem.alias as usize, mem.len, &pool_info, 0);
     let pool = Pool { mem };
-    t.set_texture_back(true);
-    for (n, swizzle) in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_D_X].into_iter().enumerate() {
-        // Flags 4: unordered access. DXGI 28: RGBA8.
-        let res = crate::resource::test_texture_at(pool.va(0), (u64::from(W), W), 1, 28, swizzle.0, 4);
+    for (n, (swizzle, width, format)) in [
+        (Swizzle::LINEAR, W, 28),
+        (Swizzle::SW_4KB_S, W, 28),
+        (Swizzle::SW_64KB_D_X, W, 28),
+        (Swizzle::SW_64KB_D_X, 256, 41), // Height: R32_FLOAT.
+        (Swizzle::SW_64KB_D_X, 256, 16), // Displacement: R32G32_FLOAT.
+        (Swizzle::SW_64KB_D_X, 64, 16),  // Reduced displacement: R32G32_FLOAT.
+        (Swizzle::SW_64KB_D_X, 128, 36), // Min/max: R16G16_UINT.
+    ].into_iter().enumerate() {
+        use crate::native::textures::BackMode;
+        let label = format!("{width}x{width} DXGI {format} {swizzle:?}");
+        let mode = if format == 28 { BackMode::All } else { BackMode::Water };
+        t.back.set_mode(&t.host, mode);
+        let dxil: &[u8] = if format == 36 { uint_fill } else { float_fill };
+        let res = crate::resource::test_texture_at(pool.va(0), (u64::from(width), width), 1, format, swizzle.0, 4);
         let info = crate::resource::texture_info(res).unwrap();
         let key = res as usize;
         pool.write(0, &vec![0u8; info.size]);
         // The title's descriptor memory: one UAV (format, 2D, mip 0).
         let slots = vec![0u32; 8 * 8];
         let handle = slots.as_ptr() as u64;
-        let uav = [28u32, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+        let uav = [format, 4, 0, 0, 0, 0, 0, 0, 0, 0];
         crate::descriptor::create_uav(std::ptr::null(), res, std::ptr::null(), &uav, handle);
         let (queue, fence) = (1 + n, 11 + n);
         t.texture_created(key, info.clone());
-        assert!(t.realize(key), "{swizzle:?}");
+        assert!(t.realize(key), "{label}: realization");
         let heap = t.host.heap(HeapKind::Resource, handle, 8).unwrap();
         let pso = t.host.compute_pipeline(dxil, [8, 8, 1]).unwrap();
-        let mut l = NativeList::default();
-        l.set_heaps(Some(&heap), None);
-        l.set_compute_pipeline(&pso);
-        l.set_compute_root_table(0, &heap, 0);
-        l.dispatch(W / 8, W / 8, 1).unwrap();
+        let dispatch = || {
+            let mut list = NativeList::default();
+            list.set_heaps(Some(&heap), None);
+            list.set_compute_pipeline(&pso);
+            list.set_compute_root_table(0, &heap, 0);
+            list.dispatch(width / 8, width / 8, 1).unwrap();
+            list
+        };
         t.ensure_queue(queue).unwrap();
         let (copied, bytes, checks) = (t.stats.copied_back, t.stats.copied_back_bytes, t.stats.copy_back_checks);
-        t.submit(queue, vec![(l, vec![])]);
-        t.signal_queue(queue, fence, 0, 1);
+        let mut value = 1;
+        if format == 41 {
+            t.submit(queue, vec![(dispatch(), vec![])]);
+            t.signal_queue(queue, fence, 0, value);
+            // Replace the mapping even though the pool, offset, and every byte are identical.
+            let pools = t.host.memory();
+            pools.unmapped(pool.mem.alias as usize, pool.mem.len);
+            pools.mapped(pool.mem.alias as usize, pool.mem.len, &pool_info, 0);
+            let start = std::time::Instant::now();
+            while !t.try_wait(fence, 0, value) {
+                assert!(start.elapsed().as_secs() < 10, "the dispatch did not complete");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(t.stats.copy_back_checks, checks, "checked a stale mapping");
+            assert_eq!(t.stats.copied_back, copied, "wrote into a stale mapping");
+            value += 1;
+        }
+        t.submit(queue, vec![(dispatch(), vec![])]);
+        t.signal_queue(queue, fence, 0, value);
         let start = std::time::Instant::now();
-        while !t.try_wait(fence, 0, 1) {
+        while !t.try_wait(fence, 0, value) {
             assert!(start.elapsed().as_secs() < 10, "the dispatch did not complete");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert_eq!(t.stats.copied_back, copied + 1, "{swizzle:?}: counted");
-        assert!(t.stats.copy_back_checks > checks, "{swizzle:?}: checked");
-        assert_eq!(t.stats.copied_back_bytes, bytes + info.size as u64, "{swizzle:?}");
+        assert_eq!(t.stats.copied_back, copied + 1, "{label}: counted");
+        assert!(t.stats.copy_back_checks > checks, "{label}: checked");
+        assert_eq!(t.stats.copied_back_bytes, bytes + info.size as u64, "{label}");
         // The value shows, so the memory is there already.
         let mut out = vec![0u8; info.size];
         assert!(crate::native::safe_read(pool.va(0) as *const u8, &mut out));
-        let linear: Vec<u8> = (0..W)
-            .flat_map(|y| (0..W).flat_map(move |x| [x as u8, y as u8, 64, 255]))
-            .collect();
-        let mut want = vec![0u8; info.size];
-        info.layout
-            .tile(&mut want, 0, 0, &linear, W as usize * 4, linear.len())
-            .unwrap();
-        assert!(out == want, "{swizzle:?}: title memory is not the retiled texels");
+        let texel_bytes = info.layout.desc.element_bytes as usize;
+        let row = width as usize * texel_bytes;
+        let mut linear = vec![0u8; row * width as usize];
+        let pitch = linear.len();
+        info.layout.detile(&out, 0, 0, &mut linear, row, pitch).unwrap();
+        for (i, pixel) in linear.chunks_exact(texel_bytes).enumerate() {
+            let (x, y) = (i % width as usize, i / width as usize);
+            match format {
+                41 | 16 => {
+                    // The float shader writes (x, y, 64, 255) / 255. Read every channel
+                    // present in the texture, including both displacement components.
+                    for (channel, want) in pixel.chunks_exact(4).zip([x, y]) {
+                        let actual = f32::from_le_bytes(channel.try_into().unwrap());
+                        assert!((actual - want as f32 / 255.0).abs() < 1e-6, "{label} at {x},{y}: {actual}");
+                    }
+                }
+                36 => {
+                    let lo = u16::from_le_bytes(pixel[..2].try_into().unwrap());
+                    let hi = u16::from_le_bytes(pixel[2..].try_into().unwrap());
+                    assert_eq!((lo, hi), (0x1234 + x as u16, 0xAB00 + y as u16), "{label} at {x},{y}");
+                }
+                _ => assert_eq!(pixel, [x as u8, y as u8, 64, 255], "{label} at {x},{y}"),
+            }
+        }
         // Our own write is not mistaken for the title's: nothing is uploaded again.
         let uploads = t.uploads_of(key);
         t.sync_textures();
-        assert_eq!(t.uploads_of(key), uploads, "{swizzle:?}");
+        assert_eq!(t.uploads_of(key), uploads, "{label}");
         // The title writes the memory while the same work runs: its bytes stay.
-        let mut l = NativeList::default();
-        let heap = t.host.heap_at(handle).unwrap().0;
-        l.set_heaps(Some(&heap), None);
-        l.set_compute_pipeline(&pso);
-        l.set_compute_root_table(0, &heap, 0);
-        l.dispatch(W / 8, W / 8, 1).unwrap();
-        t.submit(queue, vec![(l, vec![])]);
-        t.signal_queue(queue, fence, 0, 2);
+        value += 1;
+        t.submit(queue, vec![(dispatch(), vec![])]);
+        t.signal_queue(queue, fence, 0, value);
         pool.write(0, &vec![0x5Au8; info.size]);
         let start = std::time::Instant::now();
-        while !t.try_wait(fence, 0, 2) {
+        while !t.try_wait(fence, 0, value) {
             assert!(start.elapsed().as_secs() < 10, "the dispatch did not complete");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(crate::native::safe_read(pool.va(0) as *const u8, &mut out));
-        assert!(out.iter().all(|&b| b == 0x5A), "{swizzle:?}: the title's own write was overwritten");
+        assert!(out.iter().all(|&b| b == 0x5A), "{label}: the title's own write was overwritten");
         t.host.drop_heap(handle);
         t.host.forget_resource(key);
         t.texture_released(key);
+        eprintln!("{label}: verified {} texels through Metal readback", width * width);
     }
 }
 
@@ -3001,7 +3045,7 @@ fn sampling_list(
             vs_layout: None,
             ps_layout: None,
             attributes: &attrs,
-            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false }],
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
             color: &[Format::Rgba8Unorm],
             depth: None,
             depth_test: None,
