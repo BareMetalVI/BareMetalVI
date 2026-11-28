@@ -1002,6 +1002,83 @@ fn view_address_fields_the_table_gives_as_0_are_refused() {
 }
 
 #[test]
+fn a_size_query_of_a_view_at_a_descriptor_index_reads_the_table() {
+    use crate::native::tests::{fspx, fspx_resource};
+    // The view addresses at table dword 8 (`s[8:11]`, a buffer's four dwords in a table at
+    // s[4:5]). A size query scales a descriptor index to whole descriptors into s12 and adds it
+    // to the table, loading dwords 0-3 into s[24:27]; `read` leaves what it keeps in s20, which
+    // is stored.
+    let code_of = |read: &[u32], scaled: bool| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0 (the table's high half)
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xBE8C_0381, // s_mov_b32 s12, 1 (the descriptor index)
+        ];
+        code.extend_from_slice(if scaled {
+            &[0x8F0C_850C] // s_lshl_b32 s12, s12, 5
+        } else {
+            &[0xBE8C_03FF, 0x0000_0004] // s_mov_b32 s12, 4 (a dword into the descriptor)
+        });
+        code.extend_from_slice(&[
+            0x8006_040C, // s_add_u32 s6, s4, s12
+            0x8007_FDFF,
+            0x0000_0000, // s_add_u32 s7, scc, 0
+            0xF408_0603,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[6:7], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        ]);
+        code.extend_from_slice(read);
+        code.extend_from_slice(&[
+            0x7E02_0214, // v_mov_b32 v1, s20
+            0xE070_0000,
+            0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        code
+    };
+    let program = |read: &[u32], scaled: bool| {
+        let resources = [
+            fspx_resource(3, 3, 0, 0, 4, 0),
+            fspx_resource(0, 3, 8, 0, 4, 0),
+        ];
+        let part = fspx(&bytes_of(&code_of(read, scaled)), 5 << 1, [32, 1, 1], true, &resources);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    let and = |src: u32, mask: u32| vec![0x8714_FF00 | src, mask]; // s_and_b32 s20, s<src>, mask
+    // A size query's readers: dword 1's width bits, dword 2's width and height, dword 3's
+    // levels, and the null test of dword 1 against 0 that decides whether to size at all.
+    let accepted = [
+        // Dword 1's low bits are a buffer's, the table gives them as 0: the buffer reading.
+        and(25, 0xFF),
+        and(25, 0xC000_0000),
+        and(26, 0x3FFF_FFFF),
+        and(27, 0xF00F_FFFF),
+        vec![0xBF00_8019, 0x8514_8081], // s_cmp_eq_i32 s25, 0; s_cselect_b32 s20, 1, 0
+        vec![0xBF00_8019, 0x8714_FF1A, 0x3FFF_FFFF], // null test, then the height of dword 2
+    ];
+    for read in accepted {
+        let shader = translate_with(&program(&read, true), Options::default());
+        assert!(shader.as_ref().is_ok_and(|s| s.view_addresses), "{read:x?}: {:?}", shader.err());
+    }
+    // A reader the table cannot feed keeps the refusal, and so does a load of the second half
+    // of the descriptor (dwords 1-4): the kind of view is not known.
+    let prefix = "a view address field the table gives as 0: ";
+    for (read, scaled, why) in [
+        (and(25, 0x1FFF_FFFF), true, "a buffer's stride or swizzle"),
+        (and(25, 0x3FFF_FFFF), true, "a buffer's stride or swizzle"),
+        (and(26, 0x3FFF_FFFF), false, "a buffer's record count or format"),
+    ] {
+        let err = translate_with(&program(&read, scaled), Options::default()).err();
+        assert!(
+            matches!(err, Some(ShaderError::Unsupported { what, .. })
+                if what.strip_prefix(prefix) == Some(why)),
+            "{read:x?}: {err:?}"
+        );
+    }
+}
+
+#[test]
 fn refusal2_pixel_system_inputs_lower_when_declared() {
     // Reads v0..v6 = Position.xyzw, FrontFace, Ancillary, SampleCoverage
     let code = [
