@@ -537,6 +537,16 @@ A fourth run with the `ds_append` change (Enter every 3 s up to 300 s, 360 s) bo
 
 Not established: whether those programs run on any later dispatch, and whether the light targets become non-zero. That waits for a world that keeps presenting.
 
+**After merging `dev` (29 November, 3,243 shaders, `--no-cache`).** `dev` 3,097 translated and 146 refused; this branch 3,098 and 145, with no timeouts in either. The only differences are `3eb987c4` (now translated) and `785aac59` (a new reason): no regression and no changed output. With the three forms off, the same 19 programs are refused with this issue's message. With the default forms:
+
+* 12 translate: the 8 above, `3eb987c4`, and `cea489b7`, `fa229615`, `7a9921fa` (which `dev`'s descriptor work now takes).
+* 3 are refused with "a register joining a lane mask and data, read as data": `22bac47e`, `eee76bf6`, `785aac59`. `eee76bf6` and `785aac59` are refused in game.
+* 4 are refused with "a title barrier not proved exactly once on every group path": `607fa9c7`, `7675b795`, `898d9c1a`, `95d5d072`. `898d9c1a` is refused in game. The barrier-loop unrolling (`emit/unroll.rs`) takes none of them. In `607fa9c7` and `95d5d072`, the barrier loop's trip count is not a constant (or is over 8). `7675b795` and `898d9c1a` have no loop that ends in a back `s_cbranch_scc0`/`scc1`, which is the only loop the unrolling looks at.
+
+No shader is refused with this issue's message on the default path. No open issue covers either remaining reason.
+
+Two headless runs of the merged branch with the README's lit-world switches (`--console series-x`, 480 s and 600 s, `BAREMETAL_TRACE_PASSES`) never reached the world. Frames stalled on Metal compiles and dev's prewarm (16,384 shaders before the title) while the machine's load average was 25 to 32 from other builds. None of the 19 programs was registered, and neither run had a GPU error. The light-target check is still not done. A run on an idle machine (or windowed, as #1's check was) is the next step.
+
 ## Sweeping a shader corpus
 
 A translator change can be checked against every shader a title registers without running the title again: dump the containers once, translate them all with the tree before the change and with the tree after it, and compare what came out. Counts alone hide a wrong accept (a shader that still translates, to something else), so a sweep keeps a fingerprint of each translation's output beside its outcome.
