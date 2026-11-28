@@ -567,3 +567,14 @@ A direct draw becomes `(4, instances, 0, first instance)`. An indirect record go
   vertex program to read its indices.
 * Shortcut: the one-rectangle variant's console vertex IDs are still the strip's,
   `3 * instance + corner`. The title's program of these draws does not read them.
+
+## Gates of a pass together (#23)
+
+Every `ExecuteIndirect` record goes through a gate before it runs (docs/native-host.md, "ExecuteIndirect").
+A pass's gates write into one buffer, a record every 40 bytes (`Metal::gate_buffer`), and a render pass's
+records are all gated by one dispatch of a thread a record (`Metal::encode_gates`, kernel `gates`): it reads a
+table of the count words' and the records' GPU addresses, so the pass names their buffers and binds none. A
+compute pass's records are still gated one by one, each just before its dispatch: an earlier dispatch of the
+pass may write a later one's record. A world frame gates about 4,700 records, nearly all of them mesh draws;
+while each had a buffer and a dispatch of its own, the gates were 13.3 ms of a frame's 25.2 ms of encoding
+under the host lock (2.8 us a record, most of it the buffer); they are 1.0 ms of 12.0 ms now.
