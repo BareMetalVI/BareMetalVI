@@ -159,6 +159,9 @@ pub fn format(dxgi: u32) -> Option<Format> {
         40 => Format::D32Float,
         // D32_FLOAT_S8X24_UINT (19, 20) and the console's variant (44, 45).
         19 | 20 | 44 | 45 => Format::D32FloatS8,
+        // The stencil-plane views X32_TYPELESS_G8X24_UINT (22, and console 120 via `pc_format`)
+        // and X24_TYPELESS_G8_UINT (47): the stencil, read from green.
+        22 | 47 => Format::X32Stencil8,
         71 => Format::Bc1,
         74 => Format::Bc2,
         77 => Format::Bc3,
