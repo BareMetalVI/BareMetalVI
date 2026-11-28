@@ -208,6 +208,7 @@ pub(crate) extern "system" fn create(
     // SAFETY: the title passes `size` bytes.
     let blob = unsafe { std::slice::from_raw_parts(blob, size) }.to_vec();
     tracing::debug!(size, "root signature");
+    crate::root_trace::created(&blob);
     let root = Box::new(RootSignature {
         object: Object::new(&FUNCTIONS),
         blob,

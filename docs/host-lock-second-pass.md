@@ -171,6 +171,10 @@ frame accounting; the 33 host mirror tests also with mirror cache, table clean,
 and buffer fast paths disabled; three CPU benchmarks and the table-clean-off
 comparison. No Metal-dependent test or game was run. Changes remain uncommitted.
 
+## Following the title's pages only where they changed
+
+`BAREMETAL_FOLLOW_CHANGED=0` makes following the title's pages under heap buffer views (`NativeHost::follow_title_pages`) walk every followed view again, as before. On by default it walks only the views over title ranges whose mappings changed since the last look, from the pool table's change log (`PoolTable::changed_since`, the last 16,384 changes); every view when the log does not reach back that far. A world heap follows ~800,000 views and the look ran ~5 times a frame (the pool table changes thousands of times a second while the world streams): ~65 ms a frame under the lock, ~25 ms with this.
+
 ## Deferred descriptor mirrors
 
 `BAREMETAL_MIRROR_DEFER=1` (off by default) defers the mirrors of descriptor copies (`CopyDescriptors`) into view and sampler heaps: a title thread that copies while another thread holds the host lock queues the mirrors and goes on; whoever takes the lock next mirrors the queue first, in order, so every submission, sync and heap release still sees every descriptor copied before it (`heap_released` takes the lock, so a heap's queued mirrors are made before it goes). Two kinds are never queued: a view's creation (its mirror places the texture it names, and a queued mirror reads the slot when it is drained, by which time the title may have reused it), and a mirror into a heap that is not a view or sampler heap (render target and depth heaps are released without the lock). Title threads waited ~1.5 s a world frame (summed) in mirrors on dev. `mirrors_deferred` counts the queued ones with `BAREMETAL_TRACE_FRAME_TIME=1`. Tests keep it off (they free records without releasing a heap); the queue's own test turns it on for its threads.

@@ -1382,7 +1382,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
     // changed since the last look if the looks get slow.
     fn follow_title_pages(&self) {
         let generation = self.memory.generation();
-        if self.followed.replace(generation) == generation {
+        let since = self.followed.replace(generation);
+        if since == generation {
+            return;
+        }
+        // BAREMETAL_FOLLOW_CHANGED (on by default; `=0` walks every view as before): only the
+        // views over ranges whose mappings changed since the last look are walked (the pool
+        // table's change log, `PoolTable::changed_since`); every view when the log does not reach
+        // back that far. Measured before: this look ran about 5 times a world frame over ~800,000
+        // views, the bulk of ~65 ms a frame of submission bookkeeping under the lock.
+        static FOLLOW_CHANGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let only_changed = *FOLLOW_CHANGED.get_or_init(|| std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"));
+        let changed = if only_changed { self.memory.changed_since(since) } else { None };
+        let touches = |range: (u64, u64)| match &changed {
+            None => true,
+            Some(c) => {
+                let (a, b) = (range.0 as usize, range.1 as usize);
+                // The first change ending after `a`; it touches when it starts before `b`.
+                let i = c.partition_point(|&(_, end)| end <= a);
+                c.get(i).is_some_and(|&(start, _)| start < b)
+            }
+        };
+        if changed.as_ref().is_some_and(|c| c.is_empty()) {
             return;
         }
         let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
@@ -1406,6 +1427,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .iter()
                 .filter_map(|(index, &(addr, len, was))| {
                     let now = match Self::alias_range(addr, len) {
+                        Some(range) if !touches(range) => return None,
                         Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
                         None => None,
                     };
@@ -2652,6 +2674,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::TableClean, 1);
                     frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
                 }
+                super::descriptor_trace::record(h.start, slot, (*at, end), 0, 0);
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -2775,7 +2798,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if complete && whole && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             }) { self.clean_tables.mark(table, dependencies); }
-            super::descriptor_trace::record(h.start, checked, changed);
+            super::descriptor_trace::record(h.start, slot, (*at, end), checked, changed);
         }
     }
 

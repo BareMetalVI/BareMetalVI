@@ -218,6 +218,11 @@ impl Shader {
         }
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn for_test(stage: &'static str, bytes: &[u8]) -> Shader {
+        Self::new(stage, bytes)
+    }
+
     /// The translation for the native host, made on first use; the reason if there is none.
     #[cfg(target_os = "macos")]
     pub(crate) fn native(&self) -> Result<&Arc<baremetal_shader::emit::HostShader>, &str> {
@@ -263,39 +268,103 @@ pub(crate) fn link_key(mesh: &[u8], pixel: Option<&[u8]>) -> LinkKey {
 }
 
 /// The mesh and pixel containers linked, the mesh program made to fit Metal's limit if `fit`.
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn link(mesh: &[u8], pixel: Option<&[u8]>, fit: bool) -> Result<Linked, String> {
+    link_fitted(mesh, pixel, fit, crate::native::shaders::options()).map(Linked::from_fitted)
+}
+
+#[cfg(target_os = "macos")]
+fn link_fitted(
+    mesh: &[u8],
+    pixel: Option<&[u8]>,
+    fit: bool,
+    options: baremetal_shader::emit::Options,
+) -> Result<baremetal_shader::emit::FittedMesh, String> {
     use baremetal_shader::emit;
-    let options = crate::native::shaders::options();
     let made = if fit {
         emit::translate_fitted(mesh, pixel, options)
     } else {
-        emit::translate_linked(mesh, pixel, options)
-            .map(|(mesh, pixel)| emit::FittedMesh { passes: vec![mesh], pixel, fit: emit::Fitted::AsLinked })
+        emit::translate_linked(mesh, pixel, options).map(|(mesh, pixel)| emit::FittedMesh {
+            passes: vec![mesh],
+            pixel,
+            fit: emit::Fitted::AsLinked,
+        })
     };
-    made.map(|m| Linked {
-        passes: m.passes.into_iter().map(Arc::new).collect(),
-        pixel: m.pixel.map(Arc::new),
-        fit: m.fit,
-    })
-    .map_err(|e| e.to_string())
+    made.map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+impl Linked {
+    fn from_fitted(m: baremetal_shader::emit::FittedMesh) -> Self {
+        Self {
+            passes: m.passes.into_iter().map(Arc::new).collect(),
+            pixel: m.pixel.map(Arc::new),
+            fit: m.fit,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn linked_settings(options: &baremetal_shader::emit::Options, fit: bool) -> String {
+    format!("{options:?};fit={fit}")
+}
+
+#[cfg(target_os = "macos")]
+type LinkedMap = Mutex<HashMap<LinkKey, Arc<OnceLock<Result<Linked, String>>>>>;
+
+#[cfg(target_os = "macos")]
+fn linked_slots() -> &'static LinkedMap {
+    static SLOTS: OnceLock<LinkedMap> = OnceLock::new();
+    SLOTS.get_or_init(Default::default)
 }
 
 #[cfg(target_os = "macos")]
 impl Shader {
-    /// Link before conversion, with the native page-table layout and wave32 host options, and
-    /// make the mesh program fit Metal's mesh output limit (`translate_fitted`; with
-    /// `BAREMETAL_MESH_FIT=0` it is left as linked). Kept by the content of both containers: the
-    /// outputs a mesh program keeps, their order and its passes depend on the pixel program it
-    /// is linked to, so one mesh program has a translation per pixel partner.
-    pub(crate) fn native_linked(&self, pixel: Option<&Shader>) -> Result<Linked, String> {
-        static CACHE: std::sync::OnceLock<Mutex<HashMap<LinkKey, Result<Linked, String>>>> = std::sync::OnceLock::new();
+    /// Whether [`Self::native_linked`] already has `(self, pixel)` in memory or in the on-disk
+    /// linked shader cache (`#112`).
+    pub(crate) fn linked_ready(&self, pixel: Option<&Shader>) -> bool {
         let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
         let key = link_key(&mesh, ps.as_deref());
-        let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-        cache.entry(key).or_insert_with(|| {
-            let linked = link(&mesh, ps.as_deref(), crate::native::shaders::mesh_fit())?;
+        if linked_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .is_some_and(|slot| slot.get().is_some())
+        {
+            return true;
+        }
+        let settings = linked_settings(&crate::native::shaders::options(), crate::native::shaders::mesh_fit());
+        crate::linked_cache::present(&mesh, ps.as_deref(), &settings)
+    }
+
+    /// Link before conversion, with the native page-table layout and wave32 host options, and
+    /// make the mesh program fit Metal's mesh output limit (`translate_fitted`; with
+    /// `BAREMETAL_MESH_FIT=0` it is left as linked). Kept in memory per `(mesh, pixel)` pair and
+    /// persisted on disk through [`crate::linked_cache`].
+    pub(crate) fn native_linked(&self, pixel: Option<&Shader>) -> Result<Linked, String> {
+        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let key = link_key(&mesh, ps.as_deref());
+        let slot = Arc::clone(
+            linked_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(key)
+                .or_insert_with(|| Arc::new(OnceLock::new())),
+        );
+        slot.get_or_init(|| {
+            let options = crate::native::shaders::options();
+            let fit = crate::native::shaders::mesh_fit();
+            let settings = linked_settings(&options, fit);
+            crate::native::shaders::keep(&mesh);
+            if let Some(ps_bytes) = ps.as_deref() {
+                crate::native::shaders::keep(ps_bytes);
+            }
+            let fitted = crate::linked_cache::get_or_translate(&mesh, ps.as_deref(), &settings, || {
+                link_fitted(&mesh, ps.as_deref(), fit, options)
+            })?;
+            let linked = Linked::from_fitted(fitted);
             use baremetal_shader::emit::Fitted;
             match linked.fit {
                 Fitted::AsLinked => {}
@@ -313,7 +382,8 @@ impl Shader {
                 ),
             }
             Ok(linked)
-        }).clone()
+        })
+        .clone()
     }
 
     /// Whether the translation for the native host is made (or refused) already.
@@ -852,6 +922,15 @@ pub(crate) fn console_pipelines() -> bool {
     *ON.get_or_init(|| std::env::var_os("BAREMETAL_CONSOLE_PIPELINES").is_none_or(|v| v != "0"))
 }
 
+/// `BAREMETAL_CONSOLE_COMPUTE=1`: answer device method 0x218 (a compute pipeline from a console
+/// description) even with `BAREMETAL_CONSOLE_PIPELINES=0`. Compute pipelines carry all their
+/// pieces, so there is nothing to guess; without them the title takes a lighting path with no
+/// screen-probe tracing (#54, #1). Graphics stay on stream pipelines.
+pub(crate) fn console_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| console_pipelines() || std::env::var_os("BAREMETAL_CONSOLE_COMPUTE").is_some_and(|v| v == "1"))
+}
+
 /// Device methods 0x1c8 and 0x218: a pipeline state from a console description whose layout is
 /// not known yet (`(desc, iid, out)`, the pipeline state's IID; title+0x2477578 and +0x24800d5).
 /// With graphics inference enabled on macOS, read the shader pieces of the first slot.
@@ -975,7 +1054,7 @@ pub(crate) extern "system" fn create_compute_pieces(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    if !console_pipelines() {
+    if !console_compute() {
         return object::E_NOTIMPL;
     }
     if desc.is_null() {

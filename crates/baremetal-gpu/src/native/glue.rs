@@ -2225,7 +2225,20 @@ fn make_host_pipe(
             t.refused_translation(&name, "console amplification/other stages are not translated".into());
             return Pipe::MeshRefused(super::title::MeshRefusal::ConversionFailed);
         }
-        let pixel = stages.iter().find(|s| s.0 == "pixel").map(|s| s.1.as_ref());
+        let pixel_arc = stages.iter().find(|s| s.0 == "pixel").map(|s| Arc::clone(&s.1));
+        let pixel = pixel_arc.as_deref();
+        if frame_left().is_zero() && !mesh.linked_ready(pixel) {
+            let mesh = Arc::clone(mesh);
+            let label = match &pixel_arc {
+                Some(p) => format!("{} {} linked", mesh.hash, p.hash),
+                None => format!("{} linked", mesh.hash),
+            };
+            put_off(label, move || {
+                let _ = mesh.native_linked(pixel_arc.as_deref());
+            });
+            t.shaders.put_off += 1;
+            return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+        }
         return match (graphics.as_ref(), mesh.native_linked(pixel)) {
             // Use the source mesh identity for the once-per-shader output-limit warning,
             // regardless of the stream's stage order or which pixel shader it pairs with.
@@ -4806,6 +4819,29 @@ impl<F: FnMut()> Drop for Defer<F> {
     fn drop(&mut self) {
         (self.0)()
     }
+}
+
+#[cfg(test)]
+pub(crate) fn with_spent_frame_budget<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
+        }
+    }
+    let _title = lock();
+    let _reset = Reset;
+    spend_frame_budget();
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn make_host_pipe_for_test(
+    t: &mut MetalTitle,
+    stages: Vec<(&'static str, Arc<crate::pipeline::Shader>)>,
+    graphics: Option<Graphics>,
+) -> Pipe<Metal> {
+    make_host_pipe(t, stages, graphics, false)
 }
 
 #[cfg(test)]
