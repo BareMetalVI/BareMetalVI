@@ -255,6 +255,7 @@ pub unsafe fn run_entry_with(
     super::dump::start_hold_byte();
     super::dump::start_write_trap();
     super::dump::start_spin_trace();
+    super::pool_watch::start(image.base());
     super::bridge::start_profile();
     let dlls = dlls.to_vec();
     let failure = std::sync::Arc::new(Mutex::new(None::<String>));

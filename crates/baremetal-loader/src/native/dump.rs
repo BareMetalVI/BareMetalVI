@@ -624,15 +624,16 @@ fn image_refs(value: usize, (base, len): (usize, usize)) -> Vec<usize> {
 }
 
 /// The pool probe's lines for a spinner (`BAREMETAL_TRACE_SPIN`): numbers and addresses only.
-fn pool_probe(s: &Snapshot, image: Option<(usize, usize)>) -> Vec<String> {
-    let Some(ctx) = s.ctx else { return vec!["pool probe: no registers".into()] };
+fn pool_probe(s: &Snapshot, image: Option<(usize, usize)>) -> (Vec<String>, Vec<usize>) {
+    let Some(ctx) = s.ctx else { return (vec!["pool probe: no registers".into()], Vec::new()) };
     let mut values: Vec<usize> = ctx.gpr.iter().map(|&v| v as usize).collect();
     values.extend(s.stack.iter().take(256).map(|&v| v as usize));
     let hits = lookups(&values, &|at| read_checked(at));
     if hits.is_empty() {
-        return vec!["pool probe: no handle and pool descriptor among the registers and stack agree".into()];
+        return (vec!["pool probe: no handle and pool descriptor among the registers and stack agree".into()], Vec::new());
     }
-    hits.iter()
+    let words = hits.iter().map(|(_, h, d, _)| d.generations + 4 * h.slot as usize).collect();
+    let lines = hits.iter()
         .map(|(k, h, d, word)| {
             let refs = |v| image.map_or(Vec::new(), |i| image_refs(v, i));
             format!(
@@ -654,7 +655,34 @@ fn pool_probe(s: &Snapshot, image: Option<(usize, usize)>) -> Vec<String> {
                 refs(d.generations),
             )
         })
-        .collect()
+        .collect();
+    (lines, words)
+}
+
+/// The kept writes of a generation word (`BAREMETAL_WATCH_POOL`), as lines.
+fn word_history(at: usize, now: u64) -> Vec<String> {
+    use super::pool_watch;
+    if !pool_watch::range().is_some_and(|(s, e)| (s..e).contains(&at)) {
+        return vec![format!("pool watch: {at:#x} is not watched")];
+    }
+    let (seen, dropped, unstepped, early) = pool_watch::counts();
+    let mut lines = vec![format!(
+        "pool watch: writes to {at:#x} (of {seen} faults, {dropped} dropped by a full ring, {unstepped} not stepped, {early} early traps):"
+    )];
+    for w in pool_watch::history(at) {
+        let ago = pool_watch::ticks_to_ns(now.saturating_sub(w.time)) as f64 / 1e9;
+        lines.push(format!(
+            "pool watch:   {ago:.3} s before: thread port {:#x} wrote {:#x} -> {:#x} (generation {} -> {}, {}) from image+ {:x?}",
+            w.port,
+            w.before,
+            w.after,
+            w.before >> 17,
+            w.after >> 17,
+            if w.after & 0x1_ffff == 0x1_ffff { "live".to_string() } else { format!("free, link {:#x}", w.after & 0x1_ffff) },
+            w.chain,
+        ));
+    }
+    lines
 }
 
 /// `BAREMETAL_TRACE_SPIN=<ms>`: samples every title thread's `rip` at that interval. A thread
@@ -680,8 +708,9 @@ pub fn start_spin_trace() {
             for (teb, port, id, site) in spin_sample(&sites, &mut tracker) {
                 let s = &sites[site];
                 spinners += 1;
-                let (line, probe) = snapshot(teb, port, &mut raw)
-                    .map_or((String::new(), Vec::new()), |snap| (describe(id, &snap), pool_probe(&snap, image)));
+                let now = super::pool_watch::now();
+                let (line, (probe, words)) = snapshot(teb, port, &mut raw)
+                    .map_or((String::new(), (Vec::new(), Vec::new())), |snap| (describe(id, &snap), pool_probe(&snap, image)));
                 tracing::warn!(
                     "spin: thread {id} in {} (title image+{:#x}..{:#x}) for {} samples of {} ms, \
                      {:.1} s into the run ({spinners} so far): {line}",
@@ -692,7 +721,7 @@ pub fn start_spin_trace() {
                     every.as_millis(),
                     start.elapsed().as_secs_f64(),
                 );
-                for line in probe {
+                for line in probe.into_iter().chain(words.iter().flat_map(|&w| word_history(w, now))) {
                     tracing::warn!("spin: thread {id} {line}");
                 }
                 if spinners == 1 {

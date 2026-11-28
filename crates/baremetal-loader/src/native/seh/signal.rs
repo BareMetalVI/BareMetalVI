@@ -296,6 +296,35 @@ fn cache_hint_len(code: &[u8]) -> Option<usize> {
 /// # Safety
 /// Called by the kernel with a valid `siginfo_t` and `ucontext_t`.
 unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
+    // `BAREMETAL_WATCH_POOL` (#9): an exact write watch; its write faults and the single steps
+    // after them come here first. Off, this is one relaxed load.
+    if crate::native::pool_watch::active() {
+        // SAFETY: the kernel's machine context for this signal; the thread state is in it.
+        let mc = unsafe { uc.add(UC_MCONTEXT).cast::<*mut u8>().read() };
+        let regs = unsafe { mc.add(MC_THREAD).cast::<u64>() };
+        if signal == SIGTRAP {
+            // SAFETY: as above.
+            if unsafe { crate::native::pool_watch::on_step(regs) } {
+                return;
+            }
+        } else if signal == SIGSEGV || signal == SIGBUS {
+            // SAFETY: as above.
+            let (err, fault, si_addr) = unsafe {
+                (
+                    mc.add(MC_ERR).cast::<u32>().read(),
+                    mc.add(MC_FAULT_ADDR).cast::<u64>().read(),
+                    info.add(INFO_ADDR).cast::<usize>().read(),
+                )
+            };
+            let at = if fault != 0 { fault as usize } else { si_addr };
+            // SAFETY: inside this thread's validated TEB block.
+            let base = gs_teb().map_or(0, |teb| unsafe { ((teb + OFF_STACK_BASE) as *const usize).read() });
+            // SAFETY: as above.
+            if err & 2 != 0 && unsafe { crate::native::pool_watch::on_write_fault(at, regs, base) } {
+                return;
+            }
+        }
+    }
     // A write into a page the diagnostic write watch keeps read-only (`BAREMETAL_TRACE_DESCRIPTORS
     // =sites`), whoever wrote: the watch reopens the page and the store runs again. Title and host
     // code alike, so a host write there is not fatal. Off, this is one relaxed load.
