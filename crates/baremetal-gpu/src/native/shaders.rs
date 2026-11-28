@@ -15,7 +15,7 @@
 
 use super::list::{Binding, ComputePso};
 use super::state::{self, Graphics};
-use super::title::{MeshRefusal, Pipe, Title};
+use super::title::{why, MeshRefusal, Pipe, Title};
 use std::collections::HashMap;
 use std::rc::Rc;
 use baremetal_backend::resources::*;
@@ -305,7 +305,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // (`heap_tests::a_compute_shader_loads_a_texture_by_heap_index`).
         if let Some(why) = unsupported(shader, true) {
             self.shaders.refuse(name, why.into());
-            return Pipe::Refused;
+            return Pipe::Refused(why::UNSUPPORTED);
         }
         let key = *blake3::hash(&shader.dxil).as_bytes();
         if let Some(p) = self.libraries.compute.get(&key) {
@@ -323,7 +323,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     fn make_compute(&mut self, shader: &HostShader, name: &str) -> Pipe<B> {
         let Some(threads) = threads_of(&shader.dxil) else {
             self.shaders.refuse(name, "no thread group size".into());
-            return Pipe::Refused;
+            return Pipe::Refused(why::NO_THREADS);
         };
         // Translator output carries no root signature: the argument buffer is laid out by the
         // binding the host fills it by.
@@ -344,7 +344,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 #[cfg(target_os = "macos")]
                 self.compile_failed(name, &e);
                 self.shaders.refuse(name, format!("conversion: {e}"));
-                Pipe::Refused
+                Pipe::Refused(why::CONVERSION)
             }
         }
     }
@@ -413,7 +413,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         if let Some(why) = refusal(vs, ps, graphics.is_guessed() || vs.stage == baremetal_shader::HwStage::Ms || gfx_page_table()) {
             self.shaders.refuse(name, why.into());
-            return if vs.stage == baremetal_shader::HwStage::Ms { Pipe::MeshRefused(MeshRefusal::NoPipeline) } else { Pipe::Refused };
+            return if vs.stage == baremetal_shader::HwStage::Ms { Pipe::MeshRefused(MeshRefusal::NoPipeline) } else { Pipe::Refused(why::UNSUPPORTED) };
         }
         let mut h = blake3::Hasher::new();
         h.update(&vs.dxil);
@@ -443,7 +443,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.shaders.put_off.is_power_of_two() {
             tracing::info!(put_off = self.shaders.put_off, "pipelines put off for their compiles so far");
         }
-        Pipe::Refused
+        Pipe::Refused(why::PUT_OFF_COMPILE)
     }
 
     fn make_render(
@@ -455,7 +455,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         name: &str,
     ) -> Pipe<B> {
         let mesh = vs.stage == baremetal_shader::HwStage::Ms;
-        let failed = || if mesh { Pipe::MeshRefused(MeshRefusal::ConversionFailed) } else { Pipe::Refused };
+        let failed = |w| if mesh { Pipe::MeshRefused(MeshRefusal::ConversionFailed) } else { Pipe::Refused(w) };
         for pass in std::iter::once(&vs).chain(more).filter(|_| mesh) {
             match baremetal_shader::emit::metal_mesh_bytes(&pass.dxil) {
                 Some(bytes) if bytes > baremetal_shader::emit::METAL_MESH_OUTPUT_BYTES => {
@@ -466,7 +466,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
                 None => {
                     self.shaders.refuse(name, "mesh output footprint is unknown".into());
-                    return failed();
+                    return failed(why::STATE);
                 }
                 _ => {}
             }
@@ -475,22 +475,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let (attributes, streams) = if mesh { (Vec::new(), Vec::new()) } else {
             let Some(reads) = state::vertex_inputs(&vs.dxil) else {
                 self.shaders.refuse(name, "no input signature".into());
-                return failed();
+                return failed(why::STATE);
             };
             rect_strip = !g.is_guessed() && state::rect_strip(&reads);
             if rect_strip && !rect_stage_in() {
                 self.shaders.refuse(name, "translation: rectangle output expansion of stage-in vertex attributes is not supported (BAREMETAL_RECT_STAGE_IN=0)".into());
-                return failed();
+                return failed(why::STATE);
             }
             // A rectangle is an instance of the strip, so nothing else can step by instance.
             if rect_strip && g.inputs().iter().any(|e| e.per_instance) {
                 self.shaders.refuse(name, "a rectangle list with per-instance vertex attributes".into());
-                return failed();
+                return failed(why::STATE);
             }
             let Some((mut attributes, streams)) = g.vertex_layout(&reads) else {
                 self.shaders
                     .refuse(name, "the vertex shader reads an input the layout lacks".into());
-                return failed();
+                return failed(why::STATE);
             };
             // A system value ahead of the attributes takes an attribute number: described as the
             // attribute after it, which the converter's function ignores.
@@ -507,17 +507,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             (Err(dxgi), _) => {
                 self.shaders
                     .refuse(name, format!("unknown target format {}", dxgi));
-                return failed();
+                return failed(why::STATE);
             }
             (_, Err(dxgi)) => {
                 self.shaders
                     .refuse(name, format!("unknown depth format {}", dxgi));
-                return failed();
+                return failed(why::STATE);
             }
         };
         if g.samples > 1 {
             self.shaders.refuse(name, "multisampled targets".into());
-            return failed();
+            return failed(why::STATE);
         }
         let color_state = g.color_state();
         // A pixel shader with one output more than there are targets feeds target 0's second
@@ -575,7 +575,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 #[cfg(target_os = "macos")]
                 self.compile_failed(name, &e);
                 self.shaders.refuse(name, format!("conversion: {e}"));
-                failed()
+                failed(why::CONVERSION)
             }
         }
     }

@@ -1013,12 +1013,18 @@ Direct mesh dispatches run too (#353): `DispatchMesh(x, y, z)` (method 0x3f8) an
 Every kind of work the native host drops now logs one `warn!` the first time it
 happens ("native host drops work: ..."), and each drop still counts in the
 periodic "native draws so far" line. The kinds are: a draw or dispatch with no
-host pipeline (refused or not translated), a topology the host does not draw,
+host pipeline, a topology the host does not draw,
 an indexed rectangle list, an undecoded guessed mesh pipeline, refused mesh dispatches,
 texture copies and resolves, and unsupported indirect executions (one warning
 per signature). A texture in a format the host cannot realize warns once per
 format value, with its size and flags. No switch is needed; `RUST_LOG` filters
-them as usual.
+them as usual. A draw or dispatch with no host pipeline also says why
+(`title::why`): put off until its shaders are translated or until Metal has
+compiled it (a later draw makes it; `put_off` in the line counts these, mesh
+dispatches too, and they are also in `no_pipeline`), or refused by the
+translator, the host, the converter or Metal (the details logged once with the
+pipeline's name). After each "native draws so far" line, "dropped work by
+reason so far" gives the count of each kind and reason.
 
 Two more kinds are dropped one command at a time when a piece is submitted
 (`NativeHost::execute`), where the whole piece used to be refused: a draw or
