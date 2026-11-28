@@ -698,17 +698,21 @@ Tests (Metal):
 
 The corpus is one headless run of 180 seconds (28 November 2026): 2,352 shaders,
 setup screens and the story load. It is much smaller than the 21,579-shader world corpus of #517,
-so the world's culling and light programs may not be in it. Swept with `dev` (5e9cd324, and again
-b92032f5 after merging it) and with this change: 2,219 then 2,212 translated, nothing newly
-translated. Two programs that ran past the sweep's 120 s on `dev` refuse there too, given 600 s,
-for the same reason as with the change ("a lane-mask join of an untracked mask"). By commit:
+so the world's culling and light programs may not be in it. Swept with `dev` (5e9cd324, again at
+b92032f5, and last at 133ee878 after merging each) and with this change. At 133ee878: 2,231 then
+2,224 translated, nothing newly translated, 51 outputs changed, 7 newly refused. By commit:
 
 | Change | Output changed | Newly refused |
 | --- | --- | --- |
 | First lane read | 30 compute (the read now exchanged, or console flow retried) | 4 compute |
-| Guarded write | 6 pixel (a kept join now carries its value) | 1 compute, 1 pixel, 1 vertex |
+| Guarded write | 6 pixel (a kept join now carries its value), 1 compute (lockstep) | 1 compute, 1 pixel, 1 vertex |
 | Loop mask | 3 compute (retried with console flow) | none |
 | 16-bit at byte 3 | 9 compute, 2 vertex | none |
+
+The compute program the guarded write sends to lockstep, `b5938a0a42c7ede0`, changed only at
+133ee878: the kept value its lanes outside the guard now read is built from a scalar joined where
+lanes part, which `dev`'s fast path refuses (fe551edf) for the exact lockstep form. On `dev` those
+lanes read 0 and the join was never read.
 
 The seven newly refused programs translated to a value the change shows can be wrong:
 
@@ -722,7 +726,8 @@ The seven newly refused programs translated to a value the change shows can be w
     in both halves, which the translator cannot show.
 * **Guarded write, three programs.** An EXEC-respecting read outside every guard on the chain
   reaches a kept value with no form. Before, those lanes read 0.
-  * `compute_5fd877ee998f6c60`: "a constant lane mask".
+  * `compute_5fd877ee998f6c60`: "a carry-in from an untracked mask" ("a constant lane mask"
+    before 133ee878).
   * `pixel_fe42de34222ba196`: "the first half of an interpolation".
   * `vertex_880dde2fefcb14b9`: "a lane mask read as data".
 
