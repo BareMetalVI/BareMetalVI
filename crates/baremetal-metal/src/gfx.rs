@@ -1014,6 +1014,10 @@ impl Metal {
         attached_heaps: &mut Vec<*const Heap>,
         after: Option<(&ProtocolObject<dyn MTLSharedEvent>, u64)>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, String> {
+        #[cfg(test)]
+        if after.is_some_and(|(_, piece)| FAIL_AFTER_PIECE.with(|f| f.get()) == Some(piece)) {
+            return Err("no command buffer (test)".to_string());
+        }
         let cb = self.new_command_buffer(queue)?;
         attached_heaps.clear();
         for (f, v) in waits {
@@ -2104,6 +2108,21 @@ impl GraphicsBackend for Metal {
             self.trace_enc.borrow_mut().clear();
             self.trace_args.borrow_mut().clear();
         }
+        // The piece event of a split submission (see below) is made before anything else: its
+        // failure is then a submission that never committed with no queue or fence state touched
+        // (the title queues a signal again; the host pays the fills). Made after the queue's order
+        // value was raised, a failure lost that value, and every later command buffer of the
+        // queue waited for it until `recover_lost` paid it 30 s later (#10).
+        let per = self.passes_per_buffer;
+        let pieces = if per > 0 && work.passes.len() > per {
+            #[cfg(test)]
+            let event = if FAIL_PIECE_EVENT.with(|f| f.replace(false)) { None } else { self.dev.newSharedEvent() };
+            #[cfg(not(test))]
+            let event = self.dev.newSharedEvent();
+            Some(track_event(event.ok_or_else(|| SubmitFailure::uncommitted("newSharedEvent failed"))?))
+        } else {
+            None
+        };
         let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut label = String::new();
@@ -2175,12 +2194,6 @@ impl GraphicsBackend for Metal {
         // next piece, which waits for it; the last piece owes the fence signals and the order
         // event. A piece the GPU fails pays its own share on the CPU, once ([`Owed`]), so the
         // later pieces still run and nothing is paid twice.
-        let per = self.passes_per_buffer;
-        let pieces = if per > 0 && work.passes.len() > per {
-            Some(track_event(self.dev.newSharedEvent().ok_or_else(|| SubmitFailure::uncommitted("newSharedEvent failed"))?))
-        } else {
-            None
-        };
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         // BAREMETAL_PASS_TIMING: the passes' samples (not for a submission split into pieces).
         *self.samples.borrow_mut() = match (&self.pass_timing, &pieces) {
@@ -2256,12 +2269,27 @@ impl GraphicsBackend for Metal {
                                 refund.extend(take_fills(ops));
                             }
                         }
-                        piece_owed.attach_refund(refund);
+                        // So are what the last piece would have raised after its passes (#10):
+                        // the queue's order event (the next command buffer of the queue waits
+                        // for it) and the submission's fence signals. Lost, the queue waited 30 s
+                        // for `recover_lost`, and a fence's waiters until the title's watchdog.
+                        let mut events = Vec::with_capacity(work.signals.len() + 1);
+                        if set_on_queue {
+                            events.push((queue.2.clone(), queue.3.get()));
+                        }
+                        let mut error = e;
+                        for (f, v) in work.signals {
+                            match f.encode_signal(&self.dev, *v) {
+                                Ok(pairs) => events.extend(pairs),
+                                Err(signal) => error = format!("{error}; a fence signal: {signal}"),
+                            }
+                        }
+                        piece_owed.attach_refund(refund, events);
                         refused = lost;
                         return Err(SubmitFailure {
                             committed: true,
                             refused,
-                            error: e,
+                            error,
                         });
                     }
                 };
@@ -2293,6 +2321,12 @@ impl GraphicsBackend for Metal {
                     }
                 }
                 Err(e) => {
+                    // Only a fence the title rewinds or repeats needs a new event here
+                    // (`Fence::encode_signal`). Its epoch is pushed only once that event exists,
+                    // and the waiters it retires first are carried and paid by a later signal,
+                    // so a retry finds nothing half done: the submission reports an error and
+                    // the title queues its lone Signal again (`Title::pump` keeps it for retry).
+                    // A copy-back fence signal lost this way is passed by the next one.
                     first_error.get_or_insert_with(|| e.to_string());
                 }
             }
@@ -2965,16 +2999,26 @@ pub(crate) struct Owed {
     #[allow(clippy::type_complexity)]
     fills: Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)>,
     signals: usize,
-    /// Fills paid once the GPU has run this command buffer's passes, failed or not (#80): the
-    /// fills of later passes a piece boundary stopped from ever being encoded. On the console
-    /// they ran after this command buffer's passes; paying them in the completion handler keeps
-    /// that order, where paying at submit time would let a waiter go on first. Attached after
-    /// the commit (the failure is known when the next piece fails to start), hence the mutex;
-    /// an attach after the completion pays what is there at once, which is that order kept.
-    #[allow(clippy::type_complexity)]
-    refund: std::sync::Mutex<Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)>>,
+    /// What is paid once the GPU has run this command buffer's passes, failed or not (#80, #10):
+    /// the fills of later passes a piece boundary stopped from ever being encoded, then the
+    /// events the submission's last piece would have raised (its fence signals and queue order
+    /// event). On the console they ran after this command buffer's passes; paying them in the
+    /// completion handler keeps that order, where paying at submit time would let a waiter go on
+    /// first. Attached after the commit (the failure is known when the next piece fails to
+    /// start), hence the mutex; an attach after the completion pays what is there at once, which
+    /// is that order kept.
+    refund: std::sync::Mutex<Refund>,
     /// Set by the completion handler before it pays a refund: an attach past it pays at once.
     completed: std::sync::atomic::AtomicBool,
+}
+
+/// Fills (buffer, offset, length, byte) and then events (raised, never lowered) an [`Owed`] pays
+/// from its completion handler.
+#[derive(Default)]
+struct Refund {
+    #[allow(clippy::type_complexity)]
+    fills: Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)>,
+    events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
 }
 
 impl Owed {
@@ -3019,13 +3063,15 @@ impl Owed {
         }
     }
 
-    /// What later passes owe if a piece boundary stopped them from ever being encoded: paid once
-    /// the GPU has run this command buffer ([`Self::pay_refund`]). A completion that already ran
-    /// pays at once — its passes have run, so that is the order kept.
+    /// What later passes owe if a piece boundary stopped them from ever being encoded: their
+    /// fills, then `events` (the fence signals and order event the submission's last piece would
+    /// have raised), paid once the GPU has run this command buffer ([`Self::pay_refund`]). A
+    /// completion that already ran pays at once — its passes have run, so that is the order kept.
     #[allow(clippy::type_complexity)]
     pub(crate) fn attach_refund(
         &self,
         refund: Vec<BlitOp<'_, Metal>>,
+        events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
     ) {
         let fills = refund
             .iter()
@@ -3036,10 +3082,16 @@ impl Owed {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        if fills.is_empty() {
+        if fills.is_empty() && events.is_empty() {
             return;
         }
-        self.refund.lock().unwrap_or_else(|e| e.into_inner()).extend(fills);
+        {
+            // One lock for both: a payer takes the fills and the events together, so an event is
+            // never raised before the fills attached with it are written.
+            let mut r = self.refund.lock().unwrap_or_else(|e| e.into_inner());
+            r.fills.extend(fills);
+            r.events.extend(events);
+        }
         // The completion handler already ran (the command buffer was done before this call): its
         // passes have run, so paying at once is the console's order. Else the handler pays.
         if self.completed.load(std::sync::atomic::Ordering::Acquire) {
@@ -3047,31 +3099,41 @@ impl Owed {
         }
     }
 
-    /// Writes each refunded fill, in order. Called from the completion handler, so a waiter sees
-    /// the writes only after this command buffer's passes have run — the order the console kept.
-    /// The fills are taken out under the lock, so the handler and a racing attach never both pay
-    /// them (a second payment could overwrite a newer value the title wrote in between).
+    /// Writes each refunded fill, in order, then raises each refunded event (never lowers it).
+    /// Called from the completion handler, so a waiter sees the writes and the signals only after
+    /// this command buffer's passes have run — the order the console kept. They are taken out
+    /// under the lock, so the handler and a racing attach never both pay them (a second payment
+    /// could overwrite a newer value the title wrote in between).
     fn pay_refund(&self) {
         let refund = std::mem::take(&mut *self.refund.lock().unwrap_or_else(|e| e.into_inner()));
-        if refund.is_empty() {
+        if refund.fills.is_empty() && refund.events.is_empty() {
             return;
         }
-        for (buf, off, len, value) in refund.iter() {
+        for (buf, off, len, value) in refund.fills.iter() {
             // SAFETY: the range lies inside the wrapped title memory (the caller resolved it).
             unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        for (e, v) in &refund.events {
+            if e.signaledValue() < *v {
+                e.setSignaledValue(*v);
+            }
+        }
         static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
             tracing::warn!(
-                "metal: paid {} value writes of passes a piece boundary stopped from encoding, after the GPU's earlier passes",
-                refund.len()
+                "metal: paid {} value writes and {} signals of passes a piece boundary stopped from encoding, after the GPU's earlier passes",
+                refund.fills.len(),
+                refund.events.len()
             );
         }
     }
 
     /// Writes each fill, in order, then raises each event (never lowers it): a waiter that sees
-    /// its fence reached reads the values the submission wrote before it.
+    /// its fence reached reads the values the submission wrote before it. Then pays the refund
+    /// (what later pieces that never started owe, [`Self::attach_refund`]) and counts the command
+    /// buffer as done, so a later attach pays at once: a command buffer the GPU never reports on
+    /// ([`recover_lost`]) or left at a stop has no completion handler to pay it (#10).
     pub(crate) fn recover(&self) {
         self.recovery.call_once(|| {
             static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -3093,6 +3155,8 @@ impl Owed {
                 );
             }
         });
+        self.completed.store(true, std::sync::atomic::Ordering::Release);
+        self.pay_refund();
     }
 }
 
@@ -3450,6 +3514,10 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 std::thread_local! {
     /// Tests: the piece of this thread's split submissions that the GPU drops, as one it fails.
     static DROP_PIECE: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tests: the piece after this one (from 1) gets no command buffer, as when the queue has none.
+    static FAIL_AFTER_PIECE: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tests: this thread's next split submission gets no piece event.
+    static FAIL_PIECE_EVENT: Cell<bool> = const { Cell::new(false) };
 }
 /// Tracing: command buffers committed and not yet completed, by serial: when, and what they carry.
 static IN_FLIGHT: std::sync::Mutex<std::collections::BTreeMap<u64, (std::time::Instant, String)>> =
@@ -5723,6 +5791,77 @@ mod owed_tests {
         assert!(m.wait(&fence, 2, 5000));
     }
 
+    /// A piece of a split submission that cannot start (the queue gives no command buffer) loses
+    /// its passes, but not what the submission's last piece would have raised after them (#10):
+    /// once the last committed piece has run, the lost passes' fills are written, the fence is
+    /// signalled and the queue's order event raised, so the queue's next command buffer runs at
+    /// once instead of waiting for `recover_lost`.
+    #[test]
+    fn a_piece_that_cannot_start_still_raises_the_fence_and_order_event() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap().with_passes_per_buffer(4);
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        q.1.set(true); // as with the pool's residency set: the order event is in play
+        let fence = m.create_fence(0).unwrap();
+        // 12 passes, three pieces of 4: pass n fills its own 8 bytes with n + 1.
+        let passes: Vec<_> = (0..12u8)
+            .map(|n| Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(usize::from(n) * 8)), len: 8, value: n + 1 }]))
+            .collect();
+        FAIL_AFTER_PIECE.with(|f| f.set(Some(1)));
+        let before = m.command_buffers();
+        let signals = [(&fence, 1)];
+        let failed = m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &signals });
+        FAIL_AFTER_PIECE.with(|f| f.set(None));
+        let failed = failed.unwrap_err();
+        assert!(failed.committed);
+        assert_eq!(failed.refused, (4..12).collect::<Vec<_>>());
+        assert_eq!(m.command_buffers() - before, 1, "only the first piece committed");
+        assert!(m.wait(&fence, 1, 5000), "the fence signal was lost with the piece that never started");
+        // SAFETY: inside the region; the GPU is done with it, and the refund was paid before the
+        // fence was raised.
+        let bytes = unsafe { std::slice::from_raw_parts(region.ptr, 12 * 8) };
+        for n in 0..12 {
+            assert_eq!(&bytes[n * 8..][..8], &[n as u8 + 1; 8], "pass {n}");
+        }
+        assert_eq!(q.2.signaledValue(), q.3.get(), "the order event reached what the submission owes");
+        // The queue's next command buffer waits for that order value: it runs at once.
+        let started = std::time::Instant::now();
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[], signals: &[(&fence, 2)] }).unwrap();
+        assert!(m.wait(&fence, 2, 5000), "the next submission of the queue was held");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// A split submission whose piece event cannot be made never commits and leaves the queue's
+    /// order value as it was: the queue's next command buffer does not wait for a value nothing
+    /// raises (#10).
+    #[test]
+    fn a_split_submission_without_its_piece_event_leaves_the_queue_order_untouched() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap().with_passes_per_buffer(4);
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        q.1.set(true);
+        let fence = m.create_fence(0).unwrap();
+        let passes: Vec<_> = (0..8u8)
+            .map(|n| Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(usize::from(n) * 8)), len: 8, value: n + 1 }]))
+            .collect();
+        let order = q.3.get();
+        FAIL_PIECE_EVENT.with(|f| f.set(true));
+        let failed = m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 1)] });
+        let failed = failed.unwrap_err();
+        assert!(!failed.committed);
+        assert_eq!(q.3.get(), order, "the queue's order value moved for a submission that never committed");
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[], signals: &[(&fence, 1)] }).unwrap();
+        assert!(m.wait(&fence, 1, 5000), "the next submission of the queue was held");
+    }
+
     /// A piece of a split submission that the GPU fails (here one the test drops: its passes and
     /// its release of the next piece do not run, as when the GPU fails it) pays its own value
     /// writes on the CPU and lets the next piece go; the later pieces still run on the GPU, and the
@@ -5956,6 +6095,30 @@ mod owed_tests {
     /// stopped those passes from being encoded) are paid once the piece's GPU passes have run:
     /// by the completion handler, or at once when it already ran (#80). Either way the waiter
     /// that released the piece saw the writes only after the GPU's earlier passes.
+    /// A last committed piece the GPU never reports on (or one left at a stop) has no completion
+    /// handler: its recovery pays what later pieces that never started owe, fills then signals,
+    /// and an attach after it pays at once (#10).
+    #[test]
+    fn recovery_pays_the_refund_of_pieces_that_never_started() {
+        let m = Metal::new().unwrap();
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        unsafe { std::ptr::write_bytes(region.ptr, 0xEE, 16) };
+        let event = m.dev.newSharedEvent().unwrap();
+        let owed = Owed::of(vec![], &[], 0);
+        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }], vec![(event.clone(), 3)]);
+        assert_eq!(event.signaledValue(), 0, "not paid while in flight");
+        owed.recover();
+        // SAFETY: inside the region.
+        assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr, 8) }, [0x11; 8], "the refunded fill");
+        assert_eq!(event.signaledValue(), 3, "the refunded signal");
+        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, unsafe { region.ptr.add(8) } as *const u8), len: 8, value: 0x22 }], vec![(event.clone(), 4)]);
+        // SAFETY: inside the region.
+        assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr.add(8), 8) }, [0x22; 8], "paid at once after the recovery");
+        assert_eq!(event.signaledValue(), 4);
+    }
+
     #[test]
     fn fills_attached_after_a_piece_commit_are_paid_by_the_completion() {
         let m = Metal::new().unwrap();
@@ -5966,7 +6129,7 @@ mod owed_tests {
         let owed = std::sync::Arc::new(Owed::of(vec![], &[], 0));
 
         // In flight: an attach is stored, not paid (the completion pays it in the GPU's order).
-        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }]);
+        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }], Vec::new());
         // SAFETY: inside the region.
         assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr, 16) }, [0xEE; 16], "not paid while in flight");
 
@@ -5979,7 +6142,7 @@ mod owed_tests {
         assert_eq!(&bytes[8..], &[0xEE; 8], "and only the attached range");
 
         // An attach that races a finished completion pays at once (the order is the same).
-        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, unsafe { region.ptr.add(8) } as *const u8), len: 8, value: 0x22 }]);
+        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, unsafe { region.ptr.add(8) } as *const u8), len: 8, value: 0x22 }], Vec::new());
         // SAFETY: inside the region.
         let bytes = unsafe { std::slice::from_raw_parts(region.ptr, 16) };
         assert_eq!(&bytes[8..], &[0x22; 8], "paid at once past the completion");
@@ -6001,7 +6164,7 @@ mod owed_tests {
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
         let owed = Owed::of(vec![], &[], 0);
         // The attach's store (its first half).
-        owed.refund.lock().unwrap().push((buf.buf.clone(), 0, 8, 0x11));
+        owed.refund.lock().unwrap().fills.push((buf.buf.clone(), 0, 8, 0x11));
         // The completion handler, in between.
         owed.completed.store(true, std::sync::atomic::Ordering::Release);
         owed.pay_refund();
@@ -6032,7 +6195,7 @@ mod owed_tests {
         let q = m.create_queue().unwrap();
         let cb = m.new_command_buffer(&q).unwrap();
         let owed = m.commit_piece(&q, &cb, Owed::of(vec![], &[], 0), 1, None);
-        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }]);
+        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }], Vec::new());
         cb.waitUntilCompleted();
         // The handler raises the flag before it pays: wait for the bytes.
         let start = std::time::Instant::now();

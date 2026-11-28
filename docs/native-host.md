@@ -1658,6 +1658,10 @@ console has no refused submissions. Tests:
 `vertex_tests::a_submitted_piece_leaves_its_value_writes_to_the_gpu` and
 `owed_tests::fills_attached_after_a_piece_commit_are_paid_by_the_completion`.
 
+#### A split submission still pays its fence signals
+
+Moved to [native-host-2.md](native-host-2.md#a-split-submission-still-pays-its-fence-signals) (#10: what a refused submission still signals, and the split-path fixes).
+
 #### A pass refused mid-encoding ends its encoder
 
 `submit_passes` refuses a pass it cannot encode and still encodes the passes after it. A refusal after the pass's encoder was opened (a counted record whose gate fails, an indexed indirect draw without an index buffer) now ends that encoder first; it used to leave it open, and Metal aborted the process (`A command encoder is already encoding to this command buffer`) when the next pass opened its own.
