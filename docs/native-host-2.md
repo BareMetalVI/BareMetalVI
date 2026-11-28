@@ -154,6 +154,13 @@ of every pipeline every 4,096 runs. For the irradiance cache:
 pipeline names are kept for it as for `BAREMETAL_TRACE_FAILS`. Test:
 `gfx::indirect_tally_tests::a_followed_indirect_trace_counts_the_programs_it_names`.
 
+Caution: the record is read once the whole command buffer is done, so a record that a later pass
+in the same buffer writes again shows that later value for every dispatch that used it. This
+title does that for the irradiance cache: `e127e346` writes counter 18 into a record and Shade
+(`a53a7977`) runs from it, then `ca7946cd` writes counter 20 into the same record and Shade and
+IntegrateSH run again. So "Shade ran 0 groups" in this trace only said that counter 20 was 0; the
+first Shade run had counter 18's groups.
+
 #### November 26 story-load corruption investigation (offline)
 
 The n2/n3/n4 crashes are reads through corrupted pointer fields, with several
