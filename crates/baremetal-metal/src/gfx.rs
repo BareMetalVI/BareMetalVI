@@ -804,6 +804,37 @@ fn size(a: [usize; 3]) -> MTLSize {
     }
 }
 
+/// Typed buffer views that start inside their texture buffer's alignment, by format, byte past
+/// the aligned start and whether the entry took them (an element offset) or fell back to a raw
+/// entry (offset not a multiple of the element, or more than 255 elements in). Logged at the
+/// 1st, 2nd, 4th, ... and then every 4096th view of each, with the running count.
+fn note_unaligned_typed_view(format: Format, offset: usize, align: usize, size: u32, fits: bool) -> u64 {
+    type Seen = std::collections::HashMap<(Format, usize, bool), u64>;
+    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    let past = offset % align;
+    let count = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let n = seen.get_or_insert_with(Default::default).entry((format, past, fits)).or_insert(0);
+        *n += 1;
+        *n
+    };
+    if count.is_power_of_two() || count.is_multiple_of(4096) {
+        let offset = format!("{offset:#x}");
+        if fits {
+            tracing::info!(
+                offset, align, past, ?format, size, count,
+                "typed buffer view offset is not aligned for MTLTextureTypeTextureBuffer; aligned texture buffer and an element offset in the entry"
+            );
+        } else {
+            tracing::warn!(
+                offset, align, past, ?format, size, count,
+                "typed buffer view offset is not aligned for MTLTextureTypeTextureBuffer; falling back to raw buffer entry (typed loads read 0, stores are lost)"
+            );
+        }
+    }
+    count
+}
+
 impl Metal {
     pub fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Descriptor) {
         self.heap_entry(heap, index, entry.words, entry.keep.clone(), entry.kind, entry.can_write);
@@ -1521,36 +1552,37 @@ impl ResourceBackend for Metal {
             .minimumTextureBufferAlignmentForPixelFormat(pf)
             .max(elem_bytes);
         let offset = title as usize - buffer.base as usize;
-        let max_elems = (buffer.buf.length().saturating_sub(offset)) / elem_bytes;
-        let width = ((size as usize) / elem_bytes).min(max_elems).min(1 << 26);
-        if width == 0 {
+        // A texture buffer must start at a multiple of `align` (16 bytes here). A view that starts
+        // inside a 16-byte unit gets one that starts at the multiple below, and the entry's
+        // metadata says how many elements past its start the view begins
+        // (`IRDescriptorTableSetBufferView`'s `textureViewOffsetInElements`, bits 32-39, at most
+        // 255), which the converter adds to every typed index (when told to; see `Msc`). Before,
+        // such views fell back to a raw entry, whose texture is the heap's empty one: typed loads
+        // read 0 and typed stores went nowhere.
+        let start = offset / align * align;
+        let skip_bytes = offset - start;
+        let skip = skip_bytes / elem_bytes;
+        let elems = size as usize / elem_bytes;
+        if elems == 0 {
             self.write_buffer(heap, index, buffer, title, size);
             return false;
         }
-        if !offset.is_multiple_of(align) {
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::warn!(
-                    offset = format!("{offset:#x}"),
-                    align,
-                    ?format,
-                    size,
-                    "typed buffer view offset is not aligned for MTLTextureTypeTextureBuffer; falling back to raw buffer entry (first time)"
-                );
-            } else {
-                tracing::debug!(
-                    offset = format!("{offset:#x}"),
-                    align,
-                    ?format,
-                    size,
-                    "typed buffer view offset is not aligned for MTLTextureTypeTextureBuffer"
-                );
+        if skip_bytes != 0 {
+            let fits = skip_bytes.is_multiple_of(elem_bytes) && skip <= 255;
+            note_unaligned_typed_view(format, offset, align, size, fits);
+            if !fits {
+                self.write_buffer(heap, index, buffer, title, size);
+                return false;
             }
+        }
+        let max_elems = buffer.buf.length().saturating_sub(start) / elem_bytes;
+        let width = (elems + skip).min(max_elems).min(1 << 26);
+        if width <= skip {
             self.write_buffer(heap, index, buffer, title, size);
             return false;
         }
-        let key = (offset, width, pf.0, writable);
+        // Keyed by the texture's own start: views that share a unit and a width share a texture.
+        let key = (start, width, pf.0, writable);
         let mut views = buffer.views.borrow_mut();
         let tex = if let Some(tex) = views.get(&key) {
             frame_time::count(Metric::TexbufCached, 1);
@@ -1559,7 +1591,7 @@ impl ResourceBackend for Metal {
             let td = MTLTextureDescriptor::new();
             td.setTextureType(MTLTextureType::TypeTextureBuffer);
             td.setPixelFormat(pf);
-            // SAFETY: `width` is in `1..=(1 << 26)` and fits inside `buffer.buf`.
+            // SAFETY: `width` is in `1..=(1 << 26)` and fits inside `buffer.buf` from `start`.
             unsafe {
                 td.setWidth(width);
             }
@@ -1571,7 +1603,7 @@ impl ResourceBackend for Metal {
             td.setUsage(usage);
             let Some(tex) = buffer
                 .buf
-                .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, width * elem_bytes)
+                .newTextureWithDescriptor_offset_bytesPerRow(&td, start, width * elem_bytes)
             else {
                 self.write_buffer(heap, index, buffer, title, size);
                 return false;
@@ -1587,10 +1619,13 @@ impl ResourceBackend for Metal {
         let gpu = self.gpu_address(buffer, title);
         let tex_id = resource_id(tex.gpuResourceID());
         let keep_buf: Res = ProtocolObject::from_ref(&*buffer.buf).retain();
+        // IRDescriptorTableSetBufferView: the view's own address, the texture buffer, and
+        // metadata = size | the view's element offset in the texture << 32.
+        let metadata = u64::from(size) | (skip as u64) << 32;
         self.heap_entry(
             heap,
             index,
-            [gpu, tex_id, size as u64],
+            [gpu, tex_id, metadata],
             Some(Rc::new((keep_buf, Some(tex)))),
             Metric::MirrorTyped,
             true,
@@ -2060,6 +2095,8 @@ impl GraphicsBackend for Metal {
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        // First, so it drains last, after every local, on each return.
+        let _pool = SubmitPool::push();
         self.let_go_of_done();
         self.log_gate_stats();
         if self.trace_fails {
@@ -2453,6 +2490,30 @@ impl Metal {
     }
 }
 
+/// An autorelease pool for one [`GraphicsBackend::submit_passes`], drained when dropped. The
+/// title's threads submit and have no pool of their own (only the pipeline-compile threads and the
+/// window loop do), so the command buffers and encoders Metal hands back autoreleased stayed alive
+/// until the thread exited: two objects or more per submission. A guard rather than
+/// `autoreleasepool(|_| ..)` so the body keeps its early returns; nothing autoreleased escapes it
+/// (the body holds what it keeps as `Retained`, and returns only Rust data). Not `Send`: a pool
+/// is popped on the thread that pushed it.
+struct SubmitPool(*mut std::ffi::c_void);
+
+impl SubmitPool {
+    fn push() -> SubmitPool {
+        // SAFETY: popped once, by `drop`, on this thread (the guard is not `Send`), and pools
+        // pushed inside it are popped first (they are scoped the same way).
+        SubmitPool(unsafe { objc2::ffi::objc_autoreleasePoolPush() })
+    }
+}
+
+impl Drop for SubmitPool {
+    fn drop(&mut self) {
+        // SAFETY: the token `push` returned, popped once.
+        unsafe { objc2::ffi::objc_autoreleasePoolPop(self.0) }
+    }
+}
+
 impl Metal {
     /// Commits piece `piece` (from 1) of a submission, not its last ([`GraphicsBackend::submit_passes`]),
     /// with what it owes: its value writes and the piece event raised to `piece`, which the next
@@ -2838,7 +2899,7 @@ impl crate::metal::Compiler {
         let crash_key = crash_key(d);
         match &self.archive {
             Some(a) => a.render(&self.dev, &pd, &crash_key),
-            None => crate::archive::compile_render(&self.dev, &pd, &crash_key),
+            None => crate::archive::compile_render(&self.dev, &pd, &crash_key, None),
         }
     }
 }
@@ -5108,7 +5169,7 @@ impl crate::metal::Compiler {
         let key = mesh_crash_key(d, ms);
         let built = match &self.archive {
             Some(a) => a.mesh(&self.dev, &pd, &key),
-            None => crate::archive::compile_mesh(&self.dev, &pd, &key),
+            None => crate::archive::compile_mesh(&self.dev, &pd, &key, None),
         };
         // `BAREMETAL_DUMP_MESH_PAIRS=<dir>`: the converted libraries and the descriptor's
         // essentials of every mesh pipeline with a pixel stage and no amplification stage,
@@ -7064,5 +7125,44 @@ mod typed_view_tests {
             fresh.as_secs_f64() * 1e6 / n as f64,
             again.as_secs_f64() * 1e6 / n as f64
         );
+    }
+}
+
+#[cfg(test)]
+mod unaligned_typed_view_tests {
+    use super::*;
+    use crate::mem::{Region, page_size};
+
+    /// A typed view that starts inside a 16-byte unit gets a texture of its own (made from the
+    /// multiple of the alignment below it) and its entry says how many elements in the view
+    /// starts (metadata bits 32-39), not a raw entry with no texture. One that starts inside an
+    /// element, or more than 255 elements in, still falls back to a raw entry.
+    #[test]
+    fn a_typed_view_inside_a_16_byte_unit_names_a_texture_and_its_element_offset() {
+        let m = Metal::new().unwrap();
+        let region = Region::new(4 * page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let heap = m.create_heap(HeapKind::Resource, 8).unwrap();
+        // SAFETY: inside the region.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let words = |i: usize| -> [u64; 3] {
+            // SAFETY: `i` is inside the heap buffer; the GPU is idle.
+            unsafe { heap.buf.contents().as_ptr().cast::<[u64; 3]>().add(i).read_unaligned() }
+        };
+        for (i, (offset, format, skip)) in
+            [(0x1dd2usize, Format::R16Uint, 1u64), (0x1e88, Format::Rg32Float, 1), (0x100c, Format::R32Uint, 3)]
+                .into_iter()
+                .enumerate()
+        {
+            assert!(m.write_typed_buffer(&heap, i, &buf, at(offset), 64, format, true), "{format:?}");
+            let w = words(i);
+            assert_eq!(w[0], m.gpu_address(&buf, at(offset)), "{format:?}: the view's own address");
+            assert_ne!(w[1], 0, "{format:?}: a texture of its own");
+            assert_eq!(w[2], 64 | skip << 32, "{format:?}: size and element offset");
+        }
+        // Inside an element: raw, no texture.
+        assert!(!m.write_typed_buffer(&heap, 3, &buf, at(0x1002), 64, Format::R32Uint, false));
+        assert_eq!(words(3)[1], 0);
+        assert_eq!(words(3)[2], 64);
     }
 }

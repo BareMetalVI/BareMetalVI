@@ -190,6 +190,65 @@ fn cube_srv_and_d3d12_sampler_sample_all_six_faces_on_metal() {
     crate::descriptor::forget(key);
 }
 
+/// [`SAMPLE_CUBE_FACES`], also storing dwords 2 and 3 of the cube's descriptor read as data
+/// (the tiled-lighting programs size their cube probes so) to `s[0:1] + 96` and `+ 100`.
+fn cube_size_words() -> Vec<u32> {
+    let mut w = SAMPLE_CUBE_FACES[..SAMPLE_CUBE_FACES.len() - 1].to_vec();
+    w.extend([
+        0x7E12_020A, // v_mov_b32 v9, s10 (dword 2)
+        0x7E14_020B, // v_mov_b32 v10, s11 (dword 3)
+        0x7E16_0280, // v_mov_b32 v11, 0
+        0xDC70_8060,
+        0x0000_090B, // global_store_dword v11, v9, s[0:1] offset:96
+        0xDC70_8064,
+        0x0000_0A0B, // global_store_dword v11, v10, s[0:1] offset:100
+        0xBF81_0000, // s_endpgm
+    ]);
+    w
+}
+
+/// A cube's descriptor read as data holds its view's size and the cube type: dword 2 the
+/// height less one at bit 14 (and the width's high bits, 0 for 4), dword 3 the identity
+/// swizzle, one level and type 11 (`SQ_RSRC_IMG_CUBE`). Refused before as "an image dimension
+/// (cube or MSAA)".
+#[test]
+fn a_cube_descriptor_read_as_data_gives_its_size_and_type_on_metal() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+    desc.dim = TexDim::D2Array;
+    desc.depth_or_layers = 6;
+    let cube = t.host.texture(&desc).expect("6-slice cubemap backing texture");
+    let key = std::rc::Rc::as_ptr(&cube) as usize;
+    t.host.register_texture(key, &cube);
+    let vslots = vec![0u32; 8 * 4];
+    let vbase = vslots.as_ptr() as u64;
+    let vheap = t.host.heap(HeapKind::Resource, vbase, 4).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[2], srv[5]) = (28, 9, 5768, 1); // RGBA8_UNORM, TEXTURECUBE, 1 mip
+    crate::descriptor::create_srv(std::ptr::null_mut(), key as _, &srv, vbase);
+    assert!(t.host.mirror(vbase).unwrap());
+    let sslots = vec![0u32; 8 * 4];
+    let sbase = sslots.as_ptr() as u64;
+    let sheap = t.host.heap(HeapKind::Sampler, sbase, 4).unwrap();
+    let smp = [0u32, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0x7F7F_FFFF];
+    crate::descriptor::create_sampler(std::ptr::null_mut(), &smp, sbase);
+    assert!(t.host.mirror(sbase).unwrap());
+    let pso = compile_cs(&mut t, &cube_size_words(), [6, 1, 1], "cube size");
+    let dst_va = VA_A + 0x4_0000;
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&vheap), Some(&sheap));
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_constants(0, &halves(dst_va));
+    l.set_compute_root_table(1, &vheap, 0);
+    l.set_compute_root_table(2, &sheap, 0);
+    l.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&l]);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    assert_eq!(f.get(0x6_0000 + 96, 2), [3 << 14, 0xB000_0FAC], "dwords 2 and 3");
+    crate::descriptor::forget(key);
+}
+
 /// Eight compute lanes (`v0 = 0..7`) sample the 8 octants `((b * 2 + 1) * 0.25)` of a 3D volume
 /// with `image_sample_lz ... dim:3D`, storing red to `s[0:1] + 4 * v0`.
 const SAMPLE_3D_OCTANTS: &[u32] = &[

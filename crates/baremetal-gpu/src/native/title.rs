@@ -15,7 +15,7 @@
 use super::host::NativeHost;
 use super::list::{Binding, ComputePso, NativeList};
 use super::memory::PoolTable;
-use crate::hold::{Held, Item, ValueWait, World};
+use crate::hold::{Held, HoldKind, Item, ValueWait, World};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -139,6 +139,8 @@ pub struct Stats {
     pub refused: u64,
     /// Segments that waited for a memory value before they ran.
     pub waited: u64,
+    /// Held waits broken after `BAREMETAL_HOLD_LIMIT` ([`Title::hold_limit`]).
+    pub broken: u64,
     /// Title textures detiled (again) because their memory changed.
     pub detiles: u64,
     /// Textures whose layout the host cannot detile (counted once per content).
@@ -172,8 +174,30 @@ pub enum Pipe<B: GraphicsBackend> {
     /// A guessed graphics slot without a vertex producer.
     #[cfg(target_os = "macos")]
     Skipped,
-    /// The host refused it (the reason is logged and counted once); work using it is dropped.
-    Refused,
+    /// No pipeline, for the reason given (a [`why`] constant); work using it is dropped. The
+    /// details (which shader, what the translator said) are logged once where it was refused.
+    Refused(&'static str),
+}
+
+/// Why a title pipeline has no host pipeline: the reasons of [`Pipe::Refused`], each logged once
+/// as the reason its work is dropped. A reason starting "put off" is not a refusal: a later draw
+/// makes the pipeline.
+pub mod why {
+    pub const PUT_OFF_TRANSLATION: &str = "put off until its shaders are translated (the frame's pipeline budget is spent)";
+    pub const PUT_OFF_COMPILE: &str = "put off until Metal has compiled its pipeline";
+    pub const NO_SHADERS: &str = "the title pipeline has no shaders the host registered";
+    pub const TRANSLATION: &str = "the translator refused a shader (logged as \"translation: ...\")";
+    pub const UNSUPPORTED: &str = "a translated shader needs what the host does not support (logged with the pipeline)";
+    pub const CONVERSION: &str = "Metal Shader Converter or Metal refused the pipeline (logged as \"conversion: ...\")";
+    pub const STATE: &str = "a pipeline state or vertex layout the host cannot make (logged with the pipeline)";
+    pub const NO_THREADS: &str = "a compute shader without a thread group size";
+    pub const NO_COMPUTE: &str = "a compute pipeline without a compute shader";
+    pub const NO_VERTEX: &str = "a graphics pipeline without a vertex shader";
+
+    /// Whether `why` is a put-off pipeline (made later), not a refused one.
+    pub fn is_put_off(why: &str) -> bool {
+        why.starts_with("put off")
+    }
 }
 
 impl<B: GraphicsBackend> Clone for Pipe<B> {
@@ -185,7 +209,7 @@ impl<B: GraphicsBackend> Clone for Pipe<B> {
             Pipe::Guess(g) => Pipe::Guess(g.clone()),
             #[cfg(target_os = "macos")]
             Pipe::Skipped => Pipe::Skipped,
-            Pipe::Refused => Pipe::Refused,
+            Pipe::Refused(w) => Pipe::Refused(w),
         }
     }
 }
@@ -315,9 +339,54 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     next_action: usize,
     /// The highest value each fence was told to reach, and when that changed (diagnostics).
     requested: HashMap<usize, (u64, std::time::Instant)>,
-    /// Unique wait tokens retain fence instances independently of title address reuse.
-    waiting: HashMap<usize, Rc<B::Fence>>,
+    /// Unique wait tokens retain fence instances independently of title address reuse, with the
+    /// title fence key they were made for (diagnostics).
+    waiting: HashMap<usize, (usize, Rc<B::Fence>)>,
+    /// How long a queue head may stay held before its wait is broken (`BAREMETAL_HOLD_LIMIT`,
+    /// seconds; unset or `0`, the default, never breaks). See [`Self::pump`].
+    pub(super) hold_limit: Option<std::time::Duration>,
     pub stats: Stats,
+}
+
+/// How long a signal or present must have been held for `BAREMETAL_TRACE_HOLD` to log it.
+const TRACE_ACTION_HOLD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `BAREMETAL_HOLD_LIMIT` read as a limit: none when unset, `0` or not a number. Off by default:
+/// in a world load (M5 Max, 2026-11-28) waits that went on by themselves were held for up to
+/// 29.6 s, and a 20 s limit broke one of them, after which the run drew no frame again.
+fn parse_hold_limit(value: Option<&str>) -> Option<std::time::Duration> {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        None | Some(0) => None,
+        Some(n) => Some(std::time::Duration::from_secs(n)),
+    }
+}
+
+/// What holds a queue head, for the log: a value wait's address, comparison, reference, mask and
+/// current value; a fence wait's title fence, value and how far the GPU got.
+fn hold_text(kind: &HoldKind, read: &dyn Fn(u64, u8) -> Option<u64>, fence: &dyn Fn(usize) -> Option<(usize, u64)>) -> String {
+    match kind {
+        HoldKind::Value(waits) => {
+            let waits: Vec<String> = waits
+                .iter()
+                .map(|w| {
+                    format!(
+                        "{:#x} cmp {} ref {:#x} mask {:#x} now {:?}",
+                        w.address,
+                        w.comparison,
+                        w.reference,
+                        w.mask,
+                        read(w.address, w.bytes)
+                    )
+                })
+                .collect();
+            format!("value wait {waits:?}")
+        }
+        HoldKind::Fence { token, value } => match fence(*token) {
+            Some((key, done)) => format!("fence {key:#x} wait for {value}, GPU at {done}"),
+            None => format!("fence wait for {value} (fence gone)"),
+        },
+        HoldKind::Action { .. } => "a signal or present not queued yet".to_string(),
+    }
 }
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
@@ -369,6 +438,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             fences: HashMap::new(),
             requested: HashMap::new(),
             waiting: HashMap::new(),
+            hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
             held: Held::new(),
             actions: HashMap::new(),
             next_action: 0,
@@ -497,7 +567,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.held.holds_work(queue) || self.host.backend.completed(&f) < value {
             let token = self.next_action;
             self.next_action += 1;
-            self.waiting.insert(token, f);
+            self.waiting.insert(token, (fence, f));
             self.held.push(queue, Item::FenceWait(token, value));
         }
         self.pump();
@@ -522,6 +592,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             queues,
             waiting,
             held,
+            hold_limit,
             actions,
             stats,
             back,
@@ -530,10 +601,35 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         } = self;
         let memory = host.memory();
         let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
+        let fence_of = |token: usize, waiting: &HashMap<usize, (usize, Rc<B::Fence>)>| {
+            waiting.get(&token).map(|(key, f)| (*key, host.backend.completed(f)))
+        };
+        // A last resort, set by hand, against a wait nothing will satisfy (a GPU that stopped
+        // reporting, a value write that was lost): the title's watchdog ends the run some 25 s
+        // after its fences stop moving (#10), so a head held past `hold_limit` goes on as if its
+        // wait held. Off unless `BAREMETAL_HOLD_LIMIT` is set: slow waits that go on by themselves
+        // can be held nearly as long ([`parse_hold_limit`]).
+        // shortcut: host policy, not console behaviour (a console wait is never broken); logged as
+        // an error each time, so a run that needs it shows it.
+        if let Some(limit) = *hold_limit {
+            for b in held.break_held_longer_than(limit) {
+                stats.broken += 1;
+                tracing::error!(
+                    "a held wait was broken after {:.1?} (last resort, BAREMETAL_HOLD_LIMIT): queue {:#x}, {} held, {}",
+                    b.held_for,
+                    b.queue,
+                    b.items,
+                    hold_text(&b.kind, &read, &|t| fence_of(t, waiting))
+                );
+                if let HoldKind::Fence { token, .. } = b.kind {
+                    waiting.remove(&token);
+                }
+            }
+        }
         let fence = |f: usize| {
             waiting
                 .get(&f)
-                .map_or(0, |fence| host.backend.completed(fence))
+                .map_or(0, |(_, fence)| host.backend.completed(fence))
         };
         let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
             stats.pieces += 1;
@@ -580,6 +676,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             signal: &mut signal,
         });
         stats.waited += done.waited.len() as u64;
+        if env_set!("BAREMETAL_TRACE_HOLD") {
+            // Value and fence waits each time; a signal or present only once it has been held a
+            // second: a present waits for a drawable most frames, and those lines would bury the
+            // rest (a headless run of 3,200 frames had 3,202 of them against 31 value waits).
+            for (queue, kind) in done.held.iter().filter(|(_, k)| !matches!(k, HoldKind::Action { .. })) {
+                let what = hold_text(kind, &read, &|t| fence_of(t, waiting));
+                tracing::info!("hold: queue {queue:#x} held on {what}");
+            }
+            for (queue, kind, held_for) in &done.released {
+                if matches!(kind, HoldKind::Action { .. }) && *held_for < TRACE_ACTION_HOLD {
+                    continue;
+                }
+                let what = hold_text(kind, &read, &|t| fence_of(t, waiting));
+                tracing::info!("hold: queue {queue:#x} released after {held_for:.1?} ({what})");
+            }
+        }
         for token in done.retired_waits {
             waiting.remove(&token);
         }
@@ -605,26 +717,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .collect();
         let memory = self.host.memory();
         let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
+        let fence = |token: usize| self.waiting.get(&token).map(|(key, f)| (*key, self.host.backend.completed(f)));
         out.extend(self
             .held
-            .blocked(&read)
+            .holds(&read)
             .into_iter()
-            .filter(|(.., since, _)| *since >= limit)
-            .map(|(q, items, since, unmet)| {
-                let waits: Vec<String> = unmet
-                    .iter()
-                    .map(|w| {
-                        format!(
-                            "{:#x} cmp {} ref {:#x} mask {:#x} now {:?}",
-                            w.address,
-                            w.comparison,
-                            w.reference,
-                            w.mask,
-                            read(w.address, w.bytes)
-                        )
-                    })
-                    .collect();
-                format!("queue {q:#x}: {items} held, head for {since:.1?}, waits {waits:?}")
+            .filter(|h| h.held_for >= limit)
+            .map(|h| {
+                format!(
+                    "queue {:#x}: {} held, head for {:.1?}, {}",
+                    h.queue,
+                    h.items,
+                    h.held_for,
+                    hold_text(&h.kind, &read, &fence)
+                )
             }));
         out
     }
@@ -786,5 +892,34 @@ mod timer_cpu_tests {
         assert!(t.timer_needed());
         t.forget_fence(3);
         assert!(!t.timer_needed());
+    }
+
+    /// A queue wait for a fence nothing signals holds its queue until `hold_limit`, then goes
+    /// on (#10), counted; with no limit it stays held.
+    #[test]
+    fn a_wait_nothing_satisfies_is_broken_after_the_limit() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.hold_limit = None;
+        t.wait_queue(1, 2, 0, 5);
+        for _ in 0..3 {
+            t.pump();
+        }
+        assert!(t.holds(), "no limit: held for good");
+        assert_eq!(t.stats.broken, 0);
+        let line = &t.stuck(std::time::Duration::ZERO)[0];
+        assert!(line.starts_with("queue 0x1: 1 held, head for ") && line.ends_with(", fence 0x2 wait for 5, GPU at 0"), "{line}");
+        t.hold_limit = Some(std::time::Duration::ZERO);
+        t.pump();
+        assert!(!t.holds(), "the wait was broken");
+        assert_eq!(t.stats.broken, 1);
+        assert!(t.waiting.is_empty(), "the broken wait's fence is let go");
+    }
+
+    #[test]
+    fn the_hold_limit_is_off_unless_set() {
+        assert_eq!(parse_hold_limit(None), None);
+        assert_eq!(parse_hold_limit(Some("0")), None);
+        assert_eq!(parse_hold_limit(Some("soon")), None);
+        assert_eq!(parse_hold_limit(Some(" 45 ")), Some(std::time::Duration::from_secs(45)));
     }
 }

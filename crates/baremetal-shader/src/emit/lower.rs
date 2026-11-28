@@ -7954,9 +7954,11 @@ impl<'a> Lower<'a> {
                     0 => 1,
                     1 => 2,
                     2 => 4,
+                    // A cube, as the image instructions take one (`image_op`).
+                    3 => 5,
                     4 => 6,
                     5 => 7,
-                    _ => return Err("an image dimension (cube or MSAA)"),
+                    _ => return Err("an image dimension (MSAA)"),
                 };
                 ((kind | u, 0x409), Some(kind))
             }
@@ -8049,7 +8051,8 @@ impl<'a> Lower<'a> {
                 let w = field(self, 0);
                 let (height, depth) = match kind {
                     1 => (one, one),
-                    2 => (field(self, 1), one),
+                    // A cube's dimensions have no depth (`image_get_resinfo` reads 1 there).
+                    2 | 5 => (field(self, 1), one),
                     6 => (one, field(self, 1)),
                     _ => (field(self, 1), field(self, 2)),
                 };
@@ -8087,7 +8090,10 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::And, hi, mask);
                 let ht = self.s.m.bin(c, Bin::Shl, height, k14);
                 let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
-                let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
+                // SQ_RSRC_IMG types: 1D 8, 2D 9, 3D 10, cube 11, 1D array 12, 2D array 13.
+                // guess: a single cube's dword 4 depth field is 0 (its six faces not counted, as
+                // for the console's cube arrays, whose field counts cubes); docs/native-host-2.md.
+                let ty = [0, 8, 9, 0, 10, 11, 12, 13][kind as usize];
                 let base = k(self, 0xFAC | ty << 28);
                 let last = self.s.m.bin(c, Bin::Shl, levels, k16);
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);
@@ -8521,6 +8527,20 @@ impl<'a> Lower<'a> {
         let at = self.s.m.bin(c, Bin::Mul, index, four);
         let table = self.s.root_srv_handle(VIEW_STRIDES);
         self.raw_dword(table, at)
+    }
+
+    /// The element index of a typed buffer access, with indices of 2^31 and up (past the end of
+    /// any view: the host's are at most 2^26 elements) held at 2^31 - 1, still past the end. The
+    /// host gives a view that starts inside its texture buffer's 16-byte unit an element offset
+    /// in the entry, which the converter (`IRCompilerSupportUnAlignedTypedBuffers`) adds to the
+    /// index in 32 bits before the texture's bounds check: index 0xffffffff (-1, the console's
+    /// "past the end") would wrap to the element just before the view, another object's bytes,
+    /// and a store there overwrite them. The console drops such a store and reads 0.
+    fn typed_index(&mut self, index: V) -> V {
+        let c = self.cur;
+        let top = self.s.m.i32(0x7FFF_FFFF);
+        let past = self.s.m.cmp(c, pred::IUGT, index, top);
+        self.s.m.select(c, past, top, index)
     }
 
     /// Whether the typed buffer view a handle names has an integer format,
@@ -16027,6 +16047,7 @@ impl<'a> Lower<'a> {
                 }
                 let h = typed_h.ok_or("a typed buffer store")?;
                 let element = index.unwrap_or(self.s.m.i32(0));
+                let element = self.typed_index(element);
                 args.push(h);
                 args.extend([element, iu]);
                 for &x in &vals {
@@ -16171,6 +16192,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (10 | u, 0x409))?;
             typed_h = Some(h);
             let index = index.unwrap_or(self.s.m.i32(0));
+            let index = self.typed_index(index);
             self.s.op(
                 c,
                 "bufferLoad.f32",
@@ -16691,6 +16713,18 @@ impl<'a> Lower<'a> {
                             && matches!(e.target, Target::Color(_))
                             && col + 1 == cols
                             && self.low16.contains_key(&value) =>
+                    {
+                        self.s.m.i32(0)
+                    }
+                    // Guess (docs/native-host.md, "A half left from a first interpolation
+                    // half"): a `v_fma_mix*_f16` wrote the other half of a register that held a
+                    // first interpolation half (`v_interp_p1*`), and a compressed colour export
+                    // sends both. The half kept is part of a partial interpolation, no colour
+                    // the program means: 0.
+                    Err("the first half of an interpolation")
+                        if e.compressed
+                            && matches!(e.target, Target::Color(_))
+                            && (if high { &self.low16 } else { &self.high16 }).contains_key(&value) =>
                     {
                         self.s.m.i32(0)
                     }
