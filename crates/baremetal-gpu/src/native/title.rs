@@ -215,7 +215,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Host pipelines by title pipeline object, made at first use.
     pub pipelines: HashMap<usize, Pipe<B>>,
     /// Rectangle-output variants, separate from ordinary and guessed-strip pipelines.
-    pub rect_pipes: HashMap<(usize, TargetFormats), Pipe<B>>,
+    pub rect_pipes: HashMap<(usize, TargetFormats, bool), Pipe<B>>,
     /// Host pipelines of the console's pipelines (whose state names no target formats) by title
     /// pipeline object and the targets of the draw ([`super::console_state`]).
     pub console_pipes: HashMap<(usize, TargetFormats), Pipe<B>>,
