@@ -70,6 +70,47 @@ agreement test runs in separate processes with the environment unset and set to 
 No GPU or game was run for this change.
 
 
+### With the builder on: its pipelines are never put off (#54)
+
+The detector above finds exactly the builder: on a dump of the shaders a run to the world
+registers (2,763 compute programs), the 52 programs it tags are the 52 compute containers in
+the builder DLL's image, matched by their containers' digests, and no other program.
+
+With `VICTORY_BVH_BUILDER=1` the builder's pipelines used to be put off like any other once a
+frame had spent its budget for new pipelines (`glue::pipe`, `glue::thread_pipe`, and a compile
+still running past `compile_wait`), and a put-off pipeline's dispatch is dropped. The builder's
+stages run one after another on what the previous ones wrote, and many run only while a level
+streams in: what they build then is not built again. On an earlier branch (M4 Pro, Series S,
+27 November) about 7,700 of its dispatches across 28 of its 52 programs were dropped during the
+world load (the largest counts were `3b90165a77d95cdf` 2,653 and `5e68767498c57eb6` 1,018), the
+node writers among them logged "a dispatch of thread counts without a host compute pipeline",
+and the structures stayed half built for the run: probe rays walking them found nothing useful.
+
+Now (`glue::builder_made`) a builder pipeline is translated and compiled at its first dispatch
+however long that takes (`BUILDER_WAIT`, 120 s), for group counts and for thread counts, never
+put off. If one of them is not made (its translation or conversion refused, or its compile
+still running after the wait), every dispatch of the builder is dropped from then on, counted
+in `bvh_builder_skipped`, so that no stage runs on what a missing one never wrote; the
+structures keep what they held. Logged: `BVH builder pipelines made at their first dispatch
+(never put off)` at the 1st, 2nd, 4th, ... made, and once `a BVH builder pipeline was not made:
+every dispatch of the builder is dropped from now on` with the pipeline's hashes. Cost: the
+frames that make them wait for them. On that branch at least 32 were made at once during the world
+load, with no refusal and none held back.
+
+On the empty-AABB overwrite the switch was meant to keep off: the public repository's story-load
+issue put one cause of builder writes landing past their range on `DispatchX` dispatches of
+thread counts run as group counts, fixed by 0ae6cfcd (in `dev`). Whether the builder is safe to
+run by default is left to a game run; until then it stays off.
+
+Tests (Metal; `bvh_tests`): `the_bvh_builders_pipelines_are_made_past_the_frames_budget_or_held_back_together`
+(with the frame's budget spent an ordinary pipeline is put off; the builder's are made, by
+thread counts too; one whose translation is refused holds all of them back; it fails without
+the fix), `node_tests_find_the_hits_of_a_structure_in_title_memory_on_the_gpu` (the probe
+tracers' node-test form: a descriptor of base 0 made in code, 64-bit node pointers whose high
+dword is 2, a box32 root over two triangle nodes and a box16 node in title memory; six rays
+with known hits, misses, an extent before the boxes and a slanted ray, walked two levels) and
+`with_no_hit_the_probe_rays_find_nothing_on_the_gpu` (the same with `Options::bvh_no_hit`).
+
 #### November 26 story-load corruption investigation (offline)
 
 The n2/n3/n4 crashes are reads through corrupted pointer fields, with several
