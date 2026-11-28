@@ -2642,7 +2642,10 @@ impl Owed {
     }
 
     /// Writes each fill, in order, then raises each event (never lowers it): a waiter that sees
-    /// its fence reached reads the values the submission wrote before it.
+    /// its fence reached reads the values the submission wrote before it. Then pays the refund
+    /// (what later pieces that never started owe, [`Self::attach_refund`]) and counts the command
+    /// buffer as done, so a later attach pays at once: a command buffer the GPU never reports on
+    /// ([`recover_lost`]) or left at a stop has no completion handler to pay it (#10).
     pub(crate) fn recover(&self) {
         self.recovery.call_once(|| {
             static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2664,6 +2667,8 @@ impl Owed {
                 );
             }
         });
+        self.completed.store(true, std::sync::atomic::Ordering::Release);
+        self.pay_refund();
     }
 }
 
@@ -5295,6 +5300,30 @@ mod owed_tests {
     /// stopped those passes from being encoded) are paid once the piece's GPU passes have run:
     /// by the completion handler, or at once when it already ran (#80). Either way the waiter
     /// that released the piece saw the writes only after the GPU's earlier passes.
+    /// A last committed piece the GPU never reports on (or one left at a stop) has no completion
+    /// handler: its recovery pays what later pieces that never started owe, fills then signals,
+    /// and an attach after it pays at once (#10).
+    #[test]
+    fn recovery_pays_the_refund_of_pieces_that_never_started() {
+        let m = Metal::new().unwrap();
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        unsafe { std::ptr::write_bytes(region.ptr, 0xEE, 16) };
+        let event = m.dev.newSharedEvent().unwrap();
+        let owed = Owed::of(vec![], &[], 0);
+        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }], vec![(event.clone(), 3)]);
+        assert_eq!(event.signaledValue(), 0, "not paid while in flight");
+        owed.recover();
+        // SAFETY: inside the region.
+        assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr, 8) }, [0x11; 8], "the refunded fill");
+        assert_eq!(event.signaledValue(), 3, "the refunded signal");
+        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, unsafe { region.ptr.add(8) } as *const u8), len: 8, value: 0x22 }], vec![(event.clone(), 4)]);
+        // SAFETY: inside the region.
+        assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr.add(8), 8) }, [0x22; 8], "paid at once after the recovery");
+        assert_eq!(event.signaledValue(), 4);
+    }
+
     #[test]
     fn fills_attached_after_a_piece_commit_are_paid_by_the_completion() {
         let m = Metal::new().unwrap();
