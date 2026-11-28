@@ -98,7 +98,7 @@ fn main() {
 fn in_sample(name: &str, n: u64) -> bool {
     let mut k = std::collections::hash_map::DefaultHasher::new();
     name.hash(&mut k);
-    k.finish() % n.max(1) == 0
+    k.finish().is_multiple_of(n.max(1))
 }
 
 /// What a container's result depends on besides its bytes: the translator (`SOURCE_HASH`, which
@@ -167,7 +167,7 @@ impl Cache {
             .filter(|p| p.extension().is_some_and(|x| x == "tsv") && p.file_name().is_some_and(|n| n != "times.tsv"))
             .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
             .collect();
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
         for (_, p) in files.into_iter().skip(KEEP) {
             let _ = std::fs::remove_file(p);
         }
