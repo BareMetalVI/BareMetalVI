@@ -1388,12 +1388,15 @@ pub(crate) mod tests {
     /// The lowest window's copy (a null pointer's target) stays zeros: it is
     /// clean, so no refresh copies the host's bytes into it.
     #[test]
-    fn the_lowest_window_reads_zeros() {
+    fn the_lowest_window_is_never_brought_up_to_date() {
         let copy = find(0x11000, 256).expect("a copy of the lowest window");
         assert_eq!(copy.range(), (0, WINDOW));
         assert!(copy.clean(), "never brought up to date");
+        // Another test may already have filled the window (it is one per
+        // process), so this checks it is left as it is, not that it is zeros.
+        let before = copy.read_host(0x11000, 64);
         assert_eq!(copy.update(0, WINDOW as usize), 0, "nothing copied");
-        assert!(copy.read_host(0x11000, 64).iter().all(|&w| w == 0), "zeros, not the host's memory");
+        assert_eq!(copy.read_host(0x11000, 64), before, "what it held, it keeps");
     }
 
     /// A shader's read mark of heap slot `slot` in the bitmap of shaders
