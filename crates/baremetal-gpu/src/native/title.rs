@@ -193,6 +193,7 @@ pub mod why {
     pub const NO_THREADS: &str = "a compute shader without a thread group size";
     pub const NO_COMPUTE: &str = "a compute pipeline without a compute shader";
     pub const NO_VERTEX: &str = "a graphics pipeline without a vertex shader";
+    pub const BUILDER_HELD: &str = "a BVH builder pipeline was not made, so every dispatch of the builder is dropped";
 
     /// Whether `why` is a put-off pipeline (made later), not a refused one.
     pub fn is_put_off(why: &str) -> bool {

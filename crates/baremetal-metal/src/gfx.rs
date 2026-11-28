@@ -2299,6 +2299,28 @@ impl GraphicsBackend for Metal {
         }
         let owed = std::sync::Arc::new(Owed::of(events, &work.passes[first..], work.signals.len()));
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+        // Diagnostics (`BAREMETAL_TRACE_INDIRECT_GPU`): the group counts of indirect dispatches as
+        // the GPU left them, read when the command buffer completes, by pipeline name.
+        let indirect_dispatches: Vec<(String, usize)> = match indirect_trace() {
+            Some(filter) => {
+                let names = self.pipe_names.borrow();
+                work.passes
+                    .iter()
+                    .filter_map(|p| match p {
+                        Pass::Compute(d) => Some(*d),
+                        _ => None,
+                    })
+                    .flat_map(|d| d.iter())
+                    .filter_map(|d| {
+                        let (_, at) = d.indirect?;
+                        let key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+                        let name = names.get(&key).cloned().unwrap_or_else(|| format!("{key:#x}"));
+                        IndirectTally::wants(filter, &name).then_some((name, at as usize))
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
         // A command buffer the GPU fails is logged (the first few), not silently dropped.
         let trace = self.trace_fails;
         let tinfo = trace.then(|| (serial, label.clone(), self.trace_enc.borrow().join(" | ")));
@@ -2351,6 +2373,18 @@ impl GraphicsBackend for Metal {
                         done.GPUEndTime() - done.GPUStartTime(),
                         done.kernelEndTime() - done.kernelStartTime()
                     );
+                }
+            }
+            if !indirect_dispatches.is_empty() {
+                static BY: std::sync::Mutex<Option<IndirectTally>> = std::sync::Mutex::new(None);
+                let mut by = BY.lock().unwrap_or_else(|e| e.into_inner());
+                let by = by.get_or_insert_with(|| IndirectTally::new(indirect_trace().cloned().unwrap_or_default()));
+                for (name, at) in &indirect_dispatches {
+                    // SAFETY: title memory the submission resolved; the record's first word only.
+                    let x = u64::from(unsafe { (*at as *const u32).read_volatile() });
+                    if let Some(line) = by.note(name, x) {
+                        eprintln!("{line}");
+                    }
                 }
             }
             if let Some(e) = done.error() {
@@ -2764,6 +2798,47 @@ impl OwnedDesc {
     }
 }
 
+enum RenderStages<'a, V> {
+    Vertex(V),
+    Mesh(MeshPipelineDesc<'a>),
+}
+
+fn select_render_stages<'a, V>(
+    d: &RenderPipelineDesc<'a>,
+    crashed: impl Fn(&[u8]) -> bool,
+    vertex_stage: impl FnOnce() -> Result<(i32, V), String>,
+) -> Result<RenderStages<'a, V>, String> {
+    let refusal = "Metal's compiler crashed on it on an earlier run";
+    if d.mesh.is_none() && crashed(crash_key(d).as_bytes()) {
+        return Err(refusal.into());
+    }
+    // A mesh producer can also arrive in the vertex slot when its source program exports
+    // primitives. The converter reports the actual stage.
+    let mesh = if let Some(mesh) = &d.mesh {
+        MeshPipelineDesc { ..*mesh }
+    } else {
+        let (stage, vertex) = vertex_stage()?;
+        if stage != crate::msc::STAGE_MESH {
+            return Ok(RenderStages::Vertex(vertex));
+        }
+        MeshPipelineDesc {
+            mesh: d.vs,
+            layout: d.vs_layout,
+            amplification: None,
+            amplification_layout: None,
+            more: &[],
+        }
+    };
+    // Every pass records crashes separately. Check them all before preparing the first one.
+    if std::iter::once(mesh.mesh)
+        .chain(mesh.more.iter().map(Vec::as_slice))
+        .any(|pass| crashed(mesh_crash_key(d, &MeshPipelineDesc { mesh: pass, ..mesh }).as_bytes()))
+    {
+        return Err(refusal.into());
+    }
+    Ok(RenderStages::Mesh(mesh))
+}
+
 /// The part of a render pipeline Metal compiles: all of it may run on another thread.
 impl crate::metal::Compiler {
     /// The converted function of a stage and the converter's stage number (`IRShaderStage`).
@@ -2795,41 +2870,15 @@ impl crate::metal::Compiler {
 
     /// Both described and guessed mesh stages use the reflected mesh path on this thread.
     pub(crate) fn render(&self, d: &RenderPipelineDesc<'_>) -> Result<(RenderState, Option<MeshDispatch>), String> {
-        if crate::disk::crashed(crash_key(d).as_bytes()) {
-            return Err("Metal's compiler crashed on it on an earlier run".into());
-        }
-        // A mesh producer comes described (`d.mesh`, with an optional amplification stage: a
-        // stream pipeline's stages) or as the stage in `d.vs` (a guessed vertex program that
-        // exports primitives, translated as a mesh shader). Both are made by `mesh_pipeline`.
-        let guessed;
-        let mut vertex = None;
-        let mesh_desc = match &d.mesh {
-            Some(ms) => Some(ms),
-            None => {
-                let (stage, vf) = self.stage_function(d.vs, d.vs_layout, false)?;
-                if stage == crate::msc::STAGE_MESH {
-                    guessed = MeshPipelineDesc {
-                        mesh: d.vs,
-                        layout: d.vs_layout,
-                        amplification: None,
-                        amplification_layout: None,
-                        more: &[],
-                    };
-                    Some(&guessed)
-                } else {
-                    vertex = Some(vf);
-                    None
-                }
-            }
-        };
-        let (pso, mesh) = match (mesh_desc, vertex) {
-            (Some(ms), _) => {
-                let (pso, mut dispatch) = self.mesh_pipeline(d, ms)?;
+        let stages = select_render_stages(d, crate::disk::crashed, || self.stage_function(d.vs, d.vs_layout, false))?;
+        let (pso, mesh) = match stages {
+            RenderStages::Mesh(ms) => {
+                let (pso, mut dispatch) = self.mesh_pipeline(d, &ms)?;
                 // The further passes of a split mesh program: the same pipeline of another
                 // mesh function. Any of them failing fails the pipeline: a share of the
                 // primitives alone must never be drawn.
                 for pass in ms.more {
-                    let pass = MeshPipelineDesc { mesh: pass, more: &[], ..*ms };
+                    let pass = MeshPipelineDesc { mesh: pass, more: &[], ..ms };
                     let (state, other) = self.mesh_pipeline(d, &pass)?;
                     if (other.threads, other.object_threads) != (dispatch.threads, dispatch.object_threads) {
                         return Err("the passes of a split mesh program differ in their thread groups".into());
@@ -2838,11 +2887,10 @@ impl crate::metal::Compiler {
                 }
                 (pso, Some(dispatch))
             }
-            (None, Some(vf)) => {
+            RenderStages::Vertex(vf) => {
                 let ff = d.ps.map(|ps| self.stage_function(ps, d.ps_layout, d.needs_dual_source()).map(|f| f.1)).transpose()?;
                 (self.vertex_pipeline(d, &vf, ff.as_deref())?, None)
             }
-            (None, None) => unreachable!("a vertex function or a mesh stage"),
         };
         Ok((pso, mesh))
     }
@@ -5253,6 +5301,110 @@ mod compile_tests {
     use super::*;
     use baremetal_backend::backend::{RootLayout, RootParam};
 
+    const CRASH_REFUSAL: &str = "Metal's compiler crashed on it on an earlier run";
+
+    fn split_mesh_desc(more: &[Vec<u8>]) -> RenderPipelineDesc<'_> {
+        RenderPipelineDesc {
+            mesh: Some(MeshPipelineDesc {
+                mesh: b"primary mesh",
+                layout: None,
+                amplification: Some(b"amplification"),
+                amplification_layout: None,
+                more,
+            }),
+            ps: Some(b"pixel"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_split_mesh_with_a_marked_later_pass_is_refused_before_compilation() {
+        let dir = tempfile::tempdir().unwrap();
+        let passes = [b"secondary mesh".to_vec()];
+        let d = split_mesh_desc(&passes);
+        let mesh = d.mesh.as_ref().unwrap();
+        let later = MeshPipelineDesc { mesh: &passes[0], more: &[], ..*mesh };
+        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, &later).as_bytes());
+
+        let stages = select_render_stages::<()>(&d, |key| crate::disk::crashed_in(dir.path(), key), || {
+            panic!("an explicit mesh needs no vertex stage identification")
+        });
+        assert_eq!(stages.err().as_deref(), Some(CRASH_REFUSAL));
+    }
+
+    #[test]
+    fn a_guessed_mesh_is_refused_by_its_mesh_marker_after_stage_identification() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = RenderPipelineDesc { vs: b"mesh in the vertex slot", ps: Some(b"pixel"), ..Default::default() };
+        let mesh = MeshPipelineDesc {
+            mesh: d.vs,
+            layout: None,
+            amplification: None,
+            amplification_layout: None,
+            more: &[],
+        };
+        let identified = std::cell::Cell::new(false);
+        let key = mesh_crash_key(&d, &mesh);
+        let crashed = |candidate: &[u8]| {
+            if candidate == key.as_bytes() {
+                assert!(identified.get(), "the mesh marker requires stage identification");
+            }
+            crate::disk::crashed_in(dir.path(), candidate)
+        };
+        let identify = || {
+            identified.set(true);
+            Ok((crate::msc::STAGE_MESH, ()))
+        };
+
+        assert!(matches!(select_render_stages(&d, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(identified.replace(false));
+
+        crate::disk::remember_crash_in(dir.path(), key.as_bytes());
+        let stages = select_render_stages(&d, crashed, identify);
+        assert!(identified.get());
+        assert_eq!(stages.err().as_deref(), Some(CRASH_REFUSAL));
+    }
+
+    #[test]
+    fn unmarked_split_mesh_passes_are_not_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let passes = [b"secondary mesh".to_vec()];
+        let d = split_mesh_desc(&passes);
+        let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
+        let identify = || -> Result<(i32, ()), String> { panic!("an explicit mesh needs no vertex stage identification") };
+        assert!(matches!(select_render_stages(&d, crashed, identify), Ok(RenderStages::Mesh(_))));
+
+        let mesh = d.mesh.as_ref().unwrap();
+        let later = MeshPipelineDesc { mesh: &passes[0], more: &[], ..*mesh };
+        let later_key = mesh_crash_key(&d, &later);
+        crate::disk::remember_crash_in(dir.path(), later_key.as_bytes());
+        assert!(crashed(later_key.as_bytes()));
+
+        let first_only = split_mesh_desc(&[]);
+        assert!(matches!(select_render_stages(&first_only, crashed, identify), Ok(RenderStages::Mesh(_))));
+
+        let other_passes = [b"different secondary mesh".to_vec()];
+        let other = split_mesh_desc(&other_passes);
+        assert!(matches!(select_render_stages(&other, crashed, identify), Ok(RenderStages::Mesh(_))));
+    }
+
+    #[test]
+    fn ordinary_vertex_and_single_mesh_use_their_existing_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = split_mesh_desc(&[]);
+        let vertex = RenderPipelineDesc { vs: d.mesh.as_ref().unwrap().mesh, ps: d.ps, ..Default::default() };
+        let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
+        let unexpected_stage = || -> Result<(i32, ()), String> { panic!("vertex stage identification must not run") };
+
+        assert!(matches!(select_render_stages(&d, crashed, unexpected_stage), Ok(RenderStages::Mesh(_))));
+        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, d.mesh.as_ref().unwrap()).as_bytes());
+        assert_eq!(select_render_stages(&d, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+
+        assert!(matches!(select_render_stages(&vertex, crashed, || Ok((0, ()))), Ok(RenderStages::Vertex(()))));
+        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex).as_bytes());
+        assert_eq!(select_render_stages(&vertex, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+    }
+
     #[test]
     fn pending_mesh_compile_owns_its_stages_and_layouts() {
         let (owned, key, crash) = {
@@ -7125,6 +7277,125 @@ mod typed_view_tests {
             fresh.as_secs_f64() * 1e6 / n as f64,
             again.as_secs_f64() * 1e6 / n as f64
         );
+    }
+}
+
+/// `BAREMETAL_TRACE_INDIRECT_GPU` (diagnostic, off unless set): `None` off; else the program hashes
+/// it follows (8 to 16 hex digits each, matched in the pipeline's name, `compute <hash>`), or none
+/// for every pipeline (`1`, or no hash in the value). Read once.
+pub(crate) fn indirect_trace() -> Option<&'static Vec<String>> {
+    static FILTER: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    FILTER.get_or_init(|| std::env::var("BAREMETAL_TRACE_INDIRECT_GPU").ok().filter(|v| !v.is_empty() && v != "0").map(|v| IndirectTally::filter_of(&v))).as_ref()
+}
+
+/// `BAREMETAL_TRACE_INDIRECT_GPU`'s count of indirect dispatches as the GPU left them (the record's
+/// group count `x` read when the command buffer completes), by pipeline name: runs, runs with `x`
+/// 0, the sum of `x`; for a filtered trace also the same since the last line and the largest `x`
+/// there. Every pipeline is kept.
+pub(crate) struct IndirectTally {
+    filter: Vec<String>,
+    by: Vec<TallyEntry>,
+    runs: u64,
+    since: Option<std::time::Instant>,
+}
+
+#[derive(Default)]
+struct TallyEntry {
+    name: String,
+    runs: u64,
+    zero: u64,
+    groups: u64,
+    window: [u64; 4],
+}
+
+impl IndirectTally {
+    /// Runs between two lines: of all pipelines, or of the followed ones (a few a frame).
+    const EVERY: u64 = 4096;
+    const EVERY_FILTERED: u64 = 64;
+
+    fn new(filter: Vec<String>) -> Self {
+        Self { filter, by: Vec::new(), runs: 0, since: None }
+    }
+
+    fn filter_of(value: &str) -> Vec<String> {
+        value
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|t| t.len() >= 8 && t.len() <= 16 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+            .collect()
+    }
+
+    fn wants(filter: &[String], name: &str) -> bool {
+        filter.is_empty() || filter.iter().any(|h| name.to_ascii_lowercase().contains(h.as_str()))
+    }
+
+    /// Counts one dispatch of `x` groups; the line to log when one is due.
+    fn note(&mut self, name: &str, x: u64) -> Option<String> {
+        if !Self::wants(&self.filter, name) {
+            return None;
+        }
+        self.since.get_or_insert_with(std::time::Instant::now);
+        let i = match self.by.iter().position(|e| e.name == name) {
+            Some(i) => i,
+            None => {
+                self.by.push(TallyEntry { name: name.to_string(), ..TallyEntry::default() });
+                self.by.len() - 1
+            }
+        };
+        let e = &mut self.by[i];
+        e.runs += 1;
+        e.zero += u64::from(x == 0);
+        e.groups += x;
+        e.window[0] += 1;
+        e.window[1] += u64::from(x == 0);
+        e.window[2] += x;
+        e.window[3] = e.window[3].max(x);
+        self.runs += 1;
+        let every = if self.filter.is_empty() { Self::EVERY } else { Self::EVERY_FILTERED };
+        self.runs.is_multiple_of(every).then(|| self.line())
+    }
+
+    /// Every pipeline (unfiltered), or the followed ones with their window, which starts again.
+    fn line(&mut self) -> String {
+        if self.filter.is_empty() {
+            let lines: Vec<String> = self.by.iter().map(|e| format!("{} runs {} zero {} groups {}", e.name, e.runs, e.zero, e.groups)).collect();
+            return format!("BAREMETAL_TRACE_INDIRECT_GPU: indirect dispatches after the GPU: {}", lines.join(" | "));
+        }
+        let t = self.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
+        let lines: Vec<String> = self
+            .by
+            .iter_mut()
+            .map(|e| {
+                let w = std::mem::take(&mut e.window);
+                format!("{} runs {} zero {} groups {} (last: runs {} zero {} groups {} max {})", e.name, e.runs, e.zero, e.groups, w[0], w[1], w[2], w[3])
+            })
+            .collect();
+        format!("BAREMETAL_TRACE_INDIRECT_GPU: followed indirect dispatches at {t:.1}s: {}", lines.join(" | "))
+    }
+}
+
+#[cfg(test)]
+mod indirect_tally_tests {
+    use super::IndirectTally;
+
+    /// A followed trace keeps only the hashes asked for, counts zero runs and groups, and logs every
+    /// 64 runs with the window since the last line.
+    #[test]
+    fn a_followed_indirect_trace_counts_the_programs_it_names() {
+        let filter = IndirectTally::filter_of("a53a7977, 0a5d4f90;short,zz5a51983c");
+        assert_eq!(filter, ["a53a7977", "0a5d4f90"]);
+        let mut t = IndirectTally::new(filter);
+        assert!(t.note("compute 5a51983c7d66607b", 3).is_none(), "not followed");
+        let mut line = None;
+        for i in 0..64u64 {
+            line = t.note(if i % 2 == 0 { "compute a53a7977fe762268" } else { "compute 0A5D4F90aaaa" }, i % 4);
+        }
+        let line = line.expect("a line at the 64th run");
+        assert!(line.contains("compute a53a7977fe762268 runs 32 zero 16 groups 32 (last: runs 32 zero 16 groups 32 max 2)"), "{line}");
+        assert!(line.contains("compute 0A5D4F90aaaa runs 32 zero 0 groups 64"), "{line}");
+        assert!(!line.contains("5a51983c"));
+        assert!(t.note("compute a53a7977fe762268", 0).is_none());
     }
 }
 
