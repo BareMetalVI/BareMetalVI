@@ -94,8 +94,10 @@ fn landing_pads(img: &Image, f: &Func) -> Vec<u64> {
 }
 
 /// What code reachable from the functions' own starts jumps to, calls or takes the address of, and the bases of the
-/// jump tables (data, though `lea rcx, [table]` takes their address: clang keeps tables in .text after other functions).
-fn reachable_targets(img: &Image, groups: &[(Func, Vec<Func>)]) -> (HashSet<u64>, HashSet<u64>) {
+/// jump tables (data, though `lea rcx, [table]` takes their address: clang keeps tables in .text after other functions),
+/// and the orphan blocks: code right after an unconditional jump or a return that nothing reachable branches to, so
+/// only an indirect transfer (an unrecovered table, an EH continuation) can enter it.
+fn reachable_targets(img: &Image, groups: &[(Func, Vec<Func>)]) -> (HashSet<u64>, HashSet<u64>, HashSet<u64>) {
     let base = img.info.image_base;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     std::thread::scope(|sc| {
@@ -103,7 +105,7 @@ fn reachable_targets(img: &Image, groups: &[(Func, Vec<Func>)]) -> (HashSet<u64>
             .chunks(groups.len().div_ceil(threads).max(1))
             .map(|part| {
                 sc.spawn(move || {
-                    let (mut targeted, mut bases) = (HashSet::new(), HashSet::new());
+                    let (mut targeted, mut bases, mut orphans) = (HashSet::new(), HashSet::new(), HashSet::new());
                     for (f, parts) in part {
                         let (ins, _) = decode_group(img, f, parts);
                         bases.extend(analyze::find_jump_tables(img, f, &ins).iter().map(|t| base + t.table_rva as u64));
@@ -124,19 +126,37 @@ fn reachable_targets(img: &Image, groups: &[(Func, Vec<Func>)]) -> (HashSet<u64>
                                 targeted.insert(i.ip_rel_memory_address());
                             }
                         }
+                        orphans.extend(orphan_blocks(&ins, &seen));
                     }
-                    (targeted, bases)
+                    (targeted, bases, orphans)
                 })
             })
             .collect();
-        let (mut t, mut b) = (HashSet::new(), HashSet::new());
+        let (mut t, mut b, mut o) = (HashSet::new(), HashSet::new(), HashSet::new());
         for h in hs {
-            let (t2, b2) = h.join().unwrap();
+            let (t2, b2, o2) = h.join().unwrap();
             t.extend(t2);
             b.extend(b2);
+            o.extend(o2);
         }
-        (t, b)
+        (t, b, o)
     })
+}
+
+/// Block starts right after an unconditional jump, a return or a `jmp reg` that nothing in `seen` (the code reachable
+/// from the start and the recovered tables) reaches: only an indirect transfer can enter them. Padding (`int3`, `nop`)
+/// is none.
+fn orphan_blocks(ins: &[iced_x86::Instruction], seen: &HashSet<u64>) -> Vec<u64> {
+    use iced_x86::{FlowControl as FC, Mnemonic as M};
+    ins.windows(2)
+        .filter(|w| {
+            w[0].next_ip() == w[1].ip()
+                && !seen.contains(&w[1].ip())
+                && matches!(w[0].flow_control(), FC::UnconditionalBranch | FC::Return | FC::IndirectBranch)
+                && !matches!(w[1].mnemonic(), M::Int3 | M::Nop)
+        })
+        .map(|w| w[1].ip())
+        .collect()
 }
 
 /// The direct call, jump and branch targets (and executable `lea [rip + x]` addresses) in each function that land
@@ -178,12 +198,20 @@ pub fn inner_entries(img: &Image, groups: &[(Func, Vec<Func>)], extra: &[u32]) -
         }
     }
     // The sweep decodes junk too: keep the targets that reachable code names, and no table base.
-    let (targeted, table_bases) = reachable_targets(img, groups);
+    let (targeted, table_bases, orphans) = reachable_targets(img, groups);
     for ts in wanted.values_mut() {
         ts.retain(|&t| {
             let va = base + t as u64;
             targeted.contains(&va) && !table_bases.contains(&va)
         });
+    }
+    // Backstop for indirect targets no table recovery found (a run's fallback costs a run per address): every orphan
+    // block gets an entry. Few (dozens on the title), so the copied bodies cost little.
+    for &va in &orphans {
+        let t = (va - base) as u32;
+        if let Some(g) = group_of(t).filter(|_| !table_bases.contains(&va)) {
+            wanted.entry(g).or_default().insert(t);
+        }
     }
     // A run reached these, so they are code whatever the static pass saw.
     for &t in extra.iter().filter(|t| !starts.contains(t)) {
@@ -725,3 +753,30 @@ pub fn check_image(img: &Image, extra: &[u32]) -> Result<CheckReport> {
     Ok(r)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced_x86::code_asm::*;
+
+    /// A block after a `jmp` that no branch names (an interpreter handler of a table not recovered) is an orphan; one
+    /// a branch reaches, and the padding after a `ret`, are not.
+    #[test]
+    fn a_block_only_an_indirect_jump_reaches_is_an_orphan() {
+        let ip0 = 0x1_4000_1000u64;
+        let mut a = CodeAssembler::new(64).unwrap();
+        let (mut named, mut orphan) = (a.create_label(), a.create_label());
+        a.test(ecx, ecx).unwrap();
+        a.jne(named).unwrap();
+        a.jmp(rax).unwrap();
+        a.set_label(&mut orphan).unwrap();
+        a.and(ecx, 0xff_ffff).unwrap();
+        a.jmp(rax).unwrap();
+        a.set_label(&mut named).unwrap();
+        a.ret().unwrap();
+        a.int3().unwrap();
+        let r = a.assemble_options(ip0, iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+        let ins: Vec<_> = iced_x86::Decoder::with_ip(64, &r.inner.code_buffer, ip0, iced_x86::DecoderOptions::NONE).into_iter().collect();
+        let f = lift::FuncIn { begin_va: ip0, end_va: ip0 + r.inner.code_buffer.len() as u64, ins: &ins, tables: Tables::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
+        assert_eq!(orphan_blocks(&ins, &lift::reachable(&f)), vec![r.label_ip(&orphan).unwrap()]);
+    }
+}
