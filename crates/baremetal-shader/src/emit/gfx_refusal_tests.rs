@@ -3564,8 +3564,10 @@ fn a_32_lane_wave_translates_in_lockstep_where_the_fast_path_refuses() {
 
 /// [`SPILLED_JOIN_32`] with an `s_barrier` of its own. Each wave of a lockstep group follows its
 /// own program counter, so lockstep takes a barrier every thread reaches once (before the end)
-/// in a group of any size, and refuses one in the outer if's body in a group of several waves,
-/// where a wave that skips the body would leave the host's group barrier short of threads.
+/// in a group of any size. One in the outer if's body is reached by a wave whose lanes enter it
+/// and skipped by one that ends there: the console's barrier does not wait for a wave that ended,
+/// so it is taken too. With a barrier at the end as well, a wave that skips the body would pair
+/// that one with the others' first: refused in a group of several waves.
 #[test]
 fn a_32_lane_program_runs_in_lockstep_with_a_barrier_every_wave_reaches_once() {
     let mut once = SPILLED_JOIN_32.to_vec();
@@ -3580,8 +3582,77 @@ fn a_32_lane_program_runs_in_lockstep_with_a_barrier_every_wave_reaches_once() {
     let mut body = SPILLED_JOIN_32.to_vec();
     body[at] = 0xBF88_0004;
     body.insert(at + 1, 0xBF8A_0000);
-    emit_cs(&body, false, 32, false).unwrap();
-    let err = emit_cs(&body, false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    for threads in [32, 64] {
+        if let Err(e) = emit_cs(&body, false, threads, false) {
+            panic!("{threads}: {e}");
+        }
+    }
+    let mut both = body.clone();
+    both.insert(both.len() - 1, 0xBF8A_0000); // END: s_barrier
+    emit_cs(&both, false, 32, false).unwrap();
+    let err = emit_cs(&both, false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
+}
+
+/// Every lane writes LDS word 0 and the group reads it back after a barrier: a first lane read
+/// the waves' branch to a barrier tests, while in that phase each thread also writes its own
+/// dword at `12 * thread id + off` (the tiled lighting's group flag, issue #1). With `off` 4 the
+/// array starts past word 0, so every wave reads the word alike and lockstep takes the barrier;
+/// with `off` 0 thread 0's write is word 0 itself: refused.
+#[test]
+fn a_flag_word_past_a_per_thread_array_is_read_alike_by_the_group() {
+    let program = |off: u32| {
+        // After [`SPILLED_JOIN_32`] (which the fast path refuses), with EXEC whole again.
+        let mut w = SPILLED_JOIN_32[..SPILLED_JOIN_32.len() - 1].to_vec();
+        w.extend([
+            0xBEFE_03C1, // END: s_mov_b32 exec_lo, -1
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0xD834_0000,
+            0x0000_0003, // ds_write_b32 v3, v0
+            0xBF8A_0000, // s_barrier
+            0xD8D8_0000,
+            0x0200_0003, // ds_read_b32 v2, v3
+            0x1608_008C, // v_mul_u32_u24 v4, 12, v0
+            0xD834_0000 | off,
+            0x0000_0004, // ds_write_b32 v4, v0 offset:off
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E18_0502, // v_readfirstlane_b32 s12, v2
+            0xBF06_800C, // s_cmp_eq_u32 s12, 0
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0xBF8A_0000, // s_barrier
+            0xBF8A_0000, // s_barrier
+            0xBF81_0000, // s_endpgm
+        ]);
+        w
+    };
+    if let Err(e) = emit_cs(&program(4), false, 64, true) {
+        panic!("{e}");
+    }
+    let err = emit_cs(&program(0), false, 64, true).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains("barrier"), "{err:?}");
+}
+
+/// A barrier behind a branch on a user SGPR, with another after the join: every wave of the
+/// group takes the branch the same way, so lockstep takes both barriers in a group of several
+/// waves. Behind a branch on a first lane read of a VGPR, which each wave reads of its own
+/// lanes, a wave that skips the first would pair the second with the others' first: refused.
+#[test]
+fn a_barrier_behind_a_branch_the_whole_group_takes_alike_runs_in_lockstep() {
+    let program = |first_lane: bool| {
+        let mut w = SPILLED_JOIN_32.to_vec();
+        let end = w.len() - 1;
+        let test: &[u32] = if first_lane {
+            &[0x7E18_0500, 0xBF06_800C] // v_readfirstlane_b32 s12, v0; s_cmp_eq_u32 s12, 0
+        } else {
+            &[0xBF06_8004] // s_cmp_eq_u32 s4, 0 (a user SGPR)
+        };
+        let mut tail = test.to_vec();
+        tail.extend([0xBF85_0001, 0xBF8A_0000, 0xBF8A_0000]); // s_cbranch_scc1 +1; s_barrier; s_barrier
+        w.splice(end..end, tail);
+        w
+    };
+    emit_cs(&program(false), false, 64, false).unwrap();
+    let err = emit_cs(&program(true), false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
 }
 

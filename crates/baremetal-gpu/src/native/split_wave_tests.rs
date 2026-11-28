@@ -1183,6 +1183,42 @@ fn each_32_lane_wave_of_a_group_follows_its_own_way_in_lockstep() {
 }
 
 #[test]
+fn a_32_lane_wave_that_ends_early_leaves_the_others_at_their_barrier_in_lockstep() {
+    // `SPILLED_JOIN_32` (which the fast path refuses), then with EXEC whole again the lanes
+    // below 32 write their thread id to LDS, meet at a barrier and read their neighbour's
+    // (thread id XOR 1), stored 64 dwords on. The second wave has no lane below 32 and ends
+    // before the barrier: the console's barrier does not wait for it, nor does the host's group
+    // barrier (issue #1, the tiled lighting's exit of waves with no lane on screen).
+    let mut w = SPILLED_JOIN_32[..SPILLED_JOIN_32.len() - 1].to_vec();
+    w.extend([
+        0xBEFE_03C1, // END: s_mov_b32 exec_lo, -1
+        0x7D88_00A0, // v_cmp_gt_u32 vcc_lo, 32, v0
+        0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+        skip_execz(9),
+        DS_WRITE_V0_AT_V1[0],
+        DS_WRITE_V0_AT_V1[1],
+        0xBF8A_0000, // s_barrier
+        0x3A06_0284, // v_xor_b32 v3, 4, v1
+        DS_READ_V2_AT_V3[0],
+        DS_READ_V2_AT_V3[1],
+        S_WAITCNT_LGKM,
+        0xDC70_8100,
+        0x0002_0201, // global_store_dword v1, v2, s[2:3] offset:256
+        S_ENDPGM,
+    ]);
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let cs = translate_wave(&w, 5, 1 << 15, 64, false, shaders::options());
+    let [c, d] = halves(VA_A + 0x4_0000);
+    dispatch(&mut t, &cs, &[0, 0, c, d, 0], false);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let got = f.get(DST + 256, 64);
+    let neighbours: Vec<u32> = (0..32).map(|i| i ^ 1).collect();
+    assert_eq!(got[..32], neighbours[..]);
+    assert_eq!(got[32..], [CANARY; 32]);
+}
+
+#[test]
 fn a_register_two_ways_leave_differently_holds_what_the_wave_ran_last_in_a_32_lane_lockstep() {
     // `s21` is 8 before an if of the lanes below `k`, whose body leaves 7 in it through two swaps
     // of three XORs with a mask's register (`gfx_refusal_tests::SWAPPED_COPIES` of
