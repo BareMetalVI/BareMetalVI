@@ -519,19 +519,19 @@ fn compressed_exports_and_half_ops_follow_known_16bit_halves() {
     .unwrap();
     assert_eq!(check(&l, "storeOutput").0, 1);
 
-    // Non-guessed 4-channel OSG1 (`float4 SV_Target0`) still refuses the unwritten high half of `v14`.
-    let err = lowered_ps(
+    // Non-guessed 4-channel OSG1 (`float4 SV_Target0`): the unwritten high half of `v14`, left
+    // from a first interpolation half, exports as 0 (it was refused).
+    let l = lowered_ps(
         &ops,
         inputs(),
         vec![element("SV_Target", 0, 16, 0, 4, false)],
         false,
     )
-    .err()
-    .expect("refused");
-    assert!(err.to_string().contains("first half"), "{err}");
+    .unwrap();
+    assert_eq!(check(&l, "storeOutput").0, 4);
 
     // Guessed 4-channel signature (synthesized from `en = 0xf` for a 3-channel target) pads the
-    // trailing odd half of `v14`, while still refusing a missing high half in the first pair (`v2`).
+    // trailing odd half of `v14`, and a missing high half in the first pair (`v2`) too.
     lowered_ps(
         &ops,
         inputs(),
@@ -541,15 +541,13 @@ fn compressed_exports_and_half_ops_follow_known_16bit_halves() {
     .unwrap();
     let mut bad_first_pair = ops[..ops.len() - 3].to_vec();
     bad_first_pair.extend([0xF800_1C0F, 0x0000_0402, 0xBF81_0000]); // exp mrt0 v2, v2, v4, v4 done compr vm
-    let err = lowered_ps(
+    lowered_ps(
         &bad_first_pair,
         inputs(),
         vec![element("SV_Target", 0, 16, 0, 4, false)],
         true,
     )
-    .err()
-    .expect("refused");
-    assert!(err.to_string().contains("first half"), "{err}");
+    .unwrap();
 
     // Writing the high half of `v2` via `write_half` (`v_fma_f16 op_sel:[0,0,0,1]`) keeps `low16`
     // and completes all 32 bits for a non-guessed 4-channel export.
@@ -666,4 +664,26 @@ fn half_only_phis_and_overwritten_movreld_loops_translate_while_other_half_reads
         false,
     )
     .unwrap();
+}
+
+/// `v_fma_mixhi_f16` writes the high half of `v2`, which held a first interpolation half, and a
+/// compressed colour export sends both halves (pixel `0eddadea40aff05a`): the low half is part of
+/// a partial interpolation and exports as 0. It was refused as "the first half of an
+/// interpolation".
+#[test]
+fn compressed_export_of_a_half_left_from_a_first_interpolation_half() {
+    let mut attr0 = element("TEXCOORD", 0, 0, 0, 4, true);
+    attr0.interp = 2;
+    let words = [
+        0xD742_0002u32,
+        0x0202_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+        0xD75A_0003,
+        0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+        0xCC22_0002,
+        0x0201_E0F0, // v_fma_mixhi_f16 v2, 0.5, 0.5, 0
+        0xF800_1C0C,
+        0x0000_0200, // exp mrt0 off, off, v2, v2 done compr vm
+        0xBF81_0000,
+    ];
+    lowered_ps(&words, vec![attr0], vec![element("SV_Target", 0, 16, 0, 4, false)], false).unwrap();
 }

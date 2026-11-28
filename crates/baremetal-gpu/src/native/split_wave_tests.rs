@@ -2090,6 +2090,59 @@ fn a_wave32_prefix_sum_whose_upper_row_s_bfm_selects_runs() {
     assert_eq!(got, want);
 }
 
+/// The irradiance cache's counter add (compute `3a3c2b3f2364d207`, #54): in a wave32 program,
+/// the first lane on alone (`s_ff1` of EXEC, `v_cmpx_eq` with its `v_mbcnt`) holds the count of
+/// the lanes on, turns every lane on (`s_or_saveexec_b32 -1`) and sums that one value over the
+/// wave (`dpp8`, `row_mirror`, `v_permlanex16_b32`), then reads lane 0. Lanes 0 to 4 are off, so
+/// the lane holding the count is not lane 0: every lane must take part in the sum as 0, and lane 0
+/// reads 27. The title adds that to counter 20, the group count of `IntegrateIrradianceSH`.
+#[test]
+fn a_wave32_sum_of_one_lanes_count_over_the_whole_wave_reads_it_at_lane_0() {
+    let words = [
+        0x7D86_0085u32, // v_cmp_le_u32 vcc_lo, 5, v0
+        0xBE8A_3C6A,    // s_and_saveexec_b32 s10, vcc_lo
+        0xD765_0008,
+        0x0201_00C1, // v_mbcnt_lo_u32_b32 v8, -1, 0
+        0x7E0E_0280, // v_mov_b32 v7, 0
+        0xBE84_037E, // s_mov_b32 s4, exec_lo
+        0xBE86_137E, // s_ff1_i32_b32 s6, exec_lo
+        0xBE85_037E, // s_mov_b32 s5, exec_lo
+        0x7D24_1006, // v_cmpx_eq_i32 s6, v8
+        skip_execz(19),
+        0xBE84_0F04, // s_bcnt1_i32_b32 s4, s4
+        0x7E0E_0204, // v_mov_b32 v7, s4
+        0xBE86_3DC1, // s_or_saveexec_b32 s6, -1
+        0xD501_0001,
+        0x001A_0E80, // v_cndmask_b32_e64 v1, 0, v7, s6
+        0x4A02_02E9,
+        0xDE54_C101, // v_add_nc_u32_dpp v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+        0x4A02_02E9,
+        0x9360_1201, // v_add_nc_u32_dpp v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+        0x4A02_02E9,
+        0x0009_2401, // v_add_nc_u32_dpp v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+        0x4A02_02FA,
+        0xFF09_4001, // v_add_nc_u32_dpp v1, v1, v1 row_mirror bound_ctrl:1
+        0xD778_0002,
+        0x0201_0101, // v_permlanex16_b32 v2, v1, 0, 0
+        0x4A02_0302, // v_add_nc_u32 v1, v2, v1
+        0xD760_0007,
+        0x0201_0101, // v_readlane_b32 s7, v1, 0
+        0xBEFE_0306, // s_mov_b32 exec_lo, s6
+        0xBEFE_0305, // s_mov_b32 exec_lo, s5
+        0x7E04_0207, // v_mov_b32 v2, s7
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run32(&words, 0);
+    if got.is_empty() {
+        return;
+    }
+    let want: Vec<u32> = (0..32).map(|i| if i < 5 { CANARY } else { 27 }).collect();
+    assert_eq!(got, want);
+}
+
 /// The wave64 form of the title's prefix sums: an inclusive sum in each row of 16 lanes, then the
 /// upper row of each half (`s_bitreplicate_b64_b32 exec, 0xff00ff00`) adds lane 15 of its half
 /// through `v_permlanex16_b32`, then the upper half (`s_bfm_b64 exec, 32, 32`) adds lane 31. Lane
@@ -2993,6 +3046,251 @@ fn whole_wave_const_uniform_prefixes_integer_products_and_readfirstlane_run_acro
     assert_eq!(got, want);
 }
 
+// `v_readfirstlane_b32` of a wave64 program split into two host waves reads the first lane of
+// the console's 64-lane EXEC in both halves, as the console does (#5). Groups of two console
+// waves (128 threads): a group of one console wave runs console flow, which read it exactly
+// already. Assembled with llvm-mc (gfx1030, wavefrontsize64).
+const V_READFIRSTLANE_S12_V0: u32 = 0x7E18_0500;
+const V_MOV_V2_S12: u32 = 0x7E04_020C;
+const S_MOV_EXEC_LANES_8_9: [u32; 2] = [0xBEFE_04FF, 0x0000_0300];
+const S_MOV_EXEC_ALL: u32 = 0xBEFE_04C1;
+const S_MOV_EXEC_NONE: u32 = 0xBEFE_0480;
+
+/// `prefix`, then `v_readfirstlane_b32 s12, v0` (the thread's index in the group), EXEC back to
+/// every lane, and `s12` stored by every thread.
+fn first_lane_of_v0(prefix: &[u32]) -> Vec<u32> {
+    let mut w = prefix.to_vec();
+    w.extend([V_READFIRSTLANE_S12_V0, S_MOV_EXEC_ALL, V_MOV_V2_S12, V_LSHLREV_V1_2_V0]);
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Every lane on: each console wave's lane 0, in its upper half too (each half read its own
+/// first lane, so lanes 32-63 read 32).
+#[test]
+fn a_first_lane_read_with_every_lane_on_reads_lane_0_in_both_halves() {
+    let w = first_lane_of_v0(&[]);
+    assert_eq!(refusal(&w), None, "a group of two console waves translates it exactly");
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..64], [0; 64]);
+    assert_eq!(got[64..], [64; 64]);
+}
+
+/// EXEC set to lanes 8 and 9 (the repro of #5): every lane reads lane 8's value (Metal gave 0 in
+/// lanes 0-31 and 32 in lanes 32-63). An EXEC a scalar move sets leaves every thread running, so
+/// the halves meet.
+#[test]
+fn a_first_lane_read_under_a_narrowed_exec_reads_the_first_lane_on() {
+    let w = first_lane_of_v0(&S_MOV_EXEC_LANES_8_9);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..64], [8; 64]);
+    assert_eq!(got[64..], [72; 64]);
+}
+
+/// With EXEC empty the console's first lane read reads lane 0 (RDNA 2 ISA, `v_readfirstlane_b32`).
+/// The lowest set bit of an empty EXEC must not come out as lane 31 (`FirstbitLo(0)` is all ones,
+/// plus 32; found by evan-kolberg).
+#[test]
+fn a_first_lane_read_with_exec_empty_reads_lane_0() {
+    let w = first_lane_of_v0(&[S_MOV_EXEC_NONE]);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..64], [0; 64]);
+    assert_eq!(got[64..], [64; 64]);
+}
+
+/// A value every lane of the console wave holds (a user SGPR moved to a VGPR) needs no exchange:
+/// each half reads its own first lane, which holds it, under any EXEC.
+#[test]
+fn a_first_lane_read_of_a_wave_uniform_value_stays_in_its_half() {
+    let mut w = vec![0x7E06_0204]; // v_mov_b32 v3, s4
+    w.extend(S_MOV_EXEC_LANES_8_9);
+    w.extend([0x7E1A_0503, S_MOV_EXEC_ALL, 0x7E04_020D, V_LSHLREV_V1_2_V0]); // v_readfirstlane_b32 s13, v3; ..; v_mov_b32 v2, s13
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 77);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, vec![77; 128]);
+}
+
+/// Inside a branch that lanes 40 and up skip, the halves of a group of two console waves do not
+/// meet on the per-lane path: the read is refused there (a cross-lane operation in divergent
+/// code) rather than read each half's first lane (lanes 32-39 read 32), and the program, acyclic,
+/// is retried with predication, where every thread reaches the read. A group of one console wave
+/// takes console flow. Both read lane 0's value.
+#[test]
+fn a_first_lane_read_in_a_branch_some_lanes_skip_is_the_console_waves() {
+    let body = [
+        V_READFIRSTLANE_S12_V0,
+        V_MOV_V2_S12,
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+    ];
+    let mut w = LANES_BELOW_40.to_vec();
+    w.push(skip_execz(body.len() as u32));
+    w.extend(body);
+    w.push(S_ENDPGM);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..40], [0; 40]);
+    assert_eq!(got[40..], [CANARY; 88]);
+    let got = run(&w, 0, 0);
+    assert_eq!(got[..40], [0; 40]);
+    assert_eq!(got[40..], [CANARY; 24]);
+}
+
+/// A guarded write (`v_cmpx` leaves lane 0 on) whose other lanes keep a join of a per-lane branch:
+/// `v1` is 7 in lanes below 16 and 5 above, and lane 0 writes 2. Read after EXEC is restored,
+/// the lanes outside the guard read the join (#5). A 32-lane wave, one a group.
+fn guarded_write_keeping_a_join(above_16: &[u32]) -> Vec<u32> {
+    let mut w = above_16.to_vec();
+    w.extend([
+        0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+        0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+        0xBF88_0001, // s_cbranch_execz 1
+        0x7E02_0287, // v_mov_b32 v1, 7
+        0x887E_067E, // s_or_b32 exec_lo, exec_lo, s6
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0x7E02_0282, // v_mov_b32 v1, 2
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xDC70_8000,
+        0x0002_0103, // global_store_dword v3, v1, s[2:3]
+        S_ENDPGM,
+    ]);
+    w
+}
+
+/// What the lanes outside a guarded write keep is the value they held, through a join: 7 and 5,
+/// not 0.
+#[test]
+fn a_guarded_write_keeps_a_join_in_the_lanes_outside_it() {
+    let w = guarded_write_keeping_a_join(&[0x7E02_0285]); // v_mov_b32 v1, 5
+    assert_eq!(refusal32(&w), None);
+    let got = run32(&w, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[0], 2);
+    assert_eq!(got[1..16], [7; 15]);
+    assert_eq!(got[16..], [5; 16]);
+}
+
+/// The same with lanes 16 and up holding a timestamp, which has no DXIL form: they read it at the
+/// store, so the program is refused. It translated with 0 stored in those lanes (#5).
+#[test]
+fn a_guarded_write_keeping_a_value_with_no_form_read_outside_it_is_refused() {
+    let w = guarded_write_keeping_a_join(&[
+        0xF490_0200,
+        0x0000_0000, // s_memtime s[8:9]
+        0x7E02_0208, // v_mov_b32 v1, s8
+    ]);
+    assert!(refusal32(&w).is_some(), "a kept timestamp read outside the guard translated");
+}
+
+/// A loop lane `l` leaves after `max(1, l & 7)` passes (#5). In it `s8` gathers the lanes that
+/// left (`s_or` of VCC each pass) and `s9` is `~EXEC`, both rewritten each pass; `read` takes
+/// one of them after the loop, which every lane reaches. The console holds what the wave's last
+/// pass left: `s8` all lanes, `s9` every lane but those of the last pass (`l & 7 == 7`). A lane
+/// that left early has its own last pass's: a ballot of fewer lanes, and its bit of `~EXEC` 0.
+/// A 32-lane wave.
+fn loop_lanes_leave_apart32(read: &[u32]) -> Vec<u32> {
+    let mut w = vec![
+        0xBE88_0380, // s_mov_b32 s8, 0
+        0x3608_0087, // v_and_b32 v4, 7, v0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+        0x7D8C_0905, // v_cmp_ge_u32 vcc_lo, v5, v4
+        0x8808_6A08, // s_or_b32 s8, s8, vcc_lo
+        0xBE89_077E, // s_not_b32 s9, exec_lo
+        0x8A7E_6A7E, // s_andn2_b32 exec_lo, exec_lo, vcc_lo
+        0xBF89_FFFA, // s_cbranch_execnz loop
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+    ];
+    w.extend(read);
+    w.extend([0x3406_0082, 0xDC70_8000, 0x0002_0103, S_ENDPGM]); // v_lshlrev_b32 v3, 2, v0; global_store_dword v3, v1, s[2:3]
+    w
+}
+
+/// [`loop_lanes_leave_apart32`] in a wave64 group of one console wave: `s[8:9]`, `s[10:11]`.
+fn loop_lanes_leave_apart64(read: &[u32]) -> Vec<u32> {
+    let mut w = vec![
+        0xBE88_0480, // s_mov_b64 s[8:9], 0
+        0x3608_0087, // v_and_b32 v4, 7, v0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+        0x7D8C_0905, // v_cmp_ge_u32 vcc, v5, v4
+        0x8888_6A08, // s_or_b64 s[8:9], s[8:9], vcc
+        0xBE8A_087E, // s_not_b64 s[10:11], exec
+        0x8AFE_6A7E, // s_andn2_b64 exec, exec, vcc
+        0xBF89_FFFA, // s_cbranch_execnz loop
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+    ];
+    w.extend(read);
+    w.extend([0x3406_0082, 0xDC70_8000, 0x0002_0103, S_ENDPGM]);
+    w
+}
+
+const V_MOV_V1_S8: u32 = 0x7E02_0208;
+
+/// The mask read as data (the lanes that left) and a lane's own bit of `~EXEC` after the loop, in
+/// a 32-lane wave. The fast path refuses both (it gave a ballot of the lanes still looping at
+/// each lane's last pass, and 0 for every lane's bit of `~EXEC`: lane 0 read 0 where the console
+/// has 1), and the wave32 lockstep retry, which leaves the loop wave-wide, gives the console's
+/// values. A lane's own bit of the gathered exits is the one its last pass set, which later
+/// passes keep: the fast path translates it, and every lane reads 1.
+#[test]
+fn a_mask_a_loop_lanes_leave_apart_writes_read_after_it_is_the_waves() {
+    let console_bit: Vec<u32> = (0..32).map(|l| u32::from(l & 7 != 7)).collect();
+    for (read, want) in [
+        (vec![V_MOV_V1_S8], vec![u32::MAX; 32]),
+        (vec![0xD501_0001, 0x0025_0280], console_bit), // v_cndmask_b32 v1, 0, 1, s9
+        (vec![0xD501_0001, 0x0021_0280], vec![1; 32]), // v_cndmask_b32 v1, 0, 1, s8
+    ] {
+        let w = loop_lanes_leave_apart32(&read);
+        assert_eq!(refusal32(&w), None);
+        let got = run32(&w, 0);
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got, want);
+    }
+}
+
+/// The same in a wave64 group of one console wave: retried with console flow, which leaves the
+/// loop wave-wide, so every lane reads the console's register.
+#[test]
+fn a_mask_a_loop_lanes_leave_apart_writes_is_the_waves_after_it_in_console_flow() {
+    let data = loop_lanes_leave_apart64(&[V_MOV_V1_S8]);
+    let got = run(&data, 0, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, vec![u32::MAX; 64]);
+    let bit = loop_lanes_leave_apart64(&[0xD501_0001, 0x0029_0280]); // v_cndmask_b32 v1, 0, 1, s[10:11]
+    let got = run(&bit, 0, 0);
+    let want: Vec<u32> = (0..64).map(|l| u32::from(l & 7 != 7)).collect();
+    assert_eq!(got, want);
+}
+
 /// Lanes below 40, then three whole-wave sections as the volumetrics make them
 /// (`CS_TransmissionVolumetrics_Tiled`, 5dc3b25986622949; `baremetal_shader`'s
 /// `wave32_tests::DOUBLE_SUMS`): a float sum of 1.0, then the sums of the doubles 1.0 and 2.0
@@ -3152,4 +3450,130 @@ fn a_loop_of_whole_wave_double_sums_matches_the_console_in_lockstep() {
     }
     assert_eq!(got[..40], [80f32.to_bits(); 40]);
     assert_eq!(got[40..], [CANARY; 24]);
+}
+
+#[test]
+fn a_barrier_loop_of_two_trips_unrolled_sums_its_vote_twice_on_the_gpu() {
+    // Two console waves. Twice (`s33` from 0 to 2), the lanes below 40 add a whole-wave vote
+    // (the 34 of them above 5) to LDS word 0, then the group meets at a barrier. The vote in
+    // divergent code takes the scheduled form, which refused the barrier in the loop; the loop
+    // is now unrolled (`unroll.rs`). Wave 0 adds 40 * 34 a trip, wave 1 nothing: 2,720.
+    let w = [
+        0xBEA1_0380, // s_mov_b32 s33, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xD834_0000,
+        0x0000_0101, // ds_write_b32 v1, v1
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        // loop:
+        0xBE9C_047E, // s_mov_b64 s[28:29], exec
+        0x7DA8_00A8, // v_cmpx_gt_u32 exec, 40, v0
+        0xBF88_0005, // s_cbranch_execz over the add
+        0x7D82_0085, // v_cmp_lt_u32 vcc, 5, v0
+        0xBE86_106A, // s_bcnt1_i32_b64 s6, vcc
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0xD800_0000,
+        0x0000_0201, // ds_add_u32 v1, v2
+        0xBEFE_041C, // s_mov_b64 exec, s[28:29]
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x8121_8121, // s_add_i32 s33, s33, 1
+        0xBF06_8221, // s_cmp_eq_u32 s33, 2
+        0xBF84_FFF2, // s_cbranch_scc0 loop
+        0xD8D8_0000,
+        0x0200_0001, // ds_read_b32 v2, v1
+        S_WAITCNT_LGKM,
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run_io(&w, 1 << 15, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, [2720; 128]);
+}
+
+/// An accumulator reads its destination as a source: `v_fmac_f32 v3, 0, 0` keeps each lane's own
+/// `v3` (the lane's index as a float), which is not the same in every lane, so the first lane
+/// read after it is the console wave's lane 0 in both halves. It was taken as uniform (the
+/// destination's old value read as what only lanes outside EXEC keep): lanes 32-63 read 32.0.
+#[test]
+fn a_first_lane_read_of_an_accumulator_reads_lane_0_in_both_halves() {
+    let mut w = vec![0x7E06_0D00, 0xD52B_0003, 0x0001_0080]; // v_cvt_f32_u32 v3, v0; v_fmac_f32 v3, 0, 0
+    w.extend([0x7E1A_0503, 0x7E04_020D, V_LSHLREV_V1_2_V0]); // v_readfirstlane_b32 s13, v3; v_mov_b32 v2, s13
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..64], [0f32.to_bits(); 64]);
+    assert_eq!(got[64..], [64f32.to_bits(); 64]);
+}
+
+/// A uniform value (user SGPR `s4`) written under an EXEC a scalar move narrowed to lanes 8 and
+/// 9, with no branch around it: every thread runs the write, and those outside EXEC keep their
+/// old `v3` (their index). The first lane read is lane 8's, the uniform value. It was taken as
+/// uniform because it was made under the read's own EXEC, and each half read its first thread:
+/// lanes 0-31 read 0 and lanes 32-63 read 32.
+#[test]
+fn a_first_lane_read_of_a_uniform_value_written_under_a_narrowed_exec_is_the_first_lane_ons() {
+    let mut w = vec![0x7E06_0300]; // v_mov_b32 v3, v0
+    w.extend(S_MOV_EXEC_LANES_8_9);
+    w.extend([0x7E06_0204, 0x7E1A_0503, S_MOV_EXEC_ALL, 0x7E04_020D, V_LSHLREV_V1_2_V0]); // v_mov_b32 v3, s4; v_readfirstlane_b32 s13, v3; ..; v_mov_b32 v2, s13
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 77);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, [77; 128]);
+}
+
+/// [`a_first_lane_read_of_a_uniform_value_written_under_a_narrowed_exec_is_the_first_lane_ons`]
+/// in a 32-lane wave, one host wave: the plain read takes the first host thread, which is
+/// outside EXEC.
+#[test]
+fn a_first_lane_read_under_a_narrowed_exec_in_a_32_lane_wave_is_the_first_lane_ons() {
+    let w = [
+        0x7E06_0300, // v_mov_b32 v3, v0
+        0xBEFE_03FF, 0x0000_0300, // s_mov_b32 exec_lo, 0x300
+        0x7E06_0204, // v_mov_b32 v3, s4
+        0x7E1A_0503, // v_readfirstlane_b32 s13, v3
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0x7E02_020D, // v_mov_b32 v1, s13
+        0x3406_0082, 0xDC70_8000, 0x0002_0103, // v_lshlrev_b32 v3, 2, v0; global_store_dword v3, v1, s[2:3]
+        S_ENDPGM,
+    ];
+    assert_eq!(refusal32(&w), None);
+    let got = run32(&w, 77);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, [77; 32]);
+}
+
+/// The lanes the loop of [`loop_lanes_leave_apart32`] leaves `~EXEC` set in, made EXEC after
+/// it: on the console every lane but those of the last pass (`l & 7 == 7`) writes 1. A lane's
+/// own bit of `s9` is 0 on the host (its last pass had it on), so no lane wrote. Refused on the
+/// fast path, and lockstep gives the console's value.
+#[test]
+fn a_mask_a_loop_lanes_leave_apart_writes_made_exec_after_it_is_the_waves() {
+    let w = loop_lanes_leave_apart32(&[
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xBEFE_0309, // s_mov_b32 exec_lo, s9
+        0x7E02_0281, // v_mov_b32 v1, 1
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+    ]);
+    assert_eq!(refusal32(&w), None);
+    let got = run32(&w, 0);
+    if got.is_empty() {
+        return;
+    }
+    let want: Vec<u32> = (0..32).map(|l| u32::from(l & 7 != 7)).collect();
+    assert_eq!(got, want);
 }
