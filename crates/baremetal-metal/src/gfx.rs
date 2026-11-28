@@ -4077,12 +4077,27 @@ impl Metal {
             .map_err(Clone::clone)
     }
 
+    /// The buffer the gates of a pass write the words of its `records` records into, each at its
+    /// multiple of [`GATE_STRIDE`]: the indirect commands read it instead of the records. Tracked
+    /// by Metal (unlike the title's pools), so whatever reads it later in the command buffer
+    /// waits for the write. One a pass: a buffer a record was most of a gate's encoding time.
+    fn gate_buffer(&self, records: usize) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
+        self.dev
+            .newBufferWithLength_options(
+                records * GATE_STRIDE,
+                // Tracing reads the records the GPU used back (`GATED`).
+                if self.trace_fails { MTLResourceOptions::StorageModeShared } else { MTLResourceOptions::StorageModePrivate },
+            )
+            .ok_or_else(|| "no buffer for gated indirect records".into())
+    }
+
     /// Encodes the gate of one counted (`count`: buffer, address, index), rectangle-list (`kind` 1)
-    /// or dispatch or mesh dispatch (`kind` 2) record (`words` long at `record`) into `e`; returns the
-    /// buffer the indirect command reads instead of the record. Tracked by Metal (unlike the
-    /// title's pools), so whatever reads it later in the command buffer waits for the write.
-    /// shortcut: one gate dispatch and one small buffer per record; gate all the records of one
-    /// `ExecuteIndirect` in a single dispatch if a large `MaxCommandCount` shows up in profiles.
+    /// or dispatch or mesh dispatch (`kind` 2) record (`words` long at `record`) into `e`: its
+    /// words go to `out` ([`Self::gate_buffer`]) at `out_at`, where the indirect command reads them.
+    /// A compute pass's records are gated one by one, each just before its dispatch (an earlier
+    /// dispatch of the pass may write a later one's record); a render pass's, all at once
+    /// ([`Self::encode_gates`]).
+    #[allow(clippy::too_many_arguments)]
     fn encode_gate(
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -4092,17 +4107,9 @@ impl Metal {
         kind: u32,
         set_on_queue: bool,
         pipe: u32,
-    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
+        (out, out_at): (&ProtocolObject<dyn MTLBuffer>, usize),
+    ) -> Result<(), String> {
         let _gate = Timer::counted(Metric::EncGate, Metric::Gates);
-        let out = self
-            .dev
-            .newBufferWithLength_options(
-                // The words it runs, then the words the record asked for.
-                words as usize * 8,
-                // Tracing reads the record the GPU used back (`GATED`).
-                if self.trace_fails { MTLResourceOptions::StorageModeShared } else { MTLResourceOptions::StorageModePrivate },
-            )
-            .ok_or("no buffer for a gated indirect record")?;
         let counted = u32::from(count.is_some());
         // Without a count, slot 20 is bound to the record (not read).
         let (count, at, index) = count.unwrap_or((record, title, 0));
@@ -4127,7 +4134,7 @@ impl Metal {
                 title as usize - record.base as usize,
                 21,
             );
-            e.setBuffer_offset_atIndex(Some(&out), 0, 22);
+            e.setBuffer_offset_atIndex(Some(out), out_at, 22);
             e.setBytes_length_atIndex(
                 NonNull::new(args.as_ptr().cast_mut().cast()).unwrap(),
                 16,
@@ -4136,13 +4143,13 @@ impl Metal {
             let trace = [u32::from(self.gate_stats.is_some()), pipe, 0, 0];
             e.setBytes_length_atIndex(NonNull::new(trace.as_ptr().cast_mut().cast()).unwrap(), 16, 24);
             // Without the trace the kernel never touches it: the gate's own buffer stands in.
-            e.setBuffer_offset_atIndex(Some(self.gate_stats.as_ref().map_or(&*out, |(b, _)| &**b)), 0, 25);
+            e.setBuffer_offset_atIndex(Some(self.gate_stats.as_ref().map_or(out, |(b, _)| &**b)), 0, 25);
         }
         e.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
         self.gate_dispatches.set(self.gate_dispatches.get() + 1);
         e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-        Ok(out)
+        Ok(())
     }
 
     /// [`Self::encode_gate`] for all the indirect records of a render pass at once: one dispatch of
@@ -4158,14 +4165,7 @@ impl Metal {
     ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
         let _gate = Timer::new(Metric::EncGate);
         frame_time::count(Metric::Gates, records.len() as u64);
-        let out = self
-            .dev
-            .newBufferWithLength_options(
-                records.len() * GATE_STRIDE,
-                // Tracing reads the records the GPU used back (`GATED`).
-                if self.trace_fails { MTLResourceOptions::StorageModeShared } else { MTLResourceOptions::StorageModePrivate },
-            )
-            .ok_or("no buffer for a pass's gated indirect records")?;
+        let out = self.gate_buffer(records.len())?;
         let mut table: Vec<u8> = Vec::with_capacity(records.len() * GATE_STRIDE);
         for r in records {
             let counted = u32::from(r.count.is_some());
@@ -4266,21 +4266,27 @@ impl Metal {
                 }
             },
         );
+        // Every indirect record goes through the gate: the count buffer's limit, and the most
+        // groups a record may ask for. Their words share one buffer.
+        let records = dispatches.iter().filter(|d| runs(d) && d.indirect.is_some()).count();
+        // An open encoder left behind makes Metal abort at the next pass's encoder.
+        let gate_out = if records > 0 { Some(self.gate_buffer(records).inspect_err(|_| e.endEncoding())?) } else { None };
+        let mut gates = 0;
         for d in dispatches.iter().filter(|d| runs(d)) {
-            // Every indirect record goes through the gate: the count buffer's limit, and the most
-            // groups a record may ask for.
-            let gated = match d.indirect {
-                // An open encoder left behind makes Metal abort at the next pass's encoder.
-                Some(record) => Some(
-                    self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, Retained::as_ptr(&d.pipeline.0) as *const u8 as usize as u32)
-                        .inspect_err(|_| e.endEncoding())?,
-                ),
-                None => None,
+            let gated = match (d.indirect, &gate_out) {
+                (Some(record), Some(out)) => {
+                    let at = gates * GATE_STRIDE;
+                    gates += 1;
+                    self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, Retained::as_ptr(&d.pipeline.0) as *const u8 as usize as u32, (out, at))
+                        .inspect_err(|_| e.endEncoding())?;
+                    Some((&**out, at))
+                }
+                _ => None,
             };
-            if let (true, Some(g)) = (self.trace_fails, &gated) {
+            if let (true, Some((g, at))) = (self.trace_fails, &gated) {
                 let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
                 let name = self.pipe_names.borrow().get(&k).cloned().unwrap_or_else(|| format!("{k:#x}"));
-                self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize, 3));
+                self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize + at, 3));
             }
             if self.gate_stats.is_some() {
                 let id = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize as u32;
@@ -4298,11 +4304,11 @@ impl Metal {
                 );
             }
             match &gated {
-                // SAFETY: the gate wrote three words to its own buffer.
-                Some(g) => unsafe {
+                // SAFETY: the gate wrote three words there.
+                Some((g, at)) => unsafe {
                     e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
                         g,
-                        0,
+                        *at,
                         size(d.threads_per_group),
                     )
                 },
