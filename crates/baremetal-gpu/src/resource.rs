@@ -2326,14 +2326,45 @@ extern "system" fn resource_release(this: This) -> u32 {
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
-extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    #[cfg(not(target_os = "macos"))]
+    let _ = read;
     if !out.is_null() {
+        #[cfg(target_os = "macos")]
+        if !this.is_null() && crate::native::textures::barrier_ownership() {
+            let r = resource(this);
+            const READBACK_HEAP: u32 = 3;
+            if r.desc.dimension != BUFFER && r.heap.kind != READBACK_HEAP && !read.is_null() {
+                // SAFETY: `pReadRange` is a `D3D12_RANGE { Begin: u64, End: u64 }`.
+                let [begin, end] = unsafe { read.cast::<[u64; 2]>().read_unaligned() };
+                if begin == end {
+                    crate::native::glue::texture_cpu_written(this, false);
+                }
+            }
+        }
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
     }
     S_OK
 }
-extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
+extern "system" fn unmap(this: This, _sub: u32, written: *const c_void) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = (this, written);
+    #[cfg(target_os = "macos")]
+    if !this.is_null() && crate::native::textures::barrier_ownership() {
+        let r = resource(this);
+        if r.desc.dimension != BUFFER {
+            let cpu_wrote = written.is_null() || {
+                // SAFETY: `pWrittenRange` is a `D3D12_RANGE { Begin: u64, End: u64 }`.
+                let [begin, end] = unsafe { written.cast::<[u64; 2]>().read_unaligned() };
+                end > begin
+            };
+            if cpu_wrote {
+                crate::native::glue::texture_cpu_written(this, true);
+            }
+        }
+    }
+}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
