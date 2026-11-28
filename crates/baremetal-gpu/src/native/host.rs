@@ -4095,8 +4095,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // A dropped command still ends the pass it would have ended: the commands either side of it
         // that it kept apart stay in two passes (`cut`), so the backend still orders their
         // accesses to pool buffers. `BAREMETAL_TRACE_TARGETS=1` warns at the first drop of each kind.
+        // `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` (diagnostics, with `BAREMETAL_PASS_TIMING=1`): a
+        // compute pass ends where the program changes, so the timing ranks programs, not passes.
+        let by_program = env_set!("BAREMETAL_PASS_TIMING_BY_PROGRAM");
         let same = |a: &Cmd<B>, b: &Cmd<B>| match (a, b) {
-            (Cmd::Dispatch { .. }, Cmd::Dispatch { .. }) => true,
+            (Cmd::Dispatch { pso: x, .. }, Cmd::Dispatch { pso: y, .. }) => !by_program || Rc::ptr_eq(x, y),
             (
                 Cmd::Copy { .. }
                 | Cmd::Fill { .. }
