@@ -2503,6 +2503,8 @@ fn a_pixel_shader_with_only_view_addresses_gets_its_own_fragment_root() {
         crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(obj, 0x10)(obj);
     }
     drop(records);
+}
+
 /// `docs/native-host.md`, "Indexed table buffers without a stride", on the GPU: a structured SRV of
 /// 8-byte elements in a descriptor table whose FSPX record gives no stride (0), read by index
 /// (`buffer_load_dword ... idxen offset:4`), takes the element size from the view-stride table.

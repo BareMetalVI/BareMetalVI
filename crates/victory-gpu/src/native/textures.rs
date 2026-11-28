@@ -1302,7 +1302,7 @@ fn probe_round<B: ResourceBackend>(
 }
 
 #[derive(Clone, Copy)]
-enum ProbeSample { Hot(blake3::Hash), Blank(bool) }
+enum ProbeSample { Hot(crate::native::content_hash::Hash), Blank(bool) }
 
 // Shared by the locked reference path and off-lock snapshots: scheduling/backoff is unchanged.
 fn apply_probe<B: ResourceBackend>(
@@ -1960,7 +1960,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let mut tiled = vec![0u8; t.info.size];
         t.partial = read_into(Some(&pools), t.info.memory as usize, &mut tiled, t.partial);
-        let hash = blake3::hash(&tiled);
+        let hash = crate::native::content_hash::hash(&tiled);
         (t.gpu_written, t.last, t.probe) = (false, Some(hash), None);
         // Every level holds texels: a level that reads zero later is uploaded as zeros.
         (t.uploads, t.uploaded_mips) = (t.uploads.max(1), u32::MAX);
@@ -2142,7 +2142,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let changed = if t.info.size <= PLACED_WHOLE {
             let mut tiled = vec![0u8; t.info.size];
             let _ = read_into(Some(&pools), at, &mut tiled, t.partial);
-            t.last != Some(blake3::hash(&tiled))
+            t.last != Some(crate::native::content_hash::hash(&tiled))
         } else {
             // Its samples, as at its last whole read ([`probe_read`]).
             t.probe.is_some_and(|p| p != probe_hash(Some(&pools), at, t.info.size, Some(&t.info.layout), false, t.partial, &mut self.probe_buf))
@@ -2809,7 +2809,7 @@ const PROBE_JOBS: usize = 1024;
 struct ProbeJob {
     key: usize,
     serial: u64,
-    last: Option<blake3::Hash>,
+    last: Option<crate::native::content_hash::Hash>,
     uploads: u64,
     at: usize,
     size: usize,
@@ -3303,7 +3303,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let mut by_size: [Sum; 6] = Default::default();
         let mut by_range: HashMap<(usize, usize), Sum> = HashMap::new();
         let mut by_start: HashMap<usize, (u64, u64)> = HashMap::new();
-        let mut by_hash: HashMap<blake3::Hash, Sum> = HashMap::new();
+        let mut by_hash: HashMap<crate::native::content_hash::Hash, Sum> = HashMap::new();
         let mut ranges = Vec::new();
         for (&key, t) in &self.textures {
             let ptr = Rc::as_ptr(&t.texture);
@@ -3561,7 +3561,7 @@ struct Replaced {
     size: usize,
     layout: Layout,
     partial: bool,
-    probe: Option<blake3::Hash>,
+    probe: Option<crate::native::content_hash::Hash>,
     described: (u32, u32, u32),
 }
 
@@ -4612,8 +4612,8 @@ mod offlock_probe_tests {
                 dimension: Dimension::Tex2d, format: 28, width: 4, height: 4, depth_or_layers: 1,
                 flags: 0, layout, memory: memory.as_ptr(), size: memory.len(),
             },
-            serial: key as u64 + 1, last: Some(blake3::hash(memory)), uploads: 2, uploaded_mips: 1,
-            hot_until: 100, probe: Some(blake3::hash(memory)), sampled_sees_writes: false,
+            serial: key as u64 + 1, last: Some(crate::native::content_hash::hash(memory)), uploads: 2, uploaded_mips: 1,
+            hot_until: 100, probe: Some(crate::native::content_hash::hash(memory)), sampled_sees_writes: false,
             unchanged_whole: 0, skipped: 0, partial: false, blank: false,
             #[cfg(target_os = "macos")]
             target_views: Vec::new(),

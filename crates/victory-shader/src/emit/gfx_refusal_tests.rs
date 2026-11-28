@@ -3478,6 +3478,8 @@ fn a_saved_exec_mask_joined_with_data_names_the_host_lanes_case() {
         what == "a lane-mask join of an untracked mask: data, on the host's lanes",
         "{what}"
     );
+}
+
 /// Build a wave32 compute shader that constructs a buffer descriptor around an appended constant
 /// table via `s_getpc_b64`, performs a `buffer_load_*` (`op`: 8=ubyte, 9=sbyte, 10=ushort,
 /// 11=sshort, 12=dword, 13=dwordx2, 14=dwordx3, 15=dwordx4; `flags`: bit 12 = offen, bit 13 =

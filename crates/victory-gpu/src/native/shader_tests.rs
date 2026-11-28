@@ -273,6 +273,11 @@ fn known_16bit_halves_draw_across_mix_pack_joins_and_odd_compressed_exports() {
         t.host.backend.read_texture(&color, 0, 0, &mut raw, 8 * 4, 0);
         for px in raw.chunks_exact(4) {
             assert_eq!(px, want, "s0={s0}");
+        }
+    }
+}
+
+#[test]
 fn a_2d_compute_sample_selects_the_mip_from_both_quad_gradients() {
     check_compute_gradient_mips([4, 4, 2], false);
     check_compute_gradient_mips([8, 4, 1], false);

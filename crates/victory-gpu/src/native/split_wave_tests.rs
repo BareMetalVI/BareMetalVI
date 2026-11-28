@@ -2655,6 +2655,7 @@ fn the_paired_form_refuses_thread_counts_over_a_group_of_several_rows() {
     assert!(refused(&why(rows, true)), "{:?}", why(rows, true));
     assert!(!refused(&why(rows, false)), "{:?}", why(rows, false));
     assert_eq!(why(128, true), None, "one row translates in the paired form");
+}
 
 #[test]
 fn ds_append_and_consume_across_split_host_waves() {
