@@ -2103,12 +2103,14 @@ mod tests {
             words,
             [
                 0x5678_9ABC,
+                // The address high, the texture marker and the width's low two bits.
                 (0x1234 & 0x7FFF) << 1 | 1 | 3 << 30,
-                3 << 30,
+                // The width above those bits, then the height.
                 249 | 599 << 14,
                 0xFAC | 2 << 12 | 4 << 16 | 9 << 28,
                 0,
                 3 << 4 | 4 << 20,
+                0,
                 0,
             ]
         );
@@ -2120,6 +2122,6 @@ mod tests {
         assert_eq!(image_words(&texture, Some(&uav), true, 0)[3], 0xFAC | 3 << 12 | 3 << 16 | 9 << 28);
         // The array's own view: a 2D array, levels 0-10.
         let words = image_words(&array, None, false, 0);
-        assert_eq!(words[2..], [3 << 30, 255 | 599 << 14, 0xFAC | 10 << 16 | 13 << 28, 0, 10 << 4 | 4 << 20, 0, 0]);
+        assert_eq!(words[2..], [255 | 599 << 14, 0xFAC | 10 << 16 | 13 << 28, 0, 10 << 4 | 4 << 20, 0, 0]);
     }
 }
