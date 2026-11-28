@@ -996,7 +996,12 @@ fn raw_root_srv_without_used_resource_lowers() {
         view_marks: false,
     })
     .expect("raw root SRV without UsedResource should lower");
-    assert_eq!(l.root_srvs, vec![2]);
+    // A compute program reads the root SRV through the view of its host copy
+    // (`lower::root_view`), so no root SRV handle is made; the table entry it
+    // reaches is still asked for. Before the `| None` arms, a descriptor with
+    // no `UsedResource` entry fell through to a refusal.
+    assert!(l.root_srvs.is_empty(), "the view of the host copy, not a handle");
+    assert_eq!(l.table_entries, [(1, 1)]);
 }
 
 /// A size query of the view at a descriptor index (#407): the program scales the index to whole
