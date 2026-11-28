@@ -569,6 +569,30 @@ Tests: `gfx_refusal_tests::a_cube_descriptor_read_as_data_translates` (refused w
 and, on Metal, `cube_tests::a_cube_descriptor_read_as_data_gives_its_size_and_type_on_metal` (a
 4x4 cube's dword 2 is `3 << 14`, dword 3 `0xB000_0FAC`).
 
+**A buffer's dword 3 read as data (issue #1).** A buffer descriptor loaded with a scalar load and
+also read as a number had no value for its dword 3 in `Lower::descriptor_data`, and a program that
+used it was refused as "a buffer's dword 3 (format and type)". It now gets the host's nominal word,
+the one the view address table holds (`descriptors::buffer_dword3`): the identity channel selects,
+a 32-bit float format, RESOURCE_LEVEL 1, and OOB_SELECT 3 for a raw view (0 for a structured or
+typed one), `0x3101_6FAC` raw. The console compiler reads it to rebuild a raw twin of a structured
+view (`and 0xcfffffff`, `or 0x30000000`), not for its format; programs that build a raw descriptor
+themselves write the same `0x3101_6FAC`. Guess, marked in the code: the console's driver writes
+this word for a view made through D3D12. The constant is only made when the dword is read by a
+scalar or vector instruction or reaches a join, since every buffer descriptor load reaches this
+code. Measured offline on 50d42976 plus the cube change above, wave32 host, zero-copy memory:
+- the 576 tiled-lighting programs: 108 more translate (139 with the cube change), 0 regressions;
+- the lighting session's 86 programs that write the room's lighting targets: 18 translate (4 with
+  the cube change alone);
+- the quick sample: 11 more translate, 0 regressions, 1605 outputs changed;
+- the 782 world compute programs: 0 more, 0 regressions, 18 outputs changed.
+The changed outputs read dword 3 only to copy or rebuild the descriptor and then load through it:
+in the quick sample 1586 rebuild the raw twin and 12 of the other 19 move it whole; in the world
+set 5 of the 18 move it, and the 3 others traced spill it to a VGPR lane or carry it through a join
+(17 were not looked at one by one). The resource analysis already follows these back to the bound
+view (`Tracer::made_raw` for the twin), so the load is the same; the copied dword 3 now has a value
+and is computed, unused. Tests: `gfx_refusal_tests::descriptor_dwords_read_as_data_are_served` (dword 3
+was refused without the change).
+
 ## A half left from a first interpolation half
 
 Guess (`emit/lower.rs`, the export of a half): a pixel program interpolates an f16 attribute (`v_interp_p1ll_f16` into a register, `v_interp_p2_f16` reading it), then writes one half of that register with `v_fma_mixlo_f16` or `v_fma_mixhi_f16`, and a compressed colour export (`exp ... compr`) sends both halves. The other half still holds part of the first half's partial f32 result, which the host never forms (it interpolates in one step), so these programs were refused as "the first half of an interpolation". That half is exported as 0: it is the low or high bits of a partial interpolation, no colour a program means, so the channel is one the target ignores or the title does not read. On the corpus of `dev` 61a3004b this translates 63 of the 85 pixel programs refused so; the other 22 carry such a register through a join, which still refuses.
