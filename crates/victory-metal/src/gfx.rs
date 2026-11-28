@@ -4038,6 +4038,9 @@ mod owed_tests {
     /// a pass that writes 64 MiB takes longer than ones of a few bytes.
     #[test]
     fn pass_timing_times_each_pass_and_ranks_the_long_one_first() {
+        // Declared first, so dropped after the region: a recovery of every flight
+        // (`a_lost_command_buffer_pays_what_it_owes`) must not pay these fills once it is unmapped.
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_pass_timing();
         let Some(timing) = &m.pass_timing else {
             eprintln!("no timestamp counters at stage boundaries; skipped");
@@ -4074,7 +4077,9 @@ mod owed_tests {
         let small = ticks("blit 1 ops").expect("the first pass is timed");
         let three = ticks("blit 3 ops").expect("the last pass is timed");
         assert_eq!((big.0, small.0, three.0), (1, 1, 1), "{keys:?}");
-        assert!(big.1 > small.1 && big.1 > three.1, "64 MiB is the longest: {keys:?}");
+        // Not against the first pass: it also carries the command buffer's start on the GPU (0.5 to
+        // 1.4 ms in loaded runs, more than the 64 MiB fill).
+        assert!(big.1 > three.1, "64 MiB takes longer than the 24-byte pass: {keys:?}");
         // SAFETY: inside the region; the GPU is done with it.
         assert_eq!(unsafe { *region.ptr.add(BIG - 1) }, 7, "the passes still ran");
     }
@@ -4083,6 +4088,9 @@ mod owed_tests {
     /// pass runs and the fence is signalled once the last has.
     #[test]
     fn a_long_submission_is_cut_into_command_buffers_of_at_most_n_passes() {
+        // Declared first, so dropped after the region: a recovery of every flight
+        // (`a_lost_command_buffer_pays_what_it_owes`) must not pay these fills once it is unmapped.
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_passes_per_buffer(8);
         let region = Region::new(page_size(), None).unwrap();
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
@@ -4168,6 +4176,9 @@ mod owed_tests {
 
     #[test]
     fn a_failed_command_buffer_is_paid_on_the_cpu() {
+        // Declared first, so dropped after the region: a recovery of every flight
+        // (`a_lost_command_buffer_pays_what_it_owes`) must not pay these fills once it is unmapped.
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap();
         let region = Region::new(page_size(), None).unwrap();
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
@@ -4410,6 +4421,9 @@ mod owed_tests {
     /// commit, once.
     #[test]
     fn a_committed_piece_pays_its_attached_fills_from_the_completion_handler() {
+        // Declared first, so dropped after the region: a recovery of every flight
+        // (`a_lost_command_buffer_pays_what_it_owes`) must not pay these fills once it is unmapped.
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap();
         let region = Region::new(page_size(), None).unwrap();
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
