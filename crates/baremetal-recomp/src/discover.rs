@@ -146,6 +146,56 @@ pub(crate) fn plausible_start(img: &Image, t: u32) -> bool {
     !Decoder::with_ip(64, b, 0, DecoderOptions::NONE).decode().is_invalid()
 }
 
+/// Function starts past padding: in each gap between `extents` (sorted begin/end pairs) in an executable section,
+/// the 16-byte aligned addresses after `int3`/`nop` padding (or right at the end of the extent before) whose linear
+/// decode reaches a `ret`/`jmp` with no invalid byte or `int3` first. A function only named at run time (base plus an
+/// offset from a data file, as the script VM's native calls) has no other seed; a false start nothing jumps to costs
+/// only its C.
+pub fn padding_starts(img: &Image, extents: &[(u32, u32)]) -> Vec<u32> {
+    let mut out = vec![];
+    for (k, &(_, mut p)) in extents.iter().enumerate() {
+        if !img.is_exec(p) {
+            continue;
+        }
+        let gap_end = extents.get(k + 1).map_or(u32::MAX, |e| e.0).min(section_end(img, p));
+        while p < gap_end {
+            // Skip padding (`int3`, one-byte and long `nop`).
+            let Some(b) = img.bytes(p, (gap_end - p).min(15) as usize) else { break };
+            let i = Decoder::with_ip(64, b, 0, DecoderOptions::NONE).decode();
+            if !i.is_invalid() && matches!(i.mnemonic(), Mnemonic::Int3 | Mnemonic::Nop) {
+                p += i.len() as u32;
+                continue;
+            }
+            if p % 16 != 0 || !plausible_start(img, p) {
+                break;
+            }
+            match clean_end(img, p, gap_end) {
+                Some(end) => {
+                    out.push(p);
+                    p = end;
+                }
+                None => break,
+            }
+        }
+    }
+    out
+}
+
+/// The end of the [`walk`] from `t` when every instruction on the way decodes, none is `int3`, and the last is a
+/// `ret` or `jmp`.
+fn clean_end(img: &Image, t: u32, limit: u32) -> Option<u32> {
+    let (end, _) = walk(img, t, limit);
+    let code = img.bytes(t, (end - t) as usize)?;
+    let mut last = None;
+    for i in Decoder::with_ip(64, code, img.info.image_base + t as u64, DecoderOptions::NONE) {
+        if i.is_invalid() || i.mnemonic() == Mnemonic::Int3 {
+            return None;
+        }
+        last = Some(i.flow_control());
+    }
+    matches!(last, Some(FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch)).then_some(end)
+}
+
 /// All functions: `.pdata` entries plus discovered leaf functions and thunks.
 pub fn discover(img: &Image) -> anyhow::Result<Vec<Func>> {
     discover_with(img, &[])

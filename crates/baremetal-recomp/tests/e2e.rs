@@ -60,6 +60,9 @@ fn testpe_recompiled_output_matches_x86() {
         unit.lifted.contains(&target),
         "the thunk only `lea` names is not lifted"
     );
+    // Past the target's 4 bytes and padding: a function nothing names, then bytes that are no code.
+    assert!(unit.lifted.contains(&(target + 16)), "the function after padding is not lifted");
+    assert!(!unit.lifted.contains(&(target + 32)), "invalid bytes after padding were taken for a function");
     // A runtime seed inside a function (not at an instruction a direct branch names) becomes an entry there.
     let groups = baremetal_recomp::groups(&img, &[]).unwrap();
     let (f, _) = groups.iter().find(|(f, _)| f.begin == thunk).unwrap();

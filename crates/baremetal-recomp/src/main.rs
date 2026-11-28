@@ -115,6 +115,16 @@ fn main() -> Result<()> {
                 bail!("{} hard findings", r.hard_errors(&known));
             }
         }
+        "funcs" => {
+            // Every function start `lift-split` would lift (`funcs <pe> [seeds]`), one RVA per line.
+            let extra = match args.get(3) {
+                Some(f) => rva_file(f)?,
+                None => vec![],
+            };
+            for (f, _) in baremetal_recomp::groups(&img, &extra)? {
+                println!("{:#x}", f.begin);
+            }
+        }
         "tables" => {
             // The function holding an RVA, and the jump tables recovered in it (a debugging aid for a trap in a switch).
             let rva = u32::from_str_radix(args.get(3).context(USAGE)?.trim_start_matches("0x"), 16)?;

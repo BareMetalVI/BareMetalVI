@@ -242,7 +242,8 @@ pub fn inner_entries(img: &Image, groups: &[(Func, Vec<Func>)], extra: &[u32]) -
 pub fn groups(img: &Image, extra: &[u32]) -> Result<Vec<(Func, Vec<Func>)>> {
     let base = img.info.image_base;
     let mut seeds = extra.to_vec();
-    for _ in 0..8 {
+    let mut padded = false;
+    for _ in 0..12 {
         let groups = group_chained(img, discover::discover_with(img, &seeds)?);
         let mut extents: Vec<(u32, u32)> = groups.iter().flat_map(|(f, p)| std::iter::once((f.begin, f.end)).chain(p.iter().map(|p| (p.begin, p.end)))).collect();
         extents.sort_unstable();
@@ -306,11 +307,22 @@ pub fn groups(img: &Image, extra: &[u32]) -> Result<Vec<(Func, Vec<Func>)>> {
             hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
         });
         if found.is_empty() {
-            return Ok(groups);
+            // Closed: once, add the starts past padding in what is left (a run reached such functions only through
+            // base + offset from data), and close again over their targets.
+            if padded {
+                return Ok(groups);
+            }
+            padded = true;
+            let pads = discover::padding_starts(img, &extents);
+            if pads.is_empty() {
+                return Ok(groups);
+            }
+            seeds.extend(pads);
+            continue;
         }
         seeds.extend(found);
     }
-    anyhow::bail!("function discovery did not close in 8 rounds")
+    anyhow::bail!("function discovery did not close in 12 rounds")
 }
 
 /// A stubbed function: its RVA and why it did not lift.
