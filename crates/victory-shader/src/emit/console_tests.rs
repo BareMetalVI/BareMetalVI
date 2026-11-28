@@ -18,6 +18,25 @@ pub(super) fn lower_body_with_lds(
 pub(super) fn lower_body_options(
     body: &[u32], threads: u32, lds_bytes: u32, options: super::Options,
 ) -> Result<Lowered, ShaderError> {
+    let native = body_native(body, threads, lds_bytes);
+    let mut p = ir::build(&native.code, native.wave64, native.vgprs)?;
+    p.thread_counts = options.thread_counts;
+    lower_native_options(&native, &p, options)
+}
+
+/// `f` of the [`Parts`] [`lower_body_with_lds`] lowers, before lowering (for the checks that
+/// choose a lowering).
+pub(super) fn with_body_parts<R>(
+    body: &[u32], threads: u32, lds_bytes: u32, f: impl FnOnce(&Parts) -> R,
+) -> Result<R, ShaderError> {
+    let native = body_native(body, threads, lds_bytes);
+    let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+    with_native_parts(&native, &p, f)
+}
+
+/// `body` between [`lower_body`]'s prologue and epilogue, as a wave64 compute program of
+/// `threads` with `lds_bytes` of LDS.
+fn body_native(body: &[u32], threads: u32, lds_bytes: u32) -> NativeProgram {
     let mut words = vec![
         0xBE82_0300,
         0xBE83_0380,
@@ -35,7 +54,7 @@ pub(super) fn lower_body_options(
         0x8001_0203,
         0xBF81_0000,
     ]);
-    let native = NativeProgram {
+    NativeProgram {
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 256,
@@ -53,10 +72,7 @@ pub(super) fn lower_body_options(
             threads: [threads, 1, 1],
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-    };
-    let mut p = ir::build(&native.code, native.wave64, native.vgprs)?;
-    p.thread_counts = options.thread_counts;
-    lower_native_options(&native, &p, options)
+    }
 }
 
 pub(super) fn lower_native(native: &NativeProgram) -> Result<Lowered, ShaderError> {
@@ -72,10 +88,14 @@ pub(super) fn lower_native_program(
 }
 
 fn lower_native_options(native: &NativeProgram, p: &ir::Program, options: super::Options) -> Result<Lowered, ShaderError> {
+    with_native_parts(native, p, |parts| lower::lower_graphics_pruned(parts, false, None, options))?
+}
+
+fn with_native_parts<R>(native: &NativeProgram, p: &ir::Program, f: impl FnOnce(&Parts) -> R) -> Result<R, ShaderError> {
     let st = structure::structure(p)?;
     let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
     let io = io::raise(p, native)?;
-    lower::lower_graphics_pruned(&Parts {
+    Ok(f(&Parts {
         native,
         p,
         st: &st,
@@ -94,7 +114,7 @@ fn lower_native_options(native: &NativeProgram, p: &ir::Program, options: super:
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
-    }, false, None, options)
+    }))
 }
 
 #[test]

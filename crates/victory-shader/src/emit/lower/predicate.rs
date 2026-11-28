@@ -72,30 +72,41 @@ pub(super) fn shares(x: &Parts) -> bool {
 }
 
 pub(super) fn eligible(x: &Parts) -> bool {
+    ineligible(x).is_none()
+}
+
+/// Why [`eligible`] does not take `x`, for `VICTORY_TRACE_CONSOLE_FLOW` (`None`: it does).
+pub(super) fn ineligible(x: &Parts) -> Option<String> {
     let StageIo::Cs(cs) = x.native.io else {
-        return false;
+        return Some("not a compute program".into());
     };
     let lanes = cs.threads.iter().product::<u32>();
-    if !x.wave32_host
-        || !x.native.wave64
-        || !(65..=1024).contains(&lanes)
-        || lanes > 256 && !scheduled(x.p)
-        || !x.res.waterfall.reads.is_empty()
-    {
-        return false;
+    if !x.wave32_host || !x.native.wave64 {
+        return Some("not a wave64 program on a 32-lane host".into());
+    }
+    if !(65..=1024).contains(&lanes) {
+        return Some(format!("a group of {lanes} threads (65 to 1024 are taken)"));
+    }
+    if lanes > 256 && !scheduled(x.p) {
+        return Some(format!("a group of {lanes} threads, over 256 for acyclic if-conversion"));
+    }
+    if !x.res.waterfall.reads.is_empty() {
+        return Some(format!("a waterfall loop ({} first-lane descriptor reads)", x.res.waterfall.reads.len()));
     }
     // `emit_fast` already retries by keeping lanes at a bare end with EXEC off. Let that
     // smaller transformation run first; two corpus programs already translate that way.
     if crate::ir::keep_lanes_to_end(x.p).is_some() {
-        return false;
+        return Some("an EXEC skip to a bare end, which the keep-lanes retry takes first".into());
     }
     let order = crate::ir::reverse_postorder(&x.p.blocks);
     let once = once_blocks(x.p);
     let loops = cyclic(x.p);
-    order.iter().all(|&b| {
+    order.iter().find_map(|&b| {
         let block = &x.p.blocks[b];
-        !matches!(block.exit, Exit::Indirect)
-            && block.insts.iter().all(|i| match &i.fields {
+        if matches!(block.exit, Exit::Indirect) {
+            return Some("an indirect branch".to_string());
+        }
+        let taken = |i: &Inst| match &i.fields {
                 // Preserve mode writes already reached by every wave. The existing round-mode
                 // analysis still owns them; do not speculate one from a skipped arm.
                 Fields::Sop { .. } if i.name().starts_with("s_setreg") => once[b],
@@ -186,7 +197,12 @@ pub(super) fn eligible(x: &Parts) -> bool {
                     true
                 }
                 _ => !i.name().contains("atomic"),
-            })
+            };
+        block
+            .insts
+            .iter()
+            .find(|i| !taken(i))
+            .map(|i| format!("{} at {:#x}", i.name(), i.machine.offset))
     })
 }
 
@@ -452,5 +468,46 @@ impl Lower<'_> {
         let x = result?;
         self.mask_phis.insert(v, x);
         Ok(x)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::emit::console_tests::with_body_parts;
+
+    #[allow(dead_code)] // only READ_LANE is used here
+    mod cases {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/predicated_cases.rs"));
+    }
+
+    fn why(body: &[u32], threads: u32, lds_bytes: u32) -> Option<String> {
+        with_body_parts(body, threads, lds_bytes, super::ineligible).unwrap()
+    }
+
+    /// `VICTORY_TRACE_CONSOLE_FLOW` names why a program refused for a divergent cross-half
+    /// exchange is not even tried here; `eligible` is exactly "no reason".
+    #[test]
+    fn the_reason_a_program_is_not_tried_names_the_rule() {
+        assert_eq!(why(cases::READ_LANE, 128, 0), None);
+        let why_512 = why(cases::READ_LANE, 512, 0).unwrap();
+        assert!(why_512.contains("512 threads, over 256"), "{why_512}");
+        assert!(why(cases::READ_LANE, 32, 0).unwrap().contains("32 threads"));
+        let mut mode = cases::READ_LANE.to_vec();
+        mode[4] = 0xBF88_0004; // also skip the mode write
+        mode.splice(5..5, [0xBA80_0881, 3]); // s_setreg_imm32_b32: FP rounding
+        let why_mode = why(&mode, 128, 0).unwrap();
+        assert!(why_mode.starts_with("s_setreg_imm32_b32 at 0x"), "{why_mode}");
+        // A divergent `ds_append` (the two programs a prologue run still refuses this way).
+        let append = [
+            0xBEFC_0380, // s_mov_b32 m0, 0
+            0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0002, // s_cbranch_execz +2
+            0xD8F8_0000,
+            0x0100_0000, // ds_append v1
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        ];
+        let why_append = why(&append, 128, 512).unwrap();
+        assert!(why_append.starts_with("ds_append at 0x"), "{why_append}");
     }
 }
