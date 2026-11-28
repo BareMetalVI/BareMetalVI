@@ -1,6 +1,6 @@
-# Working on Native VIctory for macOS (for AI coding agents and humans)
+# Working on Leonida Native (for AI coding agents and humans)
 
-A native macOS port of the VIctory Xbox Series emulator. The game's x86-64 code runs in our own process under Rosetta. Its Windows/Xbox system calls are reimplemented in Rust (`crates/victory-hle`). Its Direct3D 12 work and GFX10 shaders go to Metal (`crates/victory-gpu`, `crates/victory-metal`, `crates/victory-shader`). Deep notes: `docs/native-host.md`. Open problems in priority order: `docs/ROADMAP.md`.
+A console title running natively on Apple Silicon, grown out of the VIctory emulator (crates, the binary and the `VICTORY_*` switches still carry that name). This repository is private: nothing from it is shared outside the team. The game's x86-64 code runs in our own process under Rosetta. Its Windows/Xbox system calls are reimplemented in Rust (`crates/victory-hle`). Its Direct3D 12 work and GFX10 shaders go to Metal (`crates/victory-gpu`, `crates/victory-metal`, `crates/victory-shader`). Deep notes: `docs/native-host.md`. Open problems are the repository's issues, ranked `P0` to `P2`; `docs/ROADMAP.md` lists them in order.
 
 ## Hard rules
 

@@ -1,6 +1,6 @@
-# Contributing to Native VIctory for macOS
+# Contributing to Leonida Native
 
-Thanks for helping. The goal: the game running natively on an Apple Silicon Mac, from a copy the player owns. There is work for testers, Rust programmers, graphics people, reverse engineers and compiler people.
+The goal: the title running natively on an Apple Silicon Mac, from a copy the player owns. This repository is private: do not share the code, builds, logs or pictures outside the team.
 
 ## The one rule
 
@@ -8,7 +8,7 @@ Thanks for helping. The goal: the game running natively on an Apple Silicon Mac,
 
 ## Set up
 
-Follow the [Quick start](README.md#quick-start). The native probe tests build a small Windows program, and the clippy gate checks a Windows target, so also install the cross tools and that target:
+Follow [Get it running](README.md#get-it-running) in the README. The native probe tests build a small Windows program, and the clippy gate checks a Windows target, so also install the cross tools and that target:
 
 ```bash
 brew install llvm lld mingw-w64 && rustup target add --toolchain 1.98.1 x86_64-pc-windows-gnullvm
@@ -24,7 +24,7 @@ rustup run 1.98.1 cargo test --target x86_64-apple-darwin -p victory-hle -p vict
 rustup run 1.98.1 cargo test -p victory-shader -p victory-hle
 ```
 
-The native host tests translate shaders and need Apple's Metal Shader Converter; this wrapper fails fast with the install steps when it is missing, instead of letting the tests panic inside the converter's `dlopen` (#379):
+The native host tests translate shaders and need Apple's Metal Shader Converter; this wrapper fails fast with the install steps when it is missing, instead of letting the tests panic inside the converter's `dlopen`:
 
 ```bash
 tools/macos/test-native.sh -p victory-hle -p victory -p victory-gpu -p xtask
@@ -38,8 +38,9 @@ rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_6
 
 ## Find something to work on
 
-- [docs/ROADMAP.md](docs/ROADMAP.md) lists the open problems, with what is already known about each.
-- Issues labelled `good first issue` are small and self-contained, and `help wanted` marks where help moves things most.
+- The [issues](../../issues) are the task list, ranked `P0` to `P2` and labelled by area. [docs/ROADMAP.md](docs/ROADMAP.md) lists them in order.
+- The [board](https://github.com/users/LakshanSivakumar/projects/1) shows every task by status, priority and owner.
+- Issues labelled `good first issue` are small and self-contained.
 
 ## Claim it before you start
 
@@ -79,7 +80,8 @@ Every diagnostic is an environment variable, documented in [docs/native-host.md]
 
 ## Pull requests
 
-- Branch from `dev` and open the pull request against `dev`.
+- Branch from `dev` in this repository (name the branch `<your login>/<short-slug>`) and open the pull request against `dev`. No forks are needed: collaborators can push branches here.
+- Never push to `dev` or `main` directly, and never push to someone else's branch.
 - Keep each pull request to one change, with a test where it is testable without the game.
 - Run the tests and the clippy gate above.
 - Gate new diagnostics behind a `VICTORY_*` variable and document them in docs/native-host.md.
