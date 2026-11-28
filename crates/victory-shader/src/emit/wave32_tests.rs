@@ -322,9 +322,10 @@ fn lds_a_wave_shares_in_divergent_code_takes_console_flow() {
 }
 
 #[test]
-fn a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves() {
-    // `v_readfirstlane` reads each host wave's own first lane (0 and 32 here), so a branch on
-    // what it gives can split the console wave: the halves would not meet at a barrier.
+fn a_branch_on_a_first_lane_read_stays_one_wave_wide_through_console_flow() {
+    // `v_readfirstlane` reads each host wave's own first lane (0 and 32 here), so the branch can
+    // go each way per host wave: the console flow (lower/console.rs) runs both halves down both
+    // ways under EXEC, and the lane read at 40 exchanges through group-shared memory.
     const FIRST: [u32; 3] = [
         0x7E04_0500, // v_readfirstlane_b32 s2, v0
         0xBF06_8002, // s_cmp_eq_u32 s2, 0
@@ -338,8 +339,11 @@ fn a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves() {
         S_ENDPGM,
     ]);
     let l = host32(&readlane, 64);
-    assert_eq!((l.barriers, l.exchanges), (0, false));
-    // LDS written and read behind such a branch (over 6 words): no barrier fits.
+    assert!(l.console_flow && l.exchanges);
+    assert_eq!(l.wave_size, Some(32));
+    assert_eq!(l.barriers, 6);
+    // The same with LDS written and read behind the branch: the barriers go outside it, where
+    // both halves arrive.
     let mut lds = FIRST.to_vec();
     lds[2] = 0xBF84_0006; // s_cbranch_scc0 6
     lds.extend([
@@ -351,8 +355,9 @@ fn a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves() {
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         S_ENDPGM,
     ]);
-    let r = lowered(&lds, 64, true, true);
-    assert!(matches!(r, Err(crate::ShaderError::Unsupported { .. })));
+    let l = lowered(&lds, 64, true, true).unwrap();
+    assert!(l.console_flow && l.exchanges);
+    assert_eq!(l.barriers, 6);
 }
 
 #[test]
