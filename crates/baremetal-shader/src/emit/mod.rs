@@ -240,6 +240,9 @@ mod lockstep;
 mod lockstep_tests;
 mod lower;
 mod rect;
+mod unroll;
+#[cfg(test)]
+mod unroll_tests;
 #[cfg(test)]
 mod rect_tests;
 pub use rect::{CORNER_SHIFT as RECT_CORNER_SHIFT, rectangle_gs, right_angle};
@@ -731,12 +734,37 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, ShaderError> {
-    match emit_fast(c, native, p, st, io, res, options, keep, fit) {
+    let r = match emit_fast(c, native, p, st, io, res, options, keep, fit) {
         Err(ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
             lockstep::retry(c, native, p, io, res, options)
         }
         r => r,
+    };
+    match r {
+        Err(ShaderError::Unsupported { what, .. })
+            if native.stage == HwStage::Cs
+                && (what == lower::UNPROVED_TITLE_BARRIER || what == lockstep::UNEVEN_BARRIER) =>
+        {
+            unrolled(c, native, options, keep, fit).map_or(r, Ok)
+        }
+        r => r,
     }
+}
+
+/// A compute program refused for a title barrier, translated again with each loop of a constant
+/// trip count that holds a barrier unrolled (`unroll.rs`). None when there is no such loop or the
+/// unrolled program is refused too (the refusal stays the original's).
+fn unrolled(
+    c: &Container, native: &NativeProgram, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
+) -> Option<HostShader> {
+    let code = unroll::barrier_loops(&native.patched_code(), native.wave64, native.vgprs)?;
+    let native = NativeProgram { code, ..native.clone() };
+    let (p, st) =
+        crate::range::build_with_thread_counts(&native.code, native.wave64, native.vgprs, options.thread_counts).ok()?;
+    let st = st.ok()?;
+    let res = resource::track_graphics(&p, &native.layout, native.stage, Some(&st), options.zero_copy_memory).ok()?;
+    let io = io::raise_graphics(&p, &native, graphics::is_guessed(c)).ok()?;
+    emit_kept(c, &native, &p, &st, &io, &res, options, keep, fit).ok()
 }
 
 /// [`emit_with`] without the lockstep fallback, preserving linked signatures.
