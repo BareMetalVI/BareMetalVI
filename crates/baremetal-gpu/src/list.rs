@@ -119,6 +119,10 @@ struct List {
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Upload>>,
+    /// The command allocator the list records with: its upload memory is freed with that
+    /// allocator's reset ([`give_to_allocator`]).
+    #[cfg(not(windows))]
+    allocator: std::sync::atomic::AtomicUsize,
     /// The host lists the calls record into, in order: one, and one more
     /// for every wait the title records after commands ([`wait`]). Shared
     /// with the queues that hold them until their waits hold
@@ -328,28 +332,34 @@ fn leave(to: Option<std::sync::Arc<crate::host::HostList>>, uploads: Vec<Upload>
     }
 }
 
-/// What a list's reset or release gives up of its upload memory (list 0x4a0): kept for
-/// [`RETIRE_FRAMES`] presented frames, since the work it recorded may be held for a fence or still
-/// running on the GPU (Windows keeps it with the host list that runs it, [`leave`]).
-/// shortcut: frames, not the GPU's completion of that work; key it on completion if a frame's
-/// work is ever seen to run later than that.
+/// Upload memory (list 0x4a0) of lists reset or released, by the command allocator they recorded
+/// with: freed at that allocator's reset or release, as D3D12 frees a list's memory, which the
+/// title does only once the GPU has run what was recorded (the work may still be held for a fence
+/// or running at the list's own reset; Windows keeps it with the host list that runs it, [`leave`]).
 #[cfg(not(windows))]
-fn retire(uploads: Vec<Upload>) {
-    use std::collections::VecDeque;
-    static RETIRED: std::sync::Mutex<VecDeque<(u64, Vec<Upload>)>> = std::sync::Mutex::new(VecDeque::new());
-    let now = crate::frame::current();
-    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-    while retired.front().is_some_and(|(at, _)| now >= at + RETIRE_FRAMES) {
-        retired.pop_front();
+static GIVEN: std::sync::Mutex<Vec<(usize, Vec<Upload>)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(not(windows))]
+fn give_to_allocator(allocator: usize, uploads: Vec<Upload>) {
+    if uploads.is_empty() {
+        return;
     }
-    if !uploads.is_empty() {
-        retired.push_back((now, uploads));
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    match given.iter_mut().find(|(a, _)| *a == allocator) {
+        Some((_, kept)) => kept.extend(uploads),
+        None => given.push((allocator, uploads)),
     }
 }
 
-/// Presented frames a list's upload memory outlives its list's reset ([`retire`]).
+/// Frees the upload memory given to `allocator` ([`give_to_allocator`]).
 #[cfg(not(windows))]
-const RETIRE_FRAMES: u64 = 8;
+fn allocator_frees(allocator: usize) {
+    let freed = {
+        let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+        given.iter().position(|(a, _)| *a == allocator).map(|i| given.swap_remove(i))
+    };
+    drop(freed);
+}
 
 pub(crate) extern "system" fn create_allocator(
     _: This,
@@ -457,6 +467,8 @@ fn new_list_as(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        #[cfg(not(windows))]
+        allocator: std::sync::atomic::AtomicUsize::new(allocator as usize),
         #[cfg(target_os = "macos")]
         native: Default::default(),
         #[cfg(windows)]
@@ -499,10 +511,18 @@ extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) 
     object::answer(ALLOCATOR, iid, found, out)
 }
 extern "system" fn allocator_release(this: This) -> u32 {
+    #[cfg(not(windows))]
+    if !this.is_null() && object::refs(this) == 1 {
+        allocator_frees(this as usize);
+    }
     object::release_boxed::<Allocator>(this)
 }
-/// Nothing is recorded, so there is nothing to free.
-extern "system" fn allocator_reset(_: This) -> HRESULT {
+/// Commands are recorded elsewhere; what lists recorded with it handed out (upload memory) goes.
+extern "system" fn allocator_reset(this: This) -> HRESULT {
+    #[cfg(not(windows))]
+    allocator_frees(this as usize);
+    #[cfg(windows)]
+    let _ = this;
     S_OK
 }
 
@@ -529,7 +549,8 @@ extern "system" fn list_release(this: This) -> u32 {
     if !this.is_null() && object::refs(this) == 1 {
         // SAFETY: the title passes one of our lists.
         let list = unsafe { &*this.cast::<List>() };
-        retire(std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner())));
+        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        give_to_allocator(list.allocator.load(std::sync::atomic::Ordering::Relaxed), uploads);
     }
     // Its recording holds `Rc`s of the native host: dropped under the host's lock.
     #[cfg(target_os = "macos")]
@@ -567,7 +588,12 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         leave(held, uploads, old);
     }
     #[cfg(not(windows))]
-    retire(uploads);
+    {
+        // SAFETY: the title passes one of our lists.
+        let list = unsafe { &*this.cast::<List>() };
+        let recorded_with = list.allocator.swap(allocator as usize, std::sync::atomic::Ordering::Relaxed);
+        give_to_allocator(recorded_with, uploads);
+    }
     crate::pipeline::bound(pipeline);
     #[cfg(target_os = "macos")]
     {
@@ -1564,12 +1590,11 @@ impl Upload {
     fn new(len: usize) -> Option<Upload> {
         if let Some((alloc, free)) = crate::resource::graphics_blocks() {
             let at = alloc(len, 16);
-            if at.is_null() {
-                return None;
+            if !at.is_null() {
+                // SAFETY: a block of `len` bytes, reused, so zeroed here.
+                unsafe { at.write_bytes(0, len) };
+                return Some(Upload { block: Vec::new(), graphics: Some((at, free)) });
             }
-            // SAFETY: a block of `len` bytes, reused, so zeroed here.
-            unsafe { at.write_bytes(0, len) };
-            return Some(Upload { block: Vec::new(), graphics: Some((at, free)) });
         }
         Some(Upload {
             block: vec![0; len],
@@ -2542,11 +2567,13 @@ mod tests {
         assert!(unsafe { std::slice::from_raw_parts(at, 100) }.iter().all(|&b| b == 0));
         drop(upload);
         assert!(FREED.lock().unwrap().contains(&(at as usize)));
-        // A list's reset keeps it: the work it recorded may still read it.
+        // A list's reset gives it to the allocator it recorded with, whose reset frees it.
         let kept = Upload::new(64).unwrap();
         let at = kept.start() as usize;
-        retire(vec![kept]);
-        assert!(!FREED.lock().unwrap().contains(&at), "freed at the reset");
+        give_to_allocator(0x1234_5000, vec![kept]);
+        assert!(!FREED.lock().unwrap().contains(&at), "freed at the list's reset");
+        allocator_frees(0x1234_5000);
+        assert!(FREED.lock().unwrap().contains(&at), "kept past the allocator's reset");
     }
 
     #[test]

@@ -672,6 +672,7 @@ pub fn use_graphics_blocks(alloc: GraphicsAlloc, free: GraphicsFree) {
     let _ = GRAPHICS_BLOCKS.set((alloc, free));
 }
 
+#[cfg(not(windows))]
 pub(crate) fn graphics_blocks() -> Option<(GraphicsAlloc, GraphicsFree)> {
     GRAPHICS_BLOCKS.get().copied()
 }
