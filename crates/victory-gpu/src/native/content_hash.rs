@@ -18,6 +18,7 @@ const P4: u64 = 0x85EB_CA77_C2B2_AE63;
 pub struct Hash([u64; 2]);
 
 impl Hash {
+    #[cfg(test)]
     pub fn as_u64(&self) -> u64 {
         self.0[0]
     }
@@ -82,11 +83,10 @@ impl Hasher {
             self.block(&p);
             self.pending_len = 0;
         }
-        let mut chunks = bytes.chunks_exact(32);
-        for c in &mut chunks {
+        let (chunks, rest) = bytes.as_chunks::<32>();
+        for c in chunks {
             self.block(c);
         }
-        let rest = chunks.remainder();
         self.pending[..rest.len()].copy_from_slice(rest);
         self.pending_len = rest.len();
         self
