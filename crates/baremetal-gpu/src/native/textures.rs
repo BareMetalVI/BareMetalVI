@@ -2841,9 +2841,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         watch(|w| std::mem::take(&mut w.dirty))
     }
 
+    /// What a submission syncs without probing (`BAREMETAL_PROBES_ASYNC` while the probe worker
+    /// is busy): the textures the scanner or a write mark found changed, and those not loaded yet.
+    #[cfg(target_os = "macos")]
+    pub(super) fn dirty_jobs(&mut self) -> Vec<Job> {
+        let dirty = self.begin_sync();
+        let unloaded = std::mem::take(&mut self.unloaded);
+        self.jobs(keys_to_sync(&unloaded, &dirty))
+    }
+
     /// Snapshot only CPU metadata. No Rc or Metal object may cross the unlocked interval.
-    /// `glue::submit`'s `ORDER` mutex serialises `probe_jobs` -> `read_probes` -> `apply_probes`,
-    /// so two submissions' off-lock reads never overlap before probe time is booked.
+    /// `glue::submit`'s `ORDER` mutex (and `ProbeWorker`'s single-round `idle` gate under
+    /// `BAREMETAL_PROBES_ASYNC=1`) ensures a round's `apply_probes` books its time before the
+    /// next `probe_jobs` runs, so two off-lock rounds never overlap.
     #[cfg(target_os = "macos")]
     pub(super) fn probe_jobs(&mut self) -> (Vec<Job>, ProbeJobs) {
         self.probe_jobs_for_frame(crate::frame::current())
@@ -3119,6 +3129,26 @@ pub(super) struct ProbeResults {
     frame: u64,
     elapsed: [std::time::Duration; 2],
     rounds: [Vec<(ProbeJob, ProbeSample)>; 2],
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl ProbeJobs {
+    pub(super) fn empty(memory: Arc<PoolTable>, serial: u64) -> ProbeJobs {
+        ProbeJobs {
+            memory,
+            serial,
+            frame: 0,
+            budget: PROBE_BUDGET,
+            rounds: [Vec::new(), Vec::new()],
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl ProbeResults {
+    pub(super) fn serial_for_tests(&self) -> u64 {
+        self.serial
+    }
 }
 
 #[cfg(target_os = "macos")]
