@@ -852,10 +852,16 @@ pub(crate) fn console_pipelines() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CONSOLE_PIPELINES").is_none_or(|v| v != "0"))
 }
 
-/// Device methods 0x1c8 and 0x218: a pipeline state from a console description whose layout is
-/// not known yet (`(desc, iid, out)`, the pipeline state's IID; title+0x2477578 and +0x24800d5).
-/// With graphics inference enabled on macOS, read the shader pieces of the first slot.
-/// shortcut: outside the inferred path, the pipeline has no shaders until the description is decoded.
+/// Device methods 0x1c8 and 0x218, the GDK reference's DeserializeGraphicsPipelineStateX and
+/// DeserializeComputePipelineStateX (`(desc, iid, out)`, the pipeline state's IID;
+/// title+0x2477578 and +0x24800d5): a pipeline from the pieces a serialized one was made of.
+/// The graphics description, by the reference: the root signature (+0), then (pointer, size)
+/// pairs from +8: 0 the packet (the register image), 1 its metadata, then code and metadata of
+/// each hardware stage: 2/3 PS, 4/5 VS, 6/7 GS (where GFX10 runs vertex work as NGG), 8/9 ES,
+/// 10/11 HS, 12/13 LS, 14/15 FS (0x108 bytes in all). With graphics inference enabled on macOS,
+/// the pieces of PS and VS or GS are read.
+/// shortcut: ES, HS, LS and FS are not read, so a tessellated pipeline is drawn without its
+/// hull and domain work; outside the inferred path the pipeline has no shaders.
 pub(crate) extern "system" fn create_unread_1c8(
     _: This,
     desc: *const u8,
@@ -907,8 +913,9 @@ pub(crate) extern "system" fn create_unread_1c8(
     create_unread_at(0x1c8, desc, iid, out)
 }
 
-/// The vertex and pixel shader containers of the slot at `slot` of a graphics description (pairs
-/// 4/5 and 2/3: code and metadata) as guessed pipelines have them. An empty stage list is a
+/// The vertex and pixel shader containers of a graphics description's pairs at `slot` (pairs
+/// 4/5 VS or 6/7 GS, and 2/3 PS: code and metadata; see [`create_unread_1c8`]) as guessed
+/// pipelines have them. An empty stage list is a
 /// slot without a vertex piece.
 ///
 /// # Safety
@@ -942,7 +949,8 @@ unsafe fn graphics_containers(slot: *const u8) -> Result<Vec<Arc<Shader>>, &'sta
             Err("a graphics piece whose shader could not be inferred")
         }
     };
-    // The vertex shader is pair 4/5, or pair 6/7 when that is empty (observed; the pairs vary).
+    // The vertex program is the VS stage (pair 4/5), or the GS stage (pair 6/7) when that is
+    // empty: GFX10 runs vertex work in the GS stage as NGG primitive shaders.
     let (code, meta) = match (piece(4), piece(5)) {
         (Some(code), Some(meta)) => (code, meta),
         _ => match (piece(6), piece(7)) {
@@ -967,7 +975,9 @@ unsafe fn graphics_containers(slot: *const u8) -> Result<Vec<Arc<Shader>>, &'sta
 /// 0x60-byte record, the pieces an `FSPX` part is made of (observed at run time, as the console
 /// runtime takes them): pointer and size of the pipeline registers (kind 0, 0x1c bytes), of the
 /// hash (kind 1, 0x14), of the GFX10 code (kind 6) and of the metadata (kind 7); more fields
-/// follow that are not read. The root signature's blob goes into the part too
+/// follow that are not read. The GDK reference's DeserializeComputePipelineStateX description
+/// agrees: the root signature, then the packet, its metadata, and the CS stage's code and
+/// metadata, and nothing after (0x48 bytes), so what follows is not part of it. The root signature's blob goes into the part too
 /// ([`victory_shader::native::FSPX_ROOT_SIGNATURE`]): it sizes the program's root constants.
 pub(crate) extern "system" fn create_compute_pieces(
     _: This,

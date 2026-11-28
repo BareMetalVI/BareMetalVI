@@ -978,6 +978,39 @@ Why the wired memory flips (#79, 48 GB M5 Pro, `VICTORY_METAL_REQUEST_RESIDENCY=
 * Two fixes found on the way: title threads get at least 8 MiB of stack (`host_posix::MIN_STACK`; the title's 1 MiB overflowed while the host built a Metal pipeline at the first guessed draw), and a released pipeline object's host pipelines are forgotten (`glue::pipeline_released`), as a new object at a freed one's address got the old one's pipeline.
 * `VICTORY_DUMP_DESC_DIR=<dir>` (with `VICTORY_GUESS_GRAPHICS=1`) writes each guessed pipeline's register image as `regs_<vs>_<ps>_<address>.bin`.
 
+#### Method tables checked against the GDK reference (#40)
+
+Every command list, queue and device slot we bind was compared, by a script over the 2026.10
+reference's function tables (each interface's whole table, nested parent tables included), with
+the method the reference has there. All match:
+
+* **List and queue layouts.** The reference's tables are the title's *newer* layouts. The two
+  methods the newer layouts have in front of the rest are InsertGpuMarker and InsertTimingMarker:
+  after EndEvent, so just before ExecuteIndirect in a list and just before Signal in a queue. That
+  is the "every slot from 0x1d8 (list) / 0x70 (queue) on is two later" rule (`list::newer_slot`).
+  Every list and queue slot of the older layout names the right method once those two are
+  taken out. For example, 0x408/0x410 are SyncTopOfPipeX/SyncBottomOfPipeX, 0x448 is ResetX, 0xe8 is
+  CopyPageMappingsBatchX and 0x108 is ExecuteCommandLists2X.
+* **Newer-only list slots.** 0x470, `(u64)` from the state flush, is OMSetSampleMaskX (a quad
+  sample mask, ignored). The title calls the enhanced barrier at 0x490 and the upload allocator at
+  0x4a0. The reference has Barrier at 0x488 and AllocateFromCommandAllocatorX at 0x498, so the
+  title's layout has one method more somewhere between 0x478 and 0x488. Guess: its
+  OMSetFrontAndBackStencilRef is then 0x498, which is not bound (a call logs as a missing method).
+* **Device.** Every bound slot matches. 0x1b8 is CreateDerivedGraphicsPipelineStateX, 0x428 is
+  CreatePlacedResourceX1, and the two console pipeline methods are DeserializeGraphicsPipelineStateX
+  (0x1c8) and DeserializeComputePipelineStateX (0x218).
+* **The deserialized pipeline descriptions** (`pipeline::create_unread_1c8`, `create_compute_pieces`).
+  Both start with the root signature, then (pointer, size) pairs: the packet (the register image),
+  its metadata, then code and metadata per hardware stage.
+  * Compute has CS only (0x48 bytes in all).
+  * Graphics has seven stages in this order: PS (pairs 2/3), VS (4/5), GS (6/7), ES (8/9), HS (10/11),
+    LS (12/13), FS (14/15), 0x108 bytes in all. The guessed path's "vertex shader is pair 4/5, or 6/7
+    when that is empty" is VS or GS: GFX10 runs vertex work in the GS stage as an NGG primitive
+    shader.
+  * Not read yet: ES, HS, LS and FS. A pipeline with HS or LS pieces is tessellated and is drawn
+    without its hull and domain work. Next step: count such pipelines in a run (a kit-trace line,
+    once `VICTORY_TRACE_KIT` lands) before deciding to refuse them.
+
 #### Indirect mesh dispatches (`DispatchMeshX`)
 
 `DispatchMeshX(x, flags, indirect, payload)` (list method 0x310) with a non-zero `indirect`
