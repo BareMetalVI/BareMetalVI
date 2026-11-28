@@ -1641,12 +1641,12 @@ Texture uploads, the background scanner and submit-time probes first try one Mac
 
 `upload_texture` and `read_texture` compute what the mip needs from the texture's format (blocks wide times bytes per block, rows, slice pitch) and skip the Metal call, with a warning naming the format, region, pitches and buffer length (and a backtrace the first time), when the row pitch, slice pitch or buffer is too small. Metal's `AGX: Texture read/write assertion failed: bytes_per_row >= used_bytes_per_row` was seen 0.6-2 s before a burst of title-heap corruption, so a short pitch is suspected to let the driver run past the buffer; the check keeps that out of host memory (hypothesis, not yet proven).
 
-#### Rectangle-list corners and the Brightness logo (open)
+#### Rectangle-list corners and the Brightness logo (resolved, #16)
 
 * The right-angle corner is no longer assumed to be v1: the first two-channel-or-wider float fetch (the position) picks it as the corner opposite the longest side, and the strip is p, r, p + q - r, q (r the right angle). With the title's data (top-left, bottom-left, bottom-right) this is the old rule. A value two corners share is copied to the fourth exactly, not through float arithmetic (packed or NaN bits survive).
 * At this point, described rectangle-list draws still lacked their fourth corner. They now replay the vertex program and complete its outputs; see "Described pipeline rectangle-list draws complete their outputs" below.
 * `BAREMETAL_TRACE_RECTS=1` logs the first three rectangle-list draws of each pipeline with the first three vertices as floats.
-* The Brightness logo (half a rectangle, the cut along one diagonal) is a guessed pipeline (`vertex 511484f3`: float3 position, unorm8x4 colour at 12, float2 uv at 16, 24-byte vertices) drawing one rectangle at (+-0.2, +-0.325) with corners top-left, bottom-left, bottom-right, which is the order the rule expects. Its matrices flip y, so the visible half is the strip's first triangle (which holds the computed corner), and the second triangle is lost. Both triangles wind alike, so culling does not explain it; the next suspects are the guessed depth state (less-equal with writes, `BAREMETAL_DEBUG_NO_DEPTH`) and the pixel shader on the second triangle. Not settled: the game runs needed were stopped.
+* **Checked in game (28 November, M5 Pro 48 GB, Series S, #16).** The title saves completed setup choices via `XGameSave` under `<data>/7952987A/saves` (next to `storage`), so a fresh `BAREMETAL_DATA_DIR` is needed to re-enter the setup flow (`58:Down,60:Enter,68:Enter,71:Down,73:Enter` after `"PLAYER (A)"`). On the Brightness screen, the calibration box and publisher logo are drawn into the 1920x1080 UI plane by described stage-in rectangle-list pipeline `vertex f272259e344bd8d9` / `pixel 87141c47c3443436` (`rect_strip=true`, `depth=Some((true, Less))`, 24-byte vertices at `(+-0.2, +-0.325)` with corners top-left, bottom-left, bottom-right). With stage-in rectangle strip expansion, both triangles draw identically on `BAREMETAL_CONSOLE_PIPELINES=1` and `BAREMETAL_CONSOLE_PIPELINES=0` (100 % box coverage across all four quadrants and both diagonals).
 
 #### Raster, depth, stencil and write mask from the register image
 
@@ -1867,10 +1867,7 @@ A render target view's format says how its writes are stored, so a view that nam
 
 #### Cube, cube-array, 3D and 1D texture views, UAV mip words and heap samplers (#16)
 
-* **View dimensions (`ViewDim`).** `native::descriptors::decode` now routes `TEXTURE_1D`..`TEXTURE_CUBE_ARRAY` (`2..=10` for SRVs, `2..=8` for UAVs) through `texture_view` with explicit `ViewDim` (`D2`, `D2Array`, `D3`, `Cube`, `CubeArray`), mip ranges (`MostDetailedMip`, `MipLevels` / `MipSlice`), and slice/face ranges (`(0, 6)` for `TEXTURE_CUBE`, `(First2DArrayFace, 6 * NumCubes)` for `TEXTURE_CUBE_ARRAY`). Metal Shader Converter lowers `Texture1D` / `Texture1DArray` to height-1 `texture2d` / `texture2d_array` so mipmapped 1D views and `SampleLevel` work, so 1D views bind as `Type2D` / `Type2DArray` over height-1 backing textures (`Type1D` reads 0 through MSC's `texture2d` descriptor). `Metal::create_texture_view` reinterprets 2D/array backing textures to `TypeCube`, `TypeCubeArray`, `Type2D` or `Type2DArray` (and `Type3D` mip ranges) while checking square dimensions and slice counts before `newTextureView`. Views with `Format = 0` (`DXGI_FORMAT_UNKNOWN`) inherit the resource's format without losing their dimension, mip range, slice range or swizzle.
-* **UAV `MipSlice` in `descriptor::image_words`.** In `D3D12_UNORDERED_ACCESS_VIEW_DESC`, `MipSlice` is at word 2 (`d[4]` holds `ArraySize` / `WSize` / 0). `image_words` now encodes `d[2]` so descriptor-word size queries on `RWTexture2D` (`mip > 0`), `RWTexture2DArray` and `RWTexture3D` read the view's mip level.
-* **Heap comparison samplers, LOD clamps and `D3D12_SAMPLER_DESC`.** `SamplerDesc` and `dynamic_sampler_descriptor` now carry `compare` (`MTLSamplerDescriptor` defaults to `Never`), `lod_min`, `lod_max` (clamping `lod_max = lod_min` when `mip == 0`), and `Address::MirrorOnce` (`MirrorClampToEdge`), and `descriptors::decode` decodes 13-dword `View::Sampler` (`sampler::d3d12_fields`) alongside 27-word `View::ConsoleSampler`.
-* **Tests:** `native::tests::cube_tests` (end-to-end GFX10 -> MSC -> Metal sampling all 6 faces of a `TextureCube` with a `D3D12_SAMPLER_DESC`, sampling a mip-1 `Texture3D` view and a mip-1 `Texture1D` view, and evaluating `image_sample_c_lz` with both `ConsoleSampler` and `D3D12_SAMPLER_DESC`), `gfx::heap_usage_tests::texture_views_reinterpret_cube_and_array_dimensions_and_refuse_invalid_shapes`, and `descriptor::tests::image_words_encode_uav_mip_slice_from_word_two`.
+Moved to [`native-host-2.md`](native-host-2.md) ("Cube, cube-array, 3D and 1D texture views, UAV mip words and heap samplers (#16)").
 
 ### Scaled byte vertex fetches
 
@@ -2973,8 +2970,8 @@ guessed pipeline's rectangles get them, through the vertex descriptor
   as the vertex-ID path does: a rectangle the title drew through a guessed pipeline stored top
   left, bottom left, bottom right ("Rectangle-list corners" above), the tiled lighting's are top
   left, bottom left, top right, and the corner opposite the longest side gives the rectangle's
-  own fourth corner for both. Which order these pipelines' vertex buffers hold has not been
-  read in a run.
+  own fourth corner for both. In game, the Brightness calibration logo (`vertex f272259e344bd8d9`)
+  stores top left, bottom left, bottom right (`(-0.2, 0.325)`, `(-0.2, -0.325)`, `(0.2, -0.325)`).
 - The host draws them as it draws a guessed pipeline's rectangles: `Binding::rect_strip` (set
   in `Title::make_render` from the vertex shader's inputs) makes `glue::graphics_inner` choose
   `Topology::TriangleStrip`, a direct draw is `(4, vertices / 3, 0, first / 3)`, and an indirect
