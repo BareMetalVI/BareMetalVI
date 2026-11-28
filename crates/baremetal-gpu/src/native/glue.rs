@@ -3562,6 +3562,62 @@ fn trace_root_memory(t: &MetalTitle, l: &MetalList) {
     }
 }
 
+/// `BAREMETAL_TRACE_TABLE_WORD=<hash>:<entry>:<byte>` (diagnostics, #67): for the first 4 draws
+/// in each of 64 presents, from the first that draws it, whose pipeline has the shader of that
+/// 16-digit hash, the
+/// 32-bit word at `byte` (decimal, or hex with `0x`) of the constant buffer at entry `entry` of
+/// each descriptor table the draw binds (`table word`). Shows whether a constant a shader reads,
+/// such as a frame index or a noise offset, changes between frames. Off unless set.
+fn trace_table_word(l: &MetalList) {
+    static SPEC: OnceLock<Option<(String, u64, u64)>> = OnceLock::new();
+    let spec = SPEC.get_or_init(|| {
+        let v = std::env::var("BAREMETAL_TRACE_TABLE_WORD").ok()?;
+        let mut p = v.split(':');
+        let hash = p.next()?.trim().to_ascii_lowercase();
+        let entry = p.next()?.trim().parse().ok()?;
+        let byte = p.next()?.trim();
+        let byte = match byte.strip_prefix("0x") {
+            Some(h) => u64::from_str_radix(h, 16).ok()?,
+            None => byte.parse().ok()?,
+        };
+        Some((hash, entry, byte))
+    });
+    let Some((hash, entry, byte)) = spec else { return };
+    let names = stage_hashes(l.pipeline);
+    if !names.iter().any(|s| s.split(' ').nth(1) == Some(hash.as_str())) {
+        return;
+    }
+    // First present drawing it, present of the last draw, draws in that present.
+    static SEEN: Mutex<Option<(u64, u64, u32)>> = Mutex::new(None);
+    let present = PRESENTS.load(Ordering::Relaxed);
+    let (first, draw) = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let s = seen.get_or_insert((present, present, 0));
+        if s.1 != present {
+            (s.1, s.2) = (present, 0);
+        }
+        s.2 += 1;
+        (s.0, s.2)
+    };
+    if present - first >= 64 || draw > 4 {
+        return;
+    }
+    let (root, _) = l.list.graphics_args();
+    for (slot, r) in root.iter().enumerate() {
+        let Some(super::list::Root::Table(h, at)) = r else { continue };
+        let step = u64::from(crate::descriptor::increment(u32::from(h.kind == baremetal_backend::resources::HeapKind::Sampler)).unwrap_or(32));
+        let handle = h.start + (*at as u64 + entry) * step;
+        let Some(crate::descriptor::View::Constant(a, size)) = crate::descriptor::view(handle) else { continue };
+        if byte + 4 > u64::from(size) {
+            continue;
+        }
+        let mut w = [0u8; 4];
+        let ok = super::safe_read((a + byte) as *const u8, &mut w);
+        let word = u32::from_le_bytes(w);
+        tracing::info!(present, draw, shaders = ?names, slot, entry, address = format!("{a:#x}"), byte, ok, word = format!("{word:#x}"), low6 = word & 63, "table word");
+    }
+}
+
 /// The stage names of `pipeline` when it has a shader `BAREMETAL_TRACE_ROOT_MEMORY` names.
 fn root_traced(pipeline: usize) -> Option<Vec<String>> {
     let hashes = root_trace_hashes();
@@ -3638,6 +3694,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) 
         return None;
     }
     trace_root_memory(t, l);
+    trace_table_word(l);
     if !l.targets_ready {
         dropped("a draw of a pass whose render targets the host cannot make");
         trace_drop(l);
