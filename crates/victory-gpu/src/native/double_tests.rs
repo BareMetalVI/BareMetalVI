@@ -210,8 +210,8 @@ fn sum_pairs() -> Vec<(u64, u64)> {
         // Exponents within 0..=63 of each other, anywhere from the denormals to the top.
         let e = next() % 2046;
         let f = (e + next() % 64).min(2046);
-        let m = 1 << 63 | (1 << 52) - 1;
-        pairs.push((a & m | e << 52, b & m | f << 52));
+        let m = (1 << 63) | ((1 << 52) - 1);
+        pairs.push(((a & m) | (e << 52), (b & m) | (f << 52)));
     }
     pairs
 }
