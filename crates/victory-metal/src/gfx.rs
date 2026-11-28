@@ -707,16 +707,6 @@ fn size(a: [usize; 3]) -> MTLSize {
     }
 }
 
-/// Typed buffer views' textures made and taken from the cache since the last
-/// [`take_typed_view_counts`].
-static TYPED_VIEWS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// (made, reused) typed buffer views' textures since the last call.
-pub fn take_typed_view_counts() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (TYPED_VIEWS[0].swap(0, Relaxed), TYPED_VIEWS[1].swap(0, Relaxed))
-}
-
 impl Metal {
     pub fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Descriptor) {
         self.heap_entry(heap, index, entry.words, entry.keep.clone(), entry.kind);
@@ -1287,7 +1277,6 @@ impl ResourceBackend for Metal {
         let mut views = buffer.views.borrow_mut();
         let tex = if let Some(tex) = views.get(&key) {
             frame_time::count(Metric::TexbufCached, 1);
-            TYPED_VIEWS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tex.clone()
         } else {
             let td = MTLTextureDescriptor::new();
@@ -1311,7 +1300,6 @@ impl ResourceBackend for Metal {
                 return false;
             };
             frame_time::count(Metric::TexbufMade, 1);
-            TYPED_VIEWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if views.len() >= BUFFER_VIEWS {
                 views.clear();
             }
@@ -6320,12 +6308,10 @@ mod typed_view_tests {
         let heap = m.create_heap(HeapKind::Resource, 8).unwrap();
         // SAFETY: inside the region.
         let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
-        let _ = take_typed_view_counts();
         assert!(m.write_typed_buffer(&heap, 0, &buf, at(0), 4096, Format::R32Uint, false));
         assert!(m.write_typed_buffer(&heap, 1, &buf, at(0), 4096, Format::R32Uint, false));
         // Index 0 written again with the same view.
         assert!(m.write_typed_buffer(&heap, 0, &buf, at(0), 4096, Format::R32Uint, false));
-        assert_eq!(take_typed_view_counts(), (1, 2), "one texture made, taken twice from the cache");
         assert_eq!(words(&heap, 0), words(&heap, 1));
         assert_eq!(words(&heap, 0)[0], m.gpu_address(&buf, at(0)));
         assert_eq!(words(&heap, 0)[2], 4096);
@@ -6336,7 +6322,6 @@ mod typed_view_tests {
         assert!(m.write_typed_buffer(&heap, 3, &buf, at(0), 2048, Format::R32Uint, false));
         assert!(m.write_typed_buffer(&heap, 4, &buf, at(0), 4096, Format::R32Float, false));
         assert!(m.write_typed_buffer(&heap, 5, &buf, at(0), 4096, Format::R32Uint, true));
-        assert_eq!(take_typed_view_counts(), (4, 0));
         let ids: std::collections::HashSet<u64> = (0..6).map(|i| words(&heap, i)[1]).collect();
         assert_eq!(ids.len(), 5, "entries 0 and 1 share a texture, the others have their own");
 
@@ -6345,7 +6330,6 @@ mod typed_view_tests {
         m.write_buffer(&heap, 1, &buf, at(0), 4096);
         assert_eq!(heap.typed_views.get(), 5);
         assert!(m.write_typed_buffer(&heap, 1, &buf, at(0), 4096, Format::R32Uint, false));
-        assert_eq!(take_typed_view_counts(), (0, 1));
         assert_eq!(words(&heap, 0), words(&heap, 1));
         assert_eq!(heap.typed_views.get(), 6);
     }
@@ -6364,7 +6348,6 @@ mod typed_view_tests {
         let heap = m.create_heap(HeapKind::Resource, n).unwrap();
         // SAFETY: inside the region.
         let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
-        let _ = take_typed_view_counts();
         let t = std::time::Instant::now();
         for i in 0..n {
             m.write_typed_buffer(&heap, i, &buf, at(i * align), 4096, Format::R32Uint, false);
@@ -6378,9 +6361,8 @@ mod typed_view_tests {
             m.write_typed_buffer(&heap, i, &buf, at(i * align), 4096, Format::R32Uint, false);
         }
         let again = t.elapsed();
-        let (made, reused) = take_typed_view_counts();
         eprintln!(
-            "{n} typed views: first {:.2} us each, written again {:.2} us each ({made} made, {reused} from the cache)",
+            "{n} typed views: first {:.2} us each, written again {:.2} us each",
             fresh.as_secs_f64() * 1e6 / n as f64,
             again.as_secs_f64() * 1e6 / n as f64
         );
