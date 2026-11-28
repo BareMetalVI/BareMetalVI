@@ -1896,3 +1896,73 @@ fn a_compute_buffer_descriptor_honours_stride_and_mode_zero_bounds_on_the_gpu() 
         assert_eq!(f.get(0x6_0000, 32), want, "{label}");
     }
 }
+
+/// Interleaved gradient noise picking one of two values, in the instruction forms a light's pixel
+/// program uses for it (#67), on the GPU in a 32-lane wave: a frame word's low 6 bits as
+/// `v_cvt_f32_ubyte0` of an SGPR, scaled and added to the position; `fract(52.98 * fract(0.0671 x
+/// + 0.00584 y))` with literal `v_mul_legacy_f32` and `v_fmac_f32`; a VOP3 `v_add_f32` with
+/// `abs`, `mul:2` and `clamp`; and two VOP3 compares ORed into an SGPR mask for `v_cndmask_b32`.
+/// Against a CPU model of the console's arithmetic (fused `fmac`). Different frame words must
+/// move the noise: a fixed pattern on screen would come from a word that does not.
+#[test]
+fn noise_from_a_frame_word_picks_values_as_the_console_does_on_the_gpu() {
+    const NOISE: &[u32] = &[
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x7E0E_0D00, // v_cvt_f32_u32 v7, v0
+        0x1010_0EFF, 0x40E0_0000, // v_mul_f32 v8, 7.0, v7
+        0x0610_10F0, // v_add_f32 v8, 0.5, v8
+        0x1012_0EFF, 0x4040_0000, // v_mul_f32 v9, 3.0, v7
+        0x0612_12F0, // v_add_f32 v9, 0.5, v9
+        0x1014_0EFF, 0x3D00_0000, // v_mul_f32 v10, 1/32, v7
+        0x8704_BF02, // s_and_b32 s4, s2, 63
+        0x7E04_2204, // v_cvt_f32_ubyte0 v2, s4
+        0x0E04_04FF, 0x40B2_D2D8, // v_mul_legacy_f32 v2, 5.588238, v2
+        0x0610_1102, // v_add_f32 v8, v2, v8
+        0x0612_1302, // v_add_f32 v9, v2, v9
+        0x0E06_10FF, 0x3D89_7143, // v_mul_legacy_f32 v3, 0.06711056, v8
+        0x5606_12FF, 0x3BBF_4590, // v_fmac_f32 v3, 0.00583715, v9
+        0x7E06_4103, // v_fract_f32 v3, v3
+        0x0E06_06FF, 0x4253_EE82, // v_mul_legacy_f32 v3, 52.9829189, v3
+        0x7E06_4103, // v_fract_f32 v3, v3
+        0xD503_8104, 0x0801_E30A, // v_add_f32 v4, |v10|, -0.5 mul:2 clamp
+        0xD401_0006, 0x0002_0903, // v_cmp_lt_f32 s6, v3, v4
+        0xD401_006A, 0x0000_0703, // v_cmp_lt_f32 vcc_lo, v3, s3
+        0x8806_066A, // s_or_b32 s6, vcc_lo, s6
+        0xD501_0006, 0x0019_0280, // v_cndmask_b32 v6, 0, 1, s6
+        0xDC70_8000, 0x0000_0301, // global_store_dword v1, v3, s[0:1]
+        0xDC70_8080, 0x0000_0401, // global_store_dword v1, v4, s[0:1] offset:128
+        0xDC70_8100, 0x0000_0601, // global_store_dword v1, v6, s[0:1] offset:256
+        0xBF81_0000, // s_endpgm
+    ];
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let cs = translate_wave(NOISE, 4, 0, 32, false, shaders::options());
+    let [lo, hi] = halves(VA_A);
+    let threshold = 0.3f32;
+    let fract = |x: f32| x - x.floor();
+    let mut seen = Vec::new();
+    for word in [0x1234_5605u32, 63, 64, 0x8000_0021] {
+        dispatch(&mut t, &cs, &[lo, hi, word, threshold.to_bits()], false);
+        let (noise, edge, pick) = (f.get(0x2_0000, 32), f.get(0x2_0080, 32), f.get(0x2_0100, 32));
+        let k = (word & 63) as f32 * 5.588_238;
+        for lane in 0..32 {
+            let l = lane as f32;
+            let (x, y) = ((l * 7.0 + 0.5) + k, (l * 3.0 + 0.5) + k);
+            let n = fract(52.982_918 * fract(0.005_837_15f32.mul_add(y, 0.067_110_56 * x)));
+            let e = (2.0 * ((l / 32.0).abs() - 0.5)).clamp(0.0, 1.0);
+            let got = f32::from_bits(noise[lane]);
+            // Wrapped distance: a value next to 1 and one next to 0 are next to each other.
+            let d = (got - n).abs();
+            assert!(d.min(1.0 - d) < 1e-3, "word {word:#x} lane {lane}: noise {got}, console {n}");
+            assert_eq!(f32::from_bits(edge[lane]), e, "word {word:#x} lane {lane}: abs, mul:2, clamp");
+            if (n - e).abs() > 1e-3 && (n - threshold).abs() > 1e-3 {
+                assert_eq!(pick[lane], u32::from(n < e || n < threshold), "word {word:#x} lane {lane}: the pick");
+            }
+        }
+        seen.push(noise);
+    }
+    // Words whose low 6 bits differ (5, 63, 33) give different patterns.
+    assert_ne!(seen[0], seen[1]);
+    assert_ne!(seen[1], seen[3]);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
