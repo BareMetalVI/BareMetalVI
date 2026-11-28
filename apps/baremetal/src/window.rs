@@ -408,15 +408,16 @@ struct TitleStats {
 impl TitleStats {
     fn update(&mut self) -> Option<String> {
         let now = std::time::Instant::now();
+        let secs = self.since.map(|(then, _)| now.duration_since(then).as_secs_f64());
+        if secs.is_some_and(|s| s < 0.5) {
+            // Not before: reading the stats resets the worst frame time.
+            return None;
+        }
         let (frames, worst_ms) = baremetal_gpu::native::frame_stats();
-        let Some((then, before)) = self.since else {
+        let (Some(secs), Some((_, before))) = (secs, self.since) else {
             self.since = Some((now, frames));
             return None;
         };
-        let secs = now.duration_since(then).as_secs_f64();
-        if secs < 0.5 {
-            return None;
-        }
         self.since = Some((now, frames));
         Some(title_text(frames - before, secs, worst_ms))
     }
