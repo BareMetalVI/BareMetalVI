@@ -1669,7 +1669,7 @@ impl GraphicsBackend for Metal {
         let key = render_key(d);
         let made = crate::metal::within(&self.compiling_render, key, wait, || {
             let (compiler, owned) = (self.compiler()?, OwnedDesc::of(d));
-            Ok(move || compiler.render(&owned.desc()))
+            Ok(move || crate::stats::built(compiler.render(&owned.desc())))
         })?;
         made.map(|made| made.and_then(|(pso, mesh)| self.finish_render(d, pso, mesh))).transpose()
     }
@@ -1943,6 +1943,7 @@ impl GraphicsBackend for Metal {
                 }
             }
             if let Some(e) = done.error() {
+                crate::stats::command_buffer_failed(e.code() as isize);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < if trace { 200 } else { 20 } {
                     if trace {
                         trace_failure(done, &e);
@@ -2140,6 +2141,9 @@ impl Metal {
             }
             trace_done(serial, done);
             let error = done.error();
+            if let Some(e) = &error {
+                crate::stats::command_buffer_failed(e.code() as isize);
+            }
             landed(serial, queue_id, dropped || error.is_some());
             // A piece is traced as a whole command buffer is: slow ones, and what a failed one held
             // (a time-out carries no encoder states, so the label alone does not name the pass).

@@ -101,6 +101,8 @@ pub struct WindowStats {
     pub translated: usize,
     /// Those refused by the translation. Refusals made later, at pipeline creation, are not here.
     pub refused: usize,
+    /// GPU memory, background pipeline builds and failed command buffers.
+    pub metal: victory_metal::stats::Snapshot,
 }
 
 /// The current counts. Takes no lock, so the window thread can ask while the GPU host is stalled.
@@ -112,6 +114,7 @@ pub fn window_stats() -> WindowStats {
         translated: pipeline::TRANSLATED.load(Relaxed),
         shaders: pipeline::SEEN.load(Relaxed),
         refused: pipeline::REFUSED.load(Relaxed),
+        metal: victory_metal::stats::snapshot(),
     }
 }
 

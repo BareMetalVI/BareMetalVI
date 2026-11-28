@@ -458,6 +458,7 @@ impl Metal {
     /// shader pipeline creation returns the load error instead of panicking.
     pub fn new() -> Result<Metal, String> {
         let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
+        crate::stats::set_device(&dev);
         let pass_timing = crate::pass_timing::PassTiming::new(&dev);
         let asked = std::env::var("VICTORY_METAL_RESIDENCY_SETS").ok();
         let memory = physical_memory();
@@ -650,8 +651,11 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
         None => {
             let job = start()?;
             let (tx, rx) = std::sync::mpsc::channel();
+            let counted = crate::stats::Compile::queued();
             compile_later(Box::new(move || {
-                let _ = tx.send(crate::archive::Sendable(job()));
+                let made = job();
+                drop(counted);
+                let _ = tx.send(crate::archive::Sendable(made));
             }));
             (rx, wait)
         }
@@ -903,7 +907,7 @@ impl ComputeBackend for Metal {
     ) -> Result<Option<Pipeline>, String> {
         let made = within(&self.compiling, compile_key(dxil, layout), wait, || {
             let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
-            Ok(move || compiler.compute(&dxil, layout.as_ref()))
+            Ok(move || crate::stats::built(compiler.compute(&dxil, layout.as_ref())))
         })?;
         made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?))).transpose()
     }

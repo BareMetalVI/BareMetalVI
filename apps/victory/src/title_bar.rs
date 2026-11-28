@@ -1,5 +1,6 @@
 //! The live numbers in the window's title bar: frames per second, frames presented, RAM (the
-//! game process's footprint and the whole Mac's use) and how far shader translation has got.
+//! game process's footprint and the whole Mac's use), GPU memory, how far shader translation
+//! has got, pipelines being built and GPU errors.
 
 use std::time::{Duration, Instant};
 
@@ -34,7 +35,8 @@ impl Meter {
     }
 }
 
-/// The title; a RAM figure that could not be read is shown as "?".
+/// The title; a RAM figure that could not be read is shown as "?". It is kept short: the
+/// system cuts off what does not fit the window.
 fn text(fps: f64, s: WindowStats, game: Option<u64>, used: Option<u64>, total: Option<u64>) -> String {
     let gb = |b: Option<u64>| b.map_or_else(|| "?".into(), |b| format!("{:.1}", b as f64 / GIB));
     let shaders = if s.shaders == 0 {
@@ -43,12 +45,23 @@ fn text(fps: f64, s: WindowStats, game: Option<u64>, used: Option<u64>, total: O
         let state = if s.translated >= s.shaders { "loaded" } else { "loading" };
         format!("{state} {}/{} ({} refused)", s.translated.min(s.shaders), s.shaders, s.refused)
     };
+    let m = s.metal;
+    // "OVER": more than Metal recommends keeping resident.
+    let gpu = m.memory.map_or_else(
+        || "?".into(),
+        |(now, limit)| format!("{}/{} GB{}", gb(Some(now)), gb(Some(limit)), if now > limit { " OVER" } else { "" }),
+    );
+    let oom = if m.gpu_out_of_memory > 0 { format!(" (OOM {})", m.gpu_out_of_memory) } else { String::new() };
     format!(
-        "VIctory  |  {fps:.1} FPS  |  Frame {}  |  RAM: game {} GB, Mac {}/{} GB  |  Shaders: {shaders}",
+        "VIctory | {fps:.1} FPS | Frame {} | RAM {} GB (Mac {}/{}) | GPU {gpu} | Shaders {shaders} | \
+         Compiling {} ({} failed) | GPU errors {}{oom}",
         s.frames,
         gb(game),
         gb(used),
         gb(total),
+        m.compiling,
+        m.compile_failed,
+        m.gpu_errors,
     )
 }
 
@@ -110,16 +123,31 @@ mod tests {
 
     #[test]
     fn the_title_says_whether_the_shaders_are_loaded() {
-        let mut s = WindowStats { frames: 1234, shaders: 200, translated: 50, refused: 3 };
+        let mut s = WindowStats { frames: 1234, shaders: 200, translated: 50, refused: 3, ..Default::default() };
         let gib = |n: u64| Some(n << 30);
+        s.metal.memory = Some((11 << 30, 17 << 30));
+        s.metal.compiling = 7;
         assert_eq!(
             text(29.94, s, gib(6), gib(18), gib(24)),
-            "VIctory  |  29.9 FPS  |  Frame 1234  |  RAM: game 6.0 GB, Mac 18.0/24.0 GB  |  \
-             Shaders: loading 50/200 (3 refused)"
+            "VIctory | 29.9 FPS | Frame 1234 | RAM 6.0 GB (Mac 18.0/24.0) | GPU 11.0/17.0 GB | \
+             Shaders loading 50/200 (3 refused) | Compiling 7 (0 failed) | GPU errors 0"
         );
         s.translated = 200;
-        assert!(text(0.0, s, None, None, None).ends_with("Shaders: loaded 200/200 (3 refused)"));
-        assert!(text(0.0, WindowStats::default(), None, None, None).ends_with("Shaders: waiting"));
+        assert!(text(0.0, s, None, None, None).contains("Shaders loaded 200/200 (3 refused)"));
+        let none = text(0.0, WindowStats::default(), None, None, None);
+        assert!(none.contains("GPU ? | Shaders waiting"), "{none}");
+    }
+
+    #[test]
+    fn the_title_flags_gpu_memory_over_the_limit_and_out_of_memory_errors() {
+        let mut s = WindowStats::default();
+        s.metal.memory = Some((19 << 30, 17 << 30));
+        s.metal.compile_failed = 2;
+        s.metal.gpu_errors = 31;
+        s.metal.gpu_out_of_memory = 20;
+        let title = text(0.3, s, None, None, None);
+        assert!(title.contains("GPU 19.0/17.0 GB OVER"), "{title}");
+        assert!(title.ends_with("Compiling 0 (2 failed) | GPU errors 31 (OOM 20)"), "{title}");
     }
 
     #[test]
