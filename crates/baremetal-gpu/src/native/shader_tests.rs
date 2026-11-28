@@ -99,6 +99,32 @@ fn a_compute_pipeline_put_off_is_made_by_a_later_use() {
     assert_eq!((t.shaders.put_off, t.shaders.pipelines, t.shaders.refusals()), (asks, 1, 0));
 }
 
+/// Compute pipelines made before the title runs (`prepare_compute_round`) are the ones its first
+/// dispatch finds: nothing compiled or put off then. Making them counts nothing as the title's own
+/// work, and a shader the host refuses is left for the title's use to refuse.
+#[test]
+fn compute_pipelines_made_before_the_title_serve_its_first_dispatch() {
+    let Some(mut t) = title() else { return };
+    let cs = ("compute a".to_owned(), host_shader(HwStage::Cs, read("tests/affine.dxil")));
+    let mut paged = ("compute b".to_owned(), host_shader(HwStage::Cs, read("tests/affine.dxil")));
+    paged.1.memory_writes = true;
+    let (mut left, mut rounds, mut made) = (vec![&cs, &paged], 0, 0);
+    while !left.is_empty() {
+        let (still, m, failed) = t.prepare_compute_round(left);
+        (left, made) = (still, made + m);
+        assert_eq!(failed, 0);
+        rounds += 1;
+        assert!(rounds < 3000, "never made");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(made, 1, "the refused shader is skipped");
+    assert_eq!((t.shaders.pipelines, t.shaders.put_off, t.shaders.refusals()), (0, 0, 0));
+    t.compile_wait = std::time::Duration::ZERO;
+    assert!(matches!(t.compute_pipe(&cs.1, "compute a"), Pipe::Compute(_)), "made at once, with no wait");
+    assert_eq!((t.shaders.cached, t.shaders.put_off), (1, 0));
+    assert!(t.prepare_compute_round(vec![&cs]).0.is_empty(), "made once");
+}
+
 /// What the host cannot give a shader is refused, counted by reason, and logged once; nothing
 /// fails.
 #[test]

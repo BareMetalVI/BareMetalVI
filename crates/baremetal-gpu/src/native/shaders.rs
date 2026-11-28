@@ -349,6 +349,40 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
+    /// One round of making the compute pipelines of `shaders` (name, translation) before the title
+    /// runs (`glue::prepare_compute`), into the library [`Self::compute_pipe`] looks in. The first
+    /// round starts every compile on the `pipeline-compile` threads; later rounds pick up those
+    /// done. Returns the ones still compiling, and how many were made and how many failed. Quiet:
+    /// what the title never uses is not counted or logged as its own work, and a shader the host
+    /// refuses is left for the title's use to refuse (and count) as before.
+    pub fn prepare_compute_round<'a>(&mut self, shaders: Vec<&'a (String, HostShader)>) -> (Vec<&'a (String, HostShader)>, usize, usize) {
+        let (mut made, mut failed) = (0, 0);
+        let left = shaders
+            .into_iter()
+            .filter(|(name, shader)| {
+                let key = *blake3::hash(&shader.dxil).as_bytes();
+                let Some(threads) = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none() && !self.libraries.compute.contains_key(&key)) else {
+                    return false;
+                };
+                let binding = Binding { name: name.as_str().into(), ..Binding::of(shader) };
+                match self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), std::time::Duration::ZERO) {
+                    Ok(None) => true,
+                    Ok(Some(pso)) => {
+                        made += 1;
+                        self.host.backend.name_pipeline(&pso, name);
+                        self.libraries.compute.insert(key, Pipe::Compute(Rc::new(ComputePso { pso, threads, binding: Some(binding) })));
+                        false
+                    }
+                    Err(_) => {
+                        failed += 1;
+                        false
+                    }
+                }
+            })
+            .collect();
+        (left, made, failed)
+    }
+
     /// The render pipeline of a translated vertex/mesh producer, pixel shader and graphics state.
     /// A mesh producer (`HwStage::Ms`: a described mesh stage of a stream pipeline, or a guessed
     /// vertex program that exports primitives) makes a mesh pipeline, also [`Pipe::Render`].
