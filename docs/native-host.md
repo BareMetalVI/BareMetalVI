@@ -235,21 +235,7 @@ Limits: `RtlUnwindEx` unwinds from the exception being dispatched on the thread 
 
 **`DebugBreak`** is `RaiseException(EXCEPTION_BREAKPOINT, 0, 0, NULL)` for its caller (`_baremetal_DebugBreak`, a tail call into `_baremetal_RaiseException`), so a vectored handler or `__except` takes it and, with none, it is unhandled as on Windows; it is not a no-op. Guess: Windows runs an `int3` inside `DbgBreakPoint`, so its record names that address and has one parameter (0); here the address is the caller's return address, the record has none, and a handler that continues resumes after the call.
 
-**`MiniDumpWriteDump`** (`dbghelp.dll`; `host.rs`, `minidump.rs`) writes a small minidump to the caller's file and returns TRUE. It does not write the full dump Windows does: no thread list, module list or memory. The dump has:
-
-- the header (`dump_type` as its flags);
-- a system-information stream (AMD64, Windows 10.0 build 26100, the host's CPU count);
-- the exception stream, with the faulting thread's `CONTEXT`, when `MINIDUMP_EXCEPTION_INFORMATION` is given;
-- the caller's `MINIDUMP_USER_STREAM_INFORMATION` streams as given (Breakpad passes its own there).
-
-Everything the caller points at is read fault-free (`safe_read`). Unreadable exception information leaves the stream out, and an unreadable context leaves the context out. At most 256 caller streams of at most 64 MiB each are copied; those limits are ours. `process`, `pid` and `callback` are not used: the dump is always of this process.
-
-Why (#10): after the title's watchdog stops it (`image+0x23cf683`), its Breakpad reporter faults again at `image+0x55e56f8`, in the report path. Those runs logged `GetProcAddress: not implemented dll="dbghelp.dll" symbol=MiniDumpWriteDump`. Later builds resolved it to a stub that failed with `ERROR_NOT_SUPPORTED`. Not verified: whether a dump that succeeds lets the reporter finish without the second fault. That needs a windowed crash run on this build.
-
-Guesses: the console's system reports itself as Windows 10.0, and the build is the GDK's (26100). Tests:
-
-- `minidump::tests` (header, system information, exception stream and context, unreadable pointers, the caller's streams)
-- `kernel::tests::native_module_paths_main_exports_dbghelp_and_callers`, step 3, which writes a dump through the bridge into a real file
+**`MiniDumpWriteDump`** writes a small minidump for the title's crash reporter: see [native-host-2.md](native-host-2.md#minidumpwritedump-dbghelpdll) (#10).
 
 **`FormatMessageW`** (`host_posix/system.rs`) does the part Microsoft Learn documents that a library uses: `FROM_SYSTEM` (an `HRESULT` of a Win32 error too), `FROM_STRING` with `%1`..`%99` inserts (`!s!`, `!ls!`, `!ws!`, `!d!`, `!i!`, `!u!`, `!x!`, `!X!`) and the escapes `%0`, `%n`, `%t`, `%%`, `%.`, `%!`, `% `, `IGNORE_INSERTS`, `ARGUMENT_ARRAY` or a `va_list`, `ALLOCATE_BUFFER` (leaked, as `FormatMessageA`'s: `LocalFree` keeps nothing to free) and `MAX_WIDTH_MASK`, which drops the system text's closing line break. Other sources (`FROM_HMODULE`), flags, `printf` forms or a null string argument fail with `ERROR_INVALID_PARAMETER`. System texts are Windows' English ones for a few common errors. Guesses: an id with no text gives `Error 0x%08X` where Windows fails with `ERROR_MR_MID_NOT_FOUND`, since a title logging it is better served by the number; a width other than 0 or `0xFF` does not wrap lines. `_ldsign` is `_dsign` (`long double` is `double` on this ABI): nonzero (`0x8000`) when the sign bit is set, as Microsoft Learn's floating-point primitives promise.
 
