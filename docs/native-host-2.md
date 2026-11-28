@@ -495,4 +495,6 @@ The timeouts are at 120 s. Two shaders (`216c04a7`, `eac03f28`) are a timeout in
 * The title stops presenting within about 20 frames of the first world frame in every run. That includes the run whose presses ended before the world loaded, so the presses are not the cause.
 * A pass trace from the first world present (`VICTORY_TRACE_PASSES=<dir>,0,24`) recorded 26 submissions, all draws and clears, before presents stopped.
 
+A fourth run with the `ds_append` change (Enter every 3 s up to 300 s, 360 s) bound the same 5 programs, refused `785aac59` for the lane-mask join (#12) rather than this message, refused nothing with this message, and had no GPU errors. `3eb987c4` is not used in that stretch of the game.
+
 Not established: whether those programs run on any later dispatch, and whether the light targets become non-zero. That waits for a world that keeps presenting.
