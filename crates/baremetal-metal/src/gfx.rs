@@ -1382,6 +1382,10 @@ fn emit_scoped_ranges(
     distinct
 }
 
+/// Typed buffer views that fell back to a raw entry for an unaligned offset (their typed loads
+/// read 0): `typed_unaligned` on the `native typed buffer views` line.
+pub static TYPED_UNALIGNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl ResourceBackend for Metal {
     type Texture = Texture;
     type Sampler = Sampler;
@@ -1510,6 +1514,7 @@ impl ResourceBackend for Metal {
             return false;
         }
         if !offset.is_multiple_of(align) {
+            TYPED_UNALIGNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             static WARNED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {

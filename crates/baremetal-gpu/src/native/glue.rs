@@ -1926,7 +1926,8 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let (typed_views, typed_views_live) =
         with_title(|t| (t.host.typed_views(), t.host.live_typed_views())).unwrap_or_default();
     if typed_views > 0 {
-        tracing::info!(frame, typed_views, typed_views_live, "native typed buffer views");
+        let typed_unaligned = baremetal_metal::gfx::TYPED_UNALIGNED.load(std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(frame, typed_views, typed_views_live, typed_unaligned, "native typed buffer views");
     }
     super::descriptor_trace::log(frame);
     // What copying GPU-written textures back costs (all of it under the title lock).

@@ -1492,7 +1492,10 @@ only for pending bits inside the draw or dispatch's bound `Root::Table` ranges (
 `ResourceDescriptorHeap` directly), leaving unbound structured buffers unmaterialized. If a view's pool offset is not a multiple of
 `minimumTextureBufferAlignmentForPixelFormat` (16 bytes on Apple Silicon), `write_typed_buffer`
 warns once and falls back to `write_buffer` so raw accesses in word 0 still work without tripping
-Metal validation. If `Binding`'s DXIL scan ever missed a `TypedBuffer` operation (or a view fell
+Metal validation. Each fallback counts in `typed_unaligned` on the `native typed buffer views` line
+(about 300 a frame in the lit interior, 29/11). Metal's view needs the aligned offset, and the converted
+shaders ignore the texture-view offset in the entry's metadata (bits 32-39) for typed loads, so
+starting the view lower with that offset reads the wrong elements (tried, 29/11). If `Binding`'s DXIL scan ever missed a `TypedBuffer` operation (or a view fell
 back to `write_buffer`), `write_buffer` leaves word 1 (`textureViewID`) at `0` (also zeroing it and
 dropping the `MTLTexture` whenever an entry is re-mirrored), so `texture_buffer` loads and
 `get_width()` read `0` and `texture_buffer` stores are no-ops without faulting (`wrong_typed_buffer_scan_reads_zero_without_crashing`).
