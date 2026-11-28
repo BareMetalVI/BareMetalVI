@@ -527,6 +527,19 @@ The fingerprint is a hash (std's `DefaultHasher`) of the DXIL and of the `Debug`
 
 Not swept: the host's other translations of a container (`thread_counts` dispatches, rectangle lists, vertex shaders widened with `extra_params`), and everything after translation (the Metal Shader Converter and pipeline creation; `baremetal-metal --corpus` in docs/metal-backend.md covers those for a shader cache).
 
+#### `BAREMETAL_CONSOLE_COMPUTE=1`: console compute pipelines with stream graphics (#54, #1)
+
+`BAREMETAL_CONSOLE_PIPELINES=0` (the lit-world switches) also makes device method 0x218, a
+compute pipeline from a console description, answer `E_NOTIMPL`. The title then takes a lighting
+path without screen-probe tracing: `2dc364df` and `34fb51b8` run, and the six screen-probe tracers
+(`418d9eee`, `57360fb0`, `67f67eda`, `4ed2a910`, `52a7a2d2`, `2b93182d`) and the tiled lighting
+(one indirect dispatch naming 108 programs) are never bound (Olima34, issue #1, 28 November).
+`BAREMETAL_CONSOLE_COMPUTE=1` answers 0x218 anyway (`pipeline::console_compute`), while graphics
+pipelines stay on stream pipelines (0x2b0). A compute description carries all its pieces, so
+nothing is guessed. Off by default: in that mode about 100 of the tiled-lighting programs are
+still refused (the translator's spilled-descriptor joins), and the first world frames are slow on
+a cold cache.
+
 ## Cube, cube-array, 3D and 1D texture views, UAV mip words and heap samplers (#16)
 
 * **View dimensions (`ViewDim`).** `native::descriptors::decode` routes `TEXTURE_1D`..`TEXTURE_CUBE_ARRAY` (`2..=10` for SRVs, `2..=8` for UAVs) through `texture_view` with explicit `ViewDim` (`D2`, `D2Array`, `D3`, `Cube`, `CubeArray`), mip ranges (`MostDetailedMip`, `MipLevels` / `MipSlice`), and slice/face ranges (`(0, 6)` for `TEXTURE_CUBE`, `(First2DArrayFace, 6 * NumCubes)` for `TEXTURE_CUBE_ARRAY`). Metal Shader Converter lowers DXIL `Texture1D` / `Texture1DArray` to height-1 `texture2d` / `texture2d_array` so mipmapped 1D views and `SampleLevel` work; binding `MTLTextureType::Type1D` reads 0 through MSC's `texture2d` descriptor, so 1D views bind as `Type2D` / `Type2DArray` over height-1 backing textures. `Metal::create_texture_view` reinterprets 2D/array backing textures to `TypeCube`, `TypeCubeArray`, `Type2D` or `Type2DArray` (and `Type3D` mip ranges) while checking square dimensions and slice counts before `newTextureView`. Views with `Format = 0` (`DXGI_FORMAT_UNKNOWN`) inherit the resource's format without losing their dimension, mip range, slice range or swizzle.
