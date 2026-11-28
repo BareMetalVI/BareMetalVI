@@ -1332,7 +1332,7 @@ fn a_shader_that_marks_pages_is_refused() {
     let Some(mut t) = title() else { return };
     let mut cs = shader(COMPUTED, 4);
     cs.memory_writes = true;
-    assert!(matches!(t.compute_pipe(&cs, "marking"), Pipe::Refused));
+    assert!(matches!(t.compute_pipe(&cs, "marking"), Pipe::Refused(_)));
     assert!(t.shaders.refused.iter().any(|(why, _)| why.contains("marks the pages")));
 }
 
@@ -1823,5 +1823,76 @@ fn a_compute_buffer_descriptor_around_a_computed_address_loads_title_memory() {
         assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
         let want: Vec<u32> = (0..32).map(|i| if 4 * i < bytes { src[i as usize] } else { 0 }).collect();
         assert_eq!(f.get(0x6_0000, 32), want, "{bytes} bytes");
+    }
+}
+
+/// A compute shader's computed buffer descriptor in structured bounds mode 0 (`0x01014fac`):
+/// - With `stride = 0`, every lane's byte offset is checked against `0`, so every lane reads `0`
+///   even when `num_records` is non-zero.
+/// - With `stride = 8` and `num_records = 20`, `idxen` at `offset:4` reads dword 1 of each 8-byte
+///   record in lanes `0..20` and `0` in lanes `20..32`.
+/// - With `stride = 4` and `offset:4`, `offset >= stride` under mode 0 so every lane reads `0`.
+#[test]
+fn a_compute_buffer_descriptor_honours_stride_and_mode_zero_bounds_on_the_gpu() {
+    let program = |stride: u32, records: u32, indexed: bool| -> Vec<u32> {
+        let (load0, load1) = if indexed {
+            // buffer_load_dword v2, v0, s[4:7], 0 idxen offset:4
+            (0xE030_2004u32, 0x8001_0200u32)
+        } else {
+            // buffer_load_dword v2, v1, s[4:7], 0 offen
+            (0xE030_1000, 0x8001_0201)
+        };
+        vec![
+            0x8004_9000, // s_add_u32 s4, s0, 16
+            0x8205_8001, // s_addc_u32 s5, s1, 0
+            0x8705_FF05,
+            0x0000_FFFF, // s_and_b32 s5, s5, 0xffff
+            0x8805_FF05,
+            stride << 16, // s_or_b32 s5, s5, (stride << 16)
+            0xBE86_03FF,
+            records, // s_mov_b32 s6, <records>
+            0xBE87_03FF,
+            0x0101_4FAC, // s_mov_b32 s7, 0x01014fac (bounds mode 0: structured)
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            load0,
+            load1,
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xDC70_8000,
+            0x0002_0201, // global_store_dword v1, v2, s[2:3]
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    let mut constants = [0u8; 32];
+    constants[0] = 0x41;
+    constants[4..6].copy_from_slice(&[2, 0]);
+    constants[16] = 1;
+    constants[20..23].copy_from_slice(&[4, 0, 0]);
+    constants[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let src: Vec<u32> = (0..64u32).map(|i| 0x6000_0000 | i * 11 + 5).collect();
+    f.put(0x2_1010, &src);
+    let [a, b] = halves(VA_A + 0x1000);
+    let [c, d] = halves(VA_A + 0x4_0000);
+
+    for (label, stride, records, indexed, want) in [
+        ("mode 0 stride 0", 0u32, 128u32, false, vec![0u32; 32]),
+        (
+            "mode 0 stride 8 offset 4",
+            8,
+            20,
+            true,
+            (0..32)
+                .map(|i| if i < 20 { src[2 * i + 1] } else { 0 })
+                .collect::<Vec<_>>(),
+        ),
+        ("mode 0 stride 4 offset 4", 4, 20, true, vec![0u32; 32]),
+    ] {
+        f.put(0x6_0000, &[CANARY; 32]);
+        let c0 = crate::pipeline::test_compute_container(&program(stride, records, indexed), &[constants], 4);
+        let cs = shaders::translate(&c0).expect(label);
+        dispatch(&mut t, &cs, &[a, b, c, d], false);
+        assert_eq!(t.shaders.refusals(), 0, "{label}: {:?}", t.shaders.refused);
+        assert_eq!(f.get(0x6_0000, 32), want, "{label}");
     }
 }

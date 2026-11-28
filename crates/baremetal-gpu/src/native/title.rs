@@ -146,6 +146,8 @@ pub struct Stats {
     /// GPU-written textures copied back into title memory, and their bytes.
     pub copied_back: u64,
     pub copied_back_bytes: u64,
+    /// Of those bytes, the ones in memory the title asked to be CPU-cached (`cpu_kind`).
+    pub copied_back_cached_bytes: u64,
     /// Written textures read back and compared, copied or not: most find nothing new.
     pub copy_back_checks: u64,
     /// The time copying back took, all of it under the title lock.
@@ -170,8 +172,30 @@ pub enum Pipe<B: GraphicsBackend> {
     /// A guessed graphics slot without a vertex producer.
     #[cfg(target_os = "macos")]
     Skipped,
-    /// The host refused it (the reason is logged and counted once); work using it is dropped.
-    Refused,
+    /// No pipeline, for the reason given (a [`why`] constant); work using it is dropped. The
+    /// details (which shader, what the translator said) are logged once where it was refused.
+    Refused(&'static str),
+}
+
+/// Why a title pipeline has no host pipeline: the reasons of [`Pipe::Refused`], each logged once
+/// as the reason its work is dropped. A reason starting "put off" is not a refusal: a later draw
+/// makes the pipeline.
+pub mod why {
+    pub const PUT_OFF_TRANSLATION: &str = "put off until its shaders are translated (the frame's pipeline budget is spent)";
+    pub const PUT_OFF_COMPILE: &str = "put off until Metal has compiled its pipeline";
+    pub const NO_SHADERS: &str = "the title pipeline has no shaders the host registered";
+    pub const TRANSLATION: &str = "the translator refused a shader (logged as \"translation: ...\")";
+    pub const UNSUPPORTED: &str = "a translated shader needs what the host does not support (logged with the pipeline)";
+    pub const CONVERSION: &str = "Metal Shader Converter or Metal refused the pipeline (logged as \"conversion: ...\")";
+    pub const STATE: &str = "a pipeline state or vertex layout the host cannot make (logged with the pipeline)";
+    pub const NO_THREADS: &str = "a compute shader without a thread group size";
+    pub const NO_COMPUTE: &str = "a compute pipeline without a compute shader";
+    pub const NO_VERTEX: &str = "a graphics pipeline without a vertex shader";
+
+    /// Whether `why` is a put-off pipeline (made later), not a refused one.
+    pub fn is_put_off(why: &str) -> bool {
+        why.starts_with("put off")
+    }
 }
 
 impl<B: GraphicsBackend> Clone for Pipe<B> {
@@ -183,7 +207,7 @@ impl<B: GraphicsBackend> Clone for Pipe<B> {
             Pipe::Guess(g) => Pipe::Guess(g.clone()),
             #[cfg(target_os = "macos")]
             Pipe::Skipped => Pipe::Skipped,
-            Pipe::Refused => Pipe::Refused,
+            Pipe::Refused(w) => Pipe::Refused(w),
         }
     }
 }
@@ -215,7 +239,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Host pipelines by title pipeline object, made at first use.
     pub pipelines: HashMap<usize, Pipe<B>>,
     /// Rectangle-output variants, separate from ordinary and guessed-strip pipelines.
-    pub rect_pipes: HashMap<(usize, TargetFormats), Pipe<B>>,
+    pub rect_pipes: HashMap<(usize, TargetFormats, bool), Pipe<B>>,
     /// Host pipelines of the console's pipelines (whose state names no target formats) by title
     /// pipeline object and the targets of the draw ([`super::console_state`]).
     pub console_pipes: HashMap<(usize, TargetFormats), Pipe<B>>,
@@ -321,7 +345,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn new(backend: B, memory: Arc<PoolTable>) -> Self {
         let host = NativeHost::with_memory(backend, memory);
-        host.collect_written(std::env::var("BAREMETAL_TEXTURE_BACK").as_deref() == Ok("1"));
+        let mut back = super::textures::Back::default();
+        back.set_mode(&host, super::textures::BackMode::from_env());
         Title {
             host,
             pipelines: HashMap::new(),
@@ -334,7 +359,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             libraries: Default::default(),
             textures: Default::default(),
             budget: Default::default(),
-            back: Default::default(),
+            back,
             unloaded: std::collections::HashSet::new(),
             barrier_owned: std::collections::HashSet::new(),
             barrier_mapped: std::collections::HashSet::new(),
@@ -522,6 +547,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             actions,
             stats,
             back,
+            textures,
             ..
         } = self;
         let memory = host.memory();
@@ -539,11 +565,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
             let ours = back.next(host, queue);
             let signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
-            if let Err(e) = host.execute(&q, &refs, &[], &signals) {
-                stats.refused += 1;
-                tracing::warn!(error = %e, "a piece of title work was refused");
+            match host.execute(&q, &refs, &[], &signals) {
+                Ok(()) => back.submitted(host, textures, ours),
+                Err(e) => {
+                    host.take_written();
+                    stats.refused += 1;
+                    tracing::warn!(error = %e, "a piece of title work was refused");
+                }
             }
-            back.submitted(host, ours);
         };
         let mut signal = |n: usize, _: u64| {
             match actions.get(&n) {
