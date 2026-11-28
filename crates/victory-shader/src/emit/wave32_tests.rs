@@ -274,10 +274,11 @@ fn lds_a_wave_shares_in_divergent_code_takes_console_flow() {
 }
 
 #[test]
-fn a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves() {
-    // A group of one console wave with a named lane read runs console flow (`console::preferred`):
-    // the first lane read is the console wave's (its EXEC as data, then the lane: 4 barriers), and
-    // every thread follows the wave's branch, so the `v_readlane` behind it exchanges too (2).
+fn a_branch_on_a_first_lane_read_stays_one_wave_wide_through_console_flow() {
+    // Per lane, `v_readfirstlane` would need an exchange to be the console wave's first lane (#5;
+    // each host wave read its own, 0 and 32 here), and the branch could go each way per host wave:
+    // the console flow (lower/console.rs) runs both halves down both ways under EXEC, and the lane
+    // read at 40 exchanges through group-shared memory.
     const FIRST: [u32; 3] = [
         0x7E04_0500, // v_readfirstlane_b32 s2, v0
         0xBF06_8002, // s_cmp_eq_u32 s2, 0
@@ -291,9 +292,11 @@ fn a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves() {
         S_ENDPGM,
     ]);
     let l = host32(&readlane, 64);
-    assert_eq!((l.barriers, l.exchanges), (6, true));
-    // Two console waves, no console flow: `split_wave_tests` (victory-gpu) runs those on Metal.
-    // LDS written and read behind such a branch (over 6 words): console flow syncs it too.
+    assert!(l.console_flow && l.exchanges);
+    assert_eq!(l.wave_size, Some(32));
+    assert_eq!(l.barriers, 6);
+    // The same with LDS written and read behind the branch: the barriers go outside it, where
+    // both halves arrive.
     let mut lds = FIRST.to_vec();
     lds[2] = 0xBF84_0006; // s_cbranch_scc0 6
     lds.extend([
@@ -305,8 +308,9 @@ fn a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves() {
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         S_ENDPGM,
     ]);
-    let l = lowered(&lds, 64, true, true).expect("console flow");
-    assert_eq!((l.barriers, l.exchanges), (6, true));
+    let l = lowered(&lds, 64, true, true).unwrap();
+    assert!(l.console_flow && l.exchanges);
+    assert_eq!(l.barriers, 6);
 }
 
 #[test]
@@ -585,4 +589,3 @@ fn permlane16_and_permlanex16_lower_within_host32_half() {
     // Both stay within the 32-lane half, so no cross-half LDS exchange barriers are needed.
     assert_eq!(l.barriers, 0);
 }
-

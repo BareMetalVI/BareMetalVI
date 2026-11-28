@@ -658,7 +658,7 @@ fn a_fragment_buffer_reads_the_pool_and_checks_record_bounds_in_guessed_and_desc
 }
 
 /// A guessed vertex shader of the triangle over the whole target.
-const SCREEN_TRIANGLE: [u32; 13] = [
+pub(super) const SCREEN_TRIANGLE: [u32; 13] = [
     0x7D84_0081, // v_cmp_eq_u32 vcc, 1, v0
     0xD501_0001, 0x01A9_FEF3, 0x4040_0000, // v_cndmask_b32 v1, -1.0, 3.0, vcc
     0x7D84_0082, // v_cmp_eq_u32 vcc, 2, v0

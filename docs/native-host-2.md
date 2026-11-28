@@ -507,9 +507,8 @@ Notes:
 * **Not changed:** `split_scc` still counts an SCC made from a first lane read as split, which the
   per-half reads of mesh programs need. So in a group of several console waves, nothing behind a
   branch on one exchanges. For compute that is now conservative, not wrong.
-* **The old shader test** `wave32_tests::a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves`
-  failed on `dev` already (CI does not run `victory-shader`). Its one-wave programs now take
-  console flow, which exchanges, and it now expects that.
+* **One-wave groups** with a first lane read take console flow (`console::preferred`), which
+  already read it exactly: `wave32_tests::a_branch_on_a_first_lane_read_stays_one_wave_wide_through_console_flow`.
 * **Tested** (`split_wave_tests`, Metal, two console waves per group):
 
   | Test | `dev` | Now |
