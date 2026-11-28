@@ -2623,3 +2623,30 @@ fn a_mask_anded_with_exec_into_vcc_under_an_exec_skip_skips_only_waves_without_a
     assert_eq!(got[64..128], [99; 64], "wave 1: its lane 35 (thread 99)");
     assert_eq!(got[128..], [CANARY; 128], "waves 2 and 3 skip");
 }
+
+/// A dispatch of thread counts divides each dimension by the group the DXIL declares, which the
+/// paired form makes `[lanes / 2, 1, 1]`: a two-row console group is refused in that form, a
+/// one-row group of the same program is not.
+#[test]
+fn the_paired_form_refuses_thread_counts_over_a_group_of_several_rows() {
+    // Root constants (root type 0, user data 0) to the four user SGPRs, as the host builds them.
+    let mut constants = [0u8; 32];
+    constants[0] = 0x41;
+    constants[4..6].copy_from_slice(&[2, 0]);
+    constants[16] = 1;
+    constants[20..23].copy_from_slice(&[4, 0, 0]);
+    constants[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+    let words = lane_read_with_a_different_exec_per_wave();
+    // 437's own forms for several waves off, so the paired form is what takes the program.
+    let why = |threads: u32, thread_counts: bool| {
+        let bytes = crate::pipeline::test_compute_container_of(&words, &[constants], 4, threads, true);
+        let options = victory_shader::emit::Options { thread_counts, no_comm_waves: true, no_sync_loops: true, no_if_convert: true, ..several_waves() };
+        victory_shader::emit::translate_with(&bytes, options).err().map(|e| e.to_string())
+    };
+    let refused = |w: &Option<String>| w.as_deref().is_some_and(|w| w.contains("dispatch of thread counts"));
+    // `threads | 1 << 16`: 64 x 3 (192 threads, three console waves) and 128 x 1.
+    let rows = 64 | 2 << 16;
+    assert!(refused(&why(rows, true)), "{:?}", why(rows, true));
+    assert!(!refused(&why(rows, false)), "{:?}", why(rows, false));
+    assert_eq!(why(128, true), None, "one row translates in the paired form");
+}

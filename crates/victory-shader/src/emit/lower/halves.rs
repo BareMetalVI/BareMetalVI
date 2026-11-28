@@ -258,6 +258,11 @@ impl Lower<'_> {
     /// The console's ballot of `on` in DXIL block `at` (IR block `ir`): the
     /// low and high dwords.
     pub(super) fn wide_ballot(&mut self, at: usize, ir: usize, on: V) -> Result<(V, V), Why> {
+        if self.paired {
+            // A host ballot holds one of each thread's two console lanes: the paired form takes
+            // its masks through `paired_ballot`, with both.
+            return Err("a ballot the paired form does not take");
+        }
         let start = self.s.m.exchange_start(at);
         let (x, y) = self.host_ballot(at, on);
         if !self.halves {

@@ -1189,6 +1189,12 @@ impl<'a> Lower<'a> {
                 paired = x.st.paired && !one_wave && lanes.is_multiple_of(64);
                 if paired {
                     s.host_threads = Some([lanes / 2, 1, 1]);
+                    // A dispatch of thread counts divides each dimension by the host group the
+                    // DXIL declares: a 2-D or 3-D console group made [lanes / 2, 1, 1] would
+                    // launch the wrong threads, so that form is refused.
+                    if x.p.thread_counts && cs.threads[1..] != [1, 1] {
+                        refuse = Some(PAIRED_THREAD_COUNTS);
+                    }
                 }
                 // Whole-wave sections are reductions over the console's
                 // 64 lanes (`halves.rs`).
@@ -16411,6 +16417,10 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 }
+
+/// The paired form under a dispatch of thread counts whose console group is not one row.
+pub(crate) const PAIRED_THREAD_COUNTS: &str =
+    "a dispatch of thread counts over a several-wave group of more than one row in the paired form";
 
 /// The refusal of LDS a split console wave shares in divergent code.
 pub(crate) const SPLIT_LDS: &str = "LDS shared in a wave the host splits, in divergent code";
