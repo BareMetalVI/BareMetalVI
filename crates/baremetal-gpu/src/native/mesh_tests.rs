@@ -176,7 +176,7 @@ fn a_counted_indirect_mesh_dispatch_runs_only_the_records_below_the_count() {
     pool.write(count, &[1u32]);
     for (i, want) in [(0, [255, 128, 128, 255]), (1, [0; 4])] {
         let (color, mut list) = list_into(&t, &pso, binding.clone());
-        list.dispatch_mesh_indirect(pool.va(records + 12 * i as usize), Some((pool.va(count), i)))
+        list.dispatch_mesh_indirect(pool.va(records + 12 * i as usize), Some((pool.va(count), i)), [0; 3])
             .unwrap();
         super::run(&t.host, &[&list]);
         assert!(pixels(&t, &color).iter().all(|p| *p == want), "record {i}: {:?}", pixels(&t, &color));
@@ -204,12 +204,12 @@ fn batched_indirect_mesh_dispatches_draw_what_one_by_one_ones_do() {
             let before = list.cmds.len();
             let at = |i: u32| pool.va(records + 12 * i as usize);
             if batched {
-                list.indirect_records(at(0), 12, 2, counted.map(|_| pool.va(count)), |l, r, c| l.dispatch_mesh_indirect(r, c))
+                list.indirect_records(at(0), 12, 2, counted.map(|_| pool.va(count)), |l, r, c| l.dispatch_mesh_indirect(r, c, [0; 3]))
                     .unwrap();
                 assert_eq!(list.cmds.len() - before, 1, "one command");
             } else {
                 for i in 0..2 {
-                    list.dispatch_mesh_indirect(at(i), counted.map(|_| (pool.va(count), i))).unwrap();
+                    list.dispatch_mesh_indirect(at(i), counted.map(|_| (pool.va(count), i)), [0; 3]).unwrap();
                 }
             }
             super::run(&t.host, &[&list]);
@@ -238,7 +238,7 @@ fn an_indirect_mesh_dispatch_past_the_most_groups_draws_nothing() {
     for (record, want) in [([1u32, 1, 1], red), ([256, 256, 65], [0; 4]), ([1, 1_182_027_346, 1_314_076_063], [0; 4]), ([1, 1, 64], red)] {
         pool.write(0, &record);
         let (color, mut list) = list_into(&t, &pso, binding.clone());
-        list.dispatch_mesh_indirect(pool.va(0), None).unwrap();
+        list.dispatch_mesh_indirect(pool.va(0), None, [0; 3]).unwrap();
         super::run(&t.host, &[&list]);
         assert!(pixels(&t, &color).iter().all(|p| *p == want), "record {record:?}: {:?}", pixels(&t, &color));
     }

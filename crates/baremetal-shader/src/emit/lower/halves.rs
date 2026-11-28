@@ -398,7 +398,9 @@ impl Lower<'_> {
             l.mask_ok = was;
             x
         };
-        let (lo, hi) = (word(self, EXEC)?, word(self, EXEC + 1)?);
+        // (A 32-lane program's EXEC is one dword.)
+        let hi = if self.x.native.wave64 { word(self, EXEC + 1)? } else { self.s.m.i32(0) };
+        let lo = word(self, EXEC)?;
         let i32t = self.s.t.i32;
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
         let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
