@@ -3,7 +3,7 @@
 # Run: /bin/bash tools/macos/tests/msc-check.sh
 set -euo pipefail
 script="$(cd "$(dirname "$0")/.." && pwd)/test-native.sh"
-root=$(mktemp -d "${TMPDIR:-/tmp}/victory msc.XXXXXX")
+root=$(mktemp -d "${TMPDIR:-/tmp}/baremetal msc.XXXXXX")
 trap 'rm -rf "$root"' EXIT
 
 # Stand-ins for rustup and cargo: this test must not run a real build.
@@ -13,8 +13,8 @@ printf '#!/bin/sh\necho "cargo-stub $*"\n' > "$root/bin/cargo"
 chmod +x "$root/bin/rustup" "$root/bin/cargo"
 export PATH="$root/bin:$PATH"
 
-# The converter named by VICTORY_MSC_DYLIB but absent: fail fast, cargo not run.
-out=$(VICTORY_MSC_DYLIB="$root/nope.dylib" /bin/bash "$script" -p victory-gpu 2>&1) && rc=0 || rc=$?
+# The converter named by BAREMETAL_MSC_DYLIB but absent: fail fast, cargo not run.
+out=$(BAREMETAL_MSC_DYLIB="$root/nope.dylib" /bin/bash "$script" -p baremetal-gpu 2>&1) && rc=0 || rc=$?
 if [ "$rc" -eq 0 ]; then
   echo "FAIL: without the converter the run succeeded" >&2
   exit 1
@@ -30,16 +30,16 @@ esac
 
 # The converter present at the override path: cargo runs with the arguments.
 touch "$root/msc.dylib"
-out=$(VICTORY_MSC_DYLIB="$root/msc.dylib" /bin/bash "$script" -p victory-gpu --locked 2>&1) \
+out=$(BAREMETAL_MSC_DYLIB="$root/msc.dylib" /bin/bash "$script" -p baremetal-gpu --locked 2>&1) \
   || { echo "FAIL: with the converter the run failed: $out" >&2; exit 1; }
 case "$out" in
-  *"cargo-stub test -p victory-gpu --locked"*) ;;
+  *"cargo-stub test -p baremetal-gpu --locked"*) ;;
   *) echo "FAIL: cargo did not get the arguments: $out" >&2; exit 1 ;;
 esac
 
 # Unset: the installed default decides, as on a Mac with or without the installer.
 default=/usr/local/lib/libmetalirconverter.dylib
-out=$(env -u VICTORY_MSC_DYLIB /bin/bash "$script" -p victory-gpu 2>&1) && rc=0 || rc=$?
+out=$(env -u BAREMETAL_MSC_DYLIB /bin/bash "$script" -p baremetal-gpu 2>&1) && rc=0 || rc=$?
 if [ -f "$default" ]; then
   if [ "$rc" -ne 0 ]; then
     echo "FAIL: with $default present the run failed: $out" >&2

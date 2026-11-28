@@ -11,7 +11,7 @@ Updated 28 November 2026. The roadmap is the issue tracker: every open problem i
 - [#1](../../../issues/1) Prologue interior is black: the light-list compute shaders are refused
 - [#2](../../../issues/2) Cross-lane compute: a wave vote used as a branch is refused (needs if-conversion)
 - [#3](../../../issues/3) Interior walls missing: wall meshes are over Metal's 32 KiB mesh output limit
-- [#4](../../../issues/4) Depth twin textures: the lit world still needs VICTORY_DEPTH_TWINS=0
+- [#4](../../../issues/4) Depth twin textures: the lit world still needs BAREMETAL_DEPTH_TWINS=0
 - [#5](../../../issues/5) Translator accepts shapes it computes wrongly (split-wave first lane, guarded write, loop mask, 16-bit load)
 - [#6](../../../issues/6) Stores and loads through structured or typed buffer views are lost (stride table never bound)
 - [#7](../../../issues/7) GPU hangs and time-outs in the world; a stop can strand about 20 GB and reset the Mac
