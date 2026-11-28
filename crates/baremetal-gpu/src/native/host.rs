@@ -19,6 +19,16 @@ use baremetal_backend::backend::{
     Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
 };
 use baremetal_backend::resources::*;
+
+/// What a table entry names, for `BAREMETAL_TRACE_IC` ([`NativeHost::entry_view`]).
+#[derive(Clone, Debug)]
+pub enum EntryView {
+    /// A buffer view: its first element's title address, its bytes, the bytes of an element and
+    /// its typed format (none for raw and structured views).
+    Buffer { addr: u64, size: u32, element: u32, format: Option<Format> },
+    /// A texture view of this resource.
+    Image(usize),
+}
 use super::twin::{self, Twin};
 #[cfg(target_os = "macos")]
 use baremetal_metal::frame_time::{self, Metric, Timer};
@@ -3577,6 +3587,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let changed = changed_entries(note, reads.iter().chain(&writes));
         if !changed.is_empty() {
             eprintln!("PASSSUB exec={exec} li={li} ci={ci} changed={changed:?}");
+        }
+    }
+
+    /// `BAREMETAL_TRACE_IC` ([`super::ic_trace`]): what entry `entry` of the resource table at root
+    /// parameter `slot` names: a buffer view's title range, element size and typed format, or a
+    /// texture view's resource.
+    #[cfg(target_os = "macos")]
+    pub(super) fn entry_view(&self, root: &[Option<Root<B>>], slot: usize, entry: u64) -> Option<EntryView> {
+        let Some(Some(Root::Table(h, at))) = root.get(slot) else { return None };
+        if h.kind != HeapKind::Resource || *at as u64 + entry >= h.count as u64 {
+            return None;
+        }
+        let view = crate::descriptor::view(h.start + (*at as u64 + entry) * Self::step(HeapKind::Resource))?;
+        let resources = self.resources.borrow();
+        match decode(&view, &resources)? {
+            Decoded::Buffer { addr, size } => {
+                let format = typed_buffer(&view, &resources).map(|(f, ..)| f);
+                let element = match format {
+                    Some(f) => f.block().1 as u32,
+                    None => super::descriptors::stride_word(&view, &resources) & baremetal_shader::emit::VIEW_STRIDE_BITS,
+                };
+                Some(EntryView::Buffer { addr, size, element: element.max(1), format })
+            }
+            Decoded::Image { resource, .. } => Some(EntryView::Image(resource)),
+            Decoded::Sampler { .. } => None,
         }
     }
 

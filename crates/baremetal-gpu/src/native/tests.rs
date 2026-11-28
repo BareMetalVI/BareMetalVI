@@ -16,6 +16,8 @@ use baremetal_metal::metal::Metal;
 
 #[path = "addr_tests.rs"]
 mod addr_tests;
+#[path = "bvh_tests.rs"]
+mod bvh_tests;
 #[path = "cube_tests.rs"]
 mod cube_tests;
 #[path = "half_load_tests.rs"]

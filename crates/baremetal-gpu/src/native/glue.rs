@@ -1260,6 +1260,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     note_present_gap();
     pass_present(resource);
     let shown = with_title(|t| {
+        super::ic_trace::present(t);
         super::rec_trace::present(t);
         let _ = t.ensure_queue(queue as usize);
         let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
@@ -1677,6 +1678,16 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one
     let console_key = (key, targets.clone());
     if !rect && let Some(p) = t.console_pipes.get(&console_key) {
         return p.clone();
+    }
+    // The ray-tracing structure builder's pipelines are never put off ([`builder_made`]).
+    if !rect && crate::pipeline::is_builder(key as This) {
+        let wait = std::mem::replace(&mut t.compile_wait, BUILDER_WAIT);
+        let put_off = t.shaders.put_off;
+        let (made, _) = make_pipe(t, key, targets, false, false);
+        t.compile_wait = wait;
+        let made = builder_made(key, made, t.shaders.put_off != put_off, "group counts");
+        t.pipelines.insert(key, made.clone());
+        return made;
     }
     // A cold first world frame binds ~1,300 pipelines; translating them all here holds the frame
     // past the title's watchdog. Once the frame has spent its budget, a pipeline whose shaders are
@@ -2288,7 +2299,9 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
     if let Some(p) = t.thread_pipes.get(&key) {
         return p.clone();
     }
-    if frame_left().is_zero()
+    let builder = crate::pipeline::is_builder(key as This);
+    if !builder
+        && frame_left().is_zero()
         && let Some(s) = crate::pipeline::compute_shader(key as This)
         && !s.threads_ready()
     {
@@ -2297,7 +2310,7 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
     }
     let (hash, shader) = crate::pipeline::native_threads(key as This);
     let name = format!("compute {hash} by thread counts");
-    t.compile_wait = compile_wait(t);
+    t.compile_wait = if builder { BUILDER_WAIT } else { compile_wait(t) };
     let put_off = t.shaders.put_off;
     let made = match shader {
         Ok(cs) => t.compute_pipe(&cs, &name),
@@ -2306,6 +2319,11 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
             Pipe::Refused(why::TRANSLATION)
         }
     };
+    if builder {
+        let made = builder_made(key, made, t.shaders.put_off != put_off, "thread counts");
+        t.thread_pipes.insert(key, made.clone());
+        return made;
+    }
     if t.shaders.put_off == put_off {
         t.thread_pipes.insert(key, made.clone());
     }
@@ -2458,12 +2476,69 @@ pub fn install_compute_pipeline(key: usize, dxil: &[u8], threads: [usize; 3]) ->
 /// records requested, since the count buffer belongs to the GPU and is never read on the CPU.
 static BVH_BUILDER_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether a dispatch of `pipeline` is dropped as the builder's: the builder is off
+/// (`BAREMETAL_BVH_BUILDER`), or held back since one of its pipelines was not made ([`builder_made`]).
 fn skip_builder_dispatches(pipeline: usize, count: u32) -> bool {
-    if crate::pipeline::is_builder(pipeline as This) && !super::shaders::builder_runs() {
+    if crate::pipeline::is_builder(pipeline as This) && (!super::shaders::builder_runs() || builder_held()) {
         BVH_BUILDER_SKIPPED.fetch_add(u64::from(count), Ordering::Relaxed);
         return true;
     }
     false
+}
+
+/// How long one of the builder's pipelines may take to translate and compile: it is not put off.
+const BUILDER_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Set once a pipeline of the builder was not made: none of its dispatches run from then on.
+static BUILDER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn builder_held() -> bool {
+    BUILDER_HELD.load(Ordering::Relaxed)
+}
+
+/// The ray-tracing structure builder (the title's 52 compute programs that build and refit the
+/// structures its probe and shadow rays walk, `crate::pipeline::is_builder`) runs whole or not at
+/// all. Its stages run one after another on what the previous ones wrote, many of them only while
+/// a level streams in, and what they build then is not built again. Put off past the frame's
+/// budget for new pipelines like any other pipeline, its dispatches were dropped during the world
+/// load (some 7,700 of them across 28 of its programs in one run), so the structures stayed half
+/// built for the whole run. So its pipelines are made at their first dispatch however long that
+/// takes ([`BUILDER_WAIT`], for group and for thread counts); and once one of them is not made
+/// (refused, or still compiling after the wait: `put_off`), every dispatch of the builder is
+/// dropped from then on, so that no stage runs on what a missing one never wrote (the structures
+/// keep what they held). Returns what to use for pipeline `key`: `made`, or `Refused` if put off.
+fn builder_made(key: usize, made: Pipe<Metal>, put_off: bool, how: &str) -> Pipe<Metal> {
+    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !put_off && matches!(made, Pipe::Compute(_)) {
+        let n = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(made = n, how, "BVH builder pipelines made at their first dispatch (never put off)");
+        }
+        return made;
+    }
+    if !BUILDER_HELD.swap(true, Ordering::Relaxed) {
+        tracing::warn!(pipeline = format_args!("{key:#x}"), hashes = ?stage_hashes(key), how, put_off, "a BVH builder pipeline was not made: every dispatch of the builder is dropped from now on");
+    }
+    Pipe::Refused(why::BUILDER_HELD)
+}
+
+/// [`pipe`] (group counts) or [`thread_pipe`] (thread counts) of compute pipeline `key`, for tests.
+#[cfg(test)]
+pub(crate) fn test_compute_pipe(t: &mut MetalTitle, key: This, threads: bool) -> Pipe<Metal> {
+    if threads { thread_pipe(t, key as usize) } else { pipe(t, key as usize, &TargetFormats::default(), false, false) }
+}
+
+/// Whether dispatches of the builder are held back ([`builder_made`]); `undo` lets them run again
+/// (tests).
+#[cfg(test)]
+pub(crate) fn test_builder_held(undo: bool) -> bool {
+    if undo { BUILDER_HELD.swap(false, Ordering::Relaxed) } else { builder_held() }
+}
+
+/// The current frame's budget for new pipelines whole again (tests, under the title's lock).
+#[cfg(test)]
+pub(crate) fn test_whole_frame_budget() {
+    *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
 }
 
 
@@ -2532,6 +2607,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), ![x, y, z].contains(&0), |l| l.list.dispatch(x, y, z)) {
                     tracing::warn!(error = %e, "dispatch");
                 }
+                super::ic_trace::after(t, l, &pso);
             }
             p => {
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
@@ -3678,6 +3754,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
                 if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), !threads.contains(&0), |l| l.list.dispatch_threads(threads)) {
                     tracing::warn!(error = %e, "dispatch of thread counts");
                 }
+                super::ic_trace::after(t, l, &pso);
             }
             p => {
                 dropped_for("a dispatch of thread counts without a host compute pipeline", refused_why(&p));
@@ -4293,6 +4370,7 @@ pub(crate) fn execute_indirect(
                                 tracing::warn!(error = %e, "indirect dispatch");
                             }
                         }
+                        super::ic_trace::after(t, l, &pso);
                     }
                     p => {
                         // A zero maximum records no dispatch, so it cannot consume the hash's snapshot.

@@ -109,6 +109,97 @@ agreement test runs in separate processes with the environment unset and set to 
 No GPU or game was run for this change.
 
 
+### With the builder on: its pipelines are never put off (#54)
+
+The detector above finds exactly the builder: on a dump of the shaders a run to the world
+registers (2,763 compute programs), the 52 programs it tags are the 52 compute containers in
+the builder DLL's image, matched by their containers' digests, and no other program.
+
+With `BAREMETAL_BVH_BUILDER=1` the builder's pipelines used to be put off like any other once a
+frame had spent its budget for new pipelines (`glue::pipe`, `glue::thread_pipe`, and a compile
+still running past `compile_wait`), and a put-off pipeline's dispatch is dropped. The builder's
+stages run one after another on what the previous ones wrote, and many run only while a level
+streams in: what they build then is not built again. On an earlier branch (M4 Pro, Series S,
+27 November) about 7,700 of its dispatches across 28 of its 52 programs were dropped during the
+world load (the largest counts were `3b90165a77d95cdf` 2,653 and `5e68767498c57eb6` 1,018), the
+node writers among them logged "a dispatch of thread counts without a host compute pipeline",
+and the structures stayed half built for the run: probe rays walking them found nothing useful.
+
+Now (`glue::builder_made`) a builder pipeline is translated and compiled at its first dispatch
+however long that takes (`BUILDER_WAIT`, 120 s), for group counts and for thread counts, never
+put off. If one of them is not made (its translation or conversion refused, or its compile
+still running after the wait), every dispatch of the builder is dropped from then on, counted
+in `bvh_builder_skipped`, so that no stage runs on what a missing one never wrote; the
+structures keep what they held. Logged: `BVH builder pipelines made at their first dispatch
+(never put off)` at the 1st, 2nd, 4th, ... made, and once `a BVH builder pipeline was not made:
+every dispatch of the builder is dropped from now on` with the pipeline's hashes. Cost: the
+frames that make them wait for them. On that branch at least 32 were made at once during the world
+load, with no refusal and none held back.
+
+On the empty-AABB overwrite the switch was meant to keep off: the public repository's story-load
+issue put one cause of builder writes landing past their range on `DispatchX` dispatches of
+thread counts run as group counts, fixed by 0ae6cfcd (in `dev`). Whether the builder is safe to
+run by default is left to a game run; until then it stays off.
+
+Tests (Metal; `bvh_tests`): `the_bvh_builders_pipelines_are_made_past_the_frames_budget_or_held_back_together`
+(with the frame's budget spent an ordinary pipeline is put off; the builder's are made, by
+thread counts too; one whose translation is refused holds all of them back; it fails without
+the fix), `node_tests_find_the_hits_of_a_structure_in_title_memory_on_the_gpu` (the probe
+tracers' node-test form: a descriptor of base 0 made in code, 64-bit node pointers whose high
+dword is 2, a box32 root over two triangle nodes and a box16 node in title memory; six rays
+with known hits, misses, an extent before the boxes and a slanted ray, walked two levels) and
+`with_no_hit_the_probe_rays_find_nothing_on_the_gpu` (the same with `Options::bvh_no_hit`).
+
+### `BAREMETAL_TRACE_IC`: what the irradiance cache's verify pass checks (#54)
+
+Indoors, indirect light comes from a world-space irradiance cache. Its shading
+(`CS_IrradianceCache_Shade` `a53a7977`) and integration (`IntegrateIrradianceSH` `0a5d4f90`)
+take their group counts from counters 18 and 20 of a typed counter buffer, and only
+`CS_IrradianceCache_ShadeVerify` (`5a51983c`) raises counter 18. Read from its machine code:
+one lane per scheduled probe (lane < counter 19); the item `(x, y)` (entry 0 of the table in
+user SGPR 5) names record A (entry 22 of the table in s4, element x) and record B (entry 2,
+element y), which must both not be `0xffffffff` and have bit 29 clear, and the dword at +0x54 of
+the constant buffer in entry 18 of s5 must be non-negative. It then shades one of the probe's 64
+ray records again (entry 7 of s5, 6 elements a ray, at `((B & 0x1ffff) << 6 | ray) * 6`; a
+record of all zeros is dropped) and compares the change in luminance, times the exposure (entry
+59 of s4, a 1x1 image), with the threshold at +0x21c. A lane that passes adds to counter 18,
+writes its item to the shade list (entry 14 of s5) and `0xffffffff` to entry 13 of s5 at its
+lane. Which of these fails in a run is not known.
+
+`BAREMETAL_TRACE_IC[=<every>]` (default 16; unset or `0`: off, one `OnceLock` load per compute
+dispatch; `native::ic_trace`): in one frame of every `<every>` that runs ShadeVerify, right
+after its dispatch and after `CS_IrradianceCache_GatherCopy` (`c519f7a7`, which copies the ray
+records ShadeVerify reads), the first 64 KiB of the views those conditions read are copied on
+the GPU, in queue order, into a texture of the host's own (counters 13-20, the scheduled list,
+the shade list and the marks, the constant buffers, GatherCopy's source rays), and the exposure
+image into another. Two presents later they are read back with the probes' records and ray
+records in title memory, and one line is written to stderr a snapshot: `BAREMETAL_TRACE_IC verify
+... c19 c18 c18_before ... A_ff B_ff bit29 valid rays_by_B[zero,bit0,other] cb54 cb21c exposure
+marked shade_head` and `BAREMETAL_TRACE_IC gathercopy ... src_zero dst_zero src_eq_dst`, with
+every view's address, size, element and format. `not_landed` names copies whose rows still hold
+the fill (`0xA5A5A5A5`: the copy did not run). At most 400 lines; `BAREMETAL_TRACE_IC: no tables
+in user SGPRs 4 and 5` (once) if the binding differs. The hashes and entries are this title's.
+Test: `heap_tests::the_irradiance_cache_trace_copies_a_view_after_the_dispatch_that_writes_it`.
+
+`BAREMETAL_TRACE_INDIRECT_GPU=<hash>[,<hash>...]` (or `1` for every pipeline; off unless set;
+`baremetal_metal::gfx::IndirectTally`): the group count `x` of each indirect dispatch as the GPU
+left it, read from its record in title memory when its command buffer completes, counted by
+pipeline name (runs, runs with `x` 0, groups). With hashes (8 to 16 hex digits, matched in the
+name `compute <hash>`) only those pipelines are followed, and every 64 of their runs one line
+`BAREMETAL_TRACE_INDIRECT_GPU: followed indirect dispatches at <s>: <name> runs zero groups (last:
+runs zero groups max)` gives the totals and the window since the line before; with `1`, a line
+of every pipeline every 4,096 runs. For the irradiance cache:
+`BAREMETAL_TRACE_INDIRECT_GPU=a53a7977,0a5d4f90,5a51983c,29cb081b,b58eb3ca,3a3c2b3f`. Compute
+pipeline names are kept for it as for `BAREMETAL_TRACE_FAILS`. Test:
+`gfx::indirect_tally_tests::a_followed_indirect_trace_counts_the_programs_it_names`.
+
+Caution: the record is read once the whole command buffer is done, so a record that a later pass
+in the same buffer writes again shows that later value for every dispatch that used it. This
+title does that for the irradiance cache: `e127e346` writes counter 18 into a record and Shade
+(`a53a7977`) runs from it, then `ca7946cd` writes counter 20 into the same record and Shade and
+IntegrateSH run again. So "Shade ran 0 groups" in this trace only said that counter 20 was 0; the
+first Shade run had counter 18's groups.
+
 #### November 26 story-load corruption investigation (offline)
 
 The n2/n3/n4 crashes are reads through corrupted pointer fields, with several
