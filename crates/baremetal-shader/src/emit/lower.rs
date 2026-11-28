@@ -8123,7 +8123,30 @@ impl<'a> Lower<'a> {
                 v
             }
             None => {
+                // Dword 3: the identity channel selects, a 32-bit float format, RESOURCE_LEVEL 1
+                // and OOB_SELECT 3 for a raw view (0 for a structured or typed one), as the host's
+                // view address table writes it (`descriptors::buffer_dword3`).
+                // guess: what the console's driver writes for a view made through D3D12; programs
+                // read it to rebuild the descriptor (a structured view's raw twin), not for its
+                // format (docs/native-host-2.md).
+                const DST_SEL: u32 = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+                let raw = if props.0 & 0xFFF == 11 { 3 << 28 } else { 0 };
                 let mut v = vec![(2, field(self, 0))];
+                // Only where read as a number (or joined): every buffer descriptor load reaches
+                // here, and a constant made for the others would change their code for nothing.
+                let as_data = |l: &Self, x: Value| {
+                    let p = l.x.p;
+                    l.users().get(&x).is_some_and(|(phis, insts)| {
+                        !phis.is_empty()
+                            || insts.iter().any(|&(b, i)| {
+                                matches!(p.blocks[b].insts[i].fields, Fields::Sop { .. } | Fields::Valu(_))
+                            })
+                    })
+                };
+                let d3 = inst.write(Reg::S(code + first + 3));
+                if u32::from(first) + 3 < count && d3.is_some_and(|x| as_data(self, x)) {
+                    v.push((3, self.s.m.i32(DST_SEL | 22 << 12 | 1 << 24 | raw)));
+                }
                 v.extend(words);
                 v
             }
@@ -19442,19 +19465,19 @@ mod tests {
         lower_with(&[&SPILLED_WITH_NO_VALUE[..], &more].concat(), layout, used).unwrap();
     }
 
-    /// A dword the host has no value for (a buffer's dword 3, its format and type) spilled to a
+    /// A dword the host has no value for (dword 7 of an eight-dword load of a buffer's, outside the descriptor) spilled to a
     /// lane and read per lane: lane 0 would give its old value, so the spill stays refused.
     #[test]
     fn a_descriptor_dword_with_no_host_value_spilled_and_read_per_lane_stays_refused() {
         const BUFFER_FORMAT_READ_PER_LANE: [u32; 21] = [
             0xBE84_0300, // s_mov_b32 s4, s0
             0xBE85_0380, // s_mov_b32 s5, 0
-            0xF408_0202,
-            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            0xF40C_0202,
+            0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], null
             0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
             0x7E00_0280, // v_mov_b32 v0, 0
             0xD761_0007,
-            0x0001_000B, // v_writelane_b32 v7, s11, 0 (dword 3)
+            0x0001_000F, // v_writelane_b32 v7, s15, 0 (dword 7)
             0xBF06_8001, // s_cmp_eq_u32 s1, 0
             0xBF85_0002, // s_cbranch_scc1 RELOAD
             0xD761_0007,
@@ -19474,7 +19497,7 @@ mod tests {
             panic!("lowered");
         };
         assert!(
-            format!("{err:?}").contains("a buffer's dword 3 (format and type)"),
+            format!("{err:?}").contains("a dword outside the descriptor"),
             "{err:?}"
         );
     }
