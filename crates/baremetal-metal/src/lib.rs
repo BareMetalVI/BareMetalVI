@@ -7,7 +7,7 @@ pub use baremetal_backend::{backend, resources};
 #[cfg(target_os = "macos")]
 mod archive;
 #[cfg(target_os = "macos")]
-pub use archive::is_compiler_crash;
+pub use archive::{compile_cpu_time, is_compiler_crash};
 #[cfg(any(target_os = "macos", test))]
 mod residency;
 #[cfg(any(target_os = "macos", test))]
