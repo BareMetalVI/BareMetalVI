@@ -1600,7 +1600,8 @@ pub(crate) fn draw_over_cap(call: &DrawCall) -> Option<Capped> {
         DrawCall::Arrays { vertex_count, instance_count, .. } => many(vertex_count, instance_count).then_some(Capped::Draw),
         DrawCall::Indexed { index_count, instance_count, .. } => many(index_count, instance_count).then_some(Capped::Draw),
         DrawCall::Mesh { groups } => groups_over_cap(groups.map(u64::from)).then_some(Capped::Mesh),
-        DrawCall::Rects => None,
+        // An indirect record's draw (#13): its counts are only known on the GPU, past the caps.
+        DrawCall::Rects | DrawCall::InstancedRect => None,
     }
 }
 
