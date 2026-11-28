@@ -4,7 +4,7 @@ The goal: the title running natively on an Apple Silicon Mac, from a copy the pl
 
 ## The one rule
 
-**Nothing from the game is ever committed or posted.** That covers executables, DLLs, shaders, textures, audio, keys, dumps, decrypted files, disassembly listings and screenshots of game content. The same goes for Microsoft's GDK and Apple's SDK files (the Metal Shader Converter is installed by each user, never vendored). `cargo xtask policy` checks this. Pull requests that break it are closed. Findings such as "the boot waits on the record at this address" are fine and welcome; copied code or bytes are not.
+**Nothing from the game is ever committed or posted.** That covers executables, DLLs, shaders, textures, audio, keys, dumps, decrypted files, disassembly listings and screenshots of game content. The same goes for Microsoft's GDK and Apple's SDK files (the Metal Shader Converter is installed by each user, never vendored). `cargo xtask policy` checks this. Pull requests that break it are closed. (Reading the GDK locally as a reference is fine and approved for the team: see AGENTS.md, "The GDK reference".) Findings such as "the boot waits on the record at this address" are fine and welcome; copied code or bytes are not.
 
 ## Set up
 
@@ -17,17 +17,17 @@ brew install llvm lld mingw-w64 && rustup target add --toolchain 1.98.1 x86_64-p
 Then make sure the tests pass before you change anything:
 
 ```bash
-rustup run 1.98.1 cargo test --target x86_64-apple-darwin -p victory-hle -p victory-loader -p victory
+rustup run 1.98.1 cargo test --target x86_64-apple-darwin -p baremetal-hle -p baremetal-loader -p baremetal
 ```
 
 ```bash
-rustup run 1.98.1 cargo test -p victory-shader -p victory-hle
+rustup run 1.98.1 cargo test -p baremetal-shader -p baremetal-hle
 ```
 
 The native host tests translate shaders and need Apple's Metal Shader Converter; this wrapper fails fast with the install steps when it is missing, instead of letting the tests panic inside the converter's `dlopen`:
 
 ```bash
-tools/macos/test-native.sh -p victory-hle -p victory -p victory-gpu -p xtask
+tools/macos/test-native.sh -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask
 ```
 
 The CI gate is a strict clippy run for Windows, which you can run on a Mac:
@@ -58,13 +58,13 @@ One issue is one task. If an issue covers several pieces of work (a tracking iss
 
 | Crate | What it does |
 | --- | --- |
-| `crates/victory-loader` | Maps the game's PE files, TLS, exceptions, the Windows↔macOS calling-convention bridge (`native/`) |
-| `crates/victory-hle` | The Windows and Xbox system calls, reimplemented (`host_posix/` for macOS, `modules/` for Xbox APIs) |
-| `crates/victory-gpu` | Console Direct3D 12.X; `native/` is the Metal path |
-| `crates/victory-shader` | GFX10 (RDNA2) shader decoding and translation to DXIL |
-| `crates/victory-metal` | Metal and Metal Shader Converter glue |
-| `crates/victory-platform` | Memory, threads and sync on macOS and Windows |
-| `apps/victory` | The command-line front end (`victory run`) |
+| `crates/baremetal-loader` | Maps the game's PE files, TLS, exceptions, the Windows↔macOS calling-convention bridge (`native/`) |
+| `crates/baremetal-hle` | The Windows and Xbox system calls, reimplemented (`host_posix/` for macOS, `modules/` for Xbox APIs) |
+| `crates/baremetal-gpu` | Console Direct3D 12.X; `native/` is the Metal path |
+| `crates/baremetal-shader` | GFX10 (RDNA2) shader decoding and translation to DXIL |
+| `crates/baremetal-metal` | Metal and Metal Shader Converter glue |
+| `crates/baremetal-platform` | Memory, threads and sync on macOS and Windows |
+| `apps/baremetal` | The command-line front end (`baremetal run`) |
 
 ## Debugging a run
 
@@ -72,11 +72,11 @@ Every diagnostic is an environment variable, documented in [docs/native-host.md]
 
 | Variable | What it does |
 | --- | --- |
-| `VICTORY_GUESS_GRAPHICS=1` | Build graphics pipelines from the console descriptions (on by default in `run-native.sh`) |
-| `VICTORY_DUMP_TARGETS=<dir>,<s>,<every>` | Save render targets as PNGs |
-| `VICTORY_TRACE_FAILS=1` | Log every failing system call |
-| `VICTORY_DUMP_THREADS=<s>` | Dump every thread's stack after `<s>` seconds |
-| `VICTORY_DEBUG_PS=in<N>` / `VICTORY_DEBUG_VS_POS=1` | Graphics bisection switches |
+| `BAREMETAL_GUESS_GRAPHICS=1` | Build graphics pipelines from the console descriptions (on by default in `run-native.sh`) |
+| `BAREMETAL_DUMP_TARGETS=<dir>,<s>,<every>` | Save render targets as PNGs |
+| `BAREMETAL_TRACE_FAILS=1` | Log every failing system call |
+| `BAREMETAL_DUMP_THREADS=<s>` | Dump every thread's stack after `<s>` seconds |
+| `BAREMETAL_DEBUG_PS=in<N>` / `BAREMETAL_DEBUG_VS_POS=1` | Graphics bisection switches |
 
 ## Pull requests
 
@@ -84,7 +84,7 @@ Every diagnostic is an environment variable, documented in [docs/native-host.md]
 - Never push to `dev` or `main` directly, and never push to someone else's branch.
 - Keep each pull request to one change, with a test where it is testable without the game.
 - Run the tests and the clippy gate above.
-- Gate new diagnostics behind a `VICTORY_*` variable and document them in docs/native-host.md.
+- Gate new diagnostics behind a `BAREMETAL_*` variable and document them in docs/native-host.md.
 - When you guess at undocumented console behaviour, say so in a comment and in native-host.md's list of guesses.
 - By contributing, you agree to license your work under the GPL-3.0.
 

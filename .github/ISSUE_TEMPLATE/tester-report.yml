@@ -39,11 +39,11 @@ body:
     id: what
     attributes:
       label: What happened
-      description: Anything you noticed, plus any VICTORY_* variables you set.
+      description: Anything you noticed, plus any BAREMETAL_* variables you set.
   - type: textarea
     id: log
     attributes:
       label: Log
-      description: Drag in the `runs/<date>/victory.log` file that run-native.sh saved.
+      description: Drag in the `runs/<date>/baremetal.log` file that run-native.sh saved.
     validations:
       required: true
