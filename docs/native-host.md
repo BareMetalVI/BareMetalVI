@@ -3043,7 +3043,8 @@ for a write of every twin with an unordered view in the heap, the title's many s
 material depth's writers bind their unordered views in tables (`VICTORY_TRACE_TARGETS=1` lists
 them among a dispatch's table views), which the planner sees; a write at a fixed index is
 followed. `twin_heap_copies` in
-the "native draws so far" line counts these copies (they are part of `twin_copies`). Tests:
+the "native draws so far" line counts these copies (they are part of `twin_copies`);
+`VICTORY_TWIN_HEAP_USES=0` leaves these uses out, as before, to compare runs. Tests:
 `native::tests::twin_heap_tests::a_fixed_heap_index_read_of_a_twin_follows_the_depth_texture` and
 `a_computed_heap_index_read_of_a_twin_follows_the_depth_texture` (a 4x4 `D32_FLOAT` texture with a
 twin holding 0.25, cleared to 0.5, read through the twin's `R32_FLOAT` view at heap entry 1 by a

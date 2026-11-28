@@ -3843,9 +3843,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // uses moved nothing: a read of a twin plane after draws into its depth texture read
             // what compute had left there, and a depth-format read after compute wrote the twin
             // read the depth texture from before.
+            // `VICTORY_TWIN_HEAP_USES=0`: not these uses, as before (to compare runs).
             let tabled = pushed.get();
+            static HEAP_USES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if let (Some(b), Some(h)) = (binding, heap)
                 && h.kind == HeapKind::Resource
+                && *HEAP_USES.get_or_init(|| std::env::var_os("VICTORY_TWIN_HEAP_USES").is_none_or(|v| v != "0"))
             {
                 let of_key = |key: &usize| twins.get(key).and_then(Option::as_ref).filter(|t| !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)));
                 for stage in std::iter::once(&b.heap_access).chain(b.ps_heap_access.as_ref()) {
