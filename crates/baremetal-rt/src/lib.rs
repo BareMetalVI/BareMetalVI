@@ -126,6 +126,7 @@ struct Rt {
     image_add: ImageAdd,
     image_of_pc: ImageOfPc,
     callback_context: CallbackContext,
+    unresolved_caller: UnresolvedCount,
 }
 type ImageAdd = unsafe extern "C" fn(*mut u8, u64, *const c_void);
 type ImageOfPc = unsafe extern "C" fn(u64) -> u64;
@@ -160,6 +161,13 @@ pub fn set_fallback(f: unsafe extern "C" fn(*mut Cpu, u64)) -> Result<()> {
     // SAFETY: f has the RtFallback signature.
     unsafe { (rt.set_fallback)(f) };
     Ok(())
+}
+
+/// In the fallback: the guest address of the lifted function the unresolved dispatch returns into (for a jump, the
+/// caller of the function that jumped), or 0.
+pub fn unresolved_caller() -> u64 {
+    // SAFETY: a plain query of the runtime's thread-local state.
+    RT.get().map_or(0, |rt| unsafe { (rt.unresolved_caller)() })
 }
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
@@ -295,6 +303,9 @@ pub fn open(dylib: &Path) -> Result<()> {
             image_of_pc: std::mem::transmute::<*mut c_void, ImageOfPc>(sym("rt_image_of_pc")?),
             callback_context: std::mem::transmute::<*mut c_void, CallbackContext>(sym(
                 "rt_callback_context",
+            )?),
+            unresolved_caller: std::mem::transmute::<*mut c_void, UnresolvedCount>(sym(
+                "rt_unresolved_caller",
             )?),
         }
     };

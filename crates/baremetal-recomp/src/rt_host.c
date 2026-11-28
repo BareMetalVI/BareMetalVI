@@ -184,6 +184,23 @@ void rt_unresolved(Cpu *c, u64 t) {
   fallback(c, t);
 }
 
+/* The host address rt_dispatch returns to, set before an unresolved target goes to the fallback. Guest [rsp] is no
+ * return address when the dispatch is a jump (a switch case: it read a local, rva 0x2e00c of .rdata). */
+static __thread u64 rt_from;
+/* The guest address of the lifted function (f_<rva> / fb_<rva>) the unresolved dispatch returns into, or 0. For a
+ * dispatch in tail position (a jump) the C compiler's tail call makes that the caller of the function that jumped. */
+u64 rt_unresolved_caller(void) {
+  Dl_info di;
+  if (!rt_from || !dladdr((void *)rt_from, &di) || !di.dli_sname) return 0;
+  const char *s = di.dli_sname;
+  if (!strncmp(s, "fb_", 3)) s += 3; else if (!strncmp(s, "f_", 2)) s += 2; else return 0;
+  char *end;
+  u64 rva = strtoull(s, &end, 16);
+  if (*end) return 0;
+  for (unsigned i = 0; i < n_images; i++) if (images[i].dylib == di.dli_fbase) return (u64)images[i].base + rva;
+  return 0;
+}
+
 void rt_dispatch(Cpu *c, u64 target) {
   for (unsigned i = 0, n = __atomic_load_n(&n_images, __ATOMIC_ACQUIRE); i < n; i++) {
     const RtImg *m = &images[i];
@@ -191,6 +208,7 @@ void rt_dispatch(Cpu *c, u64 target) {
     if (__builtin_expect(rva < m->size, 1)) {
       const RtEntry *e = lookup(m, (u32)rva);
       if (__builtin_expect(e != 0, 1)) { e->fn(c); return; }
+      rt_from = (u64)__builtin_return_address(0);
       rt_unresolved(c, target);
       return;
     }
@@ -199,6 +217,7 @@ void rt_dispatch(Cpu *c, u64 target) {
     unsigned i = (unsigned)((target - (u64)imp_area) / 16);
     if (i < n_imps) { import_call(c, &imps[i]); return; }
   }
+  rt_from = (u64)__builtin_return_address(0);
   rt_unresolved(c, target);
 }
 

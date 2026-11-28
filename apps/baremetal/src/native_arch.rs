@@ -88,10 +88,10 @@ mod imp {
     static IMAGES: std::sync::Mutex<Vec<(u64, u64, String)>> = std::sync::Mutex::new(Vec::new());
 
     /// A dispatch target the lifter has no function for. Code there cannot run (no interpreter), so: log it and the
-    /// caller's return address, append `<stem> <rva> caller <stem>+<rva>` to `$BAREMETAL_LIFT_DIR/runtime-seeds.txt`
+    /// lifted function that dispatched (the runtime's host return address, by symbol), append `<stem> <rva> caller <stem>+<rva>` to `$BAREMETAL_LIFT_DIR/runtime-seeds.txt`
     /// (`lift-all.sh` feeds the file back to `lift-split` as extra seeds) and exit. The lock keeps other threads that
     /// hit one at the same time from writing or exiting half-way.
-    unsafe extern "C" fn unresolved(c: *mut baremetal_rt::Cpu, target: u64) {
+    unsafe extern "C" fn unresolved(_c: *mut baremetal_rt::Cpu, target: u64) {
         use std::io::Write;
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -102,12 +102,11 @@ mod imp {
                 .find(|(b, l, _)| a.wrapping_sub(*b) < *l)
                 .map(|(b, _, s)| (s.as_str(), a - b))
         };
-        // SAFETY: the runtime hands us the live Cpu of the calling thread; rsp points at the return address the
-        // call pushed (or, for a jump, the caller's own), on the guest stack, which is host memory.
-        let ret = unsafe { ((*c).r[4] as *const u64).read() };
+        // Not guest [rsp]: after a jump (a switch case) that is a local, not a return address.
+        let ret = baremetal_rt::unresolved_caller();
         let at = |a: u64| name(a).map_or(format!("{a:#x}"), |(s, r)| format!("{s}+{r:#x}"));
         eprintln!(
-            "rt fallback: no lifted function at {} (called from {})",
+            "rt fallback: no lifted function at {} (dispatched from lifted function {})",
             at(target),
             at(ret)
         );
