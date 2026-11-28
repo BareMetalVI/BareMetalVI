@@ -225,7 +225,11 @@ pub extern "system" fn XMemVirtualAlloc(
     };
     match result {
         Ok(p) => {
-            baremetal_gpu::native::cpu_kind::record(p as u64, size as u64, baremetal_gpu::native::cpu_kind::Kind::from_protect(protect));
+            use baremetal_gpu::native::cpu_kind::{self, Kind, Said};
+            cpu_kind::record(p as u64, size as u64, Kind::from_protect(protect), Said::Protect(protect));
+            if cpu_kind::trace_on() {
+                trace_protect(p as usize, size, kind, flags, protect);
+            }
             if base.is_null() {
                 tracing::debug!(
                     size,
@@ -247,6 +251,31 @@ pub extern "system" fn XMemVirtualAlloc(
             );
             std::ptr::null_mut()
         }
+    }
+}
+
+/// `BAREMETAL_TRACE_XMEM_PROTECT=1`: each `XMemVirtualAlloc` with its whole protection, the host's
+/// bits apart from the console's (the first 256 calls, then each power of two), and the ranges
+/// kept so far by protection at each of those powers (#23, `cpu_kind`).
+fn trace_protect(at: usize, size: usize, kind: u32, flags: u64, protect: u32) {
+    use baremetal_gpu::native::cpu_kind;
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 256 || n.is_power_of_two() {
+        tracing::info!(
+            call = n,
+            at = format_args!("{at:#x}"),
+            size,
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{protect:#x}"),
+            host = format_args!("{:#x}", protect & HOST_PROTECTION),
+            console = format_args!("{:#x}", protect & !HOST_PROTECTION),
+            "xmem protection"
+        );
+    }
+    if n.is_power_of_two() {
+        tracing::info!(calls = n, ranges = %cpu_kind::rows(&cpu_kind::totals()), "xmem protection so far");
     }
 }
 

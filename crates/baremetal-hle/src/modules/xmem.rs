@@ -373,7 +373,8 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         let block = graphics_alloc(size, 1 << (attributes >> ALIGNMENT_SHIFT & 0x1f));
         if !block.is_null() {
             graphics_blocks().insert(block as usize);
-            baremetal_gpu::native::cpu_kind::record(block as u64, size as u64, baremetal_gpu::native::cpu_kind::Kind::from_attributes(attributes));
+            use baremetal_gpu::native::cpu_kind::{self, Kind, Said};
+            cpu_kind::record(block as u64, size as u64, Kind::from_attributes(attributes), Said::MemType((attributes >> 29 & 0xf) as u8));
             return block.cast();
         }
     }
