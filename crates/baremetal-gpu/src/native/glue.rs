@@ -1680,6 +1680,24 @@ fn the_pass_trace_reads_no_object_at_a_placed_textures_key() {
     assert!(pass_info(key, |_| None).is_none());
 }
 
+/// A short hash of each slice of `raw` (`slice` bytes each), so that two presents' `PASSTEX`
+/// lines show which layers of a texture changed between them (a noise table that should move
+/// with the frame, #67). At most 64 slices are named.
+fn slice_hashes(raw: &[u8], slice: usize) -> Vec<String> {
+    raw.chunks_exact(slice.max(1)).take(64).map(|s| blake3::hash(s).to_hex()[..8].to_string()).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn slice_hashes_tell_changed_layers_apart() {
+    let a = [[1u8; 4], [2; 4], [1; 4]].concat();
+    let h = slice_hashes(&a, 4);
+    assert_eq!(h.len(), 3);
+    assert_eq!(h[0], h[2]);
+    assert_ne!(h[0], h[1]);
+    assert_eq!(h[0].len(), 8);
+}
+
 /// At each present: switch the window on and off, and while on write every texture the window's
 /// work named: its range, how much is non-zero and not finite, and (colour formats) an image.
 fn pass_present(resource: This) {
@@ -1730,9 +1748,13 @@ fn pass_present(resource: This) {
             let Some(info) = pass_info(key, |k| t.info_of(k).cloned()) else { continue };
             let (w, h) = (info.width as usize, info.height as usize);
             let bpp = match info.format { 2 => 16, 10 | 11 | 16 => 8, 24 | 26 | 28 | 29 | 34 | 41 | 42 | 67 | 87 | 91 => 4, 49 | 54 | 56 | 57 => 2, 61 | 62 | 65 => 1, _ => 0 };
-            // A 3D texture (a colour grading table) is read whole; arrays are skipped.
-            let d = if info.dimension == baremetal_formats::texture::Dimension::Tex3d { info.depth_or_layers.max(1) as usize } else { 1 };
-            if bpp == 0 || w * h == 0 || w * h > 3840 * 2160 || d == 1 && info.depth_or_layers > 1 && info.format != 28 {
+            // A 3D texture (a colour grading table) is read whole, and a 2D array (a noise or
+            // dither table whose layer a shader may pick by frame) layer by layer: either is
+            // written as one image of its slices stacked top to bottom.
+            let array = info.dimension != baremetal_formats::texture::Dimension::Tex3d && info.depth_or_layers > 1;
+            let d = info.depth_or_layers.max(1) as usize;
+            let d = if info.dimension == baremetal_formats::texture::Dimension::Tex3d || array { d } else { 1 };
+            if bpp == 0 || w * h == 0 || w * h * d > 3840 * 2160 {
                 eprintln!("PASSTEX present={num} key={key:#x} fmt={} {w}x{h} layers={} skipped{}", info.format, info.depth_or_layers, pass_mips(t, key, &info));
                 continue;
             }
@@ -1741,13 +1763,20 @@ fn pass_present(resource: This) {
                 continue;
             };
             let mut raw = vec![0u8; w * h * d * bpp];
-            baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
+            if array {
+                for (layer, out) in raw.chunks_exact_mut(w * h * bpp).enumerate() {
+                    baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, layer, out, w * bpp, w * h * bpp);
+                }
+            } else {
+                baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
+            }
             let nonzero = raw.chunks_exact(bpp).filter(|p| p.iter().any(|&b| b != 0)).count() as f64 / (w * h * d) as f64;
             let mut slices = String::new();
             if d > 1 {
                 let lit = raw.chunks_exact(w * h * bpp).filter(|s| s.iter().any(|&b| b != 0)).count();
                 let distinct = raw.chunks_exact(bpp).collect::<std::collections::HashSet<_>>().len();
-                slices = format!(" depth={d} slices_nonzero={lit} distinct_texels={distinct}");
+                let label = if array { "layers" } else { "depth" };
+                slices = format!(" {label}={d} slices_nonzero={lit} distinct_texels={distinct} slice_hashes=[{}]", slice_hashes(&raw, w * h * bpp).join(","));
             }
             let name = format!("p{num}_{key:x}_f{}_{w}x{h}.ppm", info.format);
             let mut out = format!("P6\n{w} {}\n255\n", h * d).into_bytes();
