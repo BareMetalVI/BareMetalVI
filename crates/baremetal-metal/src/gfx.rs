@@ -2814,7 +2814,10 @@ impl crate::metal::Compiler {
                     .layouts()
                     .objectAtIndexedSubscript(VERTEX_BUFFERS + s.slot);
                 l.setStride(s.stride);
-                l.setStepFunction(if s.per_instance {
+                l.setStepFunction(if s.constant {
+                    l.setStepRate(0);
+                    MTLVertexStepFunction::Constant
+                } else if s.per_instance {
                     MTLVertexStepFunction::PerInstance
                 } else {
                     MTLVertexStepFunction::PerVertex
@@ -3943,7 +3946,8 @@ fn rectangle_arguments([vertices, instances, first, instance]: [u32; 4]) -> Opti
 /// the count should be) kept the GPU at 100 % until the process was gone, and the driver then
 /// kept the process's 19 GB. Guess: no draw of the title's comes near either limit.
 /// Bound at 20 and up, apart from the converter's slots. `at`: the record's index, its words,
-/// whether a count applies, 1 for a rectangle list's record, 2 for a dispatch's or a mesh
+/// whether a count applies, 1 for a rectangle list's record, 5 for an indexed one of one
+/// rectangle (`DrawCall::InstancedRect`: (4, instances, 0, first instance)), 2 for a dispatch's or a mesh
 /// dispatch's (three words), 4 for a `DispatchMeshX` record (X only). After the words it runs, `out` holds the words the record asked for
 /// (`BAREMETAL_TRACE_GPU_FAILS`).
 const GATE: &str = r#"
@@ -3996,6 +4000,13 @@ kernel void gate(device const uint *count [[buffer(20)]],
         out[1] = run && r[1] == 1u ? r[0] / 3u : 0u;
         out[2] = 0u;
         out[3] = run ? r[2] / 3u : 0u;
+    } else if (at.w == 5u) {
+        // An indexed record of one rectangle (indices 0, 1, 2, ...): its instances, one strip each.
+        bool one = r[0] >= 3u && r[0] <= 5u && r[2] + r[3] == 0u;
+        out[0] = 4u;
+        out[1] = run && one ? r[1] : 0u;
+        out[2] = 0u;
+        out[3] = r[4];
     } else if (at.w == 3u) {
         ulong vertices = ulong(out[0] / 3) * 6;
         ulong first = ulong(out[2]) * 2;
@@ -4403,12 +4414,13 @@ impl Metal {
             }
             for d in &rp.draws {
                 let words = match d.call {
-                    DrawCall::Indexed { .. } => 5,
+                    DrawCall::Indexed { .. } | DrawCall::InstancedRect => 5,
                     DrawCall::Arrays { .. } | DrawCall::Rects => 4,
                     DrawCall::Mesh { .. } => 3,
                 };
                 let kind = match d.call {
                     DrawCall::Rects => 1,
+                    DrawCall::InstancedRect => 5,
                     DrawCall::Mesh { groups: [0, 1, 1] } => 4,
                     DrawCall::Mesh { .. } => 2,
                     _ if d.topology == Topology::Rectangles => 3,
@@ -4485,7 +4497,7 @@ impl Metal {
         let active_draw = |d: &Draw<'_, Metal>| {
             let first_bit = match (d.pipeline.mesh.is_some(), d.call) {
                 (true, DrawCall::Mesh { .. }) => STAGE_BIT_MESH,
-                (false, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects) => STAGE_BIT_VERTEX,
+                (false, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects | DrawCall::InstancedRect) => STAGE_BIT_VERTEX,
                 _ => return None,
             };
             if d.pipeline.targetless != targetless || (d.indirect.is_none() && empty_draw(&d.call)) {
@@ -4525,7 +4537,7 @@ impl Metal {
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh.is_some(), d.call) {
                 (true, DrawCall::Mesh { .. }) => MTLRenderStages::Mesh,
-                (false, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects) => MTLRenderStages::Vertex,
+                (false, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects | DrawCall::InstancedRect) => MTLRenderStages::Vertex,
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| eprintln!("metal: a mesh draw of a vertex pipeline, or the reverse, is dropped"));
@@ -4719,7 +4731,7 @@ impl Metal {
                 unsafe { e.setVertexBuffer_offset_atIndex(Some(args), at, DRAW_ARGUMENTS) };
                 match (d.call, d.index_buffer) {
                     (DrawCall::Mesh { .. }, _) => unreachable!("mesh handled above"),
-                    (DrawCall::Arrays { .. } | DrawCall::Rects, _) => {
+                    (DrawCall::Arrays { .. } | DrawCall::Rects | DrawCall::InstancedRect, _) => {
                         set_index_type(&e, 0);
                         // SAFETY: as above.
                         unsafe { e.drawPrimitives_indirectBuffer_indirectBufferOffset(prim, args, at) };
@@ -4783,7 +4795,7 @@ impl Metal {
                         )
                     };
                 }
-                DrawCall::Rects => unreachable!("an indirect-only call, and so empty here"),
+                DrawCall::Rects | DrawCall::InstancedRect => unreachable!("an indirect-only call, and so empty here"),
                 DrawCall::Indexed {
                     index_count,
                     instance_count,
@@ -4890,7 +4902,7 @@ fn empty_draw(call: &DrawCall) -> bool {
         }
         DrawCall::Mesh { groups } => groups.contains(&0),
         // Only an indirect call.
-        DrawCall::Rects => true,
+        DrawCall::Rects | DrawCall::InstancedRect => true,
     }
 }
 
