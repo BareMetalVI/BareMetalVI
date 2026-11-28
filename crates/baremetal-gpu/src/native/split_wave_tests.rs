@@ -3494,3 +3494,86 @@ fn a_barrier_loop_of_two_trips_unrolled_sums_its_vote_twice_on_the_gpu() {
     }
     assert_eq!(got, [2720; 128]);
 }
+
+/// An accumulator reads its destination as a source: `v_fmac_f32 v3, 0, 0` keeps each lane's own
+/// `v3` (the lane's index as a float), which is not the same in every lane, so the first lane
+/// read after it is the console wave's lane 0 in both halves. It was taken as uniform (the
+/// destination's old value read as what only lanes outside EXEC keep): lanes 32-63 read 32.0.
+#[test]
+fn a_first_lane_read_of_an_accumulator_reads_lane_0_in_both_halves() {
+    let mut w = vec![0x7E06_0D00, 0xD52B_0003, 0x0001_0080]; // v_cvt_f32_u32 v3, v0; v_fmac_f32 v3, 0, 0
+    w.extend([0x7E1A_0503, 0x7E04_020D, V_LSHLREV_V1_2_V0]); // v_readfirstlane_b32 s13, v3; v_mov_b32 v2, s13
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..64], [0f32.to_bits(); 64]);
+    assert_eq!(got[64..], [64f32.to_bits(); 64]);
+}
+
+/// A uniform value (user SGPR `s4`) written under an EXEC a scalar move narrowed to lanes 8 and
+/// 9, with no branch around it: every thread runs the write, and those outside EXEC keep their
+/// old `v3` (their index). The first lane read is lane 8's, the uniform value. It was taken as
+/// uniform because it was made under the read's own EXEC, and each half read its first thread:
+/// lanes 0-31 read 0 and lanes 32-63 read 32.
+#[test]
+fn a_first_lane_read_of_a_uniform_value_written_under_a_narrowed_exec_is_the_first_lane_ons() {
+    let mut w = vec![0x7E06_0300]; // v_mov_b32 v3, v0
+    w.extend(S_MOV_EXEC_LANES_8_9);
+    w.extend([0x7E06_0204, 0x7E1A_0503, S_MOV_EXEC_ALL, 0x7E04_020D, V_LSHLREV_V1_2_V0]); // v_mov_b32 v3, s4; v_readfirstlane_b32 s13, v3; ..; v_mov_b32 v2, s13
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 77);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, [77; 128]);
+}
+
+/// [`a_first_lane_read_of_a_uniform_value_written_under_a_narrowed_exec_is_the_first_lane_ons`]
+/// in a 32-lane wave, one host wave: the plain read takes the first host thread, which is
+/// outside EXEC.
+#[test]
+fn a_first_lane_read_under_a_narrowed_exec_in_a_32_lane_wave_is_the_first_lane_ons() {
+    let w = [
+        0x7E06_0300, // v_mov_b32 v3, v0
+        0xBEFE_03FF, 0x0000_0300, // s_mov_b32 exec_lo, 0x300
+        0x7E06_0204, // v_mov_b32 v3, s4
+        0x7E1A_0503, // v_readfirstlane_b32 s13, v3
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0x7E02_020D, // v_mov_b32 v1, s13
+        0x3406_0082, 0xDC70_8000, 0x0002_0103, // v_lshlrev_b32 v3, 2, v0; global_store_dword v3, v1, s[2:3]
+        S_ENDPGM,
+    ];
+    assert_eq!(refusal32(&w), None);
+    let got = run32(&w, 77);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, [77; 32]);
+}
+
+/// The lanes the loop of [`loop_lanes_leave_apart32`] leaves `~EXEC` set in, made EXEC after
+/// it: on the console every lane but those of the last pass (`l & 7 == 7`) writes 1. A lane's
+/// own bit of `s9` is 0 on the host (its last pass had it on), so no lane wrote. Refused on the
+/// fast path, and lockstep gives the console's value.
+#[test]
+fn a_mask_a_loop_lanes_leave_apart_writes_made_exec_after_it_is_the_waves() {
+    let w = loop_lanes_leave_apart32(&[
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xBEFE_0309, // s_mov_b32 exec_lo, s9
+        0x7E02_0281, // v_mov_b32 v1, 1
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+    ]);
+    assert_eq!(refusal32(&w), None);
+    let got = run32(&w, 0);
+    if got.is_empty() {
+        return;
+    }
+    let want: Vec<u32> = (0..32).map(|l| u32::from(l & 7 != 7)).collect();
+    assert_eq!(got, want);
+}

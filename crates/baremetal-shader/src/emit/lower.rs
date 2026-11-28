@@ -460,10 +460,16 @@ struct Lower<'a> {
     kept: Map<Value, (Value, Option<Value>, Option<Value>)>,
     /// A guarded write whose kept old value has no DXIL form: why.
     kept_missing: Map<Value, Why>,
+    /// VGPR values written with no guard ([`Lower::write_placed`]): every host thread that ran
+    /// the writing instruction holds the new value ([`Lower::wave_uniform`]).
+    whole_writes: Set<Value>,
     /// The EXEC dwords of the instruction being lowered when it is a VALU instruction that reads
     /// no other lane ([`exec_reader`]): its read of a guarded write made under the same EXEC sees
     /// only lanes the guard holds.
     reading_exec: Option<(Option<Value>, Option<Value>)>,
+    /// Whether the instruction being lowered runs under an EXEC narrower than the lanes that
+    /// reach it (the structure's guard), set even where its result is scalar and unguarded.
+    narrowed_exec: bool,
     /// Set while a guarded write reads the old value it keeps, which is no read of that value's
     /// own kept values.
     keeping: bool,
@@ -1383,7 +1389,9 @@ impl<'a> Lower<'a> {
             read_phis: HashSet::new(),
             kept: Map::default(),
             kept_missing: Map::default(),
+            whole_writes: Set::default(),
             reading_exec: None,
+            narrowed_exec: false,
             keeping: false,
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
@@ -2503,6 +2511,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 self.reading_exec = exec_reader(&p.blocks[b].insts[i]);
+                self.narrowed_exec = self.x.st.guards[b].get(i).is_some_and(|g| g.is_some());
                 let lowered = if self.synchronized {
                     self.predicate_inst(b, i)
                 } else if self.paired {
@@ -2511,6 +2520,7 @@ impl<'a> Lower<'a> {
                     self.inst(b, i)
                 };
                 self.reading_exec = None;
+                self.narrowed_exec = false;
                 lowered?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
@@ -3533,12 +3543,16 @@ impl<'a> Lower<'a> {
                 Atom::Constant(_) => None,
             })
             .chain([v])
-            .filter_map(|x| self.def_block.get(&x).copied())
+            .flat_map(|x| self.def_blocks_through_joins(x))
             .collect();
+        // The ballot of `v` is taken where `v` is made ([`Self::mask_dword`]); a join after the
+        // loop is made where the lanes are back together.
         let at = self.def_block.get(&v).copied();
         let left = loops.iter().any(|body| {
             !body.contains(&self.cur_ir)
-                && defs.iter().any(|d| body.contains(d))
+                // The mask's atoms, or the register's own making: per lane, a lane's bit of
+                // `~EXEC` from its last pass is 0, so that mask can fold to no lane at all.
+                && (defs.iter().any(|d| body.contains(d)) || self.made_in_loop(v, body))
                 // A ballot in the loop holds the lanes still looping; one after it, every
                 // lane's own bit, right where each lane's is.
                 && (data && at.is_some_and(|b| body.contains(&b)) || !self.kept_after_leaving(v, body, 0))
@@ -3550,27 +3564,104 @@ impl<'a> Lower<'a> {
     /// last pass gave it: every mask the loop writes that `v` is made of keeps a lane's bit
     /// once the lane has left ([`LeftBit::Kept`]).
     fn kept_after_leaving(&self, v: Value, body: &Set<usize>, depth: u32) -> bool {
+        if !self.made_in_loop(v, body) {
+            return true;
+        }
         if depth > 32 {
             return false;
         }
         let Some(&b) = self.def_block.get(&v) else { return true };
         if body.contains(&b) {
-            return self.left_bit(v, v, body, 0) == LeftBit::Kept;
+            return self.left_bit(v, body, &[], 0) == LeftBit::Kept;
         }
-        // Made after the loop: of what it reads.
+        // Made after the loop: of what it reads, or, at a join on the loop's exits, of what the
+        // edges out of the loop bring (each lane leaves along one of them). Joins further on
+        // join a register's other uses too; they are taken as kept.
         match self.def_inst(v) {
             Some(i) if matches!(i.fields, Fields::Sop { .. }) => i
                 .reads
                 .iter()
                 .all(|&(r, x)| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) || self.kept_after_leaving(x, body, depth + 1)),
-            _ => true,
+            Some(_) => true,
+            None => {
+                let preds = &self.x.p.blocks[b].preds;
+                match self.x.p.blocks[b].phis.iter().find(|ph| ph.value == v) {
+                    Some(phi) => phi
+                        .args
+                        .iter()
+                        .zip(preds)
+                        .filter(|&(&a, q)| a != v && body.contains(q))
+                        .all(|(&a, _)| self.kept_after_leaving(a, body, depth + 1)),
+                    None => true,
+                }
+            }
         }
     }
 
+    /// Whether lane mask `v` is made, through scalar instructions and joins of lane masks (EXEC
+    /// aside), of a lane mask made in the loop `body`. Scalar data and SCC (a mask selected by a
+    /// compare of a counter) are not followed: that is no loop-carried lane mask. Past many
+    /// steps, taken as so.
+    fn made_in_loop(&self, v: Value, body: &Set<usize>) -> bool {
+        let p = self.x.p;
+        let st = self.x.st;
+        let mask = |x: Value| st.masks.contains_key(&x) || st.highs.contains_key(&x);
+        let (mut work, mut seen) = (vec![v], Set::default());
+        while let Some(x) = work.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if seen.len() > 256 {
+                return true;
+            }
+            let Some(&b) = self.def_block.get(&x) else { continue };
+            if body.contains(&b) {
+                return true;
+            }
+            match self.def_inst(x) {
+                Some(i) if matches!(i.fields, Fields::Sop { .. }) => work.extend(
+                    i.reads
+                        .iter()
+                        .filter(|&&(r, y)| matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1) && mask(y))
+                        .map(|&(_, y)| y),
+                ),
+                Some(_) => {}
+                None => {
+                    if let Some(phi) = p.blocks[b].phis.iter().find(|ph| ph.value == x) {
+                        work.extend(phi.args.iter().copied().filter(|&y| mask(y)));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The blocks that define `x` and, where `x` is a join, what its edges bring (a few joins
+    /// deep): a join after a loop of what the loop made counts as made in the loop.
+    fn def_blocks_through_joins(&self, x: Value) -> Vec<usize> {
+        let p = self.x.p;
+        let (mut out, mut work, mut seen) = (Vec::new(), vec![(x, 0u32)], Set::default());
+        while let Some((x, depth)) = work.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            let Some(&b) = self.def_block.get(&x) else { continue };
+            out.push(b);
+            if depth < 8
+                && self.def_inst(x).is_none()
+                && let Some(phi) = p.blocks[b].phis.iter().find(|ph| ph.value == x)
+            {
+                work.extend(phi.args.iter().map(|&a| (a, depth + 1)));
+            }
+        }
+        out
+    }
+
     /// The bit of lane mask `v`, made in the loop `body`, in a lane that has left the loop, as a
-    /// later pass leaves it: EXEC and VALU results (compares, carries) are 0 there, and the
-    /// header's join of `root` is the bit the lane had. Scalar operations combine these.
-    fn left_bit(&self, v: Value, root: Value, body: &Set<usize>, depth: u32) -> LeftBit {
+    /// later pass leaves it: EXEC and VALU results (compares, carries) are 0 there, and a
+    /// header's join is the bit the lane had when its back edges bring that bit back, taking
+    /// the join's own as kept on the way round (`assumed`). Scalar operations combine these.
+    fn left_bit(&self, v: Value, body: &Set<usize>, assumed: &[Value], depth: u32) -> LeftBit {
         use LeftBit::{Kept, One, Unknown, Zero};
         if depth > 32 {
             return Unknown;
@@ -3585,12 +3676,20 @@ impl<'a> Lower<'a> {
             let back = |n: usize| body.contains(&p.blocks[b].preds[n]) && self.rpo[p.blocks[b].preds[n]] >= self.rpo[b];
             let header = (0..phi.args.len()).any(back);
             if header {
-                // What the back edges bring is `root` itself: the bit the lane left with.
-                let loops_root = (0..phi.args.len()).filter(|&n| back(n)).all(|n| phi.args[n] == root);
-                return if loops_root { Kept } else { Unknown };
+                // Kept when each back edge brings the bit back unchanged in a lane that has left,
+                // given that the join itself holds it.
+                if assumed.contains(&v) {
+                    return Kept;
+                }
+                let mut more = assumed.to_vec();
+                more.push(v);
+                let kept = (0..phi.args.len())
+                    .filter(|&n| back(n))
+                    .all(|n| self.left_bit(phi.args[n], body, &more, depth + 1) == Kept);
+                return if kept { Kept } else { Unknown };
             }
             // A join inside the loop: the same on every edge, or not known.
-            let mut bits = phi.args.iter().map(|&a| self.left_bit(a, root, body, depth + 1));
+            let mut bits = phi.args.iter().map(|&a| self.left_bit(a, body, assumed, depth + 1));
             let first = bits.next().unwrap_or(Unknown);
             return if bits.all(|x| x == first) { first } else { Unknown };
         };
@@ -3598,7 +3697,7 @@ impl<'a> Lower<'a> {
             match o {
                 Some(&Operand::Scalar { code, .. }) if code == EXEC || code == EXEC + 1 => Zero,
                 Some(&Operand::Scalar { code, .. }) => match inst.read(Reg::S(code)) {
-                    Some(x) => self.left_bit(x, root, body, depth + 1),
+                    Some(x) => self.left_bit(x, body, assumed, depth + 1),
                     None => Unknown,
                 },
                 Some(&Operand::Const(k)) => match crate::resource::inline(k) {
@@ -6124,7 +6223,13 @@ impl<'a> Lower<'a> {
         }
         match self.x.st.guards[b][i] {
             None => Ok(None),
-            Some(g) => Ok(Some(self.boolean(g, self.cur)?)),
+            Some(g) => {
+                // EXEC made of a mask a loop the lanes leave apart wrote (#5).
+                if let Some(e) = self.x.p.blocks[b].insts[i].read(Reg::S(EXEC)) {
+                    self.left_loop_mask(g, e, false)?;
+                }
+                Ok(Some(self.boolean(g, self.cur)?))
+            }
         }
     }
 
@@ -6187,10 +6292,17 @@ impl<'a> Lower<'a> {
                     if !read {
                         self.read_phis.remove(&o);
                     }
-                    let e = |r| inst.read(Reg::S(r));
+                    // A DPP write's guard is EXEC and its row and bank masks: which lanes it
+                    // skips is not EXEC's alone, so no reader is taken to see only written lanes.
+                    let dpp = matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some());
+                    let e = |r| inst.read(Reg::S(r)).filter(|_| !dpp);
                     self.kept.insert(new, (o, e(EXEC), e(EXEC + 1)));
                 }
                 self.s.m.select(self.cur, g, x, old)
+            }
+            (None, Reg::V(_)) => {
+                self.whole_writes.insert(new);
+                x
             }
             _ => x,
         };
@@ -6243,15 +6355,24 @@ impl<'a> Lower<'a> {
     }
 
     /// The phis the chain of guarded writes from `v` keeps, and why one link's kept value has
-    /// no DXIL form, if one has none.
+    /// no DXIL form, if one has none: as far as some lane is outside every guard on the way (two
+    /// writes under complementary guards keep nothing).
     fn kept_chain(&self, mut v: Value) -> (Vec<Value>, Option<Why>) {
+        let st = self.x.st;
         let mut phis = Vec::new();
+        let mut outside: Vec<(Bool, bool)> = Vec::new();
         // A chain is as long as the writes of one register in a row; a loop's phi ends it.
         for _ in 0..256 {
+            let Some(&(old, lo, _)) = self.kept.get(&v) else { break };
+            if let Some(g) = lo.and_then(|x| st.masks.get(&x).copied()) {
+                outside.push((g, false));
+            }
+            if !st.bools.meet(&outside) {
+                break;
+            }
             if let Some(&why) = self.kept_missing.get(&v) {
                 return (phis, Some(why));
             }
-            let Some(&(old, _, _)) = self.kept.get(&v) else { break };
             if self.phi_at.contains_key(&old) {
                 phis.push(old);
                 break;
@@ -12029,7 +12150,7 @@ impl<'a> Lower<'a> {
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
-                if let Some(r) = self.split_first_lane(inst, a)? {
+                if let Some(r) = self.split_first_lane(inst, a, self.narrowed_exec)? {
                     return int(self, r);
                 }
                 self.s.flags |= flags::WAVE_OPS;
@@ -17414,6 +17535,16 @@ impl<'a> Lower<'a> {
                 not_taken,
             } => {
                 // A negated condition branches the other way round.
+                // A per-lane branch on a mask a loop the lanes leave apart wrote (#5): the
+                // register the branch tests.
+                if !self.console_cf
+                    && let Some(last) = self.x.p.blocks[b].insts.last()
+                {
+                    let r = if last.name().contains("vcc") { crate::ir::VCC } else { EXEC };
+                    if let Some(v) = last.read(Reg::S(r)) {
+                        self.left_loop_mask(when, v, false).map_err(|w| unsupported(offset, w))?;
+                    }
+                }
                 let (cond, taken, not_taken) = if self.console_cf {
                     (self.console_branch(b).map_err(|w| unsupported(offset, w))?, taken, not_taken)
                 } else { match self.x.st.bools.node(when) {
@@ -18938,14 +19069,17 @@ fn barrier_phases(p: &Program) -> Vec<Option<u64>> {
 }
 
 /// The EXEC dwords `i` reads when it reads a VGPR only in the lanes EXEC holds: a VALU
-/// instruction that reads no other lane (no DPP, `v_readlane`, `v_writelane` or permute; a
-/// compare's bit and `v_readfirstlane`'s lane are EXEC's), a memory access or an export. Its
+/// instruction that reads no other lane (no DPP, `v_readfirstlane`, `v_readlane`, `v_writelane`
+/// or permute; a compare's bit is EXEC's), a memory access or an export. Its
 /// reads in the lanes outside EXEC do not matter ([`Lower::read_kept`]).
 fn exec_reader(i: &Inst) -> Option<(Option<Value>, Option<Value>)> {
     let n = i.name();
     let lanes_own = match &i.fields {
+        // `v_readfirstlane_b32` outside lockstep reads the first host thread, which can be one
+        // outside EXEC when no branch narrowed it.
         Fields::Valu(v) => {
             v.dpp.is_none()
+                && !n.starts_with("v_readfirstlane")
                 && !n.starts_with("v_readlane")
                 && !n.starts_with("v_writelane")
                 && !n.starts_with("v_permlane")
@@ -20634,6 +20768,48 @@ mod tests {
             S_ENDPGM,
         ];
         assert_eq!(refusal(&uniform), None);
+        // `~EXEC` made EXEC after the loop: on the console the lanes that left early write; a
+        // lane's own bit is 0 on the host (its last pass had it on), so none would.
+        let as_exec = [
+            0x3608_0087, // v_and_b32 v4, 7, v0
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+            0x7D8C_0905, // v_cmp_ge_u32 vcc_lo, v5, v4
+            0xBE89_077E, // s_not_b32 s9, exec_lo
+            0x8A7E_6A7E, // s_andn2_b32 exec_lo, exec_lo, vcc_lo
+            0xBF89_FFFB, // s_cbranch_execnz loop
+            0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+            0xBEFE_0309, // s_mov_b32 exec_lo, s9
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+            0x7D84_0280, // v_cmp_eq_u32 vcc_lo, 0, v1
+            0xBF87_0001, // s_cbranch_vccnz
+            0xBE83_0380, // s_mov_b32 s3, 0
+            S_ENDPGM,
+        ];
+        assert_eq!(refusal(&as_exec), Some(super::LEFT_LOOP_MASK));
+        // Two exits, so `~EXEC` reaches the read through a join at the loop's exit (each exit
+        // edge brings its own `s_not`), read by `v_cndmask`.
+        let two_exits = [
+            0x3608_0087, // v_and_b32 v4, 7, v0
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+            0x7D8C_0905, // v_cmp_ge_u32 vcc_lo, v5, v4
+            0x8A7E_6A7E, // s_andn2_b32 exec_lo, exec_lo, vcc_lo
+            0xBE89_077E, // s_not_b32 s9, exec_lo
+            0xBF88_0002, // s_cbranch_execz END
+            0xBE89_077E, // s_not_b32 s9, exec_lo
+            0xBF89_FFF9, // s_cbranch_execnz loop
+            0xBEFE_03C1, // END: s_mov_b32 exec_lo, -1
+            0xD501_0001,
+            0x0025_0280, // v_cndmask_b32 v1, 0, 1, s9
+            0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+            0xDC70_8000,
+            0x0002_0103, // global_store_dword v3, v1, s[2:3]
+            S_ENDPGM,
+        ];
+        assert_eq!(refusal(&two_exits), Some(super::LEFT_LOOP_MASK));
     }
 
     #[test]
@@ -20694,6 +20870,31 @@ mod tests {
         let mut one = both;
         one[8] = 0xBF80_0000; // s_nop 0
         assert!(refusal(&one).is_some(), "a kept timestamp read outside the guard translated");
+        // The same writes reaching the read through a join (a uniform branch around another
+        // write): the edge brings what every lane wrote, no timestamp.
+        let joined = [
+            0xF490_0180,
+            0,           // s_memtime s[6:7]
+            0x7E02_0206, // v_mov_b32 v1, s6
+            0xBE8A_037E, // s_mov_b32 s10, exec_lo
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0x877E_6A0A, // s_and_b32 exec_lo, s10, vcc_lo
+            0x7E02_0282, // v_mov_b32 v1, 2
+            0x8A7E_6A0A, // s_andn2_b32 exec_lo, s10, vcc_lo
+            0x7E02_0283, // v_mov_b32 v1, 3
+            0xBEFE_030A, // s_mov_b32 exec_lo, s10
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF85_0001, // s_cbranch_scc1: s0 == 0 keeps what the two writes left
+            0x7E02_0284, // v_mov_b32 v1, 4
+            0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+            0xDC70_8000,
+            0x0002_0103, // global_store_dword v3, v1, s[2:3]
+            S_ENDPGM,
+        ];
+        assert_eq!(refusal(&joined), None);
+        let mut joined_one = joined;
+        joined_one[8] = 0xBF80_0000; // s_nop 0
+        assert!(refusal(&joined_one).is_some(), "a kept timestamp joined and read translated");
     }
 
     #[test]

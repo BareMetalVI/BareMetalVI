@@ -536,11 +536,19 @@ first lane on in its 64-lane EXEC, and every lane sees that value. In a group of
 
 The tails of the culling compute programs end in such a read.
 
-`Lower::split_first_lane` (`lower/halves.rs`) is a port to `dev` of marcus-4's fix on the public
-repository (`fix/readfirstlane-split-wave`). It takes one of four routes:
+`waveReadLaneFirst` also ignores EXEC where a scalar move or `v_cmpx` narrowed it with no branch
+around: every thread still runs, and the first host thread can be outside EXEC. That holds in a
+32-lane program too (one host wave a console wave): with EXEC set to lanes 8 and 9 and a user
+SGPR written to a VGPR there, every lane read thread 0's old value, 0, where the console gives
+the SGPR.
 
-* **A value the same in every lane of the console wave** (`Lower::wave_uniform`) keeps the
-  per-half read, which is then exact. Uniform here means:
+`Lower::split_first_lane` (`lower/halves.rs`) is a port to `dev` of marcus-4's fix on the public
+repository (`fix/readfirstlane-split-wave`), extended to the narrowed EXEC of one host wave. It
+takes one of five routes:
+
+* **A value the same in every host thread of the console wave** (`Lower::wave_uniform`) keeps
+  the plain read, which is then exact: each host wave's first thread holds it, whichever lanes
+  EXEC holds. Uniform here means:
   * constants, and SGPR inputs (user data);
   * scalar instructions and scalar loads of uniform values. A lane mask a scalar instruction
     reads as a number counts too, but only with the halves on: then it is the console's 64 bits
@@ -551,9 +559,17 @@ repository (`fix/readfirstlane-split-wave`). It takes one of four routes:
     (`uniform_join`). At a join some lanes reach by a per-lane branch, a lane holds what its own
     edge brought, so every edge must bring the same value. This condition was added in the port:
     `dev` lowers per lane.
-  * VALU instructions of uniform values with no DPP and no lane mask operand, made under the
-    read's own EXEC or the entry EXEC. Their read of their destination's old value does not
-    count: only lanes outside EXEC keep it.
+  * VALU instructions of uniform values with no DPP and no lane mask operand, written with no
+    guard (`Lower::whole_writes`): every thread that ran them holds the new value. A write
+    under a narrowed EXEC with no branch around it leaves the old value in the threads outside,
+    so it is not uniform. The destination's old value counts as a source only for
+    instructions that use it (`reads_own_dst`: accumulators such as `v_fmac_f32`, swaps, lane
+    writes, 16-bit and packed results, SDWA and `op_sel` destinations).
+  * nothing made in a loop the lanes leave at different passes (`lane_loops`), read after it:
+    each lane holds what its own last pass made, a scalar too.
+* **In a console wave of one host wave, under a narrowed EXEC** (the structure's guard, which
+  a scalar result does not take), the lane is the lowest bit of EXEC, read in the host wave
+  (`wide_read_lane`).
 * **Otherwise, with the halves off,** the read is refused with `FIRST_LANE_ACROSS_HALVES`.
   `lower_program` then lowers the program again with the console's lanes, which turn the halves
   on, as it does for masks it cannot see into. A program none of whose reads needs the exchange
@@ -571,7 +587,6 @@ repository (`fix/readfirstlane-split-wave`). It takes one of four routes:
 
 Notes:
 
-* **guess:** the entry EXEC of a compute wave holds every lane any later EXEC turns on.
 * **An empty EXEC** reads lane 0, as the RDNA 2 ISA gives (`v_readfirstlane_b32`). The lane
   selector `lockstep_first_lane` already did not wrap to lane 31 on `dev`. evan-kolberg found that
   wrap in review: `FirstbitLo(0)` is all ones, which plus 32 gives 31. There was no test for it
@@ -579,8 +594,10 @@ Notes:
 * **Not changed:** `split_scc` still counts an SCC made from a first lane read as split, which the
   per-half reads of mesh programs need. So in a group of several console waves, nothing behind a
   branch on one exchanges. For compute that is now conservative, not wrong.
-* **One-wave groups** with a first lane read take console flow (`console::preferred`), which
-  already read it exactly: `wave32_tests::a_branch_on_a_first_lane_read_stays_one_wave_wide_through_console_flow`.
+* **Wave64 groups of one console wave** with a first lane read take console flow
+  (`console::preferred`), which already read it exactly:
+  `wave32_tests::a_branch_on_a_first_lane_read_stays_one_wave_wide_through_console_flow`.
+  Wave32 programs are not eligible and take the routes above.
 * **Tested** (`split_wave_tests`, Metal, two console waves per group):
 
   | Test | `dev` | Now |
@@ -590,6 +607,13 @@ Notes:
   | `a_first_lane_read_with_exec_empty_reads_lane_0` | 0 and 32 | 0 (64) |
   | `a_first_lane_read_in_a_branch_some_lanes_skip_is_the_console_waves` | lanes 32-39 read 32 | 0, through predication |
   | `a_first_lane_read_of_a_wave_uniform_value_stays_in_its_half` (guards the per-half read) | right | still per half, not exchanged |
+  | `a_first_lane_read_of_an_accumulator_reads_lane_0_in_both_halves` (`v_fmac_f32`) | 32.0 in lanes 32-63 | 0.0 (64.0) |
+  | `a_first_lane_read_of_a_uniform_value_written_under_a_narrowed_exec_is_the_first_lane_ons` | 0 and 32 | the SGPR |
+  | `a_first_lane_read_under_a_narrowed_exec_in_a_32_lane_wave_is_the_first_lane_ons` (one 32-lane wave) | 0 | the SGPR |
+
+  The last three were found in review of the first version, which took the first two as
+  uniform (made under the read's own EXEC; the accumulator's own read not counted) and did not
+  cover one host wave.
 
 ### A guarded write that keeps a value with no DXIL form
 
@@ -606,14 +630,19 @@ reason. `live_edges` also follows a result that reaches a phi, and `fill_phis` r
 edge. The rule applies only where some lane outside the guards reads:
 
 * an instruction that reads a VGPR only in EXEC's lanes (`exec_reader`: VALU without DPP, lane
-  reads or permutes; memory accesses; exports) reads past a write only in its lanes outside each
-  guard up to there;
+  reads, first lane reads or permutes; memory accesses; exports) reads past a write only in its
+  lanes outside each guard up to there. A first lane read is not one: outside lockstep it can
+  take a thread outside EXEC.
 * this is asked of the structuriser's lane masks (`Bools::meet`). So a read under the write's own
   EXEC, or under one inside it, keeps nothing. Two writes under complementary guards, an if/else
-  made straight, keep nothing for a read under their join's EXEC.
+  made straight, keep nothing for a read under their join's EXEC, nor for a join after them
+  (`kept_chain`; the first version refused that join).
+* a DPP write's guard is EXEC and its row and bank masks, so it is recorded as unknown: no read
+  is taken to see only lanes it wrote.
 
 Tests: `lower::tests::a_guarded_writes_kept_value_read_outside_the_guard_is_read` (refused
-outside; translated under the same EXEC and under complementary guards), and on Metal
+outside; translated under the same EXEC and under complementary guards, read directly or stored
+through a join; refused through the join with one guard), and on Metal
 `split_wave_tests::a_guarded_write_keeping_a_value_with_no_form_read_outside_it_is_refused`
 (translated with 0 on `dev`) and `a_guarded_write_keeps_a_join_in_the_lanes_outside_it` (7 and 5
 kept through a join, not 0).
@@ -632,10 +661,26 @@ last pass left it. A lane mask the loop writes, read after it, is then wrong in 
 
 `Lower::left_loop_mask` refuses those reads outside console flow with "a lane mask read after a
 loop its lanes leave at different passes". These are the loops with a per-lane exit
-(`lane_loops`), read from outside:
+(`lane_loops`), read from outside, as data, by `v_cndmask` or a carry-in, as EXEC (an
+instruction's guard) or as a per-lane branch's condition:
 
 * a ballot taken in such a loop;
-* any read of a mask whose bit can change in a lane that has left (`left_bit`).
+* any read of a mask whose bit can change in a lane that has left (`left_bit`). A loop header's
+  join keeps the bit when its back edges bring it back unchanged, taking the join's own as kept
+  on the way round (`s_or s, s, exec` gathers).
+
+Whether the mask comes from the loop is asked of its atoms and of the register's own making,
+through scalar instructions and joins of lane masks after the loop (`made_in_loop`). The atoms
+alone miss `~EXEC` made EXEC after the loop: per lane its bit from the lane's last pass is 0, so
+the structuriser folds it to no lane, and on Metal no lane wrote where the console's early
+leavers do. Two limits keep this to the loop's lane masks; without them, 28 more programs of
+the corpus below were refused for no lane mask of the loop's:
+
+* scalar data and SCC are not followed (2 of them: a mask `s_cselect` makes from a compare of a
+  counter the loop counts);
+* a join on the loop's exits is read through the edges out of the loop, each lane leaving along
+  one, and joins further on are taken as kept (26 of them: a register the loop wrote, joined
+  far down the program with its other uses before its use as a mask).
 
 A ballot of a mask made after the loop (a copy) is taken where every lane is, of each lane's own
 bit, so it stands when those bits are kept. Console flow and lockstep leave loops wave-wide, so a
@@ -647,7 +692,8 @@ wave32 compute program with lockstep (`lockstep::fits`), and both read the conso
 
 Tests: `lower::tests::a_mask_read_after_a_loop_its_lanes_leave_apart_is_refused` (refused as
 data; translated with EXEC put back from the gathered mask, for a copy after the loop, and for a
-uniform exit). On Metal, `split_wave_tests`:
+uniform exit; refused for `~EXEC` made EXEC, and for `~EXEC` joined at a loop of two exits,
+which the first version translated). On Metal, `split_wave_tests`:
 
 * `a_mask_a_loop_lanes_leave_apart_writes_read_after_it_is_the_waves`: a 32-lane wave, retried
   with lockstep. The ballot reads every lane (on `dev` 133ee878 each lane read the lanes still
@@ -655,6 +701,10 @@ uniform exit). On Metal, `split_wave_tests`:
   gathered mask's own bit stays on the fast path and reads 1 in every lane.
 * `a_mask_a_loop_lanes_leave_apart_writes_is_the_waves_after_it_in_console_flow`: wave64, 64
   threads. Each lane's bit of `~EXEC` read 0 on `dev`.
+* `a_mask_a_loop_lanes_leave_apart_writes_made_exec_after_it_is_the_waves`: `~EXEC` made EXEC
+  after the loop, 32 lanes, retried with lockstep: the lanes that left early write. No lane
+  wrote before (found in review of the first version, which checked only data, `v_cndmask` and
+  carry-in reads).
 
 ### 16-bit accesses at a dword's last byte
 
@@ -700,14 +750,21 @@ The corpus is one headless run of 180 seconds (28 November 2026): 2,352 shaders,
 setup screens and the story load. It is much smaller than the 21,579-shader world corpus of #517,
 so the world's culling and light programs may not be in it. Swept with `dev` (5e9cd324, again at
 b92032f5, and last at 133ee878 after merging each) and with this change. At 133ee878: 2,231 then
-2,224 translated, nothing newly translated, 51 outputs changed, 7 newly refused. By commit:
+2,224 translated, nothing newly translated, 56 outputs changed, 7 newly refused. By fix, each
+checked by switching that fix off:
 
 | Change | Output changed | Newly refused |
 | --- | --- | --- |
-| First lane read | 30 compute (the read now exchanged, or console flow retried) | 4 compute |
+| First lane read | 28 compute (27 with the read exchanged or console flow retried, 1 reading EXEC's first lane in one host wave), 7 vertex (EXEC's first lane in one host wave) | 4 compute |
 | Guarded write | 6 pixel (a kept join now carries its value), 1 compute (lockstep) | 1 compute, 1 pixel, 1 vertex |
 | Loop mask | 3 compute (retried with console flow) | none |
 | 16-bit at byte 3 | 9 compute, 2 vertex | none |
+
+After review of the first version (51 outputs changed): the one-host-wave route changed 8 more
+(`cc41e8be7814d10f` and seven vertex programs), and 3 compute programs
+(`39321a95223001ed`, `77360df21e12ea43`, `9fc111d3be79364f`) translate as on `dev` again: their
+first lane read's value is written with no guard before it, now uniform, where the first version
+asked for the read's own EXEC or the entry EXEC and exchanged it.
 
 The compute program the guarded write sends to lockstep, `b5938a0a42c7ede0`, changed only at
 133ee878: the kept value its lanes outside the guard now read is built from a scalar joined where
