@@ -637,3 +637,63 @@ test of the real container, 39 ms in the game. In the game source and destinatio
 the steady state half of the dispatches find a huge dword there (a value like a finished node's child pointer
 where a count is expected). What gives the console a count there is not known; skipping the program
 (`BAREMETAL_SKIP_PIPELINES`) brings GPU time back to 114 ms a frame.
+
+## A held wait is broken after `BAREMETAL_HOLD_LIMIT`
+
+Issue #10: windowed runs (M1 Max 64 GB and M3 Max 36 GB, Series X) die entering the intro
+mission, at frames 799 and 807 on the M1 Max. The GPU stops reporting on a command buffer
+(`never reported on by the GPU`). Queues stay held behind fences 4 to 5 signals behind, and audio
+drops to 0. About 25 to 30 s later the title stops itself: it writes to address 0 at
+`image+0x23cf683`. Its crash reporter then faults at `image+0x55e56f8`. Windowed runs on an M5 Max
+(2026-11-28, `dev`) show the same holds without the crash: a barrier word read `now Some(0)` for
+7 s with 15 segments queued behind it, and fences one to four signals behind. Nothing on the macOS
+path broke a held wait: the Windows path's 10 s valve (`queue.rs`) was never ported, and
+`recover_lost` pays a lost command buffer only 30 s after it was committed, by when the title's
+watchdog may have fired.
+
+Now: `Held` notes when a queue head is first found held (`hold.rs`; before, only when an item was
+pushed, which counts the time it waited behind other held work). `Title::pump` breaks every head
+held for `BAREMETAL_HOLD_LIMIT` seconds before testing the queues (off unless set):
+
+- A segment's waits are dropped, so it runs at once.
+- A fence wait is popped.
+- A Signal or present is never broken: it is retried, and dropping it would lose a signal.
+
+Each break is logged as an error, with what held the head and its value now. `Stats::broken`
+counts the breaks. A title fence left behind by a command buffer the GPU never reports on is not
+a queue head, so no break raises it. Raising it is still left to `recover_lost`, 30 s after the
+commit; only the queues held behind it go on. So whether the break keeps a run past the title's
+watchdog is not shown. `stuck()` (the `pending queue work or incomplete fence` warning) times heads
+the same way and names fence-wait heads (`fence <key> wait for <value>, GPU at <reached>`), where
+they used to show `waits []`.
+
+The switches:
+
+- `BAREMETAL_TRACE_HOLD=1`: on macOS, logs each queue head the moment it is first found held and the moment it goes on, at info level: `hold: queue <q> held on value wait ["<address> cmp <D3D12 comparison> ref <reference> mask <mask> now <current value>"]` (only the waits that do not hold), `hold: queue <q> held on fence <title fence> wait for <value>, GPU at <reached>`, then `hold: queue <q> released after <time> (...)`. A signal or present not queued yet (a present waiting for a drawable, which happens most frames, or a signal the backend refused) is logged only at its release, and only when it was held for 1 s or more (`... released after <time> (a signal or present not queued yet)`). Tells apart the two ways a run stalls (#10): a queue held on a value wait or a fence wait that never comes (a `held` line with no `released`), against a stall where nothing is held. Each head is reported once however many pumps find it held, so a steady run logs a pair of lines per held head.
+- `BAREMETAL_HOLD_LIMIT=<seconds>`: on macOS, a queue head held this long has its wait broken, as a last resort for a run that is stuck. Off by default (unset, `0` or not a number: nothing is broken); why it is not on is below. Read when the title's device is made. Each break is an error line, `a held wait was broken after <time> (last resort, BAREMETAL_HOLD_LIMIT): queue <q>, <n> held, <what held it>`.
+
+Host policy, not console behaviour: a console wait is never broken. A broken wait lets work run
+before what it waited for, so its results may be wrong for a frame.
+
+Why it is off by default: two 600 s headless runs into a world load on the same build (M5 Max
+64 GB, Series X, 2026-11-28) went differently.
+
+- With the break off, waits that went on by themselves were held for up to 29.6 s, while the
+  GPU fell several signals behind during the load. Frames kept coming, slowly (4,345 to 4,719).
+- With `BAREMETAL_HOLD_LIMIT=20`, the break fired on such a wait. It waited for a barrier word to
+  reach 4347 while the word read 4346, written by work the GPU had been behind on for 24 s. The
+  GPU caught up 2 s later, then the title submitted nothing more and drew no frame for the last
+  five minutes.
+
+That is one run each, but slow waits are as long as the title's own watchdog (25 to 30 s, from
+the #404 reports, not from reading the title), so no limit under the watchdog is safe for every
+run. Set it by hand for a run that stalls for good. Tests:
+
+- `hold::tests::a_head_queued_behind_others_is_timed_from_when_it_is_held`
+- `hold::tests::the_break_releases_an_old_value_wait_and_an_old_fence_wait`
+- `hold::tests::pumped_reports_each_hold_and_release_once`
+- `hold::tests::a_head_that_runs_at_once_reports_no_hold`
+- `title::timer_cpu_tests::a_wait_nothing_satisfies_is_broken_after_the_limit`
+- `title::timer_cpu_tests::the_hold_limit_is_off_unless_set`
+
+Which command buffer the GPU never finishes is still open (#10).
