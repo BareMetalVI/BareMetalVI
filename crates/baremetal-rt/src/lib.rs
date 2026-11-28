@@ -385,7 +385,7 @@ pub fn callback_frame(slot: u64) -> Option<CallbackFrame> {
     let mut cpu: Cpu = unsafe { std::mem::zeroed() };
     let (mut rip, mut rsp) = (0u64, 0u64);
     // SAFETY: valid out pointers.
-    (unsafe { (rt.callback_context)(slot, &mut cpu, &mut rip, &mut rsp) } != 0).then(|| CallbackFrame {
+    (unsafe { (rt.callback_context)(slot, &mut cpu, &mut rip, &mut rsp) } != 0).then_some(CallbackFrame {
         gpr: cpu.r,
         xmm: cpu.x,
         rip,

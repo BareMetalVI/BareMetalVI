@@ -141,6 +141,7 @@ impl<'a> Image<'a> {
     ///   the compressed FH4 form) return the address of the code after the `try`, which the C++ runtime then jumps to
     ///   with the frame's registers; the funclet loads it with `lea rax, [rip + L]` (FH3), and FH4 also lists it;
     /// - in a function that calls `RtlUnwindEx` (the runtime itself), the labels it passes as the target.
+    ///
     /// Only targets inside the function.
     pub fn landing_pads(&self, f: &Func) -> Vec<u32> {
         let mut pads: Vec<u32> = self

@@ -242,6 +242,7 @@ pub fn lift_image_split(
     // Units are `per_unit` functions, further cut so no unit holds more than UNIT_BYTES of x86 code
     // (a few giant functions would otherwise make one unit take far longer than the rest).
     let (old, new): (Vec<_>, Vec<_>) = funcs.iter().cloned().partition(|(f, _)| extra.is_empty() || plain.contains(&f.begin));
+    #[allow(clippy::type_complexity)]
     let mut chunks: Vec<(String, &[(Func, Vec<Func>)])> = vec![];
     let (mut n_old, mut n_new) = (0, 0);
     for (list, ext) in [(&old, false), (&new, true)] {
