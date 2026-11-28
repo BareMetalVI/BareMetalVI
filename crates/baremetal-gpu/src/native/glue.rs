@@ -1014,6 +1014,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     note_present_gap();
     pass_present(resource);
     let shown = with_title(|t| {
+        super::rec_trace::present(t);
         let _ = t.ensure_queue(queue as usize);
         let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
         t.present(queue as usize, &keys)
@@ -3969,6 +3970,7 @@ pub(crate) fn execute_indirect(
                             pass_note(t, l, "indirect dispatch", "ran", true, max);
                         }
                         trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", "indirect", Some(records));
+                        super::rec_trace::note(t, l, &stage_hashes(l.pipeline), records, count, "ran");
                         l.list.set_compute_pipeline(&pso);
                         // The snapshots bracket one record: each is then its own command.
                         let each = flow_snapping();
@@ -4021,6 +4023,7 @@ pub(crate) fn execute_indirect(
                         if max > 0 {
                             flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
                         }
+                        super::rec_trace::note(t, l, &stage_hashes(l.pipeline), records, count, "dropped");
                         dropped_dispatch(t, l, "indirect", Some(records), &p);
                     }
                 }
