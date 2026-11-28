@@ -91,7 +91,7 @@ fn trips(p: &Program, lo: usize, hi: usize, latch: usize) -> Option<u32> {
     let mut carried = Vec::new();
     for (_, block) in p.blocks.iter().enumerate().filter(|&(b, _)| inside(b)) {
         for phi in &block.phis {
-            let (out, around): (Vec<(usize, Value)>, Vec<(usize, Value)>) =
+            let (out, around): (Vec<_>, Vec<_>) =
                 block.preds.iter().copied().zip(phi.args.iter().copied()).partition(|&(q, _)| !inside(q));
             if !out.is_empty() && around.len() == 1 {
                 carried.push((phi.value, out.iter().map(|o| o.1).collect::<Vec<_>>(), around[0].1));
@@ -177,7 +177,7 @@ fn eval(v: Value, defs: &HashMap<Value, &Inst>, env: &HashMap<Value, u32>, depth
 /// `at` of each copy an `s_nop` (each copy falls into the next; the last one out of the loop), and
 /// every branch outside the loop moved to its target's new place.
 fn rewrite(code: &[u8], list: &[Instruction], flows: &[Flow], lo: usize, hi: usize, at: usize, trips: u32) -> Option<Vec<u8>> {
-    let words: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = code.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
     let body = &words[lo / 4..hi / 4];
     let copies = trips as usize;
     if words.len() + (copies - 1) * body.len() > MAX_WORDS {
