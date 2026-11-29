@@ -4177,3 +4177,23 @@ fn submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbu
     crate::descriptor::forget(sb_key);
     drop(views);
 }
+
+/// Pass trace (#14): root constants and a root view are listed with their words, so a broken
+/// frame's view constants can be compared with a clean one's.
+#[test]
+fn the_pass_listing_names_root_views_and_constants() {
+    use crate::native::list::Root;
+    let Some((t, _pool)) = budget_title() else { return };
+    let mut words = vec![0u32; 128];
+    words[0] = 0x3f80_0000;
+    words[127] = 7;
+    let root: Vec<Option<Root<baremetal_metal::metal::Metal>>> =
+        vec![Some(Root::Constants(vec![1, 0xffff_ffff])), Some(Root::View(words.as_ptr() as u64)), Some(Root::View(0)), None];
+    let (reads, writes, _, _) = t.host.pass_views(&root, &[], None);
+    assert!(writes.is_empty());
+    assert_eq!(reads.len(), 3);
+    assert_eq!(reads[0], "0=const:00000001,ffffffff");
+    assert!(reads[1].starts_with(&format!("1=root:{:#x}:3f800000,00000000,", words.as_ptr() as u64)), "{}", reads[1]);
+    assert!(reads[1].ends_with(",00000007"));
+    assert_eq!(reads[2], "2=root:0x0:unreadable");
+}
