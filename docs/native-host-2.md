@@ -874,6 +874,30 @@ a cold cache.
 * **Heap comparison samplers, LOD clamps and `D3D12_SAMPLER_DESC`.** `SamplerDesc` and `dynamic_sampler_descriptor` carry `compare` (`MTLSamplerDescriptor` defaults to `Never`), `lod_min`, `lod_max` (clamping `lod_max = lod_min` when `mip == 0`), and `Address::MirrorOnce` (`MirrorClampToEdge`), and `descriptors::decode` decodes 13-dword `View::Sampler` (`sampler::d3d12_fields`) alongside 27-word `View::ConsoleSampler`.
 * **Checked on the GPU and in game (28 November, M5 Pro 48 GB, #16).** `native::tests::cube_tests` runs end-to-end GFX10 -> MSC -> Metal shaders sampling all six faces of a `TextureCube` with a `D3D12_SAMPLER_DESC`, sampling a mip-1 `Texture3D` view and a mip-1 `Texture1D` view, and evaluating `image_sample_c_lz` shadow comparisons with both `ConsoleSampler` and `D3D12_SAMPLER_DESC`. `gfx::heap_usage_tests::texture_views_reinterpret_cube_and_array_dimensions_and_refuse_invalid_shapes` and `descriptor::tests::image_words_encode_uav_mip_slice_from_word_two` cover view validation and UAV mip words. In game (Series S, headless), a 70 s world-entry run (`BAREMETAL_CONSOLE_PIPELINES=0`, 1,434 frames, 1,865 first binds) had 0 refused shaders and 0 GPU errors, and fresh-profile runs (`BAREMETAL_DATA_DIR`) on both `BAREMETAL_CONSOLE_PIPELINES=1` and `BAREMETAL_CONSOLE_PIPELINES=0` draw the full Brightness calibration box and publisher logo (`vertex f272259e344bd8d9` / `pixel 87141c47c3443436`) with bit-for-bit identical 1920x1080 targets covering all four quadrants and both diagonal triangles.
 
+## Atomics on a texture need Metal's `ShaderAtomic` usage (#54)
+
+The lighting's light-volume draw (no render target, see "Draws with no render target were
+dropped" in native-host.md) ORs each light's bit into a 27x15x192 R32_UINT 3D texture with
+`image_atomic_or` (dim 3D) and keeps tile bounds in two 27x15 2D textures. In the prison cell, on
+`dev`, the 3D grid held only its reset slice (`PASSTEX ... depth=192 slices_nonzero=1`, nonzero
+0.0052) after draws of 7 light volumes with a good index buffer and current views, and the room
+stayed dark. The host made UAV textures with `ShaderRead | ShaderWrite` only. Metal enables
+atomic operations on a texture through `MTLTextureUsageShaderAtomic`. Without it, an atomic on a
+3D R32_UINT texture took effect at depth slice 0 whatever slice it named, while an `image_store`
+through the same view reached the slice. `Metal::create_texture` (`ResourceBackend`) now adds `ShaderAtomic`
+to unordered-access R32_UINT textures. Other formats are left as they were: 64-bit atomics on
+R32G32_UINT (the alpha prepasses' `InterlockedMax`) go through their own path, and this was not
+checked for them. Test: `heap_tests::a_targetless_draw_ors_into_a_3d_unordered_view` (the bit
+landed at texel 28, (1, 1, 0), instead of 2053, (1, 1, 5), without the usage).
+
+## Mixed UAV and render-target water maps (#22)
+
+The Windows water selector accepts the four known shapes when used as UAVs. On Metal,
+the water test found that the color render-target flag had excluded the smaller shapes.
+The two smaller shapes are tested with both UAV and render-target flags. The 128×128 case also checks that a CPU write before the first completion survives.
+
+Set `BAREMETAL_TRACE_WATER_READBACK=1` to log admission and completion stages once per texture key and water shape.
+
 ## GPU tests run one at a time (#20)
 
 With libtest's default thread count (one per core), `cargo test -p baremetal-gpu` on a 16 GB M1 Pro hung the GPU within about a second: the kernel log showed the test binary at "a high water mark of 80 gpu command queues" after 0.5 s, WindowServer then blocked in the GPU driver for 120 s, and the kernel panicked. Run one test per process, serially, the whole crate passed (659 tests on 28 November) with the GPU healthy, so the hang needs tests in parallel.
@@ -1780,6 +1804,42 @@ whole readback, including every dumped slice. This separates useful RGB coverage
 values when comparing lighting inputs. The existing `nonzero` ratio counts any nonzero raw byte,
 including alpha, and `notfinite` counts individual RGB channels.
 
+## Movie planes made over old bytes
+
+A write to a sampled texture is seen at the next submission, within the probes' time budget, only
+if its last upload was blank (`blank_keys`) or it is hot (`hot_keys`), which takes a second upload.
+One made over old bytes (memory the title uses again) was neither after its first upload: its first
+write waited for the texture scanner, which reads at most 300 MiB a second
+(`BAREMETAL_TEXTURE_SCAN_MBPS`), and until then the host showed the old bytes. Now such a texture is
+hot until its first write if it has one mip of one or two bytes a texel and no unordered-access flag
+(`textures::awaits_first_write`). Guess: that tells a movie's planes from the textures a world
+streams. The scanner's limit stays. shortcuts: one that is never written is probed for as long as it
+lives; and over 2 KiB a probe reads only samples (whole reads start at the second upload), so a
+small first write that misses them, as a glyph cache's can, still waits for the scanner.
+
+Checked in game (24 GB M5, Series S, 1280x720, windowed, 29 November; one run of each, seen in the
+window). Some of the opening's title cards were coloured noise, in places with the text showing
+through. A pass trace found it in the interface plane, drawn from a 2560x1440 target made from three
+R8 textures (2560x1440 and twice 1280x720).
+
+| `textures.rs` | scan limit | title cards |
+| --- | --- | --- |
+| `dev` 01ac164f | 300 (default) | noise |
+| with this change | 300 (default) | all clean |
+
+Those two builds differ only in `textures.rs`. Before, with another build without this change, the
+cards were all clean with `BAREMETAL_TEXTURE_SCAN_MBPS=0` and noise again with the limit back. Not
+traced: that these planes' first uploads held old bytes, and when their first write was seen.
+
+Cost, with `BAREMETAL_TRACE_TEXTURE_SYNC=1`, over the 64 frames (1216 to 1280) where the opening
+starts: hot textures 280 with the change and 159 without (medians of one line a second; all of them,
+not only these), their off-lock probes 1.5 and 1.0 ms a submission, the 64 frames 16.5 and 15.8 s.
+One run of each, so neither a cost in frame time nor its absence is shown. A lit world was not
+measured.
+
+Tests: `texture_tests::planes_made_over_old_bytes_are_probed_until_each_is_written` and
+`texture_tests::other_textures_made_over_old_bytes_are_left_to_the_scanner`.
+
 ## Opening the pass trace on a key, and whether a table entry's mirror is current
 
 `BAREMETAL_TRACE_PASSES_KEY=1` (with `BAREMETAL_TRACE_PASSES=<dir>,<skip>,<presents>`, off unless set)
@@ -1932,6 +1992,18 @@ The alpha prepasses' `InterlockedMax` on R32G32_UINT views becomes a 64-bit imag
 - **Binding:** such a shader's `view_marks` is its lock words, because the native host translates without write marks. `Binding::atomic_locks` adds `u1` of the memory space (`VIEW_WRITES`) as the last root parameter, after the view addresses. The host binds one zeroed buffer of `VIEW_WRITES_BYTES` (`NativeHost::lock_words`), shared by every such shader. Each lock is freed before its shader ends, so the words are 0 again between uses.
 - **Refusal:** "needs write marks" now applies only when the locks are off.
 
+## Ray-tracing structure views read as data (#54)
+
+Lead from bulbulogludemir's VIctory-Metal notes (https://github.com/bulbulogludemir/VIctory-Metal): the native decoder did not give an address for the acceleration-structure SRVs, so the tracers found none.
+
+The screen-probe tracer that bins its hits by material (with `BAREMETAL_CONSOLE_COMPUTE=1`, the console piece of `CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar`) does not use the SRV as a view. It loads the descriptor's words as data (`s_load_dwordx2` from table entry 1) and takes the structure's address from them. The translator serves such loads from the view-address table (`NativeHost::address_words`, `descriptors::buffer_words`). An SRV with `ViewDimension` 11 (`RAYTRACING_ACCELERATION_STRUCTURE`) has no resource: its address is the description's `Location` (dwords 4-5). `buffer_words` returned nothing for it, so the table held 0 and every ray missed, with or without the BVH builder. The hit counts went only into the miss bin, the bin-offset pass wrote zero groups for every per-material resolve, and those resolves ran with no work.
+
+- **Change:** `buffer_words` maps a dimension-11 SRV with a non-zero `Location` to a raw view at that address (length `u32::MAX`, as the title's own descriptor gives no size). A null `Location` still gives nothing.
+- **Runs** (all headless, `BAREMETAL_CONSOLE_COMPUTE=1 BAREMETAL_PAIRED_WAVES=1`, the builder on and coherent): before, the probe tracer's 8,193-word count buffer had only its last word (the miss bin, ~35,000) non-zero at every sample. After, 41 of 42 samples (the first came before any hit) had 60 to 315 material bins counted, the bin-offset pass wrote non-zero group counts, and the programs whose indirect dispatches all ran with no groups fell from 254 to 149 of about 360 in the last `BAREMETAL_TRACE_INDIRECT_GPU` tally.
+- **Not checked:** the picture. Hits still depend on the builder (`BAREMETAL_BVH_BUILDER=1`, off by default), and the fork notes refit and bottom-level problems that may still drop some.
+- **Tests:** `descriptors::tests::an_acceleration_structure_view_gives_its_location_as_the_address` (null or real resource, null `Location`, a `Location` above 48 bits loses its top 16 bits) and `mirror_tests::an_acceleration_structure_view_has_its_location_in_the_view_addresses` (through `address_words` into the table).
+- **Not handled:** a placed view of dimension 11. shortcut: `texture_words` takes a placed view first, so it needs a check in `address_words`; added if a title places one.
+
 ## Intra-wave LDS in multi-wave wave64 compute groups and paired-form block fences (#232)
 
 `split_wave_tests::a_per_lane_loop_sharing_lds_in_each_wave_of_a_group_runs_each_waves_trips` intermittently failed under GPU load on M5 Max (upper halves `32..63` and `96..127` keeping starting values, `64..95` reading `160, 259, 164, 265 ...`). Disassembling the converted Metal AIR showed that the test never reached `lower/paired.rs`: in `emit/lower.rs`, both `split_wave_barriers` and the `SPLIT_LDS` refusal were gated on `one_wave` (`lanes <= 64`). For a 128-lane wave64 group (`!one_wave`) with no other cross-half wave op, `emit_fast` accepted the program with `[128, 1, 1]` threads (four independent 32-lane SIMD-groups) and zero barriers (`refusal_of(&w, 128)` in the test passed `rsrc2 = 0`, so it had only checked `"LDS the program does not allocate"`). When SIMD-groups 1 and 3 ran to completion before SIMD-groups 0 and 2 started, `32..63` and `96..127` read `0` from unwritten partner slots while `64..95` read `96..127`'s initial values on both loop trips (`65 + 97 + 97 = 259`, `67 + 99 + 99 = 265`).
@@ -1943,10 +2015,14 @@ What changed:
 
 Swept across all 40,645 kept containers (`BAREMETAL_PAIRED_WAVES=1`, against `dev` `61034a05`): 39,653 translated, 992 refused, **0 regressions**, 0 newly translated, 0 changed refusal reasons, and 97 changed compute outputs (0 graphics, all placement/path changes among already-translated shaders): 14 in `paired.rs`, 14 routed to `synchronized.rs`, and 69 with updated `split_wave_barriers_in` barrier placement (`61` multi-wave groups gaining `once_blocks | barrier_blocks` barriers and `8` one-wave groups eliding redundant barriers between commuting non-returning LDS atomics). Tests: `split_wave_tests::paired_lanes_of_one_thread_read_each_others_lds_after_one_lane_loops` (fails deterministically on Metal without the fix: `got[32..64] == [0; 32]`), `console_tests::multi_wave_divergent_lds_is_refused_on_the_fast_path_and_runs_in_paired_lockstep`, `console_tests::paired_lds_fences_a_join_read_after_an_else_read_and_clears_after_s_barrier`, `console_tests::commutative_non_returning_lds_atomics_between_barriers_keep_the_fast_path`, and `communicating_tests::acyclic_buffer_add_min_max_and_compare_exchange_are_per_lane_with_console_wide_results`.
 
-### Mixed UAV and render-target water maps (#22)
+## Split-wave LDS: write after read and write after write (#254)
 
-The Windows water selector accepts the four known shapes when used as UAVs. On Metal,
-the water test found that the color render-target flag had excluded the smaller shapes.
-The two smaller shapes are tested with both UAV and render-target flags. The 128×128 case also checks that a CPU write before the first completion survives.
+`split_wave_barriers_in` (the fast path's check for a console wave the host runs as two halves) added a group barrier only before a read of LDS that an earlier write had touched. The halves run one after the other between barriers, so a write that follows a read of the other half's address is a hazard too (the other half may read after the write lands), and so is a write after a write. The check now keeps a `Read` state between `Clean` and `Dirty`: a read after reads needs no barrier, any write after a read or a write does. As before, a conflict in group-uniform code gets a barrier, and one in divergent code refuses with `SPLIT_LDS`, which sends the program to a retry form. Test: `console_tests::split_wave_lds_writes_after_reads_and_writes_get_a_barrier` (write after read 1, write after write 1, read after read 0; the write-after-read case gives 0 on `dev`).
 
-Set `BAREMETAL_TRACE_WATER_READBACK=1` to log admission and completion stages once per texture key and water shape.
+Swept on the kept corpus (21,598 containers, against `dev` 84d5eba0): 0 newly translated, 16 regressions and 156 changed outputs.
+
+- **Regressions:** 16 programs translated before without the barrier they need, and their retry form now refuses: 10 with "a join of mismatched values" (#272) and 6 with "an s_barrier the console waves of a lockstep group may reach unevenly" (#273). A refusal was taken over a possibly wrong value (#5).
+- **94 changed outputs keep their form**, and differ only in the number of split-wave barriers (the change in `dx.op.barrier` calls equals the change in split barriers, shader by shader). 39 fast-path programs and 32 console-flow programs gain barriers. 23 console-flow programs lose all their split barriers: their check now meets a conflict in divergent code and returns none, which the console flow allows, since it already places a group barrier before every LDS instruction when it runs as halves (`if self.console_cf && self.halves && !self.synchronized`). The barriers they lose were duplicates.
+- **62 changed outputs take another form:** the fast path now refuses them with `SPLIT_LDS`, and they translate in a retry form that orders their LDS: 34 in the keep-lanes retry (`ir::keep_lanes_to_end`), 18 in the console schedule and 10 in the console flow. 59 have more barriers than before. 3 have fewer (the console schedule replaces scratch release barriers with its existing rendezvous).
+
+The counts come from a local, uncommitted print of `written_calls("dx.op.barrier")` and the split-barrier set in both trees, with `BAREMETAL_TRACE_CONSOLE_FLOW=1` for the form.

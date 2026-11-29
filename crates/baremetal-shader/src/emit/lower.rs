@@ -19744,11 +19744,15 @@ fn split_wave_barriers_in(p: &Program, uniform: &[bool]) -> Option<Set<(usize, u
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
         Clean,
+        /// Only reads since the last barrier: a later read needs none, a later write does (the
+        /// other half may not have read yet, #254).
+        Read,
         Commutative(u8),
         Dirty,
     }
     let join = |a: State, b: State| match (a, b) {
         (State::Clean, x) | (x, State::Clean) => x,
+        (State::Read, State::Read) => State::Read,
         (State::Commutative(x), State::Commutative(y)) if x == y => State::Commutative(x),
         _ => State::Dirty,
     };
@@ -19785,8 +19789,13 @@ fn split_wave_barriers_in(p: &Program, uniform: &[bool]) -> Option<Set<(usize, u
                     state = State::Commutative(op);
                     continue;
                 }
+                // A write after any access since the last barrier: the other half's earlier read
+                // or write of the slot may not have run yet (write after read, write after write,
+                // #254). A read conflicts only with a write.
                 let conflict = if name.starts_with("ds_write") {
-                    matches!(state, State::Commutative(_))
+                    state != State::Clean
+                } else if name.starts_with("ds_read") {
+                    !matches!(state, State::Clean | State::Read)
                 } else {
                     state != State::Clean
                 };
@@ -19797,7 +19806,7 @@ fn split_wave_barriers_in(p: &Program, uniform: &[bool]) -> Option<Set<(usize, u
                     at.insert((b, i));
                 }
                 state = if name.starts_with("ds_read") {
-                    State::Clean
+                    State::Read
                 } else {
                     State::Dirty
                 };
