@@ -55,6 +55,14 @@ pub(super) fn fits(native: &NativeProgram, st: &Structured, options: &Options) -
 pub(crate) const UNEVEN_BARRIER: &str =
     "an s_barrier the console waves of a lockstep group may reach unevenly";
 
+thread_local! {
+    /// Set while `emit_kept` retries a program whose barrier lockstep refused and `unroll.rs`
+    /// could not unroll: `group_blocks` then also takes barriers in loops the whole group runs
+    /// alike, and blocks reached alike beyond one every wave runs once (#273). Off, it takes what
+    /// it took before, so a loop the unroller takes stays unrolled.
+    pub(super) static GROUP_LOOPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The lockstep translation of `p` (see the module).
 pub(super) fn retry(
     c: &Container,
@@ -190,6 +198,9 @@ fn group_blocks(p: &Program, st: &Structured, cs: &crate::native::ComputeIo, onc
             out[b] = true;
             continue;
         };
+        if !GROUP_LOOPS.get() {
+            continue;
+        }
         // In a cycle (#273, the rule debug30157 prototyped there): `reach` says what holds on each
         // pass, not how many passes a wave makes. Every wave makes the same passes, and so reaches
         // the barrier as often, when each edge that enters the cycle, leaves it or goes back to
@@ -323,11 +334,14 @@ impl<'a> OnceAbove<'a> {
 
     fn alike(&mut self, q: usize, apart: &dyn Fn(&Atom) -> bool) -> bool {
         let st = self.st;
-        if self.once[q] {
-            return true;
-        }
         let differ: Vec<bool> = st.bools.support(st.reach[q]).iter().map(apart).collect();
         if !differ.contains(&true) {
+            return true;
+        }
+        if !GROUP_LOOPS.get() {
+            return false;
+        }
+        if self.once[q] {
             return true;
         }
         let Some(d) = self.above[q] else { return false };
