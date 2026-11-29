@@ -21043,10 +21043,52 @@ mod tests {
             lower_with(&w, layout, used).map(|_| ())
         };
         lowers(words(false, false)).expect("read under the guard");
+        lowers(words(false, true)).expect("read in a later block under the same guard");
         lowers(words(true, false)).expect("read with EXEC whole, in the compare's block");
         // shortcut: past the compare's block the wave may have skipped it with no lane on,
         // so a lane the guard left out is taken to keep the dword (still refused).
         assert!(lowers(words(true, true)).is_err(), "read with EXEC whole, later");
+
+        // Back-edge clear (#150): on trip 0 (`s7 == 0`), `READ` is skipped and `WRITE` replaces
+        // s18 under `v_cmpx_gt_u32 exec_lo, s1, v5`; across the back edge (`v5` modified, `s7`
+        // incremented), `offs` is cleared so trip 1's `READ` under the same `v_cmpx` site's guard
+        // stays refused rather than assuming trip 0's guard held the same lanes.
+        let loop_words = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0302,
+            0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], null
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBE95_0380, // s_mov_b32 s21, 0
+            0xBF06_8001, // s_cmp_eq_u32 s1, 0
+            0xBF85_0002, // s_cbranch_scc1 -> JOIN
+            0xBE92_0385, // s_mov_b32 s18, 5
+            0xBE95_0381, // s_mov_b32 s21, 1
+            0xBF07_8015, // JOIN: s_cmp_lg_u32 s21, 0
+            0xBF84_0001, // s_cbranch_scc0 +1
+            0x7E2E_2212, // v_cvt_f32_ubyte0 v23, s18
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0x7E0A_0300, // v_mov_b32 v5, v0
+            0xBE94_037E, // LOOP: s_mov_b32 s20, exec_lo
+            0x7DA8_0A01, // v_cmpx_gt_u32 exec_lo, s1, v5
+            0xBF07_8007, // s_cmp_lg_u32 s7, 0
+            0xBF84_0001, // s_cbranch_scc0 -> WRITE
+            0x7E2E_2212, // READ: v_cvt_f32_ubyte0 v23, s18
+            0x7E24_0500, // WRITE: v_readfirstlane_b32 s18, v0
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x7E0A_0281, // v_mov_b32 v5, 1
+            0x8007_8107, // s_add_u32 s7, s7, 1
+            0xBF0A_8207, // s_cmp_lt_u32 s7, 2
+            0xBF85_FFF5, // s_cbranch_scc1 -> LOOP
+            0xD834_0000,
+            0x0000_1700, // ds_write_b32 v0, v23
+            S_ENDPGM,
+        ];
+        let loop_why = refusal(lowers(loop_words));
+        assert!(
+            loop_why.is_some(),
+            "loop back-edge clear must keep the program refused, got: {loop_why:?}"
+        );
     }
 
     #[test]
