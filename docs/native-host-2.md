@@ -1508,6 +1508,52 @@ so the rebuilt handle (generation + 1) is never found. Since the hang watchdog i
   order, early GPU completion such as `GetFrameStatistics` answering "flipped now"). No import of
   the title is unimplemented (`--list-imports`: 0 stubbed), so a stub returning 0 is ruled out.
 
+## How full a pool is: the "Building" pool (#28)
+
+The title's pool allocator reaches an `int3` (`image+0x5149aec`) when a pool's free list is empty.
+#28 has the "Building" pool (224-byte slots, 22,500 of them) run out after a few hundred world
+frames. Which of slow frames, a leak, or slots that come back only after GPU work has finished
+explains it needs the pool's use over time; the trap's address alone does not name the pool.
+All of it is in `native::pool_trace` and logs numbers and addresses only.
+
+- **`BAREMETAL_FIND_POOL=<slot bytes>,<slots>`** (off by default; with `BAREMETAL_STEP_OVER=pool`,
+  which steps over the trap): at the first pool trap, the trapping thread's registers and top 256
+  stack words are copied and another thread looks for the pool by those two numbers (decimal or
+  `0x` hex; `224,22500` for Building): a 128-byte window holding both as 32-bit words, at an address a
+  register or stack word holds, one pointer further, in the image itself, or at an address an image
+  qword holds (seconds, once). Each window: `pool find: <at> (<how it was reached>): slot size at
+  +<off>, slot count at +<off>; words [<32 hex words>]; image qwords holding its address at image+
+  [...]`, at most 24, after a line with the count and the time taken. The image offsets are what
+  `BAREMETAL_TRACE_POOL_FIELDS` takes as `p<rva>`. The same trap also logs descriptors of #9's shape
+  (slots at +0, stride at +8, generation words through +0x28) among the registers and stack, with
+  their live slots (`pool trace: descriptor ...`). On 1.0.2.1 the Building pool is not among those
+  (one run: the only match had a 52-byte stride).
+- **`BAREMETAL_TRACE_POOL_FIELDS=<d|p><hex rva>[,<seconds>]`** (off by default): every `seconds`
+  (default 5) the first 32 words of the structure at image+rva (`d`) or at the address the image
+  qword there holds (`p`), logged when they changed: `pool fields: <at>: [<hex words>], <t> s into
+  the run`. The pool's layout is not known; a word that climbs as the world streams in is its count
+  of slots in use.
+- **`BAREMETAL_TRACE_POOL=<d|p|g><hex rva>,<slots>[,<seconds>]`** (off by default): every
+  `seconds` (default 5, at least 0.1) the generation words are found as `BAREMETAL_WATCH_POOL` finds
+  them (same `d|p|g` forms) and `slots` of them (1 to 131,072; 22500 for Building) are counted: `pool
+  trace: <live> of <slots> live (<share>%), <free> free, highest live slot <n>, peak <live>, <t> s into
+  the run`, logged when the count or the address changed. Reading 22,500 words is about 90 KB through
+  `mach_vm_read_overwrite`: no stop of title threads, no page protection.
+- **Found on 1.0.2.1 (M1 Max, Series S, four prologue runs):** `BAREMETAL_FIND_POOL=224,22500` finds one
+  structure, the allocator's `rcx` at the trap, pointed at by `image+0xa9ec938` and `image+0xabbe7c8`. Its
+  32-bit words: +0x8 slot size (`0xe0`), +0xc capacity (`0x57e4`), +0x10 the slots in use (guess: 0 when the
+  pool is made, 22,500 at every trap seen). With `BAREMETAL_TRACE_POOL_FIELDS=pa9ec938,2`, one run's +0x10:
+  about 8,400 at world entry, in bursts to 12,700 at about 4 minutes, 19,962 at about 6 minutes, then about
+  15,000 given back within 4 s (an area unloaded) and refilled to about 8,000. No trap in that run; three others
+  trapped at frames 1,767 to 1,799, before that release. So the pool is not leaking: the next area streams in
+  before the previous one is released, and at a few frames a second the release can come too late. It did not
+  rise when Metal began ignoring the title's work (flat for 40 s after it).
+- **Guess** (from #9's runs): a live slot's generation word has its low 17 bits all set; a free one
+  holds a free-list link there. A pool whose words are all live has an empty free list.
+- Tests: `native::pool_trace::tests` (counting, the switches' forms and refusals, the two-number
+  window, the search one pointer further, descriptors found once through the values that point at
+  them).
+
 ## A held wait is broken after `BAREMETAL_HOLD_LIMIT`
 
 Issue #10: windowed runs (M1 Max 64 GB and M3 Max 36 GB, Series X) die entering the intro

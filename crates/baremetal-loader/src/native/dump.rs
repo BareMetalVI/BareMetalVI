@@ -216,7 +216,7 @@ fn page_span(at: usize, len: usize, page: usize) -> (usize, usize) {
 }
 
 /// Reads `out.len()` qwords from `at`, if the kernel can.
-fn read_into(at: usize, out: &mut [u64]) -> bool {
+pub(crate) fn read_into(at: usize, out: &mut [u64]) -> bool {
     unsafe extern "C" {
         static mach_task_self_: u32;
         fn mach_vm_read_overwrite(
@@ -569,14 +569,14 @@ impl Handle {
 /// A pool descriptor as the lookup reads it (#9, from runs): the slots' base at +0, the slot
 /// stride at +8 and the generation words (32-bit, one a slot) through the pointer at +0x28.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PoolDesc {
-    at: usize,
-    base: usize,
-    stride: usize,
-    generations: usize,
+pub(crate) struct PoolDesc {
+    pub(crate) at: usize,
+    pub(crate) base: usize,
+    pub(crate) stride: usize,
+    pub(crate) generations: usize,
 }
 
-fn pool_desc(at: usize, read: &dyn Fn(usize) -> Option<usize>) -> Option<PoolDesc> {
+pub(crate) fn pool_desc(at: usize, read: &dyn Fn(usize) -> Option<usize>) -> Option<PoolDesc> {
     if at < 0x1_0000 || !at.is_multiple_of(8) {
         return None;
     }
@@ -614,7 +614,7 @@ fn lookups(values: &[usize], read: &dyn Fn(usize) -> Option<usize>) -> Vec<(u32,
 }
 
 /// Image offsets of the qwords in the image that hold `value`.
-fn image_refs(value: usize, (base, len): (usize, usize)) -> Vec<usize> {
+pub(crate) fn image_refs(value: usize, (base, len): (usize, usize)) -> Vec<usize> {
     let mut found = Vec::new();
     let mut chunk = vec![0u64; 0x2_0000];
     let mut at = base;
