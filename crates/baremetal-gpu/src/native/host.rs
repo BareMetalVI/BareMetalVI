@@ -150,6 +150,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     buffers: RefCell<HashMap<usize, Rc<B::Buffer>>>,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
     aliases: TitleAliases<B::Buffer>,
+    /// New small and large wraps since the alias cache was last trimmed.
+    new_aliases: Cell<[usize; 2]>,
     /// The pool table's mappings as [`Self::mapping_list`] last read them, and their generation.
     maps: RefCell<Option<(u64, Rc<[Mapping]>)>>,
     /// Pools released whose buffers went, not yet taken by [`Self::released_pools`].
@@ -578,6 +580,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             memory,
             buffers: RefCell::default(),
             aliases: RefCell::default(),
+            new_aliases: Cell::default(),
             released: RefCell::default(),
             held_pools: RefCell::default(),
             followed: Cell::new(0),
@@ -1308,9 +1311,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
     // resource reads zeros only at its unmapped tiles (D3D12 tier 2); give such a range a wrap of
     // its own with zero pages in the holes if a title reads a view it maps sparsely.
     fn title_alias(&self, addr: u64, len: u64) -> Option<(Rc<B::Buffer>, *const u8, u64)> {
-        // Wraps kept for reuse: the heap entries that show one keep it alive themselves.
-        const KEPT_SMALL: usize = 1024;
-        const KEPT_LARGE: usize = 64;
         const LARGE_BYTES: u64 = 16 << 20;
         static USE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let (base, end) = Self::alias_range(addr, len)?;
@@ -1359,45 +1359,54 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         let large = end - base >= LARGE_BYTES;
-        let mut aliases = self.aliases.borrow_mut();
-        let over = if large {
-            aliases.keys().filter(|&&(b, e)| e - b >= LARGE_BYTES).count() >= KEPT_LARGE
-        } else {
-            aliases.len() >= KEPT_SMALL
-        };
-        if over {
-            // Only a wrap no heap entry shows goes: one that is shown would be made again, and the
-            // entry's copy would stay alive beside it.
-            let shown: std::collections::HashSet<(u64, u64, u64)> = self
-                .heaps
-                .borrow()
-                .iter()
-                .flat_map(|h| {
-                    h.title_views
-                        .borrow()
-                        .values()
-                        .filter_map(|&(a, l, s)| Some((Self::alias_range(a, l)?, s?)))
-                        .map(|((b, e), s)| (b, e, s))
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            if let Some(&oldest) = aliases
-                .iter()
-                .filter(|&(&(b, e), &(s, _, _, _))| {
-                    (e - b >= LARGE_BYTES) == large && !shown.contains(&(b, e, s))
-                })
-                .min_by_key(|(_, (_, _, used, _))| *used)
-                .map(|(k, _)| k)
-            {
-                aliases.remove(&oldest);
-            }
-        }
-        aliases.insert((base, end), (sig, generation, now, buf.clone()));
+        self.prune_aliases(large);
+        self.aliases.borrow_mut().insert((base, end), (sig, generation, now, buf.clone()));
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::info!(addr = format!("{addr:#x}"), len, "a buffer view not linear in its pool reads the title's own mapping (first time)");
         });
         Some((buf, addr as *const u8, sig))
+    }
+
+    fn prune_aliases(&self, large: bool) {
+        const LIMITS: [usize; 2] = [1024, 64];
+        const LARGE_BYTES: u64 = 16 << 20;
+        const BATCH: [usize; 2] = [128, 4];
+        let mut new = self.new_aliases.get();
+        new[usize::from(large)] += 1;
+        if new[0] < BATCH[0] && new[1] < BATCH[1] {
+            self.new_aliases.set(new);
+            return;
+        }
+        self.new_aliases.set([0; 2]);
+        let mut aliases = self.aliases.borrow_mut();
+        let mut counts = [0usize; 2];
+        for &(base, end) in aliases.keys() {
+            counts[usize::from(end - base >= LARGE_BYTES)] += 1;
+        }
+        if counts[0] < LIMITS[0] && counts[1] < LIMITS[1] {
+            return;
+        }
+        // Keep any wrap already named by a descriptor so other descriptors can reuse it.
+        let mut shown = std::collections::HashSet::new();
+        for heap in self.heaps.borrow().iter() {
+            shown.extend(heap.title_views.borrow().values().filter_map(|&(addr, len, sig)| {
+                Some((Self::alias_range(addr, len)?, sig?))
+            }));
+        }
+        let mut unused = [Vec::new(), Vec::new()];
+        for (&range, &(sig, _, used, _)) in aliases.iter() {
+            if !shown.contains(&(range, sig)) {
+                unused[usize::from(range.1 - range.0 >= LARGE_BYTES)].push((used, range));
+            }
+        }
+        for (class, unused) in unused.iter_mut().enumerate() {
+            unused.sort_unstable();
+            let excess = counts[class].saturating_sub(LIMITS[class] - 1);
+            for (_, range) in unused.iter().take(excess) {
+                aliases.remove(range);
+            }
+        }
     }
 
     /// The whole 16 KiB host pages a wrap of `[addr, addr + len)` covers (the alignment the
@@ -2752,7 +2761,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         B: 'a,
     {
         use crate::descriptor::View;
-        let (mut tables, mut named) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        let mut tables = Vec::new();
         for cmd in lists.flat_map(|l| &l.cmds) {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
@@ -2761,28 +2770,67 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             for (slot, r) in root.iter().enumerate() {
                 let Some(Root::Table(h, at)) = r else { continue };
-                let span = Self::table_span(h, slot, *at, binding);
-                if h.kind != HeapKind::Resource || !tables.insert((h.start, span.clone())) {
-                    continue;
-                }
-                let step = Self::step(h.kind) as usize;
-                let mut records = vec![0u8; span.len() * step];
-                if !super::safe_read((h.start + (span.start * step) as u64) as *const u8, &mut records) {
-                    continue;
-                }
-                for (i, record) in records.chunks(step).enumerate() {
-                    if record[..12] == [0; 12] {
-                        continue;
+                if h.kind == HeapKind::Resource {
+                    let span = Self::table_span(h, slot, *at, binding);
+                    if !span.is_empty() {
+                        tables.push((h.start, span.start, span.end));
                     }
-                    match crate::descriptor::view(h.start + ((span.start + i) * step) as u64) {
-                        Some(View::Shader(r, _) | View::Unordered(r, ..)) => named.insert(r),
-                        Some(View::Placed(_, res, d)) => {
-                            named.insert(super::textures::placed_key(u64::from(d[10]) | u64::from(d[11]) << 32, &res))
-                        }
-                        _ => continue,
-                    };
                 }
             }
+        }
+        tables.sort_unstable();
+        tables.dedup();
+        let mut named = std::collections::HashSet::new();
+        let mut records = Vec::new();
+        let mut parsed = Vec::new();
+        let step = Self::step(HeapKind::Resource) as usize;
+        let mut scan = |heap: u64, start: usize, end: usize| {
+            records.resize((end - start) * step, 0);
+            if !super::safe_read((heap + (start * step) as u64) as *const u8, &mut records) {
+                return false;
+            }
+            parsed.clear();
+            for record in records.chunks_exact(step).filter(|r| r[..12] != [0; 12]) {
+                parsed.push([
+                    u32::from_le_bytes(record[0..4].try_into().expect("4 bytes")),
+                    u32::from_le_bytes(record[4..8].try_into().expect("4 bytes")),
+                    u32::from_le_bytes(record[8..12].try_into().expect("4 bytes")),
+                ]);
+            }
+            if !parsed.is_empty() {
+                crate::descriptor::with_views(&parsed, |v| match v {
+                    View::Shader(r, _) | View::Unordered(r, ..) => {
+                        named.insert(*r);
+                    }
+                    View::Placed(_, res, d) => {
+                        named.insert(super::textures::placed_key(
+                            u64::from(d[10]) | u64::from(d[11]) << 32,
+                            res,
+                        ));
+                    }
+                    _ => {}
+                });
+            }
+            true
+        };
+        let mut first = 0;
+        while let Some(&(heap, start, mut end)) = tables.get(first) {
+            let mut next = first + 1;
+            // Overlapping tables across shaders may have different lengths but name the same
+            // entries. Read their union once, falling back to each table if a page is unmapped.
+            while let Some(&(next_heap, next_start, next_end)) = tables.get(next) {
+                if next_heap != heap || next_start > end {
+                    break;
+                }
+                end = end.max(next_end);
+                next += 1;
+            }
+            if !scan(heap, start, end) && next - first > 1 {
+                for &(heap, start, end) in &tables[first..next] {
+                    scan(heap, start, end);
+                }
+            }
+            first = next;
         }
         named
     }
