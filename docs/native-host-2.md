@@ -1204,6 +1204,35 @@ so the rebuilt handle (generation + 1) is never found. Since the hang watchdog i
   (`docs/macos.md`, EmulateForward), so a new kind of hang in a watched run is the watch's. Tests:
   `native::pool_watch::tests` (stores from two threads on a page of the test's, before and after
   values, the page closed after each, the spec's three forms).
+- **`BAREMETAL_LOOKUP_EXIT`** (on by default for the known build; `=0` leaves the title's code as
+  it is): the lookup gets the "not there" exit it lacks. Ported from maaalrey's `VICTORY_LOOKUP_EXIT`
+  (Native-Victory-macOS #565), with the build's three offsets in `KnownBuild::lookup_exit` and the
+  `int3` written through the byte-checked `resolution::write` (only where the miss path is the
+  `inc eax` and the jump back to the loop head). The startup lines say `lookup exit    on at
+  +0x50eb9d1 (#9)` or why not. The handler (`native::lookup_exit`, first in the exception dispatch)
+  does what the miss path did, or, when the group just probed has an empty control byte (0x80),
+  returns through the function's epilogue, as the function does for an object with nothing to
+  draw; exits are logged (`lookup exit: a lookup met an empty entry before its handle; it returns
+  (#9)`, the first eight, then at powers of two, with the handle). **Guesses**: that a group with an
+  empty byte ends a probe (the insert takes the first byte with bit 7 set on the same probe
+  sequence, and the job that empties the table sets every byte to 0x80; nothing was seen removing
+  single entries); the register roles at the miss path (`eax` the group, `rdx` the table, `rcx` the
+  handle) and that the epilogue sets no value the caller reads are #565's reading of the function,
+  not traced here. Not checked: what else the early return leaves out for that object in that
+  frame. This is a host policy, not console behaviour. Tests: `native::lookup_exit::tests`.
+- **Seen on an M5 Max (64 GB, macOS 26.5, Series X, warm cache), 28 November.** Without changes, a
+  new game and two save loads that reached the world ran to their limits (900 and 840 s, 1,000 to
+  2,500 world frames at 0.8 to 3.8 fps) with no spinner. With `BAREMETAL_SKIP_PIPELINES=6a04b371a8e26853,7de0f9db96ddd295`
+  (derz92's lead on #456: two compute programs that run as long chains in the world), 2 of 4 new
+  games froze, at 276 and 300 s, frames ~3,116 and ~4,056, with the chain of #456 (spinner image+
+  [50eb82c, 31962, 317fd, 25d801b, 221c29c, 2215eca]; the job that empties the table at 55bfc39;
+  the main thread at 509898d). One spinner's `rcx` was a pool-4 handle, slot 0x5cf, generation 6;
+  neither its registers and stack nor the image led to the pool descriptor (it is further away; the
+  memory search was added after). So the order of a free and a job is what differs, and dropping
+  GPU work makes it worse here too. **Not known**: which host behaviour lets the free run ahead
+  (suspects in #456: priority and affinity calls the host ignores, the XAsync and thread-pool
+  order, early GPU completion such as `GetFrameStatistics` answering "flipped now"). No import of
+  the title is unimplemented (`--list-imports`: 0 stubbed), so a stub returning 0 is ruled out.
 
 ## A held wait is broken after `BAREMETAL_HOLD_LIMIT`
 

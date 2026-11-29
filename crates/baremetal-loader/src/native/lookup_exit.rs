@@ -1,7 +1,8 @@
 //! A way out of the title's object lookup that never ends (#9). Ported from maaalrey's
 //! `VICTORY_LOOKUP_EXIT` (Native-Victory-macOS #565), with the build's offsets moved to
 //! `baremetal-game` (`KnownBuild::lookup_exit`) and the patch made through the byte-checked
-//! `resolution::write`.
+//! `resolution::write`. On by default for the known build; `BAREMETAL_LOOKUP_EXIT=0` leaves the
+//! title's code as it is.
 //!
 //! The title keeps a hash table of pooled objects by handle (pool slot, pool id and the slot's
 //! generation). One of its job functions looks objects up there with a probe that has no "not

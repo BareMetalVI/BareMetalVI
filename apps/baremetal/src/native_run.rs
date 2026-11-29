@@ -24,8 +24,10 @@ use baremetal_pe::ImportSymbol;
 
 use crate::{Console, Unimplemented};
 
-/// Whether the object lookup's exit (#9) is placed when `BAREMETAL_LOOKUP_EXIT` is unset.
-const LOOKUP_EXIT_DEFAULT: bool = false;
+/// Whether the object lookup's exit (#9) is placed when `BAREMETAL_LOOKUP_EXIT` is unset: on, so
+/// a lookup of an object freed while a job holds it no longer freezes the world. A host policy, not
+/// console behaviour: what orders the free behind the lookups on the console is not known.
+const LOOKUP_EXIT_DEFAULT: bool = true;
 
 /// Remembers who served each import, for the listing.
 struct Recording<'a> {
