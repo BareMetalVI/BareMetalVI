@@ -93,6 +93,7 @@ dependencies = [
  "baremetal-rt",
  "baremetal-shader",
  "blake3",
+ "cc",
  "clap",
  "memchr",
  "objc2",
