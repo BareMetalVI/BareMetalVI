@@ -1973,26 +1973,42 @@ Swept across all 40,645 kept containers (`BAREMETAL_PAIRED_WAVES=1`, against `de
 
 ## Depth twin uses through views a shader takes from the heap itself (#4)
 
-Moved from native-host.md's depth twin section (`native/twin.rs`). The title's shaders also take views from the
-resource heap themselves, at fixed indices or at indices they compute, and no table names those
-uses. They used to move nothing: a pixel or compute shader that read a twin plane after draws into (or a clear of) its
-depth texture read what compute had last left in the twin, and a depth-format view read after
-compute wrote the twin read the depth texture from before. The heap entries that show a depth
-texture or a twin plane are now counted by key (`DepthEntries`), and the planner adds, from each
-stage's `Binding::heap_access`: at a fixed heap index, that entry's use; at indices a shader
-computes, the use of every twinned texture the heap shows, its depth side if an entry shows the
-depth texture and its twin side if one shows a plane. The twins a heap shows are listed once
-per submission. A shader that reads no twin still waits for the copy. Shortcut: a stage that may
-write through a computed heap index does not make the twins it can reach the newer side. Taken
-for a write of every twin with an unordered view in the heap, the title's many such stages made
-1.5 million copies by frame 2240, still in the menus, where there had been none (run leo4-C). The
-material depth's writers bind their unordered views in tables (`BAREMETAL_TRACE_TARGETS=1` lists
-them among a dispatch's table views), which the planner sees; a write at a fixed index is
-followed. `twin_heap_copies` in
-the "native draws so far" line counts these copies (they are part of `twin_copies`);
-`BAREMETAL_TWIN_HEAP_USES=0` leaves these uses out, as before, to compare runs. Tests:
-`native::tests::twin_heap_tests::a_fixed_heap_index_read_of_a_twin_follows_the_depth_texture` and
-`a_computed_heap_index_read_of_a_twin_follows_the_depth_texture` (a 4x4 `D32_FLOAT` texture with a
-twin holding 0.25, cleared to 0.5, read through the twin's `R32_FLOAT` view at heap entry 1 by a
-pixel shader with a fixed index and a compute program that takes the index from memory: 0.5;
-before, 0.25 and no copy).
+Extends native-host.md's depth twin section (`native/twin.rs`). The title's shaders also take
+views from the resource heap themselves, at fixed indices or at indices they compute, and no
+table names those uses. They used to move nothing: a pixel or compute shader that read a twin
+plane after draws into (or a clear of) its depth texture read what compute had last left in the
+twin, and a depth-format view read after compute wrote the twin read the depth texture from
+before. The heap entries that show a depth texture or a twin plane are now counted by key
+(`DepthEntries`), and the planner adds, from each stage's `Binding::heap_access`:
+- At a fixed heap index: that entry's use, a write if the stage writes there.
+- At indices a shader computes: the use of every twinned texture the heap shows, its depth side
+  if an entry shows the depth texture and its twin side if one shows a plane. The host cannot
+  tell which entry such a write hits, so a stage that writes through a computed index makes every
+  twin with a plane's unordered view in the heap the newer side, and the depth texture is copied
+  back before its next depth use. Only a 2D, 2D-array or cube texture handle can show a plane: a
+  buffer, 1D or 3D handle cannot, since a view's dimension must match the handle's (the image
+  instruction's `dim` gives the translated handle's kind). `StageHeapAccess::unbounded_texture_writes`
+  says whether a stage has such a handle (an unannotated handle counts).
+
+The twins a heap shows are listed once per submission. A shader that reads no twin still waits
+for the copy. Taken for a write of every twin for any stage with an unordered heap handle, buffers
+included, the title made 1.5 million copies by frame 2240, still in the menus, where there had
+been none (run leo4-C, 28-nov).
+
+Counters in the "native draws so far" line: `twin_heap_copies` counts the copies before a
+command for its heap uses, and `twin_heap_write_copies` the copies back into a depth texture
+whose twin is newer only because of a computed-index write (both are part of `twin_copies`).
+`BAREMETAL_TWIN_HEAP_USES=0` leaves the heap's own uses out, as before, to compare runs.
+
+Tests (`native::tests::twin_heap_tests`, a 4x4 `D32_FLOAT` texture with a twin holding 0.25,
+cleared to 0.5, its plane's `R32_FLOAT` unordered view at heap entry 0 and its `R32_FLOAT` shader
+view at entry 1):
+- `a_fixed_heap_index_read_of_a_twin_follows_the_depth_texture` and
+  `a_computed_heap_index_read_of_a_twin_follows_the_depth_texture`: a pixel shader with a fixed
+  index and a compute program that takes the index from memory read entry 1: 0.5; before, 0.25
+  and no copy.
+- `a_computed_heap_index_write_of_a_twin_reaches_the_depth_texture`: a compute program stores
+  0.75 through entry 0, at an index it takes from memory, and the depth texture is then copied to
+  memory: texel (0, 0) is 0.75; before, 0.5 (the write stayed in the twin).
+- `a_computed_heap_index_buffer_write_leaves_the_twins_alone`: the same store through a buffer
+  descriptor taken at a computed index copies nothing back.

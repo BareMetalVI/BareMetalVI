@@ -232,6 +232,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     twin_copies: std::cell::Cell<u64>,
     /// Of those, the copies for views shaders take from the heap themselves.
     twin_heap_copies: std::cell::Cell<u64>,
+    /// Of those, the copies into a depth texture after a shader may have written its twin
+    /// through a heap index it computes.
+    twin_heap_write_copies: std::cell::Cell<u64>,
     /// The colour textures that can be render pass attachments ([`Self::register_attachable`]):
     /// what an unordered access clear can clear.
     clearable: RefCell<std::collections::HashSet<usize>>,
@@ -614,6 +617,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twins: RefCell::default(),
             twin_copies: std::cell::Cell::new(0),
             twin_heap_copies: std::cell::Cell::new(0),
+            twin_heap_write_copies: std::cell::Cell::new(0),
             clearable: RefCell::default(),
         }
     }
@@ -632,6 +636,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Of [`Self::twin_copies`], those for views shaders take from the heap themselves.
     pub fn twin_heap_copies(&self) -> u64 {
         self.twin_heap_copies.get()
+    }
+
+    /// Copies into a depth texture whose twin is newer only because a shader may have written it
+    /// through a heap index it computes: the cost of taking such writes for writes of every twin
+    /// they can reach. Counted with the command that needs the depth side, so not all of them are
+    /// in [`Self::twin_heap_copies`].
+    pub fn twin_heap_write_copies(&self) -> u64 {
+        self.twin_heap_write_copies.get()
     }
 
     /// Texture `key`, registered as `texture`, is a depth texture as `desc` says: an unordered
@@ -4032,9 +4044,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if let Some(to_depth) = t.need(side) {
                     out.push((t.clone(), to_depth));
                     pushed.set(pushed.get() + 1);
+                    if to_depth && t.heap_written.get() {
+                        self.twin_heap_write_copies.set(self.twin_heap_write_copies.get() + 1);
+                    }
                 }
                 if writes {
                     t.newer.set(side);
+                    t.heap_written.set(false);
                 }
             };
             let (root, binding, target, heap) = match c {
@@ -4131,12 +4147,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             &shown.last().expect("just pushed").1
                         }
                     };
-                    // shortcut: such a stage's writes through the heap are not taken for writes
-                    // of the twins it can reach. Taken so, every twin with an unordered view in
-                    // the heap was the newer side after each of the title's many such stages,
-                    // and the next read copied it back: 1.5 million copies by frame 2240, still
-                    // in the menus, where the planner without heap uses made none. The material
-                    // depth's writers bind their unordered views in tables.
+                    // A write through a computed index may hit any entry: every twin with a plane's
+                    // unordered view in the heap may be written, and becomes the newer side when the
+                    // stage has a 2D texture write handle the host cannot place (a buffer, 1D or 3D
+                    // handle cannot show a plane: `StageHeapAccess::unbounded_texture_writes`).
+                    // Its depth texture is then copied back before its next depth use.
+                    let writes = stage.unbounded_texture_writes;
                     for (t, [depth_read, twin_read, twin_write]) in shown {
                         if target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)) {
                             continue;
@@ -4145,7 +4161,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             need(t, twin::DEPTH, false);
                         }
                         if *twin_read || *twin_write {
-                            need(t, twin::TWIN, false);
+                            need(t, twin::TWIN, *twin_write && writes);
+                            if *twin_write && writes {
+                                t.heap_written.set(true);
+                            }
                         }
                     }
                 }

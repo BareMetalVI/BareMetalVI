@@ -22,10 +22,11 @@
 //!   show the texture or its twin (the shader's declared extent of each table, which may be
 //!   more than it reads), from its depth target, and from the views its shaders take from the
 //!   heap themselves (`Binding::heap_access`): the entry at a fixed index, or, at indices a
-//!   shader computes, every entry of the heap that shows a twinned texture: the sides those entries show
-//!   are current before it. shortcut: a stage that may write through a computed index does not
-//!   make the twins it can reach the newer side (`NativeHost::twin_copies_before` says why).
-//!   The D3D12 host's twin moves nothing for such shaders.
+//!   shader computes, every entry of the heap that shows a twinned texture: the sides those
+//!   entries show are current before it, and a stage that writes a 2D texture through a computed
+//!   index makes every twin with a plane's unordered view in the heap the newer side (it may
+//!   have written any of them; `StageHeapAccess::unbounded_texture_writes`). The D3D12 host's
+//!   twin moves nothing for such shaders.
 //!
 //! shortcut: level 0 of slice 0 only (what the title's uses name).
 
@@ -55,6 +56,9 @@ pub(super) struct Twin<B: GraphicsBackend> {
     size: [usize; 2],
     /// Which side is newer as of the commands planned so far.
     pub newer: Cell<u8>,
+    /// Whether the twin is newer only because a shader may have written it through a heap index
+    /// it computes (`NativeHost::twin_heap_write_copies` counts the copies back that follow).
+    pub heap_written: Cell<bool>,
 }
 
 /// The twin's plane formats for a host depth format, with their texel sizes.
@@ -94,7 +98,7 @@ impl<B: GraphicsBackend> Twin<B> {
             at = (at + w * h * bytes).next_multiple_of(256);
         }
         let (scratch, base) = backend.host_buffer(at.max(256))?;
-        Ok(Twin { depth: depth.clone(), planes, scratch, base, size: [w, h], newer: Cell::new(DEPTH) })
+        Ok(Twin { depth: depth.clone(), planes, scratch, base, size: [w, h], newer: Cell::new(DEPTH), heap_written: Cell::new(false) })
     }
 
     /// Width and height.

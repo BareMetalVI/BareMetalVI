@@ -3168,9 +3168,8 @@ G-buffer). The D3D12 host has had the fix since decision 0007 (`crates/baremetal
   view names (word 3 of a 2D view) instead of the depth texture.
 - At submission (`NativeHost::twin_copies_before`) each command's uses are found: the depth
   side as its depth target, as a texture copy's source or destination, or through a shader
-  resource view in a table it binds; the twin side through an unordered access view in one;
-  and the views its shaders take from the heap themselves ([#4](native-host-2.md)). Where the side a command
-  needs is the stale one, a blit pass before it copies each plane
+  resource view in a table it binds; the twin side through an unordered access view in one.
+  Where the side a command needs is the stale one, a blit pass before it copies each plane
   through a host buffer (`BlitOp::CopyDepthPlane` names the plane of a combined format).
   `twin_copies` in the "native draws so far" line counts them.
 
@@ -3576,4 +3575,4 @@ up, a garden wall), not the cell.
 To keep this file under the repository's size limit for one file, these sections are in
 [native-host-2.md](native-host-2.md): the shader and pipeline cache on disk, the ray-tracing
 structure builder's defaults, the native loader, the shader corpus sweep, and the shapes the
-translator accepted and computed wrongly (#5), depth twin heap uses (#4).
+translator accepted and computed wrongly (#5).

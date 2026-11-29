@@ -200,3 +200,143 @@ fn a_computed_heap_index_read_of_a_twin_follows_the_depth_texture() {
     assert_eq!(t.host.twin_heap_copies() - copies, 1, "one copy, depth to twin, for the heap's own use");
     drop(d);
 }
+
+/// [`CS_COMPUTED`]'s shape, but it stores 0.75 to texel (0, 0) of the entry its UAV's dword 1
+/// names: a write through a heap index no table or constant gives.
+const CS_WRITE_COMPUTED: &[u32] = &[
+    0xBE8A_0304, // s_mov_b32 s10, s4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+    0xBE80_0306, // s_mov_b32 s0, s6
+    0xBE81_0380, // s_mov_b32 s1, 0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF420_0086, 0xFA00_0004, // s_buffer_load_dword s2, s[12:15], 0x4
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0x8F02_8502, // s_lshl_b32 s2, s2, 5
+    0xF40C_0400, 0x0400_0000, // s_load_dwordx8 s[16:23], s[0:1], s2
+    0x7E00_0280, // v_mov_b32 v0, 0
+    0x7E02_0280, // v_mov_b32 v1, 0
+    0x7E04_02FF, 0x3F40_0000, // v_mov_b32 v2, 0.75
+    0x7E06_0302, // v_mov_b32 v3, v2
+    0x7E08_0302, // v_mov_b32 v4, v2
+    0x7E0A_0302, // v_mov_b32 v5, v2
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF020_1F08, 0x0004_0200, // image_store v[2:5], v[0:1], s[16:23] dmask:0xf dim:2D unorm
+    0xBF81_0000, // s_endpgm
+];
+
+/// A compute program writes the twin's plane through a heap index it computes (entry 0, the
+/// plane's unordered view), and then the depth texture is read (copied to memory). On the console
+/// the view is the depth texture, so the read sees the write. The host cannot tell which entry
+/// such a write hits, so it takes it for a write of every twin with a plane's unordered view in
+/// the heap: the twin becomes the newer side and is copied back before the read. Before, the
+/// twin stayed even with the depth texture and the read gave the cleared 0.5.
+#[test]
+fn a_computed_heap_index_write_of_a_twin_reaches_the_depth_texture() {
+    let mut uav = [0u8; 32];
+    uav[0] = 0x41;
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[16] = 1;
+    uav[20..23].copy_from_slice(&[4, 4, 0]);
+    let c = crate::pipeline::test_compute_container(CS_WRITE_COMPUTED, &[uav], 7);
+    let cs = shaders::translate(&c).unwrap();
+    assert!(cs.heap);
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let d = Depth::new(&t);
+    // Entry 2: a raw buffer UAV of 64 dwords at `VA_A` (pool offset 0x2_0000); dword 1 names
+    // entry 0, the twin plane's unordered view.
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let mut view = [0u32; 16];
+    (view[1], view[4], view[8]) = (1, 64, 1);
+    [view[10], view[11]] = halves(VA_A);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, d.start() + 64);
+    assert!(t.host.mirror(d.start() + 64).unwrap());
+    f.put(0x2_0000, &[0u32, 0]);
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "twin written by computed index") else { panic!("{:?}", t.shaders) };
+    let access = &pso.binding.as_ref().expect("a binding").heap_access;
+    assert!(access.unbounded && access.unbounded_texture_writes, "{access:?}");
+    let (copies, back) = (t.host.twin_copies(), t.host.twin_heap_write_copies());
+    let mut l = NativeList::default();
+    l.clear_depth(&d.depth, 0.5);
+    l.set_heaps(Some(&d.heap), None);
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_table(0, &d.heap, 2);
+    l.dispatch(1, 1, 1).unwrap();
+    // The depth texture to pool offset 0x2_1000, a row of 4 floats at a time.
+    l.copy_texture_to_buffer(&d.depth, 0, 0, [0; 3], [W, W, 1], VA_A + 0x1000, W * W * 4, W * 4, W * W * 4);
+    super::run(&t.host, &[&l]);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let got = f.get(0x2_1000, W * W);
+    let mut want = vec![0.5f32.to_bits(); W * W];
+    want[0] = 0.75f32.to_bits();
+    assert_eq!(got, want, "texel (0, 0) as written through the twin, the rest as cleared");
+    assert_eq!(t.host.twin_copies() - copies, 2, "depth to twin before the dispatch, twin to depth before the read");
+    assert_eq!(t.host.twin_heap_write_copies() - back, 1, "the copy back follows the computed write");
+    drop(d);
+}
+
+/// [`CS_WRITE_COMPUTED`], but what it takes from the entry its UAV's dword 1 names is a buffer
+/// descriptor, and it stores 0.75 to that buffer's dword 2: a write through a computed heap index
+/// that no twin's plane can take.
+const CS_BUFFER_COMPUTED: &[u32] = &[
+    0xBE8A_0304, // s_mov_b32 s10, s4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+    0xBE80_0306, // s_mov_b32 s0, s6
+    0xBE81_0380, // s_mov_b32 s1, 0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF420_0086, 0xFA00_0004, // s_buffer_load_dword s2, s[12:15], 0x4
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0x8F02_8502, // s_lshl_b32 s2, s2, 5
+    0xF408_0400, 0x0400_0000, // s_load_dwordx4 s[16:19], s[0:1], s2
+    0x7E04_02FF, 0x3F40_0000, // v_mov_b32 v2, 0.75
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xE070_0008, 0x8004_0200, // buffer_store_dword v2, off, s[16:19], 0 offset:8
+    0xBF81_0000, // s_endpgm
+];
+
+/// A buffer store through a computed heap index cannot reach a twin's plane (a view's dimension
+/// is its handle's), so it leaves the twins as they were: no copy back before the depth read.
+#[test]
+fn a_computed_heap_index_buffer_write_leaves_the_twins_alone() {
+    let mut uav = [0u8; 32];
+    uav[0] = 0x41;
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[16] = 1;
+    uav[20..23].copy_from_slice(&[4, 4, 0]);
+    let c = crate::pipeline::test_compute_container(CS_BUFFER_COMPUTED, &[uav], 7);
+    let cs = shaders::translate(&c).unwrap();
+    assert!(cs.heap);
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let d = Depth::new(&t);
+    // Entry 2: a raw buffer UAV of 64 dwords at `VA_A`; dword 1 names entry 2 itself.
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let mut view = [0u32; 16];
+    (view[1], view[4], view[8]) = (1, 64, 1);
+    [view[10], view[11]] = halves(VA_A);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, d.start() + 64);
+    assert!(t.host.mirror(d.start() + 64).unwrap());
+    f.put(0x2_0000, &[0u32, 2, 0]);
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "buffer written by computed index") else { panic!("{:?}", t.shaders) };
+    let access = &pso.binding.as_ref().expect("a binding").heap_access;
+    assert!(access.unbounded && access.unbounded_writes && !access.unbounded_texture_writes, "{access:?}");
+    let (copies, back) = (t.host.twin_copies(), t.host.twin_heap_write_copies());
+    let mut l = NativeList::default();
+    l.clear_depth(&d.depth, 0.5);
+    l.set_heaps(Some(&d.heap), None);
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_table(0, &d.heap, 2);
+    l.dispatch(1, 1, 1).unwrap();
+    l.copy_texture_to_buffer(&d.depth, 0, 0, [0; 3], [W, W, 1], VA_A + 0x1000, W * W * 4, W * 4, W * W * 4);
+    super::run(&t.host, &[&l]);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    assert_eq!(f.get(0x2_0000, 3), [0, 2, 0.75f32.to_bits()], "the store went to the buffer");
+    assert_eq!(f.get(0x2_1000, W * W), vec![0.5f32.to_bits(); W * W]);
+    assert_eq!(t.host.twin_copies() - copies, 1, "depth to twin before the dispatch (it may read the plane), none back");
+    assert_eq!(t.host.twin_heap_write_copies() - back, 0);
+    drop(d);
+}
