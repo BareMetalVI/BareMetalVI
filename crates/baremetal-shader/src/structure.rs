@@ -2364,6 +2364,29 @@ mod tests {
         assert_eq!(guarded(&s), 0, "{:?}", s.guards);
     }
 
+    /// `s_pack_{ll,lh,hh}_b32_b16` of a literal and an inline constant fold to the halves the ISA
+    /// packs (D = S1's chosen half above S0's), the constants #134 made a wave64 mask of (#146).
+    #[test]
+    fn packs_of_two_constants_fold_to_their_halves() {
+        let p = build(
+            &[
+                0x9900_F2FF, // s_pack_ll_b32_b16 s0, 0x12345678, 1.0
+                0x1234_5678,
+                0x9981_F2FF, // s_pack_lh_b32_b16 s1, 0x12345678, 1.0
+                0x1234_5678,
+                0x9A02_F2FF, // s_pack_hh_b32_b16 s2, 0x12345678, 1.0
+                0x1234_5678,
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let l = Lanes::new(&p).unwrap();
+        let insts = &p.blocks[0].insts;
+        let folded: Vec<_> = (0..3).map(|i| l.const32(insts[i].write(Reg::S(i as u8)).unwrap())).collect();
+        // 1.0 is 0x3f800000: its low half is 0.
+        assert_eq!(folded, [Some(0x0000_5678), Some(0x3F80_5678), Some(0x3F80_1234)]);
+    }
+
     #[test]
     fn a_mask_spilled_to_a_vgpr_lane_comes_back_as_itself() {
         let p = build(
