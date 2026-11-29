@@ -146,6 +146,16 @@ impl TestProgram {
     }
 
     pub(crate) fn run_with_user_data(&self, threads: usize, input: &[u32], reverse: bool, user: &[u32]) -> Execution {
+        self.run_lanes(threads, 1, input, reverse, user)
+    }
+
+    /// Lockstep's paired form: `threads` host threads of two console lanes each, so twice as many
+    /// outputs.
+    pub(crate) fn run_paired(&self, threads: usize, reverse: bool) -> Execution {
+        self.run_lanes(threads, 2, &[], reverse, &[])
+    }
+
+    fn run_lanes(&self, threads: usize, per_thread: usize, input: &[u32], reverse: bool, user: &[u32]) -> Execution {
         let mut lanes: Vec<_> = (0..threads)
             .map(|_| Lane {
                 block: 0,
@@ -157,8 +167,8 @@ impl TestProgram {
         let mut shared: HashMap<(u64, u64), Data> = HashMap::new();
         let mut memory: HashMap<usize, u32> = input.iter().copied().enumerate().collect();
         let mut out = Execution {
-            output: vec![0xcccccccc; threads],
-            writes: vec![0; threads],
+            output: vec![0xcccccccc; threads * per_thread],
+            writes: vec![0; threads * per_thread],
             barriers: 0,
             steps: vec![0; threads],
             exchange_reads: 0,
@@ -332,7 +342,7 @@ impl TestProgram {
                                 "dx.op.annotateHandle" => g(args[1]),
                                 "dx.op.rawBufferStore.i32" => {
                                     let at = a[2] as usize / 4;
-                                    assert!(at < threads, "output address {at}");
+                                    assert!(at < threads * per_thread, "output address {at}");
                                     out.output[at] = a[4] as u32;
                                     out.writes[at] += 1;
                                     vec![0]
