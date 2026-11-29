@@ -329,6 +329,10 @@ pub fn run(
                 native::dump::add_spin_sites((image.base(), image.info().size_of_image as usize), &sites);
             }
         }
+        // The recompiled code was compiled from the file: patches written into the mapped image do
+        // not reach it. They take effect only through a lift of the patched copy (`examples/lift_input`).
+        #[cfg(target_arch = "aarch64")]
+        println!("patches below  apply to lifted code only if the lift was made with examples/lift_input");
         // SAFETY: before bind/finalize, TLS callbacks, DllMain and the title entry point.
         unsafe {
             baremetal_loader::resolution::apply_asked(

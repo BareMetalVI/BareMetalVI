@@ -91,6 +91,10 @@ pub use host::on_failure;
 /// Wakes and drains the GPU's queued work before the process exits (`baremetal_metal::gfx::stop_gpu`).
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::gfx::stop_gpu;
+/// Writes the pipelines still queued for the archives before the process exits
+/// (`baremetal_metal::save_pipeline_archives`, #217).
+#[cfg(target_os = "macos")]
+pub use baremetal_metal::save_pipeline_archives;
 
 /// The window's visibility, for its presents (`baremetal_metal::present::set_window_hidden`).
 #[cfg(target_os = "macos")]

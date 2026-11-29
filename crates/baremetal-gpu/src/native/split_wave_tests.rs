@@ -2544,7 +2544,14 @@ fn a_lane_read_in_a_group_of_four_waves_reads_each_waves_own_lane() {
 
 /// What the fast path refuses `words` for in a wave64 group of `threads`.
 fn refusal_of(words: &[u32], threads: u32) -> Option<String> {
-    try_translate_wave(words, 5, 0, threads, true, without_other_forms(fast_path())).err().map(|e| e.to_string())
+    refusal_with_lds(words, 0, threads)
+}
+
+/// [`refusal_of`] with `lds` units of LDS allocated.
+fn refusal_with_lds(words: &[u32], lds: u32, threads: u32) -> Option<String> {
+    try_translate_wave(words, 5, lds << 15, threads, true, without_other_forms(fast_path()))
+        .err()
+        .map(|e| e.to_string())
 }
 
 /// The native host's options without lockstep's paired retry, for the refusals of the paths before
@@ -2634,7 +2641,8 @@ fn a_per_lane_loop_sharing_lds_in_each_wave_of_a_group_runs_each_waves_trips() {
         0x0002_0501, // global_store_dword v1, v5, s[2:3]
         S_ENDPGM,
     ];
-    assert!(refusal_of(&w, 128).is_some(), "refused on the fast path");
+    let why = refusal_with_lds(&w, 1, 128).expect("refused on the fast path");
+    assert!(why.contains("LDS shared in a wave the host splits"), "{why}");
     let got = run_group(&w, 1, 128, 128);
     if got.is_empty() {
         return;
@@ -2650,6 +2658,64 @@ fn a_per_lane_loop_sharing_lds_in_each_wave_of_a_group_runs_each_waves_trips() {
         }
     }
     assert_eq!(got, acc);
+}
+
+#[test]
+fn paired_lanes_of_one_thread_read_each_others_lds_after_one_lane_loops() {
+    // Two console lanes of each host thread (`i` and `i ^ 32`) read each other's LDS word inside a
+    // divergent block after the lower half (`(i & 32) == 0`) runs a 256-trip delay loop and the
+    // upper half runs 0 trips. Were the fast path to emit four independent 32-lane host waves
+    // instead of the paired form, the upper host waves would reach `ds_read_b32` while the lower
+    // ones were still spinning in the delay loop and read 0 instead of `1000 + (i ^ 32)`.
+    let mut w = vec![
+        V_LSHLREV_V1_2_V0,
+        0x3A06_02FF,
+        0x0000_0080, // v_xor_b32 v3, 0x80, v1: lane i ^ 32's slot
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xD834_0000,
+        0x0000_0501, // ds_write_b32 v1, v5
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x2C08_0085, // v_lshrrev_b32 v4, 5, v0
+        0x3608_0881, // v_and_b32 v4, 1, v4
+        0x3A08_0881, // v_xor_b32 v4, 1, v4: 1 in lower lanes, 0 in upper lanes
+        0x3408_0888, // v_lshlrev_b32 v4, 8, v4: 256 trips in lower lanes, 0 in upper
+        0xBE86_047E, // s_mov_b64 s[6:7], exec
+        0x7D8A_0880, // delay: v_cmp_ne_u32 vcc, 0, v4
+        0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+        skip_execz(2),
+        0x4A08_08C1, // v_add_nc_u32 v4, -1, v4
+        0xBF82_FFFB, // s_branch delay
+        0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+        0x4A0A_00FF,
+        0x0000_03E8, // v_add_nc_u32 v5, 1000, v0
+    ];
+    w.extend(THREADS_BELOW_100);
+    w.extend([
+        skip_execz(8),
+        0xD834_0000,
+        0x0000_0501, // ds_write_b32 v1, v5
+        S_WAITCNT_LGKM,
+        DS_READ_V2_AT_V3[0],
+        DS_READ_V2_AT_V3[1],
+        S_WAITCNT_LGKM,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        0x88FE_047E, // s_or_b64 exec, exec, s[4:5]
+        S_ENDPGM,
+    ]);
+    let why = refusal_with_lds(&w, 1, 128).expect("refused on the fast path");
+    assert!(why.contains("LDS shared in a wave the host splits"), "{why}");
+    let got = run_group(&w, 1, 128, 128);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..32], (1032..1064).collect::<Vec<_>>(), "wave 0 lower reads upper");
+    assert_eq!(got[32..64], (1000..1032).collect::<Vec<_>>(), "wave 0 upper reads lower");
+    assert_eq!(got[64..68], (1096..1100).collect::<Vec<_>>(), "wave 1 lanes 64..67 read 96..99");
+    assert_eq!(got[68..96], [0; 28], "wave 1 lanes 68..95 read off partners 100..127");
+    assert_eq!(got[96..100], (1064..1068).collect::<Vec<_>>(), "wave 1 lanes 96..99 read 64..67");
+    assert_eq!(got[100..], [CANARY; 28]);
 }
 
 #[test]

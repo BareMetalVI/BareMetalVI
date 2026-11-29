@@ -239,12 +239,16 @@ pub fn before_title() {
     );
     let compiling = Instant::now();
     PROGRESS.start(2, compute.len());
-    let (made, failed) = baremetal_gpu::native::prepare_compute(&compute, &PROGRESS.done);
+    let p = baremetal_gpu::native::prepare_compute(&compute, &PROGRESS.done);
     *PROGRESS.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
     tracing::info!(
         shaders = compute.len(),
-        made,
-        failed,
+        made = p.made,
+        failed = p.failed,
+        conversions_hit = p.conversions_hit,
+        conversions_miss = p.conversions_miss,
+        archive_hit = p.archive_hit,
+        archive_miss = p.archive_miss,
         secs = compiling.elapsed().as_secs(),
         total_secs = started.elapsed().as_secs(),
         "compute pipelines made before the title; starting it"
