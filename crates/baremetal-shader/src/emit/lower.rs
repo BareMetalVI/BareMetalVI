@@ -109,6 +109,9 @@ pub(crate) struct Lowered {
     /// literal byte string in it; this counts the calls structurally instead.
     #[cfg(test)]
     pub helper_lane_calls: usize,
+    /// Heap handles constructed before dead-instruction pruning.
+    #[cfg(test)]
+    pub built_handles: usize,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
@@ -204,6 +207,9 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 thread_local! {
     /// Lowering passes of this thread's last [`lower_graphics`].
     pub(super) static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Reads of a kept value with no DXIL form in this thread's last lowering, which read 0
+    /// ([`Lower::write_placed`]).
+    pub(super) static KEPT_ZEROS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, all(windows, feature = "host")))]
@@ -298,6 +304,8 @@ fn lower_program(parts: &Parts, guessed: bool, console_cf: bool, keep: Option<&K
     let mut bad = HashMap::new();
     #[cfg(test)]
     PASSES.set(0);
+    #[cfg(test)]
+    KEPT_ZEROS.set(0);
     // Compute programs hold masks the structurisation cannot see into
     // (built from scalars, shifted) only with the console's lanes: asked
     // for when the first try finds one used. So do first lane reads of a
@@ -496,7 +504,10 @@ struct Lower<'a> {
     /// its guard keep, and the writing instruction's EXEC dwords. Reading the result reads the
     /// old value in those lanes ([`Lower::read_kept`]).
     kept: Map<Value, Kept>,
-    /// A guarded write whose kept old value has no DXIL form: why.
+    /// The phis of `read_phis` code reads itself, not only through a guarded write that keeps
+    /// them ([`Lower::read_kept`]).
+    direct_phis: HashSet<Value>,
+    /// A guarded write whose kept old value has no DXIL form: why (it reads 0 there).
     kept_missing: Map<Value, Why>,
     /// The guard [`Lower::guard`] made last outside console flow, and the structuriser's
     /// per-lane condition it is (`Structured::guards`): a guarded write under it is skipped by
@@ -1435,6 +1446,7 @@ impl<'a> Lower<'a> {
             kept_reads: BTreeSet::new(),
             last_guard: None,
             kept: Map::default(),
+            direct_phis: HashSet::new(),
             kept_missing: Map::default(),
             whole_writes: Set::default(),
             reading_exec: None,
@@ -2424,6 +2436,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             helper_lane_calls: self.s.m.written_calls("dx.op.isHelperLane.i1"),
             #[cfg(test)]
+            built_handles: self.handles.len() + self.entry_handles.len(),
+            #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             rovs: self.s.flags & flags::ROVS != 0,
@@ -3180,9 +3194,12 @@ impl<'a> Lower<'a> {
     fn get(&mut self, v: Value) -> Result<Val, Why> {
         if self.phi_at.contains_key(&v) {
             self.read_phis.insert(v);
+            if !self.keeping {
+                self.direct_phis.insert(v);
+            }
         }
         if !self.keeping && self.kept.contains_key(&v) {
-            self.read_kept(v)?;
+            self.read_kept(v);
         }
         let found = self.vals.get(&v).copied();
         // Most values have a DXIL form, which is the answer whatever they
@@ -6370,9 +6387,10 @@ impl<'a> Lower<'a> {
                 self.keeping = was;
                 let old = match old {
                     Some(Ok(o)) => o,
-                    // The validator refuses reads of undef. What lanes keep
-                    // has no DXIL form: a read of the result refuses
-                    // (`read_kept`), so this zero is never read.
+                    // Guess (docs/native-host-2.md, "A guarded write that keeps a value with
+                    // no DXIL form"): what the lanes outside the guard keep has no DXIL form
+                    // (the validator refuses undef), so they read 0, as before #5 did for every
+                    // kept value. Refusing cost about 1,450 of the title's programs.
                     Some(Err(why)) => {
                         self.kept_missing.insert(new, why);
                         self.s.m.i32(0)
@@ -6401,12 +6419,12 @@ impl<'a> Lower<'a> {
 
     /// A read of `v`, a guarded write's result, by the instruction being lowered: the lanes
     /// outside the write's guard read the old value it kept, and through it whatever that kept
-    /// in turn. The phis on that chain are read, and one with no DXIL form refuses (#5): its
-    /// lanes would read 0. The chain is followed only as far as some lane that reads goes:
+    /// in turn. The phis on that chain are read; a kept value with no DXIL form reads 0
+    /// ([`Lower::write_placed`]). The chain is followed only as far as some lane that reads goes:
     /// an instruction that reads a VGPR in EXEC's lanes alone ([`exec_reader`]) reads past a
     /// write only in its lanes outside every guard up to there (two writes under complementary
     /// guards, an if/else made straight, keep nothing for it).
-    fn read_kept(&mut self, v: Value) -> Result<(), Why> {
+    fn read_kept(&mut self, v: Value) {
         let st = self.x.st;
         let bit = |x: Option<Value>| x.and_then(|x| st.masks.get(&x).copied());
         // The reading lanes, then the lanes outside each guard on the way.
@@ -6420,7 +6438,7 @@ impl<'a> Lower<'a> {
                 && k.exec.0.is_some()
                 && e == k.exec
             {
-                return Ok(());
+                return;
             }
             if let Some(r) = bit(e.0) {
                 outside.push((r, true));
@@ -6443,10 +6461,11 @@ impl<'a> Lower<'a> {
             let old = k.old;
             outside.extend(k.outside(st));
             if reader.is_some() && !st.bools.meet(&outside) {
-                return Ok(());
+                return;
             }
-            if let Some(&why) = self.kept_missing.get(&cur) {
-                return Err(why);
+            #[cfg(test)]
+            if self.kept_missing.contains_key(&cur) {
+                KEPT_ZEROS.set(KEPT_ZEROS.get() + 1);
             }
             if self.phi_at.contains_key(&old) {
                 // Read in these lanes only: an edge of the phi none of them takes (a branch
@@ -6461,7 +6480,6 @@ impl<'a> Lower<'a> {
             }
             cur = old;
         }
-        Ok(())
     }
 
     /// The phi the chain of guarded writes from `v` keeps, with what holds in the lanes that
@@ -8549,34 +8567,67 @@ impl<'a> Lower<'a> {
                     || a.dynamic.and_then(lane_index).is_some()
                         && a.dynamic.and_then(lane_index) == b.dynamic.and_then(lane_index))
         };
+        let in_range = |site: Site| {
+            let mut u = use_of(site)?;
+            u.retain(|&(_, first)| u32::from(first) < count);
+            (!u.is_empty()).then_some(u)
+        };
         let address = self.scalar.get(&site);
-        let use_at = use_of(site).or_else(|| {
+        let use_at = in_range(site).or_else(|| {
             self.x
                 .res
                 .scalar
                 .iter()
                 .filter(|&(s, a)| *s != site && address.is_some_and(|b| same(a, b)))
-                .find_map(|&(s, _)| use_of(s))
+                .find_map(|&(s, _)| in_range(s))
         });
         let Some(uses) = use_at else {
             return self.view_addresses(inst, site, code, count);
         };
         // Each descriptor's fields, by the load's dword; a dword no descriptor's fields cover
-        // has no host value.
+        // has no host value. A descriptor that cannot be built (for example a constant buffer)
+        // records its refusal only on its own dwords so sibling descriptors in the same load keep
+        // their size fields (#164).
         let mut words: Vec<(u32, V)> = Vec::new();
         let mut buffers = Vec::new();
+        let mut failed: Vec<(u32, Why)> = Vec::new();
         for (at, first) in uses {
-            let (fields, image) = self.descriptor_words(inst, site, code, count, at, first)?;
-            if !image {
-                buffers.push(u32::from(first));
+            let start = u32::from(first);
+            match self.descriptor_words(inst, site, code, count, at, first) {
+                Ok((fields, image)) => {
+                    if !image {
+                        buffers.push(start);
+                    }
+                    words.extend(fields.into_iter().map(|(rel, x)| (rel + start, x)));
+                }
+                Err(why) => {
+                    let span = if matches!(
+                        self.x.p.blocks[at.0].insts[at.1].fields,
+                        Fields::Image { .. }
+                    ) {
+                        8
+                    } else {
+                        4
+                    };
+                    for k in start..(start + span).min(count) {
+                        failed.push((k, why));
+                    }
+                }
             }
-            words.extend(fields.into_iter().map(|(rel, x)| (rel + u32::from(first), x)));
         }
         for k in 0..count {
             match words.iter().find(|w| w.0 == k) {
                 Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
                 None => {
-                    let why = if buffers.iter().any(|&f| k.wrapping_sub(f) == 3) { BUFFER_FORMAT } else { OUTSIDE };
+                    let why = failed
+                        .iter()
+                        .find(|f| f.0 == k)
+                        .map(|f| f.1)
+                        .unwrap_or(if buffers.iter().any(|&f| k.wrapping_sub(f) == 3) {
+                            BUFFER_FORMAT
+                        } else {
+                            OUTSIDE
+                        });
                     if let Some(v) = inst.write(Reg::S(code + k as u8)) {
                         self.vals.insert(v, Val::Missing(why));
                     }
@@ -8738,7 +8789,9 @@ impl<'a> Lower<'a> {
                 // (bits 20-28) being nonzero for every image format, and 0 for a null descriptor
                 // (all zeros), whose size the host reads as 0. When the code reads nothing else of
                 // the dword, set a format bit for a view and give 0 for a null one.
-                let d1_value = inst.write(Reg::S(code + first + 1));
+                let d1_value = (u32::from(first) + 1 < count)
+                    .then(|| inst.write(Reg::S(code + first + 1)))
+                    .flatten();
                 if d1_value.is_some_and(|v| self.width_bits_or_null_test(v)) {
                     let format = k(self, 1 << 20);
                     let view = self.s.m.bin(c, Bin::Or, d1, format);
@@ -8801,8 +8854,10 @@ impl<'a> Lower<'a> {
                             })
                     })
                 };
-                let d3 = inst.write(Reg::S(code + first + 3));
-                if u32::from(first) + 3 < count && d3.is_some_and(|x| as_data(self, x)) {
+                let d3 = (u32::from(first) + 3 < count)
+                    .then(|| inst.write(Reg::S(code + first + 3)))
+                    .flatten();
+                if d3.is_some_and(|x| as_data(self, x)) {
                     v.push((3, self.s.m.i32(DST_SEL | 22 << 12 | 1 << 24 | raw)));
                 }
                 v.extend(words);
@@ -18436,16 +18491,21 @@ impl<'a> Lower<'a> {
     /// so keeping only the last few stays sound, and so does walking a phi
     /// knowing nothing once it has been walked with `MAX_PATHS` sets.
     fn live_edges(&self) -> Set<(Value, usize)> {
+        self.live_edges_from(&self.read_phis, true)
+    }
+
+    /// [`Self::live_edges`] from the phis `start`, through guarded writes' kept values if `kept`.
+    fn live_edges_from(&self, start: &HashSet<Value>, kept: bool) -> Set<(Value, usize)> {
         const MAX_KNOWN: usize = 4;
         // A branchy pixel shader of the title reached thousands of sets per
         // phi, each compared with all before it, and never finished.
         const MAX_PATHS: usize = 64;
         let (p, st) = (self.x.p, &self.x.st);
         let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
-            self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
+            start.iter().map(|&v| (v, Vec::new())).collect();
         // Kept phis read in some lanes only (`read_kept`); the facts are kept last-first like
         // the walk's own.
-        for (v, known) in &self.kept_reads {
+        for (v, known) in self.kept_reads.iter().filter(|_| kept) {
             if st.bools.meet(known) {
                 let mut k = known.clone();
                 k.drain(..k.len().saturating_sub(MAX_KNOWN));
@@ -18496,7 +18556,7 @@ impl<'a> Lower<'a> {
                 let arg = p.blocks[b].phis[i].args[n];
                 if self.phi_at.contains_key(&arg) {
                     work.push((arg, k));
-                } else {
+                } else if kept {
                     // A guarded write's result: its lanes outside every guard on the chain
                     // bring the phi it kept (#5), and only those lanes read that phi's edges.
                     if let (Some((kept, outside)), _) = self.kept_chain(arg) {
@@ -18713,6 +18773,12 @@ impl<'a> Lower<'a> {
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         let live = self.live_edges();
+        // The edges live without following kept values: as `live` was before #5.
+        let direct = if !live.is_empty() && (self.direct_phis.len() < self.read_phis.len() || !self.kept_reads.is_empty()) {
+            self.live_edges_from(&self.direct_phis, false)
+        } else {
+            live.clone()
+        };
         let mut retry = Vec::new();
         'phi: for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
@@ -18742,15 +18808,16 @@ impl<'a> Lower<'a> {
                 let read = live.contains(&(phi.value, n));
                 let x = match (self.vals.get(&arg).copied(), bit) {
                     // A guarded write whose lanes outside the guard keep a value with no DXIL
-                    // form, read past the join (#5).
-                    (Some(Val::I32(_)), false)
+                    // form, read past the join (#5): they read 0.
+                    #[cfg(test)]
+                    (Some(Val::I32(x)), false)
                         if read
-                            && let Some(why) = self.kept_chain(arg).1
+                            && self.kept_chain(arg).1.is_some()
                             && !self.never_taken(q, b)
                             && !self.dead_on_edge(b, n, phi.reg) =>
                     {
-                        retry.push((phi.value, why));
-                        continue 'phi;
+                        KEPT_ZEROS.set(KEPT_ZEROS.get() + 1);
+                        x
                     }
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     // No lane from this edge reads it, or no lane comes
@@ -18811,6 +18878,14 @@ impl<'a> Lower<'a> {
                             && let Ok(x) = self.value_half(arg, high) =>
                     {
                         x
+                    }
+                    // Guess (docs/native-host-2.md, "A guarded write that keeps a value with no
+                    // DXIL form"): read only by lanes outside a guarded write that kept this
+                    // join, a value with no form is 0 there, as the write's own kept value is.
+                    (Some(Val::Missing(_)), false) if read && !direct.contains(&(phi.value, n)) => {
+                        #[cfg(test)]
+                        KEPT_ZEROS.set(KEPT_ZEROS.get() + 1);
+                        self.s.m.i32(0)
                     }
                     (Some(Val::Missing(why)), _) if read => {
                         retry.push((phi.value, why));
@@ -20480,6 +20555,117 @@ mod tests {
         lower_with(&words, layout, vec![image(0, 0), image(8, 1)]).unwrap();
     }
 
+    /// One `s_load_dwordx8` holding a buffer SRV whose record count is read as data alongside a
+    /// constant buffer used only by `s_buffer_load_dword` lowers in either slot order, while a
+    /// read of the CBV's own dwords as data still reports the CBV refusal and a read of the SRV's
+    /// unbuilt format dword still reports the buffer-format refusal (#164).
+    #[test]
+    fn srv_size_field_beside_cbv_in_one_load_lowers() {
+        let program = |srv_at_zero: bool, read_sgpr: u32| -> Vec<u32> {
+            let (buf_rsrc, cbv_load) = if srv_at_zero {
+                (0x8002_0100u32, [0xF420_0406u32, 0xFA00_0000])
+            } else {
+                (0x8003_0100u32, [0xF420_0404u32, 0xFA00_0000])
+            };
+            vec![
+                0xBE84_0300, // s_mov_b32 s4, s0
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF40C_0202,
+                0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], null
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x7E00_0280, // v_mov_b32 v0, 0
+                0xE030_2000,
+                buf_rsrc, // buffer_load_dword v1, v0, s[srv], 0 idxen
+                cbv_load[0],
+                cbv_load[1], // s_buffer_load_dword s16, s[cbv], 0
+                0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+                0x8011_1000 | read_sgpr, // s_add_u32 s17, s<read_sgpr>, s16
+                0x7E04_0211, // v_mov_b32 v2, s17
+                0xD834_0000,
+                0x0000_0200, // ds_write_b32 v0, v2
+                0xD834_0000,
+                0x0000_0100, // ds_write_b32 v0, v1
+                S_ENDPGM,
+            ]
+        };
+        let entry = |kind, at, stride, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride,
+            dwords: 4,
+            user_data: 0,
+            slot,
+        };
+        let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)];
+
+        // [SRV@0 (s8..s11), CBV@4 (s12..s15)]: reading SRV record count s10 lowers.
+        let used_srv_first = vec![
+            entry(ResourceType::Srv, 0, 4, 0),
+            entry(ResourceType::Cbv, 4, 0, 1),
+        ];
+        lower_with(&program(true, 10), layout(), used_srv_first.clone()).unwrap();
+
+        // [CBV@0 (s8..s11), SRV@4 (s12..s15)]: reading SRV record count s14 lowers.
+        let used_cbv_first = vec![
+            entry(ResourceType::Cbv, 0, 0, 0),
+            entry(ResourceType::Srv, 4, 4, 1),
+        ];
+        lower_with(&program(false, 14), layout(), used_cbv_first.clone()).unwrap();
+
+        // Reading a CBV dword (s14 when CBV@4, s10 when CBV@0) still reports the CBV refusal.
+        for (srv_at_zero, bad_sgpr, used) in [
+            (true, 14, used_srv_first),
+            (false, 10, used_cbv_first),
+        ] {
+            let why = refusal(lower_with(&program(srv_at_zero, bad_sgpr), layout(), used));
+            assert!(
+                why.as_deref()
+                    .is_some_and(|w| w.contains("a constant buffer's descriptor read as data")),
+                "{why:?}"
+            );
+        }
+    }
+
+    /// A narrower data-only `s_load_dwordx4` that borrows `uses` from a wider `s_load_dwordx8` at
+    /// the same dynamic base skips descriptors at `first >= count` instead of emitting an unused
+    /// heap handle and `getDimensions` for descriptors the narrower load never read (#164).
+    #[test]
+    fn narrower_data_load_borrowing_wider_uses_skips_descriptors_past_its_count() {
+        // `s_load_dwordx8 s[12:19], s[4:5], s1` loads `[SRV@0, UAV@4]` at dynamic offset `s1` (2
+        // heap handles); `s_load_dwordx4 s[8:11], s[4:5], s1` reloads only `SRV@0` to read its
+        // record count `s10` (1 heap handle, not 2: `first = 4 >= count = 4` must be skipped).
+        let words = [
+            0x8004_0100, // s_add_u32 s4, s0, s1
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0302,
+            0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], null
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E04_020A, // v_mov_b32 v2, s10
+            0xE030_2000,
+            0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 idxen
+            0xE070_2000,
+            0x8004_0100, // buffer_store_dword v1, v0, s[16:19], 0 idxen
+            0xD834_0000,
+            0x0000_0200, // ds_write_b32 v0, v2
+            S_ENDPGM,
+        ];
+        let layout = vec![
+            root(RootType::ResourceHeap, 0, 0),
+            root(RootType::Constants, 1, 1),
+        ];
+        let out = lower_with(&words, layout, vec![])
+            .unwrap_or_else(|e| panic!("unexpected refusal: {e}"));
+        assert_eq!(
+            out.built_handles, 3,
+            "narrower 4-dword load must not construct a fourth heap handle for UAV@4 past its count"
+        );
+    }
+
     #[test]
     fn compute_spills_beside_a_descriptor_word_read_back() {
         // Dword 0 of a buffer descriptor (no host value) and a root constant
@@ -20890,10 +21076,52 @@ mod tests {
             lower_with(&w, layout, used).map(|_| ())
         };
         lowers(words(false, false)).expect("read under the guard");
+        lowers(words(false, true)).expect("read in a later block under the same guard");
         lowers(words(true, false)).expect("read with EXEC whole, in the compare's block");
         // shortcut: past the compare's block the wave may have skipped it with no lane on,
         // so a lane the guard left out is taken to keep the dword (still refused).
         assert!(lowers(words(true, true)).is_err(), "read with EXEC whole, later");
+
+        // Back-edge clear (#150): on trip 0 (`s7 == 0`), `READ` is skipped and `WRITE` replaces
+        // s18 under `v_cmpx_gt_u32 exec_lo, s1, v5`; across the back edge (`v5` modified, `s7`
+        // incremented), `offs` is cleared so trip 1's `READ` under the same `v_cmpx` site's guard
+        // stays refused rather than assuming trip 0's guard held the same lanes.
+        let loop_words = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0302,
+            0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], null
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBE95_0380, // s_mov_b32 s21, 0
+            0xBF06_8001, // s_cmp_eq_u32 s1, 0
+            0xBF85_0002, // s_cbranch_scc1 -> JOIN
+            0xBE92_0385, // s_mov_b32 s18, 5
+            0xBE95_0381, // s_mov_b32 s21, 1
+            0xBF07_8015, // JOIN: s_cmp_lg_u32 s21, 0
+            0xBF84_0001, // s_cbranch_scc0 +1
+            0x7E2E_2212, // v_cvt_f32_ubyte0 v23, s18
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0x7E0A_0300, // v_mov_b32 v5, v0
+            0xBE94_037E, // LOOP: s_mov_b32 s20, exec_lo
+            0x7DA8_0A01, // v_cmpx_gt_u32 exec_lo, s1, v5
+            0xBF07_8007, // s_cmp_lg_u32 s7, 0
+            0xBF84_0001, // s_cbranch_scc0 -> WRITE
+            0x7E2E_2212, // READ: v_cvt_f32_ubyte0 v23, s18
+            0x7E24_0500, // WRITE: v_readfirstlane_b32 s18, v0
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x7E0A_0281, // v_mov_b32 v5, 1
+            0x8007_8107, // s_add_u32 s7, s7, 1
+            0xBF0A_8207, // s_cmp_lt_u32 s7, 2
+            0xBF85_FFF5, // s_cbranch_scc1 -> LOOP
+            0xD834_0000,
+            0x0000_1700, // ds_write_b32 v0, v23
+            S_ENDPGM,
+        ];
+        let loop_why = refusal(lowers(loop_words));
+        assert!(
+            loop_why.is_some(),
+            "loop back-edge clear must keep the program refused, got: {loop_why:?}"
+        );
     }
 
     #[test]
@@ -21225,12 +21453,12 @@ mod tests {
     }
 
     #[test]
-    fn a_guarded_writes_kept_value_read_outside_the_guard_is_read() {
+    fn a_guarded_writes_kept_value_with_no_form_reads_0_outside_the_guard() {
         // v1 holds the timestamp where s0 == 0 (no DXIL form) and 0 elsewhere. Lane 0 then
         // writes 2 to it under `v_cmpx`; the other lanes keep it. Read after EXEC is restored,
-        // the other lanes of s0 == 0 read the timestamp: refused (#5; they read 0, the shortcut
-        // of a7fc47af). Read under the write's own EXEC (copied to v2 there), only lane 0 reads
-        // it: translated.
+        // the other lanes of s0 == 0 read 0 for the timestamp (a guess: #5 refused this, which
+        // cost about 1,450 of the title's programs). Read under the write's own EXEC (copied to
+        // v2 there), only lane 0 reads it. Both translate.
         let refusal = |code: &[u32]| match lowers(code, 1 << 7) {
             Ok(()) => None,
             Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
@@ -21255,8 +21483,7 @@ mod tests {
                 S_ENDPGM,
             ]
         };
-        let outside = refusal(&program(0xBF80_0000, 0x7D84_0280)); // s_nop 0; v1
-        assert!(outside.is_some(), "a kept timestamp read outside the guard translated");
+        assert_eq!(refusal(&program(0xBF80_0000, 0x7D84_0280)), None); // s_nop 0; v1
         // v_mov_b32 v2, v1; v2
         assert_eq!(refusal(&program(0x7E04_0301, 0x7D84_0480)), None);
         // Two writes under complementary guards (an if/else made straight): every lane that
@@ -21278,10 +21505,10 @@ mod tests {
             S_ENDPGM,
         ];
         assert_eq!(refusal(&both), None);
-        // Only the first of them: the lanes from 16 up read the timestamp.
+        // Only the first of them: the lanes from 16 up read 0 for the timestamp.
         let mut one = both;
         one[8] = 0xBF80_0000; // s_nop 0
-        assert!(refusal(&one).is_some(), "a kept timestamp read outside the guard translated");
+        assert_eq!(refusal(&one), None);
         // The same writes reaching the read through a join (a uniform branch around another
         // write): the edge brings what every lane wrote, no timestamp.
         let joined = [
@@ -21306,12 +21533,14 @@ mod tests {
         assert_eq!(refusal(&joined), None);
         let mut joined_one = joined;
         joined_one[8] = 0xBF80_0000; // s_nop 0
-        assert!(refusal(&joined_one).is_some(), "a kept timestamp joined and read translated");
+        assert_eq!(refusal(&joined_one), None);
     }
 
-    /// A program's refusal, if any ([`lowers`] with the group id in s0).
+    /// A program's refusal, if any ([`lowers`] with the group id in s0), or "a kept value with
+    /// no form" where a lane reads 0 for one (#135's reads; #5 refused them, a guess now reads 0).
     fn kept_refusal(code: &[u32]) -> Option<&'static str> {
         match lowers(code, 1 << 7) {
+            Ok(()) if super::KEPT_ZEROS.get() > 0 => Some("a kept value with no form"),
             Ok(()) => None,
             Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
             Err(error) => panic!("{error}"),

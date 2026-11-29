@@ -20,6 +20,18 @@ Guesses: the console's system reports itself as Windows 10.0, and the build is t
 - `minidump::tests` (header, system information, exception stream and context, unreadable pointers, the caller's streams)
 - `kernel::tests::native_module_paths_main_exports_dbghelp_and_callers`, step 3, which writes a dump through the bridge into a real file
 
+## The recompiled (arm64) path: CPU features and diagnostics (#166)
+
+**CPU features.** `IsProcessorFeaturePresent` (`host_posix/system.rs`) reports SSE through SSE4.2, RDTSC, NX, CX16, XSAVE and RDRAND on every host, and AVX and AVX2 only on the arm64 path, whose recompiled code lifts them; the Rosetta path keeps the answer it had before that port. The runtime's CPUID (`rt_host.c`, `rt_cpuid`) answers as a retail Zen 2 with the console's core count ([recompiler.md](recompiler.md), "Runtime"). Guesses, marked in the code: the console's own `IsProcessorFeaturePresent` includes AVX and AVX2 (its Zen 2 has them), and the CPUID family, model and brand string match a retail part rather than values read from a console (the title's feature checks are the only consumer).
+
+**Diagnostics** (off unless set):
+
+- `BAREMETAL_TRACE_IMPORTS=1`: the switch the Rosetta path's bridge reads (native-host.md, "Bring-up diagnostics"); on the arm64 path the runtime prints one `imp` line per import call, with the thread, the first four integer arguments and the result.
+- `BAREMETAL_TRAP_TLS=1`: when lifted code traps (`rt_trap`), also logs the thread's TLS array (its first two slots and the first one's epoch).
+- `BAREMETAL_TRACE_RESUME=1`: logs each resume at an unwound context (`resume rip .. ret .. rsp ..`), the landing pads an exception reaches.
+
+The old `VICTORY_*` names still work for these, as for every switch: `main` copies a `VICTORY_X` variable to `BAREMETAL_X` unless that is set (`old_switch_names`), so `VICTORY_LIFT_DIR` reaches `native_arch.rs` too.
+
 ## Shader and pipeline cache on disk (native path)
 
 On by default; `BAREMETAL_NO_SHADER_CACHE=1` turns it off (an empty value or `0` leaves it on). Everything lives under the cache folder (`cache_subdir("native-shaders")`, for example `~/.cache/baremetal/native-shaders/`), never in the repo, and is never sent anywhere. Translations live per translator build under `<translator>/translated/`, while `metal/`, `first-binds.txt` and `containers/` sit beside the build folders and are shared across translator changes (#19). Three layers, each written to a temporary name and renamed:
@@ -652,6 +664,31 @@ Each of the three fallbacks has its own switch, read by the native host (`native
 
 **Checked on the GPU and in game (28 November, M5 Pro 48 GB, `dev` d6584fa1, #1).** The 21 Metal value tests of these paths pass on the device, none skipped (`split_wave_tests::communicating_multi_wave` 9, `synchronized_multi_wave` 8, `predicated_multi_wave` 4). The light-list programs of the prologue's first shot translate through them: `0c028454b58543f0` (16x16, four console waves), `eae3498e6553afa8` and `b8f3f7979d6bbc50` (1024 threads, sixteen waves) through the communicating schedule (refused at 0x6e8, 0xf8c and 0xf9c with `--no-comm-waves`), and `191ecaed66eea3b1` (16x16) through if-conversion (refused at 0x3f8c with `--no-if-convert`); `BAREMETAL_PAIRED_WAVES=1` gives the same outputs. In a windowed 300 s run with the README's lit-world switches and `BAREMETAL_TRACE_PASSES` over two world frames of that shot, Metal accepted their pipelines and all four ran (no pass dropped in the window: 18,082 ran). `0c028454b58543f0`'s two targets hold data: the R32F 853x480 target is 91.9 % non-zero and the R16U 426x240 one 94.0 % (both 0 % on `lit-world/base-3`, where the four were refused). The light-list buffer's five writers ran and its 29 readers a frame too (18 of them were refused there). The tile masks at 27x15, 54x30 and 7x4 are non-zero, apart from three textures whose writers ran (not followed). The deferred light target (R16G16B16A16F 853x480, written by the draws that read the light lists) lights the room: outside the window its mean (as dumped) is 23.3 with 0.1 % black texels, against 10.9 and 24.8 % on `lit-world/base-3`, and the character is lit by the window instead of black (99.2 % black there). That comparison is between two branches, not these programs alone. With `BAREMETAL_NO_COMM_WAVES=1` on `dev` (two runs) the presented frame at 285 s of the same shot loses the window's light on the character's hair and shoulders; the brightness of the rest of the room varies between runs of the same switches as much as between the switches (interior mean 20.7 with the schedule, 22.3 and 22.4 without), so no difference there is claimed. Dispatch cost was not measured.
 
+## Caps on direct draws and dispatches (#20)
+
+A count past what any of the title's calls asks for is a garbage value: a record or argument the title left unfinished, or read at the wrong place. Metal runs whatever it is given, and a command buffer of billions of vertices or groups never ends. Every command behind it on the queue then times out. On a 16 GB Mac, the WindowServer waits on the GPU until its watchdog panics the kernel, and a process stopped in that state can keep about 14 to 20 GB wired.
+
+Indirect records were already capped on the GPU by the gate (baremetal-metal `GATE`, "The most groups a record may ask for" in native-host.md's ExecuteIndirect section):
+
+- a dispatch or mesh dispatch runs nothing past 2^22 groups in all;
+- a draw draws nothing past 2^20 instances or 2^26 vertices (or indices) in all.
+
+Direct calls had no cap. `NativeList` now applies the same limits when the call is recorded (`list::MAX_GROUPS`, `MAX_INSTANCES`, `MAX_VERTICES`) to:
+
+- `Dispatch`, `DispatchX` with thread counts (the groups it rounds up to), and `DispatchMesh`;
+- `DrawInstanced` and `DrawIndexedInstanced`.
+
+A call past a cap records nothing, but still needs its pipeline set, as an empty call does. The first call of each kind is logged as "a direct call asks for more work than any of the title's should", with the counts it asked for. The stats line ("native draws so far") counts them all as `capped_dispatch`, `capped_draw` and `capped_mesh`. The products are taken in 128 bits, so three garbage words cannot overflow back under the cap.
+
+Guess: no direct call of the title's comes near the caps. Its indirect records ask for 9,192 groups at most here, and a 3840 x 2160 compute pass of 8 x 8 groups is 129,600. If a run logs the line for a real call, raise the cap for that kind rather than removing it.
+
+Tests (CPU only, the `Recording` backend: no GPU runs): `native::list::cap_tests`.
+
+Not done here, still open in #20:
+
+- **A translated loop with no iteration counter.** Every loop header gets one today (`LOOP_LIMIT`, 2^14 passes, `BAREMETAL_SHADER_LOOP_LIMIT`), so there is nothing to refuse yet.
+- **The GPU tests in parallel.** `cargo test -p baremetal-gpu` with the default thread count hung a 16 GB M1 Pro's GPU in about a second (80 command queues), then the kernel panicked. Run them one at a time (`--test-threads=1`) on such a Mac until the tests share a device and queue or take a lock.
+
 ### The two wave votes used as branches on the default path (#2, 28 November)
 
 The screen-lighting computes' two vote shapes (`s_bcnt1_i32_b64 sN, vcc` then `s_cbranch_scc0`; `s_and_b64 vcc, exec, sM` then `s_cbranch_vccz`) are refused on the fast path with "a cross-lane operation between host waves in divergent code". With the host's default forms (`BAREMETAL_PAIRED_WAVES` off), if-conversion above takes both. Value tests on Metal (`baremetal-gpu`, `split_wave_tests`, M5 Max), with the forms set explicitly so the environment cannot change them (`default_forms`):
@@ -796,7 +833,7 @@ and, on Metal, `cube_tests::a_cube_descriptor_read_as_data_gives_its_size_and_ty
 
 **A loop counter is the same in every wave (issue #1).** `group_split` took a join of different values as split whenever any branch of the program split the waves, so a scalar loop counted to a uniform bound (the tiled lighting's light loop, `7675b795738af176`, to a constant buffer's count) made every block after it apart, and the barriers behind it were refused once a later branch on a first lane read of a VGPR split the waves. A join is now split only where the waves can enter its block by different edges: something deciding a predecessor's reach or its branch is split (or the predecessor jumps indirectly). The fixpoint starts with nothing split, so a counter and its compare with a uniform bound stay alike round the loop. Swept against `dev` 1c39395f (paired waves on; the barrier set off as well): `7675b795` translates; the four lighting programs, the 782 world compute programs, the global-illumination set and the quick sample: 0 regressions, 0 changed outputs. Test: `gfx_refusal_tests::a_barrier_after_a_scalar_loop_to_a_uniform_bound_runs_in_lockstep` (refused without the change; with the bound a first lane read of a VGPR, still refused).
 
-**A stale SGPR a guarded compare replaces (issue #1).** `Lower::dead_on_edge` proves that a join's argument on an edge is never read (the console compiler's `if (c) { x = load; f = 1 } if (f) use(x)`, where `x`'s register holds a stale value, often a lane mask or a descriptor dword with no value, on the other path). It took any write under a guard (EXEC narrowed with no branch around it) as leaving the stale value in place, so a compare such as `v_cmp_gt_i32 s18, ...` after a `v_cmpx`, which overwrites the whole SGPR (a lane outside EXEC gets 0), did not end it, and a later read of `s18` counted as a read of the stale value: the program was refused as "a descriptor read only as data" or "a join of mismatched values". A guarded write now ends the stale value where its guard is on: a lane under that guard does not find it later, and for an SGPR in the same block no read does (the wave runs the write whichever lanes are on). Guards are remembered per register (up to eight) and forgotten round a back edge. Swept against `dev` 1c39395f, paired waves on: the 86 programs that write the room's lighting targets 5 more translate (2 others now stop at "a lane mask read as data"), the 576 tiled-lighting programs 16 more (7 at that refusal), the four dispatched lighting programs and the 782 world compute programs none more, the quick sample none more (3 pixel programs stop at another refusal), 0 regressions. 6 compute outputs changed (`064fdbe47a08a167`, `e17e4da18a87461b`, `7b956e1f6d56609f`, `842de0c32bc8dcc5`, `8d607e7f078ce3e4`, `a3b580d7ccbf5e27`); each was traced: only edges newly proved dead differ, never fewer, and each such edge either gives its join 0 where no value existed (all six) or no longer counts as a second value of a scalar join (`7b956e1f`, `842de0c3`), so these programs now translate on the fast path rather than through a retry form (4 more DXIL phis in `7b956e1f`). Test: `lower::tests::an_sgpr_a_guarded_compare_replaced_is_not_read_from_before` (refused without the change; still refused when the stale value is read in a later block).
+**A stale SGPR a guarded compare replaces (issue #1).** `Lower::dead_on_edge` proves that a join's argument on an edge is never read (the console compiler's `if (c) { x = load; f = 1 } if (f) use(x)`, where `x`'s register holds a stale value, often a lane mask or a descriptor dword with no value, on the other path). It took any write under a guard (EXEC narrowed with no branch around it) as leaving the stale value in place, so a compare such as `v_cmp_gt_i32 s18, ...` after a `v_cmpx`, which overwrites the whole SGPR (a lane outside EXEC gets 0), did not end it, and a later read of `s18` counted as a read of the stale value: the program was refused as "a descriptor read only as data" or "a join of mismatched values". A guarded write now ends the stale value where its guard is on: a lane under that guard does not find it later, and for an SGPR in the same block no read does (the wave runs the write whichever lanes are on). Guards are remembered per register (up to eight) and forgotten round a back edge. Swept against `dev` 1c39395f, paired waves on: the 86 programs that write the room's lighting targets 5 more translate (2 others now stop at "a lane mask read as data"), the 576 tiled-lighting programs 16 more (7 at that refusal), the four dispatched lighting programs and the 782 world compute programs none more, the quick sample none more (3 pixel programs stop at another refusal), 0 regressions. 6 compute outputs changed (`064fdbe47a08a167`, `e17e4da18a87461b`, `7b956e1f6d56609f`, `842de0c32bc8dcc5`, `8d607e7f078ce3e4`, `a3b580d7ccbf5e27`); each was traced: only edges newly proved dead differ, never fewer, and each such edge either gives its join 0 where no value existed (all six) or no longer counts as a second value of a scalar join (`7b956e1f`, `842de0c3`), so these programs now translate on the fast path rather than through a retry form (4 more DXIL phis in `7b956e1f`). On the world corpus (40,645 containers, `4fa7a389` against the merge `2f20884d`, paired waves on, issue #150): 19 newly translated (`38,095` to `38,114`, 17 compute and 2 pixel: 17 from "a descriptor read only as data", 2 from "a lane mask read as data"; all 19 were refused before #52 too), 0 regressions, 12 refused for a later reason (7 "a descriptor read only as data" to "a lane mask read as data", 4 to "the first half of an interpolation", 1 "a lane mask read as data" to "not written by a scalar ALU instruction"; the last 5 are on #135's regressed list: `30bae580ac0b0f7e`, `3418a9fa11a75630`, `54806eeb598debb7`, `db9c00fbdd4c1a1d`, `7fa6db1134ecb6ca`), and 43 changed outputs, all compute (0 pixel, vertex or mesh) with `HostShader` identical for all 43: 20 now translate directly on pass 1 instead of `Stop::Retry` rounds on "a lane mask read as data" or `SCALAR_LANE_JOIN`, and 23 take the same `SCALAR_LANE_JOIN` lockstep/retry path with newly dead incoming phi edges given 0 rather than triggering "a descriptor read only as data" retries. Test: `lower::tests::an_sgpr_a_guarded_compare_replaced_is_not_read_from_before` (same-block and later-block reads under the guard translate; read with EXEC restored in a later block and read across a loop back edge that clears `offs` stay refused).
 
 **A buffer's dword 3 read as data (issue #1).** A buffer descriptor loaded with a scalar load and
 also read as a number had no value for its dword 3 in `Lower::descriptor_data`, and a program that
@@ -938,9 +975,8 @@ became 0. Lanes outside the guard then read 0 where they should read what they h
 
 The result of a guarded write now remembers what it kept and the writer's EXEC (`Lower::kept`).
 Reading it reads the kept value in the lanes outside every guard on the chain
-(`Lower::read_kept`): their phis become read, and a kept value with no form refuses with its own
-reason. `live_edges` also follows a result that reaches a phi, and `fill_phis` refuses such an
-edge. The rule applies only where some lane outside the guards reads:
+(`Lower::read_kept`): their phis become read. `live_edges` also follows a result that reaches a
+phi. The rule applies only where some lane outside the guards reads:
 
 * an instruction that reads a VGPR only in EXEC's lanes (`exec_reader`: VALU without DPP, lane
   reads, first lane reads or permutes; memory accesses; exports) reads past a write only in its
@@ -953,12 +989,46 @@ edge. The rule applies only where some lane outside the guards reads:
 * a DPP write's guard is EXEC and its row and bank masks, so it is recorded as unknown: no read
   is taken to see only lanes it wrote.
 
-Tests: `lower::tests::a_guarded_writes_kept_value_read_outside_the_guard_is_read` (refused
-outside; translated under the same EXEC and under complementary guards, read directly or stored
-through a join; refused through the join with one guard), and on Metal
-`split_wave_tests::a_guarded_write_keeping_a_value_with_no_form_read_outside_it_is_refused`
-(translated with 0 on `dev`) and `a_guarded_write_keeps_a_join_in_the_lanes_outside_it` (7 and 5
-kept through a join, not 0).
+Guess (`Lower::write_placed`, `Lower::fill_phis`): a kept value that itself has no DXIL form (a
+timestamp, a mask the translation cannot express, the first half of an interpolation) reads 0 in
+the lanes outside the guard, as every kept value did before. So does an edge of a join that only
+a kept value makes read (one `live_edges` reaches only through `kept_chain`; `fill_phis` walks
+the edges again from the phis code reads itself, `Lower::direct_phis`) and whose value has no
+form. A join code reads itself still refuses such an edge. The first version of this refused the
+program instead. On a 40,644-container cache of the title, against `dev` 2f20884d, going back to
+0 translates 1,474 programs it refused: 1,234 pixel programs keeping "the first half of an
+interpolation", 201 keeping a lane mask not written by a scalar ALU instruction, 22 a descriptor
+read only as data, 7 a mask from a program input, 4 a lane mask read as data, 2 a VGPR of
+spilled SGPRs, and 4 compute programs, 3 of which the lighting runs dispatch
+(`d1ebbffa7c533040` 892 times in one run). In the pixel programs the lanes reading such a value are helper lanes
+(`s_wqm_b64 exec`) keeping a `v_interp_p1*` partial, which only a `v_interp_p2*` means to read.
+No case was seen where the kept value matters. 419 programs that translated already change
+output: each went through the refusal's machinery (235 gave up on a join and lowered it again
+with no value in any lane; in 184 an instruction that read the kept value was left with none).
+Against `dev` c24d095a, before the refusal, 4 programs are still refused. They are compute
+programs in graphics containers whose first lane reads cross the two host waves of a console
+wave, which the same change made exact (see "First lane reads of a split console wave"). The
+scheduled exchange then meets an `s_barrier` it cannot place.
+
+On top of #135's per-lane kept reads (`dev` 7bd46dcc), the same rule needed a port. #135's tests
+assert where a kept value with no form is read, which refused there. They now count those reads
+(`KEPT_ZEROS`, test builds only). The quick sample (2,687 shaders) and the 1,930 shaders the
+first version or this rule touch (its newly translated and changed sets, and those `dev` refuses
+for an interpolation half) were swept against `dev`. In the sample, 42 more translate, 0 regress,
+40 change output and 3 are refused for another reason. In the larger set, 401 more translate
+(`dev` had already taken 1,073 of the first version's, by other paths), 0 regress, 362 change
+output and 11 are refused for another reason. Nothing the first version translated is refused.
+Of the 362, 338 are among the 419 above. The other 24 were refused before the first version, and
+`dev` now translates them through the refusal's retry, which this rule skips.
+
+Tests: `lower::tests::a_guarded_writes_kept_value_with_no_form_reads_0_outside_the_guard`
+(translated outside the guard, under the same EXEC and under complementary guards, read directly
+or stored through a join), and on Metal
+`split_wave_tests::a_guarded_write_keeping_a_value_with_no_form_reads_0_outside_it` (0 in the
+lanes keeping a timestamp, 7 in the others) and
+`a_guarded_write_keeps_a_join_in_the_lanes_outside_it` (7 and 5 kept through a join, not 0);
+`export_tests::a_join_read_only_through_a_kept_value_brings_0_for_an_interpolation_half` (the
+join is not given up on).
 
 #### Which lanes read a kept value (#135)
 
@@ -1404,6 +1474,56 @@ What it showed on the path with console compute pipelines (`BAREMETAL_CONSOLE_CO
 `6b9a7a8c152de2d7` had 35,412. 85 of the 86 refused tiled-lighting variants that write the
 427x240 lighting targets had 0 groups in that scene.
 
+## Method tables checked against the GDK reference (#40)
+
+Every command list, queue and device slot we bind was compared, by a script over the 2026.10
+reference's function tables (each interface's whole table, nested parent tables included), with
+the method the reference has there. All match:
+
+* **List and queue layouts.** The reference's tables are the title's *newer* layouts. The two
+  methods the newer layouts have in front of the rest are InsertGpuMarker and InsertTimingMarker:
+  after EndEvent, so just before ExecuteIndirect in a list and just before Signal in a queue. That
+  is the "every slot from 0x1d8 (list) / 0x70 (queue) on is two later" rule (`list::newer_slot`).
+  Every list and queue slot of the older layout names the right method once those two are
+  taken out. For example, 0x408/0x410 are SyncTopOfPipeX/SyncBottomOfPipeX, 0x448 is ResetX, 0xe8 is
+  CopyPageMappingsBatchX and 0x108 is ExecuteCommandLists2X.
+* **Newer-only list slots.** 0x470, `(u64)` from the state flush, is OMSetSampleMaskX (a quad
+  sample mask, ignored). The title calls the enhanced barrier at 0x490 and the upload allocator at
+  0x4a0. The reference has Barrier at 0x488 and AllocateFromCommandAllocatorX at 0x498, so the
+  title's layout has one method more somewhere between 0x478 and 0x488. Guess: its
+  OMSetFrontAndBackStencilRef is then 0x498, which is not bound (a call logs as a missing method).
+* **Device.** Every bound slot matches. 0x1b8 is CreateDerivedGraphicsPipelineStateX, 0x428 is
+  CreatePlacedResourceX1, and the two console pipeline methods are DeserializeGraphicsPipelineStateX
+  (0x1c8) and DeserializeComputePipelineStateX (0x218).
+* **The deserialized pipeline descriptions** (`pipeline::create_unread_1c8`, `create_compute_pieces`).
+  Both start with the root signature, then (pointer, size) pairs: the packet (the register image),
+  its metadata, then code and metadata per hardware stage.
+  * Compute has CS only (0x48 bytes in all).
+  * Graphics has seven stages in this order: PS (pairs 2/3), VS (4/5), GS (6/7), ES (8/9), HS (10/11),
+    LS (12/13), FS (14/15), 0x108 bytes in all. The guessed path's "vertex shader is pair 4/5, or 6/7
+    when that is empty" is VS or GS: GFX10 runs vertex work in the GS stage as an NGG primitive
+    shader.
+  * Not read yet: ES, HS, LS and FS. A pipeline with HS or LS pieces is tessellated and is drawn
+    without its hull and domain work. `BAREMETAL_TRACE_KIT=1` names them (`graphics stages not
+    read:`), so a run counts such pipelines before we decide to refuse them.
+* **Derived pipelines (device 0x1b8).** The records are the reference's derived state descriptions:
+  tags 0 depth-stencil, 1 rasterizer, 2 blend, 3 sample mask, 4 pixel shader options, 5
+  depth-stencil options, 6 shader limits, 7 tessellation parameters. Only 0 to 2 are applied; the
+  title's tag 5 (seen with depth records) is ignored (shortcut), so back-face stencil masks and the
+  pipeline's stencil reference values are not used. What a call leaves out stays the base
+  pipeline's state, which is what `variant::create_variant` does.
+* **Shader metadata.** The GDK's precompiled sample shaders come with the compiler's listing of
+  their metadata. Its used-resource entries have the fields our 0x41 records are read as, in the
+  same order (resource type, root type, table offset, descriptor dwords, lower bound, user-data
+  dword, root slot), then a stride and a dynamic-index flag. In it, a 16-dword root constant
+  starts at user-data dword 8 and the vertex program reads it from s8 to s23: a constant's dwords
+  are consecutive user SGPRs from its record's dword (until now a guess, "Compute root
+  constants"). The pixel program there has 25 user SGPRs (`SPI_SHADER_PGM_RSRC2_PS` 50, the
+  field in bits 1-5) and moves s25 into M0: the primitive mask is the SGPR after the user SGPRs,
+  as the guessed path assumes ("Pixel user SGPRs"). Its descriptor table is one user SGPR (s24)
+  that the code pairs with a zero high half. Where these sit in the title's register image is
+  still from observed values, not the reference.
+
 ## Why table entries are mirrored again (#15)
 
 `BAREMETAL_TRACE_DESCRIPTORS=1` has always counted as changed the entries `NativeHost::remirror_tables` mirrors again, and those are not only records the title rewrote. An entry is current when its 12 bytes are its stamp's (what it last mirrored) and the stamp still holds (`stamp_current`): the title memory's mappings are the ones it was made under, and the resource its view names has not changed. Any pool or mapping change (`PoolTable::generation`) makes every stamp stale at its next check, and a resource change anywhere (`resources_epoch`) makes stale the stamps of views that name no single resource (address-only views, UAVs with a counter, samplers); a view of one texture or buffer is checked against that resource's version alone. So the same bytes can be mirrored again many times, and "all 16 records of a table changed" between two draws of one submission does not show a rewrite by itself.
@@ -1486,7 +1606,8 @@ Compute `7b38de48`, refused every frame in the dark room (273 dropped dispatches
 
 Measured on 40,644 shaders (`cache40k`, the run's switches: paired waves, console compute, BVH builder), against `dev` 527d5961:
 * 3 newly translated (compute: `317fb0e0`, `7b38de48`, `8561b131`), 0 regressions, 0 refused for another reason.
-* 2,031 outputs changed (511 compute, 1,520 graphics). Each changed shader has a load that holds several descriptors: a probe found one in all 150 changed shaders tried, and in none of 200 unchanged ones. Before, the later descriptors' dwords had no value. These shaders translated anyway, so their output never read those dwords. The change builds those descriptors' size fields too (size queries, read-none), and nothing reads them. The host-side layout is the same in 147 of the 150. The other 3 now bind the view-address table, because their dword-0 descriptor's address words are built wherever the program reads that SGPR at all. That check predates this change and is coarse. The native host serves that table.
+* 2,031 outputs changed (511 compute, 1,520 graphics). Each changed shader has a load that holds several descriptors: a probe found one in all 150 changed shaders tried, and in none of 200 unchanged ones. Before, the later descriptors' dwords had no value. These shaders translated anyway, so their output never read those dwords. The change builds those descriptors' size fields too (size queries, read-none), and nothing reads them. The host-side layout is the same in 147 of the 150. The other 3 now bind the view-address table, because their dword-0 descriptor's address words are built wherever the program reads that SGPR at all (`548dc5d4`: when a sibling at `first > 0` appeared earlier in `res.descriptors`, `load_use` previously visited only `first > 0` and skipped `first == 0`). That check predates this change and is coarse. The native host serves that table.
+* Follow-up (#164): `descriptor_data` now scopes any `descriptor_words` error to that descriptor's own dwords (`first..first + 8` for an image, `first..first + 4` otherwise) instead of failing the whole load, so an unsupported sibling (such as a CBV used only by `s_buffer_load_dword`) no longer refuses a sibling SRV/UAV's size fields while reads of the failed descriptor's own dwords still report its refusal; `use_at` also filters `u32::from(first) < count` so a narrower load borrowing uses from a wider load at the same base does not build handles or size queries for descriptors past its count. Swept on 40,645 containers (`BAREMETAL_PAIRED_WAVES=1 BAREMETAL_CONSOLE_COMPUTE=1 BAREMETAL_BVH_BUILDER=1`): 0 regressions, 0 changed outputs, 0 changed refusal reasons. Tests: `lower::tests::srv_size_field_beside_cbv_in_one_load_lowers`, `lower::tests::narrower_data_load_borrowing_wider_uses_skips_descriptors_past_its_count`.
 
 ## `ds_append` in lockstep's paired form (#1)
 
@@ -1503,12 +1624,12 @@ The prologue world load (frame ~2112) is the first place the title uses `Execute
 | Stride | Argument type | Record | Native host |
 |---|---|---|---|
 | 12 | 2, `DISPATCH` | `D3D12_DISPATCH_ARGUMENTS`: three group counts | `dispatchThreadgroupsWithIndirectBuffer` |
-| 12 | 105, console single-pass dispatch | three group counts (guess, below) | as `DISPATCH` |
+| 12 | 105, console `DISPATCH_L2` (`DISPATCH_SINGLE`) | three group counts (GDK reference, below) | as `DISPATCH`, unless its flags make them thread counts |
 | 16 | 0, `DRAW` | `D3D12_DRAW_ARGUMENTS` | `drawPrimitives:indirectBuffer:` |
 | 20 | 1, `DRAW_INDEXED` | `D3D12_DRAW_INDEXED_ARGUMENTS` | `drawIndexedPrimitives:...indirectBuffer:` |
 | 12 | 10, `DISPATCH_MESH` | `D3D12_DISPATCH_MESH_ARGUMENTS`: three group counts | `drawMeshThreadgroupsWithIndirectBuffer` when its mesh pipeline is available (a described mesh stage of a stream pipeline, or a guessed mesh pipeline) |
 
-The words the log prints after a dispatch's type (`[2, 1, 0, 0]`, `[105, 0, 60000, 0]`) are not part of its argument description; only root-constant, view and vertex-buffer arguments use them.
+The words the log prints after a plain dispatch's type (`[2, 1, 0, 0]`) are not part of its argument description; only root-constant, view and vertex-buffer arguments use them, and `DISPATCH_L2`, whose first word is its dispatch flags (0 in `[105, 0, 60000, 0]`; the 60000 is past its description).
 
 How it runs (`signature::command`, `native::glue::execute_indirect`): each of the `max` records becomes one draw or dispatch command whose counts are the title address `arguments + offset + i * stride`. At submission that address is resolved to its pool buffer like any other (`NativeHost::resolve`), and Metal reads the record on the GPU when the command runs, so records a culling pass writes earlier in the same submission are honoured, and nothing is copied on the CPU. D3D12's draw, indexed-draw and dispatch records are word for word Metal's `MTLDrawPrimitivesIndirectArguments`, `MTLDrawIndexedPrimitivesIndirectArguments` and `MTLDispatchThreadgroupsIndirectArguments`, and Metal's base vertex and base instance semantics are D3D12's (Metal adds the base instance to `instance_id` and D3D12 does not add it to `SV_InstanceID`; the converted shader corrects for that from the draw arguments it reads, below). The converted vertex shader reads the draw's own arguments from buffer 4 (`IRRuntimeDrawParams`), so an indirect draw binds the record itself there, which is what the converter runtime's indirect `IRRuntimeDrawPrimitives` does; direct draws keep writing their counts with `setVertexBytes`. An indexed record's start index counts from the bound index buffer's address. GPU tests: `baremetal-metal` `indirect_draws_read_their_records_from_title_memory` and `indirect_dispatch_reads_its_group_counts_from_title_memory`, and `baremetal-gpu` `an_indirect_dispatch_reads_a_record_written_earlier_on_the_gpu`.
 
@@ -1518,7 +1639,7 @@ A count buffer runs too. D3D12 runs `min(count, max)` records, the count read on
 
 The most groups a record may ask for. Metal runs whatever counts an indirect buffer holds. In a world run (Series S, 2026-11-27) the record of one plain dispatch (type 2, compute `0af6bb55602abf70`, 8 x 4 lanes a group) held `[510, 1182027346, 1314076063]` when the GPU read it: the first word written on the GPU earlier in the submission, the other two left over (float bits; the record is in memory the title reuses). That command buffer never ended, Metal never reported on it, and every command buffer behind it on its queue failed: this was the stop that ended world runs after two to four minutes (#7). So every indirect dispatch goes through the gate, counted or not, and so does every indirect mesh dispatch; a record that asks for more than 2^22 groups in all (4,194,304) runs nothing. That limit is a guard of ours, not a console rule: it is D3D12's most for `DispatchMesh`, and far above what the title's records ask for (9,192 groups at most in these runs). It is not D3D12's 65,535 groups a dimension for a plain dispatch: other ports of this title report records of 67,440 to 115,200 x 1 x 1 on 2560x1440 targets (eight groups a tile; not measured here), and the D3D12 runtime neither drops nor clamps an oversized dispatch. Guess: on the console the record never holds such counts when the dispatch runs. Here it does because its writer is refused: compute `eee76bf6265f33bb` (16 x 16 lanes a group, 64-lane waves) begins by storing `[0, 1, 1]` (`buffer_store_dwordx3`) in 25 dispatch records 32 bytes apart, the ones the ray-traced passes run from (`0af6bb55602abf70`, `52f01bcb9deb1536`, `67662685792cf604`, `caa50df725bcb2cb`, 8 x 4 lanes a group), and is dropped ("a cross-lane operation between host waves in divergent code"). So those records keep what their memory held: zeros most frames (`[n, 0, 0]`: the pass does not run at all), leftovers when the title reuses the memory. `BAREMETAL_TRACE_RECORD_WRITERS=<those four hashes>` lists 88 compute programs that hold the records' buffer for unordered access, 13 of them dropped (nine for that reason). Indirect draws are gated too, counted or not: a record of more than 2^20 instances, or of more than 2^26 vertices (or indices) in all, draws nothing. In a world run on the 2026-11-28 preview (M5 Pro, Series S, `BAREMETAL_PASSES_PER_BUFFER=1`, `BAREMETAL_TRACE_COMMITS=1`) the one pass committed and never done was a render pass of one indirect draw (vertex `6adfc332b21374b3`, pixel `5d62a6c8f962e840`) whose record the GPU read as `[3, 864026624, 0, 0]`: three vertices, 864,026,624 instances (0x33800000, the float bits another record of that run held in its y and z). The GPU stayed at 100 % for it; the waits behind it timed out 5 s apart; the stop on SIGTERM waited its 23 s and left with 9 command buffers still in flight (`in_flight=15 left=9`), the kernel restarted the GPU 13 s later, and the driver kept 18.75 GB until a reboot. So a stop cannot give the memory back while the GPU still runs work that does not end; only not starting that work does. Guess: the limits are ours, no draw of the title's comes near them (D3D12 has none). Which program should have written the instance count is not known. Tests: `baremetal-metal` `an_indirect_dispatch_past_the_most_groups_runs_nothing` and `an_indirect_draw_past_the_most_instances_draws_nothing`, `baremetal-gpu` `an_indirect_mesh_dispatch_past_the_most_groups_draws_nothing`.
 
-The type-105 records are not the ones that held leftovers: the first three of each pipeline held `[0, 0, 0]`, then `[0, 1, 1]` in title memory (`BAREMETAL_TRACE_DISPATCH_FLAGS=1`), three words as the guess below takes them.
+The type-105 records are not the ones that held leftovers: the first three of each pipeline held `[0, 0, 0]`, then `[0, 1, 1]` in title memory (`BAREMETAL_TRACE_DISPATCH_FLAGS=1`), three words, as the record of `DISPATCH_L2` is (below).
 
 Still dropped, logged once per signature ("indirect execution dropped"), except rectangle lists, logged once as "native host drops work: an indirect rectangle-list draw":
 
@@ -1527,4 +1648,6 @@ Still dropped, logged once per signature ("indirect execution dropped"), except 
 - Mesh dispatches (type 10) under a pipeline that is not a mesh pipeline, and draws of a mesh pipeline ("a mesh dispatch of a vertex pipeline", "a draw of a mesh pipeline"). A guessed pipeline whose vertex program exports primitives is a mesh pipeline (native-host.md, "Guessed graphics pipelines"); its type-10 records run as `drawMeshThreadgroupsWithIndirectBuffer`, counted ones gated like the rest. Test: `baremetal-gpu` `a_counted_indirect_mesh_dispatch_runs_only_the_records_below_the_count`.
 - Indirect draws of guessed rectangle strips and indexed rectangle lists (topology 17) remain dropped. Described non-indexed rectangles now expand GPU records and shader outputs (native-host.md, "Described pipeline rectangle-list draws complete their outputs"). The older guessed path draws instances of four vertices and still needs its own count mapping. The title's indexed signature (stride 20) is one (run 1 dropped it on this path, the only one an indexed record without a count buffer drops on); so are direct indexed rectangle lists, which the host also drops. First windowed run with this change (2026-11-27, Series S): the draw, dispatch and type-105 signatures ran, and only the mesh signature and the indexed rectangle-list draw dropped.
 
-Guess: type 105 is not a D3D12 argument type. It is taken to be the console's single-pass dispatch, with the same three-word record as `DISPATCH` (its flags live in the signature, the title passes none); its stride, 12, fits that.
+Direct draws and dispatches have the same caps, applied when they are recorded: see [Caps on direct draws and dispatches](#caps-on-direct-draws-and-dispatches-20).
+
+Type 105 is the console's `DISPATCH_L2` (the GDK reference also names it `DISPATCH_SINGLE`; #40, this was a guess until checked there). Its record is `DISPATCH`'s three group counts, and its argument description carries one more word, the dispatch flags (`D3D12XBOX_DISPATCH_FLAGS`, as `DispatchX` takes). The title passes 0; its stride, 12, fits the record. With the flag `USE_THREAD_DIMENSIONS` (0x20) the counts would be threads: the host does not decode such a signature (`signature::command`), so its executions are dropped and logged once per signature ("indirect execution dropped") instead of run as up to 64 times as many lanes. The other flags (wave32, cache and ordering hints) leave the record as it is.

@@ -46,6 +46,9 @@ Updated 28 November 2026. The roadmap is the issue tracker: every open problem i
 - [#31](../../../issues/31) arm64 recompile (no Rosetta): resume the paused work
 - [#40](../../../issues/40) Check the marked guesses about console behaviour against the GDK reference
 - [#128](../../../issues/128) Texture sync under the host lock: uploads, segments built twice and per-submission keep passes (~19-36 ms a world frame)
+- [#182](../../../issues/182) Descriptor creation and CopyDescriptorsSimple wait for the host lock: ~20k calls a world frame, 84% of the title threads' lock wait (part of #23)
+- [#183](../../../issues/183) World compute aa1673493f23f77b refused: 33,792 bytes of threadgroup memory is over Metal's 32 KiB
+- [#184](../../../issues/184) Diagnostics gaps: refused mesh draws aren't attributed per pipeline, translation timing has no hash, profile keys mix device/list/queue slots
 
 ## Not yet ranked
 
