@@ -3302,7 +3302,7 @@ impl<'a> Lower<'a> {
                     let x = self.spill_slot(a, lane, seen, false);
                     xs.push(if stale_joins() { x } else { Ok(x?) });
                 }
-                self.stale_spills(xs, None)?;
+                self.stale_spills(xs, v, lane)?;
                 return Ok(self.s.m.i32(0));
             }
             if self.predication.is_some() {
@@ -3311,7 +3311,7 @@ impl<'a> Lower<'a> {
                     let x = self.spill_slot(a, lane, seen, true);
                     xs.push(if stale_joins() { x } else { Ok(x?) });
                 }
-                let xs = self.stale_spills(xs, None)?;
+                let xs = self.stale_spills(xs, v, lane)?;
                 let incoming: Vec<_> = xs.into_iter().zip(p.blocks[b].preds.iter().copied()).collect();
                 let x = self.predicate_select(b, &incoming)?;
                 self.spill_phis.insert((v, lane), x);
@@ -3368,18 +3368,58 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.i32(c))
     }
 
-    /// [`stale_joins`]: what each edge of a spill join brings to the lane, where an edge spilled a
-    /// descriptor dword with no host value: 0 there when another edge brings a value other than
-    /// the join itself (`join`), which is what makes it two variables sharing the lane. Edges
-    /// that all bring such dwords stay refused.
-    fn stale_spills(&mut self, xs: Vec<Result<V, Why>>, join: Option<V>) -> Result<Vec<V>, Why> {
-        let real = xs.iter().any(|x| matches!(x, Ok(v) if Some(*v) != join));
+    /// [`stale_joins`]: what each edge of the spill join `v` brings to lane `lane`, where an edge
+    /// spilled a descriptor dword with no host value: 0 there when some path into the join brings
+    /// a value ([`Self::spill_brings`]), which is what makes it two variables sharing the lane.
+    /// Edges that all bring such dwords, around a loop or not, stay refused.
+    fn stale_spills(&mut self, xs: Vec<Result<V, Why>>, v: Value, lane: u32) -> Result<Vec<V>, Why> {
+        let stale = xs.iter().any(|x| matches!(x, Err(why) if no_host_value(why)));
+        let real = stale && self.spill_brings(v, lane);
         xs.into_iter()
             .map(|x| match x {
                 Err(why) if real && no_host_value(why) => Ok(self.s.m.i32(0)),
                 x => x,
             })
             .collect()
+    }
+
+    /// [`stale_joins`]: whether a path into spill join `v` fills lane `lane` with a value: a
+    /// constant, data or (in lockstep) a lane mask, or an SGPR not made yet (the phis' filling
+    /// decides then). Not a descriptor dword with no host value, nor the register as the program
+    /// found it (undefined), nor what only goes round the joins' cycle.
+    fn spill_brings(&self, v: Value, lane: u32) -> bool {
+        let write = |a: Value| {
+            let inst = self.def_inst(a)?;
+            let Fields::Valu(w) = &inst.fields else { return None };
+            let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
+                return None;
+            };
+            let plain = inst.name() == "v_writelane_b32" && w.sdwa.is_none() && w.dpp.is_none();
+            plain.then_some((inst, reg, *value, crate::resource::lane_of(*at)?))
+        };
+        let st = self.x.st;
+        self.join_brings(
+            v,
+            |a| match write(a) {
+                Some((inst, reg, _, l)) if l != lane => inst.read(Reg::V(reg)),
+                _ => None,
+            },
+            |a| match write(a) {
+                Some((inst, _, Operand::Scalar { code, .. }, _)) if code != NULL => {
+                    inst.read(Reg::S(code)).is_some_and(|x| {
+                        !self.undefined(x)
+                            && match self.vals.get(&x) {
+                                Some(Val::I32(_)) | None => true,
+                                _ => st.lockstep && (st.masks.contains_key(&x) || st.highs.contains_key(&x)),
+                            }
+                    })
+                }
+                Some((_, _, value, _)) => {
+                    matches!(value, Operand::Scalar { .. } | Operand::Const(_) | Operand::Literal(_))
+                }
+                None => false,
+            },
+        )
     }
 
     /// The DXIL form of an IR value.
@@ -18519,13 +18559,9 @@ impl<'a> Lower<'a> {
     /// every lane whichever edge it came by.
     fn copy_leaf(&self, phi: Value) -> Option<Value> {
         let p = self.x.p;
-        let copy = |v: Value| match self.x.st.restored.get(&v) {
-            Some(&s) => Some(s),
-            None => crate::structure::copied(self.def_inst(v)?, v, |x| self.def_inst(x)),
-        };
         let (mut seen, mut todo, mut leaf) = (Set::default(), vec![phi], None);
         while let Some(mut a) = todo.pop() {
-            while let Some(c) = copy(a) {
+            while let Some(c) = self.copy_of(a) {
                 a = c;
             }
             if !seen.insert(a) {
@@ -18542,6 +18578,74 @@ impl<'a> Lower<'a> {
             }
         }
         leaf
+    }
+
+    /// The value `v` copies (`s_mov`, a swap's last XOR, an SGPR spill read back), if it is a copy.
+    fn copy_of(&self, v: Value) -> Option<Value> {
+        match self.x.st.restored.get(&v) {
+            Some(&s) => Some(s),
+            None => crate::structure::copied(self.def_inst(v)?, v, |x| self.def_inst(x)),
+        }
+    }
+
+    /// [`stale_joins`]: whether a path into join `v` starts at a value `real` takes. The edges are
+    /// followed back through phis and through `next` (a value that hands another on), so what only
+    /// goes round a cycle of phis brings nothing, however many joins the cycle has, nor does a
+    /// register nothing set ([`Self::undefined`]).
+    fn join_brings(
+        &self,
+        v: Value,
+        next: impl Fn(Value) -> Option<Value>,
+        real: impl Fn(Value) -> bool,
+    ) -> bool {
+        let p = self.x.p;
+        let (mut seen, mut todo) = (Set::default(), vec![v]);
+        while let Some(a) = todo.pop() {
+            if !seen.insert(a) {
+                continue;
+            }
+            match (self.phi_at.get(&a), next(a)) {
+                (Some(&(b, i)), _) => todo.extend(p.blocks[b].phis[i].args.iter().copied()),
+                (None, Some(n)) => todo.push(n),
+                (None, None) if real(a) && !self.undefined(a) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether `v` is a register as the program found it that nothing set ([`Self::inputs`] gives
+    /// it 0 or nothing): not a value a path brings. EXEC on entry is the wave's lanes.
+    fn undefined(&self, v: Value) -> bool {
+        let exec = |reg| matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1);
+        !self.params.contains_key(&v)
+            && !self.x.io.inputs.iter().any(|i| i.0 == v)
+            && self.x.p.inputs.iter().any(|&(reg, x)| x == v && !exec(reg))
+    }
+
+    /// [`stale_joins`]: the value `v` passes on to a join's readers: what it copies, or, for a
+    /// `v_writelane_b32` with a DXIL form, the register it wrote one lane of (the other lanes
+    /// keep it, and a lane of a spilled VGPR is [`Self::spill_brings`]'s to judge).
+    fn passed_on(&self, v: Value) -> Option<Value> {
+        self.copy_of(v).or_else(|| {
+            let inst = self.def_inst(v).filter(|i| i.name() == "v_writelane_b32")?;
+            let Fields::Valu(w) = &inst.fields else { return None };
+            let Some(Operand::Vector { reg, .. }) = w.dst else { return None };
+            if matches!(self.vals.get(&v), None | Some(Val::Missing(_))) {
+                return None;
+            }
+            inst.read(Reg::V(reg))
+        })
+    }
+
+    /// [`stale_joins`]: whether `v` is a number or a lane mask that is not a descriptor dword with
+    /// no host value (what [`Self::i32_of`] gives a number for, with masks read as numbers).
+    fn real_number(&self, v: Value) -> bool {
+        match self.vals.get(&v) {
+            Some(Val::I32(_) | Val::Bit(_)) => true,
+            Some(&Val::Missing(why)) if no_host_value(why) => false,
+            _ => self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v),
+        }
     }
 
     /// The number `phi` holds when it is [`Self::copy_leaf`]'s value: that value's, or with
@@ -18965,8 +19069,8 @@ impl<'a> Lower<'a> {
         };
         let (mut los, mut his) = (Vec::new(), Vec::new());
         // [`stale_joins`]: an edge that brings a descriptor dword with no host value brings 0, as
-        // long as another edge brings a number other than the join itself.
-        let (mut stale_why, mut real) = (None, false);
+        // long as some path into the join brings a number (not only the joins' own cycle).
+        let mut stale_why = None;
         for (n, &q) in p.blocks[b].preds.iter().enumerate() {
             let Some(qb) = self.tail[q] else { continue };
             let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
@@ -18974,7 +19078,6 @@ impl<'a> Lower<'a> {
             let lo = self.i32_of(phi.args[n]);
             let hi = high.map(|h| self.i32_of(h.args[n]));
             self.mask_ok = was;
-            real |= matches!(lo, Ok(v) if v != x);
             let mut stale = |r: Result<V, Why>, this: &mut Self| match r {
                 Err(why) if stale_joins() && no_host_value(why) => {
                     stale_why = Some(why);
@@ -18990,7 +19093,7 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some(why) = stale_why
-            && !real
+            && !self.join_brings(phi.value, |a| self.passed_on(a), |a| self.real_number(a))
         {
             return Err(unsupported(offset, why));
         }
@@ -19126,9 +19229,11 @@ impl<'a> Lower<'a> {
                         if read
                             && stale_joins()
                             && no_host_value(why)
-                            && phi.args.iter().any(|a| {
-                                *a != phi.value && matches!(self.vals.get(a), Some(Val::I32(_)))
-                            }) =>
+                            && self.join_brings(
+                                phi.value,
+                                |a| self.passed_on(a),
+                                |a| matches!(self.vals.get(&a), Some(Val::I32(_))),
+                            ) =>
                     {
                         self.s.m.i32(0)
                     }
@@ -19182,7 +19287,8 @@ impl<'a> Lower<'a> {
                     ys.push(if stale_joins() { y } else { Ok(y.map_err(|w| unsupported(p.blocks[b].offset, w))?) });
                     qbs.push(qb);
                 }
-                let ys = self.stale_spills(ys, Some(x)).map_err(|w| unsupported(p.blocks[b].offset, w))?;
+                let v = p.blocks[b].phis[i].value;
+                let ys = self.stale_spills(ys, v, lane).map_err(|w| unsupported(p.blocks[b].offset, w))?;
                 self.s.m.set_phi(x, ys.into_iter().zip(qbs).collect());
             }
             let Some((v, b, i)) = self.pending_masks.pop() else {
@@ -19369,17 +19475,12 @@ impl<'a> Lower<'a> {
                         let word = self.i32_of(arg);
                         let hi = high.map(|h| self.i32_of(h.args[n])).transpose();
                         self.mask_ok = was;
-                        // [`stale_joins`]: the register is not a mask along this edge, where another
-                        // edge brings a mask or data (not the join itself).
+                        // [`stale_joins`]: the register is not a mask along this edge, where some
+                        // path into the join brings a mask or data (not only the joins' own cycle).
                         if let Err(why) = word
                             && stale_joins()
                             && no_host_value(why)
-                            && phi.args.iter().enumerate().any(|(m, a)| {
-                                m != n
-                                    && *a != phi.value
-                                    && (self.x.st.masks.contains_key(a)
-                                        || matches!(self.vals.get(a), Some(Val::I32(_))))
-                            })
+                            && self.join_brings(phi.value, |a| self.passed_on(a), |a| self.real_number(a))
                         {
                             self.s.m.bool(false)
                         } else {
