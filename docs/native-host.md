@@ -993,28 +993,45 @@ Each distinct line is logged once, then again at 10, 100, 1000, ... sightings, a
 | `indirect signature not run:` | `list::execute_indirect` | a signature the host cannot run, by its argument types (100-109 are the console's: padding, topology, descriptor table, pipeline, `DispatchX`, single dispatch, batch break, `DispatchMeshX`, pipeline flush, launch parameters) |
 | `cull value 3 (both faces):` | `Graphics::guess_from` | a register image culling both faces |
 | `back-face stencil masks differ:` | `Graphics::guess_from` | `DB_STENCILREFMASK_BF` (0xc before the blend block) masks unlike the front's, with stencil on |
-| `indirect DispatchMeshX record words after x:` | `native_mesh_x` | the record's reserved, parent and payload words, as title memory holds them when recorded |
-| `DispatchMeshX refused:` | `native_mesh_x` | a call with flags or a direct payload, which the host refuses |
+| `DispatchMeshX refused:` | `native_mesh_x` | a call the host refuses: flags, a payload, or an argument address (an amplification output) |
 
 #### Indirect mesh dispatches (`DispatchMeshX`)
 
-`DispatchMeshX(x, flags, indirect, payload)` (list method 0x310) with a non-zero `indirect`
-runs as a one-record `ExecuteIndirect` of a mesh dispatch: on the native host through
-`glue::execute_indirect` (a Metal indirect mesh draw reading the record in title memory), on the
-D3D12 host through `State::execute_indirect` (kind 10). GPU addresses are title addresses, so
-`indirect` is used as it is. Guesses, not confirmed on a console: the record is
-`D3D12_DISPATCH_MESH_ARGUMENTS` (three 32-bit group counts, 12 bytes), `x` is unused when
-`indirect` is set, and `flags` and `payload` change nothing the host needs. "indirect mesh
-dispatches dropped" (D3D12) and "an indirect mesh dispatch" (native) now mean the host could not
-run it.
+`DispatchMeshX(x, flags, indirect, payload)` (list method 0x310). Checked against the GDK
+reference (#40); this replaces an earlier guess that read `indirect` as a 12-byte
+`D3D12_DISPATCH_MESH_ARGUMENTS` record and ran it as a one-record `ExecuteIndirect`:
 
-A `DISPATCH_MESH_X` record in the console kit is 16 bytes and only its first word, X, is a count
-(then a reserved word, the parent group id and the payload address). The gate kernel reads such a
-record when asked for `DrawCall::Mesh { groups: [0, 1, 1] }` (gate kind 4). No list method asks for
-it yet: it is for `ExecuteIndirect` argument type 107, still refused. The kit also says a mesh launch
-(flags 0) takes no indirect pointer, so the reading above is an open question (#45).
+* Every console mesh launch is one-dimensional: `x` groups.
+* `flags` 0 launches the bound pipeline's mesh stage, `flags` 1 its amplification stage. No other
+  value is named.
+* `indirect` is an OUTPUT: where an amplification launch writes one `DISPATCH_MESH_X` record per
+  group (indirect argument type 107, 16 bytes, laid out below),
+  for a later `ExecuteIndirect` to run the mesh stage from. It is 0 for a
+  mesh launch. Reading it as group counts read memory the GPU had not written yet, or a record
+  in a different layout.
+* `payload` is where an amplification launch writes its per-group payload, or where a mesh
+  launch reads one.
 
-Direct mesh dispatches run too (#353): `DispatchMesh(x, y, z)` (method 0x3f8) and `DispatchMeshX` with `indirect` 0 go to `glue::dispatch_mesh`, which checks the bound pipeline as the indirect path does (`graphics(.., mesh = true)`) and encodes `NativeList::dispatch_mesh`. `DispatchMeshX` runs `[x, 1, 1]` groups, as its indirect record does (`flags` and `payload` ignored). Without a mesh pipeline the dispatch is dropped for the reason `graphics` logs and counted in the frame line's `mesh=`. Before this, every direct one was dropped: a tester's prologue run (#343, Series S) counted `mesh=5` by frame 2048. Tests: `a_direct_dispatch_mesh_x_draws_its_groups`, `a_direct_dispatch_mesh_draws_its_groups`.
+`list::mesh_x` sorts the four cases. A plain mesh launch (`flags`, `indirect` and `payload` all 0)
+runs `[x, 1, 1]` groups on both hosts. The native host refuses the rest, each kind logged once
+("native host drops work: an amplification launch ...") and counted in `mesh=`; the D3D12 host drops
+amplification launches and argument addresses ("mesh dispatches the host cannot run dropped") and
+still ignores a mesh launch's payload, as it did. Indirect argument type 107 itself is not decoded
+(the signature is refused). The one playable runtime of this title's lineage also runs only `x`
+groups and drops `DispatchMeshX` with an argument address. Running amplification launches would
+need the console's amplification ABI (where the stage finds the two addresses, shifted right 8
+bits); not attempted. Tests: `list::tests::dispatch_mesh_x_launches_follow_the_reference`,
+`a_dispatch_mesh_x_with_an_argument_address_draws_nothing`.
+
+The record itself (type 107, written by an amplification launch) is 16 bytes, per the GDK
+reference: the group count X, a reserved word, the parent group id with bits 39 to 36 of the
+payload address, then its bits 35 to 4. Only X is a count. The gate kernel reads such a record
+when asked for `DrawCall::Mesh { groups: [0, 1, 1] }` (gate kind 4, from #51); no list method
+asks for it yet, since `ExecuteIndirect` type 107 is still refused. Test:
+`a_dispatch_mesh_x_record_draws_the_groups_its_first_word_holds`. With `BAREMETAL_TRACE_KIT=1`
+each refused `DispatchMeshX` is noted with its flags, payload and whether it had an address.
+
+Direct mesh dispatches run too (#353): `DispatchMesh(x, y, z)` (method 0x3f8) and `DispatchMeshX` with `indirect` 0 go to `glue::dispatch_mesh`, which checks the bound pipeline as the indirect path does (`graphics(.., mesh = true)`) and encodes `NativeList::dispatch_mesh`. `DispatchMeshX` runs `[x, 1, 1]` groups (see above for `flags`, `indirect` and `payload`). Without a mesh pipeline the dispatch is dropped for the reason `graphics` logs and counted in the frame line's `mesh=`. Before this, every direct one was dropped: a tester's prologue run (#343, Series S) counted `mesh=5` by frame 2048. Tests: `a_direct_dispatch_mesh_x_draws_its_groups`, `a_direct_dispatch_mesh_draws_its_groups`.
 
 #### Dropped work is logged loudly
 
@@ -2228,9 +2245,9 @@ amplification reflection supplies the entry name, threadgroup dimensions, output
 topology and payload size; reflection is stored with the metallib in its own cache format.
 The ABI follows [Apple's reflection model](https://github.com/apple/game-porting-toolkit/blob/main/docs/metal-shader-converter/reflection.md).
 
-Direct `DispatchMesh(x,y,z)` preserves all three dimensions. `DispatchMeshX` uses `(x,1,1)`
-or the indirect title address when supplied; unknown flags and external console payloads
-are explicitly refused. `ExecuteIndirect` type 10 uses the same record-address path as
+Direct `DispatchMesh(x,y,z)` preserves all three dimensions. `DispatchMeshX` uses `(x,1,1)`;
+amplification launches, argument addresses, unknown flags and external console payloads are
+explicitly refused. `ExecuteIndirect` type 10 uses the same record-address path as
 other indirect operations. It resolves the complete 12-byte record at submission, then
 Metal reads it at execution, preserving preceding GPU writes. Mesh commands snapshot the
 graphics roots/targets and ignore stale IA vertex/index state. Resource lifetimes and pass
