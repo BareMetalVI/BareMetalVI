@@ -361,7 +361,8 @@ impl<'a> OnceAbove<'a> {
 /// Values that can differ between the console waves of one group. The same in all of them:
 /// the user SGPRs and group ids on entry, constants, scalar ALU and scalar loads (`s_load_*`,
 /// `s_buffer_load_*`) on such values, `v_readfirstlane_b32` of an LDS word every thread reads
-/// alike after a barrier (`barrier_reads`), and a join of such values reached by such branches.
+/// alike after a barrier (`barrier_reads`), a join of such values reached by such branches, and
+/// whether a mask that is each wave's lanes on entry or none is zero ([`zero_tests`]).
 /// Everything else a vector instruction gives an SGPR, EXEC, the group info SGPR, per-wave or
 /// atomic SMEM operations, timers and hardware registers can differ. Guess: a scalar load of the
 /// same address reads the same value in every wave of the group (none of them writes it meanwhile).
@@ -384,6 +385,7 @@ fn group_split(
     }
     loop {
         let before = split.len();
+        let tests = zero_tests(p, &split);
         // Whether the waves can enter block `j` by different edges: something that decides
         // reaching a predecessor, or its branch, differs between them. A join there may then
         // bring each wave its own value. (Starting from none split, a loop counter compared
@@ -433,7 +435,9 @@ fn group_split(
                     || ["s_memtime", "s_memrealtime", "s_getreg"].iter().any(|k| inst.name().starts_with(k))
                     || reads_own;
                 if own {
-                    split.extend(inst.writes.iter().filter(|w| !matches!(w.0, Reg::V(_))).map(|w| w.1));
+                    // A mask's own number can differ, but whether it is zero is alike (`zero_tests`).
+                    let kept = |w: &(Reg, Value)| w.0 == Reg::Scc && tests.contains(&w.1);
+                    split.extend(inst.writes.iter().filter(|w| !matches!(w.0, Reg::V(_)) && !kept(w)).map(|w| w.1));
                 }
             }
         }
@@ -441,6 +445,145 @@ fn group_split(
             return split;
         }
     }
+}
+
+/// SCCs that say whether a lane mask is zero, for masks that in every wave of the group are either
+/// all the lanes that wave started with or none, chosen alike (#331): EXEC on entry, zero, and
+/// `s_mov`, `s_and`, `s_or`, `s_andn2`, `s_xor`, their `_saveexec` forms and `s_cselect` on an
+/// SCC not in `split` of such masks. That is how a compiler makes a branch on a value the whole
+/// group shares into a mask branch (`s_cselect_b64 s, exec, 0`, `s_and_b64 vcc, exec, s`,
+/// `s_cbranch_vccz`). Every console wave of a compute group starts with a lane in EXEC, so such a
+/// mask is zero in a wave exactly when the choice says none, the same in every wave; the mask's
+/// own number differs between a full wave and a partial one, so it stays split. Not for programs
+/// run by thread counts, where a wave past the count starts with EXEC empty.
+fn zero_tests(p: &Program, split: &crate::structure::Set<Value>) -> crate::structure::Set<Value> {
+    /// What a mask is in every wave: its lanes on entry, none, or one of the two chosen alike.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Entry,
+        Zero,
+        Either,
+    }
+    use Kind::*;
+    let mut tests = crate::structure::Set::default();
+    if p.thread_counts {
+        return tests;
+    }
+    let wide = p.wave64;
+    let dwords = 1 + u8::from(wide);
+    let width = if wide { "_b64" } else { "_b32" };
+    let input = |r: u8| p.inputs.iter().find(|i| i.0 == Reg::S(r)).map(|i| i.1);
+    // Such masks by low dword: the high one (the low one again in wave32) and the kind.
+    let mut masks: crate::structure::Map<Value, (Value, Kind)> = Default::default();
+    let Some(lo) = input(EXEC) else { return tests };
+    let Some(hi) = (if wide { input(EXEC + 1) } else { Some(lo) }) else { return tests };
+    masks.insert(lo, (hi, Entry));
+    let pair = |at: &[(Reg, Value)], code: u8| -> Option<(Value, Value)> {
+        let lo = at.iter().find(|r| r.0 == Reg::S(code))?.1;
+        Some((lo, if wide { at.iter().find(|r| r.0 == Reg::S(code + 1))?.1 } else { lo }))
+    };
+    let kind = |masks: &crate::structure::Map<Value, (Value, Kind)>, inst: &Inst, code: u8| {
+        let (lo, hi) = pair(&inst.reads, code)?;
+        masks.get(&lo).filter(|m| m.0 == hi).map(|m| m.1)
+    };
+    let and = |a: Kind, b: Kind| match (a, b) {
+        (Zero, _) | (_, Zero) => Zero,
+        (Entry, Entry) => Entry,
+        _ => Either,
+    };
+    let not = |a: Kind| match a {
+        Entry => Zero,
+        Zero => Entry,
+        Either => Either,
+    };
+    let or = |a: Kind, b: Kind| not(and(not(a), not(b)));
+    let xor = |a: Kind, b: Kind| match (a, b) {
+        (Zero, x) | (x, Zero) => x,
+        (Entry, Entry) => Zero,
+        _ => Either,
+    };
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    for &b in &order {
+        let block = &p.blocks[b];
+        // A join of the same kind on every edge, Entry or Zero: whichever edge a wave takes.
+        for phi in &block.phis {
+            let Reg::S(r) = phi.reg else { continue };
+            let hi_phi = if wide { block.phis.iter().find(|q| q.reg == Reg::S(r + 1)) } else { Some(phi) };
+            let Some(hi_phi) = hi_phi else { continue };
+            let kinds: Option<Vec<Kind>> = phi
+                .args
+                .iter()
+                .zip(&hi_phi.args)
+                .map(|(lo, hi)| masks.get(lo).filter(|m| m.0 == *hi).map(|m| m.1))
+                .collect();
+            if let Some(k) = kinds.and_then(|k| k.first().copied().filter(|&f| f != Either && k.iter().all(|&x| x == f))) {
+                masks.insert(phi.value, (hi_phi.value, k));
+            }
+        }
+        for inst in &block.insts {
+            let Fields::Sop { dst, src, imm: None } = &inst.fields else { continue };
+            let operand = |masks: &crate::structure::Map<Value, (Value, Kind)>, op: &gfx10::Operand| match *op {
+                gfx10::Operand::Const(128) | gfx10::Operand::Literal(0) => Some(Zero),
+                gfx10::Operand::Scalar { code, dwords: d } if d == dwords => kind(masks, inst, code),
+                _ => None,
+            };
+            let srcs: Option<Vec<Kind>> = src.iter().map(|o| operand(&masks, o)).collect();
+            let name = inst.name();
+            let cmp = if wide { ["s_cmp_eq_u64", "s_cmp_lg_u64"] } else { ["s_cmp_eq_u32", "s_cmp_lg_u32"] };
+            if cmp.contains(&name) {
+                if srcs.is_some_and(|k| k.len() == 2) {
+                    tests.extend(inst.write(Reg::Scc));
+                }
+                continue;
+            }
+            let Some(base) = name.strip_suffix(width) else { continue };
+            let Some(gfx10::Operand::Scalar { code, dwords: d }) = *dst else { continue };
+            if d != dwords {
+                continue;
+            }
+            let put = |masks: &mut crate::structure::Map<Value, (Value, Kind)>, code: u8, k: Kind| {
+                if let Some((lo, hi)) = pair(&inst.writes, code) {
+                    masks.insert(lo, (hi, k));
+                }
+            };
+            if let Some(op) = base.strip_suffix("_saveexec") {
+                // `dst` takes the old EXEC, whatever the source.
+                let Some(exec) = kind(&masks, inst, EXEC) else { continue };
+                if let Some([k]) = srcs.as_deref() {
+                    let new = match op {
+                        "s_and" => Some(and(*k, exec)),
+                        "s_or" => Some(or(*k, exec)),
+                        "s_andn2" => Some(and(*k, not(exec))),
+                        "s_xor" => Some(xor(*k, exec)),
+                        _ => None,
+                    };
+                    if let Some(new) = new {
+                        put(&mut masks, EXEC, new);
+                        tests.extend(inst.write(Reg::Scc));
+                    }
+                }
+                put(&mut masks, code, exec);
+                continue;
+            }
+            let Some(k) = srcs else { continue };
+            let made = match (base, k.as_slice()) {
+                ("s_mov", &[a]) => a,
+                ("s_and", &[a, b]) => and(a, b),
+                ("s_or", &[a, b]) => or(a, b),
+                ("s_andn2", &[a, b]) => and(a, not(b)),
+                ("s_xor", &[a, b]) => xor(a, b),
+                ("s_cselect", &[a, b]) if inst.read(Reg::Scc).is_some_and(|c| !split.contains(&c)) => {
+                    if a == b { a } else { Either }
+                }
+                _ => continue,
+            };
+            put(&mut masks, code, made);
+            if !matches!(base, "s_mov" | "s_cselect") {
+                tests.extend(inst.write(Reg::Scc));
+            }
+        }
+    }
+    tests
 }
 
 /// The offset of a branch whose condition is not a uniform (SCC) value alone.
@@ -746,4 +889,58 @@ mod tests {
         assert!(!group_blocks(&q, &st, &cs, &crate::emit::lower::once_blocks(&q))[1]);
         assert_eq!(split_branch(&q, &st, &[]), Some((0, LANE_SOURCE)));
     }
+
+    /// The console compiler's form of a branch on a value the whole group shares, after a
+    /// lane-masked region (0452fc2d2e2fc4c3 and two more, #331): `s_cselect_b64 s[6:7], exec, 0`
+    /// on a user SGPR's compare, `s_and_b64 vcc, exec, s[6:7]`, `s_cbranch_vccz` past a barrier.
+    /// With EXEC back to what each wave started with, the mask is zero in every wave or in none,
+    /// so a group of two wave64s reaches the barrier alike, also where EXEC is a join of two
+    /// copies of it. With EXEC still the lanes below 5, the second wave's mask is zero while the
+    /// first one's is not: refused.
+    #[test]
+    fn a_mask_branch_on_a_shared_value_reaches_a_barrier_alike() {
+        let cs = crate::native::ComputeIo { rsrc2: 1 << 15 | 5 << 1, threads: [128, 1, 1] };
+        let alike_by = |head: &[u32], select: u32| {
+            let mut w = head.to_vec();
+            w.extend([
+                0xBF06_8004, // s_cmp_eq_u32 s4, 0 (a user SGPR)
+                select,      // s_cselect_b64 s[6:7], exec, 0
+                0x87EA_067E, // s_and_b64 vcc, exec, s[6:7]
+                0xBF86_0001, // s_cbranch_vccz +1
+                0xBF8A_0000, // s_barrier
+                0xBF8A_0000, // s_barrier
+                0xBF81_0000, // s_endpgm
+            ]);
+            let code: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let q = branches(&crate::ir::build(&code, true, 16).unwrap());
+            let st = structure::lockstep(&q).unwrap();
+            let out = group_blocks(&q, &st, &cs, &crate::emit::lower::once_blocks(&q));
+            (0..q.blocks.len())
+                .filter(|&b| q.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
+                .all(|b| out[b])
+        };
+        let alike = |head: &[u32]| alike_by(head, 0x8586_807E);
+        let saved = [
+            0x7D88_0085, // v_cmp_gt_u32 vcc, 5, v0
+            0xBE82_246A, // s_and_saveexec_b64 s[2:3], vcc
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+        ];
+        assert!(alike(&saved));
+        // EXEC a join of itself and of a copy restored after a `v_cmpx` the group may skip.
+        let joined = [
+            0xBF06_8104, // s_cmp_eq_u32 s4, 1
+            0xBF85_0003, // s_cbranch_scc1 JOIN
+            0xBE82_047E, // s_mov_b64 s[2:3], exec
+            0x7DA8_0085, // v_cmpx_gt_u32 exec, 5, v0
+            0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+        ];
+        assert!(alike(&joined));
+        assert!(alike(&[]));
+        // EXEC left at the lanes below 5.
+        assert!(!alike(&saved[..3]));
+        // The lanes below 5 (`vcc`) chosen in place of EXEC: s_cselect_b64 s[6:7], vcc, 0.
+        assert!(!alike_by(&saved, 0x8586_806A));
+    }
+
 }

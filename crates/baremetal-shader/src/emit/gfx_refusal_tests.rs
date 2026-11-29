@@ -3831,6 +3831,38 @@ fn a_flag_word_past_a_per_thread_array_is_read_alike_by_the_group() {
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
 }
 
+/// [`SPILLED_JOIN_32`] (which the fast path refuses) with EXEC saved first and put back at its
+/// end, then a branch on a user SGPR in the console compiler's mask form (`s_cselect_b32 s12,
+/// exec_lo, 0`, `s_and_b32 vcc_lo, exec_lo, s12`, `s_cbranch_vccz`) past a barrier, and one more
+/// barrier after the join (#331). Every wave starts with a lane in EXEC, so the mask is zero in
+/// all waves or in none: lockstep takes both barriers in a group of two waves. Without EXEC put
+/// back, the mask is zero in a wave whose lanes all left the outer if: refused.
+#[test]
+fn a_barrier_behind_a_mask_branch_on_a_shared_value_runs_in_lockstep() {
+    let program = |restore: bool| {
+        let mut w = vec![0xBE94_037E]; // s_mov_b32 s20, exec_lo
+        w.extend_from_slice(&SPILLED_JOIN_32[..SPILLED_JOIN_32.len() - 1]);
+        if restore {
+            w.push(0xBEFE_0314); // END: s_mov_b32 exec_lo, s20
+        }
+        w.extend([
+            0xBF06_8004, // s_cmp_eq_u32 s4, 0 (a user SGPR)
+            0x850C_807E, // s_cselect_b32 s12, exec_lo, 0
+            0x876A_0C7E, // s_and_b32 vcc_lo, exec_lo, s12
+            0xBF86_0001, // s_cbranch_vccz +1
+            0xBF8A_0000, // s_barrier
+            0xBF8A_0000, // s_barrier
+            0xBF81_0000, // s_endpgm
+        ]);
+        w
+    };
+    if let Err(e) = emit_cs(&program(true), false, 64, false) {
+        panic!("{e}");
+    }
+    let err = emit_cs(&program(false), false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
+}
+
 /// A barrier behind a branch on a user SGPR, with another after the join: every wave of the
 /// group takes the branch the same way, so lockstep takes both barriers in a group of several
 /// waves. Behind a branch on a first lane read of a VGPR, which each wave reads of its own
