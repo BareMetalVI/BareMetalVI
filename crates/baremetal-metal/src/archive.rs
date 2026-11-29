@@ -3,7 +3,8 @@
 //! caps keep ([`keep_files`]) and looks a pipeline up in all of them first (failing on a miss); a
 //! miss is compiled as before and queued. The `pipeline-archive` thread adds what is queued to a
 //! new archive and, every [`WRITE_EVERY`] while there are new ones, writes that archive to a file
-//! of its own and begins another (no lookup or compile waits for a write). The exit paths
+//! of its own and begins another (no lookup or compile waits for a write or an add; a lookup
+//! during an add searches all but the archive being added to, `Archive::settled`). The exit paths
 //! ([`save_pipeline_archives`]) and a dropped backend add and write what is left.
 //!
 //! **An archive is written once, and only looked in from then on.** Metal loses pipelines of one
