@@ -1671,7 +1671,7 @@ call reports, so a stale mirror means the GPU draws with a view the title has re
 work is submitted. A `PASSSUB` line is written after submission mirrors the tables. It lists
 an entry whose view changed since recording, and every entry still marked `:mir=`: a mirror that
 is not current when the GPU runs the work (an entry only mirrored in between is not listed). Test: `host::a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record`.
-Work that fetches views by heap index, not through a table, is not covered.
+Null views get no note: they read zeros whatever the mirror holds (in the first hand-driven run they were three quarters of the notes at submission). Work that fetches views by heap index, not through a table, is not covered.
 
 ## Silent zeros: `BAREMETAL_TRACE_SILENT` (#23, #54)
 

@@ -3640,9 +3640,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 // Whether the host's mirror of the entry (what the GPU reads) was made from the
                 // record title memory holds now (#43: the title copies records with plain stores).
-                if let Some(m) = mirror_note(self.mirrored_record(handle), record_now(handle)) {
-                    if let Some(e) = reads.get_mut(r0..).and_then(|e| e.first_mut()) { e.push_str(m) }
-                    else if let Some(e) = writes.get_mut(w0..).and_then(|e| e.first_mut()) { e.push_str(m) }
+                // A null view reads zeros whatever the mirror holds, so it gets no note.
+                let entry = match reads.get_mut(r0..).and_then(|e| e.first_mut()) {
+                    Some(e) => Some(e),
+                    None => writes.get_mut(w0..).and_then(|e| e.first_mut()),
+                };
+                if let Some(e) = entry.filter(|e| !e.contains("=null")) {
+                    if let Some(m) = mirror_note(self.mirrored_record(handle), record_now(handle)) { e.push_str(m) }
                 }
             }
         }
