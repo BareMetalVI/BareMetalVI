@@ -161,8 +161,9 @@ fn lds_shared_across_the_halves_behind_a_uniform_branch() {
 #[test]
 fn the_thread_group_info_sgpr_numbers_the_console_waves() {
     // Two console waves of 64, four host waves. `s5`, the info SGPR (bit 10), holds the wave's
-    // index from bit 6 and the group's wave count; index * 64 plus the lane's count of lanes below
-    // it is the thread's index, so each slot is written once.
+    // index in bits 6-11 and 20-24 and the group's wave count in bits 0-5; `(s5 & 0xfc0)` is
+    // `index * 64`, plus the lane's count of lanes below it is the thread's index, so each slot is
+    // written once.
     let w = [
         0x8706_FF05,
         0x0000_0FC0, // s_and_b32 s6, s5, 0xfc0
@@ -180,7 +181,15 @@ fn the_thread_group_info_sgpr_numbers_the_console_waves() {
     if got.is_empty() {
         return;
     }
-    assert_eq!(got, (0..128).map(|i| i / 64 << 6 | 2).collect::<Vec<u32>>());
+    assert_eq!(
+        got,
+        (0..128)
+            .map(|i| {
+                let w = i / 64;
+                w << 20 | w << 6 | 2
+            })
+            .collect::<Vec<u32>>()
+    );
 }
 
 /// `v_ldexp_f32` (a pixel shader of the title's world was refused for it): `s0` scaled by two to
