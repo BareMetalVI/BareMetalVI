@@ -180,7 +180,7 @@ impl Lower<'_> {
             self.lds_last = Some(write);
         }
         if matches!(name, "ds_append" | "ds_consume") {
-            return self.paired_append(b, i).map_err(|w| unsupported(offset, w).into());
+            return self.paired_append(b, i).map_err(|w| unsupported(offset, w));
         }
         self.inst(b, i)?;
         self.swap_lanes();
