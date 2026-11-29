@@ -2231,6 +2231,38 @@ fn a_dispatch_mesh_x_record_draws_the_groups_its_first_word_holds() {
     }
 }
 
+/// `BAREMETAL_SKIP_DRAWS` drops a mesh dispatch of a pipeline it names, as it drops a draw: mesh
+/// dispatches went past it (#14), so a skip of the world's G-buffer programs changed nothing.
+#[test]
+fn a_skipped_mesh_pipeline_records_no_mesh_draw() {
+    use super::mesh_tests::{RED, TRIANGLE, translate};
+    use baremetal_shader::native::HwStage;
+    let Some(pool) = pool(9205, 4) else { return };
+    let (ms, ps) = (translate(HwStage::Vs, TRIANGLE), translate(HwStage::Ps, RED));
+    let state = crate::native::state::Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let pso = match with_title(|t| t.render_pipe(&ms, Some(&ps), &state, "mesh")).unwrap() {
+        crate::native::title::Pipe::Render(pso, _) => pso,
+        _ => panic!("no mesh pipeline"),
+    };
+    let pipe_key = 0xDEAD_BEF8usize;
+    glue::install_test_render_pipeline(pipe_key, pso);
+    let heap = crate::descriptor::test_heap(false, 4);
+    let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+    let rt = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 28, Swizzle::SW_64KB_R_X.0, 1);
+    crate::descriptor::create_rtv(std::ptr::null(), rt, std::ptr::null(), handle);
+    for skip in [true, false] {
+        let list = crate::list::test_list(false, std::ptr::null());
+        glue::set_pipeline(list, pipe_key as This);
+        slot::<extern "system" fn(This, u32, *const u64, i32, *const u64)>(list, 0x190)(list, 1, &handle, 0, std::ptr::null());
+        glue::TEST_SKIP_DRAW.set(if skip { pipe_key } else { 0 });
+        glue::dispatch_mesh(list, [1, 1, 1], None);
+        glue::TEST_SKIP_DRAW.set(0);
+        let drawn = with_list(list, |_, l| l.list.cmds.iter().any(|c| matches!(c, crate::native::list::Cmd::Draw { call: DrawCall::Mesh { .. }, .. })))
+            .unwrap();
+        assert_eq!(drawn, !skip, "skipped: {skip}");
+    }
+}
+
 /// A list with a mesh pipeline (one triangle covering the target, red) bound and a 16x16 RGBA8
 /// target at `pool` offset `at`, after `call` records its mesh dispatch through the method table;
 /// the target's pixels once the list ran.
