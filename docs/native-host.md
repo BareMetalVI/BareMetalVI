@@ -2383,7 +2383,7 @@ What was measured (Series S, headless, 2026-11-27):
 - Both writers count their nodes with `s_bcnt1_i32_b64 exec` at entry, so run as whole groups they would each count 64.
 - Dropping the two writers' dispatches alone removes the crash (two full 320 s runs); dropping a third builder shader instead does not.
 
-Guess: the flags are the GPU's dispatch initiator bits as AMD's register headers name them, 0x20 `USE_THREAD_DIMENSIONS` and 0x8000 `CS_W32_EN`. The second fits: the one shader dispatched with it is the one built for 32-lane waves. Guess: the console's lanes past the counts exist with EXEC off, they are not missing. The writers force EXEC on for their whole-wave sums and mask the operand with the EXEC they saved, which is what the compiler does for lanes that are off.
+The flags are `D3D12XBOX_DISPATCH_FLAGS` (GDK reference; #40, this was a guess from AMD's register headers until checked there): 0x20 `USE_THREAD_DIMENSIONS`, the counts are total threads in each dimension, and 0x8000 `W32`, 32-lane waves (wave64 otherwise). The second fits what was seen: the one shader dispatched with it is the one built for 32-lane waves. Guess: the console's lanes past the counts exist with EXEC off, they are not missing. The writers force EXEC on for their whole-wave sums and mask the operand with the EXEC they saved, which is what the compiler does for lanes that are off.
 
 How it runs now (`list::dispatch_x`, `native::glue::dispatch_threads`):
 
@@ -2396,7 +2396,7 @@ Limits:
 - If there is no second translation (refused, or the container is gone or changed), the shader is logged as refused ("compute <hash> by thread counts") and the dispatch is dropped and logged once ("a dispatch of thread counts without a host compute pipeline"): run as groups it would write over other memory.
 - A compute pipeline made of pieces (device method 0x218) cannot be translated again: the host put its container together, so the title holds it nowhere. None of the title's dispatches of thread counts is of one.
 - The D3D12 host (Windows) still runs the counts as groups and logs that once. It needs the same translation.
-- `ExecuteIndirect` has no flags argument. A type-105 record's counts are run as groups (the guess above in "ExecuteIndirect on the native host"); whether the console ever takes them as threads is not known.
+- `ExecuteIndirect` has no flags argument, but a `DISPATCH_L2` signature (type 105) holds dispatch flags in its description (GDK reference; "ExecuteIndirect on the native host"). With 0x20 its counts are threads; such a signature is dropped and logged, not run. The title's pass 0, so their counts are groups.
 - Other flag bits are ignored. `BAREMETAL_TRACE_DISPATCH_FLAGS=1` logs each flags value once, with its unknown bits.
 
 Tests: `split_wave_tests::a_dispatch_of_thread_counts_starts_the_lanes_past_them_off`, `a_dispatch_of_thread_counts_in_32_lane_waves` and `a_whole_wave_sum_under_thread_counts_leaves_out_the_lanes_past_them` run our own programs on Metal (`baremetal-gpu`); `structure::tests::exec_on_entry_is_a_lane_mask_under_thread_counts` and `lower::tests::a_program_for_thread_counts_reads_the_count_of_each_dimension_with_lanes` need no GPU (`baremetal-shader`), nor do `pipeline::pieces_tests::a_compute_shader_is_translated_again_for_thread_counts` and `list::tests::dispatch_x_flags_say_when_the_counts_are_threads` (`baremetal-gpu`).

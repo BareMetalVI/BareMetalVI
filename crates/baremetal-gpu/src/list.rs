@@ -1369,12 +1369,11 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
-/// `DispatchX` flag: the counts are threads, not groups, so the last group
-/// in a dimension is partial. Guess (`docs/native-host.md`): the flags are
-/// the GPU's dispatch initiator bits, this one `USE_THREAD_DIMENSIONS`.
+/// `DispatchX` flag `USE_THREAD_DIMENSIONS` (GDK reference, `D3D12XBOX_DISPATCH_FLAGS`): the
+/// counts are threads, not groups, so the last group in a dimension is partial.
 const DISPATCH_THREADS: u32 = 0x20;
-/// `DispatchX` flag: the program runs in 32-lane waves (`CS_W32_EN` by the
-/// same guess), which its own header says too.
+/// `DispatchX` flag `W32` (same reference): the program runs in 32-lane waves, which its own
+/// header says too.
 const DISPATCH_WAVE32: u32 = 0x8000;
 
 /// `BAREMETAL_TRACE_DISPATCH_FLAGS=1`: the flags of dispatches are logged,
