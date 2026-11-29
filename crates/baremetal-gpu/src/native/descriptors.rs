@@ -52,6 +52,9 @@ pub enum Decoded {
 
 /// SRV and UAV `ViewDimension` of a buffer.
 const BUFFER: u32 = 1;
+/// SRV `ViewDimension` of a ray-tracing acceleration structure: no resource, its address in the
+/// description's `Location` (dwords 4-5).
+const ACCELERATION_STRUCTURE: u32 = 11;
 const TEXTURE_1D: u32 = 2;
 const TEXTURE_1D_ARRAY: u32 = 3;
 /// SRV `ViewDimension` of `Texture2D`; UAV's numbering is the same up to 3D.
@@ -137,6 +140,11 @@ pub(super) fn buffer_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -
     };
     match view {
         View::Constant(addr, size) => Some(constant_words(*addr, *size)),
+        // The probe tracers read the structure's address from the descriptor as data (#54).
+        View::Shader(_, Some(d)) if d[1] == ACCELERATION_STRUCTURE => {
+            let location = u64::from(d[4]) | u64::from(d[5]) << 32;
+            (location != 0).then(|| raw(location, u64::from(u32::MAX)))
+        }
         View::Shader(r, Some(d)) if d[1] == BUFFER => {
             let first = u64::from(d[4]) | u64::from(d[5]) << 32;
             buffer_view_words(buffer_base(r)?, d[0], d[7], d[8], first, d[6])
@@ -1055,6 +1063,21 @@ mod tests {
         assert_eq!(buffer_words(&View::Constant(0x12_0000_2000, 256), &base), Some([0x2000, 0x12 | 16 << 16, 16, 0x0002_403C]));
         assert_eq!(buffer_words(&View::Constant(0x2000, 260), &base), Some([0x2000, 16 << 16, 17, 0x0002_403C]));
         assert_eq!(buffer_words(&View::Shader(8, None), &base), None);
+    }
+
+    #[test]
+    fn an_acceleration_structure_view_gives_its_location_as_the_address() {
+        // No resource (D3D12 passes null), dimension 11, `Location` in dwords 4-5 (#54).
+        let base = HashMap::<usize, Res<()>>::new();
+        let mut srv = [0u32; 10];
+        srv[1] = 11;
+        srv[4] = 0x8e48_0100;
+        srv[5] = 0xa;
+        let raw = super::buffer_dword3(true);
+        assert_eq!(buffer_words(&View::Shader(0, Some(srv)), &base), Some([0x8e48_0100, 0xa, u32::MAX, raw]));
+        srv[4] = 0;
+        srv[5] = 0;
+        assert_eq!(buffer_words(&View::Shader(0, Some(srv)), &base), None);
     }
 
     #[test]
