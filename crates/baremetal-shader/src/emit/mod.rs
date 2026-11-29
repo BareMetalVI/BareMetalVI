@@ -447,11 +447,6 @@ pub const ROOT_VIEW_OFFSET: u32 = 4;
 /// the dispatch's thread count in dimension [`UserData::dword`] (0 to 2)
 /// there ([`Options::thread_counts`]).
 pub const DISPATCH_THREADS: u8 = u8::MAX;
-/// [`UserData::slot`] of a dword no root parameter fills: the host writes the low 32 bits of the
-/// title address of the bound resource heap's first entry there (the descriptor memory the heap
-/// is made over). A program that loads a descriptor from an address it was passed as data
-/// subtracts it to find the heap index (#11, `Lower::heap_index`).
-pub const HEAP_START: u8 = 250;
 
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

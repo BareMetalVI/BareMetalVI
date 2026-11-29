@@ -10638,16 +10638,10 @@ impl<'a> Lower<'a> {
     fn view_stride(&mut self, src: &Source) -> Result<V, Why> {
         const WHY: Why = "a structured buffer of unknown stride";
         let heap = |load: &Site| {
-            self.scalar.get(load).is_some_and(|a| {
-                // Or a heap entry at an address passed as data (`absolute_descriptor`).
-                a.param == MEMORY
-                    || self
-                        .x
-                        .native
-                        .layout
-                        .get(a.param)
-                        .is_some_and(|p| matches!(p.root, RootType::ResourceHeap | RootType::Table))
-            })
+            self.scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| matches!(p.root, RootType::ResourceHeap | RootType::Table))
         };
         let leaves = src.leaves();
         if leaves.is_empty()
@@ -10991,19 +10985,11 @@ impl<'a> Lower<'a> {
     /// 5, not a table) on some path.
     fn is_heap_direct(&self, src: &Source) -> bool {
         src.leaves().iter().any(|l| match l {
-            Source::Loaded { load, .. } | Source::Fetched { load, .. } => {
-                self.scalar.get(load).is_some_and(|a| {
-                    // A descriptor at an address passed as data is a heap entry too
-                    // (`absolute_descriptor`).
-                    a.param == MEMORY
-                        || self
-                            .x
-                            .native
-                            .layout
-                            .get(a.param)
-                            .is_some_and(|p| p.root == RootType::ResourceHeap)
-                })
-            }
+            Source::Loaded { load, .. } | Source::Fetched { load, .. } => self
+                .scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::ResourceHeap),
             _ => false,
         })
     }
@@ -11211,8 +11197,11 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        let absolute = self.absolute_descriptor(a, sampler)?;
-        if a.dynamic.is_none() && !absolute {
+        match self.x.native.layout.get(a.param).map(|p| p.root) {
+            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
+            _ => return Err("a descriptor outside the heaps"),
+        }
+        if a.dynamic.is_none() {
             self.record_table_entry(a.param, a.offset.wrapping_add(4 * u32::from(first)), sampler);
         }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
@@ -11240,43 +11229,8 @@ impl<'a> Lower<'a> {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
-        if absolute {
-            let start = self.heap_start();
-            addr = self.s.m.bin(c, Bin::Sub, addr, start);
-        }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
-    }
-
-    /// Whether a per-lane descriptor load at address `a` reads the resource heap at an address the
-    /// program was passed as data (`MEMORY`: a root constant, plus offsets), not through a table or
-    /// heap root parameter; an error for a load from neither.
-    ///
-    /// Guess (#11, docs/native-host.md "Mesh programs: descriptors at an address passed in root
-    /// constants"): such an address is the title address of an entry of the bound resource heap.
-    /// The title's G-buffer mesh programs take the second dword of their b500 root constants as a
-    /// 32-bit descriptor address and add each lane's index to it in a waterfall loop; the heap
-    /// index is that address less the heap's first entry ([`super::HEAP_START`]) over 32. A
-    /// sampler at such an address stays refused (the sampler heap's start is not passed).
-    fn absolute_descriptor(&self, a: Address, sampler: bool) -> Result<bool, Why> {
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
-            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => Ok(false),
-            None if a.param == MEMORY && !sampler => Ok(true),
-            _ => Err("a descriptor outside the heaps"),
-        }
-    }
-
-    /// The host's [`super::HEAP_START`] dword, read in the entry block.
-    fn heap_start(&mut self) -> V {
-        let layout = &self.x.native.layout;
-        let free = layout.iter().map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
-        // Past the dwords a thread-count dispatch takes (`DISPATCH_THREADS`, from `free`).
-        self.user_at(UserData {
-            index: free + 3,
-            slot: super::HEAP_START,
-            root: RootType::Constants,
-            dword: 0,
-        })
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

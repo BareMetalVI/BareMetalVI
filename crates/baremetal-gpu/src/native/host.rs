@@ -3010,21 +3010,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     values[u.index as usize] = threads.get(u.dword as usize).copied().unwrap_or(u32::MAX);
                     continue;
                 }
-                // The title address of the bound resource heap's first entry, for a shader that
-                // loads descriptors at addresses it was passed as data (#11). Its low 32 bits:
-                // such a shader adds offsets to a 32-bit address and subtracts this.
-                if u.slot == baremetal_shader::emit::HEAP_START {
-                    let start = match (&p.heap, heap) {
-                        (Some(h), _) | (None, Some(h)) => h.clone(),
-                        (None, None) => {
-                            let h = self.host_heap()?;
-                            p.heap = Some(h.clone());
-                            h
-                        }
-                    };
-                    values[u.index as usize] = start.start as u32;
-                    continue;
-                }
                 values[u.index as usize] = match (u.root, set(u.slot)?) {
                     (RootType::Constants, Root::Constants(c)) => {
                         c.get(u.dword as usize).copied().unwrap_or(0)
