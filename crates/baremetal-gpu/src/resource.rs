@@ -2481,7 +2481,7 @@ static HEAP_FUNCTIONS: Table<24> = {
     f[2] = heap_release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
     f[8] = heap_desc as *const (); // 0x40
-    Table::new(f)
+    Table::new("heap", f)
 };
 
 /// IUnknown 3, object 4, device child 1, resource 10 (7 as on PC, then 3
@@ -2496,7 +2496,7 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[10] = resource_desc as *const (); // 0x50
     f[11] = gpu_address as *const (); // 0x58
     f[14] = heap_properties as *const (); // 0x70
-    Table::new(f)
+    Table::new("resource", f)
 };
 
 /// A 2D texture in the title memory at `address`, in the console layout `swizzle`.

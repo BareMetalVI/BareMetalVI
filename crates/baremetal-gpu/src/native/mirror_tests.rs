@@ -1331,6 +1331,35 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
     assert_eq!(&words()[8..], [0; 8]);
 }
 
+/// A ray-tracing structure SRV (dimension 11, null resource) gets its `Location` in the view
+/// address table (#54); a null `Location` reads all 0.
+#[test]
+fn an_acceleration_structure_view_has_its_location_in_the_view_addresses() {
+    let h = NativeHost::new(Recording::default());
+    let records = [0u32; 8];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[1], srv[4], srv[5]) = (11, 0x8e48_0100, 0x1234_000a);
+    crate::descriptor::create_srv(std::ptr::null(), std::ptr::null_mut(), &srv, start);
+    let mut p = Prep {
+        root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
+        index: None, blit: vec![], indirect: None, count: None, heap: None,
+        heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
+    };
+    h.view_address_args(Some(&heap), &mut p).unwrap();
+    let table = heap.addresses.borrow().as_ref().unwrap().clone();
+    // SAFETY: the table owns one 32-byte entry and no backend work reads or writes it.
+    let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 8).to_vec() };
+    // Dword 1 keeps address bits 32-47: the 0x1234 above bit 48 is dropped.
+    assert_eq!(words(), [0x8e48_0100, 0x0000_000a, u32::MAX, 0x3101_6FAC, 0, 0, 0, 0]);
+    srv[4] = 0;
+    srv[5] = 0;
+    crate::descriptor::create_srv(std::ptr::null(), std::ptr::null_mut(), &srv, start);
+    assert!(h.mirror(start).unwrap());
+    assert_eq!(words(), [0; 8]);
+}
+
 /// Native registrations accept opaque keys, including placed hashes, not just Resource objects.
 /// Preparing the address table walks even entries outside the dispatch's bound root tables.
 #[test]
@@ -2447,4 +2476,114 @@ fn the_trace_counts_each_attempt_once_with_its_cause_and_its_outcome() {
     assert_eq!((r.tables, r.clean, r.changed_tables, r.records), (2, 1, 1, 1));
     assert_eq!((r.why.why[Why::Mapping as usize], r.why.made), (1, 1));
     assert_eq!(c.repeats[1].tables, 0);
+}
+
+#[test]
+fn register_texture_keeps_gone_entries_until_remirror_shown_rewrites_them() {
+    let h = NativeHost::new(Recording::default());
+    let records = [0u32; 64];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+    let key = start as usize ^ 0x55aa;
+    let first = Rc::new(11);
+    let second = Rc::new(22);
+    h.register_texture(key, &first);
+    crate::descriptor::record(start + 7 * 32, crate::descriptor::View::Shader(key, None));
+    assert!(h.mirror(start + 7 * 32).unwrap());
+    assert_eq!(heap.heap.borrow()[&7], (11, u32::MAX));
+
+    // Evicting clears slot 7 and moves it to `gone`; slot 7 is never inside a bound table.
+    h.evict_texture(key);
+    assert_eq!(heap.heap.borrow()[&7], (0, 0));
+    assert_eq!(heap.shows_at(7), None);
+
+    // Re-registering drops old stamps while preserving `gone` for `remirror_shown` (#230).
+    h.register_texture(key, &second);
+    assert_eq!(h.remirror_shown(key), 1);
+    assert_eq!(heap.shows_at(7), Some(key));
+    assert_eq!(heap.heap.borrow()[&7], (22, u32::MAX));
+    crate::descriptor::forget(key);
+}
+
+#[test]
+fn execute_remirrors_bindless_depth_srv_after_first_twin() {
+    use crate::descriptor::View;
+    let h = NativeHost::new(Recording::default());
+    let q = h.backend.create_queue().unwrap();
+    let records = [0u32; 64];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+    let key = start as usize ^ 0x77cc;
+    let desc = TextureDesc::d2(Format::D32Float, 8, 8);
+    let depth = h.texture(&desc).unwrap();
+    h.register_texture(key, &depth);
+    h.register_depth(key, &depth, &desc);
+
+    // Bindless slot 5 mirrors a colour SRV before any UAV creates a writable twin.
+    crate::descriptor::record(start + 5 * 32, View::Shader(key, Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])));
+    assert!(h.mirror(start + 5 * 32).unwrap());
+    assert_eq!(heap.heap.borrow()[&5], (*depth, u32::MAX));
+    assert_eq!(heap.depth_srvs.borrow().get(&5), Some(&key));
+    assert!(!heap.twin_srvs.borrow().contains_key(&5));
+
+    // Slot 0 mirrors the first UAV, creating the twin.
+    crate::descriptor::record(start, View::Unordered(key, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])));
+    assert!(h.mirror(start).unwrap());
+    let twin_id = heap.heap.borrow()[&0].0;
+    assert_ne!(twin_id, *depth);
+
+    // Execute with no bound tables: `flush_twin_remirror` still updates bindless slot 5 (#230).
+    let empty = NativeList::default();
+    h.execute(&q, &[&empty], &[], &[]).unwrap();
+    assert_eq!(heap.heap.borrow()[&5].0, twin_id);
+    assert_eq!(heap.twin_srvs.borrow().get(&5), Some(&key));
+    assert!(!heap.depth_srvs.borrow().contains_key(&5));
+    crate::descriptor::forget(key);
+}
+
+/// Releasing a depth texture while its key is queued in `twin_remirror` must not drain the new
+/// `gone` list at the next `execute`, so a texture recreated at `key` still re-mirrors (#268).
+#[test]
+fn releasing_a_queued_twin_remirror_preserves_gone_entries_for_recreated_texture() {
+    use crate::descriptor::View;
+    let h = NativeHost::new(Recording::default());
+    let q = h.backend.create_queue().unwrap();
+    let records = [0u32; 64];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+    let key = start as usize ^ 0x77cd;
+    let desc = TextureDesc::d2(Format::D32Float, 8, 8);
+    let depth = h.texture(&desc).unwrap();
+    h.register_texture(key, &depth);
+    h.register_depth(key, &depth, &desc);
+
+    crate::descriptor::record(start + 5 * 32, View::Shader(key, Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])));
+    assert!(h.mirror(start + 5 * 32).unwrap());
+    crate::descriptor::record(start, View::Unordered(key, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])));
+    assert!(h.mirror(start).unwrap());
+
+    // Release `key` before `execute` runs `flush_twin_remirror`: slot 5 is cleared into `gone`.
+    h.release_resource(key);
+    assert!(!heap.gone_of(key).is_empty());
+
+    let empty = NativeList::default();
+    h.execute(&q, &[&empty], &[], &[]).unwrap();
+    assert_eq!(
+        heap.gone_of(key),
+        vec![0, 5],
+        "flush_twin_remirror must not eat a released key's gone list"
+    );
+
+    // Recreate a depth texture at `key`: `remirror_shown` still sees slots 0 and 5 in `gone`,
+    // creates `depth2`'s writable twin for slot 0's UAV, and mirrors slot 5's SRV to that twin.
+    let depth2 = h.texture(&desc).unwrap();
+    h.register_texture(key, &depth2);
+    h.register_depth(key, &depth2, &desc);
+    h.remirror_shown(key);
+    let new_twin_id = heap.heap.borrow()[&0].0;
+    assert_ne!(new_twin_id, 0);
+    assert_ne!(new_twin_id, *depth2);
+    assert_eq!(heap.shows_at(5), Some(key));
+    assert_eq!(heap.heap.borrow()[&5], (new_twin_id, u32::MAX));
+    crate::descriptor::forget(key);
 }

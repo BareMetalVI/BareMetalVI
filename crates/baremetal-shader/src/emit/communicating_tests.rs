@@ -215,11 +215,22 @@ fn lds_compare_exchange_and_signed_unsigned_min_max_return_the_atomic_old_value(
 }
 
 #[test]
-fn acyclic_buffer_add_min_and_compare_exchange_are_per_lane_with_console_wide_results() {
+fn acyclic_buffer_add_min_max_and_compare_exchange_are_per_lane_with_console_wide_results() {
     for threads in [128, 1024] {
-        for compare_exchange in [false, true] {
+        // 0 = umin(7), 1 = umax(5000), 2 = cmpswap(1001 + id, 7).
+        for mode in [0, 1, 2] {
             let mut body = cases::buffer_atomics(true);
-            if compare_exchange {
+            if mode == 1 {
+                let mov = body.iter().position(|&w| w == 0x7E0E_0287).unwrap();
+                body.splice(mov..=mov, [0x7E0E_02FF, 5000]); // v7 = 5000
+                let at = body.iter().position(|&w| w == 0xE0D8_5800).unwrap();
+                body[at] = 0xE0E0_5800; // buffer_atomic_umax
+                let branch = body
+                    .iter()
+                    .position(|&w| w & 0xffff0000 == 0xBF88_0000)
+                    .unwrap();
+                body[branch] += 1;
+            } else if mode == 2 {
                 let at = body.iter().position(|&w| w == 0xE0D8_5800).unwrap();
                 body[at] = 0xE0C4_5800; // buffer_atomic_cmpswap
                 body.splice(at..at, [0x4A10_00FF, 1001]); // v8 compare = input[thread] + 1
@@ -235,6 +246,7 @@ fn acyclic_buffer_add_min_and_compare_exchange_are_per_lane_with_console_wide_re
             for (id, v) in input[512..].iter_mut().enumerate() {
                 *v = 1000 + id as u32;
             }
+            let expected_after = if mode == 1 { 5000 } else { 7 };
             for reverse in [false, true] {
                 let got = l
                     .values
@@ -253,7 +265,7 @@ fn acyclic_buffer_add_min_and_compare_exchange_are_per_lane_with_console_wide_re
                     assert_eq!(got.output[id], want, "lane {id}");
                     assert_eq!(
                         got.memory[&(512 + id)],
-                        if id % 64 > 32 { 7 } else { 1000 + id as u32 }
+                        if id % 64 > 32 { expected_after } else { 1000 + id as u32 }
                     );
                     let old: Vec<_> = got
                         .atomics
@@ -330,6 +342,15 @@ fn coordinator_shared_memory_fixtures_lower_with_native_bindings() {
         (cases::elected(2), 512),
         (cases::lane_loop(), 4096),
         (cases::buffer_atomics(false), 0),
+        (
+            {
+                let mut b = cases::buffer_atomics(false);
+                let at = b.iter().position(|&w| w == 0xDCD9_8000).unwrap();
+                b[at] = 0xDCE1_8000; // global_atomic_umax
+                b
+            },
+            0,
+        ),
     ] {
         let mut words = body;
         words.extend([0x3402_0082, 0xDC70_8000, 0x0002_0201, 0xBF81_0000]);
