@@ -127,7 +127,10 @@ It logs once: `ray-tracing structure builder off (BAREMETAL_BVH_BUILDER=1 runs i
 The detector ports the 7900XTX fork's `spill::is_spilled` rule: a compute program
 has at least two hardware user SGPRs, and the first nonempty root parameter past
 those registers starts at user-data index 16. This is a title-specific identification
-of the structure builder, not a general test for ray-tracing shaders. Both DXIL/XDAT
+of the structure builder, not a general test for ray-tracing shaders. The GDK reference
+fits it (#40): the console's own ray-tracing root signatures (an internal flag set) force a
+second spill area for compute programs, so the title's root parameters are kept. That is
+the arrangement the detector finds. The reference does not give the index 16. Both DXIL/XDAT
 containers and native ACCC/FSPX pieces go through the existing native-program parser.
 The shader is classified on registration, before prewarm workers can translate it
 and release its container; each single-compute-stage pipeline retains the flag.
