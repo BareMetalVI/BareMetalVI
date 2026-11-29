@@ -3727,7 +3727,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         };
         for (slot, r) in root.iter().enumerate() {
-            let Some(Root::Table(h, at)) = r else { continue };
+            let (h, at) = match r {
+                Some(Root::Table(h, at)) => (h, at),
+                // Root views and constants, where view constants may live (#14): the first 512 bytes now.
+                Some(Root::View(a)) => {
+                    let mut w = [0u8; 512];
+                    let ok = *a != 0 && super::safe_read(*a as *const u8, &mut w);
+                    let words: Vec<String> = w.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
+                    reads.push(format!("{slot}=root:{a:#x}:{}", if ok { words.join(",") } else { "unreadable".into() }));
+                    continue;
+                }
+                Some(Root::Constants(c)) => {
+                    reads.push(format!("{slot}=const:{}", c.iter().map(|v| format!("{v:08x}")).collect::<Vec<_>>().join(",")));
+                    continue;
+                }
+                None => continue,
+            };
             if h.kind != HeapKind::Resource {
                 continue;
             }
