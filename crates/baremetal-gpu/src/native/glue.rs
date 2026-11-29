@@ -875,6 +875,18 @@ pub(crate) fn tracing_targets() -> bool {
     *ON.get_or_init(|| env_set!("BAREMETAL_TRACE_TARGETS"))
 }
 
+/// `BAREMETAL_TRACE_PRESENT_INPUTS=1`: the bindings of the draws that put the picture on the
+/// present path. A draw into a texture the title has presented as its picture (its present pass)
+/// logs one line with its bound input textures and the reads are noted; a draw into one of those
+/// (the pass before it, the upscale) logs its own the same way, from the next frame on, when the
+/// reads are known. Each input names its root slot and table entry, then the texture's key,
+/// format and size as the frame line prints them. The measurement that says what the final
+/// passes actually read (one of the two that unblock #283's temporal option B).
+pub(crate) fn tracing_present_inputs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_set!("BAREMETAL_TRACE_PRESENT_INPUTS"))
+}
+
 /// Draws and clears by title texture since the last present, and dropped texture operations.
 static TRACE: Mutex<Option<std::collections::HashMap<usize, [u32; 3]>>> = Mutex::new(None);
 /// Draws dropped since the last present, by reason (with `BAREMETAL_TRACE_TARGETS`).
@@ -1582,6 +1594,12 @@ fn trace_present(resource: This, planes: &[This]) {
 
 /// `BAREMETAL_TRACE_PRESENT=<every>`: the title resources `PresentX` has shown.
 static PRESENTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// `BAREMETAL_TRACE_PRESENT_INPUTS=1`: the first planes the title has presented (its pictures).
+static PICTURES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// `BAREMETAL_TRACE_PRESENT_INPUTS=1`: what the picture's present draws have read, noted as
+/// they are recorded and kept for the frames after (a pass writing one of them is the pass
+/// before the picture's).
+static PICTURE_READS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 fn present_every() -> Option<u32> {
     static EVERY: OnceLock<Option<u32>> = OnceLock::new();
@@ -1618,6 +1636,132 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
     t.host.trace_args(root, binding);
 }
 
+/// Whether a draw's targets put it on the picture's present path ([`trace_picture_inputs`]):
+/// into a texture the title has presented as its picture (`Some(true)`, its present pass), or
+/// into one such a draw read (`Some(false)`, the pass before it). `None` for any other draw.
+fn picture_path(targets: &[usize], pictures: &[usize], reads: &[usize]) -> Option<bool> {
+    if targets.iter().any(|t| pictures.contains(t)) {
+        Some(true)
+    } else if targets.iter().any(|t| reads.contains(t)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// A texture as the trace prints it: `key fmt w×h`, zeros where its info cannot be read (as the
+/// frame line prints them).
+fn named(key: usize, info: Option<&crate::native::textures::TextureInfo>) -> String {
+    let (f, w, h) = info.map_or((0, 0, 0), |i| (i.format, i.width, i.height));
+    format!("{key:#x} fmt {f} {w}x{h}")
+}
+
+/// One bound input of a present-path draw as [`trace_picture_inputs`] prints it: its root slot
+/// and table entry ahead of [`named`].
+fn bound_input(
+    slot: usize,
+    entry: usize,
+    key: usize,
+    info: Option<&crate::native::textures::TextureInfo>,
+) -> String {
+    format!("{slot}.{entry} {}", named(key, info))
+}
+
+/// The picture-path decision by a draw's targets: into the picture itself, into what a present
+/// draw read (the pass before it), or neither.
+#[cfg(test)]
+#[test]
+fn a_draw_is_on_the_picture_path_by_its_targets() {
+    assert_eq!(picture_path(&[7], &[7], &[8]), Some(true));
+    assert_eq!(picture_path(&[8], &[7], &[8]), Some(false));
+    assert_eq!(picture_path(&[9], &[7], &[8]), None);
+    assert_eq!(picture_path(&[], &[7], &[8]), None);
+    // A read no present draw has made yet names no writer (the reads are noted as the
+    // picture's draws are recorded, so its passes follow from the next frame on).
+    assert_eq!(picture_path(&[8], &[7], &[]), None);
+}
+
+/// The picture-path lines' inputs: slot, entry, key, format and size, zeros where the texture's
+/// info cannot be read (as the frame line prints them).
+#[cfg(test)]
+#[test]
+fn bound_inputs_print_their_slot_entry_key_format_and_size() {
+    use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 853,
+        height: 480,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    })
+    .unwrap();
+    let info = crate::native::textures::TextureInfo {
+        dimension: Dimension::Tex2d,
+        format: 34,
+        width: 853,
+        height: 480,
+        depth_or_layers: 1,
+        flags: 0,
+        size: layout.size as usize,
+        layout,
+        memory: std::ptr::null(),
+    };
+    assert_eq!(
+        bound_input(0, 12, 0x6000_0100, Some(&info)),
+        "0.12 0x60000100 fmt 34 853x480"
+    );
+    assert_eq!(bound_input(3, 5, 0x7000_0200, None), "3.5 0x70000200 fmt 0 0x0");
+    assert_eq!(named(0x7000_0200, None), "0x70000200 fmt 0 0x0");
+}
+
+/// `BAREMETAL_TRACE_PRESENT_INPUTS=1`: one line per draw on the picture's present path (see
+/// [`tracing_present_inputs`]), as it is recorded: its pipeline, its targets and the textures
+/// its root tables bind, each with the slot and entry it is at. The picture's present draws note
+/// what they read, so the passes before them are named from the next frame on.
+fn trace_picture_inputs(t: &MetalTitle, l: &MetalList) {
+    if !tracing_present_inputs() {
+        return;
+    }
+    let path = {
+        let pictures = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let reads = PICTURE_READS.lock().unwrap_or_else(|e| e.into_inner());
+        picture_path(&l.target_keys, &pictures, &reads)
+    };
+    let Some(present) = path else { return };
+    let (root, _) = l.list.graphics_args();
+    let bound = t.host.bound_textures(root);
+    let inputs: Vec<String> = bound
+        .iter()
+        .map(|&(slot, entry, key)| {
+            bound_input(slot, entry, key, crate::resource::texture_info(key as This).as_ref())
+        })
+        .collect();
+    if present {
+        let mut reads = PICTURE_READS.lock().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, key) in &bound {
+            if !reads.contains(&key) {
+                reads.push(key);
+            }
+        }
+    }
+    let targets: Vec<String> = l
+        .target_keys
+        .iter()
+        .map(|&k| named(k, crate::resource::texture_info(k as This).as_ref()))
+        .collect();
+    tracing::info!(
+        what = if present { "present" } else { "before the picture" },
+        pipeline = format!("{:#x}", l.pipeline),
+        ?targets,
+        ?inputs,
+        "picture present path"
+    );
+}
+
 /// `PresentX` on title queue `queue`: title textures `planes` over the layer, the first under the
 /// others (`Title::present`). The traces name the first.
 pub(crate) fn present(queue: This, planes: &[This]) {
@@ -1629,6 +1773,13 @@ pub(crate) fn present(queue: This, planes: &[This]) {
             if !shown.contains(&(p as usize)) {
                 shown.push(p as usize);
             }
+        }
+    }
+    // The picture's present path follows the first plane only (`trace_picture_inputs`).
+    if tracing_present_inputs() && let Some(&picture) = planes.first() {
+        let mut pictures = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if !pictures.contains(&(picture as usize)) {
+            pictures.push(picture as usize);
         }
     }
     // Diagnostic: BAREMETAL_PRESENT_DELAY_MS slows every present, to tell a trigger that follows
@@ -3565,6 +3716,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                         MESH_SPLIT_DRAWN.fetch_add(u64::from(split) * records, Ordering::Relaxed);
                         l.target_keys.iter().for_each(|&k| (0..n).for_each(|_| trace_bump(k, 0)));
                         trace_present_draw(t, l);
+                        trace_picture_inputs(t, l);
                         return None;
                     }
                     Err(e) => tracing::warn!(error = %e, "mesh dispatch"),
@@ -5066,6 +5218,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
                 Ok(()) => {
                     ENCODED.fetch_add(1, Ordering::Relaxed);
                     trace_present_draw(t, l);
+                    trace_picture_inputs(t, l);
                     l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
                 }
                 Err(e) => tracing::warn!(error = %e, "draw"),
@@ -5100,6 +5253,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
                     Ok(()) => {
                         ENCODED.fetch_add(1, Ordering::Relaxed);
                         trace_present_draw(t, l);
+                        trace_picture_inputs(t, l);
                         l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
                     }
                     Err(e) => tracing::warn!(error = %e, "indexed rectangle draw"),
@@ -5120,6 +5274,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
                 Ok(()) => {
                     ENCODED.fetch_add(1, Ordering::Relaxed);
                     trace_present_draw(t, l);
+                    trace_picture_inputs(t, l);
                     l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
                 }
                 Err(e) => tracing::warn!(error = %e, "indexed draw"),
@@ -5268,6 +5423,7 @@ pub(crate) fn execute_indirect(
                     let one = rect && one(l);
                     // The snapshots are after one record's draw: each is then its own command.
                     if flow_snapping() {
+                        trace_picture_inputs(t, l);
                         for i in 0..max {
                             let r = match count {
                                 // As a direct one: four-vertex instances, the record rewritten on the GPU.
@@ -5297,6 +5453,7 @@ pub(crate) fn execute_indirect(
                     match r {
                         Ok(()) => {
                             ENCODED.fetch_add(u64::from(max), Ordering::Relaxed);
+                            trace_picture_inputs(t, l);
                             l.target_keys.iter().for_each(|&k| (0..max).for_each(|_| trace_bump(k, 0)));
                         }
                         Err(e) => tracing::warn!(error = %e, "indirect draw"),

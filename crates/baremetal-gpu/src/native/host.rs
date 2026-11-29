@@ -3825,6 +3825,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
         (buffers, reads, writes)
     }
 
+    /// The textures the root parameters' tables bind as shader views, with the root slot and
+    /// table entry each is at (the picture-path traces of `BAREMETAL_TRACE_PRESENT_INPUTS`):
+    /// 64 entries deep, as deep as `table_views` reads, so a binding is a candidate, not a
+    /// proven one (a table may be shorter).
+    #[cfg(target_os = "macos")]
+    pub(super) fn bound_textures(&self, root: &[Option<Root<B>>]) -> Vec<(usize, usize, usize)> {
+        use crate::descriptor::View;
+        let mut out = Vec::new();
+        for (i, r) in root.iter().enumerate() {
+            let Some(Root::Table(h, at)) = r else { continue };
+            if h.kind != HeapKind::Resource {
+                continue;
+            }
+            for k in 0..64u64 {
+                if let Some(View::Shader(r, _)) = crate::descriptor::view(
+                    h.start + (*at as u64 + k) * Self::step(HeapKind::Resource),
+                ) {
+                    if texture_info_of(r).is_some() {
+                        out.push((i, k as usize, r));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// `BAREMETAL_TRACE_CONTENT=<dir>`: for the first draws into a depth target, every texture and
     /// constant buffer their descriptor tables hold: its view, the fraction of its title memory
     /// that is non-zero, and (8-bit colour textures) the title memory detiled and the host
