@@ -20,17 +20,62 @@ use std::time::{Duration, Instant, SystemTime};
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 
-/// Most archive files [`Archive::open_in`] loads, newest first; the rest are deleted. Each run with
-/// a miss writes a file, so many short runs left many small files, and every lookup searches all of
-/// them.
+/// Most small archive files (under [`BIG_ARCHIVE_BYTES`]) [`Archive::open_in`] loads, newest
+/// written first; the rest are deleted. Each run with a miss writes a file, so many short runs left
+/// many small files, and every lookup searches all of them. Big files don't count (#207).
 const MAX_ARCHIVE_FILES: usize = 64;
 
-/// Most bytes of pipeline archives [`Archive::open_in`] loads, the files used most recently first;
-/// the rest are deleted. Because `metal/` outlives translator builds (#19), every translator change
-/// whose DXIL differs adds pipelines while `MTLBinaryArchive` has no entry eviction. A world run
-/// adds ~30-80 MiB and a full offline warm about 800 MiB, so 2 GiB keeps a warm and many runs
-/// beside it (converted Metal libraries in `metal/` stay warm past it).
+/// Most bytes of pipeline archives [`Archive::open_in`] loads; the rest are deleted. Because
+/// `metal/` outlives translator builds (#19), every translator change whose DXIL differs adds
+/// pipelines while `MTLBinaryArchive` has no entry eviction. A world run adds ~30-80 MiB and a full
+/// offline warm about 800 MiB. Big files take the budget first (newest written first), then small
+/// files fill what is left, so newer run files never push out a warm that fits (#207).
 const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// An archive file at least this big is a warm (an offline `translate --cache`, about 800 MiB),
+/// kept ahead of run files by both caps. Files are never stamped on load (#193), so write age is
+/// all the caps can see: without this, a warm every run hits was the oldest file and went first
+/// (#207). Guess: 256 MiB, well above a world run's own file (~30-80 MiB), so run files always
+/// compete as small ones. At 64 MiB, 16 newer world-run files of ~78 MiB counted as big, took the
+/// budget newest first and pushed the warm out (review of #237).
+const BIG_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Why [`keep_archives`] drops a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dropped {
+    Bytes,
+    Count,
+}
+
+/// Which of `files` (newest written first, with their lengths) the caps keep: big files
+/// ([`BIG_ARCHIVE_BYTES`]) take the byte budget first, newest first; then small files, newest
+/// first, while bytes are left and fewer than `max_files` small ones are kept. Returns, in the
+/// input order, `None` for a file kept or why it is dropped. shortcut: the plan comes before
+/// loading, so a file Metal then refuses (another GPU or OS) still took its share of the bytes
+/// and may have pushed out one that would have fitted; it is deleted, so the next run plans
+/// without it.
+fn keep_archives(files: &[u64], max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
+    let mut out = vec![None; files.len()];
+    let mut total = 0u64;
+    for (i, &len) in files.iter().enumerate().filter(|&(_, &l)| l >= BIG_ARCHIVE_BYTES) {
+        match total.checked_add(len).filter(|&t| t <= max_bytes) {
+            Some(t) => total = t,
+            None => out[i] = Some(Dropped::Bytes),
+        }
+    }
+    let mut small = 0usize;
+    for (i, &len) in files.iter().enumerate().filter(|&(_, &l)| l < BIG_ARCHIVE_BYTES) {
+        if small >= max_files {
+            out[i] = Some(Dropped::Count);
+        } else if let Some(t) = total.checked_add(len).filter(|&t| t <= max_bytes) {
+            total = t;
+            small += 1;
+        } else {
+            out[i] = Some(Dropped::Bytes);
+        }
+    }
+    out
+}
 
 /// A pipeline queued for the archive: adds it, saying whether Metal took it.
 type Add = Box<dyn FnOnce(&ProtocolObject<dyn MTLBinaryArchive>) -> bool + Send>;
@@ -85,32 +130,29 @@ impl Archive {
         let prefix = format!("pipelines-{}", &gpu[..8]);
         let now = SystemTime::now();
         let mut loaded = Vec::new();
-        let mut total = 0u64;
-        for (file, len) in archive_files(dir, &prefix, now) {
-            let fits_bytes = total.saturating_add(len) <= max_bytes;
-            let fits_count = loaded.len() < max_files;
-            let fits = fits_bytes && fits_count;
-            let archive = fits.then(|| {
+        let files = archive_files(dir, &prefix, now);
+        let lens: Vec<u64> = files.iter().map(|&(_, len)| len).collect();
+        for ((file, len), dropped) in files.into_iter().zip(keep_archives(&lens, max_bytes, max_files)) {
+            let archive = dropped.is_none().then(|| {
                 let d = MTLBinaryArchiveDescriptor::new();
                 d.setUrl(Some(&url(&file)));
                 dev.newBinaryArchiveWithDescriptor_error(&d).ok()
             });
             if let Some(Some(a)) = archive {
-                total += len;
                 // Not touched: every file that fits is loaded each run, so a stamp would tie them
                 // all and the cap would then keep an arbitrary set rather than the newest.
                 loaded.push(a);
             } else {
-                if !fits_bytes {
+                if dropped == Some(Dropped::Bytes) {
                     eprintln!(
                         "metal: deleting pipeline archive {} ({} MiB): newer archives pass {} MiB",
                         file.display(),
                         len >> 20,
                         max_bytes >> 20,
                     );
-                } else if !fits_count {
+                } else if dropped == Some(Dropped::Count) {
                     eprintln!(
-                        "metal: deleting pipeline archive {} ({} MiB): keeping the {} newest archives",
+                        "metal: deleting pipeline archive {} ({} MiB): keeping the {} newest small archives",
                         file.display(),
                         len >> 20,
                         max_files,
@@ -683,6 +725,49 @@ fn url(p: &std::path::Path) -> Retained<NSURL> {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    /// A big warm written first, then 64 small run files after it: the warm stays while the total
+    /// is under the byte cap; the count cap drops only small files, and the byte cap drops small
+    /// files (oldest first) before a big one (#207). On dev before the fix the warm was the oldest
+    /// file and went first under both caps.
+    #[test]
+    fn a_warm_archive_outlives_newer_small_run_files() {
+        const MIB: u64 = 1 << 20;
+        // Newest written first: 64 small run files, then the warm (oldest).
+        let mut files = vec![2 * MIB; 64];
+        files.push(800 * MIB);
+        let kept = keep_archives(&files, 2048 * MIB, 64);
+        assert_eq!(kept[64], None, "the warm stays under the count cap");
+        assert!(kept[..64].iter().all(Option::is_none));
+        // One more small file: the count cap drops the oldest small one, not the warm.
+        files.insert(0, 2 * MIB);
+        let kept = keep_archives(&files, 2048 * MIB, 64);
+        assert_eq!(kept[65], None, "the warm stays");
+        assert_eq!(kept[64], Some(Dropped::Count), "the oldest small file goes");
+        assert_eq!(kept.iter().filter(|k| k.is_some()).count(), 1);
+        // Bytes: 1.2 GiB of newer small files on top of the 800 MiB warm, under a 1.5 GiB cap. The
+        // small ones that don't fit go (oldest first) and the warm stays.
+        let mut files = vec![40 * MIB; 30];
+        files.push(800 * MIB);
+        let kept = keep_archives(&files, 1536 * MIB, 64);
+        assert_eq!(kept[30], None, "the warm stays under the byte cap");
+        let small_kept = kept[..30].iter().filter(|k| k.is_none()).count();
+        assert_eq!(small_kept, 18, "18 x 40 MiB fit beside the warm in 1.5 GiB");
+        assert!(kept[..18].iter().all(Option::is_none), "the newest small files are the ones kept");
+        assert!(kept[18..30].iter().all(|k| *k == Some(Dropped::Bytes)));
+        // World runs write ~30-80 MiB: 17 newer files of 78 MiB (1.29 GiB) beside an 800 MiB warm
+        // under 2 GiB. They are small files, so the byte cap drops them (oldest first) before the
+        // warm. With a 64 MiB threshold they counted as big and the warm went (review of #237).
+        let mut files = vec![78 * MIB; 17];
+        files.push(800 * MIB);
+        let kept = keep_archives(&files, 2048 * MIB, 64);
+        assert_eq!(kept[17], None, "the warm stays beside 17 world-run files");
+        assert!(kept[..16].iter().all(Option::is_none), "16 x 78 MiB (1,248 MiB) fit beside it");
+        assert_eq!(kept[16], Some(Dropped::Bytes), "the oldest world-run file goes");
+        // Two warms over the cap: the older warm goes.
+        let kept = keep_archives(&[900 * MIB, 900 * MIB, MIB], 1024 * MIB, 64);
+        assert_eq!(kept, vec![None, Some(Dropped::Bytes), None]);
+    }
 
     #[test]
     fn a_result_past_its_deadline_goes_to_the_late_handler() {
