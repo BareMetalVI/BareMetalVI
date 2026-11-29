@@ -446,6 +446,8 @@ unsafe fn poll_controller() {
     }
 }
 
+const FPS_REFRESH_SECONDS: f64 = 0.5;
+
 /// The window title's frame rate and frame times, refreshed twice a second.
 #[derive(Default)]
 struct TitleStats {
@@ -456,7 +458,7 @@ impl TitleStats {
     fn update(&mut self) -> Option<String> {
         let now = std::time::Instant::now();
         let secs = self.since.map(|(then, _)| now.duration_since(then).as_secs_f64());
-        if secs.is_some_and(|s| s < 0.5) {
+        if secs.is_some_and(|s| s < FPS_REFRESH_SECONDS) {
             // Not before: reading the stats resets the worst frame time.
             return None;
         }
@@ -570,6 +572,16 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
         let view: *mut AnyObject = msg_send![window, contentView];
         msg_send![view, layer]
     };
+    let mut hud = None;
+    if baremetal_core::env_on("BAREMETAL_STATS_HUD") {
+        unsafe extern "C" {
+            fn bm_stats_attach(window: *const AnyObject) -> *mut AnyObject;
+        }
+        // SAFETY: the live window and its retained content view own the HUD throughout this loop.
+        let view = unsafe { bm_stats_attach(window) };
+        baremetal_gpu::enable_display_stats();
+        hud = Some((view, std::time::Instant::now(), None::<u64>));
+    }
     let mut bar: Option<(Bar, std::time::Instant)> = None;
     loop {
         let go_on = autoreleasepool(|_| {
@@ -587,6 +599,20 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                 ];
                 if !event.is_null() && !key_event(event) {
                     let _: () = msg_send![app, sendEvent: event];
+                }
+                if let Some((view, then, before)) = &mut hud {
+                    let now = std::time::Instant::now();
+                    let elapsed = now.duration_since(*then).as_secs_f64();
+                    if elapsed >= FPS_REFRESH_SECONDS {
+                        let frames = baremetal_gpu::displayed_frames();
+                        let fps = frames.zip(*before).map_or(-1.0, |(n, last)| (n - last) as f64 / elapsed);
+                        unsafe extern "C" {
+                            fn bm_stats_update(view: *mut AnyObject, fps: f64);
+                        }
+                        bm_stats_update(*view, fps);
+                        *before = frames;
+                        *then = now;
+                    }
                 }
                 let key: Bool = msg_send![window, isKeyWindow];
                 if !key.as_bool() {

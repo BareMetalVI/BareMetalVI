@@ -639,7 +639,9 @@ pub(crate) fn load_library(dev: &Dev, lib: &[u8]) -> Result<Retained<ProtocolObj
         let url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()));
         let l = dev.newLibraryWithURL_error(&url);
         let _ = std::fs::remove_file(&file);
-        l.map_err(|e| e.localizedDescription().to_string())
+        let library = l.map_err(|e| e.localizedDescription().to_string())?;
+        crate::memory_trace::record(crate::memory_trace::Activity::Library);
+        Ok(library)
     }
 }
 
@@ -836,10 +838,12 @@ impl Compiler {
         let f = l.newFunctionWithName(&name).ok_or("no function")?;
         let d = MTLComputePipelineDescriptor::new();
         d.setComputeFunction(Some(&f));
-        match &self.archive {
+        let pso = match &self.archive {
             Some(a) => a.compute(&self.dev, &d, &crash_key),
             None => crate::archive::compile_compute(&self.dev, &d, &crash_key, None),
-        }
+        }?;
+        crate::memory_trace::record(crate::memory_trace::Activity::Compute);
+        Ok(pso)
     }
 }
 
