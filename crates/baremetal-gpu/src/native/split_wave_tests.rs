@@ -2540,6 +2540,48 @@ fn without_other_forms(options: baremetal_shader::emit::Options) -> baremetal_sh
     baremetal_shader::emit::Options { no_if_convert: true, no_sync_loops: true, no_comm_waves: true, ..options }
 }
 
+/// `ds_append` in a block each wave of a group of two enters differently (threads below 100): each
+/// lane stores the counter's value before its wave's add plus its rank among its wave's lanes
+/// (`v_mbcnt`), so the 100 lanes take slots 0..99 once each, a wave's lanes in order.
+#[test]
+fn ds_append_in_a_block_each_wave_enters_differently_gives_each_lane_its_own_slot() {
+    let mut w = vec![
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xD834_0000,
+        0x0000_0505, // ds_write_b32 v5, v5: the counter at 0 is 0
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        V_LSHLREV_V1_2_V0,
+    ];
+    w.extend(THREADS_BELOW_100);
+    w.extend([
+        skip_execz(10),
+        0xD8F8_0000,
+        0x0200_0000, // ds_append v2
+        S_WAITCNT_LGKM,
+        0xD765_0004,
+        0x0001_007E, // v_mbcnt_lo_u32_b32 v4, exec_lo, 0
+        0xD766_0004,
+        0x0002_087F, // v_mbcnt_hi_u32_b32 v4, exec_hi, v4
+        0x4A04_0902, // v_add_nc_u32 v2, v2, v4
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        0x88FE_047E, // s_or_b64 exec, exec, s[4:5]
+        S_ENDPGM,
+    ]);
+    let got = run_group(&w, 1, 128, 128);
+    if got.is_empty() {
+        return;
+    }
+    // Either wave may append first.
+    let (a, b) = (got[0], got[64]);
+    assert!((a, b) == (0, 64) || (a, b) == (36, 0), "wave bases {a} {b}");
+    assert_eq!(got[..64], (a..a + 64).collect::<Vec<_>>(), "wave 0");
+    assert_eq!(got[64..100], (b..b + 36).collect::<Vec<_>>(), "wave 1");
+    assert_eq!(got[100..], [CANARY; 28]);
+}
+
 #[test]
 fn a_per_lane_loop_sharing_lds_in_each_wave_of_a_group_runs_each_waves_trips() {
     // The single-wave loop above (lane i adds what lane `i ^ 32` last wrote to LDS) in a group of
