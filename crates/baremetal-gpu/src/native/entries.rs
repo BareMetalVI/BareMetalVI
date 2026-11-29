@@ -138,6 +138,8 @@ impl DepthEntries {
     #[inline]
     pub fn get(&self, index: &usize) -> Option<&usize> { self.entries.get(index) }
     #[inline]
+    pub fn contains_key(&self, index: &usize) -> bool { self.entries.contains_key(index) }
+    #[inline]
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
 
     pub fn insert(&mut self, index: usize, key: usize) -> Option<usize> {
