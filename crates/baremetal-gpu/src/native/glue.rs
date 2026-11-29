@@ -1893,6 +1893,10 @@ pub(crate) fn barrier(this: This) {
 /// console pipeline's state names no target formats, so it is made again for each set of targets.
 /// `one`: a rectangle list's variant for instances of one rectangle ([`state::Graphics::one_rect`]).
 fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one: bool) -> Pipe<Metal> {
+    pipe_lookup(t, key, targets, rect, one, false)
+}
+
+fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one: bool, collecting_mesh: bool) -> Pipe<Metal> {
     if rect && let Some(p) = t.rect_pipes.get(&(key, targets.clone(), one)) {
         return p.clone();
     }
@@ -1920,7 +1924,8 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one
     // makes it), and its shaders go to the front of the prewarm pool.
     let frame = crate::frame::current();
     let left = frame_left();
-    if left.is_zero()
+    // The first lookup already admitted this compile under the frame's budget.
+    if !collecting_mesh && left.is_zero()
         && let Some((stages, _)) = crate::pipeline::native_stages(key as This)
         && stages.iter().any(|(_, s)| !s.native_ready())
     {
@@ -1937,7 +1942,7 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one
     t.compile_wait = compile_wait(t);
     let put_off = t.shaders.put_off;
     let (made, console) = make_pipe(t, key, targets, rect, one);
-    if t.shaders.put_off != put_off {
+    if t.shaders.put_off != put_off || baremetal_metal::metal::render_compile_wait_pending() {
         return made;
     }
     if rect {
@@ -3003,14 +3008,22 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
     if super::list_local::try_dispatch_mesh(this, groups, record, count, (stride, n)) {
         return;
     }
-    with_list(this, |t, l| {
+    let mut queued = None;
+    while let Some(Some((identity, wait))) = with_list(this, |t, l| {
         use super::title::MeshRefusal;
         let start = std::time::Instant::now();
-        let targets = l.targets.clone();
+        let identity = (l.pipeline, l.targets.clone());
+        let collecting = queued.as_ref() == Some(&identity);
         // A described mesh stage (a stream pipeline) is made by `pipe`; a guessed pipeline whose
         // vertex program exports primitives is made for this dispatch's targets by `guess`.
         // Both are mesh pipelines of the host: `Pipe::Render` with a mesh thread-group size.
-        let made = match pipe(t, l.pipeline, &targets, false, false) {
+        let (made, wait) = baremetal_metal::metal::defer_render_compile(|| {
+            pipe_lookup(t, identity.0, &identity.1, false, false, collecting)
+        });
+        if let Some(wait) = wait {
+            return Some((identity, wait));
+        }
+        let made = match made {
             Pipe::Guess(g) if l.targets_ready => guess(t, l, &g, false, false),
             p => p,
         };
@@ -3037,7 +3050,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                         MESH_SPLIT_DRAWN.fetch_add(u64::from(split) * records, Ordering::Relaxed);
                         l.target_keys.iter().for_each(|&k| (0..n).for_each(|_| trace_bump(k, 0)));
                         trace_present_draw(t, l);
-                        return;
+                        return None;
                     }
                     Err(e) => tracing::warn!(error = %e, "mesh dispatch"),
                 }
@@ -3062,7 +3075,13 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
             trace_drop(l);
             refuse_mesh(failure, record.is_some());
         }
-    });
+        None
+    }) {
+        // Both locks have been released. Pick up the result through the normal lookup,
+        // using the list's current state. If it is still pending, the usual deferral applies.
+        wait.wait();
+        queued = Some(identity);
+    }
 }
 
 /// `BAREMETAL_TRACE_FLOW=<seconds>[,<frames>]`: every compute dispatch and indirect mesh execution
