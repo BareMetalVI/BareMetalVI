@@ -1412,8 +1412,9 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
 
 /// If `Binding`'s DXIL scan ever missed a `TypedBuffer` operation (`typed_buffers == false` on
 /// purpose), `NativeHost::mirror` wrote `[gpu, 0, size]` (`textureViewID == 0`), so both SRV and
-/// UAV `texture_buffer` loads and `getDimensions` read zero cleanly on Metal without faulting -
-/// both on a fresh heap slot and after overwriting a previously promoted slot.
+/// UAV `texture_buffer` loads read zero cleanly on Metal without faulting - both on a fresh heap
+/// slot and after overwriting a previously promoted slot. The record count a program reads (dword 2
+/// as a number) is the view's own 8 from the view addresses, not the empty texture's width (#203).
 #[test]
 fn wrong_typed_buffer_scan_reads_zero_without_crashing() {
     // Entry 0 (dwords 0..4) is a read-only SRV `Buffer<float4>`, entry 1 (dwords 8..12) is a raw output UAV.
@@ -1541,13 +1542,13 @@ fn wrong_typed_buffer_scan_reads_zero_without_crashing() {
     assert_eq!(t.host.live_typed_views(), 0);
     assert_eq!(
         f.get(0x2_1000, 5),
-        [0, 0, 0, 0, 0],
-        "fresh SRV with forced-false scan reads [0, 0, 0, 0] and width 0 over canary"
+        [0, 0, 0, 0, 8],
+        "fresh SRV with forced-false scan reads [0, 0, 0, 0] and its 8 records over canary"
     );
 
     // 2. Promote the SRV slot with the real scan (`live_typed_views == 1`), verify non-zero read,
     // then overwrite slot 0 via `mirror()` (`live_typed_views == 0`) and run the wrong-scan UAV
-    // shader: store is dropped cleanly, load and `getDimensions` read `[0, 0, 0, 0, 0]`.
+    // shader: store is dropped cleanly, the load reads `[0, 0, 0, 0]` and the size 8.
     let mut l_ok = NativeList::default();
     l_ok.set_heaps(Some(&heap), None);
     l_ok.set_compute_pipeline(&pso_srv_right);
@@ -1586,8 +1587,8 @@ fn wrong_typed_buffer_scan_reads_zero_without_crashing() {
     );
     assert_eq!(
         f.get(0x2_1000, 5),
-        [0, 0, 0, 0, 0],
-        "overwritten UAV with forced-false scan reads [0, 0, 0, 0] and width 0"
+        [0, 0, 0, 0, 8],
+        "overwritten UAV with forced-false scan reads [0, 0, 0, 0] and its 8 records"
     );
     drop(records);
 }
