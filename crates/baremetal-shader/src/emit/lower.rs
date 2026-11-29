@@ -123,6 +123,8 @@ pub(crate) struct Lowered {
     /// those for narrow waves).
     #[cfg(test)]
     pub barriers: usize,
+    #[cfg(test)]
+    pub uav_fences: usize,
     /// Whether the DXIL holds the group-shared array host waves exchange in.
     #[cfg(test)]
     pub exchanges: bool,
@@ -251,17 +253,24 @@ fn prune_signature(elements: &mut Vec<SigElement>, keep: &KeptOutputs) {
     });
 }
 
+#[derive(Clone, Copy)]
+enum Flow {
+    Host,
+    Console,
+    SplitLdsRetry,
+}
+
 pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::Options) -> Result<Lowered, ShaderError> {
     // A lockstep retry already rewrote the branches and checked their uniformity.
     if parts.st.lockstep {
-        return lower_program(parts, guessed, false, keep);
+        return lower_program(parts, guessed, Flow::Host, keep);
     }
     // `BAREMETAL_NO_CONSOLE_FLOW=1`: upstream's lowering alone, never our console-flow one (a GPU
     // value test, `a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`, shows it
     // can compute wrong lane values). The switch is part of the translation cache key.
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| std::env::var_os("BAREMETAL_NO_CONSOLE_FLOW").is_some_and(|v| v == "1")) {
-        return lower_program(parts, guessed, false, keep);
+        return lower_program(parts, guessed, Flow::Host, keep);
     }
     let eligible = console::eligible(parts);
     // `BAREMETAL_TRACE_CONSOLE_FLOW=1`: one line on stderr for each program lowered with the
@@ -272,16 +281,17 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     // in the other half. Select console flow before lowering those programs.
     let mut why = "preferred (a named lane access outside whole-wave sections)";
     if !eligible || !console::preferred(parts) {
-        match lower_program(parts, guessed, false, keep) {
+        match lower_program(parts, guessed, Flow::Host, keep) {
             Err(ShaderError::Unsupported { what, .. })
                 if eligible && console::retry_reason(what) => why = what,
-            Err(original @ ShaderError::Unsupported { what: DIVERGENT_EXCHANGE | SPLIT_LDS, .. })
+            Err(original @ ShaderError::Unsupported { what: reason @ (DIVERGENT_EXCHANGE | SPLIT_LDS), .. })
                 if predicate::eligible(parts) && predicate::enabled(parts, options) =>
             {
                 let result = crate::structure::structure_console(parts.p).and_then(|st| {
                     let mut converted = parts.clone();
                     converted.st = &st;
-                    lower_program(&converted, guessed, true, keep)
+                    let flow = if reason == SPLIT_LDS { Flow::SplitLdsRetry } else { Flow::Console };
+                    lower_program(&converted, guessed, flow, keep)
                 });
                 if trace {
                     let kind = if predicate::scheduled(parts.p) { "schedule" } else { "if-conversion" };
@@ -306,7 +316,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     let st = crate::structure::structure_console(parts.p)?;
     let mut parts = parts.clone();
     parts.st = &st;
-    let lowered = lower_program(&parts, guessed, true, keep);
+    let lowered = lower_program(&parts, guessed, Flow::Console, keep);
     if trace {
         eprintln!("console flow: {} bytes of code, {why}: {}", parts.native.code.len(), match &lowered {
             Ok(_) => "translated".to_string(),
@@ -316,7 +326,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     lowered
 }
 
-fn lower_program(parts: &Parts, guessed: bool, console_cf: bool, keep: Option<&KeptOutputs>) -> Result<Lowered, ShaderError> {
+fn lower_program(parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOutputs>) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     #[cfg(test)]
     PASSES.set(0);
@@ -333,7 +343,8 @@ fn lower_program(parts: &Parts, guessed: bool, console_cf: bool, keep: Option<&K
     loop {
         #[cfg(test)]
         PASSES.set(PASSES.get() + 1);
-        let mut lower = Lower::new(parts, &bad, console, guessed, keep, console_cf);
+        let mut lower = Lower::new(parts, &bad, console, guessed, keep, !matches!(flow, Flow::Host));
+        lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barycentrics = barycentrics;
         match lower.run() {
             Ok(l) => return Ok(l),
@@ -647,6 +658,8 @@ struct Lower<'a> {
     /// block's end), for a one-wave group split across host waves
     /// ([`split_wave_barriers`]).
     split_barriers: Set<(usize, usize)>,
+    /// The multi-wave schedule reached by the split-LDS retry uses LDS-only fences.
+    split_lds_schedule: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1555,6 +1568,7 @@ impl<'a> Lower<'a> {
             split_slot: None,
             no_barrier,
             split_barriers,
+            split_lds_schedule: false,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -2624,6 +2638,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             barriers: self.s.m.written_calls("dx.op.barrier"),
             #[cfg(test)]
+            uav_fences: self.s.m.uav_fence_count(),
+            #[cfg(test)]
             exchanges: self.s.xchg_used(),
             #[cfg(test)]
             texture_calls: [
@@ -2750,7 +2766,7 @@ impl<'a> Lower<'a> {
                         .op(at, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
                 }
                 if self.split_barriers.contains(&(b, i)) {
-                    self.group_barrier();
+                    self.group_barrier(self.writes_uavs && !self.split_lds_schedule);
                     if self.order_fences.contains(&(b, i)) {
                         self.s.m.mark_order_fence(self.cur);
                     }
@@ -2778,7 +2794,7 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
-                self.group_barrier();
+                self.group_barrier(self.writes_uavs && !self.split_lds_schedule);
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
@@ -4602,7 +4618,7 @@ impl<'a> Lower<'a> {
                     return true;
                 };
                 let o = &self.s.outputs[id];
-                if o.comp != 9 {
+                if !matches!(o.comp, 4 | 5 | 9) {
                     return false;
                 }
                 for ch in 0..4u8 {
@@ -7131,7 +7147,7 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
-        if self.console_cf && self.halves && !self.synchronized { self.group_barrier(); }
+        if self.console_cf && self.halves && !self.synchronized { self.group_barrier(self.writes_uavs); }
         if matches!(name, "ds_append" | "ds_consume" | "ds_read_addtid_b32" | "ds_write_addtid_b32")
         {
             return self.ds_by_m0(inst, guard, offset, dst_reg);
@@ -7457,11 +7473,10 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Thread-group sync with a shared-memory fence, and a UAV fence when
-    /// the program writes UAVs (the waits before an s_barrier make those
-    /// writes visible on the console).
-    fn group_barrier(&mut self) {
-        let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+    /// Synchronize the group and fence LDS. Console waits before an s_barrier
+    /// also make UAV writes visible, so those barriers can request a UAV fence.
+    fn group_barrier(&mut self, fence_uavs: bool) {
+        let mode = if fence_uavs { 1 | 2 | 8 } else { 1 | 8 };
         let mode = self.s.m.i32(mode);
         let void = self.s.t.void;
         self.s
@@ -7493,7 +7508,7 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
-                self.group_barrier();
+                self.group_barrier(self.writes_uavs);
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -17457,8 +17472,12 @@ impl<'a> Lower<'a> {
         }
         if let (true, Target::Color(n)) = (e.compressed, e.target) {
             let id = outputs.iter().position(|o| o.kind == 16 && o.row == Some(u32::from(n)));
-            // The halves below are made floats; an integer target's halves are not.
-            if id.is_some_and(|id| outputs[id].comp != 9) {
+            // Compressed colour exports pack two 16-bit values per VGPR. Output `comp` is the
+            // DXIL ComponentType: 9 = F32 (FP16 halves), 5 = U32 (uint16 halves), 4 = I32
+            // (sint16 halves). Today `Format::is_integer` / `Options::integer_targets` only emit
+            // `comp == 5` (unsigned); `comp == 4` is handled for completeness if Sint targets are
+            // mapped later.
+            if id.is_some_and(|id| !matches!(outputs[id].comp, 4 | 5 | 9)) {
                 return Err("a compressed export to an integer target");
             }
             for ch in 0..4u8 {
@@ -17680,18 +17699,39 @@ impl<'a> Lower<'a> {
                 },
                 None => self.i32_of(value)?,
             };
+            let el_comp = elements(self, primitive)[id].comp;
             if let Some(high) = half {
-                // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;
-                if high {
+                if el_comp == 9 {
+                    // An f16 half, declared a 32-bit float on the host.
+                    if high {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    }
+                    let f32t = self.s.t.f32;
+                    let f = self
+                        .s
+                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    x = self.as_int(f);
+                } else if el_comp == 4 {
+                    // Signed 16-bit integer halves for DXIL ComponentType I32 (comp 4),
+                    // sign-extended to i32 (unreachable today until Sint formats map to comp 4).
                     let k16 = self.s.m.i32(16);
-                    x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    if !high {
+                        x = self.s.m.bin(c, Bin::Shl, x, k16);
+                    }
+                    x = self.s.m.bin(c, Bin::AShr, x, k16);
+                } else {
+                    // Unsigned 16-bit integer halves for DXIL ComponentType U32 (comp 5),
+                    // zero-extended to u32.
+                    if high {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    } else {
+                        let mask = self.s.m.i32(0xFFFF);
+                        x = self.s.m.bin(c, Bin::And, x, mask);
+                    }
                 }
-                let f32t = self.s.t.f32;
-                let f = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                x = self.as_int(f);
             }
             let el = &mut elements(self, primitive)[id];
             let el_kind = el.kind;
@@ -19968,6 +20008,17 @@ mod tests {
         used: Vec<UsedResource>,
         wave64: bool,
     ) -> Result<Lowered, crate::ShaderError> {
+        lower_wave_on_host(words, layout, used, wave64, 1, false)
+    }
+
+    fn lower_wave_on_host(
+        words: &[u32],
+        layout: Vec<RootParam>,
+        used: Vec<UsedResource>,
+        wave64: bool,
+        lanes: u32,
+        wave32_host: bool,
+    ) -> Result<Lowered, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
         let native = NativeProgram {
@@ -19979,7 +20030,7 @@ mod tests {
             io: StageIo::Cs(ComputeIo {
                 // The layout's user SGPRs (at least two), 512 bytes of LDS.
                 rsrc2: 1 << 15 | sgprs.max(2) << 1,
-                threads: [1, 1, 1],
+                threads: [lanes, 1, 1],
             }),
             code,
         };
@@ -20000,7 +20051,7 @@ mod tests {
             atomic_locks: false,
             bias_as_gradients: false,
             narrow_waves: false,
-            wave32_host: false,
+            wave32_host,
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
@@ -22272,6 +22323,59 @@ mod tests {
         assert_eq!(lowered(&w, 64, true, false).wave_size, None);
         assert_eq!(lowered(&w, 64, false, false).wave_size, Some(64));
         assert_eq!(lowered(&w, 32, true, false).wave_size, None);
+    }
+
+    #[test]
+    fn fast_path_and_title_lds_fences_keep_uav_scope() {
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            V_LSHLREV_V1_2_V0,
+        ];
+        words.extend(DS_WRITE_V1_V0);
+        words.extend(DS_READ_V2_V1_4);
+        words.extend([
+            0xE070_0000, 0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF8A_0000, // s_barrier
+            S_ENDPGM,
+        ]);
+        let buffer = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        for lanes in [64, 128] {
+            let lowered = lower_wave_on_host(
+                &words, vec![root(RootType::Table, 4, 1)], vec![buffer], true, lanes, true,
+            ).unwrap();
+            assert_eq!(lowered.split_barriers, 1);
+            assert_eq!(lowered.barriers, 2);
+            assert_eq!(lowered.uav_fences, 2);
+        }
+    }
+
+    #[test]
+    fn only_the_split_lds_retry_uses_lds_only_schedule_fences() {
+        let mut body = vec![V_LSHLREV_V1_2_V0];
+        body.extend(DS_WRITE_V1_V0);
+        body.extend(DS_READ_V2_V1_4);
+        body.push(0xBF8A_0000); // s_barrier
+        super::super::console_tests::with_body_parts(&body, 128, 512, |parts| {
+            let st = structure::structure_console(parts.p).unwrap();
+            let mut converted = parts.clone();
+            converted.st = &st;
+            let ordinary = super::lower_program(&converted, false, super::Flow::Console, None).unwrap();
+            let retry = super::lower_program(&converted, false, super::Flow::SplitLdsRetry, None).unwrap();
+            assert!(ordinary.synchronized && retry.synchronized);
+            assert_eq!(ordinary.barriers, retry.barriers);
+            assert!(ordinary.uav_fences > 1);
+            assert_eq!(retry.uav_fences, 1, "the explicit title barrier still fences UAVs");
+        }).unwrap();
     }
 
     #[test]
