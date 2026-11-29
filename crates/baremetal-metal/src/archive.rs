@@ -1,18 +1,19 @@
 //! Compiled pipeline states kept across runs in `MTLBinaryArchive`s, one file a run in the library
 //! cache's folder (`disk::use_dir`). A run loads every archive file of its GPU, newest first, up
 //! to [`MAX_ARCHIVE_BYTES`] and [`MAX_ARCHIVE_FILES`], and looks a pipeline up in all of them first
-//! (failing on a miss); a miss is compiled as before and added to an archive of the run's own,
-//! which only that run writes. That archive is written every few seconds while pipelines are being
-//! added (on a thread of its own: a write takes about half a second and the frame's thread used to
-//! wait for it), and when the backend is dropped, so a run that is killed loses at most the last
-//! few seconds' pipelines. A file Metal refuses (another GPU or OS) is deleted.
+//! (failing on a miss); a miss is compiled as before and queued for an archive of the run's own,
+//! which only that run writes. The `pipeline-archive` thread adds what is queued and writes that
+//! archive every few seconds (a write takes from half a second to several seconds, and no lookup
+//! or compile waits for it), and so does the backend when it is dropped, so a run that is killed
+//! loses at most the last few seconds' pipelines. A file Metal refuses (another GPU or OS) is
+//! deleted.
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::*;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::time::{Duration, Instant, SystemTime};
@@ -31,13 +32,25 @@ const MAX_ARCHIVE_FILES: usize = 64;
 /// beside it (converted Metal libraries in `metal/` stay warm past it).
 const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// A pipeline queued for the archive: adds it, saying whether Metal took it.
+type Add = Box<dyn FnOnce(&ProtocolObject<dyn MTLBinaryArchive>) -> bool + Send>;
+type List = NSArray<ProtocolObject<dyn MTLBinaryArchive>>;
+
 pub(crate) struct Archive {
     archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
-    list: Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>,
+    /// The run's own archive first, then the files loaded.
+    list: Retained<List>,
+    /// The files loaded alone: what a lookup searches while the run's own archive is added to.
+    loaded: Retained<List>,
     path: std::path::PathBuf,
-    added: AtomicU32,
-    /// Held for writing to add a pipeline, for reading to look one up or to write the file.
-    /// Guess: Apple does not say an archive may be added to while another thread uses it.
+    /// Pipelines to add before the next write, added by the writer alone: a compile never waits
+    /// for a write (an add waited 4.5 s behind one, and the lookups behind the add with it).
+    pending: Mutex<Vec<(&'static str, Add)>>,
+    /// Held for writing while the writer adds, for reading by a lookup that searches the run's own
+    /// archive; a lookup that finds it taken searches `loaded` instead, so none waits for an add
+    /// (a cold one can take as long as a compile, b538852f about 51 s). Guess: Apple does not say
+    /// an archive may be added to while another thread uses it. The write does not take it: only
+    /// the writer adds, and lookups went on during writes before too.
     changing: RwLock<()>,
 }
 
@@ -105,32 +118,40 @@ impl Archive {
         static OPENED: AtomicU32 = AtomicU32::new(0);
         let n = OPENED.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("{prefix}-{secs}-{}-{n}.metalarchive", std::process::id()));
-        loaded.insert(0, archive.clone());
-        let list = NSArray::from_retained_slice(&loaded);
-        let archive = Arc::new(Archive { archive, list, path, added: AtomicU32::new(0), changing: RwLock::new(()) });
+        let list = NSArray::from_retained_slice(&[std::slice::from_ref(&archive), &loaded].concat());
+        let loaded = NSArray::from_retained_slice(&loaded);
+        let archive = Arc::new(Archive { archive, list, loaded, path, pending: Mutex::default(), changing: RwLock::new(()) });
         let weak = Arc::downgrade(&archive);
         let _ = std::thread::Builder::new().name("pipeline-archive".into()).spawn(move || {
             loop {
                 std::thread::sleep(SAVE_EVERY);
                 let Some(a) = weak.upgrade() else { return };
-                a.save();
+                a.save_within(SAVE_EVERY);
             }
         });
         Some(archive)
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
-        self.changing.read().unwrap_or_else(|e| e.into_inner())
+    /// What `make` makes once `archives` has named the archives to search: the run's own one too,
+    /// unless the writer is adding to it just then.
+    fn lookup<P>(&self, archives: impl FnOnce(&List), make: impl FnOnce() -> Option<P>) -> Option<P> {
+        let reading = match self.changing.try_read() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        archives(if reading.is_some() { &self.list } else { &self.loaded });
+        make()
     }
 
-    /// Counts a pipeline `add` put in the archive.
-    fn add(&self, what: &str, add: impl FnOnce() -> bool) {
-        let started = Instant::now();
-        let _changing = self.changing.write().unwrap_or_else(|e| e.into_inner());
-        if add() {
-            self.added.fetch_add(1, Ordering::Relaxed);
-        }
-        note(started, what);
+    /// Queues the pipeline of `d` for the next write; `add` puts it in the archive.
+    fn queue<D: objc2::Message + 'static>(&self, what: &'static str, d: Retained<D>, add: fn(&ProtocolObject<dyn MTLBinaryArchive>, &D) -> bool) {
+        let d = Sendable(d);
+        let add: Add = Box::new(move |a| {
+            let d = d;
+            add(a, &d.0)
+        });
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).push((what, add));
     }
 
     /// The pipeline of `d`: from the archive, else compiled and added.
@@ -141,25 +162,20 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
         let started = Instant::now();
-        d.setBinaryArchives(Some(&self.list));
-        let reading = self.read();
-        if let Ok(p) = dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::FailOnBinaryArchiveMiss,
-            None,
+        if let Some(p) = self.lookup(
+            |l| d.setBinaryArchives(Some(l)),
+            || dev.newRenderPipelineStateWithDescriptor_options_reflection_error(d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).ok(),
         ) {
             note(started, "render pipeline from the archive");
             return Ok(p);
         }
-        drop(reading);
         // No archive to look in this time: the miss is known, and the compile would read the
         // archive without holding `changing`.
         d.setBinaryArchives(None);
-        let kept = self.keep_late("render", objc2_foundation::NSCopying::copy(d), |a, d| a.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok());
+        let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLRenderPipelineDescriptor| a.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok();
+        let kept = self.keep_late("render", objc2_foundation::NSCopying::copy(d), add);
         let p = compile_render(dev, d, crash_key, Some(kept))?;
-        self.add("render pipeline added to the archive", || {
-            self.archive.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok()
-        });
+        self.queue("render pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
         Ok(p)
     }
 
@@ -172,23 +188,18 @@ impl Archive {
             return Ok(p);
         }
         d.setBinaryArchives(None);
-        let kept = self.keep_late("mesh", objc2_foundation::NSCopying::copy(d), |a, d| a.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok());
+        let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLMeshRenderPipelineDescriptor| a.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok();
+        let kept = self.keep_late("mesh", objc2_foundation::NSCopying::copy(d), add);
         let p = compile_mesh(dev, d, crash_key, Some(kept))?;
-        self.add("mesh pipeline added to the archive", || {
-            self.archive.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok()
-        });
+        self.queue("mesh pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
         Ok(p)
     }
 
     fn archived_mesh(&self, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor) -> Option<RenderPso> {
-        d.setBinaryArchives(Some(&self.list));
-        let _reading = self.read();
-        dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::FailOnBinaryArchiveMiss,
-            None,
+        self.lookup(
+            |l| d.setBinaryArchives(Some(l)),
+            || dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).ok(),
         )
-        .ok()
     }
 
     /// As [`Self::render`], for a compute function.
@@ -199,23 +210,18 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
         let started = Instant::now();
-        d.setBinaryArchives(Some(&self.list));
-        let reading = self.read();
-        if let Ok(p) = dev.newComputePipelineStateWithDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::FailOnBinaryArchiveMiss,
-            None,
+        if let Some(p) = self.lookup(
+            |l| d.setBinaryArchives(Some(l)),
+            || dev.newComputePipelineStateWithDescriptor_options_reflection_error(d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).ok(),
         ) {
             note(started, "compute pipeline from the archive");
             return Ok(p);
         }
-        drop(reading);
         d.setBinaryArchives(None);
-        let kept = self.keep_late("compute", objc2_foundation::NSCopying::copy(d), |a, d| a.addComputePipelineFunctionsWithDescriptor_error(d).is_ok());
+        let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLComputePipelineDescriptor| a.addComputePipelineFunctionsWithDescriptor_error(d).is_ok();
+        let kept = self.keep_late("compute", objc2_foundation::NSCopying::copy(d), add);
         let p = compile_compute(dev, d, crash_key, Some(kept))?;
-        self.add("compute pipeline added to the archive", || {
-            self.archive.addComputePipelineFunctionsWithDescriptor_error(d).is_ok()
-        });
+        self.queue("compute pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
         Ok(p)
     }
 
@@ -232,24 +238,51 @@ impl Archive {
         let job = Sendable((Arc::downgrade(self), d));
         Box::new(move || {
             let job = job;
-            let (archive, d) = &job.0;
+            let (archive, d) = job.0;
             // A backend dropped since has written its archive; nothing to add to.
             let Some(a) = archive.upgrade() else { return };
-            a.add("late pipeline added to the archive", || add(&a.archive, d));
+            a.queue("late pipeline added to the archive", d, add);
             eprintln!("metal: a {what} pipeline that compiled past its deadline is kept in the archive for the next run");
         })
     }
 
-    /// Writes the archive back (to a temporary name, then renamed) if pipelines were added.
+    /// Adds every queued pipeline and writes the archive back.
     fn save(&self) {
-        // One writer at a time: the temporary name is the process's.
-        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        self.save_within(Duration::MAX);
+    }
+
+    /// Adds the queued pipelines for at most about `budget` (the rest stay queued, so a burst of
+    /// new pipelines does not put the write off without bound), then writes the archive back (to a
+    /// temporary name, then renamed) if Metal took any.
+    fn save_within(&self, budget: Duration) {
+        // One writer at a time: the temporary name is the process's, and only the writer adds.
+        static WRITING: Mutex<()> = Mutex::new(());
         let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-        if self.added.swap(0, Ordering::Relaxed) == 0 {
+        let mut queued = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner())).into_iter();
+        if queued.len() == 0 {
+            return;
+        }
+        let adding = Instant::now();
+        let mut added = false;
+        let changing = self.changing.write().unwrap_or_else(|e| e.into_inner());
+        for (what, add) in queued.by_ref() {
+            let started = Instant::now();
+            added |= add(&self.archive);
+            note(started, what);
+            if adding.elapsed() >= budget {
+                break;
+            }
+        }
+        drop(changing);
+        // What is left goes back ahead of what was queued meanwhile.
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let later = std::mem::take(&mut *pending);
+        pending.extend(queued.chain(later));
+        drop(pending);
+        if !added {
             return;
         }
         let started = Instant::now();
-        let _reading = self.read();
         let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
         let scratch = Scratch::lock();
         if self.archive.serializeToURL_error(&url(&tmp)).is_err() || std::fs::rename(&tmp, &self.path).is_err() {
@@ -912,6 +945,83 @@ mod tests {
         assert!(reopened.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some());
     }
 
+    /// A compile is not held up by a write: the write used to hold `changing` for reading for its
+    /// whole length (4.6 s in a run before #178), and the compile's add, taking it for writing,
+    /// waited for it, and every lookup after the add waited behind it.
+    #[test]
+    fn a_compile_does_not_wait_for_a_write() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            // What the old write held while it serialised.
+            let writing = a.changing.read().unwrap();
+            s.spawn(|| tx.send(a.compute(&dev, &compute_descriptor(&dev, "during_write"), "w").is_ok()).unwrap());
+            let made = rx.recv_timeout(Duration::from_secs(30));
+            drop(writing);
+            assert_eq!(made, Ok(true), "the compile waited for the write");
+        });
+        a.save();
+        drop(a);
+        let next = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(archived_compute(&next, &dev, "during_write"), "queued, then added at the write");
+    }
+
+    /// A lookup is not held up by an add (a cold one can take as long as a compile): it searches
+    /// the files loaded without the run's own archive meanwhile.
+    #[test]
+    fn a_lookup_does_not_wait_for_an_add() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let first = Archive::open_in(&dev, dir.path()).unwrap();
+        first.compute(&dev, &compute_descriptor(&dev, "loaded_kernel"), "l").unwrap();
+        first.save();
+        drop(first);
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            // What the writer holds while it adds.
+            let adding = a.changing.write().unwrap();
+            s.spawn(|| tx.send(a.compute(&dev, &compute_descriptor(&dev, "loaded_kernel"), "l").is_ok()).unwrap());
+            let found = rx.recv_timeout(Duration::from_secs(30));
+            drop(adding);
+            assert_eq!(found, Ok(true), "the lookup waited for the add");
+        });
+        // Found in the loaded file, not compiled: nothing to write.
+        a.save();
+        assert!(!a.path.exists());
+    }
+
+    /// A write adds queued pipelines for about its budget only; the rest stay queued, in order,
+    /// ahead of what is queued after.
+    #[test]
+    fn a_write_adds_for_its_budget_and_keeps_the_rest_queued() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let slow = |n: u8| -> (&'static str, Add) {
+            let tx = tx.clone();
+            (
+                "test add",
+                Box::new(move |_| {
+                    std::thread::sleep(Duration::from_millis(30));
+                    tx.send(n).unwrap();
+                    false
+                }),
+            )
+        };
+        a.pending.lock().unwrap().extend([slow(1), slow(2), slow(3)]);
+        a.save_within(Duration::from_millis(50));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 2]);
+        a.pending.lock().unwrap().push(slow(4));
+        a.save();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [3, 4]);
+        // Nothing Metal took, nothing written.
+        assert!(!a.path.exists());
+    }
+
     #[test]
     fn compute_archive_hits_after_flush_across_reloaded_libraries() {
         let Some(m) = crate::metal::Metal::new().ok() else { return };
@@ -930,7 +1040,7 @@ mod tests {
         a1.compute(&m.dev, &d1, "affine").unwrap();
         // What the `pipeline-archive` thread does every `SAVE_EVERY`, with no drop (`Title` is in a static).
         a1.save();
-        assert_eq!(a1.added.load(Ordering::Relaxed), 0);
+        assert!(a1.pending.lock().unwrap().is_empty());
         assert!(a1.path.exists());
 
         // Reload the converted metallib from a fresh temporary URL (as a second run does)
