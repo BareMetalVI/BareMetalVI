@@ -3551,3 +3551,39 @@ fn the_irradiance_cache_trace_copies_a_view_after_the_dispatch_that_writes_it() 
     assert!(!view_words(&raw, 0, &unreached).1, "row 0 keeps the fill");
     drop(records);
 }
+
+/// A compute program's 64-bit image atomic (`image_atomic_umax` of two dwords, as the alpha
+/// prepasses' `InterlockedMax` on R32G32_UINT views): on a GPU without such atomics (Apple7) the
+/// host translates it under lock words and the pipeline is made, where Metal used to refuse it
+/// at creation ("Unsupported i64 atomic operation", #117). The lock words the host binds start
+/// free. On a GPU with the atomics the program keeps them and needs no lock words.
+#[test]
+fn a_64_bit_image_atomic_makes_a_pipeline_on_this_gpu() {
+    const CS_UMAX_64: &[u32] = &[
+        0xBE8A_0304, // s_mov_b32 s10, s4
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xF40C_0405, 0xFA00_0000, // s_load_dwordx8 s[16:23], s[10:11], 0x0
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0285, // v_mov_b32 v2, 5 (low dword)
+        0x7E06_0281, // v_mov_b32 v3, 1 (high dword)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF05C_1308, 0x0004_0200, // image_atomic_umax v[2:3], v[0:1], s[16:23] dmask:0x3 dim:2D
+        0xBF81_0000, // s_endpgm
+    ];
+    let cs = shaders::translate(&view_address_container(CS_UMAX_64)).unwrap();
+    let locks = shaders::options().atomic_locks;
+    assert_eq!(cs.view_marks, locks, "lock words only under locks: {cs:?}");
+    let Some(mut t) = title() else { return };
+    let Pipe::Compute(_pso) = t.compute_pipe(&cs, "64-bit image atomic") else {
+        panic!("refused: {:?}", t.shaders.refused)
+    };
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    if locks {
+        let words = t.host.lock_words().unwrap();
+        let bytes = baremetal_shader::emit::VIEW_WRITES_BYTES as usize;
+        // SAFETY: the host's own mapped buffer of at least `bytes` bytes, not in use by the GPU.
+        let all = unsafe { std::slice::from_raw_parts(words.ptr(), bytes) };
+        assert!(all.iter().all(|&b| b == 0), "the lock words start free");
+    }
+}

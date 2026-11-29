@@ -428,6 +428,9 @@ pub struct Binding {
     /// The shader reads views' title addresses or texture sizes from their descriptors: the
     /// heap's view addresses (`t1` of the memory space) follow the page table, if any.
     pub view_addresses: bool,
+    /// The shader's 64-bit image atomics take lock words (`emit`, "Atomic locks"): a zeroed
+    /// buffer of `VIEW_WRITES_BYTES` (`u1` of the memory space) follows the view addresses.
+    pub atomic_locks: bool,
     /// The pixel stage's own arguments, when the pipeline has a pixel shader that reads any
     /// (a stage has an argument block of its own; this one is the vertex stage's).
     pub ps: Option<Rc<Binding>>,
@@ -516,6 +519,8 @@ impl Binding {
                 .collect(),
             memory: shader.memory,
             view_addresses: shader.view_addresses,
+            // The host translates without write marks: `view_marks` is the lock words.
+            atomic_locks: shader.view_marks,
             ps: None,
             root_views: shader.user_data.iter().any(|u| {
                 u.root == baremetal_shader::RootType::Descriptor
@@ -577,6 +582,12 @@ impl Binding {
         if self.view_addresses {
             params.push(RootParam::Srv {
                 register: 1,
+                space: MEMORY_SPACE,
+            });
+        }
+        if self.atomic_locks {
+            params.push(RootParam::Uav {
+                register: baremetal_shader::emit::VIEW_WRITES,
                 space: MEMORY_SPACE,
             });
         }

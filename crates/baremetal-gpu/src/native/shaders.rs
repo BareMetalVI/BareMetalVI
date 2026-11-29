@@ -51,6 +51,7 @@ pub fn options() -> Options {
         // that the other forms refuse (#376, #2); BAREMETAL_PAIRED_WAVES=0 turns it off. Part of
         // the options, so of the shader cache key.
         paired_waves: paired_waves(std::env::var("BAREMETAL_PAIRED_WAVES").ok().as_deref()),
+        atomic_locks: atomic_locks(),
         ..Options::default()
     }
 }
@@ -58,6 +59,33 @@ pub fn options() -> Options {
 /// Whether the paired retry is on for `BAREMETAL_PAIRED_WAVES` set to `value`: unless it is `0`.
 pub fn paired_waves(value: Option<&str>) -> bool {
     value.is_none_or(|v| v.trim() != "0")
+}
+
+/// Whether 64-bit image atomics run under lock words (`emit`, "Atomic locks"): on a GPU without
+/// them (Apple7, #117). `BAREMETAL_ATOMIC_LOCKS=0` or `1` overrides. Part of the options, so of
+/// the shader cache key.
+fn atomic_locks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| locks_wanted(std::env::var("BAREMETAL_ATOMIC_LOCKS").ok().as_deref(), gpu_image_atomics_64()))
+}
+
+/// [`atomic_locks`] for a switch value and whether the GPU has the atomics.
+pub(super) fn locks_wanted(switch: Option<&str>, gpu_has_them: bool) -> bool {
+    match switch.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !gpu_has_them,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn gpu_image_atomics_64() -> bool {
+    baremetal_metal::metal::image_atomics_64()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn gpu_image_atomics_64() -> bool {
+    true
 }
 
 /// A console shader container as DXIL for the native host.
@@ -218,7 +246,9 @@ pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
     if shader.memory && !memory {
         return Some("reads title memory through the page table in a graphics pipeline");
     }
-    if shader.view_marks {
+    // The host translates without write marks, so a shader's `view_marks` is its atomics' lock
+    // words, which it binds (`Binding::atomic_locks`) when the locks are on.
+    if shader.view_marks && !options().atomic_locks {
         return Some("needs write marks");
     }
     None
@@ -584,7 +614,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let vs_layout = vs_binding.layout();
         let ps_layout = ps_full.as_ref().and_then(Binding::layout);
         let ps_binding = ps_full
-            .filter(|b| b.memory || b.view_addresses || b.dwords > 0 || !b.views.is_empty());
+            .filter(|b| b.memory || b.view_addresses || b.atomic_locks || b.dwords > 0 || !b.views.is_empty());
         let more_dxil: Vec<Vec<u8>> = more.iter().map(|pass| pass.dxil.clone()).collect();
         let desc = RenderPipelineDesc {
             vs: if mesh { &[] } else { &vs.dxil },
