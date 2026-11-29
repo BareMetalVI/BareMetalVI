@@ -17,7 +17,7 @@ env:
 
 jobs:
   macos-scripts:
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS, ARM64]
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
@@ -44,17 +44,20 @@ jobs:
         run: /bin/bash tools/corpus/compare.sh --self-test
 
   check:
-    runs-on: windows-latest
+    runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Clippy, diagnostics build
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      # Includes xtask's repository_passes_policy, the asset-policy check.
-      - name: Tests
-        run: cargo test --workspace --locked
+      - run: rustup target add x86_64-apple-darwin x86_64-pc-windows-gnullvm
+      - name: Build settings
+        run: |
+          # Outside the checkout, which is wiped each run, so builds stay cached.
+          echo "CARGO_TARGET_DIR=$HOME/ci-target" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=6" >> "$GITHUB_ENV"
+          # The pinned toolchain's bin first, or a Homebrew rustc breaks the build.
+          echo "$(rustup run 1.98.1 rustc --print sysroot)/bin" >> "$GITHUB_PATH"
+      # Test suites, asset policy and Clippy for the Windows target.
+      - name: Verify
+        run: tools/macos/verify.sh full
