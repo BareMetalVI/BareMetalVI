@@ -623,14 +623,89 @@ fn image_refs(value: usize, (base, len): (usize, usize)) -> Vec<usize> {
     found
 }
 
+/// Pool descriptors in the image, or pointed at by an image qword, whose generation word for one
+/// of `handles` agrees with it (as [`lookups`] pairs them): the descriptors' addresses.
+fn image_descriptors(handles: &[u32], (base, len): (usize, usize)) -> Vec<usize> {
+    let heap = |q: u64| (0x1_0000..0x8000_0000_0000).contains(&q) && q & 7 == 0 && !(base as u64..(base + len) as u64).contains(&q);
+    let read32 = |at: usize| read_checked(at & !7).map(|q| (q >> (8 * (at & 7))) as u32);
+    let agrees = |d: &PoolDesc| {
+        handles.iter().map(|&k| Handle::of(k)).any(|h| {
+            read32(d.generations + 4 * h.slot as usize).is_some_and(|w| w >> 17 == h.generation)
+                && h.slot as usize * d.stride < 1 << 34
+        })
+    };
+    let mut found = Vec::new();
+    let mut chunk = vec![0u64; 0x2_0000];
+    let mut at = base;
+    let mut seen = std::collections::HashSet::new();
+    while at < base + len && found.len() < 16 {
+        let n = ((base + len - at) / 8).min(chunk.len());
+        if n < 6 || !read_into(at, &mut chunk[..n]) {
+            at += n.max(1) * 8;
+            continue;
+        }
+        for i in 0..n - 5 {
+            let w = &chunk[i..i + 6];
+            // A descriptor in the image itself.
+            if heap(w[0]) && (8..=1 << 20).contains(&w[1]) && heap(w[5]) && w[5] & 3 == 0 {
+                let d = PoolDesc { at: at + 8 * i, base: w[0] as usize, stride: w[1] as usize, generations: w[5] as usize };
+                if agrees(&d) && seen.insert(d.at) {
+                    found.push(d.at);
+                }
+            }
+            // A pointer to one.
+            if heap(w[0]) {
+                let mut desc = [0u64; 6];
+                if read_into(w[0] as usize, &mut desc)
+                    && heap(desc[0])
+                    && (8..=1 << 20).contains(&desc[1])
+                    && heap(desc[5])
+                {
+                    let d = PoolDesc { at: w[0] as usize, base: desc[0] as usize, stride: desc[1] as usize, generations: desc[5] as usize };
+                    if agrees(&d) && seen.insert(d.at) {
+                        found.push(d.at);
+                    }
+                }
+            }
+        }
+        at += (n - 5) * 8;
+    }
+    found
+}
+
 /// The pool probe's lines for a spinner (`BAREMETAL_TRACE_SPIN`): numbers and addresses only.
 fn pool_probe(s: &Snapshot, image: Option<(usize, usize)>) -> (Vec<String>, Vec<usize>) {
     let Some(ctx) = s.ctx else { return (vec!["pool probe: no registers".into()], Vec::new()) };
     let mut values: Vec<usize> = ctx.gpr.iter().map(|&v| v as usize).collect();
     values.extend(s.stack.iter().take(256).map(|&v| v as usize));
-    let hits = lookups(&values, &|at| read_checked(at));
+    let mut hits = lookups(&values, &|at| read_checked(at));
+    let mut head = vec![format!(
+        "pool probe: rcx {:#x} (as a handle: {:?}); registers {:x?}",
+        ctx.gpr[1] as u32,
+        Handle::of(ctx.gpr[1] as u32),
+        ctx.gpr
+    )];
+    if hits.is_empty()
+        && let Some(image) = image
+    {
+        // The descriptor is not in a register: look for it in the image, for the handles the
+        // registers hold.
+        let handles: Vec<u32> = ctx.gpr.iter().map(|&v| v as u32).filter(|&k| {
+            let h = Handle::of(k);
+            (1..=0x3ff).contains(&h.generation) && h.slot != 0
+        }).collect();
+        let descs = image_descriptors(&handles, image);
+        head.push(format!(
+            "pool probe: {} descriptor(s) in or named by the image agree: {:x?}",
+            descs.len(),
+            descs.iter().map(|&d| if (image.0..image.0 + image.1).contains(&d) { d - image.0 } else { d }).collect::<Vec<_>>()
+        ));
+        values.extend(descs);
+        hits = lookups(&values, &|at| read_checked(at));
+    }
     if hits.is_empty() {
-        return (vec!["pool probe: no handle and pool descriptor among the registers and stack agree".into()], Vec::new());
+        head.push("pool probe: no handle and pool descriptor agree".into());
+        return (head, Vec::new());
     }
     let words = hits.iter().map(|(_, h, d, _)| d.generations + 4 * h.slot as usize).collect();
     let lines = hits.iter()
@@ -655,8 +730,9 @@ fn pool_probe(s: &Snapshot, image: Option<(usize, usize)>) -> (Vec<String>, Vec<
                 refs(d.generations),
             )
         })
-        .collect();
-    (lines, words)
+        .collect::<Vec<String>>();
+    head.extend(lines);
+    (head, words)
 }
 
 /// The kept writes of a generation word (`BAREMETAL_WATCH_POOL`), as lines.
@@ -895,6 +971,29 @@ mod tests {
         assert_eq!(lookups(&[0x10000, live], &read)[0].3, 1 << 17 | 0x1ffff);
         // No descriptor among the values: nothing.
         assert!(lookups(&[freed], &read).is_empty());
+    }
+
+    #[test]
+    fn the_image_search_finds_a_descriptor_in_the_image_and_one_it_points_at() {
+        // Generation words: slot 3 holds generation 2 (freed, a link).
+        let mut gens = vec![0u32; 16];
+        gens[3] = 2 << 17 | 5;
+        let slots = vec![0u64; 64];
+        // A descriptor on the "heap", and a made-up image holding an embedded one and a pointer.
+        let heap_desc: Vec<u64> = vec![slots.as_ptr() as u64, 0x40, 0, 0, 0, gens.as_ptr() as u64];
+        let mut image = vec![0u64; 64];
+        image[8] = slots.as_ptr() as u64;
+        image[9] = 0x40;
+        image[13] = gens.as_ptr() as u64;
+        image[30] = heap_desc.as_ptr() as u64;
+        let range = (image.as_ptr() as usize, image.len() * 8);
+        let handle = (2 << 22) | (4 << 17) | 3;
+        let found = image_descriptors(&[handle], range);
+        assert!(found.contains(&(range.0 + 8 * 8)), "{found:x?}");
+        assert!(found.contains(&(heap_desc.as_ptr() as usize)), "{found:x?}");
+        assert_eq!(found.len(), 2);
+        // A handle of another generation: nothing agrees.
+        assert!(image_descriptors(&[(1 << 22) | (4 << 17) | 3], range).is_empty());
     }
 
     #[inline(never)]
