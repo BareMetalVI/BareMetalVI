@@ -1195,7 +1195,8 @@ pub struct Tracked<B: ResourceBackend> {
     /// texture, so all-zero fine mips of streamed textures skip detile and `upload_texture`.
     uploaded_mips: u32,
     /// Submission serial (`Title::sync_serial`) through which its memory is probed at submission
-    /// rather than left to the scanner (0: cold), and the hash of its samples when it was last
+    /// rather than left to the scanner (0: cold; `u64::MAX`: until its first write,
+    /// [`awaits_first_write`]), and the hash of its samples when it was last
     /// read whole (a probe that reads others reports a write).
     hot_until: u64,
     probe: Option<crate::native::content_hash::Hash>,
@@ -1254,6 +1255,20 @@ impl<B: ResourceBackend> Tracked<B> {
     fn kept_from_memory(&self) -> bool {
         self.barrier_owned || (self.gpu_written && (self.uploads > 0 || self.info.render_target()))
     }
+}
+
+/// Whether a texture (not a render target) whose first upload was not blank is probed until its
+/// first write, as a blank one is. A movie's planes can be made over old bytes (memory the title
+/// uses again), long before the movie decodes into them; left to the scanner, the host shows those
+/// bytes until its round gets there (seconds, with `BAREMETAL_TEXTURE_SCAN_MBPS`).
+///
+/// Guess: one mip of one or two bytes a texel (so no blocks) that shaders do not write tells
+/// planes, and glyph caches, from what a world streams, which is too much to probe. shortcut: one
+/// that is never written is probed for as long as it lives (docs/native-host-2.md, "Movie planes
+/// made over old bytes", has the runs and what it cost).
+fn awaits_first_write(info: &TextureInfo) -> bool {
+    let desc = &info.layout.desc;
+    desc.mips == 1 && desc.element_bytes <= 2 && info.flags & UNORDERED_ACCESS == 0
 }
 
 /// The other format of an sRGB pair.
@@ -3154,6 +3169,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         hot_keys.push(key);
                     }
                     t.hot_until = sync_serial.wrapping_add(u64::from(HOT));
+                } else if !r.blank && awaits_first_write(&t.info) {
+                    // Its first upload: hot until it is written, which starts the window above.
+                    if t.hot_until == 0 {
+                        hot_keys.push(key);
+                    }
+                    t.hot_until = u64::MAX;
                 }
                 t.blank = r.blank;
             }
