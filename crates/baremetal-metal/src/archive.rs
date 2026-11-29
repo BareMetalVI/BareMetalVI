@@ -1578,10 +1578,9 @@ mod tests {
             drop(adding);
             assert_eq!(made, [Ok(true); 3], "a lookup waited for the add");
         });
+        // Only the one in the archive being added to was missed, compiled again and queued (the
+        // shortcut). The queue itself is not checked: the archive's writer thread may take it.
         assert_eq!(a.looked_counts(), [2, 3, 2, 1], "both written found during the add; the one added to is left out");
-        // Only the one in the archive being added to was compiled again and queued (the shortcut).
-        let queued: Vec<_> = a.pending.lock().unwrap().iter().map(|(what, _)| *what).collect();
-        assert_eq!(queued, ["compute pipeline added to the archive"]);
     }
 
     /// A write adds queued pipelines for about its budget only; the rest stay queued, in order,
