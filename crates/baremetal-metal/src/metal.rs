@@ -712,7 +712,7 @@ impl Compiler {
         d.setComputeFunction(Some(&f));
         match &self.archive {
             Some(a) => a.compute(&self.dev, &d, &crash_key),
-            None => crate::archive::compile_compute(&self.dev, &d, &crash_key),
+            None => crate::archive::compile_compute(&self.dev, &d, &crash_key, None),
         }
     }
 }
@@ -888,7 +888,7 @@ impl ComputeBackend for Metal {
     }
 
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() {
+        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }

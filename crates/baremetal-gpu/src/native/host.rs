@@ -19,6 +19,16 @@ use baremetal_backend::backend::{
     Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
 };
 use baremetal_backend::resources::*;
+
+/// What a table entry names, for `BAREMETAL_TRACE_IC` ([`NativeHost::entry_view`]).
+#[derive(Clone, Debug)]
+pub enum EntryView {
+    /// A buffer view: its first element's title address, its bytes, the bytes of an element and
+    /// its typed format (none for raw and structured views).
+    Buffer { addr: u64, size: u32, element: u32, format: Option<Format> },
+    /// A texture view of this resource.
+    Image(usize),
+}
 use super::twin::{self, Twin};
 #[cfg(target_os = "macos")]
 use baremetal_metal::frame_time::{self, Metric, Timer};
@@ -1382,7 +1392,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
     // changed since the last look if the looks get slow.
     fn follow_title_pages(&self) {
         let generation = self.memory.generation();
-        if self.followed.replace(generation) == generation {
+        let since = self.followed.replace(generation);
+        if since == generation {
+            return;
+        }
+        // BAREMETAL_FOLLOW_CHANGED (on by default; `=0` walks every view as before): only the
+        // views over ranges whose mappings changed since the last look are walked (the pool
+        // table's change log, `PoolTable::changed_since`); every view when the log does not reach
+        // back that far. Measured before: this look ran about 5 times a world frame over ~800,000
+        // views, the bulk of ~65 ms a frame of submission bookkeeping under the lock.
+        static FOLLOW_CHANGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let only_changed = *FOLLOW_CHANGED.get_or_init(|| std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"));
+        let changed = if only_changed { self.memory.changed_since(since) } else { None };
+        let touches = |range: (u64, u64)| match &changed {
+            None => true,
+            Some(c) => {
+                let (a, b) = (range.0 as usize, range.1 as usize);
+                // The first change ending after `a`; it touches when it starts before `b`.
+                let i = c.partition_point(|&(_, end)| end <= a);
+                c.get(i).is_some_and(|&(start, _)| start < b)
+            }
+        };
+        if changed.as_ref().is_some_and(|c| c.is_empty()) {
             return;
         }
         let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
@@ -1406,6 +1437,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .iter()
                 .filter_map(|(index, &(addr, len, was))| {
                     let now = match Self::alias_range(addr, len) {
+                        Some(range) if !touches(range) => return None,
                         Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
                         None => None,
                     };
@@ -1709,7 +1741,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             depth_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             used: Default::default(),
             typed_pending: Default::default(),
-            typed_offsets: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
         });
         self.heaps.borrow_mut().push(heap.clone());
@@ -1769,6 +1800,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The heap `handle` (a descriptor's address, a root table's) lies in, and the entry's index.
+    /// The record the entry at `handle` was last mirrored from, if it was.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn mirrored_record(&self, handle: u64) -> Option<[u8; 12]> {
+        let (heap, index) = self.heap_at(handle)?;
+        heap.mirrored.borrow().get(&index).map(|stamp| stamp.record)
+    }
+
     pub fn heap_at(&self, handle: u64) -> Option<(Rc<NativeHeap<B>>, usize)> {
         self.heaps.borrow().iter().find_map(|h| {
             let index = (handle.checked_sub(h.start)? / Self::step(h.kind)) as usize;
@@ -1904,10 +1942,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.pending_mirror.borrow_mut().remove(&index);
                 }
                 heap.typed_pending.borrow_mut().set(index, false, false);
-                {
-                    let mut offsets = heap.typed_offsets.borrow_mut();
-                    if !offsets.is_empty() { offsets.remove(&index); }
-                }
                 self.backend.clear_entry(&heap.heap, index);
                 self.cleared.set(self.cleared.get() + 1);
             }
@@ -2112,10 +2146,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             let mut unmapped = heap.unmapped.borrow_mut();
             if !unmapped.is_empty() { unmapped.remove(&index); }
-        }
-        {
-            let mut offsets = heap.typed_offsets.borrow_mut();
-            if !offsets.is_empty() { offsets.remove(&index); }
         }
         heap.twin_uavs.borrow_mut().remove(&index);
         heap.twin_srvs.borrow_mut().remove(&index);
@@ -2654,6 +2684,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::TableClean, 1);
                     frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
                 }
+                super::descriptor_trace::record(h.start, slot, (*at, end), 0, 0);
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -2777,7 +2808,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if complete && whole && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             }) { self.clean_tables.mark(table, dependencies); }
-            super::descriptor_trace::record(h.start, checked, changed);
+            super::descriptor_trace::record(h.start, slot, (*at, end), checked, changed);
         }
     }
 
@@ -2811,14 +2842,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             else {
                 return;
             };
-            let base_stride = super::descriptors::stride_word(&view, &resources);
             drop(resources);
             let resolved = self
                 .resolve(addr, u64::from(size))
                 .ok()
                 .or_else(|| self.title_alias(addr, u64::from(size)).map(|(b, p, _)| (b, p)));
             if let Some((buf, ptr)) = resolved {
-                let elem_offset = self.backend.write_typed_buffer_offset(
+                let typed = self.backend.write_typed_buffer(
                     &h.heap,
                     index,
                     &buf,
@@ -2827,10 +2857,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     format,
                     writable,
                 );
-                self.set_typed_offset(h, index, base_stride, elem_offset);
-                self.typed_views
-                    .set(self.typed_views.get() + u64::from(elem_offset.is_some()));
-                self.cache_typed(h, index, record, elem_offset);
+                self.typed_views.set(self.typed_views.get() + u64::from(typed));
+                self.cache_typed(h, index, record, typed);
             }
         };
         let mut indices = Vec::new();
@@ -2963,36 +2991,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         view.map_or(0, |v| super::descriptors::stride_word(v, &self.resources.borrow()))
     }
 
-    /// Updates the sub-alignment element offset of materialized `texture_buffer` entry `index` in
-    /// `heap.typed_offsets` and, if already built, in `heap.strides`.
-    pub(super) fn set_typed_offset(
-        &self,
-        heap: &NativeHeap<B>,
-        index: usize,
-        base_stride: u32,
-        elem_offset: Option<u32>,
-    ) {
-        use baremetal_shader::emit::{
-            HEAP_VIEWS, VIEW_ELEMENT_OFFSET_MASK, VIEW_ELEMENT_OFFSET_SHIFT,
-        };
-        let off = elem_offset.unwrap_or(0) & VIEW_ELEMENT_OFFSET_MASK;
-        if off != 0 {
-            heap.typed_offsets.borrow_mut().insert(index, off);
-        } else {
-            let mut offsets = heap.typed_offsets.borrow_mut();
-            if !offsets.is_empty() {
-                offsets.remove(&index);
-            }
-        }
-        if index < HEAP_VIEWS as usize
-            && let Some(pages) = &*heap.strides.borrow()
-        {
-            let clear = !(VIEW_ELEMENT_OFFSET_MASK << VIEW_ELEMENT_OFFSET_SHIFT);
-            let word = (base_stride & clear) | (off << VIEW_ELEMENT_OFFSET_SHIFT);
-            pages.write_at(index, &[word]);
-        }
-    }
-
     /// Writes entry `index`'s dwords of the view-stride table: its stride, and past the first
     /// `HEAP_VIEWS` its minimum LOD clamp ([`super::descriptors::min_lod_word`]).
     fn write_strides(&self, pages: &Pages<B>, index: usize, view: Option<&crate::descriptor::View>) {
@@ -3027,23 +3025,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // A stride, then a LOD clamp, for every index a shader can compute.
         let pages = Rc::new(Pages::new(&self.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8)?);
         let step = Self::step(heap.kind);
-        let offsets = heap.typed_offsets.borrow();
         for index in 0..heap.count {
             let view = crate::descriptor::view(heap.start + index as u64 * step);
             if view.is_some() {
-                let mut stride = self.stride_word(view.as_ref());
-                if let Some(&off) = offsets.get(&index) {
-                    use baremetal_shader::emit::{VIEW_ELEMENT_OFFSET_MASK, VIEW_ELEMENT_OFFSET_SHIFT};
-                    let clear = !(VIEW_ELEMENT_OFFSET_MASK << VIEW_ELEMENT_OFFSET_SHIFT);
-                    stride = (stride & clear) | (off << VIEW_ELEMENT_OFFSET_SHIFT);
-                }
-                let lod = view.as_ref().map_or(0, |v| {
-                    super::descriptors::min_lod_word(v, &self.resources.borrow())
-                });
-                Self::write_stride_words(&pages, index, stride, lod);
+                self.write_strides(&pages, index, view.as_ref());
             }
         }
-        drop(offsets);
         *heap.strides.borrow_mut() = Some(pages.clone());
         Ok(pages)
     }
@@ -3252,7 +3239,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             depth_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             used: Default::default(),
             typed_pending: Default::default(),
-            typed_offsets: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
         });
         self.contract.borrow_mut().heap = Some(heap.clone());
@@ -3601,6 +3587,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let changed = changed_entries(note, reads.iter().chain(&writes));
         if !changed.is_empty() {
             eprintln!("PASSSUB exec={exec} li={li} ci={ci} changed={changed:?}");
+        }
+    }
+
+    /// `BAREMETAL_TRACE_IC` ([`super::ic_trace`]): what entry `entry` of the resource table at root
+    /// parameter `slot` names: a buffer view's title range, element size and typed format, or a
+    /// texture view's resource.
+    #[cfg(target_os = "macos")]
+    pub(super) fn entry_view(&self, root: &[Option<Root<B>>], slot: usize, entry: u64) -> Option<EntryView> {
+        let Some(Some(Root::Table(h, at))) = root.get(slot) else { return None };
+        if h.kind != HeapKind::Resource || *at as u64 + entry >= h.count as u64 {
+            return None;
+        }
+        let view = crate::descriptor::view(h.start + (*at as u64 + entry) * Self::step(HeapKind::Resource))?;
+        let resources = self.resources.borrow();
+        match decode(&view, &resources)? {
+            Decoded::Buffer { addr, size } => {
+                let format = typed_buffer(&view, &resources).map(|(f, ..)| f);
+                let element = match format {
+                    Some(f) => f.block().1 as u32,
+                    None => super::descriptors::stride_word(&view, &resources) & baremetal_shader::emit::VIEW_STRIDE_BITS,
+                };
+                Some(EntryView::Buffer { addr, size, element: element.max(1), format })
+            }
+            Decoded::Image { resource, .. } => Some(EntryView::Image(resource)),
+            Decoded::Sampler { .. } => None,
         }
     }
 
@@ -4149,8 +4160,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // A dropped command still ends the pass it would have ended: the commands either side of it
         // that it kept apart stay in two passes (`cut`), so the backend still orders their
         // accesses to pool buffers. `BAREMETAL_TRACE_TARGETS=1` warns at the first drop of each kind.
+        // `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` (diagnostics, with `BAREMETAL_PASS_TIMING=1`): a
+        // compute pass ends where the program changes, so the timing ranks programs, not passes.
+        let by_program = env_set!("BAREMETAL_PASS_TIMING_BY_PROGRAM");
         let same = |a: &Cmd<B>, b: &Cmd<B>| match (a, b) {
-            (Cmd::Dispatch { .. }, Cmd::Dispatch { .. }) => true,
+            (Cmd::Dispatch { pso: x, .. }, Cmd::Dispatch { pso: y, .. }) => !by_program || Rc::ptr_eq(x, y),
             (
                 Cmd::Copy { .. }
                 | Cmd::Fill { .. }

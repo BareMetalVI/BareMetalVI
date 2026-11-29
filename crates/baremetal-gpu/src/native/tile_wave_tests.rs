@@ -649,8 +649,9 @@ fn wave32_group_info_bits_20_to_24_keep_two_waves_apart_in_lds() {
         0xD8D8_0000, 0x0A00_0008, // ds_read_b32 v10, v8
         0xD8D8_0000, 0x0B00_0009, // ds_read_b32 v11, v9
         0x7E18_0209, // v_mov_b32_e32 v12, s9
-        0xD76F_000C, 0x0419_110A, // v_lshl_or_b32 v12, s10, 8, v12 (s10 << 8 | s9)
-        0xD76F_000D, 0x0431_210B, // v_lshl_or_b32 v13, s11, 16, v12 (s11 << 16 | s10 << 8 | s9)
+        0xD76F_000C, 0x0431_100A, // v_lshl_or_b32 v12, s10, 8, v12 (s10 << 8 | s9)
+        0xD76F_000C, 0x0431_200B, // v_lshl_or_b32 v12, s11, 16, v12 (s11 << 16 | s10 << 8 | s9)
+        0x7E1A_0280, // v_mov_b32_e32 v13, 0
         0xBE98_0305, // s_mov_b32 s24, s5
         0xBE99_0380, // s_mov_b32 s25, 0
         0xF408_050C, 0xFA00_0000, // s_load_dwordx4 s[20:23], s[24:25], 0x0

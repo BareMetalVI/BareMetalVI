@@ -33,13 +33,18 @@ pub mod addr;
 pub mod console_state;
 pub(crate) mod content_hash;
 pub mod cpu_kind;
+pub mod cpu_watch;
 pub(crate) mod descriptor_trace;
 pub mod descriptors;
 pub mod freed;
 mod entries;
 #[cfg(target_os = "macos")]
 pub(crate) mod glue;
+#[cfg(target_os = "macos")]
+pub(crate) mod rec_trace;
 pub mod host;
+#[cfg(target_os = "macos")]
+pub(crate) mod ic_trace;
 pub mod list;
 pub mod memory;
 pub use memory::set_pool_release_hook;

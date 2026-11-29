@@ -1169,6 +1169,39 @@ fn a_joined_mask_spilled_to_a_lane_is_the_waves_number_in_a_32_lane_lockstep() {
 }
 
 #[test]
+fn a_mask_of_replicated_or_packed_constants_takes_the_lanes_in_both_halves() {
+    // Every lane puts its id in LDS; then EXEC is `s_bitreplicate_b64_b32` of 0x00010001 (lanes
+    // 0, 1, 32 and 33), or `s_pack_ll_b32_b16` of 1 and 1 in each dword (lanes 0, 16, 32 and 48),
+    // and those lanes read the id of the lane 32 away, in the other host wave, and store it
+    // (the tiled lighting's reductions, issue #1).
+    let exec: &[&[u32]] = &[
+        &[0xBEFE_3BFF, 0x0001_0001], // s_bitreplicate_b64_b32 exec, 0x00010001
+        &[0x997E_8181, 0x997F_8181], // s_pack_ll_b32_b16 exec_lo, 1, 1; exec_hi, 1, 1
+    ];
+    let lanes: [&[u32]; 2] = [&[0, 1, 32, 33], &[0, 16, 32, 48]];
+    for (exec, lanes) in exec.iter().zip(lanes) {
+        let mut w = vec![V_LSHLREV_V1_2_V0, DS_WRITE_V0_AT_V1[0], DS_WRITE_V0_AT_V1[1]];
+        w.extend(*exec);
+        w.extend([
+            0x3A06_02FF,
+            0x0000_0080, // v_xor_b32 v3, 0x80, v1
+            DS_READ_V2_AT_V3[0],
+            DS_READ_V2_AT_V3[1],
+            S_WAITCNT_LGKM,
+            GLOBAL_STORE_V2_AT_V1[0],
+            GLOBAL_STORE_V2_AT_V1[1],
+            S_ENDPGM,
+        ]);
+        let got = run(&w, 1, 0);
+        if got.is_empty() {
+            return;
+        }
+        let want: Vec<u32> = (0..64).map(|i| if lanes.contains(&i) { i ^ 32 } else { CANARY }).collect();
+        assert_eq!(got, want, "{exec:x?}");
+    }
+}
+
+#[test]
 fn each_32_lane_wave_of_a_group_follows_its_own_way_in_lockstep() {
     // The same program in a group of two waves: the first as above; the second (threads 32 to
     // 63) skips the outer if whole, reads back the lane as it was first set (0) and keeps every
@@ -1180,6 +1213,42 @@ fn each_32_lane_wave_of_a_group_follows_its_own_way_in_lockstep() {
     assert_eq!(got[..2], [CANARY; 2]);
     assert_eq!(got[2..32], [3; 30]);
     assert_eq!(got[32..], [0; 32]);
+}
+
+#[test]
+fn a_32_lane_wave_that_ends_early_leaves_the_others_at_their_barrier_in_lockstep() {
+    // `SPILLED_JOIN_32` (which the fast path refuses), then with EXEC whole again the lanes
+    // below 32 write their thread id to LDS, meet at a barrier and read their neighbour's
+    // (thread id XOR 1), stored 64 dwords on. The second wave has no lane below 32 and ends
+    // before the barrier: the console's barrier does not wait for it, nor does the host's group
+    // barrier (issue #1, the tiled lighting's exit of waves with no lane on screen).
+    let mut w = SPILLED_JOIN_32[..SPILLED_JOIN_32.len() - 1].to_vec();
+    w.extend([
+        0xBEFE_03C1, // END: s_mov_b32 exec_lo, -1
+        0x7D88_00A0, // v_cmp_gt_u32 vcc_lo, 32, v0
+        0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+        skip_execz(9),
+        DS_WRITE_V0_AT_V1[0],
+        DS_WRITE_V0_AT_V1[1],
+        0xBF8A_0000, // s_barrier
+        0x3A06_0284, // v_xor_b32 v3, 4, v1
+        DS_READ_V2_AT_V3[0],
+        DS_READ_V2_AT_V3[1],
+        S_WAITCNT_LGKM,
+        0xDC70_8100,
+        0x0002_0201, // global_store_dword v1, v2, s[2:3] offset:256
+        S_ENDPGM,
+    ]);
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let cs = translate_wave(&w, 5, 1 << 15, 64, false, shaders::options());
+    let [c, d] = halves(VA_A + 0x4_0000);
+    dispatch(&mut t, &cs, &[0, 0, c, d, 0], false);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let got = f.get(DST + 256, 64);
+    let neighbours: Vec<u32> = (0..32).map(|i| i ^ 1).collect();
+    assert_eq!(got[..32], neighbours[..]);
+    assert_eq!(got[32..], [CANARY; 32]);
 }
 
 #[test]
@@ -2732,11 +2801,10 @@ fn paired_lanes_by_group_count() {
 // has all 64 lanes in the vote, wave 1 its lanes 0..35, waves 2 and 3 none, so the halves of
 // wave 1 vote differently (32 and 4) and only the whole wave's count is right.
 
-#[test]
-fn a_lane_count_of_vcc_under_an_exec_skip_branched_on_by_scc_counts_each_console_wave_whole() {
-    // Under an EXEC skip (threads below 200 enter; wave 3 only its lanes 0..7):
-    // v_cmp_gt_u32 vcc, 100, v0; s_bcnt1_i32_b64 s6, vcc; s_cbranch_scc0 end; store s6.
-    let w = [
+/// Shape (a), under an EXEC skip (threads below 200 enter; wave 3 only its lanes 0..7):
+/// `v_cmp_gt_u32 vcc, 100, v0; s_bcnt1_i32_b64 s6, vcc; s_cbranch_scc0 end`; store s6.
+fn lane_count_of_vcc_branched_on_by_scc() -> Vec<u32> {
+    vec![
         V_LSHLREV_V1_2_V0,
         0x7D88_00FF,
         200,         // v_cmp_gt_u32 vcc, 200, v0
@@ -2751,26 +2819,19 @@ fn a_lane_count_of_vcc_under_an_exec_skip_branched_on_by_scc_counts_each_console
         GLOBAL_STORE_V2_AT_V1[1],
         0x88FE_087E, // end: s_or_b64 exec, exec, s[8:9]
         S_ENDPGM,
-    ];
-    let why = refusal_of(&w, 256).expect("refused on the fast path");
-    assert!(why.contains("between host waves"), "{why}");
-    let got = run_group(&w, 0, 256, 256);
-    if got.is_empty() {
-        return;
-    }
-    assert_eq!(got[..64], [64; 64], "wave 0");
-    assert_eq!(got[64..128], [36; 64], "wave 1: both halves see 36, not 32 and 4");
-    assert_eq!(got[128..], [CANARY; 128], "waves 2 and 3 have no lane in the vote and skip");
+    ]
 }
 
-#[test]
-fn a_mask_anded_with_exec_into_vcc_under_an_exec_skip_skips_only_waves_without_a_lane() {
-    // Under an EXEC skip, as in the lighting computes: threads below 200 enter (wave 3 only its
-    // lanes 0..7), then `s_and_b64 vcc, exec, s[4:5]; s_cbranch_vccz` on the threads below 100,
-    // and each wave that has a lane there reads its own lane 35 (in wave 1 outside the mask; the
-    // read ignores EXEC).
-    let mut w = vec![V_LSHLREV_V1_2_V0, 0x7D88_00FF, 200, 0xBE88_246A]; // v_cmp_gt_u32 vcc, 200, v0; s_and_saveexec_b64 s[8:9], vcc
-    w.extend([
+/// Shape (b), under an EXEC skip, as in the lighting computes: threads below 200 enter (wave 3
+/// only its lanes 0..7), then `s_and_b64 vcc, exec, s[4:5]; s_cbranch_vccz` on the threads below
+/// 100, and each wave that has a lane there reads its own lane 35 (in wave 1 outside the mask; the
+/// read ignores EXEC).
+fn mask_anded_with_exec_branched_on_by_vccz() -> Vec<u32> {
+    vec![
+        V_LSHLREV_V1_2_V0,
+        0x7D88_00FF,
+        200,         // v_cmp_gt_u32 vcc, 200, v0
+        0xBE88_246A, // s_and_saveexec_b64 s[8:9], vcc
         skip_execz(10),
         0x7D88_00FF,
         100,         // v_cmp_gt_u32 vcc, 100, v0
@@ -2784,16 +2845,370 @@ fn a_mask_anded_with_exec_into_vcc_under_an_exec_skip_skips_only_waves_without_a
         GLOBAL_STORE_V2_AT_V1[1],
         0x88FE_087E, // end: s_or_b64 exec, exec, s[8:9]
         S_ENDPGM,
-    ]);
+    ]
+}
+
+/// What [`lane_count_of_vcc_branched_on_by_scc`] stores in a group of `threads` (128 or 256).
+fn check_lane_count(got: &[u32], threads: usize) {
+    assert_eq!(got[..64], [64; 64], "wave 0");
+    assert_eq!(got[64..128], [36; 64], "wave 1: both halves see 36, not 32 and 4");
+    assert_eq!(got[128..threads], vec![CANARY; threads - 128], "waves 2 and 3 have no lane in the vote and skip");
+}
+
+/// What [`mask_anded_with_exec_branched_on_by_vccz`] stores in a group of `threads` (128 or 256).
+fn check_mask_anded(got: &[u32], threads: usize) {
+    assert_eq!(got[..64], [35; 64], "wave 0: its lane 35");
+    assert_eq!(got[64..128], [99; 64], "wave 1: its lane 35 (thread 99)");
+    assert_eq!(got[128..threads], vec![CANARY; threads - 128], "waves 2 and 3 skip");
+}
+
+#[test]
+fn a_lane_count_of_vcc_under_an_exec_skip_branched_on_by_scc_counts_each_console_wave_whole() {
+    let w = lane_count_of_vcc_branched_on_by_scc();
     let why = refusal_of(&w, 256).expect("refused on the fast path");
     assert!(why.contains("between host waves"), "{why}");
     let got = run_group(&w, 0, 256, 256);
     if got.is_empty() {
         return;
     }
-    assert_eq!(got[..64], [35; 64], "wave 0: its lane 35");
-    assert_eq!(got[64..128], [99; 64], "wave 1: its lane 35 (thread 99)");
-    assert_eq!(got[128..], [CANARY; 128], "waves 2 and 3 skip");
+    check_lane_count(&got, 256);
+}
+
+#[test]
+fn a_mask_anded_with_exec_into_vcc_under_an_exec_skip_skips_only_waves_without_a_lane() {
+    let w = mask_anded_with_exec_branched_on_by_vccz();
+    let why = refusal_of(&w, 256).expect("refused on the fast path");
+    assert!(why.contains("between host waves"), "{why}");
+    let got = run_group(&w, 0, 256, 256);
+    if got.is_empty() {
+        return;
+    }
+    check_mask_anded(&got, 256);
+}
+
+// The same two vote shapes on the native host's default path (#2): the paired form off, so what
+// takes them after the fast path's refusal is if-conversion (`emit/lower/predicate.rs`). These
+// pin the values on Metal and that a world-scale dispatch of them does not hang the GPU.
+
+/// The native host's options as they are by default, whatever the environment: the paired form off,
+/// if-conversion, synchronized loops and communicating waves on.
+fn default_forms() -> baremetal_shader::emit::Options {
+    baremetal_shader::emit::Options {
+        paired_waves: false,
+        no_if_convert: false,
+        no_sync_loops: false,
+        no_comm_waves: false,
+        ..shaders::options()
+    }
+}
+
+/// `words` in `groups` wave64 groups of `threads` on the default path, timed; the first group's
+/// `threads` dwords read back (every group stores the same values to the same place). `None`
+/// without a Metal device or converter.
+fn run_default(words: &[u32], threads: u32, groups: u32) -> Option<(std::time::Duration, Vec<u32>)> {
+    run_default_with(words, 0, threads, groups)
+}
+
+/// [`run_default`] with `rsrc2`'s LDS field and the rest of it.
+fn run_default_with(
+    words: &[u32],
+    rsrc2: u32,
+    threads: u32,
+    groups: u32,
+) -> Option<(std::time::Duration, Vec<u32>)> {
+    let mut t = title()?;
+    let f = Fixture::new(&t);
+    let cs = try_translate_wave(words, 5, rsrc2, threads, true, default_forms())
+        .unwrap_or_else(|e| panic!("the default path refuses it: {e}"));
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "vote") else { panic!("not made: {:?}", t.shaders) };
+    let [c, d] = halves(VA_A + 0x4_0000);
+    let mut l = NativeList::default();
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_constants(0, &[0, 0, c, d, 0]);
+    l.dispatch(groups, 1, 1).unwrap();
+    let start = std::time::Instant::now();
+    super::run(&t.host, &[&l]);
+    let took = start.elapsed();
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    Some((took, f.get(DST, threads as usize)))
+}
+
+/// Shape (a) where one console wave's lanes are all in its upper host half: threads 96 and up
+/// enter (wave 0 none, wave 1 its lanes 32..63, waves 2 and 3 whole), then the lanes below 100
+/// vote (wave 1: lanes 32..35, a count of 4, of which its lower half sees none). Taken, wave 1
+/// reads lane 3 of `v3 = 1000 + v0` (in its lower half, off) and stores count + 1067. A per-half
+/// vote would skip the branch in the lower half, and the read crosses the halves inside it.
+fn lane_count_with_an_empty_lower_half() -> Vec<u32> {
+    let mut w = vec![
+        V_LSHLREV_V1_2_V0,
+        0x4A06_00FF,
+        1000,        // v_add_nc_u32 v3, 1000, v0
+        0x7D82_00FF,
+        95,          // v_cmp_lt_u32 vcc, 95, v0
+        0xBE88_246A, // s_and_saveexec_b64 s[8:9], vcc
+        skip_execz(10),
+        0x7D88_00FF,
+        100,         // v_cmp_gt_u32 vcc, 100, v0
+        0xBE86_106A, // s_bcnt1_i32_b64 s6, vcc
+        0xBF84_0006, // s_cbranch_scc0 end
+        0xD760_0007,
+        0x0001_0703, // v_readlane_b32 s7, v3, 3
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0x4A04_0407, // v_add_nc_u32 v2, s7, v2
+    ];
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.extend([0x88FE_087E, S_ENDPGM]); // end: s_or_b64 exec, exec, s[8:9]
+    w
+}
+
+/// Shape (b) with the same EXEC as [`lane_count_with_an_empty_lower_half`]: `s_and_b64 vcc, exec,
+/// s[4:5]; s_cbranch_vccz` on the lanes below 100, taken only by wave 1 (its lanes 32..35), which
+/// reads lane 3 of `v3` (1067) from its lower half.
+fn mask_anded_with_an_empty_lower_half() -> Vec<u32> {
+    let mut w = vec![
+        V_LSHLREV_V1_2_V0,
+        0x4A06_00FF,
+        1000,        // v_add_nc_u32 v3, 1000, v0
+        0x7D82_00FF,
+        95,          // v_cmp_lt_u32 vcc, 95, v0
+        0xBE88_246A, // s_and_saveexec_b64 s[8:9], vcc
+        skip_execz(10),
+        0x7D88_00FF,
+        100,         // v_cmp_gt_u32 vcc, 100, v0
+        0xBE84_046A, // s_mov_b64 s[4:5], vcc
+        0x87EA_047E, // s_and_b64 vcc, exec, s[4:5]
+        0xBF86_0005, // s_cbranch_vccz end
+        0xD760_0006,
+        0x0001_0703, // v_readlane_b32 s6, v3, 3
+        0x7E04_0206, // v_mov_b32 v2, s6
+    ];
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.extend([0x88FE_087E, S_ENDPGM]); // end: s_or_b64 exec, exec, s[8:9]
+    w
+}
+
+/// What the two shapes with an empty lower half store: only wave 1's upper half (threads 96..127).
+fn check_upper_half_only(got: &[u32], threads: usize, want: u32) {
+    assert_eq!(got[..96], [CANARY; 96], "wave 0 and wave 1's lower half have no lane");
+    assert_eq!(got[96..128], [want; 32], "wave 1's upper half: the whole wave's vote and lane 3");
+    assert_eq!(got[128..threads], vec![CANARY; threads - 128], "waves 2 and 3 vote nothing and skip");
+}
+
+#[test]
+fn the_vote_shapes_are_refused_on_the_fast_path_and_translated_by_default() {
+    for (name, w) in [
+        ("count", lane_count_of_vcc_branched_on_by_scc()),
+        ("and-exec", mask_anded_with_exec_branched_on_by_vccz()),
+        ("count, empty half", lane_count_with_an_empty_lower_half()),
+        ("and-exec, empty half", mask_anded_with_an_empty_lower_half()),
+    ] {
+        for threads in [128, 256] {
+            let why = refusal_of(&w, threads).unwrap_or_else(|| panic!("{name} at {threads}: not refused"));
+            assert!(why.contains("between host waves"), "{name} at {threads}: {why}");
+            if let Err(e) = try_translate_wave(&w, 5, 0, threads, true, default_forms()) {
+                panic!("{name} at {threads}: the default path refuses it: {e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lane_count_branched_on_by_scc_on_the_default_path_counts_each_console_wave_whole() {
+    for threads in [128, 256] {
+        let Some((_, got)) = run_default(&lane_count_of_vcc_branched_on_by_scc(), threads, 1) else { return };
+        check_lane_count(&got, threads as usize);
+    }
+}
+
+#[test]
+fn a_mask_anded_with_exec_branched_on_by_vccz_on_the_default_path_skips_only_waves_without_a_lane() {
+    for threads in [128, 256] {
+        let Some((_, got)) = run_default(&mask_anded_with_exec_branched_on_by_vccz(), threads, 1) else { return };
+        check_mask_anded(&got, threads as usize);
+    }
+}
+
+#[test]
+fn the_vote_shapes_with_an_empty_lower_half_take_the_whole_waves_branch_on_the_default_path() {
+    for threads in [128, 256] {
+        let Some((_, got)) = run_default(&lane_count_with_an_empty_lower_half(), threads, 1) else { return };
+        check_upper_half_only(&got, threads as usize, 4 + 1067);
+        let (_, got) = run_default(&mask_anded_with_an_empty_lower_half(), threads, 1).unwrap();
+        check_upper_half_only(&got, threads as usize, 1067);
+    }
+}
+
+/// The four vote programs on the default path in more and more groups, up to a world-scale
+/// dispatch: every count must finish (#438's spinning barrier hung the GPU at 128 groups) and
+/// store the same values as one group.
+#[test]
+fn the_vote_shapes_on_the_default_path_run_at_world_scale() {
+    for groups in [1u32, 8, 64, 128, 256, 1024, 4096] {
+        for threads in [128u32, 256] {
+            let n = threads as usize;
+            let Some((a, got)) = run_default(&lane_count_of_vcc_branched_on_by_scc(), threads, groups) else { return };
+            check_lane_count(&got, n);
+            let (b, got) = run_default(&mask_anded_with_exec_branched_on_by_vccz(), threads, groups).unwrap();
+            check_mask_anded(&got, n);
+            let (c, got) = run_default(&lane_count_with_an_empty_lower_half(), threads, groups).unwrap();
+            check_upper_half_only(&got, n, 4 + 1067);
+            let (d, got) = run_default(&mask_anded_with_an_empty_lower_half(), threads, groups).unwrap();
+            check_upper_half_only(&got, n, 1067);
+            eprintln!("{groups:5} groups of {threads}: {a:?} {b:?} {c:?} {d:?}");
+        }
+    }
+}
+
+// A `ds_append` in code some console waves skip (#2: two programs of the title's are still refused
+// this way). Each console wave that has lanes there adds its 64-lane count to the counter once and
+// gets the old value in every lane it has there. The fast path refuses it (both halves meet at an
+// exchange inside the branch). The communicating schedule runs the exchanges outside the lane
+// guard (`emit/lower/predicate.rs`).
+
+/// 512 bytes of LDS, as `rsrc2` holds it.
+const LDS_512: u32 = 1 << 15;
+
+/// The counter at LDS 0 set to [`counter_start`] and `v2 = 0xDEAD`. Then threads 96 and up (wave 0
+/// none, wave 1 its upper host half, later waves whole) `ds_append v2` (`ds_consume v2`), and every
+/// thread stores `v2` after the join.
+fn append_some_waves_skip(consume: bool) -> Vec<u32> {
+    let mut w = vec![
+        V_LSHLREV_V1_2_V0,
+        0x7E04_02FF,
+        0xDEAD,      // v_mov_b32 v2, 0xDEAD
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0A_02FF,
+        counter_start(consume), // v_mov_b32 v5, start
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0xD834_0000,
+        0x0000_0504, // ds_write_b32 v4, v5
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x7D82_00FF,
+        95,          // v_cmp_lt_u32 vcc, 95, v0
+        0xBE88_246A, // s_and_saveexec_b64 s[8:9], vcc
+        skip_execz(2),
+        if consume { 0xD8F4_0000 } else { 0xD8F8_0000 },
+        0x0200_0000, // ds_append v2 (ds_consume v2)
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        S_WAITCNT_LGKM,
+    ];
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    w
+}
+
+fn counter_start(consume: bool) -> u32 {
+    if consume { 4096 } else { 0 }
+}
+
+/// One group's values of [`append_some_waves_skip`]: lanes outside keep 0xDEAD. Each wave with
+/// lanes there has one old value in all of them. Their counts (wave 1: its lanes from 96; later
+/// waves: all their lanes), taken in the order of the old values, step the counter from its start
+/// without a gap (the waves may add in any order).
+fn check_append(got: &[u32], threads: usize, consume: bool) {
+    assert_eq!(got[..96], [0xDEAD; 96], "wave 0 and wave 1's lower half do not append");
+    let mut steps = Vec::new();
+    for wave in 1..threads.div_ceil(64) {
+        let lanes = (wave * 64).max(96)..(wave * 64 + 64).min(threads);
+        let old = got[lanes.start];
+        assert!(got[lanes.clone()].iter().all(|&x| x == old), "wave {wave}: one old value: {:x?}", &got[lanes.clone()]);
+        steps.push((old, lanes.len() as u32));
+    }
+    steps.sort();
+    if consume {
+        steps.reverse();
+    }
+    let mut next = counter_start(consume);
+    for (old, count) in steps {
+        assert_eq!(old, next, "the counter as each wave found it: {got:x?}");
+        next = if consume { next - count } else { next + count };
+    }
+}
+
+#[test]
+fn a_ds_append_some_console_waves_skip_counts_each_wave_once_on_the_default_path() {
+    for consume in [false, true] {
+        let w = append_some_waves_skip(consume);
+        // 112: a last console wave of 48 lanes, 16 of them here.
+        for threads in [112u32, 128, 256, 512, 1024] {
+            let fast = baremetal_shader::emit::Options { no_comm_waves: true, ..default_forms() };
+            let why = try_translate_wave(&w, 5, LDS_512, threads, true, fast).err().map(|e| e.to_string());
+            assert!(why.as_deref().is_some_and(|w| w.contains("between host waves")), "{threads}: {why:?}");
+            // Every group writes the same place, so only one group's values are checked; the
+            // others show it does not hang at world scale.
+            for groups in [1u32, 64, 1024, 4096] {
+                let Some((took, got)) = run_default_with(&w, LDS_512, threads, groups) else { return };
+                if groups == 1 {
+                    check_append(&got, threads as usize, consume);
+                }
+                eprintln!("consume {consume}: {groups:5} groups of {threads}: {took:?}");
+            }
+        }
+    }
+}
+
+/// The counter at LDS 0 cleared, then a loop each console wave runs as many times as its index
+/// (wave 0 not at all): each pass, every lane of the wave appends, and ORs `1 << (old / 64)` into
+/// `v9`, which every thread stores after the loop.
+fn append_in_a_loop_of_one_trip_per_wave_index() -> Vec<u32> {
+    let mut w = vec![
+        V_LSHLREV_V1_2_V0,
+        0x2C0E_0086, // v_lshrrev_b32 v7, 6, v0: the wave's index, its trips
+        0x7E10_0280, // v_mov_b32 v8, 0: the pass
+        0x7E12_0280, // v_mov_b32 v9, 0
+        0x7E16_0281, // v_mov_b32 v11, 1
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0xD834_0000,
+        0x0000_0404, // ds_write_b32 v4, v4
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec
+        0x7D88_1107, // loop: v_cmp_gt_u32 vcc, v7, v8
+        0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+        skip_execz(8),
+        0xD8F8_0000,
+        0x0200_0000, // ds_append v2
+        S_WAITCNT_LGKM,
+        0x2C14_0486, // v_lshrrev_b32 v10, 6, v2
+        0x3414_170A, // v_lshlrev_b32 v10, v10, v11
+        0x3812_1509, // v_or_b32 v9, v9, v10
+        0x4A10_1081, // v_add_nc_u32 v8, 1, v8
+        0xBF82_FFF5, // s_branch loop
+        0xBEFE_040A, // done: s_mov_b64 exec, s[10:11]
+        0x7E04_0309, // v_mov_b32 v2, v9
+    ];
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    w
+}
+
+#[test]
+fn a_ds_append_in_a_loop_of_different_trips_per_wave_counts_each_pass_once_on_the_default_path() {
+    let w = append_in_a_loop_of_one_trip_per_wave_index();
+    for threads in [128u32, 256, 384] {
+        for groups in [1u32, 64, 1024, 4096] {
+            let Some((took, got)) = run_default_with(&w, LDS_512, threads, groups) else { return };
+            eprintln!("{groups:5} groups of {threads}: {took:?}");
+            if groups != 1 {
+                continue;
+            }
+            // Each pass of each wave found its own multiple of 64: wave w holds w bits, no two
+            // waves share one, and together they are every pass of the group.
+            let waves = threads as usize / 64;
+            let mut all = 0u32;
+            for wave in 0..waves {
+                let lanes = &got[wave * 64..wave * 64 + 64];
+                assert!(lanes.iter().all(|&x| x == lanes[0]), "wave {wave}: {lanes:x?}");
+                assert_eq!(lanes[0].count_ones() as usize, wave, "wave {wave}'s passes: {got:x?}");
+                assert_eq!(all & lanes[0], 0, "wave {wave} shares a pass: {got:x?}");
+                all |= lanes[0];
+            }
+            let passes = waves * (waves - 1) / 2;
+            assert_eq!(all, (1u32 << passes) - 1, "{threads}: {got:x?}");
+        }
+    }
 }
 
 /// A dispatch of thread counts divides each dimension by the group the DXIL declares, which the
@@ -3046,6 +3461,251 @@ fn whole_wave_const_uniform_prefixes_integer_products_and_readfirstlane_run_acro
     assert_eq!(got, want);
 }
 
+// `v_readfirstlane_b32` of a wave64 program split into two host waves reads the first lane of
+// the console's 64-lane EXEC in both halves, as the console does (#5). Groups of two console
+// waves (128 threads): a group of one console wave runs console flow, which read it exactly
+// already. Assembled with llvm-mc (gfx1030, wavefrontsize64).
+const V_READFIRSTLANE_S12_V0: u32 = 0x7E18_0500;
+const V_MOV_V2_S12: u32 = 0x7E04_020C;
+const S_MOV_EXEC_LANES_8_9: [u32; 2] = [0xBEFE_04FF, 0x0000_0300];
+const S_MOV_EXEC_ALL: u32 = 0xBEFE_04C1;
+const S_MOV_EXEC_NONE: u32 = 0xBEFE_0480;
+
+/// `prefix`, then `v_readfirstlane_b32 s12, v0` (the thread's index in the group), EXEC back to
+/// every lane, and `s12` stored by every thread.
+fn first_lane_of_v0(prefix: &[u32]) -> Vec<u32> {
+    let mut w = prefix.to_vec();
+    w.extend([V_READFIRSTLANE_S12_V0, S_MOV_EXEC_ALL, V_MOV_V2_S12, V_LSHLREV_V1_2_V0]);
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Every lane on: each console wave's lane 0, in its upper half too (each half read its own
+/// first lane, so lanes 32-63 read 32).
+#[test]
+fn a_first_lane_read_with_every_lane_on_reads_lane_0_in_both_halves() {
+    let w = first_lane_of_v0(&[]);
+    assert_eq!(refusal(&w), None, "a group of two console waves translates it exactly");
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..64], [0; 64]);
+    assert_eq!(got[64..], [64; 64]);
+}
+
+/// EXEC set to lanes 8 and 9 (the repro of #5): every lane reads lane 8's value (Metal gave 0 in
+/// lanes 0-31 and 32 in lanes 32-63). An EXEC a scalar move sets leaves every thread running, so
+/// the halves meet.
+#[test]
+fn a_first_lane_read_under_a_narrowed_exec_reads_the_first_lane_on() {
+    let w = first_lane_of_v0(&S_MOV_EXEC_LANES_8_9);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..64], [8; 64]);
+    assert_eq!(got[64..], [72; 64]);
+}
+
+/// With EXEC empty the console's first lane read reads lane 0 (RDNA 2 ISA, `v_readfirstlane_b32`).
+/// The lowest set bit of an empty EXEC must not come out as lane 31 (`FirstbitLo(0)` is all ones,
+/// plus 32; found by evan-kolberg).
+#[test]
+fn a_first_lane_read_with_exec_empty_reads_lane_0() {
+    let w = first_lane_of_v0(&[S_MOV_EXEC_NONE]);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..64], [0; 64]);
+    assert_eq!(got[64..], [64; 64]);
+}
+
+/// A value every lane of the console wave holds (a user SGPR moved to a VGPR) needs no exchange:
+/// each half reads its own first lane, which holds it, under any EXEC.
+#[test]
+fn a_first_lane_read_of_a_wave_uniform_value_stays_in_its_half() {
+    let mut w = vec![0x7E06_0204]; // v_mov_b32 v3, s4
+    w.extend(S_MOV_EXEC_LANES_8_9);
+    w.extend([0x7E1A_0503, S_MOV_EXEC_ALL, 0x7E04_020D, V_LSHLREV_V1_2_V0]); // v_readfirstlane_b32 s13, v3; ..; v_mov_b32 v2, s13
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 77);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, vec![77; 128]);
+}
+
+/// Inside a branch that lanes 40 and up skip, the halves of a group of two console waves do not
+/// meet on the per-lane path: the read is refused there (a cross-lane operation in divergent
+/// code) rather than read each half's first lane (lanes 32-39 read 32), and the program, acyclic,
+/// is retried with predication, where every thread reaches the read. A group of one console wave
+/// takes console flow. Both read lane 0's value.
+#[test]
+fn a_first_lane_read_in_a_branch_some_lanes_skip_is_the_console_waves() {
+    let body = [
+        V_READFIRSTLANE_S12_V0,
+        V_MOV_V2_S12,
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+    ];
+    let mut w = LANES_BELOW_40.to_vec();
+    w.push(skip_execz(body.len() as u32));
+    w.extend(body);
+    w.push(S_ENDPGM);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..40], [0; 40]);
+    assert_eq!(got[40..], [CANARY; 88]);
+    let got = run(&w, 0, 0);
+    assert_eq!(got[..40], [0; 40]);
+    assert_eq!(got[40..], [CANARY; 24]);
+}
+
+/// A guarded write (`v_cmpx` leaves lane 0 on) whose other lanes keep a join of a per-lane branch:
+/// `v1` is 7 in lanes below 16 and 5 above, and lane 0 writes 2. Read after EXEC is restored,
+/// the lanes outside the guard read the join (#5). A 32-lane wave, one a group.
+fn guarded_write_keeping_a_join(above_16: &[u32]) -> Vec<u32> {
+    let mut w = above_16.to_vec();
+    w.extend([
+        0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+        0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+        0xBF88_0001, // s_cbranch_execz 1
+        0x7E02_0287, // v_mov_b32 v1, 7
+        0x887E_067E, // s_or_b32 exec_lo, exec_lo, s6
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0x7E02_0282, // v_mov_b32 v1, 2
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xDC70_8000,
+        0x0002_0103, // global_store_dword v3, v1, s[2:3]
+        S_ENDPGM,
+    ]);
+    w
+}
+
+/// What the lanes outside a guarded write keep is the value they held, through a join: 7 and 5,
+/// not 0.
+#[test]
+fn a_guarded_write_keeps_a_join_in_the_lanes_outside_it() {
+    let w = guarded_write_keeping_a_join(&[0x7E02_0285]); // v_mov_b32 v1, 5
+    assert_eq!(refusal32(&w), None);
+    let got = run32(&w, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[0], 2);
+    assert_eq!(got[1..16], [7; 15]);
+    assert_eq!(got[16..], [5; 16]);
+}
+
+/// The same with lanes 16 and up holding a timestamp, which has no DXIL form: they read it at the
+/// store, so the program is refused. It translated with 0 stored in those lanes (#5).
+#[test]
+fn a_guarded_write_keeping_a_value_with_no_form_read_outside_it_is_refused() {
+    let w = guarded_write_keeping_a_join(&[
+        0xF490_0200,
+        0x0000_0000, // s_memtime s[8:9]
+        0x7E02_0208, // v_mov_b32 v1, s8
+    ]);
+    assert!(refusal32(&w).is_some(), "a kept timestamp read outside the guard translated");
+}
+
+/// A loop lane `l` leaves after `max(1, l & 7)` passes (#5). In it `s8` gathers the lanes that
+/// left (`s_or` of VCC each pass) and `s9` is `~EXEC`, both rewritten each pass; `read` takes
+/// one of them after the loop, which every lane reaches. The console holds what the wave's last
+/// pass left: `s8` all lanes, `s9` every lane but those of the last pass (`l & 7 == 7`). A lane
+/// that left early has its own last pass's: a ballot of fewer lanes, and its bit of `~EXEC` 0.
+/// A 32-lane wave.
+fn loop_lanes_leave_apart32(read: &[u32]) -> Vec<u32> {
+    let mut w = vec![
+        0xBE88_0380, // s_mov_b32 s8, 0
+        0x3608_0087, // v_and_b32 v4, 7, v0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+        0x7D8C_0905, // v_cmp_ge_u32 vcc_lo, v5, v4
+        0x8808_6A08, // s_or_b32 s8, s8, vcc_lo
+        0xBE89_077E, // s_not_b32 s9, exec_lo
+        0x8A7E_6A7E, // s_andn2_b32 exec_lo, exec_lo, vcc_lo
+        0xBF89_FFFA, // s_cbranch_execnz loop
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+    ];
+    w.extend(read);
+    w.extend([0x3406_0082, 0xDC70_8000, 0x0002_0103, S_ENDPGM]); // v_lshlrev_b32 v3, 2, v0; global_store_dword v3, v1, s[2:3]
+    w
+}
+
+/// [`loop_lanes_leave_apart32`] in a wave64 group of one console wave: `s[8:9]`, `s[10:11]`.
+fn loop_lanes_leave_apart64(read: &[u32]) -> Vec<u32> {
+    let mut w = vec![
+        0xBE88_0480, // s_mov_b64 s[8:9], 0
+        0x3608_0087, // v_and_b32 v4, 7, v0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+        0x7D8C_0905, // v_cmp_ge_u32 vcc, v5, v4
+        0x8888_6A08, // s_or_b64 s[8:9], s[8:9], vcc
+        0xBE8A_087E, // s_not_b64 s[10:11], exec
+        0x8AFE_6A7E, // s_andn2_b64 exec, exec, vcc
+        0xBF89_FFFA, // s_cbranch_execnz loop
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+    ];
+    w.extend(read);
+    w.extend([0x3406_0082, 0xDC70_8000, 0x0002_0103, S_ENDPGM]);
+    w
+}
+
+const V_MOV_V1_S8: u32 = 0x7E02_0208;
+
+/// The mask read as data (the lanes that left) and a lane's own bit of `~EXEC` after the loop, in
+/// a 32-lane wave. The fast path refuses both (it gave a ballot of the lanes still looping at
+/// each lane's last pass, and 0 for every lane's bit of `~EXEC`: lane 0 read 0 where the console
+/// has 1), and the wave32 lockstep retry, which leaves the loop wave-wide, gives the console's
+/// values. A lane's own bit of the gathered exits is the one its last pass set, which later
+/// passes keep: the fast path translates it, and every lane reads 1.
+#[test]
+fn a_mask_a_loop_lanes_leave_apart_writes_read_after_it_is_the_waves() {
+    let console_bit: Vec<u32> = (0..32).map(|l| u32::from(l & 7 != 7)).collect();
+    for (read, want) in [
+        (vec![V_MOV_V1_S8], vec![u32::MAX; 32]),
+        (vec![0xD501_0001, 0x0025_0280], console_bit), // v_cndmask_b32 v1, 0, 1, s9
+        (vec![0xD501_0001, 0x0021_0280], vec![1; 32]), // v_cndmask_b32 v1, 0, 1, s8
+    ] {
+        let w = loop_lanes_leave_apart32(&read);
+        assert_eq!(refusal32(&w), None);
+        let got = run32(&w, 0);
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got, want);
+    }
+}
+
+/// The same in a wave64 group of one console wave: retried with console flow, which leaves the
+/// loop wave-wide, so every lane reads the console's register.
+#[test]
+fn a_mask_a_loop_lanes_leave_apart_writes_is_the_waves_after_it_in_console_flow() {
+    let data = loop_lanes_leave_apart64(&[V_MOV_V1_S8]);
+    let got = run(&data, 0, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, vec![u32::MAX; 64]);
+    let bit = loop_lanes_leave_apart64(&[0xD501_0001, 0x0029_0280]); // v_cndmask_b32 v1, 0, 1, s[10:11]
+    let got = run(&bit, 0, 0);
+    let want: Vec<u32> = (0..64).map(|l| u32::from(l & 7 != 7)).collect();
+    assert_eq!(got, want);
+}
+
 /// Lanes below 40, then three whole-wave sections as the volumetrics make them
 /// (`CS_TransmissionVolumetrics_Tiled`, 5dc3b25986622949; `baremetal_shader`'s
 /// `wave32_tests::DOUBLE_SUMS`): a float sum of 1.0, then the sums of the doubles 1.0 and 2.0
@@ -3248,4 +3908,87 @@ fn a_barrier_loop_of_two_trips_unrolled_sums_its_vote_twice_on_the_gpu() {
         return;
     }
     assert_eq!(got, [2720; 128]);
+}
+
+/// An accumulator reads its destination as a source: `v_fmac_f32 v3, 0, 0` keeps each lane's own
+/// `v3` (the lane's index as a float), which is not the same in every lane, so the first lane
+/// read after it is the console wave's lane 0 in both halves. It was taken as uniform (the
+/// destination's old value read as what only lanes outside EXEC keep): lanes 32-63 read 32.0.
+#[test]
+fn a_first_lane_read_of_an_accumulator_reads_lane_0_in_both_halves() {
+    let mut w = vec![0x7E06_0D00, 0xD52B_0003, 0x0001_0080]; // v_cvt_f32_u32 v3, v0; v_fmac_f32 v3, 0, 0
+    w.extend([0x7E1A_0503, 0x7E04_020D, V_LSHLREV_V1_2_V0]); // v_readfirstlane_b32 s13, v3; v_mov_b32 v2, s13
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..64], [0f32.to_bits(); 64]);
+    assert_eq!(got[64..], [64f32.to_bits(); 64]);
+}
+
+/// A uniform value (user SGPR `s4`) written under an EXEC a scalar move narrowed to lanes 8 and
+/// 9, with no branch around it: every thread runs the write, and those outside EXEC keep their
+/// old `v3` (their index). The first lane read is lane 8's, the uniform value. It was taken as
+/// uniform because it was made under the read's own EXEC, and each half read its first thread:
+/// lanes 0-31 read 0 and lanes 32-63 read 32.
+#[test]
+fn a_first_lane_read_of_a_uniform_value_written_under_a_narrowed_exec_is_the_first_lane_ons() {
+    let mut w = vec![0x7E06_0300]; // v_mov_b32 v3, v0
+    w.extend(S_MOV_EXEC_LANES_8_9);
+    w.extend([0x7E06_0204, 0x7E1A_0503, S_MOV_EXEC_ALL, 0x7E04_020D, V_LSHLREV_V1_2_V0]); // v_mov_b32 v3, s4; v_readfirstlane_b32 s13, v3; ..; v_mov_b32 v2, s13
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 128, 77);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, [77; 128]);
+}
+
+/// [`a_first_lane_read_of_a_uniform_value_written_under_a_narrowed_exec_is_the_first_lane_ons`]
+/// in a 32-lane wave, one host wave: the plain read takes the first host thread, which is
+/// outside EXEC.
+#[test]
+fn a_first_lane_read_under_a_narrowed_exec_in_a_32_lane_wave_is_the_first_lane_ons() {
+    let w = [
+        0x7E06_0300, // v_mov_b32 v3, v0
+        0xBEFE_03FF, 0x0000_0300, // s_mov_b32 exec_lo, 0x300
+        0x7E06_0204, // v_mov_b32 v3, s4
+        0x7E1A_0503, // v_readfirstlane_b32 s13, v3
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0x7E02_020D, // v_mov_b32 v1, s13
+        0x3406_0082, 0xDC70_8000, 0x0002_0103, // v_lshlrev_b32 v3, 2, v0; global_store_dword v3, v1, s[2:3]
+        S_ENDPGM,
+    ];
+    assert_eq!(refusal32(&w), None);
+    let got = run32(&w, 77);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, [77; 32]);
+}
+
+/// The lanes the loop of [`loop_lanes_leave_apart32`] leaves `~EXEC` set in, made EXEC after
+/// it: on the console every lane but those of the last pass (`l & 7 == 7`) writes 1. A lane's
+/// own bit of `s9` is 0 on the host (its last pass had it on), so no lane wrote. Refused on the
+/// fast path, and lockstep gives the console's value.
+#[test]
+fn a_mask_a_loop_lanes_leave_apart_writes_made_exec_after_it_is_the_waves() {
+    let w = loop_lanes_leave_apart32(&[
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xBEFE_0309, // s_mov_b32 exec_lo, s9
+        0x7E02_0281, // v_mov_b32 v1, 1
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+    ]);
+    assert_eq!(refusal32(&w), None);
+    let got = run32(&w, 0);
+    if got.is_empty() {
+        return;
+    }
+    let want: Vec<u32> = (0..32).map(|l| u32::from(l & 7 != 7)).collect();
+    assert_eq!(got, want);
 }

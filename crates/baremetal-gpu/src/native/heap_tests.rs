@@ -1096,6 +1096,14 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
         !crate::native::list::Binding::of(&cs_img).typed_buffers,
         "Texture2D getDimensions does not mark TypedBuffer use"
     );
+    // The converter's switch for unaligned typed views (`baremetal_backend::dxil`, read by `Msc`)
+    // sees the same typed buffer use as the host's binding.
+    for cs in [&cs_fmt, &cs_raw, &cs_img] {
+        assert_eq!(
+            baremetal_backend::dxil::dxil_uses_typed_buffers(&cs.dxil),
+            crate::native::list::Binding::of(cs).typed_buffers
+        );
+    }
 
     let Some(mut t) = title() else { return };
     let f = super::addr_tests::Fixture::new(&t);
@@ -3009,80 +3017,75 @@ fn per_encoder_residency_10k_textures_benchmark() {
     );
     drop((records, f));
 }
+/// Lane 0 stores `[v1..v4]` (read from byte 2048 of the raw entry 1) to element 1 of entry 0 with
+/// `buffer_store_format_xyzw ... idxen`, loads element 1 back and element 0 (what was there
+/// before) with `buffer_load_format_xyzw ... idxen`, and writes them to entry 1 at bytes 0 and 32.
+const CS_FMT_STORE_THEN_LOAD_BOTH: &[u32] = &[
+    0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+    0xBE8A_0304, // s_mov_b32 s10, s4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+    0xF408_0405, 0xFA00_0020, // s_load_dwordx4 s[16:19], s[10:11], 0x20
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0x7E00_0281, // v_mov_b32 v0, 1 (element 1)
+    0xE038_0800, 0x8004_0100, // buffer_load_dwordx4 v[1:4], off, s[16:19], 0 offset:2048
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE01C_2000, 0x8003_0100, // buffer_store_format_xyzw v[1:4], v0, s[12:15], 0 idxen
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE00C_2000, 0x8003_0600, // buffer_load_format_xyzw v[6:9], v0, s[12:15], 0 idxen
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE078_0000, 0x8004_0600, // buffer_store_dwordx4 v[6:9], off, s[16:19], 0
+    0x7E00_0280, // v_mov_b32 v0, 0 (element 0)
+    0xE00C_2000, 0x8003_0600, // buffer_load_format_xyzw v[6:9], v0, s[12:15], 0 idxen
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE078_0020, 0x8004_0600, // buffer_store_dwordx4 v[6:9], off, s[16:19], 0 offset:32
+    0xBF81_0000, // s_endpgm
+];
 
-/// Element-aligned buffer views whose byte offset is not a multiple of Metal's 16-byte
-/// `MTLTextureTypeTextureBuffer` alignment (such as `R16_UINT` at `+2` and `R32_UINT` at `+12`)
-/// align their `texture_buffer` view down and carry their sub-alignment element offset in
-/// `VIEW_STRIDES` (`#67`), preserving formatted loads, byte unpacking, stores, `getDimensions`,
-/// and raw `gpuVA` accesses on the same heap slot.
+/// Lane 0 adds 5 to element 1 of entry 0 (`buffer_atomic_add ... idxen glc`, which returns the old
+/// value), then loads element 1 typed (`buffer_load_format_x ... idxen`), and writes the old value
+/// and the loaded one to entry 1 at bytes 0 and 4.
+const CS_TYPED_ATOMIC_ADD: &[u32] = &[
+    0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+    0xBE8A_0304, // s_mov_b32 s10, s4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+    0xF408_0405, 0xFA00_0020, // s_load_dwordx4 s[16:19], s[10:11], 0x20
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0x7E00_0281, // v_mov_b32 v0, 1 (element 1)
+    0x7E04_0285, // v_mov_b32 v2, 5
+    0xE0C8_6000, 0x8003_0200, // buffer_atomic_add v2, v0, s[12:15], 0 idxen glc
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE000_2000, 0x8003_0300, // buffer_load_format_x v3, v0, s[12:15], 0 idxen
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE070_0000, 0x8004_0200, // buffer_store_dword v2, off, s[16:19], 0
+    0xE070_0004, 0x8004_0300, // buffer_store_dword v3, off, s[16:19], 0 offset:4
+    0xBF81_0000, // s_endpgm
+];
+
+/// Typed buffer views that start inside a 16-byte unit (Metal's texture-buffer alignment): an
+/// `R16_UINT` view whose first element is at byte 2, an `R32G32_FLOAT` view at byte 8 and an
+/// `R32_UINT` view at byte 4 (all `FirstElement = 1`). The irradiance cache's ray records and
+/// probe lists are views like these (r190 `Rg32Float` at `0x83aee88`, r195 `R16Uint` at
+/// `0x84c1dd2`). Typed loads must read the title's elements and typed stores must land in its
+/// memory, at the view's elements, not the 16-byte unit's; the R32 view's atomics too. Before the
+/// fix `write_typed_buffer` gave such views a raw entry with no texture:
+/// loads read 0 and stores went nowhere.
 #[test]
-fn unaligned_typed_buffer_srvs_and_uavs_offset_elements_and_dimensions() {
-    // Entry 0 (SRV): typed buffer view; entry 1 (UAV): raw output buffer.
-    // Lane 0 loads element 2 of entry 0 via `buffer_load_format_x v6, v0, s[12:15], 0 idxen`,
-    // unpacks bytes 0 and 1 via `v_cvt_f32_ubyte0` / `v_cvt_f32_ubyte1`, also loads OOB element -1
-    // into `v10`, and writes `[v6, ubyte0, ubyte1, getDimensions, v10]` to entry 1.
-    const CS_R16_LOAD: &[u32] = &[
-        0xBE8A_0304, // s_mov_b32 s10, s4
-        0xBE8B_0380, // s_mov_b32 s11, 0
-        0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
-        0xF408_0405, 0xFA00_0020, // s_load_dwordx4 s[16:19], s[10:11], 0x20
-        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0x7E00_0282, // v_mov_b32 v0, 2 (element index 2)
-        0x7E02_02C1, // v_mov_b32 v1, -1 (negative OOB element index)
-        0xE000_2000, 0x8003_0600, // buffer_load_format_x v6, v0, s[12:15], 0 idxen
-        0xE000_2000, 0x8003_0A01, // buffer_load_format_x v10, v1, s[12:15], 0 idxen
-        0xBF8C_3F70, // s_waitcnt vmcnt(0)
-        0x7E0E_2306, // v_cvt_f32_ubyte0_e32 v7, v6
-        0x7E10_2506, // v_cvt_f32_ubyte1_e32 v8, v6
-        0x7E12_020E, // v_mov_b32 v9, s14 (getDimensions)
-        0xE078_0000, 0x8004_0600, // buffer_store_dwordx4 v[6:9], off, s[16:19], 0
-        0xE070_0010, 0x8004_0A00, // buffer_store_dword v10, off, s[16:19], 0 offset:16
-        0xBF81_0000, // s_endpgm
-    ];
-    // Entry 0 (UAV): RW typed buffer view; stores `v1` to element 1, loads element 1 back, and
-    // queries `getDimensions`.
-    const CS_R32_UAV: &[u32] = &[
-        0xBE8A_0304, // s_mov_b32 s10, s4
-        0xBE8B_0380, // s_mov_b32 s11, 0
-        0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
-        0xF408_0405, 0xFA00_0020, // s_load_dwordx4 s[16:19], s[10:11], 0x20
-        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0x7E00_0281, // v_mov_b32 v0, 1 (element index 1)
-        0xE030_0800, 0x8004_0100, // buffer_load_dword v1, off, s[16:19], 0 offset:2048
-        0xBF8C_3F70, // s_waitcnt vmcnt(0)
-        0xE010_2000, 0x8003_0100, // buffer_store_format_x v1, v0, s[12:15], 0 idxen
-        0xBF8C_3F70, // s_waitcnt vmcnt(0)
-        0xE000_2000, 0x8003_0600, // buffer_load_format_x v6, v0, s[12:15], 0 idxen
-        0xBF8C_3F70, // s_waitcnt vmcnt(0)
-        0x7E0E_020E, // v_mov_b32 v7, s14 (getDimensions)
-        0xE074_0000, 0x8004_0600, // buffer_store_dwordx2 v[6:7], off, s[16:19], 0
-        0xE070_0008, 0x8003_0100, // buffer_store_dword v1, off, s[12:15], 0 offset:8
-        0xBF81_0000, // s_endpgm
-    ];
-
-    let mut srv0 = [0u8; 32];
-    srv0[0] = 0x41;
-    srv0[4..6].copy_from_slice(&[1, 3]);
-    srv0[16] = 1;
-    srv0[20..23].copy_from_slice(&[4, 4, 0]);
-    let mut uav0 = srv0;
-    uav0[4] = 3;
+fn typed_views_that_start_inside_a_16_byte_unit_read_and_write_the_titles_elements() {
+    let mut uav0 = [0u8; 32];
+    uav0[0] = 0x41;
+    uav0[4..6].copy_from_slice(&[3, 3]);
+    uav0[16] = 1;
+    uav0[20..23].copy_from_slice(&[4, 4, 0]);
     let mut uav1 = uav0;
-    uav1[8] = 8;
-    let cs_srv = shaders::translate(&crate::pipeline::test_compute_container(
-        CS_R16_LOAD,
-        &[srv0, uav1],
-        7,
-    ))
-    .unwrap();
-    let cs_uav = shaders::translate(&crate::pipeline::test_compute_container(
-        CS_R32_UAV,
-        &[uav0, uav1],
-        7,
-    ))
-    .unwrap();
-    assert_eq!(cs_srv.root_srvs, [baremetal_shader::emit::VIEW_STRIDES]);
-    assert_eq!(cs_uav.root_srvs, [baremetal_shader::emit::VIEW_STRIDES]);
+    uav1[8] = 8; // +8 dwords = +32 bytes (entry 1)
+    let c_fmt = crate::pipeline::test_compute_container(CS_FMT_STORE_THEN_LOAD_BOTH, &[uav0, uav1], 7);
+    let cs_fmt = shaders::translate(&c_fmt).unwrap();
+    let c_atomic = crate::pipeline::test_compute_container(CS_TYPED_ATOMIC_ADD, &[uav0, uav1], 7);
+    let cs_atomic = shaders::translate(&c_atomic).unwrap();
+    assert!(crate::native::list::Binding::of(&cs_fmt).typed_buffers);
+    assert!(crate::native::list::Binding::of(&cs_atomic).typed_buffers);
 
     let Some(mut t) = title() else { return };
     let f = super::addr_tests::Fixture::new(&t);
@@ -3091,98 +3094,432 @@ fn unaligned_typed_buffer_srvs_and_uavs_offset_elements_and_dimensions() {
     let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
     let mut resource = [0u32; 14];
     resource[0] = 1; // BUFFER
-
+    // Entry 1: a raw UAV of 1024 dwords at `VA_A + 0x1000` (pool offset 0x2_1000).
     let mut raw_out = [0u32; 16];
     (raw_out[1], raw_out[4], raw_out[8]) = (1, 1024, 1);
     [raw_out[10], raw_out[11]] = super::addr_tests::halves(super::addr_tests::VA_A + 0x1000);
     crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &raw_out, start + 32);
     assert!(t.host.mirror(start + 32).unwrap());
-
-    let Pipe::Compute(pso_srv) = t.compute_pipe(&cs_srv, "r16 srv") else {
-        panic!("{:?}", t.shaders)
+    // Entry 0: a typed UAV of `format` over `VA_A` (pool offset 0x2_0000), first element 1.
+    let typed_view = |t: &Title<Metal>, format: u32| {
+        let mut view = [0u32; 16];
+        (view[0], view[1], view[2], view[4]) = (format, 1, 1, 8);
+        [view[10], view[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+        crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, start);
+        assert!(t.host.mirror(start).unwrap());
     };
-    let Pipe::Compute(pso_uav) = t.compute_pipe(&cs_uav, "r32 uav") else {
-        panic!("{:?}", t.shaders)
+    let run = |t: &mut Title<Metal>, cs: &HostShader, label: &str| {
+        let Pipe::Compute(pso) = t.compute_pipe(cs, label) else { panic!("{:?}", t.shaders) };
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_table(0, &heap, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        assert_eq!(t.shaders.refusals(), 0, "{label}: {:?}", t.shaders.refused);
+    };
+    let mut failures = Vec::new();
+    let mut check = |what: &str, got: Vec<u32>, want: Vec<u32>| {
+        if got != want {
+            failures.push(format!("{what}: {got:08x?}, want {want:08x?}"));
+        }
     };
 
-    // 8 u16 elements at VA_A: [0x1100, 0x2201, 0xAB3C, 0x4403, 0x5504, 0xDE7F, 0x7706, 0x8807].
-    f.put(
-        0x2_0000,
-        &[0x2201_1100u32, 0x4403_AB3C, 0xDE7F_5504, 0x8807_7706],
+    // R16_UINT (57): elements are the halves after byte 0x2_0000's first; element 0 of the view is
+    // 0x2222 (bytes 2-3), element 1 is 0x3333 (bytes 4-5).
+    f.put(0x2_0000, &[0x2222_1111u32, 0x4444_3333, 0x6666_5555, 0x8888_7777]);
+    f.put(0x2_1000, &[0u32; 16]);
+    f.put(0x2_1800, &[0x0000_ABCDu32, 0, 0, 1]);
+    typed_view(&t, 57);
+    run(&mut t, &cs_fmt, "R16_UINT at byte 2");
+    check("R16_UINT at byte 2: memory", f.get(0x2_0000, 4), vec![0x2222_1111, 0x4444_ABCD, 0x6666_5555, 0x8888_7777]);
+    check("R16_UINT at byte 2: element 1 loaded", f.get(0x2_1000, 1), vec![0xABCD]);
+    check("R16_UINT at byte 2: element 0 loaded", f.get(0x2_1020, 1), vec![0x2222]);
+
+    // R32G32_FLOAT (16): element 0 of the view is bytes 8-15, element 1 bytes 16-23.
+    let (e0, e1) = ([0.25f32, 4.0].map(f32::to_bits), [1.5f32, -2.0].map(f32::to_bits));
+    f.put(0x2_0000, &[0x1111_1111u32, 0x2222_2222, e0[0], e0[1], 0, 0, 0x7777_7777, 0x8888_8888]);
+    f.put(0x2_1000, &[0u32; 16]);
+    f.put(0x2_1800, &[e1[0], e1[1], 0, 0]);
+    typed_view(&t, 16);
+    run(&mut t, &cs_fmt, "R32G32_FLOAT at byte 8");
+    check(
+        "R32G32_FLOAT at byte 8: memory",
+        f.get(0x2_0000, 8),
+        vec![0x1111_1111, 0x2222_2222, e0[0], e0[1], e1[0], e1[1], 0x7777_7777, 0x8888_8888],
     );
+    check("R32G32_FLOAT at byte 8: element 1 loaded", f.get(0x2_1000, 2), e1.to_vec());
+    check("R32G32_FLOAT at byte 8: element 0 loaded", f.get(0x2_1020, 2), e0.to_vec());
 
-    // 1. Unaligned R16_UINT SRV FIRST (before `heap.strides` exists!) at VA_A + 2 (`offset % 16 == 2`,
-    // 7 elements): element 2 is u16[3] = 0x4403, `getDimensions` is 7, negative index -1 reads 0.
-    f.put(0x2_1000, &[0xDEAD_BEEFu32; 5]);
-    let mut srv_unaligned = [0u32; 16];
-    (srv_unaligned[0], srv_unaligned[1], srv_unaligned[6]) = (57, 1, 7);
-    [srv_unaligned[10], srv_unaligned[11]] = super::addr_tests::halves(super::addr_tests::VA_A + 2);
-    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &srv_unaligned, start);
+    // R32_UINT (42): element 0 of the view is bytes 4-7 (10), element 1 bytes 8-11 (100).
+    f.put(0x2_0000, &[7u32, 10, 100, 1000]);
+    f.put(0x2_1000, &[0u32; 16]);
+    typed_view(&t, 42);
+    run(&mut t, &cs_atomic, "R32_UINT at byte 4");
+    check("R32_UINT at byte 4: memory after the add", f.get(0x2_0000, 4), vec![7, 10, 105, 1000]);
+    check("R32_UINT at byte 4: old value and element 1 loaded", f.get(0x2_1000, 2), vec![100, 105]);
+
+    // The same atomic through an aligned R32_UINT view (first element 0 at byte 0): the add and
+    // the typed load of the same element agree.
+    f.put(0x2_0000, &[7u32, 10, 100, 1000]);
+    f.put(0x2_1000, &[0u32; 16]);
+    let mut view = [0u32; 16];
+    (view[0], view[1], view[4]) = (42, 1, 8);
+    [view[10], view[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, start);
     assert!(t.host.mirror(start).unwrap());
+    run(&mut t, &cs_atomic, "R32_UINT at byte 0");
+    check("R32_UINT at byte 0: memory after the add", f.get(0x2_0000, 4), vec![7, 15, 100, 1000]);
+    check("R32_UINT at byte 0: old value and element 1 loaded", f.get(0x2_1000, 2), vec![10, 15]);
 
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    drop(records);
+}
+
+/// Lane 0 reads four dwords of data (byte 2048 of the raw entry 1) and three element indices
+/// (bytes 2064, 2068, 2072); stores the data typed at the first index of entry 0
+/// (`buffer_store_format_xyzw ... idxen`), then loads entry 0 typed at the second and third
+/// indices (`buffer_load_format_xyzw ... idxen`) and writes them to entry 1 at bytes 0 and 32.
+const CS_TYPED_STORE_AT_LOAD_AT: &[u32] = &[
+    0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+    0xBE8A_0304, // s_mov_b32 s10, s4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+    0xF408_0405, 0xFA00_0020, // s_load_dwordx4 s[16:19], s[10:11], 0x20
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xE038_0800, 0x8004_0100, // buffer_load_dwordx4 v[1:4], off, s[16:19], 0 offset:2048
+    0xE030_0810, 0x8004_0A00, // buffer_load_dword v10, off, s[16:19], 0 offset:2064
+    0xE030_0814, 0x8004_0B00, // buffer_load_dword v11, off, s[16:19], 0 offset:2068
+    0xE030_0818, 0x8004_0C00, // buffer_load_dword v12, off, s[16:19], 0 offset:2072
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE01C_2000, 0x8003_010A, // buffer_store_format_xyzw v[1:4], v10, s[12:15], 0 idxen
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE00C_2000, 0x8003_060B, // buffer_load_format_xyzw v[6:9], v11, s[12:15], 0 idxen
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE078_0000, 0x8004_0600, // buffer_store_dwordx4 v[6:9], off, s[16:19], 0
+    0xE00C_2000, 0x8003_060C, // buffer_load_format_xyzw v[6:9], v12, s[12:15], 0 idxen
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE078_0020, 0x8004_0600, // buffer_store_dwordx4 v[6:9], off, s[16:19], 0 offset:32
+    0xBF81_0000, // s_endpgm
+];
+
+/// One format of [`typed_views_of_every_format_and_offset_keep_to_their_own_elements`]: DXGI
+/// format, bytes an element, channels, and how a channel is held (`'u'` unsigned integer, `'f'`
+/// 32-bit float, `'h'` half, `'n'` 8-bit unorm).
+const TYPED_CASES: &[(&str, u32, usize, usize, char)] = &[
+    ("R32_UINT", 42, 4, 1, 'u'),
+    ("R32_FLOAT", 41, 4, 1, 'f'),
+    ("R32G32_FLOAT", 16, 8, 2, 'f'),
+    ("R32G32_UINT", 17, 8, 2, 'u'),
+    ("R16_UINT", 57, 2, 1, 'u'),
+    ("R16G16_UINT", 36, 4, 2, 'u'),
+    ("R16_FLOAT", 54, 2, 1, 'h'),
+    ("R16G16_FLOAT", 34, 4, 2, 'h'),
+    ("R16G16B16A16_FLOAT", 10, 8, 4, 'h'),
+    ("R8_UINT", 62, 1, 1, 'u'),
+    ("R8G8B8A8_UINT", 30, 4, 4, 'u'),
+    ("R8G8B8A8_UNORM", 28, 4, 4, 'n'),
+];
+
+/// Typed buffer views of every format the irradiance cache and its neighbours use, at an aligned
+/// start (16 bytes), at every element start inside a 16-byte unit (the element offset in
+/// the entry's metadata), and inside an element (still a raw entry), in a module converted with
+/// `IRCompilerSupportUnAlignedTypedBuffers` (as every module with typed buffers is now). For each:
+/// a store at element 3 lands there and nowhere else; loads of the first and last element read
+/// the title's; a store one past the end changes nothing (neither the view's last element nor
+/// the bytes after it) and a load there reads 0, and so for element 0xffffffff (no wrap into the
+/// bytes before the view); the element offset never exceeds 15 elements
+/// (the 16-byte unit), far below the metadata's 255. A view inside an element keeps the old
+/// raw-entry behaviour: loads read 0 and stores go nowhere.
+#[test]
+fn typed_views_of_every_format_and_offset_keep_to_their_own_elements() {
+    let mut uav0 = [0u8; 32];
+    uav0[0] = 0x41;
+    uav0[4..6].copy_from_slice(&[3, 3]);
+    uav0[16] = 1;
+    uav0[20..23].copy_from_slice(&[4, 4, 0]);
+    let mut uav1 = uav0;
+    uav1[8] = 8;
+    let cs = shaders::translate(&crate::pipeline::test_compute_container(CS_TYPED_STORE_AT_LOAD_AT, &[uav0, uav1], 7)).unwrap();
+    let Some(mut t) = title() else { return };
+    let f = super::addr_tests::Fixture::new(&t);
+    let records = vec![0u32; 8 * 4];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let mut raw_out = [0u32; 16];
+    (raw_out[1], raw_out[4], raw_out[8]) = (1, 1024, 1);
+    [raw_out[10], raw_out[11]] = super::addr_tests::halves(super::addr_tests::VA_A + 0x1000);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &raw_out, start + 32);
+    assert!(t.host.mirror(start + 32).unwrap());
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "typed store and loads") else { panic!("{:?}", t.shaders) };
+
+    let half = |v: f32| -> u16 {
+        // Exact for the values used (small multiples of 1/4).
+        let b = v.to_bits();
+        if v == 0.0 { return 0 }
+        let s = (b >> 16) & 0x8000;
+        let e = ((b >> 23) & 0xff) as i32 - 127 + 15;
+        (s | (e as u32) << 10 | (b >> 13) & 0x3ff) as u16
+    };
+    // Channel c of grid element j (title memory from the base, in elements), as the GPU returns it.
+    let value = |kind: char, j: usize, c: usize| -> u32 {
+        match kind {
+            'u' => ((j * 4 + c) % 200 + 1) as u32,
+            'f' | 'h' => (((j * 4 + c) % 64) as f32 * 0.25 + 0.5).to_bits(),
+            _ => ((((j * 4 + c) * 7) % 256) as f32 / 255.0).to_bits(),
+        }
+    };
+    let encode = |kind: char, eb: usize, n: usize, v: &[u32]| -> Vec<u8> {
+        let cb = eb / n;
+        let mut out = Vec::new();
+        for &x in &v[..n] {
+            match (kind, cb) {
+                ('f', 4) | ('u', 4) => out.extend(x.to_le_bytes()),
+                ('h', 2) => out.extend(half(f32::from_bits(x)).to_le_bytes()),
+                ('u', 2) => out.extend((x as u16).to_le_bytes()),
+                ('u', 1) => out.push(x as u8),
+                ('n', 1) => out.push((f32::from_bits(x) * 255.0).round() as u8),
+                _ => unreachable!(),
+            }
+        }
+        out
+    };
+    let base = 0x2_0000usize;
+    let mut failures = Vec::new();
+    for &(name, dxgi, eb, n, kind) in TYPED_CASES {
+        let grid = 64usize;
+        let elem = |j: usize| (0..4).map(|c| value(kind, j, c)).collect::<Vec<u32>>();
+        let memory: Vec<u8> = (0..grid).flat_map(|j| encode(kind, eb, n, &elem(j))).collect();
+        // Element starts at and inside the 16-byte unit at base + 32, then one inside an element.
+        let mut starts: Vec<(usize, bool)> = (0..16 / eb.min(16)).map(|k| (32 + k * eb, true)).collect();
+        if eb > 1 {
+            starts.push((32 + 1, false));
+        }
+        for (offset, own) in starts {
+            let first = offset / eb; // grid element of the view's element 0 (exact when `own`)
+            let count = 8usize;
+            let data: Vec<u32> = match kind {
+                'u' => vec![0x5A, 0x3C, 0x7E, 0x11],
+                'n' => vec![1.0f32.to_bits(), 0, 1.0f32.to_bits(), 0],
+                _ => vec![1.5f32.to_bits(), (-2.0f32).to_bits(), 0.25f32.to_bits(), 4.0f32.to_bits()],
+            };
+            let mut view = [0u32; 16];
+            (view[0], view[1], view[4]) = (dxgi, 1, count as u32);
+            [view[10], view[11]] = super::addr_tests::halves(super::addr_tests::VA_A + offset as u64);
+            crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, start);
+            assert!(t.host.mirror(start).unwrap());
+            let label = format!("{name} at byte {offset}");
+            // Index 0xffffffff (-1): past the end on the console; with an element offset the
+            // texture index wraps to `skip - 1`, inside the 16-byte unit before the view (another
+            // object's bytes) unless the bounds check comes first.
+            for (store, loads) in [(3usize, [0usize, count - 1]), (count, [count, 1]), (u32::MAX as usize, [u32::MAX as usize, 2])] {
+                f.put(base, &memory);
+                f.put(0x2_1000, &[0u32; 16]);
+                let mut params = data.clone();
+                params.extend([store as u32, loads[0] as u32, loads[1] as u32, 0]);
+                f.put(0x2_1800, &params);
+                let mut l = NativeList::default();
+                l.set_heaps(Some(&heap), None);
+                l.set_compute_pipeline(&pso);
+                l.set_compute_root_table(0, &heap, 0);
+                l.dispatch(1, 1, 1).unwrap();
+                super::run(&t.host, &[&l]);
+                let after = f.get(base, memory.len() / 4);
+                let after: Vec<u8> = after.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let mut want_mem = memory.clone();
+                if own && store < count {
+                    let at = offset + store * eb;
+                    want_mem[at..at + eb].copy_from_slice(&encode(kind, eb, n, &data));
+                }
+                if after != want_mem {
+                    let diff: Vec<usize> = (0..want_mem.len()).filter(|&i| after[i] != want_mem[i]).collect();
+                    failures.push(format!("{label}: store at {store}: bytes changed {:?}..{:?} ({} bytes), want {}", diff.first(), diff.last(), diff.len(), if own && store < count { "only the stored element" } else { "none" }));
+                }
+                let got = f.get(0x2_1000, 16);
+                for (k, &li) in loads.iter().enumerate() {
+                    let want: Vec<u32> = if !own {
+                        // A raw entry has no texture: loads read 0.
+                        vec![0; n]
+                    } else if li >= count {
+                        vec![0; n]
+                    } else if li == store {
+                        // What the store wrote, as the format holds it.
+                        match kind {
+                            'n' => data[..n].iter().map(|&x| ((f32::from_bits(x) * 255.0).round() / 255.0).to_bits()).collect(),
+                            _ => data[..n].to_vec(),
+                        }
+                    } else {
+                        elem(first + li)[..n].to_vec()
+                    };
+                    let have = &got[k * 8..k * 8 + n];
+                    let close = have.iter().zip(&want).all(|(&h, &w)| h == w || kind == 'n' && (f32::from_bits(h) - f32::from_bits(w)).abs() < 1e-6);
+                    if !close {
+                        failures.push(format!("{label}: load of element {li} (after a store at {store}): {have:08x?}, want {want:08x?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+    drop(records);
+}
+
+
+/// A compute program (32 lanes) that stores four dwords per lane through the writable buffer view
+/// in its table at user data 4, by element index (`idxen`, the lane): `0x100 + lane`, `0x200 +
+/// lane`, `0x300 + lane`, `0x400 + lane`. `store` is the store's two words. Assembled with llvm-mc
+/// (gfx1030).
+fn cs_store(store: &[u32]) -> Vec<u32> {
+    vec![
+        0xBE8A_0304, // s_mov_b32 s10, s4
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+        0x4A02_00FF, 0x0000_0100, // v_add_nc_u32 v1, 0x100, v0
+        0x4A04_00FF, 0x0000_0200, // v_add_nc_u32 v2, 0x200, v0
+        0x4A06_00FF, 0x0000_0300, // v_add_nc_u32 v3, 0x300, v0
+        0x4A08_00FF, 0x0000_0400, // v_add_nc_u32 v4, 0x400, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ]
+    .into_iter()
+    .chain(store.iter().copied())
+    .chain([0xBF81_0000]) // s_endpgm
+    .collect()
+}
+/// `v_lshlrev_b32 v5, 4, v0; buffer_store_dwordx4 v[1:4], v5, s[12:15], 0 offen`: the control,
+/// by byte offset through a raw view.
+const STORE_DWORDX4_OFFEN: [u32; 3] = [0x340A_0084, 0xE078_1000, 0x8003_0105];
+/// `buffer_store_format_xyzw v[1:4], v0, s[12:15], 0 idxen`
+const STORE_FORMAT_XYZW: [u32; 2] = [0xE01C_2000, 0x8003_0100];
+/// `buffer_store_dwordx4 v[1:4], v0, s[12:15], 0 idxen`
+const STORE_DWORDX4: [u32; 2] = [0xE078_2000, 0x8003_0100];
+
+/// #255: stores by element index (`idxen`) through a structured (16-byte) or typed
+/// (`R32G32B32A32_UINT`) writable buffer view, made the way the title makes them (through
+/// `CreateUnorderedAccessView`'s description, not descriptor words by hand), with
+/// `buffer_store_format_xyzw` and with `buffer_store_dwordx4`, against a raw view stored by byte
+/// offset as the control.
+///
+/// On main 2a3b03d1 the control stored all 128 dwords and the four indexed cases stored none,
+/// anywhere in the pool: the loss was not the formatted store's. A table entry from FSPX metadata
+/// gives no stride, so the translation reads the view's stride from the host's view-stride table
+/// (`VIEW_STRIDES`), which only the D3D12 host bound then; the native host now binds it too
+/// (`NativeHost::view_strides`, #264), and every row stores all 128.
+#[test]
+fn formatted_and_dword_stores_through_structured_and_typed_buffer_views() {
+    let mut uav = [0u8; 32];
+    uav[0] = 0x41;
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[16] = 1;
+    uav[20..23].copy_from_slice(&[4, 4, 0]);
+    let Some(mut t) = title() else { return };
+    let f = super::addr_tests::Fixture::new(&t);
+    let want: Vec<u32> = (0..32u32).flat_map(|l| [0x100 + l, 0x200 + l, 0x300 + l, 0x400 + l]).collect();
+    // (what, DXGI format, structure stride, view flags, elements, stores)
+    let idx: &[(&str, &[u32])] = &[("buffer_store_format_xyzw", &STORE_FORMAT_XYZW), ("buffer_store_dwordx4", &STORE_DWORDX4)];
+    let views: [(&str, u32, u32, u32, u32, &[(&str, &[u32])]); 3] = [
+        ("raw (control)", 0, 0, 1, 128, &[("buffer_store_dwordx4 offen", &STORE_DWORDX4_OFFEN)]),
+        ("structured 16-byte", 0, 16, 0, 32, idx),
+        ("typed R32G32B32A32_UINT", 3, 0, 0, 32, idx),
+    ];
+    let mut report = Vec::new();
+    for (what, format, stride, flags, elements, stores) in views {
+        for &(store_name, store) in stores {
+            f.put(0x2_0000, &[0u32; 128]);
+            let c = crate::pipeline::test_compute_container(&cs_store(store), &[uav], 7);
+            let cs = shaders::translate(&c).unwrap();
+            let records = vec![0u32; 8];
+            let start = records.as_ptr() as u64;
+            let heap = t.host.heap(HeapKind::Resource, start, 1).unwrap();
+            let mut resource = [0u32; 14];
+            resource[0] = 1;
+            // D3D12_UNORDERED_ACCESS_VIEW_DESC: format, BUFFER, the elements, the stride, the flags.
+            let mut view = [0u32; 16];
+            (view[0], view[1], view[4], view[5], view[8]) = (format, 1, elements, stride, flags);
+            [view[10], view[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+            crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, start);
+            assert!(t.host.mirror(start).unwrap(), "{what}");
+            let Pipe::Compute(pso) = t.compute_pipe(&cs, "store") else { panic!("{:?}", t.shaders) };
+            let mut l = NativeList::default();
+            l.set_heaps(Some(&heap), None);
+            l.set_compute_pipeline(&pso);
+            l.set_compute_root_table(0, &heap, 0);
+            l.dispatch(1, 1, 1).unwrap();
+            super::run(&t.host, &[&l]);
+            let got = f.get(0x2_0000, 128);
+            let right = got.iter().zip(&want).filter(|(a, b)| a == b).count();
+            report.push(format!("{what} {store_name}: {right}/128 dwords right, first {:x?}", &got[..4]));
+            drop(records);
+        }
+    }
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let bad: Vec<_> = report.iter().filter(|r| !r.contains(" 128/128 ")).collect();
+    assert!(bad.is_empty(), "{report:#?}");
+}
+
+/// `BAREMETAL_TRACE_IC`'s snapshot (`ic_trace::copy_view`): a typed view is copied on the GPU, in
+/// list order after a dispatch that writes it, into a row of an `R32Uint` texture of the host's
+/// own, and read back from its first element; a row no copy reaches keeps the fill. The dispatch
+/// adds 5 to element 1 of the view (`CS_TYPED_ATOMIC_ADD`): the copy shows the value after it.
+#[test]
+fn the_irradiance_cache_trace_copies_a_view_after_the_dispatch_that_writes_it() {
+    use crate::native::host::EntryView;
+    use crate::native::ic_trace::{ROW_WORDS, UNWRITTEN, copy_view, view_words};
+    use super::addr_tests::{Fixture, VA_A, halves};
+    let mut uav0 = [0u8; 32];
+    uav0[0] = 0x41;
+    uav0[4..6].copy_from_slice(&[3, 3]);
+    uav0[16] = 1;
+    uav0[20..23].copy_from_slice(&[4, 4, 0]);
+    let mut uav1 = uav0;
+    uav1[8] = 8;
+    let cs = shaders::translate(&crate::pipeline::test_compute_container(CS_TYPED_ATOMIC_ADD, &[uav0, uav1], 7)).unwrap();
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let records = vec![0u32; 8 * 4];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    // Entry 1: a raw view of 1,024 dwords at VA_A + 0x1000.
+    let mut raw_out = [0u32; 16];
+    (raw_out[1], raw_out[4], raw_out[8]) = (1, 1024, 1);
+    [raw_out[10], raw_out[11]] = halves(VA_A + 0x1000);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &raw_out, start + 32);
+    assert!(t.host.mirror(start + 32).unwrap());
+    // Entry 0: R32_UINT, first element 4 (byte 16), 8 elements.
+    let mut view = [0u32; 16];
+    (view[0], view[1], view[2], view[4]) = (42, 1, 4, 8);
+    [view[10], view[11]] = halves(VA_A);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, start);
+    assert!(t.host.mirror(start).unwrap());
+    f.put(0x2_0000, &[7u32, 10, 100, 1000, 11, 12, 13, 14, 15, 16, 17, 18]);
+
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "atomic") else { panic!("{:?}", t.shaders) };
     let mut l = NativeList::default();
     l.set_heaps(Some(&heap), None);
-    l.set_compute_pipeline(&pso_srv);
+    l.set_compute_pipeline(&pso);
     l.set_compute_root_table(0, &heap, 0);
     l.dispatch(1, 1, 1).unwrap();
+    let entry = t.host.entry_view(l.compute_args(), 0, 0).expect("entry 0 is a buffer view");
+    assert!(matches!(entry, EntryView::Buffer { addr, size: 32, element: 4, format: Some(Format::R32Uint) } if addr == VA_A + 16), "{entry:?}");
+    let mut desc = TextureDesc::d2(Format::R32Uint, ROW_WORDS, 2);
+    desc.mips = 1;
+    let tex = t.host.texture(&desc).unwrap();
+    let fill: Vec<u8> = std::iter::repeat_n(UNWRITTEN.to_le_bytes(), ROW_WORDS * 2).flatten().collect();
+    t.host.backend.upload_texture(&tex, 0, 0, &fill, ROW_WORDS * 4, fill.len());
+    let region = copy_view(&mut l, &tex, 1, "counters", entry).expect("a region");
     super::run(&t.host, &[&l]);
-    assert_eq!(
-        f.get(0x2_1000, 5),
-        [0x0000_4403, (0x03u32 as f32).to_bits(), (0x44u32 as f32).to_bits(), 7, 0],
-        "unaligned R16_UINT SRV (+2) before strides init"
-    );
-
-    // 2. Overwriting slot 0 with an aligned R16_UINT SRV at VA_A resets the element offset to 0.
-    f.put(0x2_1000, &[0xDEAD_BEEFu32; 5]);
-    let mut srv_aligned = srv_unaligned;
-    [srv_aligned[10], srv_aligned[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
-    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &srv_aligned, start);
-    assert!(t.host.mirror(start).unwrap());
-    super::run(&t.host, &[&l]);
-    assert_eq!(
-        f.get(0x2_1000, 5),
-        [0x0000_AB3C, (0x3Cu32 as f32).to_bits(), (0xABu32 as f32).to_bits(), 7, 0],
-        "aligned R16_UINT SRV (+0) after unaligned slot overwrite"
-    );
-
-    // 3. Replaying the cached unaligned R16_UINT SRV record restores its 1-element offset.
-    f.put(0x2_1000, &[0xDEAD_BEEFu32; 5]);
-    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &srv_unaligned, start);
-    assert!(t.host.mirror(start).unwrap());
-    super::run(&t.host, &[&l]);
-    assert_eq!(
-        f.get(0x2_1000, 5),
-        [0x0000_4403, (0x03u32 as f32).to_bits(), (0x44u32 as f32).to_bits(), 7, 0],
-        "cached unaligned R16_UINT SRV (+2) replay"
-    );
-
-    // 4. Unaligned R32_UINT UAV at VA_A + 12 (`offset % 16 == 12`, `elem_offset == 3`, 9 elements):
-    // formatted store to element 1 writes word 4 (`VA_A + 16`), raw store at `offset:8` writes
-    // word 5 (`VA_A + 20`), leaving words 0..4 untouched, and `getDimensions` reports 9.
-    f.put(0x2_0000, &[0xCAFE_0000u32, 0xCAFE_0001, 0xCAFE_0002, 0xCAFE_0003, 0, 0, 0, 0]);
-    f.put(0x2_1000, &[0u32; 4]);
-    f.put(0x2_1800, &[0xBEEF_7788u32]);
-    let mut uav_unaligned = [0u32; 16];
-    (uav_unaligned[0], uav_unaligned[1], uav_unaligned[4]) = (42, 1, 9); // R32_UINT, BUFFER, 9 elems
-    [uav_unaligned[10], uav_unaligned[11]] = super::addr_tests::halves(super::addr_tests::VA_A + 12);
-    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &uav_unaligned, start);
-    assert!(t.host.mirror(start).unwrap());
-
-    let mut l_uav = NativeList::default();
-    l_uav.set_heaps(Some(&heap), None);
-    l_uav.set_compute_pipeline(&pso_uav);
-    l_uav.set_compute_root_table(0, &heap, 0);
-    l_uav.dispatch(1, 1, 1).unwrap();
-    super::run(&t.host, &[&l_uav]);
-    assert_eq!(
-        f.get(0x2_0000, 6),
-        [0xCAFE_0000, 0xCAFE_0001, 0xCAFE_0002, 0xCAFE_0003, 0xBEEF_7788, 0xBEEF_7788],
-        "unaligned R32_UINT UAV (+12) formatted store at elem 1 and raw store at +8"
-    );
-    assert_eq!(
-        f.get(0x2_1000, 2),
-        [0xBEEF_7788, 9],
-        "unaligned R32_UINT UAV (+12) formatted load and getDimensions"
-    );
-    drop((records, f));
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let mut raw = vec![0u8; ROW_WORDS * 4 * 2];
+    let n = raw.len();
+    t.host.backend.read_texture(&tex, 0, 0, &mut raw, ROW_WORDS * 4, n);
+    let (words, landed) = view_words(&raw, 1, &region);
+    assert!(landed);
+    assert_eq!(&words[..8], [11, 17, 13, 14, 15, 16, 17, 18]);
+    assert_eq!(f.get(0x2_1000, 2), [12, 17], "the old value and the one loaded after the add");
+    let unreached = crate::native::ic_trace::Region { skip: 0, len: 64, ..region.clone() };
+    assert!(!view_words(&raw, 0, &unreached).1, "row 0 keeps the fill");
+    drop(records);
 }

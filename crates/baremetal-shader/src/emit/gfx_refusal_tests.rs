@@ -863,11 +863,10 @@ fn refusal1_console_layout_dependent_masks_remain_refused() {
 // Refusal #2: "a pixel system input the signature lacks"
 // =========================================================================
 
-/// A descriptor's dword that is no size, read as data, is refused naming it: the host has no
-/// value for the high address bits and stride, or the format (dword 0 is the view's address in
-/// title memory and is served).
+/// A buffer descriptor's dwords read as data are served: dword 0 and 1 from the view's address
+/// and stride, dword 3 as the host's nominal format and type word.
 #[test]
-fn descriptor_dwords_read_as_data_say_which() {
+fn descriptor_dwords_read_as_data_are_served() {
     use crate::native::tests::{fspx, fspx_resource};
     let program = |read: u32| {
         let code = [
@@ -891,20 +890,13 @@ fn descriptor_dwords_read_as_data_say_which() {
         let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
-    let prefix = "a descriptor's address or format read as data: ";
     // Dwords 0 and 1 are the view's address in memory, which the table holds and the
-    // translator's binding completes: both are served.
-    for read in [0x7E04_020C, 0x7E04_020D] {
+    // translator's binding completes; dword 3 (format and type) is the host's nominal word, which
+    // the console compiler reads to rebuild a raw twin of a structured view: all are served.
+    for read in [0x7E04_020C, 0x7E04_020D, 0x7E04_020F] {
         let ok = translate_with(&program(read), Options::default());
         assert!(ok.as_ref().is_ok_and(|s| s.view_addresses), "{read:x}: {:?}", ok.err());
     }
-    // Its dword 3 (format and type) is not.
-    let err = translate_with(&program(0x7E04_020F), Options::default()).err();
-    assert!(
-        matches!(err, Some(ShaderError::Unsupported { what, .. })
-            if what.strip_prefix(prefix) == Some("a buffer's dword 3 (format and type)")),
-        "{err:?}"
-    );
 }
 
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a
@@ -1108,6 +1100,43 @@ fn an_image_descriptors_tail_dwords_read_as_data_translate() {
         0x0006_0200, // image_load v[2:5], v[0:1], s[24:31] dmask:0xf dim:2D unorm
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         0x7E02_021D, // v_mov_b32 v1, s29 (dword 5)
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    let resources = [
+        fspx_resource(3, 3, 0, 0, 4, 0),
+        fspx_resource(0, 3, 8, 0, 4, 0),
+    ];
+    let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+    let program = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    let shader = translate_with(&program, Options::default());
+    assert!(shader.is_ok(), "{:?}", shader.err());
+}
+
+/// A cube's descriptor read as data beside a size query of it (`image_get_resinfo`, dim 3):
+/// its size fields are built from the view as a 2D view's are, with the cube type (11) in
+/// dword 3. The tiled-lighting programs size their cube probes so; they were refused as "an
+/// image dimension (cube or MSAA)".
+#[test]
+fn a_cube_descriptor_read_as_data_translates() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the result UAV)
+        0xBE8C_0388, // s_mov_b32 s12, 8 (the descriptor's byte offset)
+        0x8006_040C, // s_add_u32 s6, s4, s12
+        0x8007_FDFF,
+        0x0000_0000, // s_add_u32 s7, scc, 0
+        0xF40C_0603,
+        0xFA00_0000, // s_load_dwordx8 s[24:31], s[6:7], 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E00_0280, // v_mov_b32 v0, 0 (level 0)
+        0xF038_1F18,
+        0x0006_0200, // image_get_resinfo v[2:5], v0, s[24:31] dmask:0xf dim:CUBE unorm
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E02_021A, // v_mov_b32 v1, s26 (dword 2: width's high bits and height)
         0xE070_0000,
         0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
         0xBF81_0000, // s_endpgm
@@ -1355,8 +1384,8 @@ fn absdiff_translates() {
 }
 
 /// The DS instructions whose LDS address is M0's (and the lane's) translate (values:
-/// `baremetal-gpu` `addr_tests`), except an append or consume where the host splits the console's
-/// wave (wave64 on 32-lane host waves), which needs one atomic for both halves.
+/// `baremetal-gpu` `addr_tests`). An append or consume where the host splits the console's wave
+/// (wave64 on 32-lane host waves) makes one atomic for both halves (values: `split_wave_tests`).
 #[test]
 fn lds_instructions_addressed_by_m0_translate() {
     use crate::native::tests::{fspx, fspx_resource};
@@ -1393,8 +1422,9 @@ fn lds_instructions_addressed_by_m0_translate() {
         translate_with(&program(ds, false, threads), host32).unwrap();
     }
     // Divergent `ds_append` in a 2-wave (128-thread) group where wave 1 skips the branch cannot
-    // meet at a group barrier and stays refused with `DIVERGENT_EXCHANGE`, while the 1-wave
-    // (64-thread) version lowers via lockstep.
+    // meet at a group barrier on the fast path (`DIVERGENT_EXCHANGE`); the communicating
+    // schedule takes it, its exchanges outside the lane guard (values: `baremetal-gpu`
+    // `split_wave_tests`). The 1-wave (64-thread) version lowers via lockstep.
     let div_code = [
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202,
@@ -1419,7 +1449,11 @@ fn lds_instructions_addressed_by_m0_translate() {
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
     translate_with(&div_prog(64), host32).unwrap();
-    let err = translate_with(&div_prog(128), host32).err();
+    for threads in [128, 256] {
+        translate_with(&div_prog(threads), host32).unwrap();
+    }
+    let fast = Options { no_comm_waves: true, ..host32 };
+    let err = translate_with(&div_prog(128), fast).err();
     assert!(
         matches!(err, Some(ShaderError::Unsupported { what: super::lower::DIVERGENT_EXCHANGE, .. })),
         "{err:?}"
@@ -3527,8 +3561,10 @@ fn a_32_lane_wave_translates_in_lockstep_where_the_fast_path_refuses() {
 
 /// [`SPILLED_JOIN_32`] with an `s_barrier` of its own. Each wave of a lockstep group follows its
 /// own program counter, so lockstep takes a barrier every thread reaches once (before the end)
-/// in a group of any size, and refuses one in the outer if's body in a group of several waves,
-/// where a wave that skips the body would leave the host's group barrier short of threads.
+/// in a group of any size. One in the outer if's body is reached by a wave whose lanes enter it
+/// and skipped by one that ends there: the console's barrier does not wait for a wave that ended,
+/// so it is taken too. With a barrier at the end as well, a wave that skips the body would pair
+/// that one with the others' first: refused in a group of several waves.
 #[test]
 fn a_32_lane_program_runs_in_lockstep_with_a_barrier_every_wave_reaches_once() {
     let mut once = SPILLED_JOIN_32.to_vec();
@@ -3543,8 +3579,77 @@ fn a_32_lane_program_runs_in_lockstep_with_a_barrier_every_wave_reaches_once() {
     let mut body = SPILLED_JOIN_32.to_vec();
     body[at] = 0xBF88_0004;
     body.insert(at + 1, 0xBF8A_0000);
-    emit_cs(&body, false, 32, false).unwrap();
-    let err = emit_cs(&body, false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    for threads in [32, 64] {
+        if let Err(e) = emit_cs(&body, false, threads, false) {
+            panic!("{threads}: {e}");
+        }
+    }
+    let mut both = body.clone();
+    both.insert(both.len() - 1, 0xBF8A_0000); // END: s_barrier
+    emit_cs(&both, false, 32, false).unwrap();
+    let err = emit_cs(&both, false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
+}
+
+/// Every lane writes LDS word 0 and the group reads it back after a barrier: a first lane read
+/// the waves' branch to a barrier tests, while in that phase each thread also writes its own
+/// dword at `12 * thread id + off` (the tiled lighting's group flag, issue #1). With `off` 4 the
+/// array starts past word 0, so every wave reads the word alike and lockstep takes the barrier;
+/// with `off` 0 thread 0's write is word 0 itself: refused.
+#[test]
+fn a_flag_word_past_a_per_thread_array_is_read_alike_by_the_group() {
+    let program = |off: u32| {
+        // After [`SPILLED_JOIN_32`] (which the fast path refuses), with EXEC whole again.
+        let mut w = SPILLED_JOIN_32[..SPILLED_JOIN_32.len() - 1].to_vec();
+        w.extend([
+            0xBEFE_03C1, // END: s_mov_b32 exec_lo, -1
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0xD834_0000,
+            0x0000_0003, // ds_write_b32 v3, v0
+            0xBF8A_0000, // s_barrier
+            0xD8D8_0000,
+            0x0200_0003, // ds_read_b32 v2, v3
+            0x1608_008C, // v_mul_u32_u24 v4, 12, v0
+            0xD834_0000 | off,
+            0x0000_0004, // ds_write_b32 v4, v0 offset:off
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E18_0502, // v_readfirstlane_b32 s12, v2
+            0xBF06_800C, // s_cmp_eq_u32 s12, 0
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0xBF8A_0000, // s_barrier
+            0xBF8A_0000, // s_barrier
+            0xBF81_0000, // s_endpgm
+        ]);
+        w
+    };
+    if let Err(e) = emit_cs(&program(4), false, 64, true) {
+        panic!("{e}");
+    }
+    let err = emit_cs(&program(0), false, 64, true).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains("barrier"), "{err:?}");
+}
+
+/// A barrier behind a branch on a user SGPR, with another after the join: every wave of the
+/// group takes the branch the same way, so lockstep takes both barriers in a group of several
+/// waves. Behind a branch on a first lane read of a VGPR, which each wave reads of its own
+/// lanes, a wave that skips the first would pair the second with the others' first: refused.
+#[test]
+fn a_barrier_behind_a_branch_the_whole_group_takes_alike_runs_in_lockstep() {
+    let program = |first_lane: bool| {
+        let mut w = SPILLED_JOIN_32.to_vec();
+        let end = w.len() - 1;
+        let test: &[u32] = if first_lane {
+            &[0x7E18_0500, 0xBF06_800C] // v_readfirstlane_b32 s12, v0; s_cmp_eq_u32 s12, 0
+        } else {
+            &[0xBF06_8004] // s_cmp_eq_u32 s4, 0 (a user SGPR)
+        };
+        let mut tail = test.to_vec();
+        tail.extend([0xBF85_0001, 0xBF8A_0000, 0xBF8A_0000]); // s_cbranch_scc1 +1; s_barrier; s_barrier
+        w.splice(end..end, tail);
+        w
+    };
+    emit_cs(&program(false), false, 64, false).unwrap();
+    let err = emit_cs(&program(true), false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
 }
 
