@@ -931,6 +931,67 @@ through a join; refused through the join with one guard), and on Metal
 (translated with 0 on `dev`) and `a_guarded_write_keeps_a_join_in_the_lanes_outside_it` (7 and 5
 kept through a join, not 0).
 
+#### Which lanes read a kept value (#135)
+
+On the 21,574-shader world corpus, #52 refused 1,421 programs that translated before it (1,194 "the
+first half of an interpolation"; the rest lane masks, descriptors and others, each the reason a
+kept value had no form). Switching the guarded-write rule off locally gave back 1,416 of them (1,410
+with the same output as before #52); the other 5 are #52's own first-lane decisions (two title
+barriers, two lane-mask/data joins, one opaque lane mask). The rule was right that lanes outside a
+guard read what they hold, but it asked about too many lanes in three places:
+
+* **The guard.** A link of the chain stood for the lanes outside the writer's EXEC. EXEC's lane
+  mask also holds how a lane got there (a loop's mask of lanes still waiting, a branch's
+  condition), so lanes that never reached the write looked as if they kept the old value. In
+  the lowering a guarded write is `select(guard, new, old)` with the structuriser's condition
+  beyond reaching the instruction (`Structured::guards`, `Lower::guard`). A lane that reads the
+  result reached the write, so it keeps the old value only where that condition fails. Each link
+  now records it too (`Kept::guard`, when the write's guard is the one `Lower::guard` made last;
+  unknown otherwise, as for DPP), beside EXEC.
+* **The reader's block.** A lane that runs an instruction reading only its own lanes
+  (`exec_reader`) has reached the instruction's block, so what holds in every lane entering it
+  (`Structured::reach`) holds in the reader. After a waterfall loop (`v_readfirstlane_b32`,
+  `v_cmpx_eq`, `s_andn2_wrexec`, back) that says a lane left on a pass whose compare held, the
+  pass that wrote the register. Not under console flow, where every lane goes the wave's way, and
+  not for a reader of other lanes (DPP, lane reads), which may read a lane that never got there.
+* **The kept phi's edges.** `read_kept` marked a kept phi read in every lane, and `live_edges`
+  followed a kept phi with only the facts of the edge it came in on. An edge no keeping lane
+  takes then looked read: typically the `s_cbranch_execz` edge past an if's then arm, which only
+  lanes outside the then arm take, while the else arm's write keeps the join in the then arm's
+  lanes only. The first half of an interpolation left on that edge then refused the join. Both now
+  carry what holds in the keeping lanes into the walk (`Lower::kept_reads`, `kept_chain`).
+
+Measured on the world corpus (dev 3926a6a4 against this change, all 21,574 containers): 1,031
+newly translated, no regressions. 1,005 of them give the same output as before #52. Of the other
+26, 18 are #52's intended reading of kept values (a kept join now gives its lanes their value, not
+0; with the kept phis not followed they give the pre-#52 output), 2 changed through #52's other
+parts (the same output as `dev` with the guarded-write rule off), and 6 are a later retry of the
+same shader translating where the first form still refuses ("barycentrics read directly"). 77
+programs that translated on `dev` give the pre-#52 output again: #52 made a kept phi's edge live
+that no keeping lane takes. The 2,352-shader setup corpus: 1 newly translated
+(`pixel_fe42de34222ba196`, one of #52's 7), nothing else changed.
+
+Still refused: 390 of the 1,421. 5 are #52's first-lane decisions above. The other 385 are kept
+values with no form that this change does not show unread:
+
+* **Read by other lanes (101).** A DPP read (`quad_perm`, the derivatives' differences) reads a
+  neighbour that may not have taken the write. Per-lane facts say nothing about that lane, so the
+  read stays as #52 made it. A first version applied them anyway and translated these.
+* **Helper lanes reading a first half.** A pixel program samples or loads under the exact mask
+  (`s_and_saveexec` with the mask saved before `s_wqm`, or `s_mov exec, sN`) in whole-quad code,
+  even in a waterfall loop, so helper lanes keep the register's old value, a first interpolation
+  half, and a later whole-quad instruction reads it there (seen in `04d356e8535c3513` and
+  `044f6f39140cf310`; before the DPP change above, 155 of 284 left failed at a sample or load). On
+  the console they read the partial interpolation; before #52 we gave them 0. Only derivatives
+  see helper lanes, but the read is real: translating it needs the first half as a value, not a
+  looser check.
+* The rest have not been taken apart one by one.
+
+Tests: `lower::tests::a_kept_join_is_read_only_along_the_edges_its_lanes_take`,
+`a_narrower_reader_reads_a_kept_join_only_in_its_lanes`, `a_waterfall_loops_lanes_leave_it_written`
+(each translates here and is refused on `dev`; each has a variant that keeps a value with no form
+in a lane that reads it, or reads other lanes, and stays refused).
+
 ### A lane mask read after a loop its lanes leave apart
 
 Per-lane control flow lets each lane leave a loop at its own pass, with every value as its own
