@@ -18971,7 +18971,18 @@ impl<'a> Lower<'a> {
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 let read = live.contains(&(phi.value, n));
-                let x = match (self.vals.get(&arg).copied(), bit) {
+                // A root parameter is loaded on its first use, in the entry block (`user_at`). A
+                // join can be that first use (#272): an input that one arm copies away and back
+                // reaches the join unread on the other, so it is loaded here.
+                let val = match self.vals.get(&arg).copied() {
+                    None if let Some(&(param, dword)) = self.params.get(&arg) => {
+                        let val = self.user(param, dword);
+                        self.vals.insert(arg, val);
+                        Some(val)
+                    }
+                    val => val,
+                };
+                let x = match (val, bit) {
                     // A guarded write whose lanes outside the guard keep a value with no DXIL
                     // form, read past the join (#5): they read 0.
                     #[cfg(test)]
