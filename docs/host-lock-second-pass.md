@@ -80,12 +80,19 @@ whole duration including its one wait. Byte copies already run without `TITLE`.
 Mirrors remain eager: heap-indexing shaders and auxiliary heap tables can observe
 entries outside bound tables, so deferring arbitrary writes is not justified.
 
-Pipeline/topology/viewport/scissor/blend/stencil/index/vertex setters, scalar root
-updates, and plain buffer-copy/value-write recording use the list mutex alone.
-`list_local` counts these calls. Replacing a root table can drop a shared `Rc` and
-falls back to the ordered global-plus-list locks (`list_fallback`). Draw preparation,
-table/heap binding, list reset/destruction, and fence queries retain their shared
-state locks. Fence queries also perform completion/copy-back work.
+Pipeline/topology/viewport/scissor/blend/stencil/index/vertex setters (including
+`IASetIndexBuffer`), non-table scalar root updates, and plain
+buffer-copy/value-write/memory-wait (`Wait*ValueX`) recording use the list mutex
+alone under `BAREMETAL_LIST_LOCAL`. On top of that, `BAREMETAL_LIST_BINDS_LOCAL`
+(on unless `0`, and off when `BAREMETAL_LIST_LOCAL=0`) keeps `SetDescriptorHeaps`,
+`Set*RootDescriptorTable`, scalar root overwrites of pending tables, list `Reset`,
+and warm-cache draw/dispatch/indirect pipeline hits on the list mutex as well.
+`list_local` counts these calls. Published heaps and pipelines wrap their `Title`-owned
+`Rc` handles inside `Arc<TitleOwned<T>>` so worker threads only touch atomic `Arc`
+refcounts; overwritten root tables, reset lists, and last-dropped wrappers move onto
+`RETIRED` for drop under `TITLE`, eliminating `list_fallback`. Cold pipeline/heap
+misses, render-target binds, clears, texture copies, list destruction, and fence
+queries retain `TITLE`. Fence queries also perform completion/copy-back work.
 
 Texture probes snapshot CPU metadata under `TITLE`, read/hash title memory outside
 it, then apply only still-current results. Serial, last-upload hash, upload count,
@@ -93,12 +100,17 @@ and GPU ownership reject results invalidated during the unlocked interval.
 `sync_probe` times the unlocked work; `probe_reads` counts reads and `probe_stale`
 counts rejected results. The hot and blank working sets are capped at 1,024
 snapshots each per submission, with the existing separate 2 ms budgets, minimum
-32 visits, whole-read budgets, and round-robin continuation. Unvisited keys remain
-tracked by the background scanner; tracking is not discarded to impose the work
-bound. Large sets can take additional submissions to visit. Whole reads, hashing,
-and staging detile already ran outside `TITLE` and continue to do so. Final Metal
-uploads and host bookkeeping still hold it. CPU tests compare probe policy, reject
-release/replacement/upload/GPU-write races, and check bounded work and fairness.
+32 visits, whole-read budgets, and round-robin continuation. With
+`BAREMETAL_PROBE_PER_FRAME=1`, `Title::probe_jobs` shares one `2 * PROBE_BUDGET`
+budget across all submissions of a presented frame (`Title::round_probe_budget`,
+fed back from `read_probes` through `Title::apply_probes`) and caps post-budget
+snapshots at `MIN_SYNC_HOT` (32), matching the locked reference path (#111).
+Unvisited keys remain tracked by the background scanner; tracking is not discarded
+to impose the work bound. Large sets can take additional submissions to visit. Whole
+reads, hashing, and staging detile already ran outside `TITLE` and continue to do so.
+Final Metal uploads and host bookkeeping still hold it. CPU tests compare probe
+policy, reject release/replacement/upload/GPU-write races, and check bounded work,
+per-frame budget sharing, and fairness.
 
 Before unlocking, `TitleGuard` publishes whether held work, outstanding fence
 signals, or copy-back work remain. Timer ticks with none of these obligations skip
@@ -115,7 +127,8 @@ All changes default on. Each switch below set to `0` restores its reference path
 | `BAREMETAL_BUFFER_FAST` | Original pool lookup, raw-buffer snapshots, Metal entry ownership path |
 | `BAREMETAL_TABLE_CLEAN` | Scan every bound table at every remirror |
 | `BAREMETAL_MIRROR_BATCH` | One acquisition per copied descriptor |
-| `BAREMETAL_LIST_LOCAL` | All list recording takes `TITLE` |
+| `BAREMETAL_LIST_LOCAL` | All list recording (including `IASetIndexBuffer` and `Wait*ValueX`) takes `TITLE` |
+| `BAREMETAL_LIST_BINDS_LOCAL` | Root-table/heap binds, scalar overwrites of tables, list reset, and pipeline cache hits take `TITLE` (`IASetIndexBuffer`/`Wait*ValueX` still follow `BAREMETAL_LIST_LOCAL`, and the `Guessed::made` tuple key, `execute_indirect` diagnostic gating, `with_list_raw` target/clear/copy paths, single-pass `build_segments`, and batched `DREW` updates stay active) |
 | `BAREMETAL_SYNC_PROBES_OFFLOCK` | Probe reads under `TITLE` |
 | `BAREMETAL_TIMER_IDLE` | Every timer tick acquires `TITLE` |
 | `BAREMETAL_MIRROR_CACHE` | Disable decoded snapshot replay, including typed snapshots |
@@ -170,3 +183,25 @@ compilation without execution; 69 selected CPU tests, including residency and
 frame accounting; the 33 host mirror tests also with mirror cache, table clean,
 and buffer fast paths disabled; three CPU benchmarks and the table-clean-off
 comparison. No Metal-dependent test or game was run. Changes remain uncommitted.
+
+## Following the title's pages only where they changed
+
+`BAREMETAL_FOLLOW_CHANGED=0` makes following the title's pages under heap buffer views (`NativeHost::follow_title_pages`) walk every followed view again, as before. On by default it walks only the views over title ranges whose mappings changed since the last look, from the pool table's change log (`PoolTable::changed_since`, the last 16,384 changes); every view when the log does not reach back that far. A world heap follows ~800,000 views and the look ran ~5 times a frame (the pool table changes thousands of times a second while the world streams): ~65 ms a frame under the lock, ~25 ms with this.
+
+## Deferred descriptor mirrors
+
+`BAREMETAL_MIRROR_DEFER=1` (off by default) defers the mirrors of descriptor copies (`CopyDescriptors`) into view and sampler heaps: a title thread that copies while another thread holds the host lock queues `(handle, record)` (the 12-byte descriptor record) and goes on; whoever takes the lock next mirrors the queue first, in order, skipping any entry whose slot no longer holds that 12-byte record (so a view created directly over a queued copy slot before drain is not miscounted as a copied record in `covered_history`), and every submission, sync and heap release still sees every descriptor copied before it (`heap_released` takes the lock, so a heap's queued mirrors are made before it goes). Two kinds are never queued: a view's creation (its mirror places the texture it names, and a queued mirror reads the slot when it is drained, by which time the title may have reused it), and a mirror into a heap that is not a view or sampler heap (render target and depth heaps are released without the lock). Title threads waited ~0.8 to 1.58 s a world frame (summed) in mirrors on dev (~0.72 to 0.96 s with the queue; most of the wait is in creations). `mirrors_deferred` counts the queued ones with `BAREMETAL_TRACE_FRAME_TIME=1`. Tests keep it off (they free records without releasing a heap); the queue's own tests turn it on for their threads.
+
+## Per-frame probe budget on the off-lock path (#111, #23)
+
+When texture probes moved outside `TITLE` (`BAREMETAL_SYNC_PROBES_OFFLOCK`, on unless `0`), `BAREMETAL_PROBE_PER_FRAME=1` stayed wired only to the locked fallback (`Title::sync_jobs_within`). `BAREMETAL_PROBE_PER_FRAME` is now a `textures::switch` flag (`=1` on, `=0` or unset off) shared by `sync_jobs_within` and `probe_jobs` (`Title::round_probe_budget`, `Title::record_probe_time`). `ProbeJobs` carries the frame number and remaining per-round budget, capping each round's snapshot under `TITLE` at `MIN_SYNC_HOT` (32) once the frame's `2 * PROBE_BUDGET` is spent; `read_probes` enforces `jobs.budget` and returns per-round elapsed durations; `apply_probes` records the frame's probe time and reports `SyncCost` when `BAREMETAL_TRACE_TEXTURE_SYNC=1`. Measured on an M5 Pro, 48 GB (Series S, headless settled world frames with `BAREMETAL_TEXTURE_SCAN_MBPS=300`, 28 November): median `sync_probe` drops from 87.7 to 12.4 ms/frame (`probe_reads` 30,617 to 2,667), `hold_sync` under `TITLE` drops from 32.0 to 15.8 ms/frame, and settled frame wall time drops from 249.4 ms (4.01 fps) to 210.0 ms (4.76 fps). Test: `offlock_probe_tests::offlock_probe_per_frame_shares_one_budget_per_frame_and_caps_exhausted_rounds`.
+
+## List-local binds, resets, and warm pipeline hits (#127, #23)
+
+`BAREMETAL_LIST_BINDS_LOCAL` (on unless `0`, disabled when `BAREMETAL_LIST_LOCAL=0`; `native/list_local.rs`) moves `Set*RootDescriptorTable`, `SetDescriptorHeaps`, `Reset`, `IASetIndexBuffer`, `Wait*ValueX`, scalar root overwrites of tables, and warm-cache pipeline hits (`Dispatch`, `DispatchX`, `DispatchMesh`, `DrawInstanced`, `DrawIndexedInstanced`, `ExecuteIndirect`) off `TITLE` onto each list's own mutex:
+
+- **Safe `Rc` ownership (`TitleOwned<T>` + `RETIRED`):** `NativeHeap`, `ComputePso`, `MetalRenderPipeline`, and `Binding` use non-atomic `Rc` internally. `TitleOwned<T>` wraps each `Rc<T>` inside an `Arc` so worker threads only clone/drop atomic `Arc`s; if the last `Arc` drops outside `TITLE`, `Drop` moves the `Rc<T>` by value onto `RETIRED` without touching its `Rc` refcount. `reset_list` moves the previous `MetalList` onto `RETIRED` via `std::mem::take`, and `lock()`, `try_lock()`, and `TitleGuard::drop` drain `RETIRED` in a cascading loop while `TITLE` is held.
+- **Published heap and pipeline mirrors (`PUBLISHED_HEAPS`, `PUBLISHED_PIPES`):** realized descriptor heaps and compiled/refused pipelines (`t.pipelines`, `t.console_pipes`, `t.rect_pipes`, `t.thread_pipes`, and `Guessed::made`, excluding `put_off` entries) are published under `RwLock` mirrors keyed by stack-allocated `CompactTargets` and `CompactStrides` keys with zero heap allocation on lookup.
+- **Single-pass segment assembly (`with_list_raw` + `build_segments`):** render-target binds, clears, and texture copies leave `FastState` untouched (`with_list_raw`, updating `sync_targets` on `OMSetRenderTargets`), and `submit` merges plain `Cmd`s and `FastCmd`s by `(segment, plain_cmd_pos)` in a single pass directly into the submission snapshot without mutating or double-cloning list state. Eager `flow_words` (`mach_vm_read_overwrite`) and `format!` work in `execute_indirect`, string keys in `Guessed::made`, and per-record `DREW` mutex acquisitions in indirect/mesh dispatches are also gated or deduplicated.
+
+Measured on `dev` (`e176667f`) on an M5 Pro, 48 GB (Series S, paired 220 s headless runs with `BAREMETAL_TEXTURE_SCAN_MBPS=300` and `BAREMETAL_TRACE_FRAME_TIME=1`, settled lit-world frames `draws >= 2000`, `wall < 600 ms`, `submits = 28`): median `hold_list` drops from 14.50 to 0.40 ms/frame (-97.2%), `lock_takes` from 36,848 to 18,288.5 (-50.4%), `list_local` rises from 13,431 to 32,027 (+138.5%), `list_fallback` drops from 43 to 0, `lock_held` from 231.00 to 211.45 ms/frame (mean 246.35 to 223.01 ms), summed `lock_wait` from 1,054.20 to 884.85 ms/frame (mean 1,132.08 to 930.83 ms, -17.8%), and settled frame `wall` drops from 320.00 ms (3.12 fps) to 288.25 ms (3.47 fps) (-31.75 ms, +11.2%; mean 338.56 to 301.73 ms, -36.83 ms, +12.2%). Test: `list_local::tests::root_table_reset_and_interleaved_commands_record_while_title_is_held`.
