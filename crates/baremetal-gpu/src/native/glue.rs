@@ -2560,7 +2560,7 @@ fn pass_present(resource: This) {
         WORLD.fetch_add(1, Ordering::Relaxed);
     }
     static KEY_MODE: OnceLock<bool> = OnceLock::new();
-    let key_mode = *KEY_MODE.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES_KEY").is_ok_and(|v| v.trim() == "1"));
+    let key_mode = *KEY_MODE.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_PASSES_KEY"));
     let pressed = key_mode && PASS_KEY.swap(false, Ordering::Relaxed);
     if window_opens(key_mode, pressed, WORLD.load(Ordering::Relaxed), skip, left) {
         LEFT.store(presents, Ordering::Relaxed);

@@ -4154,6 +4154,50 @@ fn a_barrier_loop_of_two_trips_unrolled_sums_its_vote_twice_on_the_gpu() {
 }
 
 #[test]
+fn a_barrier_loop_counted_to_a_user_sgpr_runs_as_a_loop_and_sums_its_vote_on_the_gpu() {
+    // The loop above with its bound in user SGPR `s4` (#273): not a constant, so `unroll.rs`
+    // cannot unroll it, and the retry takes the barrier in the loop as it is, every wave making
+    // the same trips. With `s4` 2 it gives the unrolled form's 2,720; with 3, 40 * 34 * 3.
+    let w = [
+        0xBEA1_0380, // s_mov_b32 s33, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xD834_0000,
+        0x0000_0101, // ds_write_b32 v1, v1
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        // loop:
+        0xBE9C_047E, // s_mov_b64 s[28:29], exec
+        0x7DA8_00A8, // v_cmpx_gt_u32 exec, 40, v0
+        0xBF88_0005, // s_cbranch_execz over the add
+        0x7D82_0085, // v_cmp_lt_u32 vcc, 5, v0
+        0xBE86_106A, // s_bcnt1_i32_b64 s6, vcc
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0xD800_0000,
+        0x0000_0201, // ds_add_u32 v1, v2
+        0xBEFE_041C, // s_mov_b64 exec, s[28:29]
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x8121_8121, // s_add_i32 s33, s33, 1
+        0xBF06_0421, // s_cmp_eq_u32 s33, s4
+        0xBF84_FFF2, // s_cbranch_scc0 loop
+        0xD8D8_0000,
+        0x0200_0001, // ds_read_b32 v2, v1
+        S_WAITCNT_LGKM,
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    for (trips, want) in [(2, 2720), (3, 4080)] {
+        let got = run_io(&w, 1 << 15, 128, trips);
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got, [want; 128], "{trips} trips");
+    }
+}
+
+#[test]
 fn barrier_loops_that_halve_their_counter_are_unrolled_and_sum_their_vote_each_trip_on_the_gpu() {
     // The loop above with a counter halved each trip, as group reductions do (#288): from 512 by
     // `s_lshr_b32` until it is 0 (10 trips, more than the 8 the unroller took before), and from 48

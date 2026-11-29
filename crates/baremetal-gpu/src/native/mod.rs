@@ -14,6 +14,8 @@
 //! physical-memory observer forwards to.
 
 /// Whether environment variable `$name` is set, read once per call site (draws ask per draw).
+/// For an on/off switch use `baremetal_core::env_on!` instead: it reads `1` (any non-zero number)
+/// as on, `0`, empty and unset as off, and warns once on any other value (#276).
 macro_rules! env_set {
     ($name:literal) => {{
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
