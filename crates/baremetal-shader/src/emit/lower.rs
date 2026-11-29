@@ -7442,12 +7442,14 @@ impl<'a> Lower<'a> {
                     let b = self.s.m.cmp(self.cur, pred::NE, any, z);
                     self.vals.insert(scc, Val::Bit(b));
                 }
-                // With the mask in the low dword (a 32-lane mask), SCC as for any write of it (below).
+                // With the mask in the low dword (a 32-lane mask): some lane of the mask, or the
+                // data dword non-zero (the console's SCC is the whole 64-bit result's).
                 (Some(scc), _) => {
                     if let Some(lo) = lo
                         && self.mask_data != MaskData::None
                     {
-                        self.mask_scc.insert(scc, (lo, None));
+                        let data = copies.iter().zip(&vals).find(|(_, x)| x.is_some()).map(|(&(w, _), _)| w);
+                        self.mask_scc.insert(scc, (lo, data));
                     }
                     self.vals.insert(scc, Val::Missing(LANE_MASK));
                 }

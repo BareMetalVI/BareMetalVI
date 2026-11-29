@@ -1352,8 +1352,9 @@ result's: some lane of the mask, or the data dword non-zero. With the mask in th
 
 In the lit world (28 November, `BAREMETAL_CONSOLE_COMPUTE=1 BAREMETAL_PAIRED_WAVES=1 BAREMETAL_STALE_JOINS=1`), the
 world bound 35 refused compute programs, 21 of them for this; all 21 translate with the change. On a 333-program
-corpus of world compute programs (sweep with those switches, on the stale-joins branch #91): 204 to 288 translated,
-no regression. Programs that translated before change DXIL bytes where they had the data dword without a number,
+corpus of world compute programs (sweep with those switches): on `dev`, 102 to 143 translated, no regression, 21 more
+now refused further on for a descriptor or constant buffer descriptor read as data (the stale-join shape of #91); on
+the stale-joins branch #91, 204 to 299. 27 programs that translated before (on `dev`) translate to other bytes. Programs that translated before change DXIL bytes where they had the data dword without a number,
 tolerated only where nothing live reads it: a non-effect instruction that read it gave no code and now does, a phi
 edge proven dead or unread got `i32 0` and now gets the true value, a read edge went through `copied_number`, the
 same value built elsewhere. A review traced each path: no live read changes value. Test:
