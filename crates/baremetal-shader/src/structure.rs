@@ -1590,8 +1590,7 @@ impl<'a> Lanes<'a> {
             SplitPair::Select { scc, a, c } => {
                 let (a, d0) = eval_pair(self, a.0, a.1)?;
                 let (c, d1) = eval_pair(self, c.0, c.1)?;
-                let born = self.born(scc);
-                let u = self.b.atom(Atom::Uniform(scc), born);
+                let u = self.select_scc(scc);
                 Some((self.b.ite(u, a, c), d0 || d1))
             }
             SplitPair::Bin {
@@ -1911,8 +1910,7 @@ impl<'a> Lanes<'a> {
                 let (old, d) = self.operand(inst, &dst_op?)?;
                 derived |= d;
                 let scc = inst.read(Reg::Scc)?;
-                let born = self.born(scc);
-                let u = self.b.atom(Atom::Uniform(scc), born);
+                let u = self.select_scc(scc);
                 (self.b.ite(u, a, old), None)
             }
             "not" => {
@@ -1931,8 +1929,7 @@ impl<'a> Lanes<'a> {
             "cselect" => {
                 let (a, c) = (arg(0, self)?, arg(1, self)?);
                 let scc = inst.read(Reg::Scc)?;
-                let born = self.born(scc);
-                let u = self.b.atom(Atom::Uniform(scc), born);
+                let u = self.select_scc(scc);
                 (self.b.ite(u, a, c), None)
             }
             _ => {
@@ -1947,6 +1944,21 @@ impl<'a> Lanes<'a> {
             derived,
             scc,
         })
+    }
+
+    /// Condition of a scalar select (`s_cselect` / `s_cmov`): when `scc` comes from a pixel
+    /// discard (`self.kills`), use the same surviving+helper mask (`self.scc_lane`) that the
+    /// discard's closing branch uses instead of introducing `Atom::Uniform(scc)` (the raw
+    /// mask-op SCC) as a spurious guard on the fallthrough path.
+    fn select_scc(&mut self, scc: Value) -> Bool {
+        if !self.lockstep
+            && self.defs.get(&scc).is_some_and(|at| self.kills.contains(at))
+            && let Some(&m) = self.scc_lane.get(&scc)
+        {
+            return m;
+        }
+        let born = self.born(scc);
+        self.b.atom(Atom::Uniform(scc), born)
     }
 
     fn combine(&mut self, f: &str, a: Bool, c: Bool) -> Option<Bool> {
@@ -3174,6 +3186,99 @@ mod tests {
             assert!(s.masks.contains_key(&exec_w), "inst {idx}");
             assert!(s.active.contains(&exec_w), "inst {idx}");
         }
+    }
+
+    #[test]
+    fn discard_cselect_and_cmov_use_discard_lane_mask_instead_of_uniform_scc() {
+        // Pixel discard followed by `s_cselect_b64 exec, exec, 0; s_cbranch_scc0 .kill_exit`:
+        // `s_andn2_b64` lowers to a host `discard` and keeps `s[4:5]` as the surviving+helper
+        // mask (`scc_lane`). `s_cselect_b64` reading that same SCC must use `scc_lane` too,
+        // leaving the fallthrough block unguarded instead of guarding it with `Atom::Uniform(scc)`.
+        let p = build(
+            &[
+                0xBE84_047E, // s_mov_b64 s[4:5], exec
+                0xBEFE_0A7E, // s_wqm_b64 exec, exec
+                0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0
+                0x8A84_6A04, // s_andn2_b64 s[4:5], s[4:5], vcc
+                0x85FE_807E, // s_cselect_b64 exec, exec, 0
+                0xBF84_0002, // s_cbranch_scc0 -> kill_exit (skip 2 words)
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+                0xF800_0890,
+                0x0000_0000, // kill_exit: exp null off, off, off, off done
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        assert!(!has_any_opaque(&s));
+        assert_eq!(s.discards.len(), 1);
+        assert!(s.discards.contains_key(&(0, 3)));
+        assert_eq!(
+            s.guards[1][0], None,
+            "fallthrough after discard s_cselect must not be guarded by raw SCC"
+        );
+        assert!(matches!(
+            s.exits[0],
+            LaneExit::Branch {
+                when: Bool::FALSE,
+                ..
+            }
+        ));
+
+        // Same for `s_cmov_b64` reading the discard's SCC.
+        let p = build(
+            &[
+                0xBE84_047E, // s_mov_b64 s[4:5], exec
+                0xBEFE_0A7E, // s_wqm_b64 exec, exec
+                0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0
+                0xBE86_0480, // s_mov_b64 s[6:7], 0
+                0x8A84_6A04, // s_andn2_b64 s[4:5], s[4:5], vcc
+                0xBE86_067E, // s_cmov_b64 s[6:7], exec
+                0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+                0xBF84_0002, // s_cbranch_scc0 -> kill_exit (skip 2 words)
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+                0xF800_0890,
+                0x0000_0000, // kill_exit: exp null off, off, off, off done
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        assert!(!has_any_opaque(&s));
+        assert_eq!(s.discards.len(), 1);
+        assert!(s.discards.contains_key(&(0, 4)));
+        assert_eq!(
+            s.guards[1][0], None,
+            "fallthrough after discard s_cmov must not be guarded by raw SCC"
+        );
+
+        // Negative: a non-discard `s_andn2_b64` (branch target is NOT a kill exit) must keep
+        // `Atom::Uniform(scc)` on `s_cselect_b64`, because its wave-wide SCC is 1 in every lane
+        // whenever any lane survives (not per-lane).
+        let p = build(
+            &[
+                0xBE84_047E, // s_mov_b64 s[4:5], exec
+                0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0
+                0x8A84_6A04, // s_andn2_b64 s[4:5], s[4:5], vcc
+                0x85FE_807E, // s_cselect_b64 exec, exec, 0
+                0xBF84_0002, // s_cbranch_scc0 -> other (skip 2 words)
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+                0x7E02_0282, // other: v_mov_b32_e32 v1, 2 (not a kill exit)
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        assert!(s.discards.is_empty());
+        let scc = p.blocks[0].insts[2].write(Reg::Scc).unwrap();
+        let g = s.guards[1][0].expect("non-discard s_cselect must keep Atom::Uniform(scc)");
+        assert_eq!(
+            s.bools.node(g),
+            Some((Atom::Uniform(scc), Bool::FALSE, Bool::TRUE))
+        );
     }
 
     #[test]

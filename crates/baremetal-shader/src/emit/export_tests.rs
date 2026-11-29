@@ -885,3 +885,88 @@ fn compressed_export_to_integer_targets_unpacks_16bit_integer_halves() {
     let err = lowered(HwStage::Ps, io(), &int_only, vec![bad, sint], vec![]).err().expect("refused");
     assert!(err.to_string().contains("compressed export to an integer target"), "{err}");
 }
+
+/// Pixel discard followed by `s_cselect_b64 exec, exec, 0; s_cbranch_scc0 .kill_exit`:
+/// `s_andn2_b64` lowers to a host `discard` and `s_cselect_b64` uses its surviving+helper
+/// lane mask instead of forcing lowering of the raw mask-op SCC (which would read the live
+/// mask as data and refuse on wave64 pixel shaders).
+#[test]
+fn pixel_discard_cselect_exec_translates_without_reading_live_mask_as_data() {
+    // Discard inside a narrowed branch where `s[4:5]` (the live-lane mask) is joined at a phi
+    // and holds lanes outside the branch's EXEC: without `select_scc`, `s_cselect_b64 exec, exec, 0`
+    // keeps `Atom::Uniform(scc)` of `s_andn2_b64 s[4:5], s[4:5], exec`, forcing lowering to read
+    // `s[4:5]` as data and refuse ("a lane mask holding lanes elsewhere read as data").
+    let words: [u32; 22] = [
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xBE84_047E, // s_mov_b64 s[4:5], exec
+        0xBEFE_0A7E, // s_wqm_b64 exec, exec
+        0x7C02_00F0, // v_cmp_lt_f32 vcc, 0.5, v0 (v0 = SV_Position.x)
+        0xBE88_246A, // s_and_saveexec_b64 s[8:9], vcc
+        0xBF88_0001, // s_cbranch_execz +1
+        0x8A84_7E04, // s_andn2_b64 s[4:5], s[4:5], exec (creates phi for s[4:5])
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        0x7C02_00F2, // v_cmp_lt_f32 vcc, 1.0, v0
+        0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+        0xBF88_0004, // s_cbranch_execz -> join (skip 4 dwords)
+        0x8A84_7E04, // s_andn2_b64 s[4:5], s[4:5], exec (discard)
+        0x85FE_807E, // s_cselect_b64 exec, exec, 0
+        0xBF84_0005, // s_cbranch_scc0 -> kill_exit (skip 5 dwords)
+        0x7E04_02F2, // v_mov_b32 v2, 1.0
+        0xBEFE_0404, // join: s_mov_b64 exec, s[4:5]
+        0xF800_180F,
+        0x0202_0202, // exp mrt0 v2, v2, v2, v2 done vm
+        0xBF81_0000, // s_endpgm
+        0xF800_1890,
+        0x0000_0000, // kill_exit: exp null off, off, off, off done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 1 << 8,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let l = lower::lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![element("SV_Position", 0, 3, 0, 4, false)],
+        outputs: vec![element("SV_Target", 0, 16, 0, 4, false)],
+        prims: vec![],
+        mesh_stride: 32,
+        mesh_fit: Default::default(),
+        atomic_locks: false,
+        bvh_no_hit: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        wave32_host: false,
+        zero_copy_memory: false,
+        view_marks: false,
+        rect_list: false,
+        copy_params: [0; 32],
+    });
+    assert_eq!(st.discards.len(), 1);
+    assert!(l.is_ok(), "{:?}", l.err());
+    let l = l.unwrap();
+    assert_eq!(
+        l.output_stores
+            .iter()
+            .filter(|s| s.name == "dx.op.storeOutput.f32")
+            .count(),
+        4
+    );
+}
