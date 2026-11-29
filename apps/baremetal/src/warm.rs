@@ -196,12 +196,88 @@ fn select(files: Vec<(PathBuf, SystemTime)>, first: &[&str]) -> Vec<PathBuf> {
     recent.into_iter().map(|(_, p)| p).collect()
 }
 
+/// The warm-up's cache fingerprint (#19): one hash over the inputs that invalidate the caches
+/// the warm-up fills — exactly the inputs the caches already key on, none of its own. The
+/// translations (`shader_cache`) key every entry on the build key (the translator's sources,
+/// the entry encoding, the loop limit and the `BAREMETAL_*` translation switches) and the run's
+/// translation `Options` (`native::shaders::options`, whose switch set `BAREMETAL_PAIRED_WAVES`
+/// and the `BAREMETAL_NO_*` switches are part of); the Metal libraries and the pipeline
+/// archive key on the translated DXIL and the converter, so they follow the same inputs. Logged
+/// once at startup beside the warm lines and kept as `<cache>/native-shaders/warm-key`; when it
+/// differs from the last run's, one WARN names what is stale. #290 made a cold start visible;
+/// this makes it actionable: "why is my startup slow" is answered by one line.
+fn cache_key() {
+    let parts = [
+        (
+            "translator build key",
+            blake3::Hash::from(*baremetal_gpu::shader_cache::build_key()).to_hex().to_string(),
+        ),
+        ("translation settings", format!("{:?}", shaders::options())),
+    ];
+    let key = fingerprint(&parts);
+    tracing::info!("cache key {key} (build {})", env!("BAREMETAL_GIT_COMMIT"));
+    let Ok(dir) = baremetal_core::Config::load().and_then(|c| c.cache_subdir("native-shaders")) else {
+        return; // nowhere to keep the key beside the caches
+    };
+    let file = dir.join("warm-key");
+    let kept = std::fs::read_to_string(&file).unwrap_or_default();
+    if !kept.is_empty() {
+        let stale = changed(&parts, &kept);
+        if stale.is_empty() {
+            return; // the same key: the file stays as it was, like the caches
+        }
+        tracing::warn!(
+            "cache key {key} differs from the last run's: {} changed; the warm caches are cold this run",
+            stale.join(" and ")
+        );
+    }
+    let text = key_text(&parts);
+    let tmp = file.with_extension("tmp");
+    if std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &file)).is_err() {
+        let _ = std::fs::write(&file, &text);
+    }
+}
+
+/// One hash over the named inputs, in the order given (stably): each as its name, its length
+/// and its value.
+fn fingerprint(parts: &[(&str, String)]) -> String {
+    let mut h = blake3::Hasher::new();
+    for (name, value) in parts {
+        h.update(name.as_bytes());
+        h.update(&(value.len() as u64).to_le_bytes());
+        h.update(value.as_bytes());
+    }
+    h.finalize().to_hex()[..16].to_string()
+}
+
+/// The lines the fingerprint is kept as beside the caches: one "<name>\t<value>" a line.
+fn key_text(parts: &[(&str, String)]) -> String {
+    parts.iter().map(|(n, v)| format!("{n}\t{v}")).collect::<Vec<_>>().join("\n") + "\n"
+}
+
+/// Which of `parts` differ from the lines kept in `text`, in `parts`' order: a name whose line
+/// is missing counts as changed.
+fn changed<'a>(parts: &[(&'a str, String)], text: &str) -> Vec<&'a str> {
+    let mut stale = Vec::new();
+    for (name, value) in parts {
+        let kept = text.lines().find_map(|l| {
+            let (n, v) = l.split_once('\t')?;
+            (n == *name).then_some(v)
+        });
+        if kept != Some(value.as_str()) {
+            stale.push(*name);
+        }
+    }
+    stale
+}
+
 /// Before a run starts the title (`BAREMETAL_PREWARM_FIRST=0` turns it off): the containers the
 /// last runs used are translated on every core, then the compute pipelines of those a run bound
 /// are made into the host's library, while the window shows [`PROGRESS`]. The title's own timers
 /// start with it, and it trips its watchdog after 30 s without a frame, so this cannot wait inside
 /// the title. A warm cache makes it a few seconds of reading. Refusals are counted and shown, never fatal.
 pub fn before_title() {
+    cache_key();
     if std::env::var_os("BAREMETAL_PREWARM_FIRST").is_some_and(|v| v == "0") {
         tracing::info!("no prewarm before the title (BAREMETAL_PREWARM_FIRST=0)");
         return;
@@ -335,6 +411,37 @@ fn translate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cache fingerprint is one hash over the named cache-key inputs: the same inputs give
+    /// the same key, a changed input a different one, and the kept lines name which input went
+    /// stale (a missing line counts, as on a first run).
+    #[test]
+    fn the_cache_fingerprint_is_stable_and_names_what_changed() {
+        let parts = [
+            ("translator build key", "1e0af1c2".to_owned()),
+            ("translation settings", "Options { wave32_host: true }".to_owned()),
+        ];
+        let key = fingerprint(&parts);
+        assert_eq!(fingerprint(&parts), key, "the same inputs, the same key");
+        let mut other = parts.clone();
+        other[0].1.push_str("x");
+        assert_ne!(fingerprint(&other), key, "a changed input, a different key");
+
+        // The kept lines round-trip: nothing stale against themselves, each change named.
+        let text = key_text(&parts);
+        assert!(changed(&parts, &text).is_empty());
+        assert_eq!(changed(&other, &text), ["translator build key"]);
+        other[1].1.clear();
+        assert_eq!(
+            changed(&other, &text),
+            ["translator build key", "translation settings"]
+        );
+        assert_eq!(
+            changed(&parts, ""),
+            ["translator build key", "translation settings"],
+            "a first run's empty file counts everything changed"
+        );
+    }
 
     /// A container a run kept is, after the warm-up, where the run looks for
     /// its translation; a second warm-up finds it there, and a damaged file

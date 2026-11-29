@@ -242,6 +242,13 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// [`build`], for the launcher's cache fingerprint (`warm::cache_key`, #19): the part of every
+/// native-shader cache entry's key a translator change or a translation switch changes. Only
+/// surfaced there; the fingerprint adds no invalidation of its own.
+pub fn build_key() -> &'static [u8; 32] {
+    build()
+}
+
 /// This file, whose `encode` and `decode` define the entries.
 const ENCODING: &[u8] = include_bytes!("shader_cache.rs");
 
