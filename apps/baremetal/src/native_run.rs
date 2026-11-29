@@ -68,7 +68,7 @@ impl ImportResolver for Recording<'_> {
 /// DLLs our runtime serves are never taken from the title's folder; any
 /// other the title ships is (the host has no C++ runtime to offer).
 fn title_dll(dll: &str) -> bool {
-    !baremetal_hle::registry().iter().any(|m| m.serves(dll))
+    !baremetal_hle::registry().iter().any(|m| m.serves(dll)) && crate::native_arch::has_unit(dll)
 }
 
 /// The title DLLs that stubbed imports come from but that were never
@@ -96,9 +96,8 @@ fn bind(
     list: bool,
 ) -> Result<BindReport> {
     let recording = Recording::new(resolver);
-    let report = native::bind_imports(image, &recording, policy)
+    let report = crate::native_arch::bind(image, &recording, policy)
         .with_context(|| format!("binding {name}"))?;
-    image.finalize()?;
     println!(
         "bound          {name}: {} hle, {} host, {} title, {} stubbed",
         report.hle,
@@ -206,6 +205,7 @@ fn load_late(
         let resolver = WithTitleDlls { inner: hle };
         for d in &new {
             note(d);
+            crate::native_arch::attach(&d.name, &d.image)?;
             if d.image.tls().is_some() {
                 tracing::info!(dll = d.name, "populated static TLS for late-loaded DLL");
             }
@@ -241,8 +241,11 @@ pub fn run(
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
+    crate::native_arch::start()?;
     let image = NativeImage::map(&bytes, None)?;
     drop(bytes);
+    // The first image attached is the main one.
+    crate::native_arch::attach(&exe.file_name().unwrap_or_default().to_string_lossy(), &image)?;
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
@@ -278,49 +281,53 @@ pub fn run(
                 None => println!("hang watchdog  left on: unknown build"),
             }
         }
-        let exit = known.and_then(|b| b.lookup_exit);
-        let asked = std::env::var("BAREMETAL_LOOKUP_EXIT").ok();
-        match exit.filter(|_| native::lookup_exit::wanted(asked.as_deref(), LOOKUP_EXIT_DEFAULT)) {
-            Some(e) => {
-                let site = Site { at: e.miss.rva as usize, what: "object lookup's miss path", bytes: e.miss.original };
-                // SAFETY: the image is mapped, writable, and not yet executing.
-                let result = unsafe {
-                    baremetal_loader::resolution::write(
-                        image.base(),
-                        image.info().size_of_image as usize,
-                        &site,
-                        e.miss.replacement,
-                    )
-                };
-                match result {
-                    Patched::Done => {
-                        native::lookup_exit::arm(
+        // The lookup exit and spin sites patch and watch x86 code, so the arm64 host skips them.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let exit = known.and_then(|b| b.lookup_exit);
+            let asked = std::env::var("BAREMETAL_LOOKUP_EXIT").ok();
+            match exit.filter(|_| native::lookup_exit::wanted(asked.as_deref(), LOOKUP_EXIT_DEFAULT)) {
+                Some(e) => {
+                    let site = Site { at: e.miss.rva as usize, what: "object lookup's miss path", bytes: e.miss.original };
+                    // SAFETY: the image is mapped, writable, and not yet executing.
+                    let result = unsafe {
+                        baremetal_loader::resolution::write(
                             image.base(),
-                            native::lookup_exit::Sites {
-                                miss: e.miss.rva as usize,
-                                loop_head: e.loop_head as usize,
-                                ret: e.ret as usize,
-                            },
-                        );
-                        println!("lookup exit    on at +{:#x} (#9)", e.miss.rva);
+                            image.info().size_of_image as usize,
+                            &site,
+                            e.miss.replacement,
+                        )
+                    };
+                    match result {
+                        Patched::Done => {
+                            native::lookup_exit::arm(
+                                image.base(),
+                                native::lookup_exit::Sites {
+                                    miss: e.miss.rva as usize,
+                                    loop_head: e.loop_head as usize,
+                                    ret: e.ret as usize,
+                                },
+                            );
+                            println!("lookup exit    on at +{:#x} (#9)", e.miss.rva);
+                        }
+                        other => println!("lookup exit    not placed at +{:#x}: {other:?}", e.miss.rva),
                     }
-                    other => println!("lookup exit    not placed at +{:#x}: {other:?}", e.miss.rva),
                 }
+                None if exit.is_some() => println!("lookup exit    off (BAREMETAL_LOOKUP_EXIT)"),
+                None => {}
             }
-            None if exit.is_some() => println!("lookup exit    off (BAREMETAL_LOOKUP_EXIT)"),
-            None => {}
-        }
-        if let Some(build) = known {
-            let sites: Vec<native::dump::SpinSite> = build
-                .spin_sites
-                .iter()
-                .map(|r| native::dump::SpinSite {
-                    name: r.name,
-                    start: image.base() + r.start as usize,
-                    end: image.base() + r.end as usize,
-                })
-                .collect();
-            native::dump::add_spin_sites((image.base(), image.info().size_of_image as usize), &sites);
+            if let Some(build) = known {
+                let sites: Vec<native::dump::SpinSite> = build
+                    .spin_sites
+                    .iter()
+                    .map(|r| native::dump::SpinSite {
+                        name: r.name,
+                        start: image.base() + r.start as usize,
+                        end: image.base() + r.end as usize,
+                    })
+                    .collect();
+                native::dump::add_spin_sites((image.base(), image.info().size_of_image as usize), &sites);
+            }
         }
         // SAFETY: before bind/finalize, TLS callbacks, DllMain and the title entry point.
         unsafe {
@@ -355,6 +362,7 @@ pub fn run(
     let dlls = dll::map_title_dlls(image.info(), title_dir, &title_dll)?;
     for d in &dlls {
         note(d);
+        crate::native_arch::attach(&d.name, &d.image)?;
     }
     let chain = WithTitleDlls { inner: resolver };
     let mut stubbed_from = Vec::new();
@@ -498,15 +506,7 @@ unsafe impl Send for Launch {}
 /// bridged ones (the title is Windows x64), the runtime's physical-memory pools feed the GPU's
 /// pool table, and fence events signal the title's event handles.
 fn connect_gpu() {
-    baremetal_gpu::object::set_bridge(baremetal_gpu::object::Bridge {
-        is_bridged: native::is_bridged,
-        copy_of: native::bridged_copy_of,
-        expose: |this, len, area| {
-            // SAFETY: forwarded: a live object of ours whose first word is such a table.
-            unsafe { native::expose_object(this, len, area) }
-        },
-        declare_win64: native::declare_win64,
-    });
+    baremetal_gpu::object::set_bridge(crate::native_arch::gpu_bridge());
     baremetal_hle::modules::xmem_physical::set_observer(Some(std::sync::Arc::new(PoolFeed(
         baremetal_gpu::native::pool_observer(),
     ))));
