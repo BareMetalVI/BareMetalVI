@@ -2976,6 +2976,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // The byte offset of the table's first entry in its heap.
                     (RootType::Table, Root::Table(h, at)) => (*at as u64 * Self::step(h.kind)) as u32,
                     (RootType::Descriptor, Root::View(a)) if u.dword < 2 => {
+                        // The shader computes addresses from these dwords through the page table:
+                        // outside every pool they read zeros (`BAREMETAL_TRACE_SILENT`).
+                        if u.dword == 0 && super::silent::on() && self.memory.mapping_at(*a).is_none() {
+                            let class = super::silent::class(*a, self.own_buffer(*a, 1).is_some());
+                            super::silent::note("root-address", &b.name, u32::from(u.slot), *a, class);
+                        }
                         (a >> (32 * u.dword)) as u32
                     }
                     // A view of the pool holding the root view, and the address's offset in it.
@@ -2991,6 +2997,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         };
                         p.heap = Some(heap.clone());
                         let (view, offset) = self.root_view(&heap, *a);
+                        // The null view pair: the shader reads zeros there (`BAREMETAL_TRACE_SILENT`).
+                        if u.dword != ROOT_VIEW_OFFSET
+                            && super::silent::on()
+                            && view == addr::pair_index(heap.count as u32, 0)
+                        {
+                            let class = super::silent::class(*a, self.own_buffer(*a, 1).is_some());
+                            super::silent::note("root-view", &b.name, u32::from(u.slot), *a, class);
+                        }
                         match u.dword {
                             ROOT_SRV_VIEW => view,
                             ROOT_UAV_VIEW => view + 1,

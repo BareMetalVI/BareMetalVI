@@ -1535,6 +1535,7 @@ In the opening interior room, `77e145c1726c0912` (`8x8x1` threads, Wave32, two w
 
 ## Switches
 
+- `BAREMETAL_TRACE_SILENT=1`: on macOS, counts the places the host hands the GPU zeros instead of what the title asked, without dropping the command; see "Silent zeros" below. Off by default.
 - `BAREMETAL_MIRROR_DEFER=1`: on macOS, the mirrors of descriptor copies into view and sampler heaps made while another thread holds the host lock are queued and made by the next holder, first, instead of waiting; a view's creation is never queued. Off by default; see [Host-lock second pass](host-lock-second-pass.md).
 - `BAREMETAL_CONCURRENT_COMPUTE=0`: open Metal compute encoders with `MTLDispatchType::Serial` instead of `MTLDispatchType::Concurrent` (both untimed and under `BAREMETAL_PASS_TIMING=1`). Concurrent compute is on by default (#129).
 - `BAREMETAL_COMPUTE_BATCH_GATES=0`: gate indirect compute dispatches one by one (`encode_gate`) instead of batching each barrier-free wave's records into a single `[64, 1, 1]` `encode_gates_into` dispatch. Batched wave gating is on by default (#129).
@@ -1644,3 +1645,22 @@ Still dropped, logged once per signature ("indirect execution dropped"), except 
 Direct draws and dispatches have the same caps, applied when they are recorded: see [Caps on direct draws and dispatches](#caps-on-direct-draws-and-dispatches-20).
 
 Type 105 is the console's `DISPATCH_L2` (the GDK reference also names it `DISPATCH_SINGLE`; #40, this was a guess until checked there). Its record is `DISPATCH`'s three group counts, and its argument description carries one more word, the dispatch flags (`D3D12XBOX_DISPATCH_FLAGS`, as `DispatchX` takes). The title passes 0; its stride, 12, fits the record. With the flag `USE_THREAD_DIMENSIONS` (0x20) the counts would be threads: the host does not decode such a signature (`signature::command`), so its executions are dropped and logged once per signature ("indirect execution dropped") instead of run as up to 64 times as many lanes. The other flags (wave32, cache and ordering hints) leave the record as it is.
+
+## Silent zeros: `BAREMETAL_TRACE_SILENT` (#23, #54)
+
+A translated shader reads zeros, without an error, from memory no pool maps. Two places hand it such memory and drop
+nothing, so no `dropped_*` counter sees them: an SRV or UAV root view outside every pool gets the null view pair
+(`addr::mapped_root_view`), and the root dwords a shader computes addresses from look up a null page of the page
+table. List upload memory on the host heap went unseen that way until #138, while the ray-tracing structure
+builder's update read zeros from it. `BAREMETAL_TRACE_SILENT=1` counts each such use, keyed by kind, pipeline
+(`Binding.name`, the shaders' hashes), root parameter and the address's class, and logs the most frequent sixteen
+keys every two seconds:
+
+`silent: <kind> <program> slot=<n> class=<class> n=<count> first=<address>`
+
+Kinds: `root-view` (null view pair), `root-address` (root dwords outside every pool), `upload` (list upload memory
+on the host heap, when no graphics block was given). Classes: `host-heap` (above 2^40, never title memory),
+`host-buffer` (a buffer the host owns, outside the pool table), `unmapped`, `null` (address 0, which a title also
+sets on purpose for a parameter a shader does not read). A key with a real address and a large count is a
+candidate for the next fix; check whether its shader reads that parameter before chasing it. Test:
+`native::silent::tests`.
