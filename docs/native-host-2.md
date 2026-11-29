@@ -1982,3 +1982,9 @@ Swept on the kept corpus (21,598 containers, against `dev` 84d5eba0): 0 newly tr
 - **62 changed outputs take another form:** the fast path now refuses them with `SPLIT_LDS`, and they translate in a retry form that orders their LDS: 34 in the keep-lanes retry (`ir::keep_lanes_to_end`), 18 in the console schedule and 10 in the console flow. 59 have more barriers than before. 3 have fewer (the console schedule replaces scratch release barriers with its existing rendezvous).
 
 The counts come from a local, uncommitted print of `written_calls("dx.op.barrier")` and the split-barrier set in both trees, with `BAREMETAL_TRACE_CONSOLE_FLOW=1` for the form.
+
+## A root constant first read at a join (#272)
+
+A root parameter's SGPR has no value until something reads it: the first read loads it, in the entry block (`user_at`). A join could be that first read and didn't load it. The title copies such a register away, clears it for a 64-bit address (`s_mov_b32 s11, s9`, `s_mov_b32 s9, 0`, a load through `s[8:9]`) and copies it back. Both edges of the join after that branch bring the input itself, and nothing reads it before. Lockstep's paired form found no value on those edges and refused the program with "a join of mismatched values". `fill_phis` now loads such an argument as any first read does. The load sits in the entry block, so it holds on every edge. Test: `console_tests::a_root_constant_first_read_past_a_join_is_loaded_there` (paired form, both arrival orders; refused with that reason without the change).
+
+Swept on the kept corpus (21,598 containers, against #256's branch f2a7e225): 16 newly translated, 0 regressions, 0 changed outputs. The 16 are every program refused with this reason: the 10 that #256 sent to the paired form, and 6 that were already refused on `dev`.
