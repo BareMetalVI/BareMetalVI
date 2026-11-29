@@ -2720,6 +2720,22 @@ holds as the width's low bits only, so a test of the whole dword against 0 would
 some widths for a null view. Tests: `descriptors::tests::buffer_views_give_the_console_descriptor_words`,
 `gfx_refusal_tests::a_buffer_descriptors_record_count_and_type_word_read_as_numbers_translate`.
 
+**A heap entry's dwords read by a vector load (29 November).** Bindless compute programs test a
+heap entry for a null view by reading its record count straight from the resource heap, per lane:
+`global_load_dword` at the heap's address plus the entry's index times 32, offset 8, then a compare
+with 0. The heap holds the title's descriptors, which the host does not keep, so the translator took
+the load for a buffer built around the heap's address and refused it with a misleading "a root UAV or
+typed root view". Such a load now reads the view addresses at the same byte offset (`Lower::heap_words`),
+for dwords 0, 2 and 3 only; dword 1 (held only in part) and dwords 4-7 stay refused, and so do loads
+of part of a dword. Shortcut, marked in the code: the offset's computed part is taken as whole
+descriptors, as for scalar loads. Guess, marked in the code: a texture's dword 2 in the table (its
+size) is non-zero where the title's is, so the null test tells entries apart as on the console. This
+was the only refused work with groups in the #153 room run: `2bffc47bf9036ce6` ([702,1,1]) and
+`121f3539604bca56` ([680,1,1]); every other dropped compute program there was indirect with 0 groups at
+the dispatch (`BAREMETAL_TRACE_RECORDS`). The corpus's other two programs refused this way
+(`4af599f17ac7104a`, `654b8fae9cc91a9f`) translate too. Quick sample (2,687 shaders): no change. Test:
+`gfx_refusal_tests::a_heap_entrys_record_count_read_by_a_vector_load_translates`.
+
 ## Descriptor dwords read as data
 
 The console compiler computes sizes from descriptor bits instead of querying them; those fields

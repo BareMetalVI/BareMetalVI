@@ -112,6 +112,94 @@ fn a_buffer_descriptors_record_count_and_type_word_read_as_numbers_translate() {
     assert!(shader.view_addresses, "they are read from the host's view addresses");
 }
 
+/// A bindless program reads a heap entry's record count with a vector load from the resource
+/// heap itself (`global_load_dword` at heap + index * 32 + 8, a null-view test): the dword comes
+/// from the host's view addresses. It used to be taken for a buffer built around the heap's
+/// address and refused ("a root UAV or typed root view"). Dword 1, which the table holds only in
+/// part, stays refused.
+#[test]
+fn a_heap_entrys_record_count_read_by_a_vector_load_translates() {
+    let lower_at = |offset: u32| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the UAV the result goes to)
+            0x3402_0085, // v_lshlrev_b32 v1, 5, v0 (the lane's heap entry)
+            0x4A06_0206, // v_add_nc_u32 v3, s6, v1 (in the resource heap)
+            0x7E08_0280, // v_mov_b32 v4, 0
+        ];
+        // global_load_dword v2, v[3:4], off offset:<offset>
+        code.extend([0xDC30_8000 | offset, 0x027D_0003]);
+        code.extend([
+            0xBF8C_0000, // s_waitcnt
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        let param = |root, user_data, slot| RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![param(RootType::Table, 4, 0), param(RootType::ResourceHeap, 6, 1)],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: bytes_of(&code),
+        };
+        let p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower::lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            mesh_fit: Default::default(),
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: true,
+            zero_copy_memory: true,
+            view_marks: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            bvh_no_hit: false,
+        })
+    };
+    let l = lower_at(8).expect("a heap entry's dword 2 read by a vector load translates");
+    assert!(l.view_addresses, "it is read from the host's view addresses");
+    let refused = lower_at(4).err().map(|e| e.to_string());
+    assert!(
+        refused.as_deref().is_some_and(|e| e.contains("the view table does not hold")),
+        "dword 1: {refused:?}"
+    );
+}
+
 #[test]
 fn guessed_pixel_computed_buffer_loads_use_title_memory() {
     let mut meta = [0u8; 0x30];

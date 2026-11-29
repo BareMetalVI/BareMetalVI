@@ -1666,6 +1666,11 @@ impl<'a> Lower<'a> {
             }
             if a.param == CODE {
                 (None, off)
+            } else if matches!(
+                self.x.native.layout.get(a.param).map(|p| p.root),
+                Some(RootType::ResourceHeap)
+            ) {
+                return self.heap_words(inst, &a, off, n, sub, guard);
             } else {
                 let src = Source::Built {
                     address: a,
@@ -1739,6 +1744,50 @@ impl<'a> Lower<'a> {
                         .bin(c, if signed { Bin::AShr } else { Bin::LShr }, x, left)
                 }
             };
+            self.write(inst, Reg::V(reg + k as u8), x, guard);
+        }
+        Ok(())
+    }
+
+    /// A `global_load_dword*` from the resource heap itself (a bindless program testing a
+    /// heap entry's record count, say): the heap's bytes are the title's descriptors, which
+    /// the host does not keep, so the dwords come from the view-address table, which has
+    /// them at the same byte offset (eight dwords per heap index, `view_addresses`). Only
+    /// the dwords the table holds whole for a buffer are read: 0, 2 and 3.
+    // shortcut: the offset's computed part is taken as whole descriptors (32-byte
+    // multiples), as `view_addresses` takes it; a load at another offset reads other dwords.
+    // Guess: a texture's dword 2 in the table (its size) is what the title's has, bits 30-31
+    // aside, so a test of it against 0 tells null entries apart as on the console.
+    fn heap_words(
+        &mut self,
+        inst: &Inst,
+        a: &Address,
+        off: V,
+        n: u32,
+        sub: Option<(u32, bool)>,
+        guard: Option<V>,
+    ) -> Result<(), Why> {
+        let Fields::Flat {
+            dst: Some(Operand::Vector { reg, .. }),
+            ..
+        } = inst.fields
+        else {
+            return Err("a global load result");
+        };
+        if sub.is_some() {
+            return Err("a part of a dword of the resource heap read as data");
+        }
+        for k in 0..n {
+            if matches!((a.offset / 4 + k) % 8, 1 | 4..) {
+                return Err("a resource heap dword the view table does not hold read as data");
+            }
+        }
+        let views = self.s.view_addresses_handle();
+        for k in 0..n {
+            let c = self.cur;
+            let four = self.s.m.i32(4 * k);
+            let at = self.s.m.bin(c, Bin::Add, off, four);
+            let x = self.raw_dword(views, at);
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
