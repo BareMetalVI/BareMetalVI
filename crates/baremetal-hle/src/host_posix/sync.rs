@@ -760,30 +760,56 @@ mod tests {
         // Two distinct addresses in the same stripe: WakeByAddressSingle(a) wakes exactly one `a`
         // waiter, WakeByAddressAll(a) wakes the remaining `a` waiters without waking `b`, and
         // WakeByAddressSingle(b) then wakes `b`.
-        let buf = Box::leak(Box::new([0u64; (ADDR_STRIPES / 2) + 2]));
+        //
+        // The stripe is `((addr >> 2) ^ (addr >> 12)) & 31`. A gap of 2^17 moves neither of those
+        // bit fields, so the two addresses share a stripe whatever address the allocator hands out;
+        // a smaller gap (128 bytes, say) carries out of the low 12 bits now and then.
+        const SAME_STRIPE: usize = 1 << 17;
+        let buf = Box::leak(Box::new([0u64; SAME_STRIPE / 8 + 1]));
         let a_addr = buf.as_mut_ptr() as usize;
-        let b_addr = a_addr + (ADDR_STRIPES << 2);
+        let b_addr = a_addr + SAME_STRIPE;
         assert!(std::ptr::eq(addr_stripe(a_addr), addr_stripe(b_addr)));
 
+        // Each waiter is held at a gate until it is its turn, so the registration order is a1, a2,
+        // a3 then b by construction: a single wake takes the first waiter of the address, and the
+        // order threads get to run is not the order they were spawned in.
         let spawn_waiter = |target: usize, size: usize| {
             let (tx, rx) = mpsc::channel();
+            let (gate_tx, gate_rx) = mpsc::channel::<()>();
             let handle = std::thread::spawn(move || {
+                gate_rx.recv().unwrap();
                 let zero = 0u64;
                 let r = WaitOnAddress(target as *const c_void, (&raw const zero).cast(), size, 5_000);
                 tx.send(r).unwrap();
             });
-            (rx, handle)
+            (rx, handle, gate_tx)
         };
-        let (rx_a1, h_a1) = spawn_waiter(a_addr, 1);
-        let (rx_a2, h_a2) = spawn_waiter(a_addr, 1);
-        let (rx_a3, h_a3) = spawn_waiter(a_addr, 1);
-        let (rx_b, h_b) = spawn_waiter(b_addr, 8);
+        let (rx_a1, h_a1, gate_a1) = spawn_waiter(a_addr, 1);
+        let (rx_a2, h_a2, gate_a2) = spawn_waiter(a_addr, 1);
+        let (rx_a3, h_a3, gate_a3) = spawn_waiter(a_addr, 1);
+        let (rx_b, h_b, gate_b) = spawn_waiter(b_addr, 8);
 
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while super::super::lock(addr_stripe(a_addr)).len() < 4 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
+        // Only this test's addresses, so a waiter from another test that hashes to the same
+        // stripe is not counted.
+        let waiters_at = |addr: usize| {
+            super::super::lock(addr_stripe(addr))
+                .iter()
+                .filter(|w| w.addr == addr)
+                .count()
+        };
+        for (gate, addr, want) in [
+            (gate_a1, a_addr, 1usize),
+            (gate_a2, a_addr, 2),
+            (gate_a3, a_addr, 3),
+            (gate_b, b_addr, 1),
+        ] {
+            gate.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while waiters_at(addr) < want && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(waiters_at(addr), want, "{want} waiters on {addr:#x}");
         }
-        assert_eq!(super::super::lock(addr_stripe(a_addr)).len(), 4);
 
         // SAFETY: `a_addr` points to the first byte of `buf`.
         unsafe { (&*(a_addr as *const AtomicU8)).store(1, Ordering::SeqCst) };
