@@ -1670,7 +1670,11 @@ impl<'a> Lower<'a> {
             if a.param == CODE {
                 (None, off)
             } else if self.x.native.layout.get(a.param).is_some_and(|p| p.root == RootType::ResourceHeap) {
-                self.heap_words_held(&a, bytes, (b, i))?;
+                // The view addresses' load reads whole dwords at the byte offset rounded down.
+                if sub.is_none() && a.offset % 4 != 0 {
+                    return Err("a per-lane dword read of the resource heap not 4-byte aligned");
+                }
+                self.heap_words_held(inst, &a, bytes, (b, i))?;
                 (Some(self.s.view_addresses_handle()), off)
             } else {
                 let src = Source::Built {
@@ -1756,7 +1760,18 @@ impl<'a> Lower<'a> {
     /// index, as the heap): a buffer's address low (dword 0), record count (dword 2) and type word
     /// (dword 3), as [`Self::view_addresses`] reads a scalar load of fewer than eight dwords.
     /// Dword 1 (the table holds a texture's as width bits only, #407) and dwords 4-7 stay refused.
-    fn heap_words_held(&self, a: &Address, bytes: u32, site: Site) -> Result<(), Why> {
+    /// The address registers, and the copies and additions resource tracking followed in them
+    /// down to the dynamic term, must be written in every lane the load runs in: lanes a
+    /// narrower EXEC skipped keep an older address, which the traced offset does not give.
+    fn heap_words_held(&self, inst: &Inst, a: &Address, bytes: u32, site: Site) -> Result<(), Why> {
+        let lanes = self.lanes_of(site);
+        let Fields::Flat { addr: Some(Operand::Vector { reg, .. }), saddr, .. } = inst.fields else {
+            return Err("a global address not in VGPRs");
+        };
+        let regs = if matches!(saddr, Some(Operand::Scalar { code, .. }) if code != NULL) { 1 } else { 2 };
+        if !(0..regs).all(|k| inst.read(Reg::V(reg + k)).is_some_and(|v| self.lanes_written(v, a.dynamic, lanes, 8))) {
+            return Err("a per-lane read of the resource heap at an address written in fewer lanes than the load");
+        }
         match a.dynamic {
             None if (a.offset as i32) < 0 => return Err("a per-lane read before the resource heap"),
             Some(d) if self.low_zeros(d, 6, self.lanes_of(site)) < 5 => {
@@ -1789,6 +1804,43 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Whether the definition at `site` writes every lane of `lanes` (`None`: all).
+    fn writes_lanes(&self, site: Site, lanes: Option<Bool>) -> bool {
+        match (self.lanes_of(site), lanes) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(d), Some(l)) => d == l || !self.x.st.bools.meet(&[(l, true), (d, false)]),
+        }
+    }
+
+    /// Whether every definition from VGPR value `v` down to `stop` writes every lane of `lanes`:
+    /// through each VALU definition's source VGPRs and each phi's arguments, `depth` steps deep
+    /// (deeper is not proved). Other definitions and inputs end the walk.
+    fn lanes_written(&self, v: Value, stop: Option<Value>, lanes: Option<Bool>, depth: u8) -> bool {
+        if Some(v) == stop {
+            return true;
+        }
+        let Some(site) = self.def_site(v) else {
+            let phi = self.def_block.get(&v).and_then(|&b| self.x.p.blocks[b].phis.iter().find(|ph| ph.value == v));
+            return phi.is_none_or(|ph| depth > 0 && ph.args.iter().all(|&x| self.lanes_written(x, stop, lanes, depth - 1)));
+        };
+        let inst = &self.x.p.blocks[site.0].insts[site.1];
+        // The source VGPRs only: `reads` also holds the destination's old value, which only
+        // lanes the definition skips keep.
+        let sources = match &inst.fields {
+            Fields::Valu(x) => &x.src[..],
+            _ => &[],
+        };
+        depth > 0
+            && self.writes_lanes(site, lanes)
+            && sources.iter().all(|&o| match o {
+                Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
+                    inst.read(Reg::V(reg + k)).is_some_and(|x| self.lanes_written(x, stop, lanes, depth - 1))
+                }),
+                _ => true,
+            })
+    }
+
     /// Low bits of 32-bit `v` known to be 0 (moves, constant shifts, masks, products and sums
     /// of such values), followed `depth` definitions deep, in every lane of `lanes` (`None`: all).
     /// A definition writing fewer lanes leaves the others their old value, so it proves nothing.
@@ -1796,12 +1848,7 @@ impl<'a> Lower<'a> {
         let Some(site) = self.def_site(v).filter(|_| depth > 0) else {
             return 0;
         };
-        let covered = match (self.lanes_of(site), lanes) {
-            (None, _) => true,
-            (Some(_), None) => false,
-            (Some(d), Some(l)) => d == l || !self.x.st.bools.meet(&[(l, true), (d, false)]),
-        };
-        if !covered {
+        if !self.writes_lanes(site, lanes) {
             return 0;
         }
         let inst = &self.x.p.blocks[site.0].insts[site.1];

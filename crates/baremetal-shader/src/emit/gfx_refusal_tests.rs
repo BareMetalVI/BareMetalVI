@@ -1317,7 +1317,9 @@ fn descriptor_words_at_an_index_translate() {
 /// for `GetDimensions`) reads the host's view addresses at the same byte offset. It used to
 /// refuse as "a root UAV or typed root view". Dwords the table does not hold as the console's
 /// (dword 1, dwords 4-7, also across 2^32 from a negative offset), an offset not known to be whole
-/// descriptors (a shift some lanes skip under a narrower EXEC) and a read before the heap stay refused.
+/// descriptors (a shift some lanes skip under a narrower EXEC), an address register (or a copy
+/// of it, or its high half) written in fewer lanes than the load, a dword read not 4-byte aligned
+/// and a read before the heap stay refused.
 #[test]
 fn a_per_lane_read_of_the_resource_heaps_bytes_takes_the_view_addresses() {
     const DWORD: u32 = 0xDC30_8000; // global_load_dword v3, v[1:2], off offset:<low 12 bits>
@@ -1407,15 +1409,33 @@ fn a_per_lane_read_of_the_resource_heaps_bytes_takes_the_view_addresses() {
     lowered(program(&indexed(5), DWORD, -24, &[])).expect("dword 2 at a negative offset translates");
     // Under the same EXEC as the shift, every lane the load runs in was shifted.
     lowered(program(&NARROWED, DWORD, 8, &[RESTORE])).expect("a load under the shift's own EXEC translates");
+    // A copy of the address register, written in every lane, is followed.
+    const COPIED: [u32; 3] = [
+        0x3402_0085, // v_lshlrev_b32 v1, 5, v0
+        0x4A08_0206, // v_add_nc_u32 v4, s6, v1 (the heap base)
+        0x7E02_0304, // v_mov_b32 v1, v4
+    ];
+    lowered(program(&COPIED, DWORD, 8, &[])).expect("a copied heap address translates");
     // EXEC restored before the load: the lanes the shift skipped load at the base plus v0.
-    let widened = [&NARROWED[..], &[RESTORE]].concat();
+    let shift_narrowed = [&NARROWED[..4], &[RESTORE, NARROWED[4]]].concat();
+    // The shift in every lane, the heap base added under v0 < 4: the other lanes load at v0 << 5.
+    let base_narrowed = [0x3402_0085, NARROWED[1], NARROWED[2], NARROWED[4], RESTORE];
+    // The same through a copy of the address made under v0 < 4.
+    let copy_narrowed = [COPIED[0], COPIED[1], NARROWED[1], NARROWED[2], COPIED[2], RESTORE];
+    // The address high written under v0 < 4 (proved for the lanes the move wrote only).
+    let high_narrowed = [&indexed(5)[..], &[NARROWED[1], NARROWED[2], 0x7E04_0280, RESTORE]].concat();
     for (body, load, offset, tail, why) in [
-        (&indexed(5)[..], DWORD, 4, &[][..], "dword 1"),
+        (&base_narrowed[..], DWORD, 8, &[][..], "written in fewer lanes"),
+        (&copy_narrowed, DWORD, 8, &[], "written in fewer lanes"),
+        (&high_narrowed, DWORD, 8, &[], "written in fewer lanes"),
+        // The host's raw load reads 4-byte aligned dwords: offset 10 would read 8.
+        (&indexed(5), DWORD, 10, &[], "not 4-byte aligned"),
+        (&indexed(5), DWORD, 4, &[], "dword 1"),
         (&indexed(5), DWORD, 16, &[], "a dword past a buffer's descriptor"),
         // Dwords 7 and 0: the last byte wraps past 2^32.
         (&indexed(5), DWORDX2, -4, &[], "a dword past a buffer's descriptor"),
         (&indexed(2), DWORD, 8, &[], "not in whole descriptors"),
-        (&widened, DWORD, 8, &[], "not in whole descriptors"),
+        (&shift_narrowed, DWORD, 8, &[], "not in whole descriptors"),
         (&BASE, DWORD, -24, &[], "before the resource heap"),
     ] {
         let e = lowered(program(body, load, offset, tail)).err().unwrap_or_else(|| panic!("{why}: lowered"));
