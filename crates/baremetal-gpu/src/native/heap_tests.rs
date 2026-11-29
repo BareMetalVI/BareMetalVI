@@ -485,9 +485,9 @@ fn a_compute_shader_loads_a_texture_by_heap_index() {
 
 /// The descriptor trace reads that program's own metadata (#15). Its view from the heap at the
 /// fixed index 1 sets `heap` but leaves its reads bounded: `heap` alone doesn't make the heap's
-/// entries undetermined. The program also reads view addresses, at entries its metadata doesn't
-/// place, so they are undetermined for that reason only; without it, entry 1 is needed and the
-/// others are not.
+/// entries undetermined, and entry 1 is needed. The program also reads view addresses, at
+/// entries its metadata doesn't place, so the other entries are undetermined for that reason
+/// only; without it, they are needed by nothing else.
 #[test]
 fn a_view_taken_from_the_heap_at_a_fixed_index_is_needed_and_leaves_its_reads_bounded() {
     use crate::native::descriptor_trace::{Past, Submission, capture, heap_reads, past_bound};
@@ -514,7 +514,7 @@ fn a_view_taken_from_the_heap_at_a_fixed_index_is_needed_and_leaves_its_reads_bo
         })
         .past
     };
-    assert_eq!(counted(&binding), Past { tables: 1, entries: 2, attempts: 2, unneeded: 0, undetermined: 2, as_data: 2 });
+    assert_eq!(counted(&binding), Past { tables: 1, entries: 2, attempts: 2, unneeded: 0, undetermined: 1, as_data: 1 });
     let bounded = Binding { view_addresses: false, ..binding.clone() };
     assert_eq!(counted(&bounded), Past { tables: 1, entries: 2, attempts: 2, unneeded: 1, undetermined: 0, as_data: 0 });
 }

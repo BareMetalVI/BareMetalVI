@@ -207,12 +207,14 @@ pub(crate) struct Past {
     pub attempts: u64,
     /// Of those attempts, the ones on an entry that nothing else in the same submission needs:
     /// no table bound there (up to its bound when its stages are all known, else all it checks),
-    /// and no view the shaders take from the heap at a fixed index. What a narrower check would
-    /// save, rather than move to another draw or dispatch.
+    /// and no view the shaders take from the heap at a fixed index. Needs of later submissions
+    /// are not seen: an entry mirrored past a bound stays current, so part of these can be work a
+    /// narrower check would only move to a later submission. A low count says there is little to
+    /// save; a high one has to be checked against the mirrors a narrower check makes.
     pub unneeded: u64,
-    /// Attempts on a heap bound in the same submission at a draw or dispatch with a shader stage
-    /// that isn't known ([`heap_reads`]): it may read any entry, so whether they are needed is
-    /// not known.
+    /// Of the attempts nothing in the same submission covers, the ones on a heap bound there at a
+    /// draw or dispatch with a shader stage that isn't known ([`heap_reads`]): it may read any
+    /// entry, so whether they are needed is not known.
     pub undetermined: u64,
     /// Of those, the ones on a heap whose stages were all bounded but read descriptors as data
     /// (the view addresses), at entries the shaders' metadata doesn't place.
@@ -259,11 +261,17 @@ impl Needs {
             *ranges = merged;
         }
         for &(heap, index) in &self.attempted {
-            if let Some(&other) = self.unknown.get(&heap) {
-                self.past.undetermined += 1;
-                self.past.as_data += u64::from(!other);
-            } else if !self.ranges.get(&heap).is_some_and(|r| covers(r, index)) {
-                self.past.unneeded += 1;
+            // Covered first: an entry a table or a fixed read of the submission needs is needed,
+            // whatever else on its heap is unknown.
+            if self.ranges.get(&heap).is_some_and(|r| covers(r, index)) {
+                continue;
+            }
+            match self.unknown.get(&heap) {
+                Some(&other) => {
+                    self.past.undetermined += 1;
+                    self.past.as_data += u64::from(!other);
+                }
+                None => self.past.unneeded += 1,
             }
         }
         self.past
@@ -501,7 +509,7 @@ pub(crate) fn clean(heap: u64, slot: usize, span: (usize, usize)) {
 /// Entries `range` of heap `heap` are needed by a table a draw or dispatch binds, checked or
 /// skipped as clean ([`Past`]).
 pub(crate) fn needed(heap: u64, range: (usize, usize)) {
-    if on() {
+    if on() && range.0 < range.1 {
         with_counts(|c| c.needs().ranges.entry(heap).or_default().push(range));
     }
 }
@@ -934,19 +942,20 @@ mod tests {
             heap_reads(Some(0x3000), None);
             past_bound(0x4000, 1, &[0]);
             heap_reads(Some(0x4000), Some(&Binding { ps_heap_access: Some(StageHeapAccess::default()), ..fixed.clone() }));
-            past_bound(0x5000, 1, &[0]);
+            // There, entry 5 is the fixed read's: needed, not undetermined.
+            past_bound(0x5000, 2, &[0, 5]);
             heap_reads(Some(0x5000), Some(&Binding { view_addresses: true, ..fixed.clone() }));
             past_bound(0x6000, 1, &[0]);
             heap_reads(Some(0x6000), Some(&Binding { split_mesh: true, ..fixed.clone() }));
             drop(Submission);
         });
         // The first submission: 2 to 11 but 5, then the second: 3.
-        assert_eq!(c.past, Past { tables: 7, entries: 21, attempts: 21, unneeded: 10, undetermined: 6, as_data: 1 });
+        assert_eq!(c.past, Past { tables: 7, entries: 22, attempts: 22, unneeded: 10, undetermined: 6, as_data: 1 });
         assert!(c.past.unneeded + c.past.undetermined <= c.past.attempts && c.past.attempts <= c.past.entries);
         assert_eq!(c.submissions, 2);
         assert!(c.needs.is_none(), "finished with its submission");
         assert!(c.summary(1).contains(
-            "past the shaders' bound: 7 tables, 21 entries checked, 21 mirror attempts, 10 needed \
+            "past the shaders' bound: 7 tables, 22 entries checked, 22 mirror attempts, 10 needed \
              by nothing else in their submission, 6 undetermined (1 of them only for descriptors \
              read as data);"
         ));

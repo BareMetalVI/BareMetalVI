@@ -2562,9 +2562,9 @@ fn entries_past_the_shaders_bound_are_counted_with_what_else_needs_them() {
     });
     assert_eq!(c.past, Past { tables: 2, entries: 14, attempts: 10, unneeded: 10, undetermined: 0, as_data: 0 });
 
-    // A draw at entry 8 whose shader takes views at an index it computes may read past its own
-    // table's checked range: A's attempts on that heap are undetermined. Its table is checked as
-    // before.
+    // A draw at entry 8 whose shader takes views at an index it computes may read any entry, even
+    // past its own table's checked range: A's attempts it doesn't cover are undetermined. Its
+    // table is checked as before, and needed as far as it is: A's entries 8 to 15 are needed.
     let h = NativeHost::new(Recording::default());
     let mut slots = [0u32; 8 * 32];
     let heap = constant_views(&h, &mut slots);
@@ -2573,8 +2573,23 @@ fn entries_past_the_shaders_bound_are_counted_with_what_else_needs_them() {
         draw(&h, &heap, 0, &reading(2));
         draw(&h, &heap, 8, &Binding::default());
     });
-    assert_eq!(c.past, Past { tables: 1, entries: 14, attempts: 14, unneeded: 0, undetermined: 14, as_data: 0 });
+    assert_eq!(c.past, Past { tables: 1, entries: 14, attempts: 14, unneeded: 0, undetermined: 6, as_data: 0 });
     assert_eq!(c.causes.total(), 24);
+    assert!(consistent(&c.past));
+
+    // A known table covers A's last four, and a draw at entry 24 reads descriptors as data, at
+    // entries its metadata doesn't place: the covered attempts are needed, the 10 others are
+    // undetermined, for that reason only.
+    let h = NativeHost::new(Recording::default());
+    let mut slots = [0u32; 8 * 32];
+    let heap = constant_views(&h, &mut slots);
+    let c = capture(|| {
+        let _submission = Submission;
+        draw(&h, &heap, 0, &reading(2));
+        draw(&h, &heap, 12, &reading(16));
+        draw(&h, &heap, 24, &Binding { view_addresses: true, ..reading(1) });
+    });
+    assert_eq!(c.past, Past { tables: 2, entries: 14, attempts: 14, unneeded: 0, undetermined: 10, as_data: 10 });
     assert!(consistent(&c.past));
 
     // A table whose shaders read further than it is checked needs those entries too: B reads
@@ -2630,6 +2645,44 @@ fn a_table_skipped_as_clean_still_needs_its_entries() {
     // bound are its 10 entries never mirrored and entry 13, which B needs.
     assert_eq!(c.past, Past { tables: 2, entries: 14, attempts: 11, unneeded: 10, undetermined: 0, as_data: 0 });
     assert!(consistent(&c.past));
+}
+
+/// The trace is fed by the preparation of a real dispatch and a real draw (#15): their tables'
+/// checks, then their heap reads. One reads table entries 0 and 1 of the 16 it checks from
+/// entry 0; the other, bound at entry 16 of the same heap, reads descriptors as data: the 14
+/// entries past the first one's bound are undetermined, whichever of the two is the draw.
+#[test]
+fn prepared_dispatches_and_draws_feed_the_trace_their_tables_and_heap_reads() {
+    use super::super::descriptor_trace::{Past, Submission, capture};
+    for draw_reads_data in [false, true] {
+        let h = NativeHost::new(Recording::default());
+        let mut slots = [0u32; 8 * 32];
+        let heap = constant_views(&h, &mut slots);
+        let data = Binding { view_addresses: true, ..reading(1) };
+        let ((compute, compute_at), (graphics, graphics_at)) =
+            if draw_reads_data { ((reading(2), 0), (data, 16)) } else { ((data, 16), (reading(2), 0)) };
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        let pso = Rc::new(ComputePso { pso: (), threads: [1; 3], binding: Some(compute) });
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, compute_at);
+        list.dispatch(1, 1, 1).unwrap();
+        list.set_graphics_pipeline(&Rc::new(()), baremetal_backend::resources::Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(graphics)));
+        list.set_graphics_root_table(0, &heap, graphics_at);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        let c = capture(|| {
+            let _submission = Submission;
+            for cmd in &list.cmds {
+                h.prep(cmd, &mut Vec::new()).unwrap();
+            }
+        });
+        assert_eq!(
+            c.past,
+            Past { tables: 1, entries: 14, attempts: 14, unneeded: 0, undetermined: 14, as_data: 14 },
+            "the draw reads data: {draw_reads_data}"
+        );
+    }
 }
 
 /// Off, the trace keeps no state for what a submission needs, during it or after (#15).
