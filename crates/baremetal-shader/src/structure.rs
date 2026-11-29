@@ -1206,6 +1206,15 @@ impl<'a> Lanes<'a> {
                                 return Some(c);
                             }
                         }
+                        // Two constants' halves packed (a lighting program's `s_pack_ll_b32_b16
+                        // exec_lo, 1, 1`, issue #1): `ll` the low halves, `lh` a's low and c's
+                        // high, `hl` a's high and c's low, `hh` the high halves.
+                        ("s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hl_b32_b16" | "s_pack_hh_b32_b16", [a, c]) => {
+                            let (a, c) = (Self::half_const(a)?, Self::half_const(c)?);
+                            let half = |x: u32, high: bool| if high { x >> 16 } else { x & 0xFFFF };
+                            let kind = &inst.name()[7..9];
+                            return Some(half(a, kind.starts_with('h')) | half(c, kind.ends_with('h')) << 16);
+                        }
                         ("s_movk_i32", _) => {
                             if let Some(x) = imm {
                                 return Some(i32::from(*x as i16) as u32);
@@ -2353,6 +2362,29 @@ mod tests {
             Some((Atom::Lane(cmp), Bool::TRUE, Bool::FALSE))
         );
         assert_eq!(guarded(&s), 0, "{:?}", s.guards);
+    }
+
+    /// `s_pack_{ll,lh,hh}_b32_b16` of a literal and an inline constant fold to the halves the ISA
+    /// packs (D = S1's chosen half above S0's), the constants #134 made a wave64 mask of (#146).
+    #[test]
+    fn packs_of_two_constants_fold_to_their_halves() {
+        let p = build(
+            &[
+                0x9900_F2FF, // s_pack_ll_b32_b16 s0, 0x12345678, 1.0
+                0x1234_5678,
+                0x9981_F2FF, // s_pack_lh_b32_b16 s1, 0x12345678, 1.0
+                0x1234_5678,
+                0x9A02_F2FF, // s_pack_hh_b32_b16 s2, 0x12345678, 1.0
+                0x1234_5678,
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let l = Lanes::new(&p).unwrap();
+        let insts = &p.blocks[0].insts;
+        let folded: Vec<_> = (0..3).map(|i| l.const32(insts[i].write(Reg::S(i as u8)).unwrap())).collect();
+        // 1.0 is 0x3f800000: its low half is 0.
+        assert_eq!(folded, [Some(0x0000_5678), Some(0x3F80_5678), Some(0x3F80_1234)]);
     }
 
     #[test]

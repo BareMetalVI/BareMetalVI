@@ -177,6 +177,9 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// Whether the title's records of this heap can be read with plain loads
     /// (`NativeHost::records_readable`).
     pub records: std::cell::Cell<Records>,
+    /// `BAREMETAL_TRACE_DESCRIPTORS` (#15): the entries last attempted from a record that could
+    /// not be read, with what that attempt left them compared with. Here, they go with the heap.
+    pub(crate) unread: super::descriptor_trace::Unread,
 }
 
 /// How the host may read a heap's descriptor records (the title's memory at `NativeHeap::start`).
@@ -474,40 +477,12 @@ struct DxilInfo {
 ///
 /// Defaults conservatively on unrecognized or abbreviated bitcode.
 fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData]) -> DxilInfo {
-    dxil_bitcode(dxil)
+    baremetal_backend::dxil::dxil_bitcode(dxil)
         .and_then(|bc| scan_dxil_info(bc, user_data))
         .unwrap_or(DxilInfo {
             typed_buffers: true,
             heap_access: StageHeapAccess::default(),
         })
-}
-
-fn dxil_bitcode(dxil: &[u8]) -> Option<&[u8]> {
-    if dxil.len() < 32 || &dxil[..4] != b"DXBC" {
-        return None;
-    }
-    let parts = u32::from_le_bytes(dxil[28..32].try_into().ok()?) as usize;
-    if 32usize.checked_add(parts.checked_mul(4)?)? > dxil.len() {
-        return None;
-    }
-    for i in 0..parts {
-        let off = u32::from_le_bytes(dxil[32 + i * 4..36 + i * 4].try_into().ok()?) as usize;
-        let hdr = dxil.get(off..off.checked_add(8)?)?;
-        if &hdr[..4] != b"DXIL" {
-            continue;
-        }
-        let part_len = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
-        let part = dxil.get(off + 8..(off + 8).checked_add(part_len)?)?;
-        if part.len() < 24 || &part[8..12] != b"DXIL" {
-            return None;
-        }
-        let bc_off = 8usize.checked_add(u32::from_le_bytes(part[16..20].try_into().ok()?) as usize)?;
-        let bc_len = u32::from_le_bytes(part[20..24].try_into().ok()?) as usize;
-        let bc = part.get(bc_off..bc_off.checked_add(bc_len)?)?;
-        return (bc.len() >= 4 && &bc[..4] == b"BC\xC0\xDE" && bc.len().is_multiple_of(4))
-            .then(|| &bc[4..]);
-    }
-    None
 }
 
 fn decode_signed(raw: u64) -> i64 {
@@ -565,51 +540,7 @@ fn scan_dxil_info(
         Phi(u32, u16),
     }
 
-    struct BitReader<'a> {
-        words: &'a [u8],
-        bit: usize,
-    }
-    impl BitReader<'_> {
-        fn bits(&mut self, width: u32, end: usize) -> Option<u64> {
-            let mut left = width as usize;
-            if self.bit.checked_add(left)? > end {
-                return None;
-            }
-            let (mut out, mut shift) = (0u64, 0usize);
-            while left > 0 {
-                let word_idx = self.bit >> 5;
-                let bit_in_word = self.bit & 31;
-                let bytes: [u8; 4] = self.words.get(word_idx * 4..word_idx * 4 + 4)?.try_into().ok()?;
-                let word = u32::from_le_bytes(bytes);
-                let take = left.min(32 - bit_in_word);
-                let mask = if take == 32 { u64::from(u32::MAX) } else { (1u64 << take) - 1 };
-                out |= ((u64::from(word) >> bit_in_word) & mask) << shift;
-                self.bit += take;
-                shift += take;
-                left -= take;
-            }
-            Some(out)
-        }
-        fn vbr(&mut self, width: u32, end: usize) -> Option<u64> {
-            let step = width - 1;
-            let hi = 1u64 << step;
-            let (mut out, mut shift) = (0u64, 0u32);
-            loop {
-                let chunk = self.bits(width, end)?;
-                if shift >= 64 {
-                    return None;
-                }
-                out |= (chunk & (hi - 1)) << shift;
-                if chunk & hi == 0 {
-                    return Some(out);
-                }
-                shift += step;
-            }
-        }
-        fn align32(&mut self) {
-            self.bit = (self.bit + 31) & !31;
-        }
-    }
+    use baremetal_backend::dxil::BitReader;
 
     let total_bits = bc.len().checked_mul(8)?;
     let mut r = BitReader { words: bc, bit: 0 };
@@ -1330,6 +1261,14 @@ impl<B: GraphicsBackend> Targets<B> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(super) type DrawStateSnap<B> = (
+    Vec<Option<Root<B>>>,
+    Vec<(usize, u64, u32)>,
+    Option<(u64, u32, bool)>,
+    DrawState,
+);
+
 /// Target and independent depth/stencil clear values (`None` preserves a plane).
 type DepthClear<T> = (Rc<T>, Option<f32>, Option<u8>);
 
@@ -1417,6 +1356,8 @@ pub enum Cmd<B: GraphicsBackend> {
         /// As [`Cmd::Dispatch`]'s: the records of one `ExecuteIndirect`, each its own draw.
         records: (u32, u32),
     },
+    /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title.
+    Barrier,
 }
 
 impl<B: GraphicsBackend> Clone for Cmd<B> {
@@ -1548,6 +1489,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 count: *count,
                 records: *records,
             },
+            Cmd::Barrier => Cmd::Barrier,
         }
     }
 }
@@ -1633,13 +1575,123 @@ impl<B: GraphicsBackend> NativeList<B> {
         !matches!(roots.get(slot), Some(Some(Root::Table(..))))
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_root_table(&mut self, compute: bool, slot: usize) -> Option<Root<B>> {
+        let roots = if compute { &mut self.state.compute_root } else { &mut self.state.graphics_root };
+        let entry = roots.get_mut(slot)?;
+        if matches!(entry, Some(Root::Table(..))) { entry.take() } else { None }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_all_root_tables(&mut self, compute: bool) -> Vec<(usize, Rc<NativeHeap<B>>, usize)> {
+        let roots = if compute { &mut self.state.compute_root } else { &mut self.state.graphics_root };
+        let mut out = Vec::new();
+        for (slot, entry) in roots.iter_mut().enumerate() {
+            if matches!(entry, Some(Root::Table(..)))
+                && let Some(Root::Table(h, idx)) = entry.take()
+            {
+                out.push((slot, h, idx));
+            }
+        }
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_heaps(&mut self) -> Heaps<B> {
+        std::mem::take(&mut self.state.heaps)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn current_targets(&self) -> &Targets<B> {
+        &self.state.targets
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn clone_targets(&self) -> Targets<B> {
+        self.state.targets.clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clone_scalar_roots(roots: &[Option<Root<B>>]) -> Vec<Option<Root<B>>> {
+        roots
+            .iter()
+            .map(|r| match r {
+                None => None,
+                Some(Root::Constants(w)) => Some(Root::Constants(w.clone())),
+                Some(Root::View(a)) => Some(Root::View(*a)),
+                Some(Root::Table(..)) => {
+                    unreachable!("Root::Table must be dematerialized before off-lock snapshot")
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn snapshot_compute_roots(&self) -> Vec<Option<Root<B>>> {
+        Self::clone_scalar_roots(&self.state.compute_root)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn snapshot_draw_state(&self, mesh: bool) -> DrawStateSnap<B> {
+        let vertex = if mesh {
+            Vec::new()
+        } else {
+            self.state.vertex.iter().map(|(&slot, &(addr, size))| (slot, addr, size)).collect()
+        };
+        let index = if mesh { None } else { self.state.index };
+        (Self::clone_scalar_roots(&self.state.graphics_root), vertex, index, self.state.draw)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn cmds_len(&self) -> usize {
+        self.cmds.len()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn merge_cmds(&mut self, mut insertions: Vec<(usize, Cmd<B>)>) {
+        if insertions.is_empty() {
+            return;
+        }
+        if self.cmds.is_empty() {
+            self.cmds = insertions.into_iter().map(|(_, cmd)| cmd).collect();
+            return;
+        }
+        let existing = std::mem::take(&mut self.cmds);
+        let mut merged = Vec::with_capacity(existing.len() + insertions.len());
+        let mut ins = insertions.drain(..).peekable();
+        for (idx, cmd) in existing.into_iter().enumerate() {
+            while ins.peek().is_some_and(|(pos, _)| *pos <= idx) {
+                merged.push(ins.next().expect("peeked").1);
+            }
+            merged.push(cmd);
+        }
+        for (_, cmd) in ins {
+            merged.push(cmd);
+        }
+        self.cmds = merged;
+    }
+
     /// `Reset`: forget everything recorded and set.
     pub fn reset(&mut self) {
         *self = NativeList::default();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.cmds.is_empty()
+        !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier))
+    }
+
+    pub fn barrier(&mut self) {
+        self.cmds.push(Cmd::Barrier);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn ends_with_barrier(&self) -> bool {
+        matches!(self.cmds.last(), Some(Cmd::Barrier))
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn cmd_count(&self) -> usize {
+        self.cmds.len()
     }
 
     /// What was recorded so far as a list of its own, leaving this one empty with its state kept

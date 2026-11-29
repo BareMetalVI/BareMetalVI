@@ -136,7 +136,7 @@ pub struct Bridge {
 
 static BRIDGE: std::sync::OnceLock<Bridge> = std::sync::OnceLock::new();
 
-/// Installs the bridge and declares our `extern "win64"` methods to it. Before the title runs.
+/// Installs the bridge and declares our `extern "efiapi"` methods to it. Before the title runs.
 pub fn set_bridge(bridge: Bridge) {
     let declare = bridge.declare_win64;
     if BRIDGE.set(bridge).is_ok() {
@@ -144,6 +144,13 @@ pub fn set_bridge(bridge: Bridge) {
             declare(f);
         }
     }
+}
+
+/// Signatures (in `baremetal-rt`'s notation: `i` integer, `d` double, `f` float, `>`, result) of the methods
+/// that take a float by value, for hosts that cannot read them from where the Windows ABI puts them
+/// (the arm64 host); every other method is called with its integer arguments.
+pub fn method_sigs() -> Vec<(usize, &'static str)> {
+    crate::list::method_sigs()
 }
 
 /// Whether `word`, the first word of something in title memory, is `table` or its bridged copy:
