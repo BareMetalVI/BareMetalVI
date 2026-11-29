@@ -304,8 +304,9 @@ fn note_gap(addr: u64, len: u64) {
     }
 }
 
-/// [`note_gap`]'s choice: counts the gap of `[addr, addr + len)` in `seen` (at most
-/// [`GAP_RANGES`] distinct ranges) and returns its count when it is to be logged.
+/// [`note_gap`]'s choice: counts the gap of `[addr, addr + len)` in `seen` and returns its count
+/// when it is to be logged. Small ranges are kept up to [`GAP_RANGES`]; large ones always, so a
+/// gap in the instance view after a world start's many small ones is still seen.
 fn gap_to_log(seen: &mut HashMap<(u64, u64), u64>, addr: u64, len: u64) -> Option<u64> {
     let distinct = seen.len();
     let n = match seen.get_mut(&(addr, len)) {
@@ -313,7 +314,7 @@ fn gap_to_log(seen: &mut HashMap<(u64, u64), u64>, addr: u64, len: u64) -> Optio
             *n += 1;
             *n
         }
-        None if distinct < GAP_RANGES => *seen.entry((addr, len)).or_insert(1),
+        None if distinct < GAP_RANGES || len >= 16 << 20 => *seen.entry((addr, len)).or_insert(1),
         None => return None,
     };
     (n == 1 || (len >= 16 << 20 && n.is_power_of_two())).then_some(n)
@@ -5126,12 +5127,14 @@ fn each_gapped_range_is_logged_once_and_a_large_one_at_powers_of_two() {
     let large = 182 << 20;
     let logged: Vec<u64> = (0..9).filter_map(|_| gap_to_log(&mut seen, 0x5a94_0000, large)).collect();
     assert_eq!(logged, [1, 2, 4, 8]);
-    // Past the distinct-range bound, new ranges are neither kept nor logged.
+    // Past the distinct-range bound, new small ranges are neither kept nor logged.
     for i in 0..GAP_RANGES as u64 {
         gap_to_log(&mut seen, 0x10_0000_0000 + i * 0x1_0000, 64);
     }
     assert_eq!(seen.len(), GAP_RANGES);
     assert_eq!(gap_to_log(&mut seen, 0x20_0000_0000, 64), None);
+    // A large view's first gap after the bound is full is still logged.
+    assert_eq!(gap_to_log(&mut seen, 0x30_0000_0000, large), Some(1));
 }
 
 /// The pass trace's name for a shader-resource view the host has no texture for: a buffer the host
