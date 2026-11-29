@@ -125,6 +125,7 @@ metrics! {
     Twin => ("twin", Ms),
     Backend => ("backend", Ms),
     Follow => ("follow", Ms),
+    FollowVisited => ("follow_visited", Count),
     Released => ("released", Ms),
     Resident => ("resident", Ms),
     Build => ("build", Ms),

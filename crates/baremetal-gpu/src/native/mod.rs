@@ -53,6 +53,7 @@ pub use memory::set_pool_release_hook;
 #[cfg(target_os = "macos")]
 pub mod offline;
 pub mod shaders;
+pub mod silent;
 pub mod state;
 pub mod textures;
 pub mod title;
@@ -63,7 +64,7 @@ pub type Host = host::NativeHost<baremetal_metal::metal::Metal>;
 
 #[cfg(target_os = "macos")]
 pub use glue::{
-    create_layer, frame_stats, frames_presented, last_frame, pool_observer, pools, prepare_compute, set_event_hook,
+    create_layer, frame_stats, frames_presented, last_frame, pass_key, pool_observer, pools, prepare_compute, set_event_hook,
     set_layer, shader_stats,
 };
 

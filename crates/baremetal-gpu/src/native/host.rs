@@ -8,7 +8,7 @@
 use super::addr::{self, Mapping, Pages, Pairs};
 use super::descriptors::{Decoded, Res, decode, typed_buffer};
 use super::list::{
-    Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, StageHeapAccess, StageHeapElem, Targets,
+    Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, StageHeapAccess, StageHeapElem, Targets, TitleView,
 };
 use super::memory::PoolTable;
 use std::cell::{Cell, RefCell};
@@ -37,6 +37,10 @@ use baremetal_metal::frame_time::{self, Metric, Timer};
 thread_local! {
     /// Signature walks to compare or build direct title wraps, for tests.
     pub(crate) static SIGNATURES: Cell<u64> = const { Cell::new(0) };
+    /// Views [`NativeHost::follow_title_pages`] tested, for tests.
+    pub(crate) static FOLLOW_VISITS: Cell<u64> = const { Cell::new(0) };
+    /// Entries [`NativeHost::follow_title_pages`] mirrored again, for tests.
+    pub(crate) static FOLLOW_MIRRORED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Buffers over ranges of the title's own addresses, by `(start, end)`: the signature of the
@@ -115,6 +119,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Heap buffer views one pool run holds are followed when the title's pages under them
     /// change ([`Self::follow_title_pages`]), unless `BAREMETAL_FOLLOW_POOL_VIEWS=0`.
     follow_pool_views: bool,
+    /// [`Self::follow_title_pages`] walks only the views over the ranges the pool table changed,
+    /// unless `BAREMETAL_FOLLOW_CHANGED=0` (every view).
+    follow_changed: bool,
     dense_entries: bool,
     /// Read descriptor records with plain loads where the heap's memory is known readable
     /// (`BAREMETAL_RECORD_LOADS=0`, or `BAREMETAL_DENSE_ENTRIES=0`: always through the kernel).
@@ -310,6 +317,8 @@ struct Contract<B: GraphicsBackend> {
     pairs: Pairs,
     /// The memory the null view (pair 0) has, with size 0.
     null: Option<Rc<Pages<B>>>,
+    /// The lock words of 64-bit image atomics under locks ([`NativeHost::lock_words`]).
+    locks: Option<Rc<Pages<B>>>,
     /// A resource heap of the host's own, for shaders that need the pairs and the title bound none.
     heap: Option<Rc<NativeHeap<B>>>,
 }
@@ -319,6 +328,7 @@ impl<B: GraphicsBackend> Default for Contract<B> {
         Contract {
             pairs: Pairs::default(),
             null: None,
+            locks: None,
             heap: None,
         }
     }
@@ -555,6 +565,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick_mirrored: Cell::new(0),
             fast_buffers: std::env::var("BAREMETAL_BUFFER_FAST").as_deref() != Ok("0"),
             follow_pool_views: std::env::var("BAREMETAL_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
+            follow_changed: std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             clean_tables: Default::default(),
             last_pool: RefCell::default(),
@@ -1192,6 +1203,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Some((wrap.clone()?, addr as *const u8))
     }
 
+    /// Whether a host-memory buffer holds `addr`: [`Self::own_buffer`]'s lookup without making
+    /// or caching its wrap (`BAREMETAL_TRACE_SILENT` only asks).
+    fn has_own_buffer(&self, addr: u64) -> bool {
+        self.own.borrow().range(..=(addr, usize::MAX)).next_back().is_some_and(|(_, (stop, _))| addr < *stop)
+    }
+
     /// Drops what the host keeps of pools released since the last call: their buffers, and their
     /// view pairs (free for other pools from now on). [`Self::released_pools`] lists them.
     fn forget_released(&self) {
@@ -1392,9 +1409,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// G-buffer culling programs' 174 MB view, #258), so no bound table brings it back to
     /// [`Self::remirror_tables`], and the title writes the entry once, early, while it keeps
     /// mapping pages into the range. Costs one comparison while the pool table is unchanged.
-    // shortcut: every followed view's range is walked at each look (4.7 ms a look with up to
-    // 570,000 views in a 300 s world run); walk only the views over the ranges the pool table
-    // changed since the last look if the looks get slow.
     fn follow_title_pages(&self) {
         let generation = self.memory.generation();
         let since = self.followed.replace(generation);
@@ -1405,10 +1419,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // views over ranges whose mappings changed since the last look are walked (the pool
         // table's change log, `PoolTable::changed_since`); every view when the log does not reach
         // back that far. Measured before: this look ran about 5 times a world frame over ~800,000
-        // views, the bulk of ~65 ms a frame of submission bookkeeping under the lock.
-        static FOLLOW_CHANGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let only_changed = *FOLLOW_CHANGED.get_or_init(|| std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"));
-        let changed = if only_changed { self.memory.changed_since(since) } else { None };
+        // views, the bulk of ~65 ms a frame of submission bookkeeping under the lock. The views
+        // are found through the heap's address index (`TitleViews::near`), not by walking all.
+        let changed = if self.follow_changed { self.memory.changed_since(since) } else { None };
         let touches = |range: (u64, u64)| match &changed {
             None => true,
             Some(c) => {
@@ -1435,21 +1448,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // The title copies one view into many entries (54 of the 174 MiB one in a world run): each
         // range's walk is made once a look (about 3 ms a look before, the pool table locked).
         let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+        let mut visited = 0u64;
         for heap in heaps {
-            let moved: Vec<_> = heap
-                .title_views
-                .borrow()
-                .iter()
-                .filter_map(|(index, &(addr, len, was))| {
-                    let now = match Self::alias_range(addr, len) {
-                        Some(range) if !touches(range) => return None,
-                        Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
-                        None => None,
-                    };
-                    (now != was).then_some((index, addr, len, was, now))
-                })
-                .collect();
+            let mut views = heap.title_views.borrow_mut();
+            let mut check = |index: usize, &(addr, len, was): &TitleView| {
+                visited += 1;
+                let now = match Self::alias_range(addr, len) {
+                    Some(range) if !touches(range) => return None,
+                    Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
+                    None => None,
+                };
+                (now != was).then_some((index, addr, len, was, now))
+            };
+            let moved: Vec<_> = match &changed {
+                Some(c) => views.near(c).into_iter().filter_map(|i| check(i, views.get(&i)?)).collect(),
+                None => views.iter().filter_map(|(i, v)| check(i, v)).collect(),
+            };
+            drop(views);
             for (index, addr, len, was, now) in moved {
+                #[cfg(test)]
+                FOLLOW_MIRRORED.with(|m| m.borrow_mut().push(index));
                 let handle = heap.start + index as u64 * Self::step(heap.kind);
                 let result = self.mirror(handle);
                 if let Ok(false) = result {
@@ -1467,6 +1485,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
+        #[cfg(test)]
+        FOLLOW_VISITS.with(|n| n.set(n.get() + visited));
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors { frame_time::count(Metric::FollowVisited, visited); }
+        let _ = visited;
     }
 
     /// What the host keeps besides texture copies, for `BAREMETAL_TRACE_MEMORY`: buffers over pools
@@ -1737,7 +1760,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             addresses: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
-            title_views: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
+            title_views: RefCell::new(super::list::TitleViews::new(count, self.dense_entries)),
             images: RefCell::new(super::list::Shown::new(count, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             unmapped: Default::default(),
@@ -1814,7 +1837,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The record the entry at `handle` was last mirrored from, if it was.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn mirrored_record(&self, handle: u64) -> Option<[u8; 12]> {
         let (heap, index) = self.heap_at(handle)?;
         heap.mirrored.borrow().get(&index).map(|stamp| stamp.record)
@@ -2105,6 +2128,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Undecodable records and image or sampler views the host cannot make still leave the entry
     /// as it was: a buffer in a texture or sampler entry is not something to hand the GPU.
     pub fn mirror(&self, handle: u64) -> Result<bool, String> {
+        self.mirror_expected(handle, None)
+    }
+
+    /// [`Self::mirror`], skipping the slot if `expected` is `Some` and the slot's current 12-byte
+    /// record no longer matches it (a deferred write superseded before drain).
+    pub(crate) fn mirror_expected(&self, handle: u64, expected: Option<[u8; 12]>) -> Result<bool, String> {
         #[cfg(target_os = "macos")]
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
@@ -2118,6 +2147,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let _read = self.trace_mirrors.then(|| Timer::counted(Metric::SafeRead, Metric::SafeReads));
             record_at(handle)
         };
+        if expected.is_some_and(|want| !same_record(&record, &want)) {
+            return Ok(false);
+        }
         let memory = self.memory.generation();
         let epoch = self.resources_epoch.get();
         if self.mirror_current(&heap, index, record, memory, epoch) {
@@ -2137,6 +2169,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         self.mirror_record(&heap, index, record, memory, epoch)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn slot_matches(&self, handle: u64, want: [u8; 12]) -> bool {
+        let record = if let Some((heap, _)) = self.heap_at(handle)
+            && self.records_readable(&heap)
+        {
+            // SAFETY: the heap's whole range is readable, and `handle` is inside it.
+            unsafe { record_loaded(handle) }
+        } else {
+            record_at(handle)
+        };
+        same_record(&record, &want)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn begin_mirror_scope(&self) {
+        self.prep_scope.set(self.prep_scope.get() + 1);
     }
 
     /// What the host noted of entry `index` beyond its backend entry, which a new record there
@@ -2566,10 +2616,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if h.kind != HeapKind::Resource {
                 continue;
             }
-            let records: Vec<[u32; 3]> = Self::table_records(h, Self::table_span(h, slot, *at, binding))
-                .iter()
-                .map(|r| std::array::from_fn(|k| u32::from_le_bytes(r[4 * k..][..4].try_into().expect("4 bytes"))))
-                .collect();
+            let span = Self::table_span(h, slot, *at, binding);
+            let words = |r: [u8; 12]| -> [u32; 3] {
+                std::array::from_fn(|k| u32::from_le_bytes(r[4 * k..][..4].try_into().expect("4 bytes")))
+            };
+            // Plain loads where the heap's memory is known readable, as `remirror_tables` does:
+            // no system call a table and dispatch.
+            let records: Vec<[u32; 3]> = if self.records_readable(h) {
+                let step = Self::step(h.kind);
+                // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
+                span.map(|index| words(unsafe { record_loaded(h.start + index as u64 * step) })).collect()
+            } else {
+                #[cfg(target_os = "macos")]
+                let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
+                Self::table_records(h, span).into_iter().map(words).collect()
+            };
             for view in crate::descriptor::views_of(&records).into_iter().flatten() {
                 match view {
                     crate::descriptor::View::Unordered(r, ..) => written.push(r),
@@ -2669,6 +2730,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pool_gen = self.memory.generation();
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
+        let program = binding.map_or("no binding", |b| &*b.name);
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let mut checked = 0;
@@ -2732,6 +2794,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if trace {
                     causes.add(self.remirror_cause(h, index, read.then_some(record), pool_gen, res_gen));
                 }
+                if super::silent::on() {
+                    super::silent::used("table-view", program, slot as u32);
+                }
                 let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
                 #[cfg(target_os = "macos")]
                 if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
@@ -2760,6 +2825,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if trace { causes.failed += 1; }
                         complete = false;
                         tracing::debug!(error = %e, handle = format!("{handle:#x}"), "a table entry was not mirrored at submission");
+                        // The entry keeps its old view for this submission (`BAREMETAL_TRACE_SILENT`).
+                        if super::silent::on() {
+                            super::silent::note("table-view", program, slot as u32, handle, "entry");
+                        }
                     }
                 }
                 // Only mirror() records success. In particular a null view
@@ -2976,6 +3045,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // The byte offset of the table's first entry in its heap.
                     (RootType::Table, Root::Table(h, at)) => (*at as u64 * Self::step(h.kind)) as u32,
                     (RootType::Descriptor, Root::View(a)) if u.dword < 2 => {
+                        // The shader computes addresses from these dwords through the page table:
+                        // outside every pool they read zeros (`BAREMETAL_TRACE_SILENT`).
+                        if u.dword == 0 && super::silent::on() {
+                            super::silent::used("root-address", &b.name, u32::from(u.slot));
+                            if self.memory.mapping_at(*a).is_none() {
+                                let class = super::silent::class(*a, self.has_own_buffer(*a));
+                                super::silent::note("root-address", &b.name, u32::from(u.slot), *a, class);
+                            }
+                        }
                         (a >> (32 * u.dword)) as u32
                     }
                     // A view of the pool holding the root view, and the address's offset in it.
@@ -2991,6 +3069,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         };
                         p.heap = Some(heap.clone());
                         let (view, offset) = self.root_view(&heap, *a);
+                        // The null view pair: the shader reads zeros there (`BAREMETAL_TRACE_SILENT`).
+                        if u.dword != ROOT_VIEW_OFFSET && super::silent::on() {
+                            super::silent::used("root-view", &b.name, u32::from(u.slot));
+                            if view == addr::pair_index(heap.count as u32, 0) {
+                                let class = super::silent::class(*a, self.has_own_buffer(*a));
+                                super::silent::note("root-view", &b.name, u32::from(u.slot), *a, class);
+                            }
+                        }
                         match u.dword {
                             ROOT_SRV_VIEW => view,
                             ROOT_UAV_VIEW => view + 1,
@@ -3118,6 +3204,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
             c.null = Some(Rc::new(Pages::new(&self.backend, 1)?));
         }
         Ok(c.null.clone().expect("made above"))
+    }
+
+    /// The buffer of a shader whose 64-bit image atomics take lock words (`emit`, "Atomic
+    /// locks"): `VIEW_WRITES_BYTES`, zeroed, made at first use and shared by every such shader.
+    /// The translation frees each lock before its shader ends, so the words are all 0 again
+    /// between uses; two shaders running at once only wait for each other on a shared word.
+    pub(super) fn lock_words(&self) -> Result<Rc<Pages<B>>, String> {
+        let mut c = self.contract.borrow_mut();
+        if c.locks.is_none() {
+            let bytes = baremetal_shader::emit::VIEW_WRITES_BYTES as usize;
+            c.locks = Some(Rc::new(Pages::new(&self.backend, bytes)?));
+        }
+        Ok(c.locks.clone().expect("made above"))
+    }
+
+    /// What a shader with lock words is given last ([`Binding::atomic_locks`]): their address.
+    fn lock_word_args(&self, p: &mut Prep<B>) -> Result<(), String> {
+        let locks = self.lock_words()?;
+        let gpu = self.backend.gpu_address(&locks.buf, locks.ptr());
+        p.bufs.push(locks.buf.clone());
+        p.root = std::mem::take(&mut p.root).address(gpu);
+        Ok(())
     }
 
     /// Writes the view pairs the table names into `heap`'s reserved entries (those it lacks).
@@ -3281,7 +3389,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             addresses: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
-            title_views: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
+            title_views: RefCell::new(super::list::TitleViews::new(0, self.dense_entries)),
             images: RefCell::new(super::list::Shown::new(0, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             unmapped: Default::default(),
@@ -3527,8 +3635,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Pass trace: the textures `root`'s tables name: shader-resource ones, unordered-access ones, and
     /// how many of the entries hold no view at all. `limits`: entries per table slot (else 24).
+    /// `binding`: the shader's, for which entries a submission mirrors ([`Self::table_span`]).
     #[cfg(target_os = "macos")]
-    pub(super) fn pass_views(&self, root: &[Option<Root<B>>], limits: &[(u8, usize)]) -> (Vec<String>, Vec<String>, usize, Vec<usize>) {
+    pub(super) fn pass_views(&self, root: &[Option<Root<B>>], limits: &[(u8, usize)], binding: Option<&Binding>) -> (Vec<String>, Vec<String>, usize, Vec<usize>) {
         use crate::descriptor::View;
         let (mut reads, mut writes, mut none, mut keys) = (Vec::new(), Vec::new(), 0usize, Vec::new());
         let d = |r: usize, i: Option<super::textures::TextureInfo>| match i {
@@ -3556,7 +3665,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 reads.push(format!("{slot}.past-heap={past}@{at}/{}", h.count));
             }
             for k in 0..n.min(h.count.saturating_sub(*at)) as u64 {
-                match crate::descriptor::view(h.start + (*at as u64 + k) * Self::step(HeapKind::Resource)) {
+                let handle = h.start + (*at as u64 + k) * Self::step(HeapKind::Resource);
+                let (r0, w0) = (reads.len(), writes.len());
+                match crate::descriptor::view(handle) {
                     Some(View::Shader(r, desc)) => match texture_info_of(r) {
                         Some(i) => { keys.push(r); reads.push(format!("{slot}.{k}={}{}", d(r, Some(i)), desc.as_ref().map(clamp).unwrap_or_default())); }
                         // Named too, so a table entry the host cannot draw from shows in the trace.
@@ -3605,6 +3716,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(_) => {}
                     None => none += 1,
                 }
+                // Whether the host's mirror of the entry (what the GPU reads) was made from the
+                // record title memory holds now (#43: the title copies records with plain stores).
+                // A null view reads zeros whatever the mirror holds, so it gets no note; nor does an
+                // entry past those a submission mirrors (the shader does not reach it).
+                if !mirror_noted(k, slot, binding, Self::TABLE_CHECK) {
+                    continue;
+                }
+                let entry = match reads.get_mut(r0..).and_then(|e| e.first_mut()) {
+                    Some(e) => Some(e),
+                    None => writes.get_mut(w0..).and_then(|e| e.first_mut()),
+                };
+                if let Some(e) = entry.filter(|e| !e.contains("=null"))
+                    && let Some(m) = mirror_note(self.mirrored_record(handle), Some(record_read(handle)).filter(|r| r.1).map(|r| r.0))
+                {
+                    e.push_str(m)
+                }
             }
         }
         (reads, writes, none, keys)
@@ -3617,7 +3744,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn pass_at_submit(&self, exec: u64, notes: &[(usize, String)], li: usize, ci: usize, c: &Cmd<B>) {
         // Only work that ran: a dropped draw's note reads its tables to other limits.
         let Some((_, note)) = notes.iter().find(|(at, n)| *at == ci && n.contains("out=\"ran")) else { return };
-        let (root, limits): (&[Option<Root<B>>], Vec<(u8, usize)>) = match c {
+        let (root, limits, binding) = match c {
             Cmd::Draw { root, binding, .. } => {
                 let mut limits: Vec<(u8, usize)> = Vec::new();
                 // As the `PASS` note read them (`glue::pass_note`).
@@ -3630,12 +3757,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         limits.push((255, 0));
                     }
                 }
-                (root, limits)
+                (root, limits, binding.as_deref())
             }
-            Cmd::Dispatch { root, .. } => (root, Vec::new()),
+            Cmd::Dispatch { root, pso, .. } => (root, Vec::new(), pso.binding.as_ref()),
             _ => return,
         };
-        let (reads, writes, _, _) = self.pass_views(root, &limits);
+        let (reads, writes, _, _) = self.pass_views(root, &limits, binding);
         let changed = changed_entries(note, reads.iter().chain(&writes));
         if !changed.is_empty() {
             eprintln!("PASSSUB exec={exec} li={li} ci={ci} changed={changed:?}");
@@ -4030,6 +4157,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if b.view_addresses {
                         self.view_address_args(heaps.0.as_ref(), &mut p)?;
                     }
+                    if b.atomic_locks {
+                        self.lock_word_args(&mut p)?;
+                    }
                     let bh = p.heap.clone().or_else(|| heaps.0.clone());
                     push_stage_heap_ranges(
                         &b.heap_access,
@@ -4083,6 +4213,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if b.view_addresses {
                             self.view_address_args(heaps.0.as_ref(), &mut p)?;
                         }
+                        if b.atomic_locks {
+                            self.lock_word_args(&mut p)?;
+                        }
                         if let Some(ps) = &b.ps {
                             let vs_args = std::mem::take(&mut p.root);
                             self.translated_args(root, ps, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
@@ -4091,6 +4224,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                             if ps.view_addresses {
                                 self.view_address_args(heaps.0.as_ref(), &mut p)?;
+                            }
+                            if ps.atomic_locks {
+                                self.lock_word_args(&mut p)?;
                             }
                             p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
                         }
@@ -4781,13 +4917,16 @@ fn texture_info_of(_: usize) -> Option<super::textures::TextureInfo> {
     None
 }
 
-/// The pass trace's name for a shader-resource view the host has no texture for: a buffer the host
-/// knows (`<key>:buf`), a null resource with its view description's format and dimension
-/// (`null:f<format>:dim<dimension>`, read as zeros), or anything else (`<key>:untracked`).
-/// The entries (`<slot>.<index>=<view>`) of `now` that a `PASS` note does not hold as they are.
+/// The entries (`<slot>.<index>=<view>`) of `now` (at submission) that read otherwise than in
+/// `note` (at recording), and those whose mirror is still not current (`:mir=`, see [`mirror_note`]). Only the mirror note
+/// changing does not count: entries are mirrored when the work is submitted.
 #[cfg(any(test, target_os = "macos"))]
 fn changed_entries<'a>(note: &str, now: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
-    now.filter(|e| !note.contains(&format!("\"{e}\""))).collect()
+    now.filter(|e| {
+        e.contains(":mir=")
+            || ![String::new(), ":mir=none".into(), ":mir=stale".into()].iter().any(|m| note.contains(&format!("\"{e}{m}\"")))
+    })
+    .collect()
 }
 
 /// The `BAREMETAL_SUBMIT_TIMING=1` line for one `ExecuteCommandLists` (#461): the submission's
@@ -4828,8 +4967,56 @@ fn an_entry_rewritten_after_recording_is_listed_at_submit() {
     assert_eq!(changed_entries(note, now.iter()), [&now[1]]);
     // A prefix of an entry is not that entry.
     assert_eq!(changed_entries(r#"rd=["1.3=0x2"]"#, ["1.3=0x".to_owned()].iter()).len(), 1);
+    // Mirrored at submission as recorded: not listed. Still not current after it: listed.
+    let note = r#"rd=["1.2=0x10:f28:64x64@0xa0:mir=none"]"#;
+    assert!(changed_entries(note, ["1.2=0x10:f28:64x64@0xa0".to_owned()].iter()).is_empty());
+    assert_eq!(changed_entries(note, ["1.2=0x10:f28:64x64@0xa0:mir=stale".to_owned()].iter()).len(), 1);
 }
 
+/// The pass trace's note on a table entry's mirror: `:mir=none` when the host never mirrored it,
+/// `:mir=stale` when it mirrored another record than title memory holds now, nothing when they
+/// agree or title memory cannot be read.
+#[cfg(any(test, target_os = "macos"))]
+fn mirror_note(mirrored: Option<[u8; 12]>, now: Option<[u8; 12]>) -> Option<&'static str> {
+    match (mirrored, now?) {
+        (None, _) => Some(":mir=none"),
+        (Some(m), n) if m != n => Some(":mir=stale"),
+        _ => None,
+    }
+}
+
+
+/// Whether the pass trace notes the mirror of entry `k` of the table at root `slot`: only entries
+/// a submission mirrors (`NativeHost::table_span`, at least `floor`) are.
+#[cfg(any(test, target_os = "macos"))]
+fn mirror_noted(k: u64, slot: usize, binding: Option<&Binding>, floor: usize) -> bool {
+    k < table_check_count(slot, binding, floor) as u64
+}
+
+#[cfg(test)]
+#[test]
+fn a_mirror_note_covers_only_the_entries_a_submission_mirrors() {
+    assert!(mirror_noted(15, 0, None, 16));
+    assert!(!mirror_noted(16, 0, None, 16), "a dispatch's entries 16..23 are listed but never mirrored");
+    let b = Binding { table_entries: vec![(1, 20)], ..Binding::default() };
+    assert!(mirror_noted(19, 1, Some(&b), 16));
+    assert!(!mirror_noted(20, 1, Some(&b), 16));
+    assert!(!mirror_noted(16, 0, Some(&b), 16), "another slot's range does not widen this one");
+}
+
+#[cfg(test)]
+#[test]
+fn a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record() {
+    let (a, b) = ([1u8; 12], [2u8; 12]);
+    assert_eq!(mirror_note(None, Some(a)), Some(":mir=none"));
+    assert_eq!(mirror_note(Some(a), Some(b)), Some(":mir=stale"));
+    assert_eq!(mirror_note(Some(a), Some(a)), None);
+    assert_eq!(mirror_note(Some(a), None), None);
+}
+
+/// The pass trace's name for a shader-resource view the host has no texture for: a buffer the host
+/// knows (`<key>:buf`), a null resource with its view description's format and dimension
+/// (`null:f<format>:dim<dimension>`, read as zeros), or anything else (`<key>:untracked`).
 #[cfg(any(test, target_os = "macos"))]
 fn untextured_srv(r: usize, buffer: bool, desc: Option<[u32; 10]>) -> String {
     match (r, desc) {

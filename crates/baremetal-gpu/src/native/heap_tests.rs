@@ -1231,6 +1231,33 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
     let uint_out = f.get(0x2_1000, 5);
     assert_eq!((uint_out[0], uint_out[4]), (uint_in[0], 16), "R32_UINT readback and dimensions");
 
+    // A view that starts 1, 2 or 3 elements into a 16-byte unit (the room's R32 views at +4, +8
+    // and +12 bytes): the texture buffer starts at the unit and the entry carries the element
+    // offset, which the shader adds, so element 1 is the view's, not the unit's.
+    for first in 1..4u32 {
+        f.put(0x2_0000, &[0u32; 24]);
+        f.put(0x2_1000, &[0u32; 8]);
+        let mut view_off = [0u32; 16];
+        (view_off[0], view_off[1], view_off[2], view_off[4]) = (42, 1, first, 16);
+        [view_off[10], view_off[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+        crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view_off, start);
+        assert!(t.host.mirror(start).unwrap());
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&pso_fmt);
+        l.set_compute_root_table(0, &heap, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        let mut want = [0u32; 8];
+        want[first as usize + 1] = uint_in[0];
+        assert_eq!(f.get(0x2_0000, 8), want, "view at +{} bytes: element 1 stored", first * 4);
+        let out = f.get(0x2_1000, 5);
+        // The size (`num_records`) is the view's 16 elements, not the texture buffer's width,
+        // which holds the skipped ones too (16 + `first`): the translator reads a typed view's
+        // record count from the view addresses on this host (#203).
+        assert_eq!((out[0], out[4]), (uint_in[0], 16), "view at +{} bytes: readback and dimensions", first * 4);
+    }
+
     // Format-converting typed UAVs: `R8G8B8A8_UNORM` (28) and `R16G16B16A16_FLOAT` (10).
     f.put(0x2_0000, &[0u32; 16]);
     f.put(0x2_1000, &[0u32; 8]);
@@ -1347,7 +1374,7 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
         ((-1.0f32).to_bits(), 1.0f32.to_bits(), 8),
         "R16G16_SNORM readback + getDimensions"
     );
-    assert_eq!(t.host.typed_views(), 9, "one promotion per tested typed descriptor");
+    assert_eq!(t.host.typed_views(), 12, "one promotion per tested typed descriptor");
     assert_eq!(t.host.live_typed_views(), 1, "only 1 entry holds a typed view at the end");
 
     // A typed view over a committed buffer (host memory no pool holds) is made over the host's
@@ -1385,8 +1412,9 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
 
 /// If `Binding`'s DXIL scan ever missed a `TypedBuffer` operation (`typed_buffers == false` on
 /// purpose), `NativeHost::mirror` wrote `[gpu, 0, size]` (`textureViewID == 0`), so both SRV and
-/// UAV `texture_buffer` loads and `getDimensions` read zero cleanly on Metal without faulting -
-/// both on a fresh heap slot and after overwriting a previously promoted slot.
+/// UAV `texture_buffer` loads read zero cleanly on Metal without faulting - both on a fresh heap
+/// slot and after overwriting a previously promoted slot. The record count a program reads (dword 2
+/// as a number) is the view's own 8 from the view addresses, not the empty texture's width (#203).
 #[test]
 fn wrong_typed_buffer_scan_reads_zero_without_crashing() {
     // Entry 0 (dwords 0..4) is a read-only SRV `Buffer<float4>`, entry 1 (dwords 8..12) is a raw output UAV.
@@ -1514,13 +1542,13 @@ fn wrong_typed_buffer_scan_reads_zero_without_crashing() {
     assert_eq!(t.host.live_typed_views(), 0);
     assert_eq!(
         f.get(0x2_1000, 5),
-        [0, 0, 0, 0, 0],
-        "fresh SRV with forced-false scan reads [0, 0, 0, 0] and width 0 over canary"
+        [0, 0, 0, 0, 8],
+        "fresh SRV with forced-false scan reads [0, 0, 0, 0] and its 8 records over canary"
     );
 
     // 2. Promote the SRV slot with the real scan (`live_typed_views == 1`), verify non-zero read,
     // then overwrite slot 0 via `mirror()` (`live_typed_views == 0`) and run the wrong-scan UAV
-    // shader: store is dropped cleanly, load and `getDimensions` read `[0, 0, 0, 0, 0]`.
+    // shader: store is dropped cleanly, the load reads `[0, 0, 0, 0]` and the size 8.
     let mut l_ok = NativeList::default();
     l_ok.set_heaps(Some(&heap), None);
     l_ok.set_compute_pipeline(&pso_srv_right);
@@ -1559,8 +1587,8 @@ fn wrong_typed_buffer_scan_reads_zero_without_crashing() {
     );
     assert_eq!(
         f.get(0x2_1000, 5),
-        [0, 0, 0, 0, 0],
-        "overwritten UAV with forced-false scan reads [0, 0, 0, 0] and width 0"
+        [0, 0, 0, 0, 8],
+        "overwritten UAV with forced-false scan reads [0, 0, 0, 0] and its 8 records"
     );
     drop(records);
 }
@@ -3522,4 +3550,40 @@ fn the_irradiance_cache_trace_copies_a_view_after_the_dispatch_that_writes_it() 
     let unreached = crate::native::ic_trace::Region { skip: 0, len: 64, ..region.clone() };
     assert!(!view_words(&raw, 0, &unreached).1, "row 0 keeps the fill");
     drop(records);
+}
+
+/// A compute program's 64-bit image atomic (`image_atomic_umax` of two dwords, as the alpha
+/// prepasses' `InterlockedMax` on R32G32_UINT views): on a GPU without such atomics (Apple7) the
+/// host translates it under lock words and the pipeline is made, where Metal used to refuse it
+/// at creation ("Unsupported i64 atomic operation", #117). The lock words the host binds start
+/// free. On a GPU with the atomics the program keeps them and needs no lock words.
+#[test]
+fn a_64_bit_image_atomic_makes_a_pipeline_on_this_gpu() {
+    const CS_UMAX_64: &[u32] = &[
+        0xBE8A_0304, // s_mov_b32 s10, s4
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xF40C_0405, 0xFA00_0000, // s_load_dwordx8 s[16:23], s[10:11], 0x0
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0285, // v_mov_b32 v2, 5 (low dword)
+        0x7E06_0281, // v_mov_b32 v3, 1 (high dword)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF05C_1308, 0x0004_0200, // image_atomic_umax v[2:3], v[0:1], s[16:23] dmask:0x3 dim:2D
+        0xBF81_0000, // s_endpgm
+    ];
+    let cs = shaders::translate(&view_address_container(CS_UMAX_64)).unwrap();
+    let locks = shaders::options().atomic_locks;
+    assert_eq!(cs.view_marks, locks, "lock words only under locks: {cs:?}");
+    let Some(mut t) = title() else { return };
+    let Pipe::Compute(_pso) = t.compute_pipe(&cs, "64-bit image atomic") else {
+        panic!("refused: {:?}", t.shaders.refused)
+    };
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    if locks {
+        let words = t.host.lock_words().unwrap();
+        let bytes = baremetal_shader::emit::VIEW_WRITES_BYTES as usize;
+        // SAFETY: the host's own mapped buffer of at least `bytes` bytes, not in use by the GPU.
+        let all = unsafe { std::slice::from_raw_parts(words.ptr(), bytes) };
+        assert!(all.iter().all(|&b| b == 0), "the lock words start free");
+    }
 }

@@ -524,6 +524,35 @@ fn record_loads_follow_the_heaps_memory() {
     }
 }
 
+/// The textures a dispatch may write are read from the same records with plain loads (a heap
+/// known readable) and through the kernel (loads off, or a released heap): the same keys.
+#[test]
+fn written_views_are_the_same_with_plain_loads_and_kernel_reads() {
+    use super::super::list::Records;
+    use crate::descriptor::View;
+    let mut slots = vec![0u32; 4 * 8];
+    let start = slots.as_mut_ptr() as u64;
+    let mut res = [0; 14];
+    res[0] = 4; // mips
+    let mut d = [0; 16];
+    (d[10], d[11]) = (0x4000_0000, 1);
+    crate::descriptor::record(start, View::Unordered(0x5e00_0010, 0, None));
+    crate::descriptor::record(start + 32, View::Placed(true, res, d));
+    crate::descriptor::record(start + 64, View::Shader(0x5e00_0020, None)); // read only: not noted
+    let want: std::collections::HashSet<usize> =
+        [0x5e00_0010, super::super::textures::placed_key(0x1_4000_0000, &res)].into();
+    for (loads, records) in [(true, Records::Owned), (false, Records::Owned), (true, Records::Released)] {
+        let mut h = NativeHost::new(Recording::default());
+        (h.dense_entries, h.record_loads) = (true, loads);
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        heap.records.set(records);
+        assert_eq!(h.records_readable(&heap), loads && records == Records::Owned);
+        h.note_written(&[Some(Root::Table(heap.clone(), 0))], None);
+        let got: std::collections::HashSet<usize> = h.take_gpu_written().into_iter().collect();
+        assert_eq!(got, want, "loads {loads}, {records:?}");
+    }
+}
+
 /// An unreadable record leaves its entry compared with the zeros the check saw: once the page is
 /// readable again, with nothing written meanwhile, the next check is not taken for new bytes (#15).
 #[test]
@@ -1071,6 +1100,96 @@ fn a_two_pool_view_uses_pool_pointers_and_keeps_replaced_spans() {
     h.execute(&(), &[], &[], &[]).unwrap();
     assert_eq!(heap.heap.borrow()[&0].1, 0, "a span without its starting page is null");
     assert!(heap.spanned.borrow().is_empty());
+}
+
+/// Following the title's pages through the heap's address index (`TitleViews::near`) mirrors
+/// again exactly the views a walk of every view would (`BAREMETAL_FOLLOW_CHANGED=0`: each whose
+/// signature now differs from the one it was written with), over ~2,000 views of mixed lengths
+/// (some of 16 MiB and more) and random mappings and unmappings, while testing far fewer views.
+/// Between looks the title writes some views again at other addresses, which the index takes in
+/// only at the next look. Every mapping is one page, so a change never alters the signature of a
+/// view outside it (cutting a longer mapping does, and only the full walk sees that: by design).
+#[test]
+fn following_through_the_address_index_mirrors_the_views_a_full_walk_does() {
+    const PAGE: usize = 65536;
+    const PAGES: usize = 1024;
+    const VA: usize = 0x7_4000_0000;
+    const VIEWS: usize = 2000;
+    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 2 * PAGES * PAGE, memory_entry: None };
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let h = NativeHost::new(Recording::default());
+    for k in 0..PAGES {
+        h.memory.mapped(VA + k * PAGE, PAGE, &pool, k * PAGE);
+    }
+    let records = vec![0u32; 8 * VIEWS];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, VIEWS).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    // Writes entry `i` with a random view and mirrors it (a new address, most of the time).
+    let write = |i: u64, next: &mut dyn FnMut() -> u64| {
+        let len = match next() % 100 {
+            0..3 => (16 << 20) + (next() % (8 << 20)),
+            3..10 => (1 << 20) + next() % (3 << 20),
+            10..30 => (64 << 10) + next() % (900 << 10),
+            _ => 16 + next() % (64 << 10),
+        } & !3;
+        let addr = VA as u64 + ((next() % (PAGES * PAGE) as u64) & !255);
+        let mut view = [0u32; 16];
+        (view[1], view[6], view[8], view[10], view[11]) = (1, (len / 4) as u32, 1, addr as u32, (addr >> 32) as u32);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &view, start + 32 * i);
+        let _ = h.mirror(start + 32 * i);
+    };
+    for i in 0..VIEWS as u64 {
+        write(i, &mut next);
+    }
+    h.follow_title_pages();
+    let followed = heap.title_views.borrow().len();
+    assert!(followed > VIEWS / 2 && heap.title_views.borrow().values().any(|v| v.1 >= 16 << 20), "{followed} views followed");
+    let (mut visits, mut walk, mut mirrored) = (0, 0, 0);
+    for step in 0..300 {
+        // Views the title writes again between looks, most at another address: the index learns
+        // of them only at the next look (`TitleViews::near`), and must find them there.
+        for _ in 0..next() % 40 {
+            write(next() % VIEWS as u64, &mut next);
+        }
+        // A few changes between looks, as several pumps' worth of streaming.
+        for _ in 0..1 + next() % 4 {
+            let k = (next() % PAGES as u64) as usize;
+            let run = 1 + (next() % 4) as usize;
+            let unmap = next() % 3 == 0;
+            for page in k..(k + run).min(PAGES) {
+                let offset = (next() % (2 * PAGES) as u64) as usize * PAGE;
+                match unmap {
+                    true => h.memory.unmapped(VA + page * PAGE, PAGE),
+                    false => h.memory.mapped(VA + page * PAGE, PAGE, &pool, offset),
+                }
+            }
+        }
+        // What the full walk mirrors again.
+        let views = heap.title_views.borrow();
+        let expected: Vec<usize> = views
+            .iter()
+            .filter(|&(_, &(addr, len, was))| NativeHost::<Recording>::alias_range(addr, len).and_then(|_| h.alias_signature(addr, len)) != was)
+            .map(|(i, _)| i)
+            .collect();
+        walk += views.len() as u64;
+        drop(views);
+        FOLLOW_VISITS.with(|v| v.set(0));
+        h.follow_title_pages();
+        visits += FOLLOW_VISITS.with(Cell::get);
+        let got = FOLLOW_MIRRORED.with(|m| m.take());
+        assert_eq!(got, expected, "step {step}");
+        mirrored += got.len();
+    }
+    assert!(mirrored > 300, "{mirrored} views mirrored again");
+    assert!(visits * 4 < walk, "the index tested {visits} views, a full walk {walk}");
 }
 
 /// A replaced span buffer is let go once the work submitted before it was replaced has finished,
