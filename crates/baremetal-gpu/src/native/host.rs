@@ -4794,8 +4794,15 @@ fn texture_info_of(_: usize) -> Option<super::textures::TextureInfo> {
 /// (`null:f<format>:dim<dimension>`, read as zeros), or anything else (`<key>:untracked`).
 /// The entries (`<slot>.<index>=<view>`) of `now` that a `PASS` note does not hold as they are.
 #[cfg(any(test, target_os = "macos"))]
+/// The entries of `now` (at submission) that read otherwise than in `note` (at recording), and
+/// those whose mirror is still not current (`:mir=`, see [`mirror_note`]). Only the mirror note
+/// changing does not count: entries are mirrored when the work is submitted.
 fn changed_entries<'a>(note: &str, now: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
-    now.filter(|e| !note.contains(&format!("\"{e}\""))).collect()
+    now.filter(|e| {
+        e.contains(":mir=")
+            || ![String::new(), ":mir=none".into(), ":mir=stale".into()].iter().any(|m| note.contains(&format!("\"{e}{m}\"")))
+    })
+    .collect()
 }
 
 /// The `BAREMETAL_SUBMIT_TIMING=1` line for one `ExecuteCommandLists` (#461): the submission's
@@ -4836,6 +4843,10 @@ fn an_entry_rewritten_after_recording_is_listed_at_submit() {
     assert_eq!(changed_entries(note, now.iter()), [&now[1]]);
     // A prefix of an entry is not that entry.
     assert_eq!(changed_entries(r#"rd=["1.3=0x2"]"#, ["1.3=0x".to_owned()].iter()).len(), 1);
+    // Mirrored at submission as recorded: not listed. Still not current after it: listed.
+    let note = r#"rd=["1.2=0x10:f28:64x64@0xa0:mir=none"]"#;
+    assert!(changed_entries(note, ["1.2=0x10:f28:64x64@0xa0".to_owned()].iter()).is_empty());
+    assert_eq!(changed_entries(note, ["1.2=0x10:f28:64x64@0xa0:mir=stale".to_owned()].iter()).len(), 1);
 }
 
 /// The pass trace's note on a table entry's mirror: `:mir=none` when the host never mirrored it,

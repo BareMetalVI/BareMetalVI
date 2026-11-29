@@ -1662,7 +1662,7 @@ different record from the one title memory holds now, and in nothing when they a
 GPU reads the host's mirror, and the title copies descriptor records with plain stores that no
 call reports, so a stale mirror means the GPU draws with a view the title has replaced. On a
 `PASS` line (when the work is recorded) a mismatch is expected: entries are mirrored when the
-work is submitted. A `PASSSUB` line is written after submission mirrors the tables, and it lists
-an entry again whenever its text changed, so `:mir=` there means the mirror is still not current
-when the GPU runs the work. Test: `host::a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record`.
+work is submitted. A `PASSSUB` line is written after submission mirrors the tables. It lists
+an entry whose view changed since recording, and every entry still marked `:mir=`: a mirror that
+is not current when the GPU runs the work (an entry only mirrored in between is not listed). Test: `host::a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record`.
 Work that fetches views by heap index, not through a table, is not covered.
