@@ -351,6 +351,34 @@ fn a_whole_wave_section_outside_the_sum_simulator_uses_console_flow() {
     assert_eq!(l.wave_size, Some(32));
 }
 
+/// The lanes a paired ds_append leaves out keep their register through the guarded write, which
+/// records what they keep: where that has no DXIL form (a timestamp), a later read of the
+/// register says so. An unguarded write of a select read it as 0 without a trace.
+#[test]
+fn a_paired_append_records_what_its_other_lanes_keep() {
+    // Reads of a kept value with no DXIL form, after v1 is set by `v1`.
+    let kept_zeros = |v1: u32| {
+        let body = [
+            0xF490_0500, 0, // s_memtime s[20:21]
+            v1,
+            0xBEFC_0380, // s_mov_b32 m0, 0
+            0x3608_00BF, // v_and_b32 v4, 63, v0
+            0x7D88_08A8, // v_cmp_gt_u32 vcc, 40, v4
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            // No s_cbranch_execz: its edge would bring the register past the append unmerged.
+            0xD8F8_0000, 0x0100_0000, // ds_append v1
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            0x7E04_0301, // v_mov_b32 v2, v1
+        ];
+        let options = super::Options { wave32_host: true, paired_waves: true, ..Default::default() };
+        super::lower::KEPT_ZEROS.set(0);
+        lower_body_options(&body, 128, 512, options).unwrap();
+        super::lower::KEPT_ZEROS.get()
+    };
+    assert_eq!(kept_zeros(0x7E02_0287), 0, "v_mov_b32 v1, 7: what is kept has a DXIL form");
+    assert!(kept_zeros(0x7E02_0214) > 0, "v_mov_b32 v1, s20: the kept timestamp is not recorded");
+}
+
 /// `ds_append` (`ds_consume`) under a divergent EXEC in lockstep's paired form (each console wave
 /// one host wave, two lanes a thread): one atomic per console wave, of the valid lanes of both
 /// lanes of each thread, by the first host thread with a valid lane, and its pre-op value in every

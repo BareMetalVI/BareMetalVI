@@ -1598,6 +1598,23 @@ fn lds_instructions_addressed_by_m0_translate() {
     }
 }
 
+/// An append or consume of the global data share (the DS encoding's GDS bit) is refused in
+/// lockstep's paired form too, which lowers these outside `Lower::inst`.
+#[test]
+fn a_paired_append_of_the_global_data_share_is_refused() {
+    let options = Options { wave32_host: true, paired_waves: true, ..Options::default() };
+    for ds in [0xD8F8_0000u32, 0xD8F4_0004] {
+        // ds_append v1, ds_consume v1 offset:4
+        let lower = |first: u32| {
+            let body = [0xBEFC_0380, first, 0x0100_0000, 0x7E04_0301]; // m0 = 0, the DS, v2 = v1
+            super::console_tests::lower_body_options(&body, 128, 512, options).err()
+        };
+        assert!(lower(ds).is_none());
+        let err = lower(ds | 1 << 17);
+        assert!(matches!(err, Some(ShaderError::Unsupported { what: "GDS", .. })), "{err:?}");
+    }
+}
+
 /// Some of the title's compute programs append to a counter in LDS without setting M0 (the counter
 /// at 0 + offset, zeroed and read there by address): M0 read before it is written is LDS address 0,
 /// not "a hardware SGPR input".
