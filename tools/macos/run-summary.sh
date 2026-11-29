@@ -28,6 +28,11 @@ function tomsec(v,   n) {
   if (v ~ /ms$/ || v !~ /[0-9]s$/) return n
   return n * 1000
 }
+function kvnum(s, k,   p) {
+  p = " " k "=[0-9]+"
+  if (match(" " s, p)) return substr(" " s, RSTART + length(k) + 2, RLENGTH - length(k) - 2) + 0
+  return 0
+}
 {
   ts = ""
   if ($0 ~ /^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/) { ts = $1; t = secs(ts); if (!tset) { t0 = t; tset = 1 } tlast = t; nlines++ }
@@ -75,6 +80,23 @@ function tomsec(v,   n) {
     w = line; sub(/.* what="/, "", w); sub(/"$/, "", w); gsub(/\\"/, "", w)
     if (!(w in mpipe)) mpk[++nmp] = w
     mpipe[w] += k
+  }
+  if (line ~ /no prewarm before the title/) w_off = 1
+  if (line ~ /shaders translated before the title/) {
+    w_tr_seen = 1
+    w_cont = kvnum(line, "containers"); w_cached = kvnum(line, "cached")
+    w_tr = kvnum(line, "translated"); w_ref = kvnum(line, "refused"); w_dmg = kvnum(line, "damaged")
+    w_tr_s = kvnum(line, "secs")
+  }
+  if (line ~ /compute pipelines made before the title; starting it/) {
+    w_cp_seen = 1
+    w_sh = kvnum(line, "shaders"); w_made = kvnum(line, "made"); w_fail = kvnum(line, "failed")
+    w_cp_s = kvnum(line, "secs"); w_tot_s = kvnum(line, "total_secs")
+    if (line ~ / conversions_hit=[0-9]+/) {
+      w_has_cache = 1
+      w_ch = kvnum(line, "conversions_hit"); w_cm = kvnum(line, "conversions_miss")
+      w_ah = kvnum(line, "archive_hit"); w_am = kvnum(line, "archive_miss")
+    }
   }
   if (line ~ /shaders prewarmed/) {
     if (match(line, /n=[0-9]+/)) pre_n = substr(line, RSTART + 2, RLENGTH - 2) + 0
@@ -140,7 +162,7 @@ function tomsec(v,   n) {
     if (++ngpu <= 12) gl[ngpu] = sprintf("%-14s t=+%.1fs frame~%d", kind, lastt - t0, curframe)
   }
   if (ts != "") lastt = t
-  if (line !~ /title shader refused|frame targets|dstorage|BacktraceBreakpad/ &&
+  if (line !~ /title shader refused|shaders translated before the title|frame targets|dstorage|BacktraceBreakpad/ &&
       line ~ /dropped|refused|not in a mapped pool|not mirrored|out of range|drops work|not implemented|not represent|without shaders|pool_corrupt|work held|pending queue work|held wait was broken|no program/) {
     x = line
     if (ts != "") { sub(/^[^ ]+ +[A-Z]+ +/, "", x) }
@@ -176,7 +198,10 @@ function tomsec(v,   n) {
   if (line ~ /^console  /) { console = line; sub(/^console +/, "", console) }
   if (line ~ /^# exit code /) exitcode = $4
   if (line ~ /^# stopped by --seconds/) timedout = 1
-  if (line ~ /the world.s first frame/ && world == "" && match(line, /frame=[0-9]+/)) world = substr(line, RSTART + 6, RLENGTH - 6)
+  if (line ~ /the world.s first frame/ && world == "" && match(line, /frame=[0-9]+/)) {
+    world = substr(line, RSTART + 6, RLENGTH - 6)
+    if (ts != "") world_t = sprintf("%.1f", t - t0)
+  }
   if (line ~ /profile at [0-9.]+s:/) { np = 0; prof = line }
   else if (line ~ /[ ]profile .* calls [0-9]+ total/) { np++; pl[np] = line }
 }
@@ -204,7 +229,13 @@ function metrics(   i, k, w, nw, v, r, u, kd, d, end) { # the --compare rows, on
     emit("row", "fps median", sprintf("%.1f", (win[int((nw + 1) / 2)] + win[int(nw / 2) + 1]) / 2))
     emit("row", "fps last", sprintf("%.1f", v))
   } else { emit("row", "fps median", "-"); emit("row", "fps last", "-") }
+  if (w_tr_seen) emit("row", "warm-up translate (s)", w_tr_s)
+  if (w_cp_seen) {
+    emit("row", "warm-up compute (s)", w_cp_s)
+    emit("row", "warm-up total (s)", w_tot_s)
+  }
   emit("row", "first world frame", world == "" ? "-" : world)
+  if (world_t != "") emit("row", "first world frame (s)", world_t)
   emit("row", "spinning threads", nspin + 0)
   emit("row", "first binds", nbind + 0)
   emit("row", "prewarm shaders", pre_n + 0)
@@ -242,6 +273,23 @@ END {
 
   printf "== %s\n", file
   printf "lines %d, log span %.1fs, last frame %d\n\n", nlines, tlast - t0, curframe
+
+  if (w_off || w_tr_seen || w_cp_seen || n >= 1 || world != "") {
+    print "-- startup / warm-up"
+    if (w_off) print "  prewarm before title:   disabled (BAREMETAL_PREWARM_FIRST=0)"
+    if (w_tr_seen) printf "  translate before title: %ds (%d containers: %d cached, %d translated, %d refused, %d damaged)\n", w_tr_s, w_cont, w_cached, w_tr, w_ref, w_dmg
+    if (w_cp_seen) {
+      if (w_has_cache) printf "  compute before title:   %ds (%d shaders: %d made, %d failed; conversions %d hit / %d miss, archive %d hit / %d miss)\n", w_cp_s, w_sh, w_made, w_fail, w_ch, w_cm, w_ah, w_am
+      else printf "  compute before title:   %ds (%d shaders: %d made, %d failed)\n", w_cp_s, w_sh, w_made, w_fail
+      printf "  warm-up total:          %ds\n", w_tot_s
+    }
+    if (n >= 1) printf "  first frame counter:    +%.1fs (frame %d)\n", ft[fr[1]] - t0, fr[1]
+    if (world != "") {
+      if (world_t != "") printf "  first world frame:      +%ss (frame %s)\n", world_t, world
+      else printf "  first world frame:      frame %s\n", world
+    }
+    print ""
+  }
 
   print "-- frame rate (per frame block)"
   if (n < 2) print "  (fewer than two frame counters)"
@@ -417,14 +465,17 @@ END {
 }
 
 self_test() {
-  local f out ok=1 esc
+  local f f2 out cmp ok=1 esc
   f=$(mktemp) || exit 1
+  f2=$(mktemp) || exit 1
   # Synthetic log, made up for this test. Its lines wear the colours the logger writes even into a
   # file (`ESC[2m` … `ESC[0m`); without stripping them the timestamps below read as nothing, so
   # this also covers the strip.
   esc=$(printf '\033')
   sed "s/@ESC@/${esc}/g" > "$f" <<'LOG'
 # fake header
+@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: shaders translated before the title containers=21544 cached=12607 translated=8552 refused=385 damaged=0 secs=180
+@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: compute pipelines made before the title; starting it shaders=871 made=864 failed=7 conversions_hit=800 conversions_miss=64 archive_hit=790 archive_miss=74 secs=131 total_secs=311
 @ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=64 recorded=1
 @ESC@[2m2026-01-01T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=128 recorded=1 mesh_drawn=10 mesh_split_drawn=1 mesh_refused_over_limit=2 mesh_refused_conversion=0 mesh_refused_no_pipeline=40
 @ESC@[2m2026-01-01T00:00:02.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: draws dropped (no host pipeline, or an indirect execution) n=37 what="[\"mesh 6727d4b9c8c84c2f\", \"pixel c1e97a61dd4cb575\"] mesh refused NoPipeline into TargetFormats { color: [Rgba8Unorm], depth: None }"
@@ -433,6 +484,7 @@ self_test() {
 @ESC@[2m2026-01-01T00:00:02.300000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::shader_cache: native shader translation ms=82912 hit=false size=250000 hash=0123456789abcdef stage=Ms
 @ESC@[2m2026-01-01T00:00:02.400000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::shader_cache: native shader translation ms=25 hit=false size=1000 hash=fedcba9876543210 stage=refused
 @ESC@[2m2026-01-01T00:00:02.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::shader_cache: native shader translation ms=99000 hit=true size=1200 hash=1111111111111111 stage=Ps
+@ESC@[2m2026-01-01T00:00:02.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::capture: the world's first frame (BAREMETAL_CAPTURE_WORLD counts from it) frame=120 draws=2048
 @ESC@[2m2026-01-01T00:00:03.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: first bind pipeline=0x1 frame=100 stage="pixel" size=1 hash=abc took=12.5ms
 @ESC@[2m2026-01-01T00:00:03.050000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: shaders prewarmed n=8192 pending=8 dxil_mb=31
 @ESC@[2m2026-01-01T00:00:03.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::shaders: title shader refused; its work is dropped shader="vertex aa pixel bb" reason=translation: code at 0x10: a thing
@@ -458,8 +510,24 @@ baremetal: unhandled exception 0xc0000005 at image+0x1234 [0]
 baremetal: fatal signal 11 (code 1) at address 0x7ff8deadbeef
 LOG
   out=$(summarise "$f")
-  rm -f "$f"
+  sed "s/@ESC@/${esc}/g" > "$f2" <<'LOG2'
+# fake header
+@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: shaders translated before the title containers=21544 cached=21159 translated=0 refused=385 damaged=0 secs=2
+@ESC@[2m2026-01-01T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: compute pipelines made before the title; starting it shaders=871 made=864 failed=7 conversions_hit=864 conversions_miss=0 archive_hit=864 archive_miss=0 secs=5 total_secs=7
+@ESC@[2m2026-01-01T00:00:09.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::capture: the world's first frame (BAREMETAL_CAPTURE_WORLD counts from it) frame=120 draws=2048
+LOG2
+  cmp=$(compare "$f" "$f2")
+  rm -f "$f" "$f2"
   chk() { printf '%s\n' "$out" | grep -q -- "$1" || { echo "self-test FAIL: missing '$1'"; ok=0; }; }
+  chk 'translate before title: 180s (21544 containers: 12607 cached, 8552 translated, 385 refused, 0 damaged)'
+  chk 'compute before title:   131s (871 shaders: 864 made, 7 failed; conversions 800 hit / 64 miss, archive 790 hit / 74 miss)'
+  chk 'warm-up total:          311s'
+  chk 'first world frame:      +2.5s (frame 120)'
+  if printf '%s\n' "$out" | grep -q 'shaders translated before the title'; then
+    echo "self-test FAIL: warm translation summary misclassified as dropped work"
+    ok=0
+  fi
+  printf '%s\n' "$cmp" | grep -q 'warm-up total (s).*311.*7.*-304' || { echo "self-test FAIL: compare warm-up total"; ok=0; }
   chk '32.0 fps'; chk '12.50 ms  frame=100 stage="pixel"'; chk '2 .*indirect execution dropped'
   chk 'Hang=1'; chk 'unhandled exception 0xc0000005 at image+0x1234'; chk 'last frame reached: 128'
   chk 'spinning thread (BAREMETAL_TRACE_SPIN): thread 42 in the object lookup, first at +5.3s, frame~128 (1 spinners)'
