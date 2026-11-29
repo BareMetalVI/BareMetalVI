@@ -2224,7 +2224,9 @@ fn a_wave32_sum_of_one_lanes_count_over_the_whole_wave_reads_it_at_lane_0() {
 /// The wave64 form of the title's prefix sums: an inclusive sum in each row of 16 lanes, then the
 /// upper row of each half (`s_bitreplicate_b64_b32 exec, 0xff00ff00`) adds lane 15 of its half
 /// through `v_permlanex16_b32`, then the upper half (`s_bfm_b64 exec, 32, 32`) adds lane 31. Lane
-/// `i` stores the sum of `1..=i + 1`, across the two host waves of the console wave.
+/// `i` stores the sum of `1..=i + 1`, across the two host waves of the console wave. Lane 31 is
+/// read into `s10`: read into `s9`, it would overwrite the high dword of the saved EXEC, so the
+/// restore would keep lanes 32-63 only where the sum (528) has a bit; that form is refused.
 #[test]
 fn a_wave64_prefix_sum_whose_rows_s_bitreplicate_and_s_bfm_select_runs() {
     let words = [
@@ -2246,9 +2248,9 @@ fn a_wave64_prefix_sum_whose_rows_s_bitreplicate_and_s_bfm_select_runs() {
         0x0305_8301, // v_permlanex16_b32 v2, v1, -1, -1
         0x4A02_0501, // v_add_nc_u32_e32 v1, v1, v2
         0x92FE_A0A0, // s_bfm_b64 exec, 32, 32
-        0xD760_0009,
-        0x0001_3F01, // v_readlane_b32 s9, v1, 31
-        0x4A02_0209, // v_add_nc_u32_e32 v1, s9, v1
+        0xD760_000A,
+        0x0001_3F01, // v_readlane_b32 s10, v1, 31
+        0x4A02_020A, // v_add_nc_u32_e32 v1, s10, v1
         0xBEFE_0408, // s_mov_b64 exec, s[8:9]
         0x7E04_0301, // v_mov_b32 v2, v1
         V_LSHLREV_V1_2_V0,
@@ -2261,6 +2263,15 @@ fn a_wave64_prefix_sum_whose_rows_s_bitreplicate_and_s_bfm_select_runs() {
         return;
     }
     assert_eq!(got, (0..64u32).map(|i| (i + 1) * (i + 2) / 2).collect::<Vec<_>>());
+    let into_s9: Vec<u32> = words
+        .iter()
+        .map(|&w| match w {
+            0xD760_000A => 0xD760_0009,
+            0x4A02_020A => 0x4A02_0209,
+            w => w,
+        })
+        .collect();
+    assert!(try_translate_wave(&into_s9, 5, 0, 64, true, shaders::options()).is_err());
 }
 
 /// `v_sub_nc_u32` and `v_add_nc_u32` with the clamp bit saturate as unsigned numbers (`usubsat`
