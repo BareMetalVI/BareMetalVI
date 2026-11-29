@@ -2716,6 +2716,23 @@ fn a_group_sharing_lds_takes_the_paired_form_before_the_communicating_schedule()
     assert_eq!(f.get(DST, 256), want, "the communicating schedule");
 }
 
+/// [`first_lane_after_lds_in_four_waves`] with a `ds_append` before its store: a program with an
+/// atomic keeps the communicating schedule (`emit::paired_first`), whose atomics the Metal tests
+/// cover in groups of several waves.
+#[test]
+fn a_group_sharing_lds_with_an_atomic_keeps_the_communicating_schedule() {
+    let mut w = first_lane_after_lds_in_four_waves();
+    let store = w.len() - 4;
+    w.splice(store..store, [0xBEFC_0380, 0xD8F8_0000, 0x0400_0000, S_WAITCNT_LGKM]); // s_mov_b32 m0, 0; ds_append v4
+    let skip = w.iter().position(|&x| x == skip_execz(7)).expect("the EXEC branch");
+    w[skip] = skip_execz(11);
+    let lds = 2 << 15;
+    let schedule = baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() };
+    let scheduled = try_translate_wave(&w, 5, lds, 256, true, schedule).expect("the communicating schedule takes it");
+    let host = translate_io(&w, 5, lds, 256, shaders::options());
+    assert!(host.dxil == scheduled.dxil, "the host keeps the communicating schedule");
+}
+
 #[test]
 fn paired_lanes_of_one_thread_read_each_others_lds_after_one_lane_loops() {
     // Two console lanes of each host thread (`i` and `i ^ 32`) read each other's LDS word inside a

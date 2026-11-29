@@ -753,15 +753,27 @@ fn emit_kept(
 /// 13 ms a dispatch through the schedule (docs/native-host-2.md, "Paired form before the
 /// communicating schedule"). The schedule stays the fallback for what the paired form refuses
 /// (a title barrier its waves may reach unevenly, for one).
+///
+/// Programs with an atomic (buffer, global, LDS, `ds_append`/`ds_consume`, GWS or ordered count)
+/// keep the schedule: no Metal test covers the paired form's atomics in a group of several
+/// console waves yet, and none of them was measured slow.
 fn paired_first(native: &NativeProgram, p: &ir::Program, st: &structure::Structured, options: &Options) -> bool {
     let crate::native::StageIo::Cs(cs) = &native.io else { return false };
     let lanes = cs.threads.iter().product::<u32>();
+    let atomic = |i: &ir::Inst| {
+        let name = i.name();
+        name.contains("atomic")
+            || matches!(name, "ds_append" | "ds_consume")
+            || name.starts_with("ds_gws")
+            || name.starts_with("ds_ordered")
+    };
     !options.no_comm_waves
         && options.paired_waves
         && native.wave64
         && lanes > 64
         && lockstep::fits(native, st, options)
         && lower::communicates(native, p)
+        && !p.blocks.iter().flat_map(|b| &b.insts).any(atomic)
 }
 
 /// [`emit_kept`] with `options` as they are: the fast translation, then lockstep, then the
