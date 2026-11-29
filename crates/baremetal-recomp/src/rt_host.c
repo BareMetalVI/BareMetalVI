@@ -288,7 +288,7 @@ u64 rt_call_guest(u64 target, const u64 *args, u32 n, u32 fmask, u64 *xmm0) {
 
 /* ---- CPUID, XGETBV, RDTSC: the console's CPU ----
  * The Xbox Series X is a custom Zen 2 part (8 cores, 16 threads, 3.8 GHz, AVX2/FMA/BMI2/AES/PCLMUL/SHA/ADX, no
- * AVX-512). What victory-hle reports (IsProcessorFeaturePresent: SSE..SSE4.2, RDTSC, NX, CX16, XSAVE, RDRAND) is a
+ * AVX-512; the GDK reference confirms AVX2, BMI and FMA and no AVX-512). What victory-hle reports (IsProcessorFeaturePresent: SSE..SSE4.2, RDTSC, NX, CX16, XSAVE, RDRAND) is a
  * subset of this. Guess: the family/model and brand string are those of a retail Zen 2 (family 17h, model 71h) with
  * the console's core count, not read from a console; the title's own CPU checks are the only consumer, so only
  * feature bits matter. */
