@@ -1340,7 +1340,7 @@ impl<'a> Lower<'a> {
                 }
                 if halves {
                     once = if one_wave { wave_blocks(p, x.st) } else { once_blocks(p) };
-                    for (o, at_barrier) in once.iter_mut().zip(barrier_blocks(p, x.st)) {
+                    for (o, at_barrier) in once.iter_mut().zip(barrier_blocks(p, x.st, &cs)) {
                         *o |= at_barrier;
                     }
                     s.xchg_dwords = if synchronized && predicate::shares(x) {
@@ -19215,9 +19215,9 @@ pub(crate) fn once_blocks(p: &Program) -> Vec<bool> {
 /// the other waits at the exchange's group barrier. As in [`wave_blocks`], such an SCC in the
 /// block's reach condition excludes it, unless the first lane read is of an LDS word both halves
 /// read alike after a barrier ([`barrier_reads`]).
-pub(crate) fn barrier_blocks(p: &Program, st: &Structured) -> Vec<bool> {
+pub(crate) fn barrier_blocks(p: &Program, st: &Structured, cs: &crate::native::ComputeIo) -> Vec<bool> {
     let n = p.blocks.len();
-    let split = split_scc(p, &barrier_reads(p, st));
+    let split = split_scc(p, &barrier_reads(p, st, cs));
     (0..n)
         .map(|b| {
             if !p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier") {
@@ -19250,7 +19250,7 @@ pub(crate) fn barrier_blocks(p: &Program, st: &Structured) -> Vec<bool> {
 /// brings every live thread to phase n with the same LDS, a wave that ended writes nothing more,
 /// and a write of another phase is ordered by the barriers around it, so nothing changes the
 /// word while any thread may read it in phase n (the G-buffer cullers' group flag, #182).
-pub(crate) fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
+pub(crate) fn barrier_reads(p: &Program, st: &Structured, cs: &crate::native::ComputeIo) -> Set<Value> {
     let phases = barrier_phases(p);
     let barriers = |b: usize, i: usize| {
         p.blocks[b].insts[..i].iter().filter(|x| x.name() == "s_barrier").count() as u32
@@ -19263,13 +19263,16 @@ pub(crate) fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             defs.extend(inst.writes.iter().map(|w| (w.1, (b, i))));
         }
     }
+    fn has_vop3_mod(f: &crate::gfx10::Valu) -> bool {
+        f.abs != 0 || f.neg != 0 || f.clamp || f.omod != 0
+    }
     // A VGPR value moved from a constant in every lane that holds it.
     let constant = |mut v: Value| {
         for _ in 0..8 {
             let &(b, i) = defs.get(&v)?;
             let inst = &p.blocks[b].insts[i];
             let Fields::Valu(f) = &inst.fields else { return None };
-            if inst.name() != "v_mov_b32" || f.dpp.is_some() || f.sdwa.is_some() {
+            if inst.name() != "v_mov_b32" || f.dpp.is_some() || f.sdwa.is_some() || has_vop3_mod(f) {
                 return None;
             }
             if st.guards[b][i].is_some() {
@@ -19297,7 +19300,10 @@ pub(crate) fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             return None;
         };
         let name = inst.name();
-        if ["write2", "read2", "addtid", "_d16", "_hi"].iter().any(|k| name.contains(k)) {
+        if ["write2", "read2", "wrxchg2", "src2", "addtid", "_d16", "_hi"]
+            .iter()
+            .any(|k| name.contains(k))
+        {
             return None;
         }
         let size = ["8", "16", "32", "64", "96", "128"]
@@ -19309,23 +19315,40 @@ pub(crate) fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             .checked_add(u32::from(offset0) | u32::from(offset1) << 8)?;
         Some((at, size))
     };
-    // An upper bound of a VGPR value in every lane: a compute thread id (v0-v2 on entry, below
-    // 1024), a constant, and products, shifts and sums of such.
-    fn most(p: &Program, st: &Structured, defs: &Map<Value, (usize, usize)>, v: Value, depth: u32) -> Option<u64> {
-        if p.inputs.iter().any(|&(r, x)| x == v && matches!(r, Reg::V(0..=2))) {
-            return Some(1023);
+    // An upper bound of a VGPR value in every lane: an initialized compute thread id (`v0`..`v2`
+    // up to `cs.thread_id_vgprs()`, at most `cs.threads[k] - 1`), a constant, and products, shifts
+    // and sums of such.
+    fn most(
+        p: &Program,
+        st: &Structured,
+        cs: &crate::native::ComputeIo,
+        defs: &Map<Value, (usize, usize)>,
+        v: Value,
+        depth: u32,
+    ) -> Option<u64> {
+        if let Some(&(Reg::V(k), _)) = p.inputs.iter().find(|&&(_, x)| x == v) {
+            return (k < cs.thread_id_vgprs() && usize::from(k) < cs.threads.len())
+                .then(|| cs.threads[usize::from(k)].checked_sub(1).map(u64::from))
+                .flatten();
         }
         let &(b, i) = defs.get(&v)?;
         let inst = &p.blocks[b].insts[i];
         let Fields::Valu(f) = &inst.fields else { return None };
-        if depth == 0 || f.dpp.is_some() || f.sdwa.is_some() || st.guards[b][i].is_some() {
+        if depth == 0
+            || f.dpp.is_some()
+            || f.sdwa.is_some()
+            || has_vop3_mod(f)
+            || st.guards[b][i].is_some()
+        {
             return None;
         }
         let src = |k: usize| -> Option<u64> {
             match *f.src.get(k)? {
                 Operand::Const(c @ 128..=192) => Some(u64::from(c) - 128),
                 Operand::Literal(x) => Some(u64::from(x)),
-                Operand::Vector { reg, .. } => most(p, st, defs, inst.read(Reg::V(reg))?, depth - 1),
+                Operand::Vector { reg, .. } => {
+                    most(p, st, cs, defs, inst.read(Reg::V(reg))?, depth - 1)
+                }
                 _ => None,
             }
         };
@@ -19344,16 +19367,25 @@ pub(crate) fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             return None;
         };
         let name = inst.name();
-        if ["st64", "addtid", "_d16", "_hi"].iter().any(|k| name.contains(k)) {
+        if ["st64", "src2", "addtid", "_d16", "_hi"].iter().any(|k| name.contains(k)) {
             return None;
         }
-        let top = most(p, st, &defs, inst.read(Reg::V(reg))?, 8)?;
+        let top = most(p, st, cs, &defs, inst.read(Reg::V(reg))?, 8)?;
         let size = ["8", "16", "32", "64", "96", "128"]
             .iter()
             .zip([1u64, 2, 4, 8, 12, 16])
             .find(|(k, _)| ["b", "u", "i", "f"].iter().any(|t| name.ends_with(&format!("_{t}{k}"))))
             .map(|(_, n)| n)?;
-        let (lo, hi) = if name.contains("2_") {
+        let pair = matches!(
+            name,
+            "ds_read2_b32"
+                | "ds_read2_b64"
+                | "ds_write2_b32"
+                | "ds_write2_b64"
+                | "ds_wrxchg2_rtn_b32"
+                | "ds_wrxchg2_rtn_b64"
+        );
+        let (lo, hi) = if pair {
             let (a, b) = (u64::from(offset0) * size, u64::from(offset1) * size);
             (a.min(b), a.max(b))
         } else {
@@ -19368,6 +19400,10 @@ pub(crate) fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             && !["ds_read", "ds_swizzle", "ds_permute", "ds_bpermute"]
                 .iter()
                 .any(|k| inst.name().starts_with(k))
+            || matches!(
+                inst.fields,
+                Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. }
+            )
     };
     let mut out = Set::default();
     for (b, block) in p.blocks.iter().enumerate() {
@@ -22286,5 +22322,75 @@ mod tests {
             let err = run(inst).expect_err(label);
             assert!(err.to_string().contains(want), "{label}: {err}");
         }
+    }
+
+    #[test]
+    fn barrier_reads_checks_initialized_thread_ids_vop3_modifiers_and_pair_opcodes() {
+        // Phase 0 writes LDS word `read_word` (bytes `read_word..read_word + 4`); after `s_barrier`,
+        // phase 1 reads `read_word` with `ds_read_b32 v2, v3` and runs `extra` (another LDS write).
+        let holds = |read_word: u16, extra: &[u32], cs: ComputeIo| {
+            let mut w = vec![
+                0x7E06_0280, // v_mov_b32 v3, 0
+                0xD834_0000 | u32::from(read_word),
+                0x0000_0003, // ds_write_b32 v3, v0 offset:read_word
+                0xBF8A_0000, // s_barrier
+                0xD8D8_0000 | u32::from(read_word),
+                0x0200_0003, // ds_read_b32 v2, v3 offset:read_word
+            ];
+            w.extend_from_slice(extra);
+            w.push(S_ENDPGM);
+            let code: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let p = ir::build(&code, false, 16).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let read_val = p.blocks[0]
+                .insts
+                .iter()
+                .find(|i| i.name() == "ds_read_b32")
+                .unwrap()
+                .writes[0]
+                .1;
+            super::barrier_reads(&p, &st, &cs).contains(&read_val)
+        };
+
+        let one_id = ComputeIo { rsrc2: 1 << 15, threads: [64, 1, 1] };
+        let two_ids = ComputeIo { rsrc2: 1 << 15 | 1 << 11, threads: [64, 1, 1] };
+
+        // `4 * v0` with `threads[0] == 64` covers `0..256` (`threads[0] - 1 == 63`, not `1023`),
+        // so word `256` is untouched while word `252` is covered.
+        let write_4_v0 = [
+            0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+            0xD834_0000,
+            0x0000_0004, // ds_write_b32 v4, v0
+        ];
+        assert!(holds(256, &write_4_v0, one_id));
+        assert!(!holds(252, &write_4_v0, one_id));
+
+        // `v1` is uninitialized when `thread_id_vgprs() == 1` (`rsrc2` bits 12:11 == 0), so
+        // `12 * v1 + 4` has no bound; with `thread_id_vgprs() == 2` and `threads[1] == 1`, `v1` is
+        // bounded by `0`, so `12 * v1 + 4` starts at byte 4 and misses word 0.
+        let write_12_v1_plus_4 = [
+            0x1608_028C, // v_mul_u32_u24 v4, 12, v1
+            0xD834_0004,
+            0x0000_0004, // ds_write_b32 v4, v0 offset:4
+        ];
+        assert!(!holds(0, &write_12_v1_plus_4, one_id));
+        assert!(holds(0, &write_12_v1_plus_4, two_ids));
+
+        // VOP3 `v_mov_b32` without modifiers keeps `v0`'s bound; `neg` (`-v0`, `-0.0 == 0x8000_0000`)
+        // and `abs` (`|v0|`) are refused in `most()` and `constant()`.
+        let vop3_plain = [0xD581_0004, 0x0000_0100, 0x3408_0882, 0xD834_0004, 0x0000_0004];
+        let vop3_neg = [0xD581_0004, 0x2000_0100, 0x3408_0882, 0xD834_0004, 0x0000_0004];
+        let vop3_abs = [0xD581_0104, 0x0000_0100, 0x3408_0882, 0xD834_0004, 0x0000_0004];
+        assert!(holds(0, &vop3_plain, one_id));
+        assert!(!holds(0, &vop3_neg, one_id));
+        assert!(!holds(0, &vop3_abs, one_id));
+
+        // `span()` pair opcodes:
+        // - `ds_write2_b32 v3, v0, v0 offset0:1 offset1:2` (`v3 == 0`) covers bytes `4..12` (misses 0).
+        // - `ds_add_src2_u32 v3 offset0:1 offset1:1` is rejected (`src2` is not a `write2` pair).
+        // - `ds_condxchg32_rtn_b64 v[6:7], v3, v[8:9] offset:4` uses a 16-bit byte offset (`4..12`, misses 0).
+        assert!(holds(0, &[0xD838_0201, 0x0000_0003], one_id));
+        assert!(!holds(0, &[0xDA00_0101, 0x0000_0003], one_id));
+        assert!(holds(0, &[0xD9F8_0004, 0x0600_0803], one_id));
     }
 }
