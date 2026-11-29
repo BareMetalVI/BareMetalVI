@@ -1918,3 +1918,17 @@ The alpha prepasses' `InterlockedMax` on R32G32_UINT views becomes a 64-bit imag
 - **When:** `baremetal_metal::metal::image_atomics_64()` is false, that is, the GPU is not in the Apple8 family. shortcut: the family stands in for the feature, as Apple's feature tables give it; Metal has no query for the atomics themselves. `BAREMETAL_ATOMIC_LOCKS=0` or `1` overrides it. The option is part of the shader cache key.
 - **Binding:** such a shader's `view_marks` is its lock words, because the native host translates without write marks. `Binding::atomic_locks` adds `u1` of the memory space (`VIEW_WRITES`) as the last root parameter, after the view addresses. The host binds one zeroed buffer of `VIEW_WRITES_BYTES` (`NativeHost::lock_words`), shared by every such shader. Each lock is freed before its shader ends, so the words are 0 again between uses.
 - **Refusal:** "needs write marks" now applies only when the locks are off.
+
+## Descriptors read as data: `BAREMETAL_DESCRIPTOR_AS_DATA` (#11)
+
+Ported from bulbulogludemir's [VIctory-Metal fork](https://github.com/bulbulogludemir/VIctory-Metal), with his permission (first written in the ScarlettMac fork). Off by default; `BAREMETAL_DESCRIPTOR_AS_DATA=1` turns it on (`Options::descriptor_as_data`). It is part of the native shader cache key only when on.
+
+The fork's mechanism has two halves:
+- **A buffer's record count (dword 2) in the view address table**, filled by the host from the view the slot holds. Dev already had this, and more (dwords 0-3 of buffers and constant buffers, image size fields: `native/descriptors.rs`, `buffer_words`), so nothing was ported for it.
+- **A scalar load through a root descriptor's address reads the resource's own memory** through the title memory page table, as the console does. This is the ported part (`Lower::smem`, `Parts::root_as_memory`). Without it such a load is taken for a descriptor load and refused as "a descriptor read only as data". It applies only when no descriptor the program uses comes from the load (its dwords are only data) and not to a guessed vertex program's buffer table. The program's root views are then title memory too.
+
+What it covers of the three refusal reasons: only "a descriptor read only as data", and only where the load's base is a root descriptor. "A constant buffer's descriptor read as data" and "a scalar-loaded buffer of unknown kind read as data" come from loads whose dwords are also used as a descriptor (`descriptor_words`), which the fork's mechanism does not touch.
+
+Sweep (`translate --cache`, `BAREMETAL_CONSOLE_COMPUTE=1 BAREMETAL_PAIRED_WAVES=1`, 40,644 containers): 995 refused with the switch and 995 without (dev's warm cache: about 995). So no program in the corpus has this shape: the "read only as data" refusals there are loads off tables and heaps (most off the inferred sampler heap, #91), not off root descriptors.
+
+Tests: `descriptor_as_data_tests::a_root_descriptors_dwords_are_its_memory` (refused without, translated with), `addr_tests::a_scalar_load_through_a_root_descriptor_reads_its_memory_with_descriptors_as_data` (GPU: the four dwords read where the title has them, straddling two title pages apart in the pool), `builder_tests::descriptors_as_data_are_keyed_only_when_on`.
