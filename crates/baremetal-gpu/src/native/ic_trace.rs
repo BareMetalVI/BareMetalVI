@@ -107,7 +107,7 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 static LINES: AtomicU64 = AtomicU64::new(0);
 
 /// The root parameter whose table the program finds in user SGPR `sgpr`.
-fn table_slot(pso: &ComputePso<Metal>, sgpr: u32) -> Option<usize> {
+pub(super) fn table_slot(pso: &ComputePso<Metal>, sgpr: u32) -> Option<usize> {
     let b = pso.binding.as_ref()?;
     b.user_data
         .iter()

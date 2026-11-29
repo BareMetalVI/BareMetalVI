@@ -574,6 +574,7 @@ pub(super) fn fast_recording_allowed() -> bool {
         && skipping().is_none()
         && !super::rec_trace::is_enabled()
         && !super::ic_trace::is_enabled()
+        && !super::ambient::on()
         && !tracing_record_writers()
         && record_writers_of().is_none()
         && !crate::list::trace_dispatch_flags()
@@ -3221,6 +3222,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                     tracing::warn!(error = %e, "dispatch");
                 }
                 super::ic_trace::after(t, l, &pso);
+                super::ambient::after(t, l, &pso);
             }
             p => {
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
@@ -4416,6 +4418,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
                     tracing::warn!(error = %e, "dispatch of thread counts");
                 }
                 super::ic_trace::after(t, l, &pso);
+                super::ambient::after(t, l, &pso);
             }
             p => {
                 dropped_for("a dispatch of thread counts without a host compute pipeline", refused_why(&p));
@@ -5047,6 +5050,7 @@ pub(crate) fn execute_indirect(
                             }
                         }
                         super::ic_trace::after(t, l, &pso);
+                        super::ambient::after(t, l, &pso);
                     }
                     p => {
                         // A zero maximum records no dispatch, so it cannot consume the hash's snapshot.

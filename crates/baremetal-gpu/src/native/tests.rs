@@ -2161,3 +2161,27 @@ fn descending_pool_page_vertex_index_and_blit_spans_render_and_follow_remaps() {
 
     drop((views, smp));
 }
+
+/// `BAREMETAL_AMBIENT` (#54): on, the stand-in's level reaches the light texture on the GPU as
+/// R9G9B9E5 (copied over what it held, here through its R32_UINT source); off (unset or not `1`),
+/// the switches give no pass to follow, so nothing is written.
+#[test]
+fn the_ambient_stand_in_writes_its_level_only_when_on() {
+    use crate::native::ambient::{fill, spec_of, unpack};
+    let pass = Some("0123abcd:4.22");
+    assert_eq!(spec_of(None, pass, Some("0.6")), None);
+    assert_eq!(spec_of(Some("0"), pass, Some("0.6")), None);
+    let spec = spec_of(Some("1"), pass, Some("0.6")).expect("on");
+    let Some(h) = host() else { return };
+    let tex = h.texture(&TextureDesc::d2(Format::Rgb9e5Float, 4, 4)).unwrap();
+    h.backend.upload_texture(&tex, 0, 0, &[0u8; 64], 16, 64);
+    let mut l = NativeList::default();
+    fill(&h, &mut l, &tex, [4, 4], spec.texel);
+    run(&h, &[&l]);
+    let mut out = [0u8; 64];
+    h.backend.read_texture(&tex, 0, 0, &mut out, 16, 64);
+    for t in out.chunks(4) {
+        let [r, g, b] = unpack(u32::from_le_bytes(t.try_into().unwrap()));
+        assert!((r - 0.6).abs() < 0.003 && (g - 0.588).abs() < 0.003 && (b - 0.564).abs() < 0.003, "{r} {g} {b}");
+    }
+}

@@ -436,6 +436,30 @@ dwords N to N", 28 "a value the translation could not make", 2 others). Of the w
 run's 677 dropped compute dispatches a frame (20261127-235056), the 85 programs now translated
 made 181.
 
+### `BAREMETAL_AMBIENT`: a constant ambient light, a stand-in for the missing indirect light (#54)
+
+**A stand-in, not the title's lighting.** Off by default. Until #54 gives interiors their real
+indirect light, `BAREMETAL_AMBIENT=1` makes them lit and playable with one constant light. Ported
+from bulbulogludemir's VIctory-Metal fork (https://github.com/bulbulogludemir/VIctory-Metal, its
+`VICTORY_AMBIENT`), with his permission (`native::ambient`).
+
+- `BAREMETAL_AMBIENT=1` turns it on (any other value, or unset: off, nothing is read or done).
+- `BAREMETAL_AMBIENT_LEVEL=<float>`: the light's level, 0.6 by default (the fork's; 0 is none). The
+  colour is the fork's warm white (1, 0.98, 0.94) times the level.
+- `BAREMETAL_AMBIENT_PASS=<shader hash>:<user SGPR>.<entry>` (needed when on): the pass that
+  resolves the indirect diffuse light, and where its light texture is (the table in that user
+  SGPR, that entry, as `BAREMETAL_TRACE_IC` names views). Right after each of its dispatches
+  (direct, thread counts or indirect, whatever group count it runs), level 0 of that texture
+  (R9G9B9E5, or the R32_UINT it is written through) is overwritten on the GPU, in queue order,
+  with the constant; the title's lighting then applies it with the surfaces' colours. The fork
+  picks the pass by its program's name; nothing in a console program's code or binding tells it
+  apart, so the hash and place come from the switch and none is in the code.
+
+It does not touch the translator or the shader cache key. While on, list recording takes the
+slow path (`glue::fast_recording_allowed`), as for the other per-dispatch traces. Not ported from
+the fork: shading from depth, following the sky, holding reflections, and its estimate mode. Test:
+`tests::the_ambient_stand_in_writes_its_level_only_when_on`.
+
 ## A split submission still pays its fence signals
 
 Issue #10 asked to confirm that a refused submission still commits and signals. On the default path (one command buffer a submission) it does:
