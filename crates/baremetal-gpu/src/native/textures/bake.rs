@@ -31,8 +31,11 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Maximum bytes of a constant buffer or small parameter SRV buffer scanned for candidate indices.
+/// Maximum bytes of a constant buffer scanned for candidate indices.
 const CBV_BYTES: usize = 4096;
+/// Maximum bytes of a fragment-stage parameter SRV buffer (`sbuf1.1` = 68 B, `sbuf1.3` = 288 B)
+/// scanned for candidate indices; skips larger geometry/instance buffers.
+const SBUF_BYTES: usize = 512;
 
 /// Counters: heap-indexed draws looked at, texture entries their words named, of those null or
 /// stale at the submission, not yet uploaded before the submission sync, made/mirrored again, and
@@ -70,16 +73,32 @@ fn is_root_cbv(b: &Binding, slot: usize) -> bool {
         })
 }
 
-fn is_bounded_table_sbuf(b: &Binding, slot: usize, offset: usize) -> bool {
-    let matches_elem = |el: &StageHeapElem| {
-        matches!(
-            el,
-            StageHeapElem::Table { slot: s, offset: o, writes: false }
-                if usize::from(*s) == slot && *o as usize == offset
-        )
-    };
-    b.heap_access.bounded.iter().any(matches_elem)
-        || b.ps_heap_access.as_ref().is_some_and(|a| a.bounded.iter().any(matches_elem))
+fn is_ps_bounded_table_sbuf(b: &Binding, slot: usize, offset: usize) -> bool {
+    b.ps_heap_access.as_ref().is_some_and(|a| {
+        a.bounded.iter().any(|el| {
+            matches!(
+                el,
+                StageHeapElem::Table { slot: s, offset: o, writes: false }
+                    if usize::from(*s) == slot && *o as usize == offset
+            )
+        })
+    })
+}
+
+fn ps_sbuf_mask_for_slot(b: &Binding, slot: usize, max_len: usize) -> u64 {
+    let mut mask = 0u64;
+    if let Some(a) = &b.ps_heap_access {
+        for el in &a.bounded {
+            if let StageHeapElem::Table { slot: s, offset, writes: false } = el
+                && usize::from(*s) == slot
+                && (*offset as usize) < max_len
+                && *offset < 64
+            {
+                mask |= 1u64 << *offset;
+            }
+        }
+    }
+    mask
 }
 
 fn table_span_end<B: GraphicsBackend>(b: &Binding, slot: usize, at: usize, th: &NativeHeap<B>) -> usize {
@@ -168,9 +187,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
 
         let since = std::time::Instant::now();
+        self.host.begin_mirror_scope();
         let memory = self.host.memory();
         let mut buf = Vec::new();
         let mut seen_buffers: HashSet<(u64, u64, usize)> = HashSet::new();
+        let mut seen_tables: HashSet<(u64, u64, usize, usize, u64)> = HashSet::new();
         let mut seen_indices: HashSet<(u64, usize)> = HashSet::new();
         let mut by_heap: HashMap<u64, (Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64)> = HashMap::new();
 
@@ -227,9 +248,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     }
                     Root::Table(th, at) if th.kind == HeapKind::Resource => {
                         let end = table_span_end(b, slot, *at, th);
+                        let span_len = end.saturating_sub(*at);
+                        let sbuf_mask = ps_sbuf_mask_for_slot(b, slot, span_len);
+                        if !seen_tables.insert((heap_start, th.start, *at, end, sbuf_mask)) {
+                            continue;
+                        }
                         for e in *at..end {
                             let k = e - *at;
                             let (rec, _) = self.host.entry_mirror_status(th, e, None);
+                            if &rec[..4] != b"vVIE" {
+                                continue;
+                            }
                             if let Some(View::Constant(cb_addr, cb_size)) =
                                 crate::descriptor::view_record(rec)
                                 && cb_addr != 0
@@ -242,9 +271,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                     (cb_size as usize).min(CBV_BYTES),
                                     false,
                                 );
-                            } else if is_bounded_table_sbuf(b, slot, k)
+                            } else if is_ps_bounded_table_sbuf(b, slot, k)
                                 && let Some((sb_addr, sb_size)) = self.host.entry_buffer(th, e)
-                                && (sb_size as usize) <= CBV_BYTES
+                                && (sb_size as usize) <= SBUF_BYTES
                             {
                                 scan_bytes(
                                     &mut entry.1,
@@ -508,9 +537,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                                 );
                                             }
                                         }
-                                    } else if is_bounded_table_sbuf(b, slot, k)
+                                    } else if is_ps_bounded_table_sbuf(b, slot, k)
                                         && let Some((sb_addr, sb_size)) = self.host.entry_buffer(th, e)
-                                        && (sb_size as usize) <= CBV_BYTES
+                                        && (sb_size as usize) <= SBUF_BYTES
                                     {
                                         let len = sb_size as usize;
                                         buf.resize(len, 0);

@@ -1704,6 +1704,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             record_at(handle)
         };
+        if &record[..4] != b"vVIE" {
+            return None;
+        }
         match crate::descriptor::view_record(record)? {
             View::Shader(r, _) => texture_info_of(r).map(|_| (r, None)),
             View::Placed(false, res, d) if res[0] > 1 => {
@@ -1762,6 +1765,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(target_os = "macos")]
     pub(crate) fn entry_buffer(&self, heap: &NativeHeap<B>, index: usize) -> Option<(u64, u32)> {
         let (rec, _) = self.entry_mirror_status(heap, index, None);
+        if &rec[..4] != b"vVIE" {
+            return None;
+        }
         let view = crate::descriptor::view_record(rec)?;
         match decode(&view, &self.resources.borrow())? {
             Decoded::Buffer { addr, size } if addr != 0 && size != 0 => Some((addr, size)),
@@ -2248,7 +2254,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn begin_mirror_scope(&self) {
+    pub(crate) fn begin_mirror_scope(&self) {
         self.prep_scope.set(self.prep_scope.get() + 1);
     }
 
