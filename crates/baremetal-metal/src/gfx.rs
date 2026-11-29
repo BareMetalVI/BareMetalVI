@@ -1853,6 +1853,13 @@ impl ResourceBackend for Metal {
         let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
         if d.unordered_access {
             usage |= MTLTextureUsage::ShaderWrite;
+            // Atomics on a texture need Metal's `ShaderAtomic` usage. Without it, an atomic on a
+            // 3D R32_UINT texture took effect at depth slice 0 whatever slice it named, while a
+            // store reached the slice (#54, `heap_tests::a_targetless_draw_ors_into_a_3d_unordered_view`).
+            // R32_UINT is the format the title's 32-bit image atomics use here.
+            if matches!(d.format, Format::R32Uint) {
+                usage |= MTLTextureUsage::ShaderAtomic;
+            }
         }
         if d.render_target {
             usage |= MTLTextureUsage::RenderTarget;
