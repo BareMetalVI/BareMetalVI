@@ -663,6 +663,8 @@ mod tests {
             disable_thread_calls, register_dll_thread_notices, register_thread_callbacks,
             spawn_title_thread,
         };
+        // Other tests' title threads would call these images' callbacks too.
+        let _turn = crate::native::title_state_lock();
 
         // Build a relocatable PE32+ image with code at RVA 0x1000 (`DllMain` at 0x1000, TLS
         // callback at 0x1040, optional static TLS directory at 0x1080).

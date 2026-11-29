@@ -122,9 +122,10 @@ fn deferrable(handles: impl IntoIterator<Item = u64>) -> bool {
 /// copied before it; only GPU work already submitted could see a slot later than before, which
 /// the title cannot order against its own CPU writes anyway. A view's creation is never queued
 /// (see [`mirror`]), nor a mirror into a heap that is not a view or sampler heap ([`deferrable`]).
-/// Measured on dev, M5 Max (Series S, alternating runs): title threads waited ~1.5 s a world
-/// frame (summed) in mirrors, ~15 to 34 ms with the queue; early world (seconds 20 to 60)
-/// 484 -> 425 ms a frame, settled about equal (472 -> 469 ms).
+/// Measured on dev, M5 Max (Series S, alternating runs with creations excluded): title threads'
+/// wait in mirrors dropped from ~800-1,580 ms to ~720-960 ms a frame (most of the wait is in
+/// creations), early world from 415/376/405 to 388/368 ms, and settled from 408/374/400 to
+/// 385/350 ms (with one slow 704 ms run).
 fn mirror_defer() -> bool {
     // Tests free their records as soon as they are done, without releasing a heap (which takes the
     // lock, and so drains the queue first): a mirror queued for one could read freed memory. Only
@@ -145,15 +146,30 @@ thread_local! {
     static TEST_DEFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Mirrors queued by [`mirror_defer`]: (handle, placement), in the order the title wrote them.
-static DEFERRED: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+/// Mirrors of copied descriptors queued by [`mirror_defer`]: `(handle, record)` in the order the
+/// title wrote them. Storing the 12-byte record lets [`drain_deferred`] skip a slot that was
+/// overwritten before the next lock holder drained it (for example by a view created directly in
+/// that slot while waiting on `TITLE`).
+static DEFERRED: Mutex<Vec<(u64, [u8; 12])>> = Mutex::new(Vec::new());
 static DEFERRED_ANY: AtomicBool = AtomicBool::new(false);
 
-fn defer_mirrors(items: impl IntoIterator<Item = (u64, bool)>) {
+fn slot_record(handle: u64) -> Option<[u8; 12]> {
+    let mut r = [0u8; 12];
+    (handle != 0 && super::safe_read(handle as *const u8, &mut r)).then_some(r)
+}
+
+fn defer_mirrors(handles: impl IntoIterator<Item = u64>) {
+    let items: Vec<(u64, [u8; 12])> = handles
+        .into_iter()
+        .filter_map(|h| slot_record(h).map(|r| (h, r)))
+        .collect();
+    if items.is_empty() {
+        return;
+    }
     let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
-    let before = q.len();
+    let added = items.len() as u64;
     q.extend(items);
-    frame_time::count(Metric::MirrorsDeferred, (q.len() - before) as u64);
+    frame_time::count(Metric::MirrorsDeferred, added);
     DEFERRED_ANY.store(true, Ordering::Release);
 }
 
@@ -163,8 +179,10 @@ fn drain_deferred(guard: &mut TitleGuard) {
     }
     let queued = std::mem::take(&mut *DEFERRED.lock().unwrap_or_else(|e| e.into_inner()));
     if let Some(t) = guard.guard.as_mut() {
-        for (handle, placement) in queued {
-            mirror_in(&mut t.0, handle, placement);
+        for (handle, record) in queued {
+            if slot_record(handle) == Some(record) {
+                mirror_in(&mut t.0, handle, false);
+            }
         }
     }
 }
@@ -1134,7 +1152,7 @@ fn a_copy_mirrored_while_the_title_is_held_is_made_at_the_next_hold_and_a_creati
     let asked = std::time::Instant::now();
     mirror_ranges(&[(d, 1, 32)]);
     assert!(asked.elapsed() < std::time::Duration::from_secs(5), "the copy's mirror waited for the lock");
-    assert!(DEFERRED.lock().unwrap().iter().any(|&(h, _)| h == d), "the copy's mirror was not queued");
+    assert!(DEFERRED.lock().unwrap().iter().any(|&(h, r)| h == d && r == a), "the copy's mirror and record were not queued");
     // The staging slot reused for view B: a creation is not queued, it waits for the lock.
     let creator = std::thread::spawn(move || {
         TEST_DEFER.with(|d| d.set(true));
@@ -1157,6 +1175,118 @@ fn a_copy_mirrored_while_the_title_is_held_is_made_at_the_next_hold_and_a_creati
     heap_released(start);
     TEST_DEFER.with(|d| d.set(false));
     drop(slots);
+}
+
+#[cfg(test)]
+#[test]
+fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_drain() {
+    use super::memory::{PoolInfo, PoolObserver};
+
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+    let Some(region) = baremetal_metal::mem::Region::new(0x10000, None) else {
+        return;
+    };
+    let base = region.ptr as usize;
+    let pool_id = usize::MAX - 0x149;
+    let pool_info = PoolInfo { id: pool_id, base, len: 0x10000, memory_entry: None };
+    pools().pool_created(&pool_info);
+    pools().mapped(base, 0x10000, &pool_info, 0);
+
+    let slots = Box::new([0u32; 8 * 4]);
+    let start = slots.as_ptr() as u64;
+    heap_created(start, false, 4, false);
+    with_title(|t| heap_of(t, start)).flatten().expect("a host heap");
+    let (s, d, cover_slot) = (start, start + 32, start + 64);
+
+    let placed_desc = |addr: u64, size: u32| -> ([u32; 14], [u32; 16]) {
+        let mut res = [0u32; 14];
+        (res[0], res[4], res[6], res[7], res[8], res[9], res[11]) =
+            (3, size, size, 1 | (1 << 16), 28, 1, 1);
+        let mut srv = [0u32; 16];
+        (srv[0], srv[1], srv[5], srv[10], srv[11]) =
+            (28, 4, 1, addr as u32, (addr >> 32) as u32);
+        (res, srv)
+    };
+    let (old_res, old_srv) = placed_desc(base as u64, 32);
+    let (cov_res, cov_srv) = placed_desc((base + 0x800) as u64, 16);
+    let old_key = super::textures::placed_key(base as u64, &old_res);
+    let cov_key = super::textures::placed_key((base + 0x800) as u64, &cov_res);
+
+    // Place `old`, cover it with `cov`, and let `give_up_covered` release `old` as covered so
+    // `t.host.is_covered(old_key)` is true and `(cov_key, old_key)` is recorded in `released`.
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &cov_res, &cov_srv, cover_slot);
+    // Overwrite `d` before sweeping so `old_key` is no longer shown by any live heap entry.
+    crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 256, 0], d);
+    let copied_before = with_title(|t| {
+        assert!(t.covered.contains_key(&old_key), "cov must cover old before the sweep");
+        for _ in 0..32 {
+            t.give_up_covered();
+            if t.host.is_covered(old_key) {
+                break;
+            }
+        }
+        assert!(t.host.is_covered(old_key), "old must be given up as covered");
+        t.covered_history.copied
+    })
+    .unwrap();
+
+    // Stage a distinct CBV in `s` while unlocked.
+    crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 512, 0], s);
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        with_title(|_| {
+            held_tx.send(()).unwrap();
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+    });
+    held_rx.recv().unwrap();
+
+    // Copy `s` -> `d` while `TITLE` is held: queues `(d, cbv_record)`.
+    TEST_DEFER.with(|flag| flag.set(true));
+    unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, 32) };
+    mirror_ranges(&[(d, 1, 32)]);
+    TEST_DEFER.with(|flag| flag.set(false));
+    assert!(DEFERRED.lock().unwrap().iter().any(|&(h, _)| h == d));
+
+    // Create placed view `old` directly in `d` while `TITLE` is still held: writes `old`'s record
+    // into `d` immediately, then blocks in `lock()`, which drains `DEFERRED` first.
+    let creator = std::thread::spawn(move || {
+        TEST_DEFER.with(|flag| flag.set(true));
+        crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
+        TEST_DEFER.with(|flag| flag.set(false));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    done_tx.send(()).unwrap();
+    holder.join().unwrap();
+    creator.join().unwrap();
+
+    let old_record = unsafe { std::ptr::read_unaligned(d as *const [u8; 12]) };
+    with_title(|t| {
+        assert_eq!(t.host.mirrored_record(d), Some(old_record));
+        // A fresh placement of `old` reclaims it via `texture_placed` without exempting `(cov, old)`
+        // as a copied stale record; had `drain_deferred` replayed `(d, false)` against `old`'s newly
+        // written record, `placed_view(.., false)` -> `covered_history.revived` would have incremented
+        // `covered_history.copied` and exempted `(cov, old)` for good.
+        assert_eq!(
+            t.covered_history.copied, copied_before,
+            "overwritten deferred copy must not run placed_view(.., false) -> revived on the new view"
+        );
+        for key in [old_key, cov_key] {
+            t.host.release_resource(key);
+            t.texture_released(key);
+            crate::descriptor::forget(key);
+        }
+    });
+    heap_released(start);
+    pools().pool_released(&pool_info);
+    with_title(|t| t.sync_dirty());
+    drop(slots);
+    drop(region);
 }
 
 #[cfg(test)]
@@ -1655,7 +1785,7 @@ pub(crate) fn mirror(handle: u64, placement: bool) {
             }
             // Not made yet: the usual path makes it.
             Some(guard) => drop(guard),
-            None => return defer_mirrors([(handle, placement)]),
+            None => return defer_mirrors([handle]),
         }
     }
     with_title_kind(Metric::HoldMirror, |t| mirror_in(t, handle, placement));
@@ -1677,13 +1807,13 @@ pub(crate) fn mirror_ranges(ranges: &[(u64, u32, u64)]) {
     let _mirror = Timer::new(Metric::DeviceMirror);
     frame_time::count(Metric::DeviceMirrors, ranges.iter().map(|r| u64::from(r.1)).sum());
     frame_time::count(Metric::MirrorBatches, 1);
-    let each = || ranges.iter().flat_map(|&(start, count, step)| (0..u64::from(count)).map(move |i| (start + i * step, false)));
+    let each = || ranges.iter().flat_map(|&(start, count, step)| (0..u64::from(count)).map(move |i| start + i * step));
     if mirror_defer() && deferrable(ranges.iter().map(|&(start, count, step)| start + u64::from(count.saturating_sub(1)) * step).chain(ranges.iter().map(|r| r.0))) {
         match try_lock() {
             Some(mut guard) if guard.is_some() => {
                 let t = &mut guard.as_mut().expect("checked").0;
-                for (handle, placement) in each() {
-                    mirror_in(t, handle, placement);
+                for handle in each() {
+                    mirror_in(t, handle, false);
                 }
                 return;
             }
@@ -1749,6 +1879,14 @@ fn mirror_in(t: &mut MetalTitle, handle: u64, placement: bool) {
 
 pub(crate) fn set_pipeline(this: This, pipeline: This) {
     with_plain_list(this, |l| l.pipeline = pipeline as usize);
+}
+
+pub(crate) fn barrier(this: This) {
+    with_plain_list(this, |l| {
+        if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || !l.list.ends_with_barrier() {
+            l.list.barrier();
+        }
+    });
 }
 
 /// The host pipeline of title pipeline `key` for a draw into `targets`, made at first use. A
@@ -2094,6 +2232,24 @@ fn the_pass_trace_reads_no_object_at_a_placed_textures_key() {
     assert!(pass_info(key, |_| None).is_none());
 }
 
+/// A short hash of each slice of `raw` (`slice` bytes each), so that two presents' `PASSTEX`
+/// lines show which layers of a texture changed between them (a noise table that should move
+/// with the frame, #67). At most 64 slices are named.
+fn slice_hashes(raw: &[u8], slice: usize) -> Vec<String> {
+    raw.chunks_exact(slice.max(1)).take(64).map(|s| blake3::hash(s).to_hex()[..8].to_string()).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn slice_hashes_tell_changed_layers_apart() {
+    let a = [[1u8; 4], [2; 4], [1; 4]].concat();
+    let h = slice_hashes(&a, 4);
+    assert_eq!(h.len(), 3);
+    assert_eq!(h[0], h[2]);
+    assert_ne!(h[0], h[1]);
+    assert_eq!(h[0].len(), 8);
+}
+
 /// At each present: switch the window on and off, and while on write every texture the window's
 /// work named: its range, how much is non-zero and not finite, and (colour formats) an image.
 fn pass_present(resource: This) {
@@ -2159,9 +2315,13 @@ fn pass_present(resource: This) {
             let Some(info) = pass_info(key, |k| t.info_of(k).cloned()) else { continue };
             let (w, h) = (info.width as usize, info.height as usize);
             let bpp = match info.format { 2 => 16, 10 | 11 | 16 => 8, 24 | 26 | 28 | 29 | 34 | 41 | 42 | 67 | 87 | 91 => 4, 49 | 54 | 56 | 57 => 2, 61 | 62 | 65 => 1, _ => 0 };
-            // A 3D texture (a colour grading table) is read whole; arrays are skipped.
-            let d = if info.dimension == baremetal_formats::texture::Dimension::Tex3d { info.depth_or_layers.max(1) as usize } else { 1 };
-            if bpp == 0 || w * h == 0 || w * h > 3840 * 2160 || d == 1 && info.depth_or_layers > 1 && info.format != 28 {
+            // A 3D texture (a colour grading table) is read whole, and a 2D array (a noise or
+            // dither table whose layer a shader may pick by frame) layer by layer: either is
+            // written as one image of its slices stacked top to bottom.
+            let array = info.dimension != baremetal_formats::texture::Dimension::Tex3d && info.depth_or_layers > 1;
+            let d = info.depth_or_layers.max(1) as usize;
+            let d = if info.dimension == baremetal_formats::texture::Dimension::Tex3d || array { d } else { 1 };
+            if bpp == 0 || w * h == 0 || w * h * d > 3840 * 2160 {
                 eprintln!("PASSTEX present={num} key={key:#x} fmt={} {w}x{h} layers={} skipped{}", info.format, info.depth_or_layers, pass_mips(t, key, &info));
                 continue;
             }
@@ -2170,13 +2330,20 @@ fn pass_present(resource: This) {
                 continue;
             };
             let mut raw = vec![0u8; w * h * d * bpp];
-            baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
+            if array {
+                for (layer, out) in raw.chunks_exact_mut(w * h * bpp).enumerate() {
+                    baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, layer, out, w * bpp, w * h * bpp);
+                }
+            } else {
+                baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
+            }
             let nonzero = raw.chunks_exact(bpp).filter(|p| p.iter().any(|&b| b != 0)).count() as f64 / (w * h * d) as f64;
             let mut slices = String::new();
             if d > 1 {
                 let lit = raw.chunks_exact(w * h * bpp).filter(|s| s.iter().any(|&b| b != 0)).count();
                 let distinct = raw.chunks_exact(bpp).collect::<std::collections::HashSet<_>>().len();
-                slices = format!(" depth={d} slices_nonzero={lit} distinct_texels={distinct}");
+                let label = if array { "layers" } else { "depth" };
+                slices = format!(" {label}={d} slices_nonzero={lit} distinct_texels={distinct} slice_hashes=[{}]", slice_hashes(&raw, w * h * bpp).join(","));
             }
             let name = format!("p{num}_{key:x}_f{}_{w}x{h}.ppm", info.format);
             let mut out = format!("P6\n{w} {}\n255\n", h * d).into_bytes();
@@ -2346,6 +2513,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let [mesh_drawn, mesh_refused_over_limit, mesh_refused_conversion, mesh_refused_no_pipeline] = MESH_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
     let mesh_split_drawn = MESH_SPLIT_DRAWN.load(Ordering::Relaxed);
     let indirect = crate::list::indirect_dropped();
+    let [capped_dispatch, capped_draw, capped_mesh] = super::list::capped();
     let bvh_builder_skipped = BVH_BUILDER_SKIPPED.load(Ordering::Relaxed);
     let put_off = PUT_OFF_DRAWS.load(Ordering::Relaxed);
     let (r, heap_cleared, [dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, twin_copies], metal_mb) = with_title(|t| {
@@ -2358,7 +2526,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let footprint_mb = baremetal_platform::mem::footprint() >> 20;
     #[cfg(not(target_os = "macos"))]
     let footprint_mb = 0usize;
-    tracing::info!(frame, recorded, encoded, no_pipeline, put_off, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, mesh_drawn, mesh_split_drawn, mesh_refused_over_limit, mesh_refused_conversion, mesh_refused_no_pipeline, bvh_builder_skipped, twin_copies, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, "native draws so far");
+    tracing::info!(frame, recorded, encoded, no_pipeline, put_off, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, mesh_drawn, mesh_split_drawn, mesh_refused_over_limit, mesh_refused_conversion, mesh_refused_no_pipeline, bvh_builder_skipped, twin_copies, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, capped_dispatch, capped_draw, capped_mesh, "native draws so far");
     let totals = DROP_TOTALS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if !totals.is_empty() {
         let by: Vec<String> = totals.iter().map(|(what, why, n)| format!("{n} {what}{}{why}", if why.is_empty() { "" } else { ": " })).collect();

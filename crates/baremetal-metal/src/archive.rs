@@ -12,17 +12,18 @@ use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::time::{Duration, Instant, SystemTime};
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 
-/// Maximum size of the shared `MTLBinaryArchive` file before [`Archive::open_in`] starts a fresh
-/// one. Because `metal/` outlives translator builds (#19), every translator change whose DXIL
-/// differs adds pipelines while `MTLBinaryArchive` has no entry eviction; left unbounded, start-up
-/// loads and the 5 s background serialisations grow forever. One world run is ~30-80 MiB, so 512
-/// MiB holds several distinct translator iterations before resetting (converted Metal libraries in
-/// `metal/` stay warm across a reset).
-const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+/// Most bytes of pipeline archives [`Archive::open_in`] loads, the files used most recently first;
+/// the rest are deleted. Because `metal/` outlives translator builds (#19), every translator change
+/// whose DXIL differs adds pipelines while `MTLBinaryArchive` has no entry eviction. A world run
+/// adds ~30-80 MiB and a full offline warm about 800 MiB, so 2 GiB keeps a warm and many runs
+/// beside it (converted Metal libraries in `metal/` stay warm past it).
+const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 pub(crate) struct Archive {
     archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
@@ -58,36 +59,43 @@ impl Archive {
 
     fn open_in_capped(dev: &Dev, dir: &std::path::Path, max_bytes: u64) -> Option<Arc<Archive>> {
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
-        let path = dir.join(format!("pipelines-{}.metalarchive", &gpu[..8]));
-        let load_existing = match std::fs::metadata(&path) {
-            Ok(meta) if meta.len() > max_bytes => {
-                eprintln!(
-                    "metal: pipeline archive {} ({} MiB) exceeds {} MiB cap; starting a fresh archive",
-                    path.display(),
-                    meta.len() >> 20,
-                    max_bytes >> 20,
-                );
-                let _ = std::fs::remove_file(&path);
-                false
+        let prefix = format!("pipelines-{}", &gpu[..8]);
+        let now = SystemTime::now();
+        let mut loaded = Vec::new();
+        let mut total = 0u64;
+        for (file, len) in archive_files(dir, &prefix, now) {
+            let fits = total.saturating_add(len) <= max_bytes;
+            let archive = fits.then(|| {
+                let d = MTLBinaryArchiveDescriptor::new();
+                d.setUrl(Some(&url(&file)));
+                dev.newBinaryArchiveWithDescriptor_error(&d).ok()
+            });
+            if let Some(Some(a)) = archive {
+                total += len;
+                loaded.push(a);
+                // Used: the newest-used files are the ones kept within `max_bytes`.
+                let _ = std::fs::File::options().write(true).open(&file).and_then(|f| f.set_modified(now));
+            } else {
+                if !fits {
+                    eprintln!(
+                        "metal: deleting pipeline archive {} ({} MiB): the archives used since it pass {} MiB",
+                        file.display(),
+                        len >> 20,
+                        max_bytes >> 20,
+                    );
+                }
+                // Past the cap, or refused by Metal (another GPU or OS).
+                let _ = std::fs::remove_file(&file);
             }
-            Ok(_) => true,
-            Err(_) => false,
-        };
-        let make = |load: bool| {
-            let d = MTLBinaryArchiveDescriptor::new();
-            if load {
-                d.setUrl(Some(&url(&path)));
-            }
-            dev.newBinaryArchiveWithDescriptor_error(&d)
-        };
-        let archive = match load_existing.then(|| make(true)) {
-            Some(Ok(a)) => a,
-            _ => {
-                let _ = std::fs::remove_file(&path);
-                make(false).ok()?
-            }
-        };
-        let list = NSArray::from_retained_slice(&[archive.clone()]);
+        }
+        sweep_scratch(now);
+        let archive = dev.newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new()).ok()?;
+        let secs = now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        static OPENED: AtomicU32 = AtomicU32::new(0);
+        let n = OPENED.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{prefix}-{secs}-{}-{n}.metalarchive", std::process::id()));
+        loaded.insert(0, archive.clone());
+        let list = NSArray::from_retained_slice(&loaded);
         let archive = Arc::new(Archive { archive, list, path, added: AtomicU32::new(0), changing: RwLock::new(()) });
         let weak = Arc::downgrade(&archive);
         let _ = std::thread::Builder::new().name("pipeline-archive".into()).spawn(move || {
@@ -232,9 +240,11 @@ impl Archive {
         let started = Instant::now();
         let _reading = self.read();
         let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
+        let scratch = Scratch::lock();
         if self.archive.serializeToURL_error(&url(&tmp)).is_err() || std::fs::rename(&tmp, &self.path).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
+        drop(scratch);
         note(started, "pipeline archive written");
     }
 
@@ -313,6 +323,10 @@ static COMPILE_CLOCK: std::sync::Mutex<CompileClock> = std::sync::Mutex::new(Com
     elapsed_ns: 0,
 });
 
+/// Counts a compile thread's wall time while inside a Metal pipeline compile call: in-process CPU
+/// inside that call is also in `getrusage(RUSAGE_SELF)`, and a compile that never returns past
+/// [`COMPILE_DEADLINE`] keeps counting as one busy core, both erring toward making `cpu_watch`
+/// quieter rather than false-warning.
 struct CompileSpan;
 
 impl CompileSpan {
@@ -474,6 +488,111 @@ fn with_deadline<T: Send + 'static>(
     }
 }
 
+/// The pipeline archives of this GPU in `dir`, used most recently first, with their sizes. Each
+/// run writes the pipelines it compiled to a file of its own and reads every file: while all runs
+/// rewrote one shared file from what they had loaded, a long offline warm (`translate --cache`)
+/// and the game runs beside it kept replacing each other's pipelines, and the warm's file passed
+/// the old 512 MiB cap, so the next run deleted it and compiled everything cold. Temporary files
+/// left by a run killed while writing are deleted after an hour.
+fn archive_files(dir: &std::path::Path, prefix: &str, now: SystemTime) -> Vec<(std::path::PathBuf, u64)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let meta = e.metadata().ok()?;
+            let used = meta.modified().ok()?;
+            if !name.starts_with(prefix) {
+                return None;
+            }
+            if name.ends_with(".tmp") {
+                if now.duration_since(used).is_ok_and(|age| age > SCRATCH_KEPT) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+                return None;
+            }
+            name.ends_with(".metalarchive").then(|| (used, e.path(), meta.len()))
+        })
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    files.into_iter().map(|(_, p, len)| (p, len)).collect()
+}
+
+/// Metal leaves a folder (`gpuarchiver-XXXXXX`, hundreds of MB for a world's archive) under the
+/// user's cache folder for every archive it writes, and never deletes it: with a write every
+/// [`SAVE_EVERY`], runs filled the disk (over 200 GB in a day). Guess: the folder is only scratch
+/// for the write, as nothing reads it once the write is done (an archive written, its folder
+/// deleted and written again still loads and hits; tested below).
+const SCRATCH_KEPT: Duration = Duration::from_secs(60 * 60);
+
+/// `<user cache folder>/<bundle id>/com.apple.gpuarchiver`, held for writing by our processes
+/// (a lock file beside it): what appears in it during a write is that write's, and deleted.
+struct Scratch {
+    dir: std::path::PathBuf,
+    before: std::collections::HashSet<std::ffi::OsString>,
+    _lock: Option<std::fs::File>,
+}
+
+impl Scratch {
+    fn dir() -> Option<std::path::PathBuf> {
+        let mut buf = [0u8; 1024];
+        // SAFETY: `buf` is writable for its length.
+        let n = unsafe { libc::confstr(libc::_CS_DARWIN_USER_CACHE_DIR, buf.as_mut_ptr().cast(), buf.len()) };
+        if n == 0 || n > buf.len() {
+            return None;
+        }
+        let mut dir = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n - 1]));
+        if let Some(id) = objc2_foundation::NSBundle::mainBundle().bundleIdentifier() {
+            dir.push(id.to_string());
+        }
+        Some(dir.join("com.apple.gpuarchiver"))
+    }
+
+    fn names(dir: &std::path::Path) -> std::collections::HashSet<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().starts_with("gpuarchiver-"))
+            .collect()
+    }
+
+    fn lock() -> Option<Scratch> {
+        let dir = Self::dir()?;
+        let parent = dir.parent()?;
+        let _ = std::fs::create_dir_all(parent);
+        let lock = std::fs::File::create(parent.join("baremetal-gpuarchiver.lock")).ok();
+        if let Some(f) = &lock {
+            // SAFETY: `f` is an open file.
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+        }
+        Some(Scratch { before: Self::names(&dir), dir, _lock: lock })
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for name in Self::names(&self.dir).difference(&self.before) {
+            let _ = std::fs::remove_dir_all(self.dir.join(name));
+        }
+    }
+}
+
+/// Deletes write folders over [`SCRATCH_KEPT`] old: left by builds before this one, or by a run
+/// killed while writing.
+fn sweep_scratch(now: SystemTime) {
+    let Some(scratch) = Scratch::lock() else { return };
+    for name in &scratch.before {
+        let p = scratch.dir.join(name);
+        if std::fs::metadata(&p).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > SCRATCH_KEPT)) {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+    // Nothing was written: `Drop` finds no new folder.
+}
+
 fn url(p: &std::path::Path) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()))
 }
@@ -621,6 +740,77 @@ mod tests {
         m.dev
             .newComputePipelineStateWithDescriptor_options_reflection_error(&d, MTLPipelineOption::FailOnBinaryArchiveMiss, None)
             .expect("the pipeline kept late is in the reopened archive");
+    }
+
+    fn compute_descriptor(dev: &Dev, name: &str) -> Retained<MTLComputePipelineDescriptor> {
+        let source = format!("kernel void {name}(device uint *o [[buffer(0)]], uint i [[thread_position_in_grid]]) {{ o[i] = i * {}u; }}", name.len());
+        let library = dev.newLibraryWithSource_options_error(&NSString::from_str(&source), None).expect("test shader");
+        let d = MTLComputePipelineDescriptor::new();
+        d.setComputeFunction(library.newFunctionWithName(&NSString::from_str(name)).as_deref());
+        d
+    }
+
+    fn archived_compute(a: &Archive, dev: &Dev, name: &str) -> bool {
+        let d = compute_descriptor(dev, name);
+        d.setBinaryArchives(Some(&a.list));
+        dev.newComputePipelineStateWithDescriptor_options_reflection_error(&d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).is_ok()
+    }
+
+    /// Writing the archive leaves none of Metal's `gpuarchiver-` folders behind, and the folder
+    /// is not needed afterwards: a second write and a later run still find every pipeline.
+    #[test]
+    fn writing_the_archive_leaves_no_metal_folders() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(scratch) = Scratch::dir() else { return };
+        let before = Scratch::names(&scratch).len();
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        for name in ["scratch_one", "scratch_two_kernel"] {
+            a.compute(&dev, &compute_descriptor(&dev, name), name).unwrap();
+            a.save();
+        }
+        drop(a);
+        assert!(Scratch::names(&scratch).len() <= before, "Metal's write folders are deleted");
+        let b = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(archived_compute(&b, &dev, "scratch_one"));
+        assert!(archived_compute(&b, &dev, "scratch_two_kernel"));
+    }
+
+    /// Two archives open at once (an offline warm beside a game run) keep each other's pipelines.
+    #[test]
+    fn archives_open_side_by_side_keep_each_others_pipelines() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let warm = Archive::open_in(&dev, dir.path()).unwrap();
+        let run = Archive::open_in(&dev, dir.path()).unwrap();
+        warm.compute(&dev, &compute_descriptor(&dev, "warm_kernel"), "w").unwrap();
+        run.compute(&dev, &compute_descriptor(&dev, "run_kernel_x"), "r").unwrap();
+        run.save();
+        warm.save();
+        run.save();
+        drop((warm, run));
+        let next = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(archived_compute(&next, &dev, "warm_kernel"));
+        assert!(archived_compute(&next, &dev, "run_kernel_x"));
+    }
+
+    /// A run that loads the archive and adds to it writes back what it loaded as well.
+    #[test]
+    fn a_later_run_keeps_what_earlier_runs_put_in_the_archive() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let first = Archive::open_in(&dev, dir.path()).unwrap();
+        first.compute(&dev, &compute_descriptor(&dev, "first_run"), "a").unwrap();
+        first.save();
+        drop(first);
+        let second = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(archived_compute(&second, &dev, "first_run"));
+        second.compute(&dev, &compute_descriptor(&dev, "second_run_kernel"), "b").unwrap();
+        second.save();
+        drop(second);
+        let third = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(archived_compute(&third, &dev, "second_run_kernel"), "the second run's pipeline");
+        assert!(archived_compute(&third, &dev, "first_run"), "the first run's pipeline");
     }
 
     #[test]

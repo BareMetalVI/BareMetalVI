@@ -641,12 +641,15 @@ mod watch_tests {
         watch::sites().0.iter().map(|s| s.1).sum()
     }
 
-    /// The watch is one per process: its tests take turns.
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// The watch is one per process: its tests take turns, also with `run_entry`'s test, which
+    /// sets the watch's image range.
+    fn one() -> std::sync::MutexGuard<'static, ()> {
+        crate::native::title_state_lock()
+    }
 
     #[test]
     fn a_store_into_a_watched_page_lands_and_reopens_it() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = one();
         super::install();
         let page = mem::page_size();
         // SAFETY: fresh memory of this test's.
@@ -696,7 +699,7 @@ mod watch_tests {
     /// ranges while their pages were still read-only).
     #[test]
     fn stores_during_updates_never_escape_the_watch() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = one();
         super::install();
         let page = mem::page_size();
         // SAFETY: fresh memory of this test's.
@@ -760,7 +763,7 @@ mod watch_tests {
             }
         }
 
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = one();
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let page = mem::page_size();
         // push rbx; mov rbx, rsp; mov rsp, rcx; mov qword ptr [rsp], 0; mov eax, 0x77; pop rbx; ret

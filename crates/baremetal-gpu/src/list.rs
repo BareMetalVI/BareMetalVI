@@ -692,6 +692,15 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    #[cfg(target_os = "macos")]
+    if count > 0 && !barriers.is_null() {
+        const BEGIN_ONLY: u32 = 1;
+        // SAFETY: the title passes `count` barriers.
+        let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        if slice.iter().any(|b| !(b.kind == 0 && b.flags & BEGIN_ONLY != 0)) {
+            crate::native::glue::barrier(this);
+        }
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1360,12 +1369,11 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
-/// `DispatchX` flag: the counts are threads, not groups, so the last group
-/// in a dimension is partial. Guess (`docs/native-host.md`): the flags are
-/// the GPU's dispatch initiator bits, this one `USE_THREAD_DIMENSIONS`.
+/// `DispatchX` flag `USE_THREAD_DIMENSIONS` (GDK reference, `D3D12XBOX_DISPATCH_FLAGS`): the
+/// counts are threads, not groups, so the last group in a dimension is partial.
 const DISPATCH_THREADS: u32 = 0x20;
-/// `DispatchX` flag: the program runs in 32-lane waves (`CS_W32_EN` by the
-/// same guess), which its own header says too.
+/// `DispatchX` flag `W32` (same reference): the program runs in 32-lane waves, which its own
+/// header says too.
 const DISPATCH_WAVE32: u32 = 0x8000;
 
 /// `BAREMETAL_TRACE_DISPATCH_FLAGS=1`: the flags of dispatches are logged,
@@ -1507,10 +1515,17 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 }
 
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
-/// bottom of the pipe `(flags, control, address, size)`. Host lists order
-/// their own work and every submission is waited for, so there is nothing
-/// to do.
-extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {}
+/// bottom of the pipe `(flags, control, address, size)`.
+/// Guess (`docs/native-host-2.md`): console list slots `0x418` and `0x420`
+/// order prior GPU work before subsequent dispatches, so on Metal (where
+/// compute dispatches in a pass run concurrently up to a barrier) they record
+/// a barrier.
+extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
+    #[cfg(target_os = "macos")]
+    crate::native::glue::barrier(this);
+    #[cfg(not(target_os = "macos"))]
+    let _ = this;
+}
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
@@ -1852,31 +1867,27 @@ mod state {
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
-    /// `DispatchMeshX(x, flags, indirect arguments, payload)`. With `indirect`, the group counts
-    /// are the record at that GPU (title) address, run as a one-record `ExecuteIndirect`.
-    /// Guess (`docs/native-host.md`): the record is `D3D12_DISPATCH_MESH_ARGUMENTS` and `x` is
-    /// then unused; flags and payload are ignored.
+    /// `DispatchMeshX(x, flags, indirect arguments, payload)`: `x` groups of the mesh stage
+    /// (see [`super::MeshX`]). An amplification launch, or an argument address without one, is
+    /// dropped: the address is where the console's amplification stage writes records, not
+    /// records to read. A payload address is still ignored, as before.
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
-        _flags: u64,
+        flags: u64,
         indirect: u64,
-        _payload: u64,
+        payload: u64,
     ) {
         super::count_draw();
-        if indirect != 0 {
-            const MESH: u32 = 10;
-            let mut ran = false;
-            with_state(this, |list, s| {
-                ran = s.execute_indirect(list, (MESH, 12, 1), indirect, None);
-            });
-            if !ran {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+        match super::mesh_x(flags, indirect, payload) {
+            super::MeshX::Mesh | super::MeshX::MeshWithPayload => {
+                with_state(this, |list, s| s.dispatch_mesh(list, x));
             }
-            return;
+            kind => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(?kind, flags, "mesh dispatches the host cannot run dropped"));
+            }
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2118,31 +2129,51 @@ extern "system" fn native_mesh(this: This, x: u32, y: u32, z: u32) {
     crate::native::glue::dispatch_mesh(this, [x, y, z], None);
 }
 
+/// What a `DispatchMeshX(x, flags, indirect, payload)` launches. From the GDK reference
+/// (`docs/native-host.md`, "Indirect mesh dispatches"): every console mesh launch is
+/// one-dimensional, `x` groups; flags 1 launches the bound pipeline's amplification stage
+/// instead of its mesh stage; `indirect` is where an amplification launch WRITES its
+/// `DISPATCH_MESH_X` records (a later `ExecuteIndirect` runs them) and is 0 for a mesh launch;
+/// `payload` is where an amplification launch writes its payload, or where a mesh launch reads one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(crate) enum MeshX {
+    /// `x` groups of the mesh stage, nothing else.
+    Mesh,
+    /// The mesh stage with a payload the title wrote at that address.
+    MeshWithPayload,
+    /// The amplification stage, writing records and payloads for a later `ExecuteIndirect`.
+    Amplification,
+    /// Flags the reference does not name, or an argument address without an amplification launch.
+    Malformed,
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(crate) fn mesh_x(flags: u64, indirect: u64, payload: u64) -> MeshX {
+    const AMPLIFICATION: u64 = 1;
+    match (flags, indirect, payload) {
+        (AMPLIFICATION, _, _) => MeshX::Amplification,
+        (0, 0, 0) => MeshX::Mesh,
+        (0, 0, _) => MeshX::MeshWithPayload,
+        _ => MeshX::Malformed,
+    }
+}
+
 #[cfg(target_os = "macos")]
 extern "system" fn native_mesh_x(this: This, x: u32, flags: u64, indirect: u64, payload: u64) {
     count_draw();
     // The console payload ABI is not a D3D amplification shader. Never discard a payload
-    // silently or reinterpret unknown flags as ordinary group counts.
-    if payload != 0 || flags != 0 {
-        crate::kit::note("DispatchMeshX refused:", || format!("flags {flags:#x} payload {payload:#x} indirect {}", indirect != 0));
-        crate::native::glue::warn_once("mesh dispatch flags or an external payload not represented on Metal");
-        crate::native::glue::refuse_mesh(crate::native::title::MeshRefusal::NoPipeline, indirect != 0);
-        return;
-    }
-    // What a non-zero `indirect` means with flags 0 is open: the console kit calls it an
-    // amplification launch's destination (#45). Until then it is read as three counts.
-    if indirect != 0 && crate::kit::on() {
-        // What the record holds now (the GPU may write it later): parent group and payload words.
-        let mut b = [0u8; 16];
-        if crate::native::safe_read(indirect as *const u8, &mut b) {
-            let w = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
-            if w(1) != 0 || w(2) != 0 || w(3) != 0 {
-                crate::kit::note("indirect DispatchMeshX record words after x:", || format!("{:#x} {:#x} {:#x}", w(1), w(2), w(3)));
-            }
-        }
-    }
-    let groups = if indirect == 0 { [x, 1, 1] } else { [0; 3] };
-    crate::native::glue::dispatch_mesh(this, groups, (indirect != 0).then_some(indirect));
+    // silently, read an amplification stage's output address as group counts, or reinterpret
+    // unknown flags as ordinary group counts.
+    let why = match mesh_x(flags, indirect, payload) {
+        MeshX::Mesh => return crate::native::glue::dispatch_mesh(this, [x, 1, 1], None),
+        MeshX::MeshWithPayload => "a mesh dispatch with a console payload (DispatchMeshX payload address)",
+        MeshX::Amplification => "an amplification launch (DispatchMeshX flags 1)",
+        MeshX::Malformed => "a DispatchMeshX with unknown flags, or an argument address and no amplification launch",
+    };
+    crate::kit::note("DispatchMeshX refused:", || format!("flags {flags:#x} payload {payload:#x} indirect {}", indirect != 0));
+    crate::native::glue::warn_once(why);
+    crate::native::glue::refuse_mesh(crate::native::title::MeshRefusal::NoPipeline, indirect != 0);
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -2319,24 +2350,41 @@ const _: () = assert!(size_of::<TextureBarrier>() == 64);
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(target_os = "macos")]
-    if count > 0 && !_groups.is_null() && crate::native::textures::barrier_ownership() {
+    if count > 0 && !_groups.is_null() {
+        const GLOBAL_GROUP: u32 = 0;
         const TEXTURE_GROUP: u32 = 1;
+        const BUFFER_GROUP: u32 = 2;
         const LAYOUT_UNDEFINED: u32 = u32::MAX;
         const FLAG_DISCARD: u32 = 0x1;
+        let ownership = crate::native::textures::barrier_ownership();
+        let mut orders = false;
         // SAFETY: the title passes `count` 16-byte barrier groups.
         let groups = unsafe { std::slice::from_raw_parts(_groups.cast::<BarrierGroup>(), count as usize) };
         for g in groups {
-            if g.kind == TEXTURE_GROUP && g.count > 0 && !g.barriers.is_null() {
-                // SAFETY: texture barrier group with `g.count` 64-byte entries.
-                let tbs = unsafe {
-                    std::slice::from_raw_parts(g.barriers.cast::<TextureBarrier>(), g.count as usize)
-                };
-                for tb in tbs {
-                    if tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & FLAG_DISCARD) != 0 {
-                        crate::native::glue::barrier_gpu_owned(tb.resource);
+            if g.count == 0 || g.barriers.is_null() {
+                continue;
+            }
+            match g.kind {
+                GLOBAL_GROUP | BUFFER_GROUP => orders = true,
+                TEXTURE_GROUP => {
+                    // SAFETY: texture barrier group with `g.count` 64-byte entries.
+                    let tbs = unsafe {
+                        std::slice::from_raw_parts(g.barriers.cast::<TextureBarrier>(), g.count as usize)
+                    };
+                    for tb in tbs {
+                        if tb.sync_before != 0 {
+                            orders = true;
+                        }
+                        if ownership && (tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & FLAG_DISCARD) != 0) {
+                            crate::native::glue::barrier_gpu_owned(tb.resource);
+                        }
                     }
                 }
+                _ => orders = true,
             }
+        }
+        if orders {
+            crate::native::glue::barrier(this);
         }
     }
     #[cfg(windows)]
@@ -2475,8 +2523,10 @@ const MORE_METHODS: [(usize, *const ()); 12] = [
 /// Newer titles' lists have two more methods in the console part of the
 /// base list, after the clears (0x198/0x1a0 as before) and before
 /// ExecuteIndirect, which moved from 0x1d8 to 0x1e8: every slot from 0x1d8
-/// on is two later (taken here as starting exactly at 0x1d8). Inferred from
-/// The title's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
+/// on is two later (taken here as starting exactly at 0x1d8). The GDK reference (#40) names the
+/// two: InsertGpuMarker and InsertTimingMarker, after EndEvent; its 2026.10 list table is this
+/// newer layout, and every slot bound here has the method it names there. Inferred first from
+/// the title's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
 /// writes 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate
 /// 0x3f0/0x400, syncs 0x418/0x420, ResetX 0x458 (asserts on failure).
 const fn newer_slot(slot: usize) -> usize {
@@ -2486,9 +2536,13 @@ const fn newer_slot(slot: usize) -> usize {
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// called from the title's state flush with its result unused: the GDK reference's
+/// OMSetSampleMaskX, a quad sample mask.
+/// shortcut: the sample mask is ignored.
+/// Guess: in the 2026.10 reference Barrier is 0x488 and AllocateFromCommandAllocatorX 0x498, one
+/// slot before where the title calls them (0x490, 0x4a0). So the title's layout has one method
+/// more between OMSetSampleMaskX (0x470) and Barrier, and its OMSetFrontAndBackStencilRef would
+/// be 0x498 (not bound: a call to it logs as a missing method).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
     (142, ignored_state as *const ()),
     (146, barrier_groups as *const ()),
@@ -2577,21 +2631,30 @@ mod tests {
                 std::alloc::dealloc(start, std::alloc::Layout::from_size_align(len + 16, 16).unwrap());
             }
         }
+        // Whether `at` was pushed to `list` after its first `mark` entries. The allocator hands
+        // a freed block straight back, so an address can be there already from earlier.
+        fn since(list: &Mutex<Vec<usize>>, mark: usize, at: usize) -> bool {
+            list.lock().unwrap()[mark..].contains(&at)
+        }
+        let len = |list: &Mutex<Vec<usize>>| list.lock().unwrap().len();
         crate::resource::use_graphics_blocks(alloc, free);
+        let handed = len(&HANDED);
         let upload = Upload::new(100).unwrap();
         let at = upload.start();
-        assert!(HANDED.lock().unwrap().contains(&(at as usize)), "not a graphics block: {at:p}");
+        assert!(since(&HANDED, handed, at as usize), "not a graphics block: {at:p}");
         // SAFETY: 100 bytes of the upload.
         assert!(unsafe { std::slice::from_raw_parts(at, 100) }.iter().all(|&b| b == 0));
+        let freed = len(&FREED);
         drop(upload);
-        assert!(FREED.lock().unwrap().contains(&(at as usize)));
+        assert!(since(&FREED, freed, at as usize), "given back with the upload");
         // A list's reset gives it to the allocator it recorded with, whose reset frees it.
         let kept = Upload::new(64).unwrap();
         let at = kept.start() as usize;
+        let freed = len(&FREED);
         give_to_allocator(0x1234_5000, vec![kept]);
-        assert!(!FREED.lock().unwrap().contains(&at), "freed at the list's reset");
+        assert!(!since(&FREED, freed, at), "freed at the list's reset");
         allocator_frees(0x1234_5000);
-        assert!(FREED.lock().unwrap().contains(&at), "kept past the allocator's reset");
+        assert!(since(&FREED, freed, at), "kept past the allocator's reset");
     }
 
     #[test]
@@ -2601,6 +2664,19 @@ mod tests {
         assert!(thread_counts(0x8020));
         assert!(!thread_counts(0));
         assert!(!thread_counts(0x8000));
+    }
+
+    /// The GDK reference's `DispatchMeshX` launches (#40): flags 1 is an amplification launch
+    /// whose argument address is an output, and a mesh launch has no argument address.
+    #[test]
+    fn dispatch_mesh_x_launches_follow_the_reference() {
+        assert_eq!(mesh_x(0, 0, 0), MeshX::Mesh);
+        assert_eq!(mesh_x(0, 0, 0x1_0000), MeshX::MeshWithPayload);
+        assert_eq!(mesh_x(1, 0x2_0000, 0x3_0000), MeshX::Amplification);
+        assert_eq!(mesh_x(1, 0, 0), MeshX::Amplification);
+        // An argument address on a mesh launch is not records to read.
+        assert_eq!(mesh_x(0, 0x2_0000, 0), MeshX::Malformed);
+        assert_eq!(mesh_x(2, 0, 0), MeshX::Malformed);
     }
 
     /// Exercise the title-facing ABI and real descriptor lookup.
@@ -2845,5 +2921,67 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn barriers_and_syncs_mark_the_native_list_while_discard_and_split_begin_do_not() {
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        let cmds_len = || {
+            crate::native::glue::with_list(list, |_, l| l.list.cmd_count()).expect("Metal device")
+        };
+        let reset_cmds = || {
+            crate::native::glue::with_list(list, |_, l| l.list.reset()).expect("Metal device");
+        };
+
+        // Split-barrier BEGIN_ONLY does not order yet; UAV / transition completion does, and deduplicates.
+        reset_cmds();
+        let split_begin = Barrier { kind: 0, flags: 1, first: null, second: 0, last: 0 };
+        barrier(list, 1, &split_begin);
+        assert_eq!(cmds_len(), 0);
+        barrier(list, 1, &UAV_BARRIER);
+        barrier(list, 1, &UAV_BARRIER);
+        assert_eq!(cmds_len(), 1);
+
+        // Enhanced barriers: `sync_before == 0` texture init does not order; `sync_before != 0` and buffer/global do.
+        reset_cmds();
+        let tex_init = TextureBarrier {
+            sync_before: 0,
+            sync_after: 4,
+            access_before: 0,
+            access_after: 2,
+            layout_before: u32::MAX,
+            layout_after: 1,
+            resource: null,
+            subresources: [0; 6],
+            flags: 0,
+        };
+        let g_init = BarrierGroup { kind: 1, count: 1, barriers: (&raw const tex_init).cast() };
+        barrier_groups(list, 1, (&raw const g_init).cast());
+        assert_eq!(cmds_len(), 0);
+
+        let tex_sync = TextureBarrier { sync_before: 8, ..tex_init };
+        let g_sync = BarrierGroup { kind: 1, count: 1, barriers: (&raw const tex_sync).cast() };
+        barrier_groups(list, 1, (&raw const g_sync).cast());
+        assert_eq!(cmds_len(), 1);
+
+        reset_cmds();
+        let dummy_buf = [0u8; 40];
+        let g_buf = BarrierGroup { kind: 2, count: 1, barriers: dummy_buf.as_ptr() };
+        barrier_groups(list, 1, (&raw const g_buf).cast());
+        assert_eq!(cmds_len(), 1);
+
+        // Console pipeline syncs (`0x418` / `0x420`) record a barrier.
+        reset_cmds();
+        sync(list, 1, 0, 0, 0);
+        assert_eq!(cmds_len(), 1);
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
     }
 }
