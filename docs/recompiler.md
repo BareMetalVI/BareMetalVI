@@ -280,6 +280,17 @@ Only 596 of the title's 298,742 non-chained `.pdata` functions (0.2%) carry an e
 
 Order of work for the real host (1 and 2 are done on `native/arm64-host`; 3 and 4 have their HLE-side pieces, `rt_imports` and `arm64::call_win64`, and are driven by the real `NativeImage` on `native/arm64-title`): (1) make `baremetal-hle` build for aarch64 (`extern "win64"` to `extern "C"` plus signatures, the dstorage gate), (2) a `current_teb()` behind both hosts and `ThreadTeb` arch-neutral, (3) bind imports through `rt_import_bind` using the HLE registry's signatures, (4) thread start and TLS callbacks over `rt_call_guest`, (5) SEH as above, (6) fault signals.
 
+### Memory and frame rate on a 16 GB Mac (#196)
+
+Two headless runs on a 16 GB M1 Pro, `series-s`, with the title lifted from its patched copy (`tools/macos/lift-all.sh`, #263) and the lit-world switches of the README, one run each:
+
+| `BAREMETAL_METAL_RESIDENCY_SETS` | frames | frames 1,024 to 1,344 | overall | how it ended |
+|---|---|---|---|---|
+| `1` (the README's lit-world line) | 1,344 | 4 to 9 fps | 13.5 fps | wired memory over 13.2 GB, about 4.5 min |
+| unset or `0` (this Mac's default: encoders name the pool buffers they use) | 1,984 | about 20 fps | 23.7 fps | wired memory over 13.2 GB, about 3.5 min |
+
+So on a 16 GB Mac the pool set costs frame rate and does not lower the wired peak: leave `BAREMETAL_METAL_RESIDENCY_SETS` unset for arm64 runs there. Both runs were stopped by a local memory watch at 13.2 GB wired (the GPU's wired-memory limit on this Mac is about 13.8 GB), which jumps from about 2 GB to about 10 GB once the first shaders that reach title memory through the page table run. Such a shader may touch any page, so every pool buffer is resident for it. The no-copy wraps over the pools are 7.7 GB, nearly all of it mapped by the title, but only about 0.9 GB of those pages were resident before they were wrapped, and the shaders wrote about 59 MiB of distinct 64 KiB pages in 4.5 minutes. Making a wrap resident makes the kernel allocate the never-touched pages too. Measured with local, uncommitted counters (`mincore` at wrap time, a shader-side bitmap of written pages); the next step is to count how much work uses the page table.
+
 ## Test results
 
 Run with `cargo test -p baremetal-recomp`. They run on macOS with Rosetta 2 and clang and skip with a message otherwise. They are compiled but not run by the Windows clippy gate.
