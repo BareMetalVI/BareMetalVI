@@ -1084,6 +1084,25 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                 tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, first = format!("{first:02x?}"), differ = differ as f64 / (w * h).max(1) as f64, distinct, "single-channel target dumped");
                 continue;
             }
+            // Two-channel half floats (DXGI 34, motion vectors among them): the texels as they
+            // are, with each channel's mean and largest magnitude logged.
+            if info.format == 34 {
+                let Some(tex) = t.texture_of(*key) else { continue };
+                let mut raw = vec![0u8; w * h * 4];
+                baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * 4, w * h * 4);
+                let (mut sum, mut max) = ([0f64; 2], [0f32; 2]);
+                for (i, p) in raw.chunks_exact(2).enumerate() {
+                    let v = half(p[0], p[1]).abs();
+                    if v.is_finite() {
+                        sum[i % 2] += f64::from(v);
+                        max[i % 2] = max[i % 2].max(v);
+                    }
+                }
+                write_dump(&dir, &format!("t{n}_{now}_{:x}_rg{}.bin", info.memory as usize, info.format), &raw);
+                let mean = sum.map(|s| s / (w * h).max(1) as f64);
+                tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, mean_abs = ?mean, max_abs = ?max, "two-channel target dumped");
+                continue;
+            }
             if !matches!(info.format, 28 | 87 | 91 | 29) {
                 tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, draws = ?stats.get(key), "target not dumped (format not read back)");
                 continue;
@@ -2151,6 +2170,10 @@ pub(crate) fn barrier(this: This) {
 /// console pipeline's state names no target formats, so it is made again for each set of targets.
 /// `one`: a rectangle list's variant for instances of one rectangle ([`state::Graphics::one_rect`]).
 fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one: bool) -> Pipe<Metal> {
+    pipe_lookup(t, key, targets, rect, one, false)
+}
+
+fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one: bool, resuming_mesh: bool) -> Pipe<Metal> {
     if rect && let Some(p) = t.rect_pipes.get(&(key, targets.clone(), one)) {
         return p.clone();
     }
@@ -2178,7 +2201,8 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one
     // makes it), and its shaders go to the front of the prewarm pool.
     let frame = crate::frame::current();
     let left = frame_left();
-    if left.is_zero()
+    // The first lookup already admitted this pipeline's preparation under the frame's budget.
+    if !resuming_mesh && left.is_zero()
         && let Some((stages, _)) = crate::pipeline::native_stages(key as This)
         && stages.iter().any(|(_, s)| !s.native_ready())
     {
@@ -2195,7 +2219,7 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one
     t.compile_wait = compile_wait(t);
     let put_off = t.shaders.put_off;
     let (made, console) = make_pipe(t, key, targets, rect, one);
-    if t.shaders.put_off != put_off {
+    if t.shaders.put_off != put_off || baremetal_metal::metal::render_compile_wait_pending() {
         return made;
     }
     if rect {
@@ -2402,7 +2426,7 @@ fn pass_tex(k: usize) -> String {
 fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compute: bool, n: u32) {
     let sh = stage_hashes(l.pipeline);
     let (reads, writes, none, keys) = if compute {
-        t.host.pass_views(l.list.compute_args(), &[])
+        t.host.pass_views(l.list.compute_args(), &[], l.list.compute_binding())
     } else {
         let (root, binding) = l.list.graphics_args();
         let mut limits: Vec<(u8, usize)> = Vec::new();
@@ -2413,7 +2437,7 @@ fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compu
             }
             if limits.is_empty() { limits.push((255, 0)); }
         }
-        t.host.pass_views(root, &limits)
+        t.host.pass_views(root, &limits, binding)
     };
     let tg: Vec<String> = if compute { Vec::new() } else { l.target_keys.iter().map(|&k| pass_tex(k)).collect() };
     {
@@ -2473,6 +2497,38 @@ fn slice_hashes_tell_changed_layers_apart() {
     assert_eq!(h[0].len(), 8);
 }
 
+/// `BAREMETAL_TRACE_PASSES_KEY=1`: F9 in the game window was pressed since the last present.
+static PASS_KEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The window's key (F9 in the game window, `BAREMETAL_TRACE_PASSES_KEY=1`): the next present
+/// opens a pass-trace window, if none is open.
+pub fn pass_key() {
+    PASS_KEY.store(true, Ordering::Relaxed);
+}
+
+/// Whether this present opens a pass-trace window. `left` is the window's presents to go
+/// (`i64::MIN` before the first window, below 0 once one has closed). Without the key, the one
+/// window opens after `skip` world presents; with it, each press opens one when none is open.
+fn window_opens(key_mode: bool, pressed: bool, world: u64, skip: u64, left: i64) -> bool {
+    if key_mode {
+        pressed && left < 0
+    } else {
+        left == i64::MIN && world >= skip
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_key_opens_a_pass_window_only_when_none_is_open() {
+    assert!(window_opens(false, false, 120, 120, i64::MIN));
+    assert!(!window_opens(false, false, 119, 120, i64::MIN));
+    assert!(!window_opens(false, false, 500, 120, -1), "one window without the key");
+    assert!(!window_opens(true, false, 500, 0, i64::MIN), "the key ignores the world count");
+    assert!(window_opens(true, true, 0, 120, i64::MIN));
+    assert!(window_opens(true, true, 0, 0, -1), "again after a window closes");
+    assert!(!window_opens(true, true, 0, 0, 2), "not while one is open");
+}
+
 /// At each present: switch the window on and off, and while on write every texture the window's
 /// work named: its range, how much is non-zero and not finite, and (colour formats) an image.
 fn pass_present(resource: This) {
@@ -2496,12 +2552,15 @@ fn pass_present(resource: This) {
     if rec - LASTREC.swap(rec, Ordering::Relaxed) >= 500 {
         WORLD.fetch_add(1, Ordering::Relaxed);
     }
-    if left == i64::MIN {
-        if WORLD.load(Ordering::Relaxed) >= skip {
-            LEFT.store(presents, Ordering::Relaxed);
-            super::PASS_ON.store(true, Ordering::Relaxed);
-            eprintln!("PASSWINDOW start present={num} t={now}");
-        }
+    static KEY_MODE: OnceLock<bool> = OnceLock::new();
+    let key_mode = *KEY_MODE.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES_KEY").is_ok_and(|v| v.trim() == "1"));
+    let pressed = key_mode && PASS_KEY.swap(false, Ordering::Relaxed);
+    if window_opens(key_mode, pressed, WORLD.load(Ordering::Relaxed), skip, left) {
+        LEFT.store(presents, Ordering::Relaxed);
+        // Only textures this window's work names are dumped at its end.
+        PASS_KEYS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        super::PASS_ON.store(true, Ordering::Relaxed);
+        eprintln!("PASSWINDOW start present={num} t={now}{}", if pressed { " key" } else { "" });
         return;
     }
     if left < 0 {
@@ -3245,6 +3304,12 @@ fn trace_mesh_counts(groups: [u32; 3], record: Option<u64>, count: Option<(u64, 
     }
 }
 
+/// Work a mesh recorder can finish after it releases the title and list locks.
+enum MeshPreparation {
+    Link(Arc<crate::pipeline::Shader>, Option<Arc<crate::pipeline::Shader>>),
+    Metal(baremetal_metal::metal::RenderCompileWait),
+}
+
 /// A mesh dispatch of `groups`, or with `record` the `n` records of an `ExecuteIndirect` from
 /// that title address on, `stride` bytes apart (`count`: its count buffer); a single indirect
 /// record is `(0, 1)`. The pipeline is found once and the records are one command
@@ -3261,14 +3326,30 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
     if super::list_local::try_dispatch_mesh(this, groups, record, count, (stride, n)) {
         return;
     }
-    with_list(this, |t, l| {
+    let mut prepared = None;
+    while let Some(Some((identity, preparation))) = with_list(this, |t, l| {
         use super::title::MeshRefusal;
         let start = std::time::Instant::now();
-        let targets = l.targets.clone();
+        let identity = (l.pipeline, l.targets.clone());
+        let resuming = prepared.as_ref() == Some(&identity);
+        if !resuming
+            && !t.pipelines.contains_key(&identity.0)
+            && !t.console_pipes.contains_key(&identity)
+            && let Some((mesh, pixel)) = crate::pipeline::cold_mesh_stages(identity.0 as This)
+            && !frame_left().is_zero()
+        {
+            return Some((identity, MeshPreparation::Link(mesh, pixel)));
+        }
         // A described mesh stage (a stream pipeline) is made by `pipe`; a guessed pipeline whose
         // vertex program exports primitives is made for this dispatch's targets by `guess`.
         // Both are mesh pipelines of the host: `Pipe::Render` with a mesh thread-group size.
-        let made = match pipe(t, l.pipeline, &targets, false, false) {
+        let (made, wait) = baremetal_metal::metal::defer_render_compile(|| {
+            pipe_lookup(t, identity.0, &identity.1, false, false, resuming)
+        });
+        if let Some(wait) = wait {
+            return Some((identity, MeshPreparation::Metal(wait)));
+        }
+        let made = match made {
             Pipe::Guess(g) if l.targets_ready => guess(t, l, &g, false, false),
             p => p,
         };
@@ -3295,7 +3376,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                         MESH_SPLIT_DRAWN.fetch_add(u64::from(split) * records, Ordering::Relaxed);
                         l.target_keys.iter().for_each(|&k| (0..n).for_each(|_| trace_bump(k, 0)));
                         trace_present_draw(t, l);
-                        return;
+                        return None;
                     }
                     Err(e) => tracing::warn!(error = %e, "mesh dispatch"),
                 }
@@ -3320,7 +3401,17 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
             trace_drop(l);
             refuse_mesh(failure, record.is_some());
         }
-    });
+        None
+    }) {
+        match preparation {
+            MeshPreparation::Link(mesh, pixel) => {
+                let _ = mesh.native_linked(pixel.as_deref());
+            }
+            MeshPreparation::Metal(wait) => wait.wait(),
+        }
+        // Recheck the list after the off-lock step and collect through normal pipeline lookup.
+        prepared = Some(identity);
+    }
 }
 
 /// `BAREMETAL_TRACE_FLOW=<seconds>[,<frames>]`: every compute dispatch and indirect mesh execution
