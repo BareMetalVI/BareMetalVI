@@ -5079,8 +5079,7 @@ impl Metal {
             }
             let (tw, th) = rt_size;
             if let Some([l, t, r, b]) = d.state.scissor {
-                let (l, t) = (l.clamp(0, tw as i32) as usize, t.clamp(0, tw as i32) as usize);
-                let (r, b) = (r.clamp(0, tw as i32) as usize, b.clamp(0, tw as i32) as usize);
+                let [l, t, r, b] = clamped_scissor([l, t, r, b], rt_size);
                 if r <= l || b <= t {
                     return None;
                 }
@@ -5223,8 +5222,7 @@ impl Metal {
             }
             let scissor = match d.state.scissor {
                 Some([l, t, r, b]) => {
-                    let (l, t) = (l.clamp(0, tw as i32) as usize, t.clamp(0, th as i32) as usize);
-                    let (r, b) = (r.clamp(0, tw as i32) as usize, b.clamp(0, th as i32) as usize);
+                    let [l, t, r, b] = clamped_scissor([l, t, r, b], (tw, th));
                     MTLScissorRect {
                         x: l,
                         y: t,
@@ -5490,6 +5488,14 @@ fn size3(t: [u32; 3]) -> MTLSize {
     MTLSize { width: t[0] as usize, height: t[1] as usize, depth: t[2] as usize }
 }
 
+/// A scissor's edges `[left, top, right, bottom]` clamped to a `(width, height)` target:
+/// columns to its width, rows to its height. The residency pass (`active_draw`) and the draw
+/// loop both use it, so a draw the loop issues always has its heaps made resident (#225).
+fn clamped_scissor([l, t, r, b]: [i32; 4], (tw, th): (usize, usize)) -> [usize; 4] {
+    let (w, h) = (tw as i32, th as i32);
+    [l.clamp(0, w) as usize, t.clamp(0, h) as usize, r.clamp(0, w) as usize, b.clamp(0, h) as usize]
+}
+
 /// Whether a direct draw has a zero vertex, index, instance or mesh-group count.
 fn empty_draw(call: &DrawCall) -> bool {
     match *call {
@@ -5691,6 +5697,21 @@ fn is_depth(f: MTLPixelFormat) -> bool {
         MTLPixelFormat::Depth32Float_Stencil8,
     ]
     .contains(&f)
+}
+
+#[cfg(test)]
+mod scissor_tests {
+    use super::clamped_scissor;
+
+    #[test]
+    fn a_scissor_on_a_tall_target_keeps_rows_below_its_width() {
+        // Rows 5..7 of a 4x8 target: clamped to the width (4), both edges would be 4 and the
+        // residency pass would skip a draw the loop still issues (#225).
+        assert_eq!(clamped_scissor([0, 5, 4, 7], (4, 8)), [0, 5, 4, 7]);
+        // Edges past the target clamp to its own sides.
+        assert_eq!(clamped_scissor([-3, -1, 9, 20], (4, 8)), [0, 0, 4, 8]);
+        assert_eq!(clamped_scissor([1, 2, 30, 3], (16, 4)), [1, 2, 16, 3]);
+    }
 }
 
 #[cfg(test)]
