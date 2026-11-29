@@ -2460,7 +2460,7 @@ impl<'a> Lower<'a> {
             ]
             .concat(),
             #[cfg(test)]
-            values: self.synchronized.then(|| self.s.m.test_program()),
+            values: (self.synchronized || self.paired).then(|| self.s.m.test_program()),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
