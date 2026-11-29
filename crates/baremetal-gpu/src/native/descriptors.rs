@@ -128,7 +128,6 @@ const CONSTANT_DWORD3: u32 = 0x0002_403C;
 /// [`buffer_view_words`] for `view`, when it is a buffer view (as [`decode`] takes them); a view
 /// of a whole buffer is raw, and a constant buffer view has the console's own words
 /// ([`constant_words`]).
-#[allow(dead_code)] // shortcut: used by tests only while host.rs keeps 437's address words; use it there once mirror_tests agree.
 pub(super) fn buffer_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Option<[u32; 4]> {
     let raw = |addr: u64, size: u64| {
         let size = size.min(u64::from(u32::MAX)) as u32;
@@ -140,7 +139,9 @@ pub(super) fn buffer_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -
     };
     match view {
         View::Constant(addr, size) => Some(constant_words(*addr, *size)),
-        // The probe tracers read the structure's address from the descriptor as data (#54).
+        // The probe tracers read the structure's address from the descriptor as data (#54). The
+        // resource is ignored (D3D12 passes null). shortcut: a placed view of dimension 11 is not
+        // handled, `texture_words` takes it first; upgrade if a title places one.
         View::Shader(_, Some(d)) if d[1] == ACCELERATION_STRUCTURE => {
             let location = u64::from(d[4]) | u64::from(d[5]) << 32;
             (location != 0).then(|| raw(location, u64::from(u32::MAX)))
@@ -1078,6 +1079,14 @@ mod tests {
         srv[4] = 0;
         srv[5] = 0;
         assert_eq!(buffer_words(&View::Shader(0, Some(srv)), &base), None);
+        // A non-null resource is ignored: the address is still `Location`, not the buffer's.
+        let base = Resources::from([(7, Res::Buffer(0x1000_0000, 0x1_0000))]);
+        srv[4] = 0x8e48_0100;
+        srv[5] = 0xa;
+        assert_eq!(buffer_words(&View::Shader(7, Some(srv)), &base), Some([0x8e48_0100, 0xa, u32::MAX, raw]));
+        // Only 48 bits of address fit dword 1: the high 16 bits of `Location` are dropped.
+        srv[5] = 0xABCD_1234;
+        assert_eq!(buffer_words(&View::Shader(7, Some(srv)), &base), Some([0x8e48_0100, 0x1234, u32::MAX, raw]));
     }
 
     #[test]
