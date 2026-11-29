@@ -3486,6 +3486,9 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
     for i in 0..n {
         trace_mesh_counts(groups, record.map(|r| r + u64::from(i) * u64::from(stride)), count.map(|c| (c, i)));
     }
+    if mesh_diagnostics(this, n) {
+        return;
+    }
     if super::list_local::try_dispatch_mesh(this, groups, record, count, (stride, n)) {
         return;
     }
@@ -4766,6 +4769,10 @@ static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// an even number of presents, so that one run's consecutive frames show the scene with and
 /// without them.
 fn skipped_draw(pipeline: usize) -> bool {
+    #[cfg(test)]
+    if TEST_SKIP_DRAW.get() == pipeline {
+        return true;
+    }
     skipping().is_some_and(|hashes| {
         stage_hashes(pipeline).iter().any(|s| s.split(' ').nth(1).is_some_and(|h| hashes.iter().any(|x| x == h)))
     })
@@ -4871,6 +4878,20 @@ fn root_mapped(covered: impl Fn(u64) -> bool, most: u64) -> u64 {
     lo
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's stand-in for `BAREMETAL_SKIP_DRAWS`: the pipeline key whose draws are dropped (0: none).
+    pub(crate) static TEST_SKIP_DRAW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn test_skip_set() -> bool {
+    #[cfg(test)]
+    if TEST_SKIP_DRAW.get() != 0 {
+        return true;
+    }
+    false
+}
+
 /// The hashes `BAREMETAL_SKIP_DRAWS` names when this frame's draws of them are dropped.
 fn skipping() -> Option<&'static [String]> {
     static SKIP: OnceLock<(Vec<String>, bool)> = OnceLock::new();
@@ -4890,14 +4911,39 @@ fn skip_hashes(v: &str) -> Vec<String> {
         .collect()
 }
 
-fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) -> Option<bool> {
-    if skipped_pipeline(l.pipeline) {
-        dropped("a draw skipped by BAREMETAL_SKIP_PIPELINES");
-        trace_drop(l);
-        return None;
+/// Why `BAREMETAL_SKIP_PIPELINES` or `BAREMETAL_SKIP_DRAWS` drops a draw or mesh dispatch of `pipeline`.
+fn draw_skip(pipeline: usize) -> Option<&'static str> {
+    if skipped_pipeline(pipeline) {
+        return Some("a draw skipped by BAREMETAL_SKIP_PIPELINES");
     }
-    if skipped_draw(l.pipeline) {
-        dropped("a draw BAREMETAL_SKIP_DRAWS names");
+    skipped_draw(pipeline).then_some("a draw BAREMETAL_SKIP_DRAWS names")
+}
+
+/// The draw skips and `BAREMETAL_TRACE_ROOT_MEMORY` for a mesh dispatch of `n` records, as
+/// [`graphics_inner`] has them for a draw: mesh dispatches (the world's G-buffer draws) went
+/// past all three (#14). Returns whether the dispatch is dropped. Off unless one is set.
+fn mesh_diagnostics(this: This, n: u32) -> bool {
+    if !has_skipped_pipelines() && skipping().is_none() && root_trace_hashes().is_empty() && !test_skip_set() {
+        return false;
+    }
+    with_list(this, |t, l| {
+        let Some(why) = draw_skip(l.pipeline) else {
+            trace_root_memory(t, l);
+            return false;
+        };
+        (0..n).for_each(|_| dropped(why));
+        trace_drop(l);
+        if pass_on() {
+            pass_note(t, l, "mesh", why, false, n);
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+
+fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) -> Option<bool> {
+    if let Some(why) = draw_skip(l.pipeline) {
+        dropped(why);
         trace_drop(l);
         return None;
     }
