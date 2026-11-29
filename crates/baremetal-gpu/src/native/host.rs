@@ -1447,7 +1447,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
         let mut visited = 0u64;
         for heap in heaps {
-            let views = heap.title_views.borrow();
+            let mut views = heap.title_views.borrow_mut();
             let mut check = |index: usize, &(addr, len, was): &TitleView| {
                 visited += 1;
                 let now = match Self::alias_range(addr, len) {

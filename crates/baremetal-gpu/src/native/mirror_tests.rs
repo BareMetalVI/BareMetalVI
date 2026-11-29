@@ -1106,8 +1106,9 @@ fn a_two_pool_view_uses_pool_pointers_and_keeps_replaced_spans() {
 /// again exactly the views a walk of every view would (`BAREMETAL_FOLLOW_CHANGED=0`: each whose
 /// signature now differs from the one it was written with), over ~2,000 views of mixed lengths
 /// (some of 16 MiB and more) and random mappings and unmappings, while testing far fewer views.
-/// Every mapping is one page, so a change never alters the signature of a view outside it
-/// (cutting a longer mapping does, and only the full walk sees that: by design).
+/// Between looks the title writes some views again at other addresses, which the index takes in
+/// only at the next look. Every mapping is one page, so a change never alters the signature of a
+/// view outside it (cutting a longer mapping does, and only the full walk sees that: by design).
 #[test]
 fn following_through_the_address_index_mirrors_the_views_a_full_walk_does() {
     const PAGE: usize = 65536;
@@ -1131,7 +1132,8 @@ fn following_through_the_address_index_mirrors_the_views_a_full_walk_does() {
     let heap = h.heap(HeapKind::Resource, start, VIEWS).unwrap();
     let mut resource = [0u32; 14];
     resource[0] = 1;
-    for i in 0..VIEWS as u64 {
+    // Writes entry `i` with a random view and mirrors it (a new address, most of the time).
+    let write = |i: u64, next: &mut dyn FnMut() -> u64| {
         let len = match next() % 100 {
             0..3 => (16 << 20) + (next() % (8 << 20)),
             3..10 => (1 << 20) + next() % (3 << 20),
@@ -1143,12 +1145,20 @@ fn following_through_the_address_index_mirrors_the_views_a_full_walk_does() {
         (view[1], view[6], view[8], view[10], view[11]) = (1, (len / 4) as u32, 1, addr as u32, (addr >> 32) as u32);
         crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &view, start + 32 * i);
         let _ = h.mirror(start + 32 * i);
+    };
+    for i in 0..VIEWS as u64 {
+        write(i, &mut next);
     }
     h.follow_title_pages();
     let followed = heap.title_views.borrow().len();
     assert!(followed > VIEWS / 2 && heap.title_views.borrow().values().any(|v| v.1 >= 16 << 20), "{followed} views followed");
     let (mut visits, mut walk, mut mirrored) = (0, 0, 0);
     for step in 0..300 {
+        // Views the title writes again between looks, most at another address: the index learns
+        // of them only at the next look (`TitleViews::near`), and must find them there.
+        for _ in 0..next() % 40 {
+            write(next() % VIEWS as u64, &mut next);
+        }
         // A few changes between looks, as several pumps' worth of streaming.
         for _ in 0..1 + next() % 4 {
             let k = (next() % PAGES as u64) as usize;
