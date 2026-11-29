@@ -16,7 +16,7 @@ use super::host::NativeHost;
 use super::list::{Binding, ComputePso, NativeList};
 use super::memory::PoolTable;
 use crate::hold::{Held, HoldKind, Item, ValueWait, World};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use baremetal_backend::resources::{Format, GraphicsBackend, PresentBackend};
@@ -252,6 +252,7 @@ enum QueuedAction<B: PresentBackend + super::host::DescriptorBackend> {
 }
 
 type FlowSnap<T> = (u32, String, Rc<T>, u32, [usize; 3]);
+type PendingEpochs<F> = VecDeque<(u64, Vec<(Rc<F>, u64)>)>;
 
 pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub host: NativeHost<B>,
@@ -313,6 +314,18 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) copies_of: HashMap<usize, (usize, super::textures::TextureInfo)>,
     /// Keys in `textures` by the title memory they start at.
     pub(super) at_memory: HashMap<usize, Vec<usize>>,
+    /// Keys in `textures` by their contiguous physical `(pool_id, pool_offset)` start.
+    pub(super) at_pool: HashMap<(usize, u64), Vec<usize>>,
+    /// Live sampled textures whose leading unmapped fine mips were trimmed on creation, plus the
+    /// [`PoolTable::generation`] last checked for newly mapped fine mips (`upgrade_trimmed_textures`).
+    pub(super) trimmed: std::collections::HashSet<usize>,
+    pub(super) trimmed_pool_gen: u64,
+    /// Monotonic GPU submission epoch advanced on each executed piece, and the highest epoch whose
+    /// in-flight work has completed across all queues.
+    pub(super) gpu_epoch: u64,
+    pub(super) retired_epoch: u64,
+    pub(super) queue_fences: HashMap<usize, (Rc<B::Fence>, u64)>,
+    pub(super) pending_epochs: PendingEpochs<B::Fence>,
     /// Keys whose host texture keeps every level whatever `BAREMETAL_TEXTURE_DROP_TOP_MIP` says: a
     /// GPU copy named a level it would have been made without ([`Self::full_levels`]).
     pub(super) full: std::collections::HashSet<usize>,
@@ -441,6 +454,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             placed_reach: 0,
             copies_of: HashMap::new(),
             at_memory: HashMap::new(),
+            at_pool: HashMap::new(),
+            trimmed: Default::default(),
+            trimmed_pool_gen: 0,
+            gpu_epoch: 0,
+            retired_epoch: 0,
+            queue_fences: HashMap::new(),
+            pending_epochs: VecDeque::new(),
             full: Default::default(),
             heap_read: HashMap::new(),
             alias_copies: HashMap::new(),
@@ -616,6 +636,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             stats,
             back,
             textures,
+            budget,
+            gpu_epoch,
+            queue_fences,
             ..
         } = self;
         let memory = host.memory();
@@ -661,7 +684,24 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             };
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
             let ours = back.next(host, queue);
-            let signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
+            let epoch_sig = if budget.limit > 0 {
+                let entry = match queue_fences.entry(queue) {
+                    std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        host.backend.create_fence(0).ok().map(|f| e.insert((Rc::new(f), 0)))
+                    }
+                };
+                entry.map(|(f, v)| {
+                    *v += 1;
+                    (f.clone(), *v)
+                })
+            } else {
+                None
+            };
+            let mut signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
+            if let Some((f, v)) = &epoch_sig {
+                signals.push((&**f, *v));
+            }
             match host.execute(&q, &refs, &[], &signals) {
                 Ok(()) => {
                     back.submitted(host, textures, ours);
@@ -674,8 +714,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     host.take_written();
                     stats.refused += 1;
                     tracing::warn!(error = %e, "a piece of title work was refused");
+                    if let Some((f, v)) = &epoch_sig {
+                        host.backend.signal(f, *v);
+                    }
                 }
             }
+            *gpu_epoch += 1;
         };
         let mut signal = |n: usize, _: u64| {
             match actions.get(&n) {

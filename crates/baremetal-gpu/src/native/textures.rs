@@ -313,15 +313,83 @@ impl TextureInfo {
         self.host_desc_without(self.dropped_levels())
     }
 
-    /// [`Self::desc`] without its top `n` levels.
+    /// [`Self::desc`] without its top `n` levels (clamped to keep at least 1 host mip).
     pub fn host_desc_without(&self, n: usize) -> Option<TextureDesc> {
         let mut desc = self.desc()?;
+        let n = n.min(desc.mips.saturating_sub(1));
         desc.width = (desc.width >> n).max(1);
         desc.height = (desc.height >> n).max(1);
         desc.mips -= n;
         Some(desc)
     }
 
+}
+
+/// Approximate Metal allocation size in bytes for `desc` across all mip levels and slices.
+pub(super) fn host_texture_bytes(desc: &TextureDesc) -> u64 {
+    let (block_w, block_h, block_bytes) = match desc.format {
+        Format::Bc1 | Format::Bc1Srgb | Format::Bc4 => (4usize, 4usize, 8u64),
+        Format::Bc2
+        | Format::Bc3
+        | Format::Bc3Srgb
+        | Format::Bc5
+        | Format::Bc6h
+        | Format::Bc6hSigned
+        | Format::Bc7
+        | Format::Bc7Srgb => (4, 4, 16),
+        Format::R8Unorm | Format::A8Unorm | Format::R8Uint | Format::R8Snorm => (1, 1, 1),
+        Format::R16Unorm
+        | Format::D16Unorm
+        | Format::Rg8Unorm
+        | Format::Rg8Uint
+        | Format::Rg8Snorm
+        | Format::R16Float
+        | Format::R16Uint
+        | Format::R16Snorm
+        | Format::Bgr5a1Unorm
+        | Format::Abgr4Unorm => (1, 1, 2),
+        Format::Rgba8Unorm
+        | Format::Rgba8UnormSrgb
+        | Format::Bgra8Unorm
+        | Format::Bgra8UnormSrgb
+        | Format::R32Float
+        | Format::D32Float
+        | Format::Rgb10a2Unorm
+        | Format::Rgb10a2Uint
+        | Format::Rg11b10Float
+        | Format::Rgba8Uint
+        | Format::Rgba8Snorm
+        | Format::Rg16Float
+        | Format::Rg16Unorm
+        | Format::Rg16Uint
+        | Format::Rg16Snorm
+        | Format::R32Uint
+        | Format::Rgb9e5Float => (1, 1, 4),
+        Format::D32FloatS8 | Format::X32Stencil8 => (1, 1, 5),
+        Format::Rgba16Float
+        | Format::Rg32Float
+        | Format::Rg32Uint
+        | Format::Rgba16Unorm
+        | Format::Rgba16Snorm
+        | Format::Rgba16Uint => (1, 1, 8),
+        Format::Rgba32Float | Format::Rgba32Uint => (1, 1, 16),
+    };
+    let mips = desc.mips.max(1);
+    let (slices, depth_base) = match desc.dim {
+        TexDim::D3 => (1usize, desc.depth_or_layers.max(1)),
+        TexDim::D2Array => (desc.depth_or_layers.max(1), 1usize),
+        TexDim::D2 => (1usize, 1usize),
+    };
+    let mut per_slice = 0u64;
+    for mip in 0..mips {
+        let w = (desc.width >> mip).max(1);
+        let h = (desc.height >> mip).max(1);
+        let d = (depth_base >> mip).max(1) as u64;
+        let bw = w.div_ceil(block_w) as u64;
+        let bh = h.div_ceil(block_h) as u64;
+        per_slice = per_slice.saturating_add(bw * bh * block_bytes * d);
+    }
+    per_slice.saturating_mul(slices as u64)
 }
 
 /// Largest side (texels) from which a sampled texture loses its top level under [`drop_top_mip`].
@@ -378,6 +446,50 @@ fn dropped_levels(setting: usize, written_by_gpu: bool, volume: bool, mips: usiz
     } else {
         usize::from(mips >= 2 && largest_side >= DROP_TOP_MIP_MIN_SIDE)
     }
+}
+
+/// Number of leading title mip levels (`dropped_levels()` or more) that should be left off `info`
+/// right now because leading fine mips above the tail have zero mapped pages in `pools`. Outside
+/// pools (`!pools.any_mapped(memory, size)`), falls back to `info.dropped_levels()`.
+pub(super) fn unmapped_leading_mips(info: &TextureInfo, pools: &PoolTable) -> usize {
+    let floor = info.dropped_levels();
+    let Some(desc) = info.desc() else {
+        return floor;
+    };
+    if info.render_target()
+        || desc.format.is_depth()
+        || info.flags & UNORDERED_ACCESS != 0
+        || info.dimension == Dimension::Tex3d
+        || !info.layout.addressable()
+        || desc.mips < 2
+        || !pools.any_mapped(info.memory as u64, info.size as u64)
+    {
+        return floor;
+    }
+    let slices = info.layout.slices.max(1) as usize;
+    let slice_size = info.layout.slice_size as usize;
+    let limit = info.layout.first_tail_mip.min(desc.mips as u32 - 1);
+    let mut unmapped = 0usize;
+    for mip in 0..limit {
+        let mip_start = info.layout.mips[mip as usize].offset as usize;
+        let mip_end = if mip > 0 {
+            info.layout.mips[mip as usize - 1].offset as usize
+        } else {
+            slice_size
+        };
+        if mip_start >= mip_end {
+            break;
+        }
+        let len = (mip_end - mip_start) as u64;
+        let mapped = (0..slices).any(|s| {
+            pools.any_mapped(info.memory as u64 + (s * slice_size + mip_start) as u64, len)
+        });
+        if mapped {
+            break;
+        }
+        unmapped += 1;
+    }
+    unmapped.max(floor).min(desc.mips - 1)
 }
 
 /// A view's title mip range `(first, count)` on a host texture made without its top `dropped`
@@ -1230,6 +1342,14 @@ pub struct Tracked<B: ResourceBackend> {
     /// The submission ([`Budget::serial`]) it was last named or shown at: the texture budget gives
     /// up the least recently used first.
     used: u64,
+    /// Leading title mip levels omitted from [`Self::texture`].
+    pub(super) dropped: usize,
+    /// Approximate host Metal allocation size in bytes (accounts for dropped/trimmed mips).
+    pub(super) host_bytes: u64,
+    /// Contiguous physical `(pool_id, pool_offset)` start if the texture lies in one pool chunk.
+    pool_origin: Option<(usize, u64)>,
+    /// Last `gpu_epoch` at which this texture was named by a submission or `keep_heap_draw_sources`.
+    pub(super) last_named_epoch: u64,
 }
 
 impl<B: ResourceBackend> Tracked<B> {
@@ -1794,8 +1914,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let Some(info) = self.pending.remove(&key) else {
             return false;
         };
+        let pools = self.host.memory();
         // A texture a GPU copy named at its top level keeps every level ([`Self::full_levels`]).
-        let dropped = if self.full.contains(&key) { 0 } else { info.dropped_levels() };
+        let dropped = if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&info, &pools) };
         let Some(desc) = info.host_desc_without(dropped) else {
             // Loud once per format: views of it get no texture and their draws sample nothing.
             static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
@@ -1809,9 +1930,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.host.is_evicted(key) {
             BUDGET_TRACE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        let pool_ranges = pools.pool_ranges(info.memory as u64, info.size as u64);
+        let pool_origin = (pool_ranges.len() == 1 && pool_ranges[0].2 >= info.size as u64)
+            .then(|| (pool_ranges[0].0, pool_ranges[0].1));
         let owned = switch::on(switch::BARRIER_OWNERSHIP) && self.barrier_owned.contains(&key);
         if !owned
-            && let Some(owner) = self.identical_copy(&info)
+            && let Some(owner) = self.identical_copy(&info, pool_origin)
         {
             let tex = self.textures[&owner].texture.clone();
             self.host.register_texture(key, &tex);
@@ -1836,7 +1960,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 return false;
             }
         };
+        let host_bytes = match self.host.backend.texture_bytes(&tex) {
+            0 => host_texture_bytes(&desc),
+            b => b,
+        };
         self.at_memory.entry(info.memory as usize).or_default().push(key);
+        if let Some(origin) = pool_origin {
+            self.at_pool.entry(origin).or_default().push(key);
+        }
+        if dropped > info.dropped_levels() {
+            self.trimmed.insert(key);
+        }
         self.host.register_texture(key, &tex);
         if desc.format.is_depth() {
             self.host.register_depth(key, &tex, &desc);
@@ -1844,7 +1978,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.host.register_attachable(key);
         }
         self.host.set_dropped_levels(key, dropped, desc.mips);
-        self.budget.live += info.size as u64;
+        self.budget.live += host_bytes;
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Depth-stencil textures are GPU-written depth targets whose CPU tile layout (e.g.
         // 4-byte or 2-byte plane 0) does not match Metal's combined depth-stencil texel layout,
@@ -1881,6 +2015,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         } else {
             0
         };
+        let partial = dropped > info.dropped_levels();
         self.textures.insert(
             key,
             Tracked {
@@ -1896,13 +2031,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 partial_rewrites: 0,
                 unchanged_whole: 0,
                 skipped: 0,
-                partial: false,
+                partial,
                 blank: false,
                 #[cfg(target_os = "macos")]
                 target_views: Vec::new(),
                 gpu_written: owned,
                 barrier_owned: owned,
                 used: self.budget.serial,
+                dropped,
+                host_bytes,
+                pool_origin,
+                last_named_epoch: 0,
             },
         );
         if switch::on(switch::REMIRROR) {
@@ -1920,12 +2059,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// With `BAREMETAL_PLACED_SHARE` a GPU-written copy is shared too: it is that memory's
     /// texture on the console, and a view of it made after a GPU copy went into it (a
     /// compressor's result) must show the result, which title memory never gets here.
-    fn identical_copy(&self, info: &TextureInfo) -> Option<usize> {
+    fn identical_copy(&self, info: &TextureInfo, pool_origin: Option<(usize, u64)>) -> Option<usize> {
         let desc = info.desc()?;
         if info.render_target() || desc.format.is_depth() {
             return None;
         }
-        self.at_memory.get(&(info.memory as usize))?.iter().copied().find(|k| {
+        let matches = |k: &usize| -> bool {
             let o = &self.textures[k].info;
             (!self.textures[k].gpu_written || switch::on(switch::SHARE))
                 && !o.render_target()
@@ -1936,7 +2075,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 && o.flags & UNORDERED_ACCESS == info.flags & UNORDERED_ACCESS
                 && (o.format == 115) == (info.format == 115)
                 && o.desc().is_some_and(|d| d.format == desc.format)
-        })
+        };
+        if let Some(found) = self
+            .at_memory
+            .get(&(info.memory as usize))
+            .and_then(|keys| keys.iter().copied().find(matches))
+        {
+            return Some(found);
+        }
+        pool_origin
+            .and_then(|o| self.at_pool.get(&o))
+            .and_then(|keys| keys.iter().copied().find(matches))
     }
 
     /// The key whose copy title texture `key` uses: its own, or the identical copy it shares.
@@ -2279,8 +2428,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 return false;
             }
         };
+        let new_host_bytes = match self.host.backend.texture_bytes(&tex) {
+            0 => host_texture_bytes(&desc),
+            b => b,
+        };
         let t = self.textures.get_mut(&owner).expect("found above");
+        let old_host_bytes = t.host_bytes;
         t.texture = tex.clone();
+        t.dropped = 0;
+        t.host_bytes = new_host_bytes;
+        self.budget.live = self.budget.live.saturating_sub(old_host_bytes) + new_host_bytes;
+        self.trimmed.remove(&owner);
         // Another texture under this key: what is being read for the old one is not uploaded.
         t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
@@ -2390,13 +2548,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // The copy the GPU wrote through this object is a placed view's ([`Self::realize`] shared
         // it): with no object left to write it, it follows title memory again.
         let mut follow = was_sharer.filter(|&o| share && !is_placed_key(key) && is_placed_key(o));
+        self.trimmed.remove(&key);
         if let Some(t) = self.textures.remove(&key) {
-            self.budget.live -= t.info.size as u64;
+            self.budget.live = self.budget.live.saturating_sub(t.host_bytes);
             let at = t.info.memory as usize;
             if let Some(keys) = self.at_memory.get_mut(&at) {
                 keys.retain(|&k| k != key);
                 if keys.is_empty() {
                     self.at_memory.remove(&at);
+                }
+            }
+            if let Some(origin) = t.pool_origin
+                && let Some(keys) = self.at_pool.get_mut(&origin)
+            {
+                keys.retain(|&k| k != key);
+                if keys.is_empty() {
+                    self.at_pool.remove(&origin);
                 }
             }
             // The copy stays with those that shared it: the first takes it over (their entries
@@ -2411,11 +2578,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if self.unloaded.contains(&key) {
                     self.unloaded.insert(first);
                 }
-                self.budget.live += info.size as u64;
+                self.budget.live += t.host_bytes;
                 self.at_memory.entry(at).or_default().push(first);
+                if let Some(origin) = t.pool_origin {
+                    self.at_pool.entry(origin).or_default().push(first);
+                }
                 watch(|w| w.entries.insert(first, (at, info.size, false, t.serial)));
                 let mut t = t;
                 t.info = info;
+                if t.dropped > t.info.dropped_levels() {
+                    self.trimmed.insert(first);
+                }
                 if share && t.gpu_written && is_placed_key(first) && !is_placed_key(key) {
                     follow = Some(first);
                 }
@@ -2429,8 +2602,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 let mut t = t;
                 t.info = info;
                 t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.budget.live += t.info.size as u64;
+                self.budget.live += t.host_bytes;
                 self.at_memory.entry(t.info.memory as usize).or_default().push(placed);
+                if let Some(origin) = t.pool_origin {
+                    self.at_pool.entry(origin).or_default().push(placed);
+                }
+                if t.dropped > t.info.dropped_levels() {
+                    self.trimmed.insert(placed);
+                }
                 self.textures.insert(placed, t);
                 if !heirs.is_empty() {
                     self.shared.entry(placed).or_default().append(&mut heirs);
@@ -2965,9 +3144,72 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.jobs(keys_to_sync(&unloaded, &dirty))
     }
 
+    /// Recreates trimmed textures whose leading fine mips have since been mapped in `pools`.
+    pub(super) fn upgrade_trimmed_textures(&mut self) {
+        if self.trimmed.is_empty() {
+            return;
+        }
+        let pools = self.host.memory();
+        let pool_gen = pools.generation();
+        if pool_gen == self.trimmed_pool_gen {
+            return;
+        }
+        self.trimmed_pool_gen = pool_gen;
+        let keys: Vec<usize> = self.trimmed.iter().copied().collect();
+        for key in keys {
+            let Some((new_dropped, floor, new_desc)) = self.textures.get(&key).and_then(|t| {
+                let d = if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&t.info, &pools) };
+                (d < t.dropped)
+                    .then(|| t.info.host_desc_without(d).map(|desc| (d, t.info.dropped_levels(), desc)))
+                    .flatten()
+            }) else {
+                if !self.textures.contains_key(&key) {
+                    self.trimmed.remove(&key);
+                }
+                continue;
+            };
+            let Ok(new_tex) = self.host.texture(&new_desc) else {
+                continue;
+            };
+            let new_host_bytes = match self.host.backend.texture_bytes(&new_tex) {
+                0 => host_texture_bytes(&new_desc),
+                b => b,
+            };
+            if let Some(t) = self.textures.get_mut(&key) {
+                let old_host_bytes = t.host_bytes;
+                t.texture = new_tex.clone();
+                t.dropped = new_dropped;
+                t.host_bytes = new_host_bytes;
+                self.budget.live = self.budget.live.saturating_sub(old_host_bytes) + new_host_bytes;
+                t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
+                (t.hot_until, t.blank, t.sampled_sees_writes, t.unchanged_whole, t.skipped) = (0, false, false, 0, 0);
+                t.partial = new_dropped > floor;
+                #[cfg(target_os = "macos")]
+                t.target_views.clear();
+            }
+            self.hot_keys.retain(|&k| k != key);
+            self.blank_keys.retain(|&k| k != key);
+            watch(|w| w.released(key));
+            self.unloaded.insert(key);
+            let mut keys = vec![key];
+            keys.extend(self.copies_of.iter().filter(|(_, (o, _))| *o == key).map(|(&s, _)| s));
+            keys.extend(self.shared.get(&key).into_iter().flatten().map(|&(_, s, _)| s));
+            for k in keys {
+                self.host.register_texture(k, &new_tex);
+                self.host.set_dropped_levels(k, new_dropped, new_desc.mips);
+                self.host.remirror_shown(k);
+            }
+            if new_dropped <= floor {
+                self.trimmed.remove(&key);
+            }
+        }
+    }
+
     fn begin_sync(&mut self) -> std::collections::HashSet<usize> {
         self.sync_serial = self.sync_serial.wrapping_add(1);
         self.trace_unmapped_levels();
+        self.upgrade_trimmed_textures();
         self.release_placed();
         for key in self.host.take_wanted() {
             self.realize(key);
@@ -3908,6 +4150,29 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             || (self.covered_clear && !self.covered.is_empty())
     }
 
+    pub(super) fn record_epoch(&mut self, epoch: u64) {
+        if epoch > self.retired_epoch
+            && self.pending_epochs.back().is_none_or(|(e, _)| *e < epoch)
+            && !self.queue_fences.is_empty()
+        {
+            self.pending_epochs
+                .push_back((epoch, self.queue_fences.values().cloned().collect()));
+        }
+    }
+
+    fn retire_gpu_epochs(&mut self) {
+        while let Some((_, fences)) = self.pending_epochs.front() {
+            if !fences
+                .iter()
+                .all(|(f, v)| self.host.backend.completed(f) >= *v)
+            {
+                break;
+            }
+            let (epoch, _) = self.pending_epochs.pop_front().expect("front exists");
+            self.retired_epoch = self.retired_epoch.max(epoch);
+        }
+    }
+
     pub(super) fn keep_named<'a>(&mut self, lists: impl Iterator<Item = &'a NativeList<B>>) -> HashSet<usize>
     where
         B: 'a,
@@ -3930,8 +4195,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.realize(key);
             }
         }
+        let serial = self.budget.serial;
+        let epoch = self.gpu_epoch;
+        if !named.is_empty() {
+            self.record_epoch(epoch);
+        }
         for &key in &named {
             *self.budget.named.entry(key).or_default() += 1;
+            let owner = self.owner_of(key);
+            if let Some(t) = self.textures.get_mut(&owner) {
+                t.used = serial;
+                t.last_named_epoch = epoch;
+            }
         }
         named
     }
@@ -3963,25 +4238,48 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !check && !trace {
             return;
         }
-        let (mut candidates, mut shown) = (Vec::new(), 0);
+        if check {
+            self.retire_gpu_epochs();
+        }
+        const COLD_HEAP_IDLE: u64 = 128;
+        let (mut candidates, mut cold_heap, mut shown) = (Vec::new(), Vec::new(), 0);
         let keys: Vec<usize> = self.textures.keys().copied().collect();
         for key in keys {
             let t = &self.textures[&key];
             let named = self.budget.named.contains_key(&key);
-            if !named && self.evictable(key, t) {
-                candidates.push((key, t.info.size as u64, t.used));
-            } else if named || self.host.texture_in_use(key) {
-                shown += t.info.size as u64;
+            if named {
+                shown += t.host_bytes;
                 self.textures.get_mut(&key).expect("listed").used = serial;
+            } else if self.evictable(key, t) {
+                candidates.push((key, t.host_bytes, t.used));
+            } else if self.host.texture_in_use(key) {
+                shown += t.host_bytes;
+                if self.holds_only_memory(key, t)
+                    && Rc::strong_count(&t.texture) <= 2
+                    && !self.heap_read_lately(key)
+                    && self.retired_epoch > 0
+                    && t.last_named_epoch < self.retired_epoch
+                    && serial.saturating_sub(t.used) >= COLD_HEAP_IDLE
+                {
+                    cold_heap.push((key, t.host_bytes, t.used));
+                }
             }
         }
         let evictable: u64 = candidates.iter().map(|c| c.1).sum();
         if check {
             let low_water = self.budget.limit * 9 / 10;
             let target_free = self.budget.live.saturating_sub(low_water).max(over);
-            for key in choose_evictions(candidates, target_free) {
+            let mut to_evict = choose_evictions(candidates, target_free);
+            let freed_unshown: u64 = to_evict
+                .iter()
+                .filter_map(|k| self.textures.get(k).map(|t| t.host_bytes))
+                .sum();
+            if freed_unshown < target_free && !cold_heap.is_empty() {
+                to_evict.extend(choose_evictions(cold_heap, target_free - freed_unshown));
+            }
+            for key in to_evict {
                 let t = self.textures.get(&key).expect("a candidate");
-                let bytes = t.info.size as u64;
+                let bytes = t.host_bytes;
                 let info = t.info.clone();
                 self.host.evict_texture(key);
                 self.texture_released(key);
@@ -4889,6 +5187,10 @@ mod tests {
             target_views: Vec::new(),
             gpu_written: false,
             barrier_owned: false,
+            dropped: 0,
+            host_bytes: 0,
+            pool_origin: None,
+            last_named_epoch: 0,
         };
 
         // 1. Explicit trace removing entries after wraparound (`cursor = 4` on 6 entries `[0..6]`,
@@ -5044,6 +5346,10 @@ mod tests {
                         target_views: Vec::new(),
                         gpu_written: false,
                         barrier_owned: false,
+                        dropped: 0,
+                        host_bytes: 0,
+                        pool_origin: None,
+                        last_named_epoch: 0,
                     },
                 )
             })
@@ -5157,6 +5463,7 @@ mod offlock_probe_tests {
             #[cfg(target_os = "macos")]
             target_views: Vec::new(),
             gpu_written: false, barrier_owned: false, used: 0,
+            dropped: 0, host_bytes: 0, pool_origin: None, last_named_epoch: 0,
         }
     }
 
@@ -5445,5 +5752,173 @@ mod barrier_ownership_tests {
             0,
             "pre-realize barrier-owned texture must not share identical_copy"
         );
+    }
+
+    #[test]
+    fn unmapped_leading_mips_trims_and_upgrades_when_mapped() {
+        use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let pools = Arc::new(PoolTable::default());
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 512,
+            height: 512,
+            depth: 1,
+            mips: 4,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        let pool_mem = vec![0u8; size + 0x20000];
+        let pool = PoolInfo {
+            id: 1,
+            base: pool_mem.as_ptr() as usize,
+            len: pool_mem.len(),
+            memory_entry: None,
+        };
+        pools.pool_created(&pool);
+
+        let va = 0x4_0000_0000usize;
+        let mip1_off = layout.mips[1].offset as usize;
+        // Map only the coarse tail [0 .. mip1_off); leading mips 0 and 1 are unmapped.
+        pools.mapped(va, mip1_off, &pool, 0);
+
+        let info = TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 28,
+            width: 512,
+            height: 512,
+            depth_or_layers: 1,
+            flags: 0,
+            layout,
+            memory: va as *const u8,
+            size,
+        };
+        assert_eq!(unmapped_leading_mips(&info, &pools), 2);
+
+        let mut t = Title::new(Recording::default(), pools.clone());
+        t.texture_created(1, info.clone());
+        assert!(t.realize(1));
+        assert_eq!(t.textures[&1].dropped, 2);
+        assert!(t.trimmed.contains(&1));
+        assert_eq!(t.host.dropped_count(1), 2);
+
+        // Map mips 0..2 as well; upgrade_trimmed_textures should recreate with 0 dropped mips.
+        pools.mapped(va + mip1_off, size - mip1_off, &pool, mip1_off);
+        t.upgrade_trimmed_textures();
+        assert_eq!(t.textures[&1].dropped, 0);
+        assert!(!t.trimmed.contains(&1));
+        assert_eq!(t.host.dropped_count(1), 0);
+    }
+
+    #[test]
+    fn identical_copy_deduplicates_across_virtual_aliases_of_same_pool_chunk() {
+        use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let pools = Arc::new(PoolTable::default());
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        let pool_mem = vec![0u8; size];
+        let pool = PoolInfo {
+            id: 7,
+            base: pool_mem.as_ptr() as usize,
+            len: pool_mem.len(),
+            memory_entry: None,
+        };
+        pools.pool_created(&pool);
+        let va1 = 0x5_0000_0000usize;
+        let va2 = 0x6_0000_0000usize;
+        pools.mapped(va1, size, &pool, 0);
+        pools.mapped(va2, size, &pool, 0);
+
+        let mut t = Title::new(Recording::default(), pools);
+        let make = |va: usize| TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 28,
+            width: 64,
+            height: 64,
+            depth_or_layers: 1,
+            flags: 0,
+            layout: layout.clone(),
+            memory: va as *const u8,
+            size,
+        };
+        t.texture_created(1, make(va1));
+        t.texture_created(2, make(va2));
+        assert!(t.realize(1));
+        assert!(t.realize(2));
+        assert_eq!(t.textures.len(), 1, "second VA alias should share the first host texture");
+        assert_eq!(t.copies_of.get(&2).map(|&(o, _)| o), Some(1));
+    }
+
+    #[test]
+    fn keep_to_budget_evicts_cold_heap_textures_after_retired_epoch() {
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let mem = vec![0u8; layout.size as usize];
+        t.texture_created(
+            1,
+            TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 64,
+                height: 64,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: mem.as_ptr(),
+                size: mem.len(),
+            },
+        );
+        assert!(t.realize(1));
+        let heap = t
+            .host
+            .heap(baremetal_backend::resources::HeapKind::Resource, 0x1000, 4)
+            .unwrap();
+        heap.shows(0, Some(1));
+        assert!(t.host.texture_in_use(1));
+        t.set_texture_budget(1);
+        t.retired_epoch = 5;
+        t.textures.get_mut(&1).unwrap().last_named_epoch = 4;
+        // Not yet idle for 128 submissions.
+        t.budget.serial = 10;
+        t.keep_to_budget();
+        assert!(t.textures.contains_key(&1), "recently used heap texture stays");
+
+        // Advance past COLD_HEAP_IDLE (128).
+        t.budget.serial = 200;
+        t.budget.next_check = 0;
+        t.keep_to_budget();
+        assert!(!t.textures.contains_key(&1), "cold heap texture after retired epoch is evicted");
+        assert!(t.host.is_evicted(1));
     }
 }
