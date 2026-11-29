@@ -74,7 +74,7 @@ pub(super) fn retry(
         // barrier is safe only where every thread arrives once.
         st.paired = native.wave64;
         let once = super::lower::once_blocks(&q);
-        let alike = group_blocks(&q, &st, cs);
+        let alike = group_blocks(&q, &st, cs, &once);
         if let Some(offset) = (0..q.blocks.len()).find_map(|b| {
             let at = q.blocks[b].insts.iter().find(|i| i.name() == "s_barrier")?;
             (!once[b] && !alike[b]).then_some(at.machine.offset)
@@ -101,17 +101,21 @@ fn uniform_smem(inst: &Inst) -> bool {
         && (inst.name().starts_with("s_load_") || inst.name().starts_with("s_buffer_load_"))
 }
 
-/// Blocks outside any cycle that every console wave of the group still running reaches alike:
-/// each SCC their reach condition tests is the same in every wave ([`group_split`] has none of
-/// them), or every branch on it is an early exit, one way running to the end with no barrier,
-/// LDS write or memory write. A title barrier there is reached once by all live waves or skipped
-/// by all (the tiled lighting's barriers behind a constant buffer's flag, a group OR read back
-/// from LDS, and an exit of waves with no lane on screen; issue #1). Because the exiting side
+/// Blocks holding a title barrier that every console wave of the group still running reaches
+/// alike (false for the others): each SCC their reach condition tests is the same in every wave
+/// ([`group_split`] has none of them), or every branch on it is an early exit, one way running to
+/// the end with no barrier, LDS write or memory write.
+/// A title barrier there is reached once by all live waves or skipped by all (the tiled
+/// lighting's barriers behind a constant buffer's flag, a group OR read back from LDS, and an exit
+/// of waves with no lane on screen; issue #1). In a cycle, also every edge into, out of and back
+/// around it must be taken alike, so that all live waves make the same passes and reach the
+/// barrier once on each (#273; the shape AnastasisKon worked out there). Because the exiting side
 /// writes neither LDS nor memory, nothing it does races with waves released from the barrier.
 /// Guess: Metal's group barrier does not wait for a simdgroup that ended without reaching it, as
 /// the console's barrier does not wait for an ended wave (`barrier_blocks`).
-fn group_blocks(p: &Program, st: &Structured, cs: &crate::native::ComputeIo) -> Vec<bool> {
-    let split = group_split(p, st, cs);
+fn group_blocks(p: &Program, st: &Structured, cs: &crate::native::ComputeIo, once: &[bool]) -> Vec<bool> {
+    let mut once_above = OnceAbove::new(p, st, once);
+    let split = group_split(p, st, cs, &mut once_above);
     let n = p.blocks.len();
     let side_effect = |i: &Inst| {
         let name = i.name();
@@ -165,25 +169,179 @@ fn group_blocks(p: &Program, st: &Structured, cs: &crate::native::ComputeIo) -> 
             _ => true,
         })
     };
+    let strict = |a: &Atom| !matches!(*a, Atom::Uniform(v) if !split.contains(&v));
+    let apart = |a: &Atom| strict(a) && !matches!(*a, Atom::Uniform(v) if exit_only(v));
+    let differs = |c: structure::Bool| st.bools.support(c).iter().any(apart);
+    let cycles = cycles(p);
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut rpo = vec![usize::MAX; n];
+    for (k, &b) in order.iter().enumerate() {
+        rpo[b] = k;
+    }
+    // Asked only where a barrier needs it: the answer can take diagrams work (`OnceAbove`).
+    let mut known = vec![None; n];
+    let mut reach_alike = |q: usize| *known[q].get_or_insert_with(|| once_above.alike(q, &apart));
+    let mut out = vec![false; n];
+    for b in (0..n).filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier")) {
+        if !reach_alike(b) {
+            continue;
+        }
+        let Some(c) = cycles[b] else {
+            out[b] = true;
+            continue;
+        };
+        // In a cycle (#273, the rule debug30157 prototyped there): `reach` says what holds on each
+        // pass, not how many passes a wave makes. Every wave makes the same passes, and so reaches
+        // the barrier as often, when each edge that enters the cycle, leaves it or goes back to
+        // its top is taken alike: the block it leaves is reached alike and its branch is the same
+        // in every live wave. A branch
+        // inside a pass that joins again before the barrier may differ, as outside a cycle
+        // (`reach_alike(b)` above). The same cycle as on the console: the loops whose trip count
+        // comes from a constant buffer or halves a scalar counter.
+        let inside = |q: usize| cycles[q] == Some(c);
+        out[b] = (0..n).all(|q| {
+            let succ = p.blocks[q].exit.successors();
+            let decides = if inside(q) {
+                succ.iter().any(|&s| !inside(s) || rpo[s] <= rpo[q])
+            } else {
+                succ.iter().any(|&s| inside(s))
+            };
+            // Inside the cycle no early exit counts as alike (debug30157 on #273): a wave that
+            // leaves at its own pass would miss trips on which the others wait at the barrier.
+            let branch_differs = |c: structure::Bool| {
+                if inside(q) { st.bools.support(c).iter().any(strict) } else { differs(c) }
+            };
+            !decides
+                || match st.exits[q] {
+                    LaneExit::Indirect => false,
+                    LaneExit::Branch { when, .. } => !branch_differs(when) && reach_alike(q),
+                    _ => reach_alike(q),
+                }
+        });
+    }
+    out
+}
+
+/// Per block, the strongly connected component of the control flow graph it is in when that
+/// component holds a cycle (a loop, nested loops included, through the block), else None.
+fn cycles(p: &Program) -> Vec<Option<usize>> {
+    let n = p.blocks.len();
+    let succ: Vec<Vec<usize>> = p.blocks.iter().map(|b| b.exit.successors()).collect();
+    let mut preds = vec![Vec::new(); n];
+    for (b, s) in succ.iter().enumerate() {
+        for &x in s {
+            preds[x].push(b);
+        }
+    }
+    // Kosaraju: finishing order over the successors, then components over the predecessors.
+    let mut seen = vec![false; n];
+    let mut finished = Vec::with_capacity(n);
+    for root in 0..n {
+        if std::mem::replace(&mut seen[root], true) {
+            continue;
+        }
+        let mut stack = vec![(root, 0)];
+        while let Some(&mut (b, ref mut next)) = stack.last_mut() {
+            if let Some(&x) = succ[b].get(*next) {
+                *next += 1;
+                if !std::mem::replace(&mut seen[x], true) {
+                    stack.push((x, 0));
+                }
+            } else {
+                finished.push(b);
+                stack.pop();
+            }
+        }
+    }
+    let mut comp = vec![usize::MAX; n];
+    for (c, &root) in finished.iter().rev().enumerate() {
+        if comp[root] != usize::MAX {
+            continue;
+        }
+        comp[root] = c;
+        let mut stack = vec![root];
+        while let Some(b) = stack.pop() {
+            for &x in &preds[b] {
+                if comp[x] == usize::MAX {
+                    comp[x] = c;
+                    stack.push(x);
+                }
+            }
+        }
+    }
     (0..n)
         .map(|b| {
-            let apart = |a: &Atom| !matches!(*a, Atom::Uniform(v) if !split.contains(&v) || exit_only(v));
-            if st.bools.support(st.reach[b]).iter().any(apart) {
-                return false;
-            }
-            let mut seen = vec![false; n];
-            let mut stack = p.blocks[b].exit.successors();
-            while let Some(x) = stack.pop() {
-                if x == b {
-                    return false;
-                }
-                if !std::mem::replace(&mut seen[x], true) {
-                    stack.extend(p.blocks[x].exit.successors());
-                }
-            }
-            true
+            let cyclic = succ[b].contains(&b) || (0..n).any(|x| x != b && comp[x] == comp[b]);
+            cyclic.then_some(comp[b])
         })
         .collect()
+}
+
+/// Whether every live wave of a group reaches a block alike, the atoms `apart` accepts being those
+/// that can differ between waves: it runs once (`once`), or what holds on entering it tests none
+/// of them, or it is that much beyond what holds on entering its nearest dominator `d` that every
+/// wave runs once (#273). `reach[d]` holds in every wave, so then whether a wave reaches the block
+/// is the same in all of them. What `reach` tests besides can be a loop each wave leaves at its
+/// own pass before `d` (the waterfall loop before the barrier loop of `30bfa2f7a5230ba7`): `reach`
+/// keeps that loop's exit, though every wave has passed it by `d`.
+struct OnceAbove<'a> {
+    st: &'a Structured,
+    once: &'a [bool],
+    /// The nearest dominator each block has that every thread runs once.
+    above: Vec<Option<usize>>,
+    /// A copy of the diagrams to compute in, made the first time one is needed.
+    bools: Option<structure::Bools>,
+    /// Per block, the last answer and which atoms of its `reach` differed for it.
+    seen: Vec<Option<(Vec<bool>, bool)>>,
+}
+
+impl<'a> OnceAbove<'a> {
+    fn new(p: &Program, st: &'a Structured, once: &'a [bool]) -> Self {
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut rpo = vec![usize::MAX; p.blocks.len()];
+        for (k, &b) in order.iter().enumerate() {
+            rpo[b] = k;
+        }
+        let idom = crate::ir::idoms(&p.blocks, &order, &rpo);
+        let above = (0..p.blocks.len())
+            .map(|q| {
+                let mut d = q;
+                loop {
+                    let up = idom[d];
+                    if up == usize::MAX || up == d {
+                        return None;
+                    }
+                    d = up;
+                    if once[d] {
+                        return Some(d);
+                    }
+                }
+            })
+            .collect();
+        OnceAbove { st, once, above, bools: None, seen: vec![None; p.blocks.len()] }
+    }
+
+    fn alike(&mut self, q: usize, apart: &dyn Fn(&Atom) -> bool) -> bool {
+        let st = self.st;
+        if self.once[q] {
+            return true;
+        }
+        let differ: Vec<bool> = st.bools.support(st.reach[q]).iter().map(apart).collect();
+        if !differ.contains(&true) {
+            return true;
+        }
+        let Some(d) = self.above[q] else { return false };
+        // The answer depends on `apart` only through the atoms `reach[q]` tests.
+        if let Some((was, answer)) = &self.seen[q]
+            && *was == differ
+        {
+            return *answer;
+        }
+        let bools = self.bools.get_or_insert_with(|| st.bools.clone());
+        let answer = bools.given_and_only(st.reach[q], st.reach[d], &|a| apart(&a));
+        self.seen[q] = Some((differ, answer));
+        answer
+    }
 }
 
 /// Values that can differ between the console waves of one group. The same in all of them:
@@ -193,7 +351,12 @@ fn group_blocks(p: &Program, st: &Structured, cs: &crate::native::ComputeIo) -> 
 /// Everything else a vector instruction gives an SGPR, EXEC, the group info SGPR, per-wave or
 /// atomic SMEM operations, timers and hardware registers can differ. Guess: a scalar load of the
 /// same address reads the same value in every wave of the group (none of them writes it meanwhile).
-fn group_split(p: &Program, st: &Structured, cs: &crate::native::ComputeIo) -> crate::structure::Set<Value> {
+fn group_split(
+    p: &Program,
+    st: &Structured,
+    cs: &crate::native::ComputeIo,
+    once_above: &mut OnceAbove<'_>,
+) -> crate::structure::Set<Value> {
     let (ids, _) = cs.system_sgprs();
     let entry = |r: Reg| matches!(r, Reg::S(s) if s < cs.user_sgprs() || ids.contains(&Some(s)));
     let alike = super::lower::barrier_reads(p, st, cs);
@@ -210,19 +373,28 @@ fn group_split(p: &Program, st: &Structured, cs: &crate::native::ComputeIo) -> c
         // Whether the waves can enter block `j` by different edges: something that decides
         // reaching a predecessor, or its branch, differs between them. A join there may then
         // bring each wave its own value. (Starting from none split, a loop counter compared
-        // with a uniform bound stays alike.)
+        // with a uniform bound stays alike.) Reaching the predecessor is decided alike also when
+        // it is beyond a block every wave runs once only by what is alike ([`OnceAbove`]).
+        let differs = |a: &Atom| !matches!(a, Atom::Uniform(v) if !split.contains(v));
+        // Only joins of different values that are not split yet need it.
+        let joins = |j: usize| {
+            p.blocks[j].phis.iter().any(|phi| {
+                phi.args.iter().any(|a| *a != phi.args[0]) && !phi.args.iter().any(|a| split.contains(a))
+            })
+        };
+        let mut reached = vec![None; p.blocks.len()];
         let apart: Vec<bool> = (0..p.blocks.len())
             .map(|j| {
-                preds[j].iter().any(|&q| {
-                    let when = match st.exits[q] {
-                        LaneExit::Branch { when, .. } => Some(when),
-                        LaneExit::Indirect => return true,
-                        _ => None,
-                    };
-                    std::iter::once(st.reach[q]).chain(when).any(|c| {
-                        st.bools.support(c).iter().any(|a| !matches!(a, Atom::Uniform(v) if !split.contains(v)))
+                joins(j)
+                    && preds[j].iter().any(|&q| {
+                        let when = match st.exits[q] {
+                            LaneExit::Branch { when, .. } => Some(when),
+                            LaneExit::Indirect => return true,
+                            _ => None,
+                        };
+                        when.is_some_and(|c| st.bools.support(c).iter().any(differs))
+                            || !*reached[q].get_or_insert_with(|| once_above.alike(q, &differs))
                     })
-                })
             })
             .collect();
         for (j, block) in p.blocks.iter().enumerate() {
@@ -496,14 +668,15 @@ mod tests {
             let fast = crate::ir::build(&code, true, 16).unwrap();
             let q = branches(&fast);
             let st = structure::lockstep(&q).unwrap();
-            let split = group_split(&q, &st, &cs);
+            let once = crate::emit::lower::once_blocks(&q);
+            let split = group_split(&q, &st, &cs, &mut OnceAbove::new(&q, &st, &once));
             let scc = q.blocks[0]
                 .insts
                 .iter()
                 .find(|i| i.name() == "s_cmp_eq_u32")
                 .and_then(|i| i.write(Reg::Scc))
                 .unwrap();
-            let group_ok = group_blocks(&q, &st, &cs)[1];
+            let group_ok = group_blocks(&q, &st, &cs, &crate::emit::lower::once_blocks(&q))[1];
             let branch = split_branch(&q, &st, &[]);
             (split.contains(&scc), group_ok, branch)
         };
@@ -554,8 +727,9 @@ mod tests {
             .find(|i| i.name() == "s_cmp_eq_u32")
             .and_then(|i| i.write(Reg::Scc))
             .unwrap();
-        assert!(group_split(&q, &st, &cs).contains(&scc));
-        assert!(!group_blocks(&q, &st, &cs)[1]);
+        let once = crate::emit::lower::once_blocks(&q);
+        assert!(group_split(&q, &st, &cs, &mut OnceAbove::new(&q, &st, &once)).contains(&scc));
+        assert!(!group_blocks(&q, &st, &cs, &crate::emit::lower::once_blocks(&q))[1]);
         assert_eq!(split_branch(&q, &st, &[]), Some((0, LANE_SOURCE)));
     }
 }
