@@ -8,9 +8,12 @@ on:
 permissions:
   contents: read
 
+# A new push on a pull request makes the previous run worthless, so it is cancelled. A push on dev
+# or main is a merge already in the branch: the next push must not cancel its verification, or the
+# branch is never checked. Push groups are therefore unique per commit, and those runs queue.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
