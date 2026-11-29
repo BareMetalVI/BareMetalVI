@@ -545,9 +545,9 @@ Tests: `gfx_refusal_tests::a_32_lane_wave_translates_in_lockstep_where_the_fast_
 A scalar written on one arm of a lane-divergent branch is the wave's, not only the lanes' that took the arm: the console runs the arm when any lane is on, so the lanes that skipped it read the arm's value after the join. The fast path is per lane, so those lanes kept the value of the edge they took. The irradiance cache's counter add (`3a3c2b3f2364d207`, #54) shows it: the one lane the program elects (`s_ff1` of EXEC, `v_cmpx`) turns every lane on, sums the lane count over the wave and reads it with `v_readlane_b32 s7`; every lane then stores s7, but on the fast path only the elected lane had 27 and the others 0. So in a wave32 compute program (`lockstep::fits`) the fast path now refuses an SGPR phi at a join that is not uniform (`Lower::uniform_join`) whose edges bring different values ("a scalar register joined where lanes part"), and lockstep, exact for wave32, translates it. Where lockstep refuses such a program, `emit_kept` translates it on the fast path again with the old per-lane reading (`lower::PER_LANE_SCALAR_JOINS`), so nothing translated before is refused now; those programs keep the per-lane reading until lockstep takes them. Wave64 and graphics programs are unchanged. Test (Metal): `split_wave_tests::a_wave32_sum_of_one_lanes_count_over_the_whole_wave_reads_it_at_lane_0` (lane 5 had 27 and lanes 6 to 31 had 0 before).
 Corpus counts (dev against #61 on the three corpora): pending the fast sweep tool (#62).
 
-### Lockstep's paired form for groups of several console waves (#376, `BAREMETAL_PAIRED_WAVES=1`)
+### Lockstep's paired form for groups of several console waves (#376; on by default since #2, `BAREMETAL_PAIRED_WAVES=0` turns it off)
 
-Off by default (`Options::paired_waves`, set by the native host from `BAREMETAL_PAIRED_WAVES=1`; part of the options, so of the shader cache key). With it, a wave64 compute program the fast path refuses, whose group is several console waves and a multiple of 64 threads, is retried in lockstep in the paired form (`emit/lower/paired.rs`; the design is TaynanGT/Vice-Tay 5e588e8's "paired lanes", after ByFxbian's work on fxceless/baremetal-fork, lowered our own way).
+On by default since 29 November (`Options::paired_waves`, set by the native host unless `BAREMETAL_PAIRED_WAVES=0`, `native::shaders::paired_waves`; part of the options, so of the shader cache key; it was opt-in with `=1` before, see "The paired form as the default retry" below). With it, a wave64 compute program the fast path refuses, whose group is several console waves and a multiple of 64 threads, is retried in lockstep in the paired form (`emit/lower/paired.rs`; the design is TaynanGT/Vice-Tay 5e588e8's "paired lanes", after ByFxbian's work on fxceless/baremetal-fork, lowered our own way).
 
 * **One host wave per console wave.** Each host thread holds two console lanes: `n`, the lower, and `n + 32`, the upper, of host lane `n`. The host group is half the console's (`Shader::host_threads`, the `[numthreads]` the host dispatches by); a host wave's first flat id, rounded down to 32, is its console wave's, so the lower lane is `64 w + n` and the upper `64 w + n + 32` (`paired_console_flat`), and thread ids, lane indices and `v_mbcnt` follow from them.
 * **Nothing crosses host waves.** Lockstep's reading keeps every branch uniform over a console wave, which is now one host wave. A lane mask's number is the host ballot of the lower lanes' bits (0-31) and of the upper lanes' (32-63) (`paired_ballot`); `v_readlane_b32` and lockstep's `v_readfirstlane_b32` read host lane `k & 31`'s lower or upper value (`paired_cross`). DPP rows, `v_permlane16`/`x16` and `ds_bpermute_b32` stay within 32 console lanes, so each lane's own lowering of them is the console's. No exchange through `xchg`, no group barrier of lockstep's own: the title's `s_barrier` is the group barrier, which every console wave reaches as on the console (only where every thread arrives once, as `once_blocks` finds, or every live wave alike, as `group_blocks` does; anywhere else lockstep refuses: "an s_barrier the console waves of a lockstep group may reach unevenly").
@@ -556,6 +556,40 @@ Off by default (`Options::paired_waves`, set by the native host from `BAREMETAL_
 * **Not taken:** groups that are not a multiple of 64 threads (a console wave would be half a host wave), and the shapes lockstep refuses anyway.
 
 This replaces the barrier of two host waves waited for by spinning that #438 tried (`BAREMETAL_LOCKSTEP_WAVES`): right in small tests, it hung the GPU once more groups than run at once were dispatched (128 groups of four waves on an M1 Pro) and timed out in a game run. Tests (`baremetal-gpu`, Metal, `split_wave_tests`): lane reads in groups of two and four console waves with a different EXEC in each, a per-wave loop sharing LDS with different trip counts, whole-wave prefix sums behind a branch each wave takes differently and behind a branch on a mask ANDed with EXEC (the shape of `eee76bf6`, #258), the refusal of a title barrier in such a loop, the two whole-wave votes used as branches that #527 found in the screen-lighting computes, each under an EXEC skip (`s_bcnt1_i32_b64 s6, vcc` then `s_cbranch_scc0`; `s_and_b64 vcc, exec, s[4:5]` then `s_cbranch_vccz`; both refused on the fast path with "a cross-lane operation between host waves in divergent code"), and the world-scale run above; `several_waves_branching_differently_are_refused_today` (the switch off) and a ballot shape the fast path takes, unchanged. Measured (28 November, by alexballvideos-netizen on #541, an M3 Max, Series X): over a corpus of 21,579 shaders, the switch off changes nothing against `main`; on, it gains 10 compute programs (`eee76bf6` among them), loses none and changes no other output, and no shader is still refused for "a cross-lane operation between host waves in divergent code". In game (two headless 330 s runs), that refusal went from 12 to 0, `eee76bf6`, `08b62ac5` and `ab95b63f` ran, and neither run had a GPU time-out or page fault. Not yet established: whether the four ray-traced passes then dispatch real work, and the picture. `--example sweep` reads `BAREMETAL_PAIRED_WAVES` as the native host does.
+
+#### The paired form as the default retry (#2, #5, 29 November)
+
+The paired form was opt-in until 29 November. It is now the native host's retry for a wave64
+compute program in a group of several console waves that the fast path and the other forms
+refuse (`native::shaders::options`, `paired_waves`); `BAREMETAL_PAIRED_WAVES=0` turns it off. Only
+`lockstep::fits` reads the option, so a program that translates today is translated the same way.
+What changes is which programs translate, and the reason given for those that still don't: when
+the retry is refused too, the refusal is the retry's, as for one-wave lockstep.
+
+Measured on a 40,617-container world corpus (`dev` f6d9cf21, the same tree with and without the
+retry):
+- 1 in 40 of every container (1,037): 0 changed outputs, 0 regressions.
+- The 1,004 containers `dev` refuses:
+  - 16 translate. 9 were "a register joining a lane mask and data, read as data", 4 "a title
+    barrier not proved exactly once on every group path" (the tiled lighting's `898d9c1a`,
+    `7675b795`, and #52's `4e2edbd6`, `f44473eb`), 2 "a cross-lane operation between host waves
+    in divergent code" (`60d3de29`, the tiled lighting's `6b9a7a8c`) and 1 "an opaque lane mask".
+  - 17 now give the retry's reason, "an s_barrier the console waves of a lockstep group may reach
+    unevenly": 14 of the title-barrier refusals (`607fa9c7` and `95d5d072` among them, a barrier in
+    a loop whose trip count the program reads from memory) and 3 of the cross-lane ones.
+  - 0 regressions, no timeouts.
+- The extra attempt: 0.2 s in all over the 33 programs whose result changed, at most 0.1 s for
+  one (translated one at a time, no cache, both ways).
+- All 16 newly translated programs convert and make their compute pipeline on Metal
+  (`baremetal-metal`, native arm64).
+
+Test on Metal: `split_wave_tests::waves_that_end_before_a_barrier_leave_the_others_at_it_in_the_paired_form_at_world_scale`.
+In groups of four console waves, two end before a title barrier, and the threads of the other two
+meet there, read each other's LDS and a lane of their own. It runs at 1 and 4,096 groups.
+`group_blocks`' guess, that Metal's group barrier does not wait for a simdgroup that ended, is
+tested here at the scale of a world dispatch; the earlier test of it (`a_32_lane_wave_that_ends_early_leaves_the_others_at_their_barrier_in_lockstep`)
+ran one group. The `split_wave_tests` that check a refusal of the paths before the retry now
+ask without it (`fast_path`).
 
 ### If-conversion for groups of several console waves (#376)
 
