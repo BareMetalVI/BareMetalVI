@@ -64,7 +64,7 @@ impl<'a> Scene<'a> {
             streams: &[VertexStream {
                 slot: 0,
                 stride: 32,
-                per_instance: false,
+                per_instance: false, constant: false,
             }],
             color: &[Format::Rgba8Unorm],
             depth: Some(Format::D32Float),
@@ -87,16 +87,7 @@ impl<'a> Scene<'a> {
             .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 1, 1))
             .unwrap();
         m.upload_texture(&white, 0, 0, &[255; 4], 4, 0);
-        let s = m
-            .create_sampler(&SamplerDesc {
-                min: Filter::Nearest,
-                mag: Filter::Nearest,
-                mip: Filter::Nearest,
-                address: [Address::Clamp; 3],
-                border_color: BorderColor::TransparentBlack,
-                max_anisotropy: 1,
-            })
-            .unwrap();
+        let s = m.create_sampler(&SamplerDesc::default()).unwrap();
         let res = m.create_heap(HeapKind::Resource, 8).unwrap();
         let smp = m.create_heap(HeapKind::Sampler, 2).unwrap();
         m.write_texture(&res, 0, &white, 0.0);
@@ -153,6 +144,7 @@ impl<'a> Scene<'a> {
                 clear_stencil: Some(0),
             }),
             draws,
+            barrier_before: true,
         })
     }
 
@@ -271,16 +263,7 @@ fn indexed_draw_with_depth_test_and_depth_sampling() {
     let res = m.create_heap(HeapKind::Resource, 2).unwrap();
     m.write_texture(&res, 0, &s.depth, 0.0);
     m.write_buffer(&res, 1, &out.buf, out.at(0), (cells * 16) as u32);
-    let sm = m
-        .create_sampler(&SamplerDesc {
-            min: Filter::Nearest,
-            mag: Filter::Nearest,
-            mip: Filter::Nearest,
-            address: [Address::Clamp; 3],
-            border_color: BorderColor::TransparentBlack,
-            max_anisotropy: 1,
-        })
-        .unwrap();
+    let sm = m.create_sampler(&SamplerDesc::default()).unwrap();
     m.write_sampler(&s.smp, 1, &sm, 0.0);
     let sample = [Dispatch {
         pipeline: &p,
@@ -298,6 +281,7 @@ fn indexed_draw_with_depth_test_and_depth_sampling() {
         threads_per_group: [4, 4, 1],
         indirect: None,
         count: None,
+        barrier_before: false,
     }];
     s.submit(&[
         s.pass(vec![quad, tri], [0.0, 0.0, 0.0, 1.0]),
@@ -434,7 +418,9 @@ fn a_count_buffer_limits_the_indirect_draws_that_run() {
         (quad.indirect, quad.count) = (record(6144), counted(0));
         let mut tri = s.draw(0.75, none, 512, false);
         (tri.indirect, tri.count) = (record(6164), counted(1));
+        let gated = m.gate_dispatches();
         s.submit(&[s.pass(vec![quad, tri], [0.0, 0.0, 0.0, 1.0])]);
+        assert_eq!(m.gate_dispatches() - gated, 1, "one dispatch gates both records of the pass");
         let p = s.pixels();
         let green = if count > 0 {
             [0, 255, 0, 255]
@@ -676,6 +662,7 @@ fn a_target_drawn_in_one_pass_is_sampled_by_the_next() {
                 clear_stencil: Some(0),
             }),
             draws: vec![present],
+            barrier_before: true,
         });
         s.submit(&[s.pass(vec![s.draw(0.5, call, 0, false)], [1.0, 0.0, 0.0, 1.0]), second]);
         assert!(s.pixels().iter().all(|p| *p == [0, 255, 0, 255]), "pass 1 drew green");
@@ -751,7 +738,7 @@ fn heap_sampled(m: &Metal, ps: &str, index: usize, sampler: [u32; 10]) -> [u8; 4
             streams: &[VertexStream {
                 slot: 0,
                 stride: 32,
-                per_instance: false,
+                per_instance: false, constant: false,
             }],
             color: &[Format::Rgba8Unorm],
             depth: Some(Format::D32Float),
@@ -795,6 +782,7 @@ fn heap_sampled(m: &Metal, ps: &str, index: usize, sampler: [u32; 10]) -> [u8; 4
             clear_stencil: Some(0),
         }),
         draws: vec![present],
+        barrier_before: true,
     });
     s.submit(&[
         s.pass(vec![s.draw(0.5, call, 0, false)], [1.0, 0.0, 0.0, 1.0]),
@@ -941,5 +929,36 @@ fn zero_count_draws_do_not_fail_validation() {
             max_depth: 1.0,
         });
         s.submit(&[s.pass(vec![d1, d2, d3, d4, d5], [0.0; 4])]);
+    }
+}
+
+/// A cleared depth and stencil target gives no bytes to `read_texture` (the pass trace read every
+/// such target as zero this way); `debug_read_depth` reads its depth plane.
+#[test]
+fn a_depth_target_is_read_through_a_blit() {
+    let Some(m) = backend() else { return };
+    for format in [Format::D32FloatS8, Format::D32Float] {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, W, W);
+        d.render_target = true;
+        let color = m.create_texture(&d).unwrap();
+        d.format = format;
+        let depth = m.create_texture(&d).unwrap();
+        let q = m.create_queue().unwrap();
+        let f = m.create_fence(0).unwrap();
+        let pass = Pass::Render(RenderPass {
+            color: vec![ColorTarget { texture: &color, clear: Some([0.0; 4]) }],
+            depth: Some(DepthTarget { texture: &depth, clear: Some(0.25), clear_stencil: Some(0) }),
+            draws: vec![],
+            barrier_before: true,
+        });
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[pass], signals: &[(&f, 1)] }).unwrap();
+        assert!(m.wait(&f, 1, 10_000), "GPU did not finish");
+        let mut out = vec![0u8; W * W * 4];
+        m.read_texture(&depth, 0, 0, &mut out, W * 4, 0);
+        // Metal gives a combined depth and stencil texture no bytes this way (a plain depth one it does).
+        assert_eq!(out.iter().any(|&b| b != 0), format == Format::D32Float, "{format:?}");
+        out.fill(0);
+        assert_eq!(m.debug_read_depth(&depth, &mut out), Some(4), "{format:?}");
+        assert!(out.chunks_exact(4).all(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0.25), "{format:?}");
     }
 }

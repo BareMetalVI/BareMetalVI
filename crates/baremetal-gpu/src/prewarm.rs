@@ -204,11 +204,17 @@ pub(crate) fn kept_dir() -> Option<PathBuf> {
     Some(crate::shader_cache::first_binds_file()?.parent()?.join("containers"))
 }
 
-/// Keeps `container` in `dir` under `hash` (its short hash), once, through a temporary name.
+/// Keeps `container` in `dir` under `hash` (its short hash), once, through a temporary name. A
+/// container kept before gets the time of this use instead: the prewarm before the title
+/// (`baremetal`'s `warm::before_title`) takes the containers the last runs used, by that time.
 /// Failures are not fatal: a warm-up translates what was kept, the run the rest.
 pub(crate) fn keep(dir: &Path, hash: &str, container: &[u8]) {
     let path = dir.join(hash);
-    if container.is_empty() || path.exists() {
+    if container.is_empty() {
+        return;
+    }
+    if path.exists() {
+        let _ = std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
         return;
     }
     let tmp = dir.join(format!("{hash}.{}.tmp", std::process::id()));
@@ -239,6 +245,39 @@ pub(crate) fn read_kept(file: &Path) -> Option<Vec<u8>> {
     (file.file_name()?.to_str()? == &blake3::hash(&bytes).to_hex()[..16]).then_some(bytes)
 }
 
+/// Where the mesh+pixel pairs a run linked are noted ([`keep_pair`]), beside [`kept_dir`].
+pub(crate) fn pairs_dir() -> Option<PathBuf> {
+    Some(crate::shader_cache::first_binds_file()?.parent()?.join("linked-pairs"))
+}
+
+/// Notes that a run linked the mesh container `mesh` to the pixel container `pixel` (short hashes,
+/// as [`keep`] names them; `None` for no pixel program): an empty file named `<mesh>-<pixel>`,
+/// or `<mesh>-none`, dated by this use. Failures are not fatal.
+pub(crate) fn keep_pair(dir: &Path, mesh: &str, pixel: Option<&str>) {
+    let path = dir.join(format!("{mesh}-{}", pixel.unwrap_or("none")));
+    let file = std::fs::create_dir_all(dir).and_then(|()| std::fs::File::options().create(true).append(true).open(&path));
+    if let Ok(f) = file {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// The pairs noted in `dir` ([`keep_pair`]), as the short hashes of the mesh and pixel containers.
+pub(crate) fn pairs(dir: &Path) -> Vec<(String, Option<String>)> {
+    let short = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut pairs: Vec<(String, Option<String>)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let (mesh, pixel) = name.split_once('-')?;
+            let pixel = (pixel != "none").then(|| pixel.to_string());
+            (short(mesh) && pixel.as_deref().is_none_or(short)).then(|| (mesh.to_string(), pixel))
+        })
+        .collect();
+    pairs.sort();
+    pairs
+}
+
 /// Runs the calling thread at the lowest priority of the default QoS class: below the title's
 /// threads, so its frame work goes first when cores are short. Not the utility class, which
 /// keeps a thread on the efficiency cores: there a pool of 16 translated each shader about twice
@@ -258,6 +297,23 @@ pub(crate) fn lower_priority() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_pairs_are_noted_once_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let pairs = dir.path().join("linked-pairs");
+        keep_pair(&pairs, "00000000000000aa", Some("00000000000000bb"));
+        keep_pair(&pairs, "00000000000000aa", Some("00000000000000bb"));
+        keep_pair(&pairs, "00000000000000cc", None);
+        std::fs::write(pairs.join("00000000000000dd-short"), b"").unwrap();
+        assert_eq!(
+            super::pairs(&pairs),
+            [
+                ("00000000000000aa".to_string(), Some("00000000000000bb".to_string())),
+                ("00000000000000cc".to_string(), None),
+            ]
+        );
+    }
 
     #[test]
     fn shaders_bound_before_come_first() {
@@ -355,9 +411,13 @@ mod tests {
         let (a, b) = (b"one container".as_slice(), b"another".as_slice());
         keep(&store, &short(a), a);
         keep(&store, &short(b), b);
-        // Kept once: a second run leaves the file alone.
+        // Kept once: a second run leaves the file's bytes alone, and dates it to its use.
         std::fs::write(store.join(short(b)), b"cut").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+        std::fs::File::options().write(true).open(store.join(short(b))).unwrap().set_modified(old).unwrap();
         keep(&store, &short(b), b);
+        let used = std::fs::metadata(store.join(short(b))).unwrap().modified().unwrap();
+        assert!(used > old + Duration::from_secs(24 * 3600), "a second use dates the kept file");
         // Nothing to keep, and a file that is no container's.
         keep(&store, &short(b""), b"");
         std::fs::write(store.join("notes.txt"), b"x").unwrap();

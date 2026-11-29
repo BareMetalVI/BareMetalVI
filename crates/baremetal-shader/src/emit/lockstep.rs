@@ -74,9 +74,10 @@ pub(super) fn retry(
         // barrier is safe only where every thread arrives once.
         st.paired = native.wave64;
         let once = super::lower::once_blocks(&q);
+        let alike = group_blocks(&q, &st, cs);
         if let Some(offset) = (0..q.blocks.len()).find_map(|b| {
             let at = q.blocks[b].insts.iter().find(|i| i.name() == "s_barrier")?;
-            (!once[b]).then_some(at.machine.offset)
+            (!once[b] && !alike[b]).then_some(at.machine.offset)
         }) {
             return Err(ShaderError::Unsupported { offset, what: UNEVEN_BARRIER });
         }
@@ -90,6 +91,170 @@ pub(super) fn retry(
         return Err(ShaderError::Unsupported { offset, what });
     }
     emit_fast(c, native, &q, &st, io, res, options, None, super::MeshFit::default())
+}
+
+/// Whether `inst` is a uniform scalar memory load (`s_load_*` or `s_buffer_load_*`): per-wave
+/// queries (`s_get_waveid_in_workgroup`), timers (`s_memtime`, `s_memrealtime`), scratch loads and
+/// scalar atomics return each wave's own value and are excluded.
+fn uniform_smem(inst: &Inst) -> bool {
+    matches!(inst.fields, Fields::Smem { .. })
+        && (inst.name().starts_with("s_load_") || inst.name().starts_with("s_buffer_load_"))
+}
+
+/// Blocks outside any cycle that every console wave of the group still running reaches alike:
+/// each SCC their reach condition tests is the same in every wave ([`group_split`] has none of
+/// them), or every branch on it is an early exit, one way running to the end with no barrier,
+/// LDS write or memory write. A title barrier there is reached once by all live waves or skipped
+/// by all (the tiled lighting's barriers behind a constant buffer's flag, a group OR read back
+/// from LDS, and an exit of waves with no lane on screen; issue #1). Because the exiting side
+/// writes neither LDS nor memory, nothing it does races with waves released from the barrier.
+/// Guess: Metal's group barrier does not wait for a simdgroup that ended without reaching it, as
+/// the console's barrier does not wait for an ended wave (`barrier_blocks`).
+fn group_blocks(p: &Program, st: &Structured, cs: &crate::native::ComputeIo) -> Vec<bool> {
+    let split = group_split(p, st, cs);
+    let n = p.blocks.len();
+    let side_effect = |i: &Inst| {
+        let name = i.name();
+        name == "s_barrier"
+            || name.starts_with("s_sendmsg")
+            || match i.fields {
+                Fields::Ds { gds, .. } => {
+                    gds || !["ds_read", "ds_swizzle", "ds_permute", "ds_bpermute"]
+                        .iter()
+                        .any(|k| name.starts_with(k))
+                }
+                Fields::Buffer { lds, .. } | Fields::Flat { lds, .. } => {
+                    lds || name.contains("store") || name.contains("atomic")
+                }
+                Fields::Image { .. } => name.contains("store") || name.contains("atomic"),
+                Fields::Smem { .. } => {
+                    name.contains("store")
+                        || name.contains("atomic")
+                        || name.starts_with("s_dcache_wb")
+                        || name.starts_with("s_dcache_discard")
+                }
+                Fields::Exp { .. } => true,
+                _ => false,
+            }
+    };
+    // Blocks every path from which ends with no barrier, LDS write or memory write.
+    let mut free = vec![false; n];
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            let ok = !p.blocks[b].insts.iter().any(side_effect)
+                && match st.exits[b] {
+                    LaneExit::End => true,
+                    LaneExit::Indirect => false,
+                    _ => p.blocks[b].exit.successors().iter().all(|&s| free[s]),
+                };
+            if ok && !free[b] {
+                free[b] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let exit_only = |v: Value| {
+        (0..n).all(|q| match st.exits[q] {
+            LaneExit::Branch { when, taken, not_taken } if st.bools.support(when).contains(&Atom::Uniform(v)) => {
+                free[taken] || free[not_taken]
+            }
+            _ => true,
+        })
+    };
+    (0..n)
+        .map(|b| {
+            let apart = |a: &Atom| !matches!(*a, Atom::Uniform(v) if !split.contains(&v) || exit_only(v));
+            if st.bools.support(st.reach[b]).iter().any(apart) {
+                return false;
+            }
+            let mut seen = vec![false; n];
+            let mut stack = p.blocks[b].exit.successors();
+            while let Some(x) = stack.pop() {
+                if x == b {
+                    return false;
+                }
+                if !std::mem::replace(&mut seen[x], true) {
+                    stack.extend(p.blocks[x].exit.successors());
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+/// Values that can differ between the console waves of one group. The same in all of them:
+/// the user SGPRs and group ids on entry, constants, scalar ALU and scalar loads (`s_load_*`,
+/// `s_buffer_load_*`) on such values, `v_readfirstlane_b32` of an LDS word every thread reads
+/// alike after a barrier (`barrier_reads`), and a join of such values reached by such branches.
+/// Everything else a vector instruction gives an SGPR, EXEC, the group info SGPR, per-wave or
+/// atomic SMEM operations, timers and hardware registers can differ. Guess: a scalar load of the
+/// same address reads the same value in every wave of the group (none of them writes it meanwhile).
+fn group_split(p: &Program, st: &Structured, cs: &crate::native::ComputeIo) -> crate::structure::Set<Value> {
+    let (ids, _) = cs.system_sgprs();
+    let entry = |r: Reg| matches!(r, Reg::S(s) if s < cs.user_sgprs() || ids.contains(&Some(s)));
+    let alike = super::lower::barrier_reads(p, st, cs);
+    let mut split: crate::structure::Set<Value> =
+        p.inputs.iter().filter(|&&(r, _)| !entry(r)).map(|&(_, v)| v).collect();
+    let mut preds = vec![Vec::new(); p.blocks.len()];
+    for (b, block) in p.blocks.iter().enumerate() {
+        for s in block.exit.successors() {
+            preds[s].push(b);
+        }
+    }
+    loop {
+        let before = split.len();
+        // Whether the waves can enter block `j` by different edges: something that decides
+        // reaching a predecessor, or its branch, differs between them. A join there may then
+        // bring each wave its own value. (Starting from none split, a loop counter compared
+        // with a uniform bound stays alike.)
+        let apart: Vec<bool> = (0..p.blocks.len())
+            .map(|j| {
+                preds[j].iter().any(|&q| {
+                    let when = match st.exits[q] {
+                        LaneExit::Branch { when, .. } => Some(when),
+                        LaneExit::Indirect => return true,
+                        _ => None,
+                    };
+                    std::iter::once(st.reach[q]).chain(when).any(|c| {
+                        st.bools.support(c).iter().any(|a| !matches!(a, Atom::Uniform(v) if !split.contains(v)))
+                    })
+                })
+            })
+            .collect();
+        for (j, block) in p.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                let differ = phi.args.iter().any(|a| *a != phi.args[0]);
+                if phi.args.iter().any(|a| split.contains(a)) || differ && apart[j] {
+                    split.insert(phi.value);
+                }
+            }
+            for inst in &block.insts {
+                let scalar = matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. })
+                    || uniform_smem(inst);
+                let first_lane_alike = inst.name() == "v_readfirstlane_b32"
+                    && inst.reads.iter().any(|r| matches!(r.0, Reg::V(_)) && alike.contains(&r.1));
+                // (The first lane of EXEC reads one word that every lane holds alike.)
+                let reads_own = inst.reads.iter().any(|r| match r.0 {
+                    Reg::V(_) => false,
+                    Reg::S(s) if s == EXEC || s == EXEC + 1 => !first_lane_alike,
+                    _ => split.contains(&r.1),
+                });
+                let own = !(scalar || first_lane_alike)
+                    || ["s_memtime", "s_memrealtime", "s_getreg"].iter().any(|k| inst.name().starts_with(k))
+                    || reads_own;
+                if own {
+                    split.extend(inst.writes.iter().filter(|w| !matches!(w.0, Reg::V(_))).map(|w| w.1));
+                }
+            }
+        }
+        if split.len() == before {
+            return split;
+        }
+    }
 }
 
 /// The offset of a branch whose condition is not a uniform (SCC) value alone.
@@ -114,8 +279,8 @@ pub(crate) const VECTOR_INPUT: &str = "a branch in lockstep on a vector input";
 /// split them at the next barrier, with where that comes from: a value is the same in every thread
 /// when it comes from scalar inputs, a lane mask (its number is the ballot), `v_readlane_b32` of a
 /// lane that is (the exchange), `v_readfirstlane_b32` outside a waterfall loop (the wide EXEC's
-/// first lane), or scalar work on such values. `waterfall` are the first-lane reads a waterfall
-/// loop keeps per lane.
+/// first lane), or scalar ALU and uniform scalar loads (`s_load_*`, `s_buffer_load_*`) on such
+/// values. `waterfall` are the first-lane reads a waterfall loop keeps per lane.
 pub(crate) fn split_branch(
     p: &Program,
     st: &Structured,
@@ -147,7 +312,9 @@ pub(crate) fn split_branch(
                         .filter(|r| !matches!(r.0, Reg::V(_)))
                         .find_map(|r| bad.get(&r.1).copied())
                 };
-                let scalar = matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. });
+                let scalar = (matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. })
+                    || uniform_smem(inst))
+                    && !inst.name().starts_with("s_getreg");
                 for &(reg, w) in &inst.writes {
                     if matches!(reg, Reg::V(_)) || bad.contains_key(&w) || mask(&w) {
                         continue;
@@ -307,5 +474,88 @@ mod tests {
         let (offset, what) = check(&w).expect("refused");
         assert_eq!(what, WATERFALL_SOURCE);
         assert_eq!(offset, 0x3c, "the first-lane read of s12");
+    }
+
+    #[test]
+    fn smem_non_loads_are_split_across_group_and_refused_in_lockstep_branches() {
+        let cs = crate::native::ComputeIo {
+            rsrc2: 1 << 15 | 8 << 1, // 8 user SGPRs (s0..s7)
+            threads: [128, 1, 1],
+        };
+        let run = |smem: &[u32]| {
+            let mut w = smem.to_vec();
+            w.extend([
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0xBF06_800C, // s_cmp_eq_u32 s12, 0
+                0xBF85_0001, // s_cbranch_scc1 +1
+                0xBF8A_0000, // s_barrier
+                0xBF8A_0000, // s_barrier
+                0xBF81_0000, // s_endpgm
+            ]);
+            let code: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let fast = crate::ir::build(&code, true, 16).unwrap();
+            let q = branches(&fast);
+            let st = structure::lockstep(&q).unwrap();
+            let split = group_split(&q, &st, &cs);
+            let scc = q.blocks[0]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_cmp_eq_u32")
+                .and_then(|i| i.write(Reg::Scc))
+                .unwrap();
+            let group_ok = group_blocks(&q, &st, &cs)[1];
+            let branch = split_branch(&q, &st, &[]);
+            (split.contains(&scc), group_ok, branch)
+        };
+
+        // Uniform SMEM loads (`s_load_dword`, `s_buffer_load_dword`) keep SCC group-uniform and
+        // pass `split_branch`.
+        assert_eq!(run(&[0xF400_0300, 0xFA00_0000]), (false, true, None));
+        assert_eq!(run(&[0xF420_0300, 0xFA00_0000]), (false, true, None));
+
+        // Per-wave, scratch, timer and atomic SMEM (`s_get_waveid_in_workgroup`,
+        // `s_scratch_load_dword`, `s_memtime`, `s_buffer_atomic_add ... glc`) differ across waves
+        // and host halves: marked split in `group_split` and refused in `split_branch`.
+        for words in [
+            [0xF4A8_0300u32, 0xFA00_0000], // s_get_waveid_in_workgroup s12
+            [0xF414_0300, 0xFA00_0000],    // s_scratch_load_dword s12, s[0:1], 0
+            [0xF490_0300, 0xFA00_0000],    // s_memtime s[12:13]
+        ] {
+            assert_eq!(run(&words), (true, false, Some((0, LANE_SOURCE))));
+        }
+
+        // `s_buffer_atomic_add` is not yet built by `ir::build`; verify `group_split` and
+        // `split_branch` directly once an IR node carries its decoded `Fields::Smem`.
+        let w = [
+            0xF420_0300u32,
+            0xFA00_0000, // s_buffer_load_dword s12, s[0:3], 0 (placeholder for IR SSA)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBF06_800C, // s_cmp_eq_u32 s12, 0
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0xBF8A_0000, // s_barrier
+            0xBF8A_0000, // s_barrier
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let fast = crate::ir::build(&code, true, 16).unwrap();
+        let mut q = branches(&fast);
+        let st = structure::lockstep(&q).unwrap();
+        let atomic_bytes: Vec<u8> = [0xF509_0300u32, 0xFA00_0000, 0xBF81_0000]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let machine = gfx10::decode(&atomic_bytes).unwrap().swap_remove(0);
+        assert_eq!(machine.name(), Some("s_buffer_atomic_add"));
+        q.blocks[0].insts[0].fields = machine.fields(true);
+        q.blocks[0].insts[0].machine = machine;
+        let scc = q.blocks[0]
+            .insts
+            .iter()
+            .find(|i| i.name() == "s_cmp_eq_u32")
+            .and_then(|i| i.write(Reg::Scc))
+            .unwrap();
+        assert!(group_split(&q, &st, &cs).contains(&scc));
+        assert!(!group_blocks(&q, &st, &cs)[1]);
+        assert_eq!(split_branch(&q, &st, &[]), Some((0, LANE_SOURCE)));
     }
 }

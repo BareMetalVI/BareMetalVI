@@ -15,7 +15,7 @@
 
 use super::list::{Binding, ComputePso};
 use super::state::{self, Graphics};
-use super::title::{MeshRefusal, Pipe, Title};
+use super::title::{why, MeshRefusal, Pipe, Title};
 use std::collections::HashMap;
 use std::rc::Rc;
 use baremetal_backend::resources::*;
@@ -47,11 +47,45 @@ pub fn options() -> Options {
         no_if_convert: std::env::var_os("BAREMETAL_NO_IF_CONVERT").is_some_and(|v| v == "1"),
         no_sync_loops: std::env::var_os("BAREMETAL_NO_SYNC_LOOPS").is_some_and(|v| v == "1"),
         no_comm_waves: std::env::var_os("BAREMETAL_NO_COMM_WAVES").is_some_and(|v| v == "1"),
-        // BAREMETAL_PAIRED_WAVES=1: lockstep in the paired form for compute groups of several
-        // console waves (#376; off by default). Part of the options, so of the shader cache key.
-        paired_waves: std::env::var("BAREMETAL_PAIRED_WAVES").is_ok_and(|v| v.trim() == "1"),
+        // Lockstep in the paired form as the retry for compute groups of several console waves
+        // that the other forms refuse (#376, #2); BAREMETAL_PAIRED_WAVES=0 turns it off. Part of
+        // the options, so of the shader cache key.
+        paired_waves: paired_waves(std::env::var("BAREMETAL_PAIRED_WAVES").ok().as_deref()),
+        atomic_locks: atomic_locks(),
         ..Options::default()
     }
+}
+
+/// Whether the paired retry is on for `BAREMETAL_PAIRED_WAVES` set to `value`: unless it is `0`.
+pub fn paired_waves(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// Whether 64-bit image atomics run under lock words (`emit`, "Atomic locks"): on a GPU without
+/// them (Apple7, #117). `BAREMETAL_ATOMIC_LOCKS=0` or `1` overrides. Part of the options, so of
+/// the shader cache key.
+fn atomic_locks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| locks_wanted(std::env::var("BAREMETAL_ATOMIC_LOCKS").ok().as_deref(), gpu_image_atomics_64()))
+}
+
+/// [`atomic_locks`] for a switch value and whether the GPU has the atomics.
+pub(super) fn locks_wanted(switch: Option<&str>, gpu_has_them: bool) -> bool {
+    match switch.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !gpu_has_them,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn gpu_image_atomics_64() -> bool {
+    baremetal_metal::metal::image_atomics_64()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn gpu_image_atomics_64() -> bool {
+    true
 }
 
 /// A console shader container as DXIL for the native host.
@@ -83,6 +117,36 @@ pub fn keep(container: &[u8]) {
 #[cfg(target_os = "macos")]
 pub fn kept() -> Vec<std::path::PathBuf> {
     crate::prewarm::kept_dir().map(|dir| crate::prewarm::kept(&dir)).unwrap_or_default()
+}
+
+/// Notes that a run linked `mesh` to `pixel` (`crate::prewarm::keep_pair`), for later warm-ups.
+#[cfg(target_os = "macos")]
+pub(crate) fn keep_pair(mesh: &[u8], pixel: Option<&[u8]>) {
+    if let Some(dir) = crate::prewarm::pairs_dir() {
+        let short = |c: &[u8]| blake3::hash(c).to_hex()[..16].to_string();
+        crate::prewarm::keep_pair(&dir, &short(mesh), pixel.map(short).as_deref());
+    }
+}
+
+/// The mesh+pixel pairs earlier runs linked ([`keep_pair`]): the files of their kept containers
+/// ([`kept`]), the pixel one `None` for a mesh program drawn without one.
+#[cfg(target_os = "macos")]
+pub fn linked_pairs() -> Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    let (Some(pairs), Some(kept)) = (crate::prewarm::pairs_dir(), crate::prewarm::kept_dir()) else {
+        return Vec::new();
+    };
+    crate::prewarm::pairs(&pairs)
+        .into_iter()
+        .map(|(mesh, pixel)| (kept.join(mesh), pixel.map(|p| kept.join(p))))
+        .collect()
+}
+
+/// Links the containers `mesh` and `pixel` into the linked shader cache, as a run's draw would
+/// (`Shader::native_linked`). Returns whether the cache held them already, and whether the link
+/// was made (a refusal is cached too, and is `false`).
+#[cfg(target_os = "macos")]
+pub fn link(mesh: &[u8], pixel: Option<&[u8]>) -> (bool, bool) {
+    crate::pipeline::link_into_cache(mesh, pixel)
 }
 
 /// The container in one of [`kept`]'s files; `None` if it is damaged.
@@ -182,7 +246,9 @@ pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
     if shader.memory && !memory {
         return Some("reads title memory through the page table in a graphics pipeline");
     }
-    if shader.view_marks {
+    // The host translates without write marks, so a shader's `view_marks` is its atomics' lock
+    // words, which it binds (`Binding::atomic_locks`) when the locks are on.
+    if shader.view_marks && !options().atomic_locks {
         return Some("needs write marks");
     }
     None
@@ -305,7 +371,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // (`heap_tests::a_compute_shader_loads_a_texture_by_heap_index`).
         if let Some(why) = unsupported(shader, true) {
             self.shaders.refuse(name, why.into());
-            return Pipe::Refused;
+            return Pipe::Refused(why::UNSUPPORTED);
         }
         let key = *blake3::hash(&shader.dxil).as_bytes();
         if let Some(p) = self.libraries.compute.get(&key) {
@@ -323,7 +389,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     fn make_compute(&mut self, shader: &HostShader, name: &str) -> Pipe<B> {
         let Some(threads) = threads_of(&shader.dxil) else {
             self.shaders.refuse(name, "no thread group size".into());
-            return Pipe::Refused;
+            return Pipe::Refused(why::NO_THREADS);
         };
         // Translator output carries no root signature: the argument buffer is laid out by the
         // binding the host fills it by.
@@ -344,9 +410,47 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 #[cfg(target_os = "macos")]
                 self.compile_failed(name, &e);
                 self.shaders.refuse(name, format!("conversion: {e}"));
-                Pipe::Refused
+                Pipe::Refused(why::CONVERSION)
             }
         }
+    }
+
+    /// One round of making the compute pipelines of `shaders` (name, translation) before the title
+    /// runs (`glue::prepare_compute`), into the library [`Self::compute_pipe`] looks in. The first
+    /// round starts every compile on the `pipeline-compile` threads; later rounds pick up those
+    /// done. Returns the ones still compiling, and how many were made and how many failed. Quiet:
+    /// what the title never uses is not counted or logged as its own work, and a shader the host
+    /// refuses is left for the title's use to refuse (and count) as before.
+    pub fn prepare_compute_round<'a>(&mut self, shaders: Vec<&'a (String, HostShader)>) -> (Vec<&'a (String, HostShader)>, usize, usize) {
+        let (mut made, mut failed) = (0, 0);
+        let left = shaders
+            .into_iter()
+            .filter(|(name, shader)| {
+                let key = *blake3::hash(&shader.dxil).as_bytes();
+                let Some(threads) = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none() && !self.libraries.compute.contains_key(&key)) else {
+                    return false;
+                };
+                let binding = Binding { name: name.as_str().into(), ..Binding::of(shader) };
+                match self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), std::time::Duration::ZERO) {
+                    Ok(None) => true,
+                    Ok(Some(pso)) => {
+                        made += 1;
+                        self.host.backend.name_pipeline(&pso, name);
+                        self.libraries.compute.insert(key, Pipe::Compute(Rc::new(ComputePso { pso, threads, binding: Some(binding) })));
+                        false
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        // Read at each failure: they are few (`failed=` of the warm-up line).
+                        if std::env::var_os("BAREMETAL_TRACE_WARM_FAILS").is_some_and(|v| v == "1") {
+                            tracing::warn!("warm: compute pipeline {name} failed before the title: {e}");
+                        }
+                        false
+                    }
+                }
+            })
+            .collect();
+        (left, made, failed)
     }
 
     /// The render pipeline of a translated vertex/mesh producer, pixel shader and graphics state.
@@ -379,7 +483,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         if let Some(why) = refusal(vs, ps, graphics.is_guessed() || vs.stage == baremetal_shader::HwStage::Ms || gfx_page_table()) {
             self.shaders.refuse(name, why.into());
-            return if vs.stage == baremetal_shader::HwStage::Ms { Pipe::MeshRefused(MeshRefusal::NoPipeline) } else { Pipe::Refused };
+            return if vs.stage == baremetal_shader::HwStage::Ms { Pipe::MeshRefused(MeshRefusal::NoPipeline) } else { Pipe::Refused(why::UNSUPPORTED) };
         }
         let mut h = blake3::Hasher::new();
         h.update(&vs.dxil);
@@ -397,6 +501,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let put_off = self.shaders.put_off;
         let made = self.make_render(vs, more, ps, graphics, name);
+        #[cfg(target_os = "macos")]
+        if baremetal_metal::metal::render_compile_wait_pending() {
+            return made;
+        }
         if self.shaders.put_off == put_off {
             self.libraries.render.insert(key, made.clone());
         }
@@ -409,7 +517,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.shaders.put_off.is_power_of_two() {
             tracing::info!(put_off = self.shaders.put_off, "pipelines put off for their compiles so far");
         }
-        Pipe::Refused
+        Pipe::Refused(why::PUT_OFF_COMPILE)
     }
 
     fn make_render(
@@ -421,7 +529,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         name: &str,
     ) -> Pipe<B> {
         let mesh = vs.stage == baremetal_shader::HwStage::Ms;
-        let failed = || if mesh { Pipe::MeshRefused(MeshRefusal::ConversionFailed) } else { Pipe::Refused };
+        let failed = |w| if mesh { Pipe::MeshRefused(MeshRefusal::ConversionFailed) } else { Pipe::Refused(w) };
         for pass in std::iter::once(&vs).chain(more).filter(|_| mesh) {
             match baremetal_shader::emit::metal_mesh_bytes(&pass.dxil) {
                 Some(bytes) if bytes > baremetal_shader::emit::METAL_MESH_OUTPUT_BYTES => {
@@ -432,7 +540,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
                 None => {
                     self.shaders.refuse(name, "mesh output footprint is unknown".into());
-                    return failed();
+                    return failed(why::STATE);
                 }
                 _ => {}
             }
@@ -441,22 +549,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let (attributes, streams) = if mesh { (Vec::new(), Vec::new()) } else {
             let Some(reads) = state::vertex_inputs(&vs.dxil) else {
                 self.shaders.refuse(name, "no input signature".into());
-                return failed();
+                return failed(why::STATE);
             };
             rect_strip = !g.is_guessed() && state::rect_strip(&reads);
             if rect_strip && !rect_stage_in() {
                 self.shaders.refuse(name, "translation: rectangle output expansion of stage-in vertex attributes is not supported (BAREMETAL_RECT_STAGE_IN=0)".into());
-                return failed();
+                return failed(why::STATE);
             }
             // A rectangle is an instance of the strip, so nothing else can step by instance.
             if rect_strip && g.inputs().iter().any(|e| e.per_instance) {
                 self.shaders.refuse(name, "a rectangle list with per-instance vertex attributes".into());
-                return failed();
+                return failed(why::STATE);
             }
             let Some((mut attributes, streams)) = g.vertex_layout(&reads) else {
                 self.shaders
                     .refuse(name, "the vertex shader reads an input the layout lacks".into());
-                return failed();
+                return failed(why::STATE);
             };
             // A system value ahead of the attributes takes an attribute number: described as the
             // attribute after it, which the converter's function ignores.
@@ -473,17 +581,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             (Err(dxgi), _) => {
                 self.shaders
                     .refuse(name, format!("unknown target format {}", dxgi));
-                return failed();
+                return failed(why::STATE);
             }
             (_, Err(dxgi)) => {
                 self.shaders
                     .refuse(name, format!("unknown depth format {}", dxgi));
-                return failed();
+                return failed(why::STATE);
             }
         };
         if g.samples > 1 {
             self.shaders.refuse(name, "multisampled targets".into());
-            return failed();
+            return failed(why::STATE);
         }
         let color_state = g.color_state();
         // A pixel shader with one output more than there are targets feeds target 0's second
@@ -506,7 +614,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let vs_layout = vs_binding.layout();
         let ps_layout = ps_full.as_ref().and_then(Binding::layout);
         let ps_binding = ps_full
-            .filter(|b| b.memory || b.view_addresses || b.dwords > 0 || !b.views.is_empty());
+            .filter(|b| b.memory || b.view_addresses || b.atomic_locks || b.dwords > 0 || !b.views.is_empty());
         let more_dxil: Vec<Vec<u8>> = more.iter().map(|pass| pass.dxil.clone()).collect();
         let desc = RenderPipelineDesc {
             vs: if mesh { &[] } else { &vs.dxil },
@@ -526,6 +634,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             raster: g.raster(),
         };
         match self.host.backend.create_render_pipeline_within(&desc, self.compile_wait) {
+            #[cfg(target_os = "macos")]
+            Ok(None) if baremetal_metal::metal::render_compile_wait_pending() => Pipe::Refused(why::PUT_OFF_COMPILE),
             Ok(None) => self.put_off(),
             Ok(Some(p)) => {
                 self.shaders.pipelines += 1;
@@ -541,7 +651,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 #[cfg(target_os = "macos")]
                 self.compile_failed(name, &e);
                 self.shaders.refuse(name, format!("conversion: {e}"));
-                failed()
+                failed(why::CONVERSION)
             }
         }
     }
@@ -591,6 +701,17 @@ mod builder_tests {
             assert!(!builder_requested(Some(OsStr::new(value))), "{value:?}");
         }
         assert!(builder_requested(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn the_paired_retry_is_on_unless_switched_off_with_0() {
+        assert!(paired_waves(None));
+        for value in ["1", "", "true", "01", " 1"] {
+            assert!(paired_waves(Some(value)), "{value:?}");
+        }
+        for value in ["0", " 0", "0 "] {
+            assert!(!paired_waves(Some(value)), "{value:?}");
+        }
     }
 
     // Run this in separate processes with the variable absent and set to 1. No process-wide

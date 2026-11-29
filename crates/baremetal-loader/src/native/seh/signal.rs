@@ -137,31 +137,7 @@ fn choose_dispatch_stack(
     place_below(rsp, here)
 }
 
-/// For `clzero; add rax, 0x40; cmp rax, <reg>; jb clzero` (12 bytes), the
-/// register number of the limit.
-fn clzero_loop_limit(code: &[u8]) -> Option<usize> {
-    let [
-        0x0F,
-        0x01,
-        0xFC,
-        0x48,
-        0x83,
-        0xC0,
-        0x40,
-        rex,
-        0x39,
-        modrm,
-        0x72,
-        0xF4,
-        ..,
-    ] = *code
-    else {
-        return None;
-    };
-    // `cmp r/m64, r64` with rm = rax and a 64-bit operand.
-    let reg = usize::from(rex & 4) << 1 | usize::from(modrm >> 3 & 7);
-    (rex & 0xFB == 0x48 && modrm >> 6 == 3 && modrm & 7 == 0 && rex & 1 == 0).then_some(reg)
-}
+use crate::rosetta_loops::{cache_hint_len, clzero_loop_limit};
 
 /// The thread-state slot (macOS order: rax rbx rcx rdx rdi rsi rbp rsp r8..r15) of a
 /// register by its x86 encoding number.
@@ -169,36 +145,18 @@ fn slot(reg: usize) -> usize {
     [0, 2, 3, 1, 7, 6, 5, 4].get(reg).copied().unwrap_or(reg)
 }
 
-/// For a cache line write-back loop, `clwb [p]` or `clflushopt [p]`; `add p, 0x40`;
-/// `cmp p, limit`; `jbe` or `jb` back: the registers (encoding numbers) of `p` and the
-/// limit, whether the limit is inclusive (`jbe`), and the loop's length. The title
-/// flushes buffers of many megabytes this way, one signal per line without this.
+/// Wrapper around [`crate::rosetta_loops::cache_hint_loop`] returning
+/// `(ptr_reg, limit_reg, inclusive, loop_len)`.
 fn cache_hint_loop(code: &[u8]) -> Option<(usize, usize, bool, usize)> {
-    let hint = cache_hint_len(code)?;
-    let rex_b = usize::from(hint == 5 && code[1] & 1 != 0);
-    let modrm = code[hint - 1];
-    if modrm >> 6 != 0 || matches!(modrm & 7, 4 | 5) {
-        return None;
-    }
-    let p = modrm as usize & 7 | rex_b << 3;
-    let rest = code.get(hint..hint + 9)?;
-    let w = 0x48 | rex_b as u8;
-    let [add_rex, 0x83, add, 0x40, cmp_rex, 0x39, cmp, jump, back] = *rest else {
-        return None;
-    };
-    let limit = usize::from(cmp >> 3 & 7) | usize::from(cmp_rex & 4) << 1;
-    let ok = add_rex == w
-        && add == 0xC0 | (p & 7) as u8
-        && cmp_rex & 0xFB == w
-        && cmp >> 6 == 3
-        && usize::from(cmp & 7) == p & 7
-        && matches!(jump, 0x72 | 0x76)
-        && back as i8 as isize == -((hint + 9) as isize);
-    ok.then_some((p, limit, jump == 0x76, hint + 9))
+    let m = crate::rosetta_loops::cache_hint_loop(code)?;
+    Some((m.ptr_reg, m.limit_reg, m.inclusive, m.loop_len))
 }
 
-/// Instructions emulated so far (`clzero`), for the thread dump.
+/// Instructions emulated so far (`clzero`, SSE4a), for the thread dump.
 pub static EMULATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Unpatched `clwb` / `clflushopt` instructions or loops skipped via `SIGILL`.
+pub static CACHE_HINTS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Runs an SSE4a `insertq` or `extrq` (AMD, not in Rosetta; register forms
 /// only, as the instructions have no others) at the start of `code` on the
@@ -257,45 +215,41 @@ fn sse4a(code: &[u8], xmm: &mut [[u8; 16]; 16]) -> Option<usize> {
     Some(size)
 }
 
-/// Length of a `clwb` or `clflushopt` (66 [REX] 0F AE /6 or /7) at the start
-/// of `code`. Rosetta does not implement them; they only write a cache line
-/// back, so the title (which flushes memory the GPU reads) loses nothing
-/// when they do nothing.
-fn cache_hint_len(code: &[u8]) -> Option<usize> {
-    let mut i = usize::from(code.first() == Some(&0x66));
-    if i == 0 {
-        return None;
-    }
-    if code.get(i).is_some_and(|b| b & 0xF0 == 0x40) {
-        i += 1;
-    }
-    if code.get(i..i + 2) != Some(&[0x0F, 0xAE]) {
-        return None;
-    }
-    let modrm = *code.get(i + 2)?;
-    let (md, reg, rm) = (modrm >> 6, modrm >> 3 & 7, modrm & 7);
-    if reg != 6 && reg != 7 || md == 3 {
-        return None;
-    }
-    let mut len = i + 3;
-    let sib_base = (md != 3 && rm == 4)
-        .then(|| code.get(len).map(|s| s & 7))
-        .flatten();
-    if rm == 4 {
-        len += 1;
-    }
-    len += match md {
-        0 if rm == 5 || sib_base == Some(5) => 4,
-        1 => 1,
-        2 => 4,
-        _ => 0,
-    };
-    Some(len)
-}
-
 /// # Safety
 /// Called by the kernel with a valid `siginfo_t` and `ucontext_t`.
 unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
+    // `BAREMETAL_WATCH_POOL` (#9): an exact write watch; its write faults and the single steps
+    // after them come here first. Off, this is one relaxed load.
+    if crate::native::pool_watch::active() {
+        // SAFETY: the kernel's machine context for this signal; the thread state is in it.
+        let mc = unsafe { uc.add(UC_MCONTEXT).cast::<*mut u8>().read() };
+        // SAFETY: as above.
+        let regs = unsafe { mc.add(MC_THREAD).cast::<u64>() };
+        if signal == SIGTRAP {
+            // SAFETY: as above.
+            if unsafe { crate::native::pool_watch::on_step(regs) } {
+                return;
+            }
+        } else if signal == SIGSEGV || signal == SIGBUS {
+            // SAFETY: as above.
+            let (err, fault, si_addr) = unsafe {
+                (
+                    mc.add(MC_ERR).cast::<u32>().read(),
+                    mc.add(MC_FAULT_ADDR).cast::<u64>().read(),
+                    info.add(INFO_ADDR).cast::<usize>().read(),
+                )
+            };
+            let at = if fault != 0 { fault as usize } else { si_addr };
+            // SAFETY: inside this thread's validated TEB block.
+            let stack = gs_teb().map_or((0, 0), |teb| unsafe {
+                (((teb + OFF_STACK_LIMIT) as *const usize).read(), ((teb + OFF_STACK_BASE) as *const usize).read())
+            });
+            // SAFETY: as above; the TEB's stack bounds are this thread's mapped stack.
+            if err & 2 != 0 && unsafe { crate::native::pool_watch::on_write_fault(at, regs, stack) } {
+                return;
+            }
+        }
+    }
     // A write into a page the diagnostic write watch keeps read-only (`BAREMETAL_TRACE_DESCRIPTORS
     // =sites`), whoever wrote: the watch reopens the page and the store runs again. Title and host
     // code alike, so a host write there is not fatal. Off, this is one relaxed load.
@@ -406,6 +360,7 @@ unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
         }
         if let Some((p, limit, inclusive, len)) = cache_hint_loop(code) {
             // Write-backs do nothing here: the loop ends where it would have.
+            CACHE_HINTS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (start, limit) = (word(slot(p)), word(slot(limit)));
             let mut end = start.wrapping_add(64);
             if inclusive && limit >= end {
@@ -427,6 +382,7 @@ unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
             return;
         }
         if let Some(len) = cache_hint_len(code) {
+            CACHE_HINTS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // SAFETY: the saved rip, past the hint.
             unsafe {
                 mc.add(MC_THREAD + T_RIP * 8)
@@ -685,12 +641,15 @@ mod watch_tests {
         watch::sites().0.iter().map(|s| s.1).sum()
     }
 
-    /// The watch is one per process: its tests take turns.
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// The watch is one per process: its tests take turns, also with `run_entry`'s test, which
+    /// sets the watch's image range.
+    fn one() -> std::sync::MutexGuard<'static, ()> {
+        crate::native::title_state_lock()
+    }
 
     #[test]
     fn a_store_into_a_watched_page_lands_and_reopens_it() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = one();
         super::install();
         let page = mem::page_size();
         // SAFETY: fresh memory of this test's.
@@ -740,7 +699,7 @@ mod watch_tests {
     /// ranges while their pages were still read-only).
     #[test]
     fn stores_during_updates_never_escape_the_watch() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = one();
         super::install();
         let page = mem::page_size();
         // SAFETY: fresh memory of this test's.
@@ -804,7 +763,7 @@ mod watch_tests {
             }
         }
 
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = one();
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let page = mem::page_size();
         // push rbx; mov rbx, rsp; mov rsp, rcx; mov qword ptr [rsp], 0; mov eax, 0x77; pop rbx; ret

@@ -1046,9 +1046,25 @@ impl<'a> Lanes<'a> {
         if self.b.overflow {
             return Err(TOO_LARGE);
         }
+        // Wave64: two pairs can share a low dword (`s_mov_b32 s11, ..` between two reads of
+        // s[10:11]). `masks` and `other` are by low dword, so a dword whose pairs hold different
+        // masks is left out of both and its uses refuse (`paired_masks` keeps the pairs).
+        let mut by_low = Map::default();
+        let mut ambiguous = Set::default();
+        for (&(lo, _), &m) in self.masks.iter().chain(&self.other) {
+            if *by_low.entry(lo).or_insert(m) != m {
+                ambiguous.insert(lo);
+            }
+        }
+        let by_low = |map: &Map<Key, Bool>| -> Map<Value, Bool> {
+            map.iter()
+                .filter(|((lo, _), _)| !ambiguous.contains(lo))
+                .map(|(&(lo, _), &m)| (lo, m))
+                .collect()
+        };
         Ok(Structured {
-            masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
-            other: self.other.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            masks: by_low(&self.masks),
+            other: by_low(&self.other),
             highs: self
                 .masks
                 .keys()
@@ -1205,6 +1221,15 @@ impl<'a> Lanes<'a> {
                             if let Some(c) = Self::half_const(a) {
                                 return Some(c);
                             }
+                        }
+                        // Two constants' halves packed (a lighting program's `s_pack_ll_b32_b16
+                        // exec_lo, 1, 1`, issue #1): `ll` the low halves, `lh` a's low and c's
+                        // high, `hl` a's high and c's low, `hh` the high halves.
+                        ("s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hl_b32_b16" | "s_pack_hh_b32_b16", [a, c]) => {
+                            let (a, c) = (Self::half_const(a)?, Self::half_const(c)?);
+                            let half = |x: u32, high: bool| if high { x >> 16 } else { x & 0xFFFF };
+                            let kind = &inst.name()[7..9];
+                            return Some(half(a, kind.starts_with('h')) | half(c, kind.ends_with('h')) << 16);
                         }
                         ("s_movk_i32", _) => {
                             if let Some(x) = imm {
@@ -2353,6 +2378,29 @@ mod tests {
             Some((Atom::Lane(cmp), Bool::TRUE, Bool::FALSE))
         );
         assert_eq!(guarded(&s), 0, "{:?}", s.guards);
+    }
+
+    /// `s_pack_{ll,lh,hh}_b32_b16` of a literal and an inline constant fold to the halves the ISA
+    /// packs (D = S1's chosen half above S0's), the constants #134 made a wave64 mask of (#146).
+    #[test]
+    fn packs_of_two_constants_fold_to_their_halves() {
+        let p = build(
+            &[
+                0x9900_F2FF, // s_pack_ll_b32_b16 s0, 0x12345678, 1.0
+                0x1234_5678,
+                0x9981_F2FF, // s_pack_lh_b32_b16 s1, 0x12345678, 1.0
+                0x1234_5678,
+                0x9A02_F2FF, // s_pack_hh_b32_b16 s2, 0x12345678, 1.0
+                0x1234_5678,
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let l = Lanes::new(&p).unwrap();
+        let insts = &p.blocks[0].insts;
+        let folded: Vec<_> = (0..3).map(|i| l.const32(insts[i].write(Reg::S(i as u8)).unwrap())).collect();
+        // 1.0 is 0x3f800000: its low half is 0.
+        assert_eq!(folded, [Some(0x0000_5678), Some(0x3F80_5678), Some(0x3F80_1234)]);
     }
 
     #[test]

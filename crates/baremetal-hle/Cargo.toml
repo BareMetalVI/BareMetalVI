@@ -19,8 +19,13 @@ tracing.workspace = true
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 baremetal-platform.workspace = true
 
-[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+
+# The arm64 host runs the recompiled title through the runtime.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+baremetal-rt.workspace = true
+anyhow.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

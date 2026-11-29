@@ -23,11 +23,14 @@ mod bind;
 pub mod bridge;
 #[cfg(target_arch = "x86_64")]
 pub mod dump;
-#[cfg(target_arch = "x86_64")]
 mod run;
+#[cfg(target_arch = "aarch64")]
+pub mod guest;
 #[cfg(target_arch = "x86_64")]
+pub mod pool_watch;
+#[cfg(target_arch = "x86_64")]
+pub mod lookup_exit;
 pub mod teb;
-#[cfg(target_arch = "x86_64")]
 pub mod threadctl;
 
 #[cfg(target_arch = "x86_64")]
@@ -37,9 +40,28 @@ pub use bridge::{
     bridged_copy_of, bridged_table, call_win64, declare_direct, declare_win64, exit_title_thread,
     expose_object, host_callbacks, is_bridged, is_title_code,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "aarch64")]
+pub use guest::{call_win64, exit_title_thread, is_title_code};
+
+/// The arm64 host has no bridge frames to walk: callers of title code are not known.
+#[cfg(target_arch = "aarch64")]
+pub mod dump {
+    pub fn caller_chain() -> Vec<usize> {
+        Vec::new()
+    }
+}
 pub use run::{
     attach, attach_dll, disable_thread_calls, register_dll_thread_notices,
     register_thread_callbacks, run_entry, run_entry_with, spawn_title_thread,
     spawn_title_thread_with,
 };
+
+/// Tests that use process-wide title state take turns under this lock (#148). Every title thread
+/// a test starts calls the thread callbacks of every image another test registered, and that test
+/// may unmap the image or free what its callbacks write to. `run_entry` sets the write watch's
+/// image range, which decides what the watch's tests count as a site.
+#[cfg(test)]
+pub(crate) fn title_state_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}

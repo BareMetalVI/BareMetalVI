@@ -35,7 +35,7 @@ already assumes ("a resource's GPU address is its CPU address"). On Metal that c
 | `shader_cache.rs` (translated DXIL by content hash) | cache the converted `.metallib` next to it; conversion averages 84 ms (compute), 32 ms (pixel) over the corpus below |
 | `twin.rs` (depth also written by UAV: colour twin) | Metal textures allow `shaderWrite` on depth-format views only through a pixel-format view; likely still needs the twin until checked on real shaders |
 | `query.rs` | `MTLCounterSampleBuffer` / visibility result buffer |
-| `signature.rs` (ExecuteIndirect) | Metal indirect draws and dispatches that read the records in title memory; with a count buffer, a one-thread gate kernel per record first copies the record or zeros (`gfx.rs`, `GATE`) |
+| `signature.rs` (ExecuteIndirect) | Metal indirect draws and dispatches that read the records in title memory; a gate kernel first copies each record, or zeros past the count or the limits (`gfx.rs`, `GATE`): a thread a record in one dispatch before a render pass, a one-thread dispatch before each dispatch of a compute pass |
 | present | `CAMetalLayer` |
 
 What is not a mapping but a gain: the per-draw "dynamic slots" of the host heap, the per-submission
@@ -718,8 +718,11 @@ and raises fence values.
   address; without it nothing orders a copy before the dispatch that reads its result (the one flaky test
   that showed it), so on a queue whose work uses sets (the heaps' own by default, the pool's too with the
   switch) every command buffer waits for the previous one through a queue `MTLEvent` and every encoder
-  for the one before through an `MTLFence`: work on a queue is serial. D3D12 barriers
-  (`ResourceBarrier`) are still not translated; a title's UAV barriers are covered by that serialisation.
+  for the one before through an `MTLFence` (or per-barrier fence waves under `BAREMETAL_FENCE_ON_BARRIER=1`).
+  Within a compute pass, command-list barriers (`ResourceBarrier`, enhanced `Barrier`, and console pipeline
+  `sync`s) mark `Dispatch::barrier_before` so `encode_compute` runs under `MTLDispatchType::Concurrent`
+  (`BAREMETAL_CONCURRENT_COMPUTE`, `BAREMETAL_COMPUTE_BATCH_GATES`) with `memoryBarrierWithScope(Buffers | Textures)`
+  only where the title ordered two waves (#129).
 
 ### What is left
 

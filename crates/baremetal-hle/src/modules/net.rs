@@ -429,8 +429,8 @@ pub extern "system" fn WSAIoctl(
         // SAFETY: the host just read a GUID from `input` and wrote a pointer to `output`.
         unsafe {
             let ours = match input.cast::<Guid>().read_unaligned() {
-                WSAID_CONNECTEX => connect_ex as *const () as usize,
-                WSAID_WSASENDMSG => WSASendMsg as *const () as usize,
+                WSAID_CONNECTEX => crate::fn_addr!(connect_ex),
+                WSAID_WSASENDMSG => crate::fn_addr!(WSASendMsg),
                 _ => return result,
             };
             output.cast::<usize>().write_unaligned(ours);
@@ -886,13 +886,13 @@ pub(crate) fn module() -> HleModule {
             hle_export!(WinHttpGetProxyForUrlEx),
             hle_export!(WinHttpGetProxyForUrlEx2),
             hle_export!(WinHttpGetProxySettingsEx),
-            ordinal("#2", bind as *const () as usize),
-            ordinal("#4", connect as *const () as usize),
-            ordinal("#20", sendto as *const () as usize),
-            ordinal("#51", gethostbyaddr as *const () as usize),
-            ordinal("#52", gethostbyname as *const () as usize),
-            ordinal("#102", WSAAsyncGetHostByAddr as *const () as usize),
-            ordinal("#103", WSAAsyncGetHostByName as *const () as usize),
+            ordinal("#2", crate::fn_addr!(bind)),
+            ordinal("#4", crate::fn_addr!(connect)),
+            ordinal("#20", crate::fn_addr!(sendto)),
+            ordinal("#51", crate::fn_addr!(gethostbyaddr)),
+            ordinal("#52", crate::fn_addr!(gethostbyname)),
+            ordinal("#102", crate::fn_addr!(WSAAsyncGetHostByAddr)),
+            ordinal("#103", crate::fn_addr!(WSAAsyncGetHostByName)),
         ],
     }
 }

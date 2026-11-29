@@ -14,8 +14,8 @@ const MAX_FILE_SIZE: usize = 512 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "c",
-    "def",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "c", "h",
+    "cpp", "def",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -59,6 +59,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("crates/baremetal-metal/tests/fixtures/mesh_part_ms.dxil", "compiled from mesh_part_ms.hlsl"),
     ("crates/baremetal-metal/tests/fixtures/mesh_part_right_ms.dxil", "compiled from mesh_part_ms.hlsl with RIGHT"),
     ("crates/baremetal-metal/tests/fixtures/uint_fill.dxil", "compiled from uint_fill.hlsl"),
+    ("crates/baremetal-metal/tests/fixtures/water_minmax_fill.dxil", "compiled from water_minmax_fill.hlsl"),
     // shortcut: one source file over the size limit, until it is split into modules.
     ("crates/baremetal-shader/src/emit/lower.rs", "hand-written translator source, over the size limit"),
     ("tools/swizzle/gen_xor_tables.py", "script that generates the swizzle tables"),

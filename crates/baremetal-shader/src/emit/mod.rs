@@ -240,6 +240,9 @@ mod lockstep;
 mod lockstep_tests;
 mod lower;
 mod rect;
+mod unroll;
+#[cfg(test)]
+mod unroll_tests;
 #[cfg(test)]
 mod rect_tests;
 pub use rect::{CORNER_SHIFT as RECT_CORNER_SHIFT, rectangle_gs, right_angle};
@@ -731,12 +734,48 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, ShaderError> {
-    match emit_fast(c, native, p, st, io, res, options, keep, fit) {
-        Err(ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
-            lockstep::retry(c, native, p, io, res, options)
+    let r = match emit_fast(c, native, p, st, io, res, options, keep, fit) {
+        Err(ShaderError::Unsupported { what, .. }) if lockstep::fits(native, st, &options) => {
+            let r = lockstep::retry(c, native, p, io, res, options);
+            if r.is_err() && what == lower::SCALAR_LANE_JOIN {
+                // shortcut: lanes that skipped an arm keep their own edge's scalar there, which
+                // is not the console's; until lockstep takes these programs it is what they had.
+                lower::PER_LANE_SCALAR_JOINS.set(true);
+                let fast = emit_fast(c, native, p, st, io, res, options, keep, fit);
+                lower::PER_LANE_SCALAR_JOINS.set(false);
+                // Still refused: lockstep's reason, as before.
+                fast.or(r)
+            } else {
+                r
+            }
+        }
+        r => r,
+    };
+    match r {
+        Err(ShaderError::Unsupported { what, .. })
+            if native.stage == HwStage::Cs
+                && (what == lower::UNPROVED_TITLE_BARRIER || what == lockstep::UNEVEN_BARRIER) =>
+        {
+            unrolled(c, native, options, keep, fit).map_or(r, Ok)
         }
         r => r,
     }
+}
+
+/// A compute program refused for a title barrier, translated again with each loop of a constant
+/// trip count that holds a barrier unrolled (`unroll.rs`). None when there is no such loop or the
+/// unrolled program is refused too (the refusal stays the original's).
+fn unrolled(
+    c: &Container, native: &NativeProgram, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
+) -> Option<HostShader> {
+    let code = unroll::barrier_loops(&native.patched_code(), native.wave64, native.vgprs)?;
+    let native = NativeProgram { code, ..native.clone() };
+    let (p, st) =
+        crate::range::build_with_thread_counts(&native.code, native.wave64, native.vgprs, options.thread_counts).ok()?;
+    let st = st.ok()?;
+    let res = resource::track_graphics(&p, &native.layout, native.stage, Some(&st), options.zero_copy_memory).ok()?;
+    let io = io::raise_graphics(&p, &native, graphics::is_guessed(c)).ok()?;
+    emit_kept(c, &native, &p, &st, &io, &res, options, keep, fit).ok()
 }
 
 /// [`emit_with`] without the lockstep fallback, preserving linked signatures.
@@ -1200,7 +1239,7 @@ mod tests {
     #[test]
     fn thread_count_translation_preserves_compute_refusals() {
         for wave32 in [true, false] {
-            let c = branching_compute(wave32, &[0x7E00_020B]); // v_mov_b32 v0, s11 (UAV dword 3)
+            let c = branching_compute(wave32, &[0x9486_FF00, 0x0008_0008, 0x7E00_0206]); // s_bfe_u64 s[6:7], s[0:1], 0x80008; v_mov_b32 v0, s6
             for thread_counts in [false, true] {
                 let options = Options {
                     thread_counts,
@@ -1211,7 +1250,7 @@ mod tests {
                     matches!(
                         expected,
                         ShaderError::Unsupported {
-                            what: "a descriptor's address or format read as data: a buffer's dword 3 (format and type)",
+                            what: "s_bfe_u64",
                             ..
                         }
                     ),

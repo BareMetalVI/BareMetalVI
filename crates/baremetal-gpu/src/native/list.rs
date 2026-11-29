@@ -170,13 +170,16 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// `Some` for a view one pool run holds or a wrap of the title's own pages, `None` for the
     /// null view a gap left. The host mirrors such an entry again when that changes
     /// (`NativeHost::follow_title_pages`).
-    pub title_views: std::cell::RefCell<Entries<TitleView>>,
+    pub title_views: std::cell::RefCell<TitleViews>,
     /// Unmaterialized `texture_buffer` entry bits set by `NativeHost::mirror` and promoted lazily
     /// at draw or dispatch when a bound shader uses DXIL `TypedBuffer` operations.
     pub typed_pending: std::cell::RefCell<PendingTyped>,
     /// Whether the title's records of this heap can be read with plain loads
     /// (`NativeHost::records_readable`).
     pub records: std::cell::Cell<Records>,
+    /// `BAREMETAL_TRACE_DESCRIPTORS` (#15): the entries last attempted from a record that could
+    /// not be read, with what that attempt left them compared with. Here, they go with the heap.
+    pub(crate) unread: super::descriptor_trace::Unread,
 }
 
 /// How the host may read a heap's descriptor records (the title's memory at `NativeHeap::start`).
@@ -195,6 +198,131 @@ pub enum Records {
 /// A heap buffer view over title memory: its address, length and the signature of the mappings
 /// under it when written (see [`NativeHeap::title_views`]).
 pub type TitleView = (u64, u64, Option<u64>);
+
+/// [`NativeHeap::title_views`]: the entries, read as [`Entries`], and an index of them by address,
+/// so `NativeHost::follow_title_pages` finds the views over the ranges the pool table changed
+/// without walking all of them (up to ~800,000 in a world run). The mirror path writes these
+/// entries for nearly every remirror, so a write only notes the entry when its range changed
+/// (`moved`), and nothing on a remove: the index is brought up to date by the next look
+/// ([`Self::near`]), which also drops the indices it finds stale. An ordered index kept by every
+/// write cost ~35 times a bare [`Entries`] write and made each remirror slower (PR #220).
+pub struct TitleViews {
+    entries: Entries<TitleView>,
+    /// Entries written with another range since the last look, indexed by it.
+    moved: Vec<usize>,
+    /// The views shorter than [`Self::SMALL`] by MiB of address. An index there may be stale
+    /// (its entry removed or moved since) or repeated: a look checks each against `entries`.
+    small: std::collections::BTreeMap<u64, Vec<usize>>,
+    /// The other entries (a few dozen: the copies of the 174 MiB view, null addresses), visited
+    /// at every look; stale or repeated ones as in `small`.
+    large: Vec<usize>,
+    /// The indices in `small` and `large`: past twice the entries, the next look rebuilds them.
+    held: usize,
+    /// `moved` outgrew the entries (writes without a look): the next look rebuilds the index.
+    rebuild: bool,
+}
+
+impl TitleViews {
+    const SMALL: u64 = 1 << 20;
+    /// The host page a view's wrap is rounded out to (`NativeHost::alias_range`).
+    const PAGE: u64 = 1 << 14;
+    /// Slack over the entry count before `moved` or `held` count as too long.
+    const SLACK: usize = 4096;
+
+    pub fn new(count: usize, dense: bool) -> Self {
+        Self {
+            entries: Entries::new(count, dense),
+            moved: Vec::new(),
+            small: Default::default(),
+            large: Vec::new(),
+            held: 0,
+            rebuild: false,
+        }
+    }
+
+    /// Whether `(addr, len)` is kept in `small`: short, and with a wrap range that cannot overflow.
+    fn is_small(addr: u64, len: u64) -> bool {
+        addr != 0 && len != 0 && len < Self::SMALL && addr < u64::MAX - 2 * Self::SMALL
+    }
+
+    pub fn insert(&mut self, index: usize, view: TitleView) -> Option<TitleView> {
+        let old = self.entries.insert(index, view);
+        // A new signature over the same range (most writes) leaves the index as it is.
+        if !self.rebuild && old.is_none_or(|o| (o.0, o.1) != (view.0, view.1)) {
+            self.moved.push(index);
+            if self.moved.len() > self.entries.len() + Self::SLACK {
+                self.moved.clear();
+                self.rebuild = true;
+            }
+        }
+        old
+    }
+
+    /// The index keeps the entry until a look finds it stale.
+    pub fn remove(&mut self, index: &usize) -> Option<TitleView> { self.entries.remove(index) }
+
+    /// Indexes `index` under its view's address (`small`) or with the long ones (`large`).
+    fn place(&mut self, index: usize, (addr, len, _): TitleView) {
+        match Self::is_small(addr, len) {
+            true => self.small.entry(addr >> 20).or_default().push(index),
+            false => self.large.push(index),
+        }
+        self.held += 1;
+    }
+
+    /// The entries, in index order and once each, whose view may touch one of `changes` (sorted
+    /// title ranges `(start, end)`): every large one, and the small ones whose wrap range (rounded
+    /// out to host pages) can reach a change. The caller tests each exactly.
+    pub fn near(&mut self, changes: &[(usize, usize)]) -> Vec<usize> {
+        let mut moved = std::mem::take(&mut self.moved);
+        if !self.rebuild {
+            moved.sort_unstable();
+            moved.dedup();
+            for &index in &moved {
+                if let Some(&view) = self.entries.get(&index) { self.place(index, view); }
+            }
+        }
+        moved.clear();
+        self.moved = moved;
+        if self.rebuild || self.held > 2 * self.entries.len() + Self::SLACK {
+            self.small.clear();
+            self.large.clear();
+            (self.held, self.rebuild) = (0, false);
+            let all: Vec<(usize, TitleView)> = self.entries.iter().map(|(i, &v)| (i, v)).collect();
+            all.into_iter().for_each(|(i, v)| self.place(i, v));
+        }
+        let entries = &self.entries;
+        let before = self.large.len();
+        self.large.retain(|i| entries.get(i).is_some_and(|&(a, l, _)| !Self::is_small(a, l)));
+        let mut found = self.large.clone();
+        let mut dropped = before - self.large.len();
+        for &(a, b) in changes {
+            // A small view ends before `addr + SMALL + PAGE` and its wrap starts after `addr - PAGE`.
+            let lo = (a as u64).saturating_sub(Self::SMALL + Self::PAGE);
+            let hi = (b as u64).saturating_add(Self::PAGE);
+            for (&mib, list) in self.small.range_mut(lo >> 20..=hi >> 20) {
+                let before = list.len();
+                list.retain(|&i| match entries.get(&i) {
+                    Some(&(addr, len, _)) if Self::is_small(addr, len) && addr >> 20 == mib => {
+                        if (lo..hi).contains(&addr) { found.push(i); }
+                        true
+                    }
+                    _ => false,
+                });
+                dropped += before - list.len();
+            }
+        }
+        self.held -= dropped;
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
+
+impl std::ops::Deref for TitleViews {
+    type Target = Entries<TitleView>;
+    fn deref(&self) -> &Entries<TitleView> { &self.entries }
+}
 
 /// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
 /// may be stale: an entry counts only while `of` still names the texture).
@@ -300,6 +428,9 @@ pub struct Binding {
     /// The shader reads views' title addresses or texture sizes from their descriptors: the
     /// heap's view addresses (`t1` of the memory space) follow the page table, if any.
     pub view_addresses: bool,
+    /// The shader's 64-bit image atomics take lock words (`emit`, "Atomic locks"): a zeroed
+    /// buffer of `VIEW_WRITES_BYTES` (`u1` of the memory space) follows the view addresses.
+    pub atomic_locks: bool,
     /// The pixel stage's own arguments, when the pipeline has a pixel shader that reads any
     /// (a stage has an argument block of its own; this one is the vertex stage's).
     pub ps: Option<Rc<Binding>>,
@@ -388,6 +519,8 @@ impl Binding {
                 .collect(),
             memory: shader.memory,
             view_addresses: shader.view_addresses,
+            // The host translates without write marks: `view_marks` is the lock words.
+            atomic_locks: shader.view_marks,
             ps: None,
             root_views: shader.user_data.iter().any(|u| {
                 u.root == baremetal_shader::RootType::Descriptor
@@ -452,6 +585,12 @@ impl Binding {
                 space: MEMORY_SPACE,
             });
         }
+        if self.atomic_locks {
+            params.push(RootParam::Uav {
+                register: baremetal_shader::emit::VIEW_WRITES,
+                space: MEMORY_SPACE,
+            });
+        }
         (!params.is_empty() || !self.static_samplers.is_empty()).then(|| RootLayout {
             params,
             // Memory no mapped pool holds is read through a view of size 0.
@@ -474,40 +613,12 @@ struct DxilInfo {
 ///
 /// Defaults conservatively on unrecognized or abbreviated bitcode.
 fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData]) -> DxilInfo {
-    dxil_bitcode(dxil)
+    baremetal_backend::dxil::dxil_bitcode(dxil)
         .and_then(|bc| scan_dxil_info(bc, user_data))
         .unwrap_or(DxilInfo {
             typed_buffers: true,
             heap_access: StageHeapAccess::default(),
         })
-}
-
-fn dxil_bitcode(dxil: &[u8]) -> Option<&[u8]> {
-    if dxil.len() < 32 || &dxil[..4] != b"DXBC" {
-        return None;
-    }
-    let parts = u32::from_le_bytes(dxil[28..32].try_into().ok()?) as usize;
-    if 32usize.checked_add(parts.checked_mul(4)?)? > dxil.len() {
-        return None;
-    }
-    for i in 0..parts {
-        let off = u32::from_le_bytes(dxil[32 + i * 4..36 + i * 4].try_into().ok()?) as usize;
-        let hdr = dxil.get(off..off.checked_add(8)?)?;
-        if &hdr[..4] != b"DXIL" {
-            continue;
-        }
-        let part_len = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
-        let part = dxil.get(off + 8..(off + 8).checked_add(part_len)?)?;
-        if part.len() < 24 || &part[8..12] != b"DXIL" {
-            return None;
-        }
-        let bc_off = 8usize.checked_add(u32::from_le_bytes(part[16..20].try_into().ok()?) as usize)?;
-        let bc_len = u32::from_le_bytes(part[20..24].try_into().ok()?) as usize;
-        let bc = part.get(bc_off..bc_off.checked_add(bc_len)?)?;
-        return (bc.len() >= 4 && &bc[..4] == b"BC\xC0\xDE" && bc.len().is_multiple_of(4))
-            .then(|| &bc[4..]);
-    }
-    None
 }
 
 fn decode_signed(raw: u64) -> i64 {
@@ -565,51 +676,7 @@ fn scan_dxil_info(
         Phi(u32, u16),
     }
 
-    struct BitReader<'a> {
-        words: &'a [u8],
-        bit: usize,
-    }
-    impl BitReader<'_> {
-        fn bits(&mut self, width: u32, end: usize) -> Option<u64> {
-            let mut left = width as usize;
-            if self.bit.checked_add(left)? > end {
-                return None;
-            }
-            let (mut out, mut shift) = (0u64, 0usize);
-            while left > 0 {
-                let word_idx = self.bit >> 5;
-                let bit_in_word = self.bit & 31;
-                let bytes: [u8; 4] = self.words.get(word_idx * 4..word_idx * 4 + 4)?.try_into().ok()?;
-                let word = u32::from_le_bytes(bytes);
-                let take = left.min(32 - bit_in_word);
-                let mask = if take == 32 { u64::from(u32::MAX) } else { (1u64 << take) - 1 };
-                out |= ((u64::from(word) >> bit_in_word) & mask) << shift;
-                self.bit += take;
-                shift += take;
-                left -= take;
-            }
-            Some(out)
-        }
-        fn vbr(&mut self, width: u32, end: usize) -> Option<u64> {
-            let step = width - 1;
-            let hi = 1u64 << step;
-            let (mut out, mut shift) = (0u64, 0u32);
-            loop {
-                let chunk = self.bits(width, end)?;
-                if shift >= 64 {
-                    return None;
-                }
-                out |= (chunk & (hi - 1)) << shift;
-                if chunk & hi == 0 {
-                    return Some(out);
-                }
-                shift += step;
-            }
-        }
-        fn align32(&mut self) {
-            self.bit = (self.bit + 31) & !31;
-        }
-    }
+    use baremetal_backend::dxil::BitReader;
 
     let total_bits = bc.len().checked_mul(8)?;
     let mut r = BitReader { words: bc, bit: 0 };
@@ -1330,6 +1397,14 @@ impl<B: GraphicsBackend> Targets<B> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(super) type DrawStateSnap<B> = (
+    Vec<Option<Root<B>>>,
+    Vec<(usize, u64, u32)>,
+    Option<(u64, u32, bool)>,
+    DrawState,
+);
+
 /// Target and independent depth/stencil clear values (`None` preserves a plane).
 type DepthClear<T> = (Rc<T>, Option<f32>, Option<u8>);
 
@@ -1417,6 +1492,8 @@ pub enum Cmd<B: GraphicsBackend> {
         /// As [`Cmd::Dispatch`]'s: the records of one `ExecuteIndirect`, each its own draw.
         records: (u32, u32),
     },
+    /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title.
+    Barrier,
 }
 
 impl<B: GraphicsBackend> Clone for Cmd<B> {
@@ -1548,6 +1625,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 count: *count,
                 records: *records,
             },
+            Cmd::Barrier => Cmd::Barrier,
         }
     }
 }
@@ -1564,6 +1642,68 @@ struct State<B: GraphicsBackend> {
     vertex: BTreeMap<usize, (u64, u32)>,
     index: Option<(u64, u32, bool)>,
     draw: DrawState,
+}
+
+/// The most groups one direct dispatch or mesh dispatch may ask for in all, and the most
+/// instances and vertices (or indices) in all one direct draw may: the GPU gate's limits on an
+/// indirect record (baremetal-metal `GATE`), kept on direct calls too (#20). A count past them is
+/// what a title left unfinished or misread; Metal would run it, and the queue (and on a 16 GB Mac
+/// the WindowServer, then the kernel) waits for ever. A guard of ours, not a console rule. Guess:
+/// none of the title's direct calls comes near (9,192 groups at most in its indirect records here).
+pub(crate) const MAX_GROUPS: u64 = 1 << 22;
+pub(crate) const MAX_INSTANCES: u64 = 1 << 20;
+pub(crate) const MAX_VERTICES: u64 = 1 << 26;
+
+/// The kinds of direct work the caps drop (`capped`): dispatch, draw, mesh dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Capped {
+    Dispatch,
+    Draw,
+    Mesh,
+}
+
+static CAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether direct `groups` ask for more than [`MAX_GROUPS`] in all.
+pub(crate) fn groups_over_cap(groups: [u64; 3]) -> bool {
+    groups.iter().map(|&g| u128::from(g)).product::<u128>() > u128::from(MAX_GROUPS)
+}
+
+/// The kind of a direct draw call over the caps, if it is.
+pub(crate) fn draw_over_cap(call: &DrawCall) -> Option<Capped> {
+    let many = |vertices: u32, instances: u32| {
+        u64::from(instances) > MAX_INSTANCES || u64::from(vertices) * u64::from(instances) > MAX_VERTICES
+    };
+    match *call {
+        DrawCall::Arrays { vertex_count, instance_count, .. } => many(vertex_count, instance_count).then_some(Capped::Draw),
+        DrawCall::Indexed { index_count, instance_count, .. } => many(index_count, instance_count).then_some(Capped::Draw),
+        DrawCall::Mesh { groups } => groups_over_cap(groups.map(u64::from)).then_some(Capped::Mesh),
+        // An indirect record's draw (#13): its counts are only known on the GPU, past the caps.
+        DrawCall::Rects | DrawCall::InstancedRect => None,
+    }
+}
+
+/// Counts one call of `kind` dropped by the caps; the first of each kind is logged with what it
+/// asked for. Returns whether this one was logged.
+pub(crate) fn note_capped(kind: Capped, asked: &dyn std::fmt::Debug) -> bool {
+    let first = CAPPED[kind as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+    if first {
+        tracing::warn!(
+            ?kind,
+            ?asked,
+            max_groups = MAX_GROUPS,
+            max_instances = MAX_INSTANCES,
+            max_vertices = MAX_VERTICES,
+            "a direct call asks for more work than any of the title's should: it runs nothing (logged once per kind; the count is `capped_*` in the stats line)"
+        );
+    }
+    first
+}
+
+/// Direct dispatches, draws and mesh dispatches the caps dropped so far.
+#[cfg(target_os = "macos")]
+pub(crate) fn capped() -> [u64; 3] {
+    CAPPED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 pub struct NativeList<B: GraphicsBackend> {
@@ -1625,6 +1765,12 @@ impl<B: GraphicsBackend> NativeList<B> {
         &self.state.compute_root
     }
 
+    /// The bound compute pipeline's shader binding (for traces).
+    #[cfg(target_os = "macos")]
+    pub(super) fn compute_binding(&self) -> Option<&Binding> {
+        self.state.compute.as_ref().and_then(|p| p.binding.as_ref())
+    }
+
     /// Replacing scalar root state is local to this list, except when it would drop a table's
     /// shared Rc. Inspecting the discriminant does not touch that Rc's reference count.
     #[cfg(target_os = "macos")]
@@ -1633,13 +1779,123 @@ impl<B: GraphicsBackend> NativeList<B> {
         !matches!(roots.get(slot), Some(Some(Root::Table(..))))
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_root_table(&mut self, compute: bool, slot: usize) -> Option<Root<B>> {
+        let roots = if compute { &mut self.state.compute_root } else { &mut self.state.graphics_root };
+        let entry = roots.get_mut(slot)?;
+        if matches!(entry, Some(Root::Table(..))) { entry.take() } else { None }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_all_root_tables(&mut self, compute: bool) -> Vec<(usize, Rc<NativeHeap<B>>, usize)> {
+        let roots = if compute { &mut self.state.compute_root } else { &mut self.state.graphics_root };
+        let mut out = Vec::new();
+        for (slot, entry) in roots.iter_mut().enumerate() {
+            if matches!(entry, Some(Root::Table(..)))
+                && let Some(Root::Table(h, idx)) = entry.take()
+            {
+                out.push((slot, h, idx));
+            }
+        }
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_heaps(&mut self) -> Heaps<B> {
+        std::mem::take(&mut self.state.heaps)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn current_targets(&self) -> &Targets<B> {
+        &self.state.targets
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn clone_targets(&self) -> Targets<B> {
+        self.state.targets.clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clone_scalar_roots(roots: &[Option<Root<B>>]) -> Vec<Option<Root<B>>> {
+        roots
+            .iter()
+            .map(|r| match r {
+                None => None,
+                Some(Root::Constants(w)) => Some(Root::Constants(w.clone())),
+                Some(Root::View(a)) => Some(Root::View(*a)),
+                Some(Root::Table(..)) => {
+                    unreachable!("Root::Table must be dematerialized before off-lock snapshot")
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn snapshot_compute_roots(&self) -> Vec<Option<Root<B>>> {
+        Self::clone_scalar_roots(&self.state.compute_root)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn snapshot_draw_state(&self, mesh: bool) -> DrawStateSnap<B> {
+        let vertex = if mesh {
+            Vec::new()
+        } else {
+            self.state.vertex.iter().map(|(&slot, &(addr, size))| (slot, addr, size)).collect()
+        };
+        let index = if mesh { None } else { self.state.index };
+        (Self::clone_scalar_roots(&self.state.graphics_root), vertex, index, self.state.draw)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn cmds_len(&self) -> usize {
+        self.cmds.len()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn merge_cmds(&mut self, mut insertions: Vec<(usize, Cmd<B>)>) {
+        if insertions.is_empty() {
+            return;
+        }
+        if self.cmds.is_empty() {
+            self.cmds = insertions.into_iter().map(|(_, cmd)| cmd).collect();
+            return;
+        }
+        let existing = std::mem::take(&mut self.cmds);
+        let mut merged = Vec::with_capacity(existing.len() + insertions.len());
+        let mut ins = insertions.drain(..).peekable();
+        for (idx, cmd) in existing.into_iter().enumerate() {
+            while ins.peek().is_some_and(|(pos, _)| *pos <= idx) {
+                merged.push(ins.next().expect("peeked").1);
+            }
+            merged.push(cmd);
+        }
+        for (_, cmd) in ins {
+            merged.push(cmd);
+        }
+        self.cmds = merged;
+    }
+
     /// `Reset`: forget everything recorded and set.
     pub fn reset(&mut self) {
         *self = NativeList::default();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.cmds.is_empty()
+        !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier))
+    }
+
+    pub fn barrier(&mut self) {
+        self.cmds.push(Cmd::Barrier);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn ends_with_barrier(&self) -> bool {
+        matches!(self.cmds.last(), Some(Cmd::Barrier))
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn cmd_count(&self) -> usize {
+        self.cmds.len()
     }
 
     /// What was recorded so far as a list of its own, leaving this one empty with its state kept
@@ -1808,6 +2064,11 @@ impl<B: GraphicsBackend> NativeList<B> {
             .clone()
             .ok_or("dispatch without a compute pipeline")?;
         if indirect.is_none() && groups.contains(&0) {
+            return Ok(());
+        }
+        // An indirect record is capped on the GPU, by the gate.
+        if indirect.is_none() && groups_over_cap(groups.map(|g| g as u64)) {
+            note_capped(Capped::Dispatch, &groups);
             return Ok(());
         }
         self.cmds.push(Cmd::Dispatch {
@@ -2035,6 +2296,11 @@ impl<B: GraphicsBackend> NativeList<B> {
         }
     }
 
+    /// The bound index buffer: address, size and whether indices are 32-bit.
+    pub fn index_buffer(&self) -> Option<(u64, u32, bool)> {
+        self.state.index
+    }
+
     pub fn clear_index_buffer(&mut self) {
         self.state.index = None;
     }
@@ -2048,13 +2314,17 @@ impl<B: GraphicsBackend> NativeList<B> {
                 index_count == 0 || instance_count == 0
             }
             DrawCall::Mesh { groups } => groups.contains(&0),
-            DrawCall::Rects => false,
+            DrawCall::Rects | DrawCall::InstancedRect => false,
         };
-        if empty {
+        let capped = draw_over_cap(&call);
+        if empty || capped.is_some() {
             self.state
                 .graphics
                 .as_ref()
                 .ok_or("draw without a graphics pipeline")?;
+            if let (false, Some(kind)) = (empty, capped) {
+                note_capped(kind, &call);
+            }
             return Ok(());
         }
         self.draw_from(call, None, None)
@@ -2082,6 +2352,12 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// address `record`, with `count` as [`Self::draw_indirect_counted`]'s.
     pub fn draw_rects_indirect(&mut self, record: u64, count: Option<(u64, u32)>) -> Result<(), String> {
         self.draw_from(DrawCall::Rects, Some(record), count)
+    }
+
+    /// One indexed rectangle-list draw of `ExecuteIndirect` whose index buffer holds one
+    /// rectangle (`DrawCall::InstancedRect`), with `count` as [`Self::draw_indirect_counted`]'s.
+    pub fn draw_one_rect_indirect(&mut self, record: u64, count: Option<(u64, u32)>) -> Result<(), String> {
+        self.draw_from(DrawCall::InstancedRect, Some(record), count)
     }
 
     fn draw_indirect_from(
@@ -2221,5 +2497,215 @@ impl<B: GraphicsBackend> NativeList<B> {
             first_instance,
             wide,
         })
+    }
+}
+
+/// The caps on direct work (#20), on a list of the CPU-only `Recording` backend: no GPU runs.
+#[cfg(all(test, target_os = "macos"))]
+mod cap_tests {
+    use super::*;
+    use crate::native::host::mirror_tests::Recording;
+
+    fn list() -> NativeList<Recording> {
+        let mut l = NativeList::<Recording>::default();
+        l.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [64, 1, 1], binding: None }));
+        l.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        l.set_index_buffer(0x1000, true);
+        l
+    }
+
+    #[test]
+    fn work_up_to_the_caps_is_recorded() {
+        let mut l = list();
+        l.dispatch(1 << 11, 1 << 11, 1).unwrap();
+        l.dispatch(9192, 1, 1).unwrap();
+        l.draw_instanced(1 << 6, 1 << 20, 0, 0).unwrap();
+        l.draw_indexed_instanced(1 << 26, 1, 0, 0, 0).unwrap();
+        l.dispatch_mesh(1 << 22, 1, 1).unwrap();
+        assert_eq!(l.cmds.len(), 5);
+    }
+
+    #[test]
+    fn a_direct_call_past_a_cap_records_nothing_and_is_counted() {
+        let before = capped();
+        let mut l = list();
+        // The garbage of #20's record, as direct counts.
+        l.dispatch(3_190_467_240, 1_051_372_204, 2_139_095_039).unwrap();
+        l.dispatch(1 << 11, 1 << 11, 2).unwrap();
+        l.dispatch_threads([u32::MAX, u32::MAX, 1]).unwrap();
+        l.draw_instanced(3, 864_026_624, 0, 0).unwrap();
+        l.draw_instanced((1 << 26) + 1, 1, 0, 0).unwrap();
+        l.draw_indexed_instanced(1 << 14, 1 << 13, 0, 0, 0).unwrap();
+        l.dispatch_mesh(1 << 11, 1 << 11, 2).unwrap();
+        assert!(l.cmds.is_empty());
+        let after = capped();
+        assert!(after[Capped::Dispatch as usize] >= before[Capped::Dispatch as usize] + 3);
+        assert!(after[Capped::Draw as usize] >= before[Capped::Draw as usize] + 3);
+        assert!(after[Capped::Mesh as usize] >= before[Capped::Mesh as usize] + 1);
+    }
+
+    #[test]
+    fn a_capped_draw_still_needs_its_pipeline() {
+        let mut l = NativeList::<Recording>::default();
+        assert!(l.draw_instanced(3, u32::MAX, 0, 0).is_err());
+        assert!(l.dispatch(u32::MAX, u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn the_caps_are_on_the_product_and_do_not_overflow() {
+        assert!(!groups_over_cap([MAX_GROUPS, 1, 1]));
+        assert!(groups_over_cap([MAX_GROUPS + 1, 1, 1]));
+        assert!(groups_over_cap([u64::from(u32::MAX); 3]));
+        assert!(!groups_over_cap([0, u64::from(u32::MAX), u64::from(u32::MAX)]));
+        let arrays = |v, i| DrawCall::Arrays { vertex_count: v, instance_count: i, first_vertex: 0, first_instance: 0 };
+        assert_eq!(draw_over_cap(&arrays(u32::MAX, u32::MAX)), Some(Capped::Draw));
+        assert_eq!(draw_over_cap(&arrays(1, (1 << 20) + 1)), Some(Capped::Draw));
+        assert_eq!(draw_over_cap(&arrays(1 << 6, 1 << 20)), None);
+        assert_eq!(draw_over_cap(&DrawCall::Rects), None);
+    }
+
+    /// One log line per kind: only the first call of a kind is logged.
+    #[test]
+    fn only_the_first_capped_call_of_a_kind_is_logged() {
+        // Whichever test caps a mesh dispatch first logs it; after that none is.
+        note_capped(Capped::Mesh, &"first");
+        assert!(!note_capped(Capped::Mesh, &"second"));
+        assert!(!note_capped(Capped::Mesh, &"third"));
+    }
+}
+
+#[cfg(test)]
+mod title_view_tests {
+    use super::TitleViews;
+
+    /// The address index follows inserts, removes and moves: a range query finds the live views
+    /// near it and every large one, never an entry removed or moved away.
+    #[test]
+    fn the_address_index_finds_only_live_views_near_a_change() {
+        for dense in [true, false] {
+            let mut v = TitleViews::new(16, dense);
+            v.insert(0, (0x10_0000, 256, None));
+            v.insert(1, (0x40_0000, 256, Some(1)));
+            v.insert(2, (0x80_0000, 64 << 20, Some(2)));
+            v.insert(3, (0, 0, None));
+            assert_eq!(v.near(&[(0x10_0000, 0x10_4000)]), [0, 2, 3]);
+            // A new signature over the same range, then a move far away.
+            v.insert(1, (0x40_0000, 256, Some(9)));
+            assert_eq!(v.near(&[(0x40_0000, 0x40_4000)]), [1, 2, 3]);
+            v.insert(1, (0x900_0000, 256, Some(1)));
+            assert_eq!(v.near(&[(0x40_0000, 0x40_4000)]), [2, 3], "dense {dense}: the old address stayed indexed");
+            assert_eq!(v.near(&[(0x900_0000, 0x900_4000)]), [1, 2, 3]);
+            v.remove(&0);
+            v.remove(&2);
+            v.remove(&2);
+            assert_eq!(v.near(&[(0x10_0000, 0x10_4000)]), [3], "dense {dense}: a removed view stayed indexed");
+            // A view starting in the page a change ends in, or ending just past its start.
+            v.insert(4, (0x20_3f00, 0x200, None));
+            v.insert(5, (0x1f_0000, 0x1_0001, None));
+            assert_eq!(v.near(&[(0x20_0000, 0x20_0100)]), [3, 4, 5]);
+            assert_eq!((v.len(), v.get(&1).copied()), (4, Some((0x900_0000, 256, Some(1)))));
+        }
+    }
+
+    /// Writes between looks reach the index at the next look, also when there were too many to
+    /// note one by one (the index is rebuilt), and stale indices do not pile up: a removed entry
+    /// written again over the same range is found, and the index holds a bounded count.
+    #[test]
+    fn writes_between_looks_are_indexed_by_the_next_look() {
+        let page = |a: usize| [(a, a + 0x4000)];
+        for dense in [true, false] {
+            let mut v = TitleViews::new(64, dense);
+            v.insert(0, (0x10_0000, 256, None));
+            v.insert(1, (0x40_0000, 256, None));
+            assert_eq!(v.near(&page(0x10_0000)), [0]);
+            // Removed, then written again over the same range before the next look.
+            v.remove(&0);
+            v.insert(0, (0x10_0000, 256, Some(3)));
+            assert_eq!(v.near(&page(0x10_0000)), [0], "dense {dense}: a view written again was lost");
+            // More moves than `moved` keeps, between two looks.
+            for k in 0..2 * TitleViews::SLACK as u64 {
+                v.insert(1, (0x100_0000 + (k << 20), 256, None));
+            }
+            assert!(v.rebuild && v.moved.is_empty());
+            let last = 0x100_0000 + ((2 * TitleViews::SLACK as u64 - 1) << 20);
+            assert_eq!(v.near(&page(last as usize)), [1], "dense {dense}: the rebuilt index lost a move");
+            assert_eq!(v.near(&page(0x40_0000)), [] as [usize; 0]);
+            // Moves with a look between each: the stale indices are dropped or rebuilt away.
+            for k in 0..4 * TitleViews::SLACK as u64 {
+                v.insert(1, (0x100_0000 + ((k % 64) << 20), 256, None));
+                v.near(&page(0x100_0000 + (((k as usize + 7) % 64) << 20)));
+            }
+            assert!(v.held <= 2 * v.len() + TitleViews::SLACK, "dense {dense}: {} indices held", v.held);
+            assert_eq!(v.near(&page(0x100_0000 + (63 << 20))), [1]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod title_view_cost {
+    use super::{Entries, TitleView, TitleViews};
+    use std::time::Instant;
+
+    /// What the mirror path pays per `title_views` write (`TitleViews::insert` and `remove`)
+    /// against a bare `Entries` (`title_views` before the address index), on a heap of 1 Mi
+    /// entries holding ~800,000 followed views, where most writes move a view to another address
+    /// (the worst case: a new signature over the same range costs nothing more). Also the same
+    /// writes with a look (`near`, a few changed pages) every 1,000 writes. Timing only:
+    /// `cargo test --release -p baremetal-gpu title_view_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn title_view_writes_cost_about_what_entries_writes_do() {
+        const COUNT: usize = 1 << 20;
+        const OPS: usize = 4_000_000;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut write = || {
+            let r = next();
+            let addr = 0x7_0000_0000 + (((r >> 24) % (16 << 30)) & !255);
+            let len = if r % 20_000 == 0 { 32 << 20 } else { 256 + (r >> 8) % (64 << 10) };
+            // One write in eight is a remove (the entry became a texture, or not followed).
+            ((r % COUNT as u64) as usize, (r >> 3) % 8 != 0, (addr, len & !3, Some(r)))
+        };
+        let fill: Vec<_> = (0..COUNT).map(|i| (i, true, write().2)).filter(|&(i, ..)| i % 5 != 0).collect();
+        let ops: Vec<(usize, bool, TitleView)> = (0..OPS).map(|_| write()).collect();
+        let changes: Vec<Vec<(usize, usize)>> = (0..OPS / 1000)
+            .map(|_| {
+                let a = (0x7_0000_0000 + ((next() % (16 << 30)) & !0xffff)) as usize;
+                vec![(a, a + 0x1_0000)]
+            })
+            .collect();
+        let mut entries = Entries::new(COUNT, true);
+        let mut views = TitleViews::new(COUNT, true);
+        for &(i, _, v) in &fill {
+            entries.insert(i, v);
+            views.insert(i, v);
+        }
+        let ns = |t: Instant| t.elapsed().as_nanos() as f64 / OPS as f64;
+        let t = Instant::now();
+        for &(i, add, v) in &ops {
+            if add { entries.insert(i, v); } else { entries.remove(&i); }
+        }
+        let bare = ns(t);
+        let t = Instant::now();
+        for &(i, add, v) in &ops {
+            if add { views.insert(i, v); } else { views.remove(&i); }
+        }
+        let indexed = ns(t);
+        let (mut found, t) = (0, Instant::now());
+        for (k, &(i, add, v)) in ops.iter().enumerate() {
+            if add { views.insert(i, v); } else { views.remove(&i); }
+            if k % 1000 == 999 { found += views.near(&changes[k / 1000]).len(); }
+        }
+        let looked = ns(t);
+        println!(
+            "per write: Entries {bare:.1} ns, TitleViews {indexed:.1} ns, TitleViews with a look every 1,000 writes {looked:.1} ns ({} views held, {found} found)",
+            views.len()
+        );
+        assert_eq!(entries.len(), views.len());
     }
 }

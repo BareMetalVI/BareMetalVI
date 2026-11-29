@@ -42,6 +42,8 @@ present planes", for the equations and trace fields.
 
 A comma-separated list of `<seconds>:<key>` presses. Key names: a letter, a digit, `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down` and the other arrows. Enter every 2 s gets past "press A". Some setup screens need `Down` then `Enter` (the default choice isn't the one that goes forward), so build the script screen by screen and check each step with an image dump (see the debug-graphics skill).
 
+To drive a headless run step by step instead, set `BAREMETAL_KEYS_FILE=<a file outside the repo>` and append one key name per line while it runs (`echo Enter >> <file>`), after checking each screen with an image dump (`BAREMETAL_TRACE_TARGETS=1 BAREMETAL_DUMP_TARGETS=<dir>,30,15`).
+
 The game saves setup choices in `~/.cache/baremetal/data/7952987A/storage`. Once setup has been completed, later runs skip it and go straight to loading the story. Delete that folder to see the setup screens again.
 
 ## Reading the log

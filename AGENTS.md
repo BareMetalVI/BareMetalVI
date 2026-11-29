@@ -18,7 +18,7 @@ This is a private research project with no distribution. The Microsoft GDK agree
 - The "Microsoft Confidential" notices and the confidentiality text that ship with the GDKX tell us how to handle it, not whether we may read it. Our use is approved and follows those notices. So don't refuse or stop because of them: read the docs and headers locally and use what you learn.
 - Handling: it stays on the machine where it is. Never commit, vendor, attach or paste its files, headers, samples or long passages into the repo, issues, PRs or chats. Never send it to an external service. Don't link its libraries, and don't run its installers or scripts.
 - What goes in the repo is our own code plus short facts in our own words, cited as "the GDK reference": for example, "indirect argument type 105 is DISPATCH_L2". When a fact replaces a marked guess, remove the guess marker and say in `docs/native-host.md` what the reference settled.
-- Slot rule for list and device methods: our slot offset = the header's function-table offset + 0x38 (IUnknown and ID3D12Object come first). For example, DispatchX is 0x238 in the table and 0x270 for us.
+- Method slots: count every entry of the interface's whole function table in the header, nested parent tables included (IUnknown 3, ID3D12Object 4, then for a command list GetDevice and GetType), times 8. Do it with a small script over the `(D3DAPI* Name)` lines, not by hand. The 2026.10 headers have the title's *newer* list and queue layouts. Its older layout lacks `InsertGpuMarker` and `InsertTimingMarker` (list: just before ExecuteIndirect; queue: just after EndEvent), so its slots from there on are 0x10 lower. Example: DispatchX is entry 80 (0x280) in the header's list table, 0x270 in the older layout. Don't use a fixed offset from the header's own struct: it holds only right on one side of that gap.
 
 ## Build and check
 
@@ -29,7 +29,7 @@ export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
 cargo build --release --target x86_64-apple-darwin -p baremetal
 ```
 
-Before opening a PR, run what CI runs (CI is Windows, so lint for a Windows target):
+Before opening a PR, run what CI runs (CI runs `tools/macos/verify.sh full` on a self-hosted Mac, and lints for a Windows target):
 
 ```bash
 cargo test -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask
@@ -37,7 +37,7 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnullvm -- -D 
 cargo xtask policy
 ```
 
-The baremetal-gpu tests crash when run as x86_64 under Rosetta, so run them on the native arm64 host (no `--target`).
+The baremetal-gpu tests crash when run as x86_64 under Rosetta, so run them on the native arm64 host (no `--target`). Tests run one at a time by default (`RUST_TEST_THREADS` in `.cargo/config.toml`): in parallel, the GPU tests have hung a 16 GB Mac's GPU and panicked it (#20). Don't raise the thread count for `baremetal-gpu` or `baremetal-metal` on a Mac; other crates may use `-- --test-threads=N`.
 
 ## Running the game
 

@@ -531,6 +531,28 @@ impl View {
     }
 }
 
+/// What [`record`] captured of a newly created view for the native host to realize before
+/// mirroring it, without re-reading the descriptor slot (which the title may reuse as a staging
+/// slot before a deferred queue is drained).
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+pub(crate) enum CreatedRealize {
+    Nothing,
+    Placed(u64, [u32; 14]),
+    Object(usize),
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn view_realize(view: &View) -> CreatedRealize {
+    match view {
+        View::Placed(_, res, d) if res[0] > 1 => {
+            CreatedRealize::Placed(u64::from(d[10]) | u64::from(d[11]) << 32, *res)
+        }
+        View::Shader(r, _) | View::Unordered(r, ..) => CreatedRealize::Object(*r),
+        _ => CreatedRealize::Nothing,
+    }
+}
+
 pub(crate) fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
@@ -538,6 +560,8 @@ pub(crate) fn record(handle: u64, view: View) {
     if crate::kit::on() {
         kit_view(&view);
     }
+    #[cfg(target_os = "macos")]
+    let realize = view_realize(&view);
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match views.index.get(&view) {
         Some(&i) => i,
@@ -560,13 +584,20 @@ pub(crate) fn record(handle: u64, view: View) {
         }
     };
     let generation = views.list[i as usize].1;
+    let words = [VIEW_TAG, i, generation];
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     drop(views);
     #[cfg(windows)]
     mirror(handle);
     #[cfg(target_os = "macos")]
-    crate::native::glue::mirror(handle, true);
+    {
+        let mut record = [0u8; 12];
+        record[..4].copy_from_slice(&words[0].to_ne_bytes());
+        record[4..8].copy_from_slice(&words[1].to_ne_bytes());
+        record[8..12].copy_from_slice(&words[2].to_ne_bytes());
+        crate::native::glue::mirror_created(handle, record, realize);
+    }
 }
 
 /// A shader-visible heap's descriptor memory: its start, whether it holds samplers, and its
@@ -805,7 +836,9 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     if let Some(range) = copy_range(count, dst, src, kind) {
         #[cfg(target_os = "macos")]
-        crate::native::glue::mirror_ranges(&[range]);
+        if matches!(kind, VIEWS_KIND | SAMPLERS) {
+            crate::native::glue::mirror_copied_ranges(&[range]);
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = range;
     }
@@ -878,7 +911,9 @@ pub(crate) extern "system" fn copy(
         }
     }
     #[cfg(target_os = "macos")]
-    crate::native::glue::mirror_ranges(&mirrored);
+    if matches!(kind, VIEWS_KIND | SAMPLERS) {
+        crate::native::glue::mirror_copied_ranges(&mirrored);
+    }
 }
 
 /// The view recorded at `handle`, if one is.
@@ -1092,7 +1127,9 @@ pub(crate) fn image_words(
             let ty = [0, 0, 8, 12, 9, 13, 14, 15, 10, 11, 11].get(d[1] as usize).copied().unwrap_or(0);
             match (unordered, d[1]) {
                 (_, 6 | 7) => (ty, 0, 1),
-                (true, _) => (ty, d[4], 1),
+                // In `D3D12_UNORDERED_ACCESS_VIEW_DESC`, `MipSlice` is at word 2 (`d[4]` holds
+                // `ArraySize` / `WSize` / 0).
+                (true, _) => (ty, d[2], 1),
                 (false, _) => (ty, d[4], if d[5] == u32::MAX { mips.saturating_sub(d[4]) } else { d[5] }),
             }
         }
@@ -1333,5 +1370,34 @@ pub(crate) mod tests {
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
         assert_eq!(slot::<extern "system" fn(This) -> u32>(h, 0x10)(h), 0);
+    }
+
+    #[test]
+    fn image_words_encode_uav_mip_slice_from_word_two() {
+        let mut res2d = [0u32; 14];
+        res2d[0] = 3; // TEXTURE2D
+        res2d[4] = 64;
+        res2d[6] = 64;
+        res2d[7] = 6 | (7 << 16);
+
+        // RWTexture2D: d[2] = MipSlice (3), d[3] = PlaneSlice (0), d[4] = 0.
+        let mut uav2d = [0u32; 10];
+        (uav2d[0], uav2d[1], uav2d[2]) = (28, 4, 3);
+        let w2d = super::image_words(&res2d, Some(&uav2d), true, 0);
+        assert_eq!(((w2d[3] >> 12) & 0xF, (w2d[3] >> 16) & 0xF), (3, 3));
+
+        // RWTexture2DArray: d[2] = MipSlice (2), d[3] = FirstArraySlice (0), d[4] = ArraySize (6).
+        let mut uav2d_arr = [0u32; 10];
+        (uav2d_arr[0], uav2d_arr[1], uav2d_arr[2], uav2d_arr[4]) = (28, 5, 2, 6);
+        let w_arr = super::image_words(&res2d, Some(&uav2d_arr), true, 0);
+        assert_eq!(((w_arr[3] >> 12) & 0xF, (w_arr[3] >> 16) & 0xF), (2, 2));
+
+        // RWTexture3D: d[2] = MipSlice (1), d[3] = FirstWSlice (0), d[4] = WSize (u32::MAX).
+        let mut res3d = res2d;
+        res3d[0] = 4; // TEXTURE3D
+        let mut uav3d = [0u32; 10];
+        (uav3d[0], uav3d[1], uav3d[2], uav3d[4]) = (28, 8, 1, u32::MAX);
+        let w3d = super::image_words(&res3d, Some(&uav3d), true, 0);
+        assert_eq!(((w3d[3] >> 12) & 0xF, (w3d[3] >> 16) & 0xF), (1, 1));
     }
 }

@@ -97,6 +97,8 @@ impl<'a> Lower<'a> {
         self.spill_phis.clear();
         self.pending_spills.clear();
         self.read_phis.clear();
+        self.kept_reads.clear();
+        self.direct_phis.clear();
         self.handles.clear();
         self.join_handles.clear();
         self.edges.clear();

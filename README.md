@@ -32,12 +32,12 @@ These numbers are our own estimates, not measurements. The shader figure is coun
 | Input (keyboard and controllers) | `█████████░` | 90% | Taps get lost at very low frame rates |
 | Audio | `████████░░` | 80% | Reverb and convolution effects are silent |
 | Shader translation | `█████████░` | 93% | About 1,500 of 21,600 shaders are still refused; a few translate wrongly |
-| Loading into the story | `███████░░░` | 70% | The world takes about 4 minutes to appear; cold shader cache after translator changes |
+| Loading into the story | `███████░░░` | 70% | The world takes about 4 minutes to appear; after a translator change, about 70 s of shader preparation (with a progress bar) before the title starts |
 | Picture correctness in the world | `██████░░░░` | 60% | Speckles on dark surfaces, some draws dropped, depth-twin and typed-view faults |
 | Lighting | `██████░░░░` | 55% | Interior now lit; shadows and ray-traced passes are not verified |
 | Stability in the world | `█████░░░░░` | 50% | A freeze about 2 minutes in, GPU time-outs, a crash at the first mission's preload |
 | Frame rate in the world | `█░░░░░░░░░` | 8% | 1 to 3 fps against a 30 fps target |
-| Running without Rosetta (arm64 recompile) | `██░░░░░░░░` | 20% | Boots to its intro; paused |
+| Running without Rosetta (arm64 recompile) | `██░░░░░░░░` | 20% | On `dev` since #160: ran 10 minutes without a crash on its pre-merge branch, no faster than Rosetta; not yet run on `dev`; follow-ups in #166 |
 | **Overall, toward a playable first hour** | `██████░░░░` | **~62%** | |
 
 ### What works
