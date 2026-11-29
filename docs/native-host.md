@@ -1543,6 +1543,20 @@ theirs. `BAREMETAL_MSC_UNALIGNED_TYPED=0` leaves it off (the A/B). Only a view t
 falls back to `write_buffer`. Both are counted by format and byte past the aligned start and
 logged with the running count at the 1st, 2nd, 4th, ... and every 4096th view of each (info when
 taken, warn when it falls back; the message starts `typed buffer view offset is not aligned`).
+**The size of such a view (#203).** `getDimensions` of a typed buffer is the texture buffer's
+width, and the converter does not take the entry's element offset off it, so a program that read
+its view's `NUM_RECORDS` (dword 2, as the console compiler sizes a loop) got `NumElements` plus the
+skipped elements. DXIL cannot read the entry's metadata. On this host (`zero_copy_memory`) the
+translator instead reads a typed buffer's dword 2, where the program reads it as a number, from
+the view addresses (`Lower::typed_records`): there it is the view's own element count
+(`descriptors::buffer_words`). It keeps `getDimensions` where the table holds 0 (a null view, an
+entry the host did not describe), for a descriptor that does not start a heap record, and for one
+from neither a table nor the heap. A view that fell back to `write_buffer`, whose `get_width()`
+reads 0, now reads its count too. Raw and structured views keep `getDimensions`, which is right
+for them, and so do typed loads whose size the program never reads. D3D12's typed views start at
+the view, so its options keep `getDimensions`. Tests: `heap_tests::formatted_buffer_stores_and_loads_through_structured_and_typed_uavs`
+(views at +4, +8 and +12 bytes read 16, not 16 + the skip),
+`gfx_refusal_tests::a_typed_buffers_record_count_on_the_metal_host_comes_from_the_view_addresses`.
 Before (27 November), every such view fell back to a raw entry with no texture
 (word 1 = 0), so its typed loads read 0 and its typed stores were lost: world runs had an `Rg32Float`
 view 8 bytes into a unit and an `R16Uint` view 2 bytes into one (`typed_views_that_start_inside_a_16_byte_unit_read_and_write_the_titles_elements`,
