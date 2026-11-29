@@ -1062,3 +1062,63 @@ fn a_wave32_program_reads_vcc_hi_before_writing_it_as_zero() {
         }
     }
 }
+
+/// Wave64: an opaque mask read as a pair whose high dword is not its low dword's own
+/// (`s_mov_b32 s11, 0` after a pair is written) is refused wherever it is used. `Atom::Opaque`
+/// stands for the low dword and lowers with that dword's own high dword (`structure::pair_high`),
+/// so console lanes 32-63 took the old high bits where the console takes 0 (#236). Such a pair is
+/// an `Atom::Split`, which lowers as a refusal: in a select, in EXEC, in a mask built from it,
+/// through a 64-bit add pair.
+/// The same programs without the `s_mov_b32` still translate.
+#[test]
+fn an_opaque_mask_with_a_high_dword_written_apart_is_refused() {
+    const MOV_HIGH: u32 = 0xBE8B_0380; // s_mov_b32 s11, 0
+    const SELECT: [u32; 2] = [
+        0xD501_0001, // v_cndmask_b32_e64 v1, 0, 1, s[10:11]
+        0x0029_0280,
+    ];
+    // One instruction writes both dwords, as a load would; the pass can't see into it.
+    const GETPC: [u32; 1] = [0xBE8A_1F00]; // s_getpc_b64 s[10:11]
+    // A 64-bit add: the high dword is the s_addc_u32's (review of #249).
+    const ADD: [u32; 3] = [
+        0x7E00_0501, // v_readfirstlane_b32 s0, v1
+        0x800A_8100, // s_add_u32 s10, s0, 1
+        0x820B_8000, // s_addc_u32 s11, s0, 0
+    ];
+    // The pair as EXEC (review of #249).
+    const SAVEEXEC: [u32; 2] = [
+        0xBE8C_240A, // s_and_saveexec_b64 s[12:13], s[10:11]
+        0x7E02_0281, // v_mov_b32 v1, 1
+    ];
+    // A low dword written alone, then read with two high dwords: no single one is its own
+    // (review of #249).
+    const ALONE: [u32; 5] = [
+        0x7D82_0085, // v_cmp_lt_u32_e32 vcc, 5, v0
+        0xBE8A_046A, // s_mov_b64 s[10:11], vcc
+        0xBE8A_1D85, // s_bitset1_b32 s10, 5
+        0xD501_0001, // v_cndmask_b32_e64 v1, 0, 1, s[10:11]
+        0x0029_0280,
+    ];
+    // A mask built from the pair under another low dword (review of #249).
+    const DERIVED: [u32; 3] = [
+        0x878C_0A7E, // s_and_b64 s[12:13], exec, s[10:11]
+        0xD501_0001, // v_cndmask_b32_e64 v1, 0, 1, s[12:13]
+        0x0031_0280,
+    ];
+    let cases: [(&str, &[u32], &[u32]); 5] = [
+        ("a select of a loaded pair", &GETPC, &SELECT),
+        ("a select of a 64-bit add", &ADD, &SELECT),
+        ("EXEC from a loaded pair", &GETPC, &SAVEEXEC),
+        ("a mask built from a loaded pair", &GETPC, &DERIVED),
+        ("a low dword written alone, read with two highs", &ALONE, &SELECT),
+    ];
+    for (what, make, read) in cases {
+        let whole: Vec<u32> = [make, read].concat();
+        let split: Vec<u32> = [make, &[MOV_HIGH], read].concat();
+        for wave32_host in [true, false] {
+            lowered(&whole, 64, wave32_host).unwrap_or_else(|e| panic!("{what}, whole pair: {e:?}"));
+            let r = lowered(&split, 64, wave32_host);
+            assert!(r.is_err(), "{what}, wave32_host {wave32_host}: a split pair translated");
+        }
+    }
+}

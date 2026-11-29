@@ -861,7 +861,7 @@ fn selects_by_lane_set(st: &Structured, i: &Inst) -> bool {
     let Some(&Operand::Scalar { code, .. }) = v.src.get(2) else { return false };
     let mask = i.read(Reg::S(code)).and_then(|m| st.masks.get(&m).or_else(|| st.other.get(&m)));
     mask.is_some_and(|&m| {
-        st.bools.support(m).iter().any(|a| matches!(a, Atom::Opaque(_) | Atom::Constant(_)))
+        st.bools.support(m).iter().any(|a| matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Constant(_)))
     })
 }
 
@@ -1304,7 +1304,7 @@ impl<'a> Lower<'a> {
                         x.st.bools
                             .support(g)
                             .iter()
-                            .any(|a| matches!(a, Atom::Opaque(_) | Atom::Constant(_)))
+                            .any(|a| matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Constant(_)))
                     })
                 };
             let wave = if x.native.wave64 { 64 } else { 32 };
@@ -3778,7 +3778,7 @@ impl<'a> Lower<'a> {
             .support(m)
             .into_iter()
             .filter_map(|a| match a {
-                Atom::Lane(x) | Atom::Uniform(x) | Atom::Phi(x) | Atom::Quad(x) | Atom::Opaque(x) => Some(x),
+                Atom::Lane(x) | Atom::Uniform(x) | Atom::Phi(x) | Atom::Quad(x) | Atom::Opaque(x) | Atom::Split(x) => Some(x),
                 Atom::Constant(_) => None,
             })
             .chain([v])
@@ -5561,6 +5561,8 @@ impl<'a> Lower<'a> {
 
     fn atom(&mut self, atom: Atom, at: usize) -> Result<V, Why> {
         match atom {
+            // Its high dword is not its low dword's own (`structure::pair_high`, #236).
+            Atom::Split(_) => Err("an opaque lane mask read with another high dword than its own"),
             Atom::Lane(v) => self.lane_bits.get(&v).copied().ok_or_else(|| {
                 self.lane_fail
                     .get(&v)
@@ -5784,70 +5786,7 @@ impl<'a> Lower<'a> {
         if !self.x.native.wave64 {
             return None;
         }
-        let p = self.x.p;
-        let pick = |reg: Reg| match reg {
-            Reg::S(c) => Some(Reg::S(c + 1)),
-            _ => None,
-        };
-        if let Some(&(reg, _)) = p.inputs.iter().find(|i| i.1 == lo) {
-            let h = pick(reg)?;
-            return p.inputs.iter().find(|i| i.0 == h).map(|i| i.1);
-        }
-        if let Some(&(b, i)) = self.phi_at.get(&lo) {
-            let h = pick(p.blocks[b].phis[i].reg)?;
-            return p.blocks[b]
-                .phis
-                .iter()
-                .find(|q| q.reg == h)
-                .map(|q| q.value);
-        }
-        let b = *self.def_block.get(&lo)?;
-        let inst = p.blocks[b]
-            .insts
-            .iter()
-            .find(|i| i.writes.iter().any(|w| w.1 == lo))?;
-        let &(reg, _) = inst.writes.iter().find(|w| w.1 == lo)?;
-        let hreg = pick(reg)?;
-        if let Some(hi) = inst.write(hreg) {
-            return Some(hi);
-        }
-        // Split 64-bit add/sub pair: `s_sub_u32` + `s_subb_u32` (or `s_add_u32`
-        // + `s_addc_u32`) sharing SCC into adjacent SGPRs.
-        if let Some(scc) = inst.write(Reg::Scc)
-            && matches!(inst.name(), "s_sub_u32" | "s_add_u32")
-            && let Some(hi) = p.blocks[b].insts.iter().find_map(|u| {
-                (matches!(u.name(), "s_subb_u32" | "s_addc_u32")
-                    && u.read(Reg::Scc) == Some(scc))
-                .then(|| u.write(hreg))
-                .flatten()
-            })
-        {
-            return Some(hi);
-        }
-        // Fallback: a 2-dword scalar operand reading `lo` alongside `reg + 1`.
-        let mut found = None;
-        for block in &p.blocks {
-            for u in &block.insts {
-                let ops: &[Operand] = match &u.fields {
-                    Fields::Sop { src, .. } => src,
-                    Fields::Valu(v) => &v.src,
-                    _ => continue,
-                };
-                for op in ops {
-                    if let Operand::Scalar { code, dwords: 2 } = *op
-                        && u.read(Reg::S(code)) == Some(lo)
-                        && let Some(h) = u.read(Reg::S(code + 1))
-                    {
-                        match found {
-                            None => found = Some(h),
-                            Some(prev) if prev == h => {}
-                            Some(_) => return None,
-                        }
-                    }
-                }
-            }
-        }
-        found
+        crate::structure::pair_high(self.x.p, lo)
     }
 
     /// Whether a constant lane mask repeats identically in every 4-lane quad.
@@ -18328,7 +18267,8 @@ impl<'a> Lower<'a> {
                 | Atom::Uniform(v)
                 | Atom::Phi(v)
                 | Atom::Quad(v)
-                | Atom::Opaque(v) => Some(v),
+                | Atom::Opaque(v)
+                | Atom::Split(v) => Some(v),
                 Atom::Constant(_) => None,
             };
             if v.is_some_and(|v| tainted.contains(&v)) {
@@ -19248,7 +19188,7 @@ impl<'a> Lower<'a> {
                         if let Some(&m) = self.x.st.other.get(&arg)
                             && (uniform || !self.mask_differs_on_edge(b, &phi.args, n, m))
                             && !self.x.st.bools.support(m).iter().any(|a| {
-                                matches!(a, Atom::Opaque(_) | Atom::Quad(_))
+                                matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Quad(_))
                             }) =>
                     {
                         self.boolean(m, qb).map_err(|w| unsupported(offset, w))?
