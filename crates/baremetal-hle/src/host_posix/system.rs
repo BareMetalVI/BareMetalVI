@@ -869,12 +869,15 @@ pub extern "system" fn GetLogicalProcessorInformation(out: *mut u8, length: *mut
 }
 
 pub extern "system" fn IsProcessorFeaturePresent(feature: u32) -> i32 {
-    // SSE and later, RDTSC, NX, cmpxchg16b, XSAVE, AVX, AVX2, RDRAND: the console's CPU has them.
+    // SSE and later, RDTSC, NX, cmpxchg16b, XSAVE, RDRAND: the console's CPU has them.
+    // AVX and AVX2 (39, 40) only on the arm64 path, whose recompiled code lifts them; under
+    // Rosetta the answer stays as it was before that port (#166).
+    // guess: the console's own answer includes AVX and AVX2 (its Zen 2 has them).
     // Not `__fastfail` (23): a failure then goes through `abort`, which we log.
-    i32::from(matches!(
-        feature,
-        6 | 8 | 10 | 12 | 13 | 14 | 17 | 28 | 36 | 37 | 38 | 39 | 40
-    ))
+    i32::from(
+        matches!(feature, 6 | 8 | 10 | 12 | 13 | 14 | 17 | 28 | 36 | 37 | 38)
+            || cfg!(target_arch = "aarch64") && matches!(feature, 39 | 40),
+    )
 }
 
 pub extern "system" fn IsDebuggerPresent() -> i32 {
@@ -2988,12 +2991,16 @@ pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_consoles_cpu_has_avx_and_avx2() {
+    fn the_consoles_cpu_has_avx_and_avx2_on_the_arm64_path() {
         use super::IsProcessorFeaturePresent as present;
-        // PF_AVX_INSTRUCTIONS_AVAILABLE, PF_AVX2_INSTRUCTIONS_AVAILABLE, with the SSE levels they build on.
-        for feature in [6, 10, 13, 36, 37, 38, 39, 40] {
+        // The SSE levels AVX builds on, on every host.
+        for feature in [6, 10, 13, 36, 37, 38] {
             assert_eq!(present(feature), 1, "feature {feature}");
         }
+        // PF_AVX_INSTRUCTIONS_AVAILABLE, PF_AVX2_INSTRUCTIONS_AVAILABLE: for recompiled code on
+        // arm64 only; the Rosetta path keeps its answer from before that port (#166).
+        let avx = i32::from(cfg!(target_arch = "aarch64"));
+        assert_eq!((present(39), present(40)), (avx, avx));
         // AVX-512 (41) and the ARM codes are not.
         assert_eq!(present(41), 0);
         assert_eq!(present(29), 0);

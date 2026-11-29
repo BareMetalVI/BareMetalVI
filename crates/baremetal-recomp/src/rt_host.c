@@ -22,7 +22,8 @@ void rt_trap(const char *why) {
   if (dladdr(__builtin_return_address(0), &di) && di.dli_sname)
     fprintf(stderr, "rt_trap: %s (in %s, %s)\n", why, di.dli_sname, di.dli_fname ? di.dli_fname : "?");
   else fprintf(stderr, "rt_trap: %s\n", why);
-  if (getenv("RT_TRAP_TLS") && tl_gs) { u64 *arr = *(u64 **)(tl_gs + 0x58); fprintf(stderr, "rt_trap: gs=%p tls_array=%p [0]=%llx [1]=%llx epoch0=%d\n", (void*)tl_gs, (void*)arr, arr ? (unsigned long long)arr[0] : 0, arr ? (unsigned long long)arr[1] : 0, arr && arr[0] ? *(int*)(arr[0] + 4) : 0); }
+  /* BAREMETAL_TRAP_TLS=1: also the thread's TLS array (its first two slots and the first one's epoch). */
+  if (getenv("BAREMETAL_TRAP_TLS") && tl_gs) { u64 *arr = *(u64 **)(tl_gs + 0x58); fprintf(stderr, "rt_trap: gs=%p tls_array=%p [0]=%llx [1]=%llx epoch0=%d\n", (void*)tl_gs, (void*)arr, arr ? (unsigned long long)arr[0] : 0, arr ? (unsigned long long)arr[1] : 0, arr && arr[0] ? *(int*)(arr[0] + 4) : 0); }
   abort();
 }
 
@@ -122,10 +123,11 @@ static void import_call(Cpu *c, const RtImport *m) {
   const RtImport *saved_imp = rt_cur_imp;
   rt_cur = c;
   rt_cur_imp = m;
-  /* RT_TRACE_IMPORTS=1: one line per import call (thread, name, the first four integer arguments, and the result
-   * below), the sequence to compare against another host. */
+  /* BAREMETAL_TRACE_IMPORTS=1 (the switch the Rosetta path's bridge reads, `0` off as there): one line per import
+   * call (thread, name, the first four integer arguments, and the result below), the sequence to compare against
+   * another host. */
   static int trace = -1;
-  if (trace < 0) trace = getenv("RT_TRACE_IMPORTS") != 0;
+  if (trace < 0) { const char *v = getenv("BAREMETAL_TRACE_IMPORTS"); trace = v && strcmp(v, "0") != 0; }
   if (trace) {
     uint64_t tid; pthread_threadid_np(0, &tid);
     fprintf(stderr, "imp t%llu %s(%llx,%llx,%llx,%llx)\n", (unsigned long long)tid, m->name, (unsigned long long)c->r[1], (unsigned long long)c->r[2], (unsigned long long)c->r[8], (unsigned long long)c->r[9]);
@@ -287,8 +289,9 @@ u64 rt_call_guest(u64 target, const u64 *args, u32 n, u32 fmask, u64 *xmm0) {
 /* ---- CPUID, XGETBV, RDTSC: the console's CPU ----
  * The Xbox Series X is a custom Zen 2 part (8 cores, 16 threads, 3.8 GHz, AVX2/FMA/BMI2/AES/PCLMUL/SHA/ADX, no
  * AVX-512). What victory-hle reports (IsProcessorFeaturePresent: SSE..SSE4.2, RDTSC, NX, CX16, XSAVE, RDRAND) is a
- * subset of this. The family/model and brand string are those of a retail Zen 2 (family 17h, model 71h) with the
- * console's core count; the title's own CPU checks are the only consumer, so only feature bits matter. */
+ * subset of this. Guess: the family/model and brand string are those of a retail Zen 2 (family 17h, model 71h) with
+ * the console's core count, not read from a console; the title's own CPU checks are the only consumer, so only
+ * feature bits matter. */
 #define B(n) (1u << (n))
 static const u32 F1_ECX = B(0) | B(1) | B(3) | B(9) | B(12) | B(13) | B(19) | B(20) | B(22) | B(23) | B(25) | B(26) | B(27) | B(28) | B(29) | B(30);
 /* SSE3 PCLMUL MONITOR SSSE3 FMA CX16 SSE4.1 SSE4.2 MOVBE POPCNT AES XSAVE OSXSAVE AVX F16C RDRAND (no hypervisor bit) */

@@ -1,22 +1,35 @@
 //! The graphics state of the console's pipelines.
 //!
-//! Observed at run time (`BAREMETAL_TRACE_MISSING=<bytes>` on device slot 0x1b8): a description made
-//! by device method 0x1c8 carries shaders and a register image but no blend, rasterizer or depth
-//! state. The title adds those with device method 0x1b8, `(this, base, count, records, iid, out)`:
-//! `base` is the pipeline 0x1c8 made, `records` is `count` records of [`RECORD_WORDS`] dwords, and
-//! the result (the pipeline state's IID) is the pipeline to draw with. A record is a tag and then
-//! the D3D12 structure of its kind, as the PC API lays it out:
+//! Device method 0x1b8 is CreateDerivedGraphicsPipelineStateX (the GDK reference), `(this, base,
+//! count, records, iid, out)`: `base` is the pipeline 0x1c8 (DeserializeGraphicsPipelineStateX)
+//! made, `records` is `count` records of [`RECORD_WORDS`] dwords, and the result (the pipeline
+//! state's IID) is the pipeline to draw with. A record is the reference's derived state
+//! description: a type and then the structure of that type (a union, the blend description the
+//! largest):
 //!
 //! | tag | structure |
 //! |-----|-----------|
-//! | 0 | `D3D12_DEPTH_STENCIL_DESC` (stencil masks packed in one dword, as the stream's) |
-//! | 1 | `D3D12_RASTERIZER_DESC` |
-//! | 2 | `D3D12_BLEND_DESC` |
-//! | 5 | seen with depth records only; its words are not understood and it is ignored |
+//! | 0 | depth-stencil: `D3D12_DEPTH_STENCIL_DESC` (stencil masks packed in one dword, as the stream's) |
+//! | 1 | rasterizer: `D3D12_RASTERIZER_DESC` |
+//! | 2 | blend: `D3D12_BLEND_DESC` |
+//! | 3 | sample mask (one dword); not seen |
+//! | 4 | pixel shader options; not seen |
+//! | 5 | depth-stencil options, seen with depth records |
+//! | 6 | shader limits; not seen |
+//! | 7 | tessellation parameters; not seen |
 //!
-//! What a record leaves out keeps D3D12's defaults ([`Graphics::default`]). Target formats and
-//! topology are in no record: a draw has them from its bound targets and `IASetPrimitiveTopology`
-//! ([`graphics_state_for`]).
+//! Shortcut: tags 3 to 7 are ignored. Tag 5 is four 32-bit switches (back faces' depth and stencil
+//! results off, depth bounds off, color writes on a depth fail, no color writes on a depth pass),
+//! then the back faces' stencil read and write masks and four 8-bit stencil reference values (test
+//! front, test back, operation front, operation back).
+//!
+//! A pipeline 0x1c8 makes carries its state in its packet (the register image: the reference lists
+//! blend, rasterizer, depth-stencil and target state there), and a derived pipeline keeps whatever
+//! its records leave out from `base` (the reference: "any state not overridden" is the source
+//! pipeline's). That is what `variant::create_variant` does: it starts from a copy of `base`'s
+//! state, which is [`Graphics::default`] unless the guessed path read state from the register
+//! image (`Graphics::guess_from`). Target formats and topology are in no record: a draw has them
+//! from its bound targets and `IASetPrimitiveTopology` ([`graphics_state_for`]).
 
 use super::state::Graphics;
 use baremetal_backend::resources::Format;

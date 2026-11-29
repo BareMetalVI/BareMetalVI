@@ -60,6 +60,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    #[cfg(target_os = "macos")]
+    digest: [u8; 32],
     /// The container's length, as logged once its bytes are gone.
     size: usize,
     /// Classified before prewarming can release the container.
@@ -197,9 +199,12 @@ fn with_first_binds<R>(f: impl FnOnce(&mut crate::prewarm::FirstBinds) -> R) -> 
 
 impl Shader {
     fn new(stage: &'static str, bytes: &[u8]) -> Shader {
+        let digest = blake3::hash(bytes);
         Shader {
             stage,
-            hash: blake3::hash(bytes).to_hex()[..16].to_owned(),
+            hash: digest.to_hex()[..16].to_owned(),
+            #[cfg(target_os = "macos")]
+            digest: *digest.as_bytes(),
             size: bytes.len(),
             #[cfg(target_os = "macos")]
             builder: stage == "compute" && is_builder_container(bytes),
@@ -262,7 +267,7 @@ pub(crate) struct Linked {
 #[cfg(target_os = "macos")]
 type LinkKey = ([u8; 32], Option<[u8; 32]>);
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn link_key(mesh: &[u8], pixel: Option<&[u8]>) -> LinkKey {
     (*blake3::hash(mesh).as_bytes(), pixel.map(|p| *blake3::hash(p).as_bytes()))
 }
@@ -332,20 +337,26 @@ fn linked_slots() -> &'static LinkedMap {
 
 #[cfg(target_os = "macos")]
 impl Shader {
-    /// Whether [`Self::native_linked`] already has `(self, pixel)` in memory or in the on-disk
-    /// linked shader cache (`#112`).
-    pub(crate) fn linked_ready(&self, pixel: Option<&Shader>) -> bool {
-        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        let key = link_key(&mesh, ps.as_deref());
-        if linked_slots()
+    fn linked_key(&self, pixel: Option<&Shader>) -> LinkKey {
+        (self.digest, pixel.map(|shader| shader.digest))
+    }
+
+    /// A linked result already in memory, including a cached refusal.
+    fn linked_in_memory(&self, pixel: Option<&Shader>) -> bool {
+        linked_slots()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
+            .get(&self.linked_key(pixel))
             .is_some_and(|slot| slot.get().is_some())
-        {
+    }
+
+    /// Whether [`Self::native_linked`] already has the result in memory or on disk.
+    pub(crate) fn linked_ready(&self, pixel: Option<&Shader>) -> bool {
+        if self.linked_in_memory(pixel) {
             return true;
         }
+        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
         let settings = linked_settings(&crate::native::shaders::options(), crate::native::shaders::mesh_fit());
         crate::linked_cache::present(&mesh, ps.as_deref(), &settings)
     }
@@ -355,9 +366,7 @@ impl Shader {
     /// `BAREMETAL_MESH_FIT=0` it is left as linked). Kept in memory per `(mesh, pixel)` pair and
     /// persisted on disk through [`crate::linked_cache`].
     pub(crate) fn native_linked(&self, pixel: Option<&Shader>) -> Result<Linked, String> {
-        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        let key = link_key(&mesh, ps.as_deref());
+        let key = self.linked_key(pixel);
         let slot = Arc::clone(
             linked_slots()
                 .lock()
@@ -366,6 +375,8 @@ impl Shader {
                 .or_insert_with(|| Arc::new(OnceLock::new())),
         );
         slot.get_or_init(|| {
+            let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
             let options = crate::native::shaders::options();
             let fit = crate::native::shaders::mesh_fit();
             let settings = linked_settings(&options, fit);
@@ -624,6 +635,35 @@ pub(crate) fn native_stages(
     let p = pipeline(this);
     let stages = p.shaders.iter().map(|s| (s.stage, s.clone())).collect();
     Some((stages, p.graphics.as_deref().cloned()))
+}
+
+/// The owned stages of a described mesh pipeline whose linked result still needs preparation.
+#[cfg(target_os = "macos")]
+pub(crate) fn cold_mesh_stages(this: This) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    p.graphics.as_ref()?;
+    if p.shaders.iter().any(|stage| !matches!(stage.stage, "mesh" | "pixel")) {
+        return None;
+    }
+    let mesh = p.shaders.iter().find(|stage| stage.stage == "mesh")?;
+    let pixel = p.shaders.iter().find(|stage| stage.stage == "pixel");
+    (!mesh.linked_in_memory(pixel.map(Arc::as_ref))).then(|| (mesh.clone(), pixel.cloned()))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn failed_mesh_link_is_ready_only_for_the_same_stage_pair() {
+    let mesh = Shader::for_test("mesh", b"off-lock mesh cache test, non-container");
+    let pixel = Shader::for_test("pixel", b"off-lock mesh cache test, pixel");
+    let other = Shader::for_test("pixel", b"off-lock mesh cache test, other pixel");
+    assert!(!mesh.linked_in_memory(Some(&pixel)));
+    assert!(mesh.native_linked(Some(&pixel)).is_err());
+    assert!(mesh.linked_in_memory(Some(&pixel)));
+    assert!(!mesh.linked_in_memory(Some(&other)));
+    assert!(!mesh.linked_in_memory(None));
 }
 
 /// Stage names, in description order.
@@ -944,10 +984,16 @@ pub(crate) fn console_compute() -> bool {
     *ON.get_or_init(|| console_pipelines() || std::env::var_os("BAREMETAL_CONSOLE_COMPUTE").is_some_and(|v| v == "1"))
 }
 
-/// Device methods 0x1c8 and 0x218: a pipeline state from a console description whose layout is
-/// not known yet (`(desc, iid, out)`, the pipeline state's IID; title+0x2477578 and +0x24800d5).
-/// With graphics inference enabled on macOS, read the shader pieces of the first slot.
-/// shortcut: outside the inferred path, the pipeline has no shaders until the description is decoded.
+/// Device methods 0x1c8 and 0x218, the GDK reference's DeserializeGraphicsPipelineStateX and
+/// DeserializeComputePipelineStateX (`(desc, iid, out)`, the pipeline state's IID;
+/// title+0x2477578 and +0x24800d5): a pipeline from the pieces a serialized one was made of.
+/// The graphics description, by the reference: the root signature (+0), then (pointer, size)
+/// pairs from +8: 0 the packet (the register image), 1 its metadata, then code and metadata of
+/// each hardware stage: 2/3 PS, 4/5 VS, 6/7 GS (where GFX10 runs vertex work as NGG), 8/9 ES,
+/// 10/11 HS, 12/13 LS, 14/15 FS (0x108 bytes in all). With graphics inference enabled on macOS,
+/// the pieces of PS and VS or GS are read.
+/// shortcut: ES, HS, LS and FS are not read, so a tessellated pipeline is drawn without its
+/// hull and domain work; outside the inferred path the pipeline has no shaders.
 pub(crate) extern "system" fn create_unread_1c8(
     _: This,
     desc: *const u8,
@@ -956,6 +1002,16 @@ pub(crate) extern "system" fn create_unread_1c8(
 ) -> HRESULT {
     if !console_pipelines() {
         return object::E_NOTIMPL;
+    }
+    if !desc.is_null() && crate::kit::on() {
+        // SAFETY: the title passes a description of this layout: 16 (pointer, size) pairs from +8.
+        let pairs: [(usize, usize); 16] = std::array::from_fn(|i| unsafe {
+            (desc.add(8 + 16 * i).cast::<usize>().read_unaligned(), desc.add(16 + 16 * i).cast::<usize>().read_unaligned())
+        });
+        let unread = unread_stages(&pairs);
+        if !unread.is_empty() {
+            crate::kit::note("graphics stages not read:", || unread.join(" "));
+        }
     }
     // `BAREMETAL_GUESS_GRAPHICS=1`: a pipeline from the pieces of the first slot, with the
     // inferred state of `baremetal_shader::emit::graphics` and `native::state::Graphics::guessed`.
@@ -999,8 +1055,20 @@ pub(crate) extern "system" fn create_unread_1c8(
     create_unread_at(0x1c8, desc, iid, out)
 }
 
-/// The vertex and pixel shader containers of the slot at `slot` of a graphics description (pairs
-/// 4/5 and 2/3: code and metadata) as guessed pipelines have them. An empty stage list is a
+/// The stages of a graphics description's (pointer, size) pairs that have pieces we never read:
+/// ES (pairs 8/9), HS (10/11), LS (12/13) and FS (14/15). HS or LS means a tessellated pipeline,
+/// drawn without its hull and domain work.
+pub(crate) fn unread_stages(pairs: &[(usize, usize); 16]) -> Vec<&'static str> {
+    [(8, "ES"), (10, "HS"), (12, "LS"), (14, "FS")]
+        .into_iter()
+        .filter(|&(pair, _)| pairs[pair] != (0, 0) || pairs[pair + 1] != (0, 0))
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// The vertex and pixel shader containers of a graphics description's pairs at `slot` (pairs
+/// 4/5 VS or 6/7 GS, and 2/3 PS: code and metadata; see [`create_unread_1c8`]) as guessed
+/// pipelines have them. An empty stage list is a
 /// slot without a vertex piece.
 ///
 /// # Safety
@@ -1034,7 +1102,8 @@ unsafe fn graphics_containers(slot: *const u8) -> Result<Vec<Arc<Shader>>, &'sta
             Err("a graphics piece whose shader could not be inferred")
         }
     };
-    // The vertex shader is pair 4/5, or pair 6/7 when that is empty (observed; the pairs vary).
+    // The vertex program is the VS stage (pair 4/5), or the GS stage (pair 6/7) when that is
+    // empty: GFX10 runs vertex work in the GS stage as NGG primitive shaders.
     let (code, meta) = match (piece(4), piece(5)) {
         (Some(code), Some(meta)) => (code, meta),
         _ => match (piece(6), piece(7)) {
@@ -1059,7 +1128,9 @@ unsafe fn graphics_containers(slot: *const u8) -> Result<Vec<Arc<Shader>>, &'sta
 /// 0x60-byte record, the pieces an `FSPX` part is made of (observed at run time, as the console
 /// runtime takes them): pointer and size of the pipeline registers (kind 0, 0x1c bytes), of the
 /// hash (kind 1, 0x14), of the GFX10 code (kind 6) and of the metadata (kind 7); more fields
-/// follow that are not read. The root signature's blob goes into the part too
+/// follow that are not read. The GDK reference's DeserializeComputePipelineStateX description
+/// agrees: the root signature, then the packet, its metadata, and the CS stage's code and
+/// metadata, and nothing after (0x48 bytes), so what follows is not part of it. The root signature's blob goes into the part too
 /// ([`baremetal_shader::native::FSPX_ROOT_SIGNATURE`]): it sizes the program's root constants.
 pub(crate) extern "system" fn create_compute_pieces(
     _: This,
@@ -1610,6 +1681,18 @@ mod tests {
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
             ["0123456789abcdef", "0011223344556677"]
         );
+    }
+
+    /// A description's ES, HS, LS and FS pieces are named when either of their pairs is set.
+    #[test]
+    fn unread_stages_names_the_pieces_we_skip() {
+        let mut pairs = [(0usize, 0usize); 16];
+        pairs[2] = (0x1000, 0x40);
+        pairs[4] = (0x2000, 0x80);
+        assert!(super::unread_stages(&pairs).is_empty(), "PS and VS are read");
+        pairs[11] = (0x3000, 0x20);
+        pairs[12] = (0x4000, 0x100);
+        assert_eq!(super::unread_stages(&pairs), ["HS", "LS"]);
     }
 
     use super::*;

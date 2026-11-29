@@ -1,36 +1,56 @@
-//! Compiled pipeline states kept across runs in an `MTLBinaryArchive` (one file in the library
-//! cache's folder, `disk::use_dir`). A pipeline is looked up in the archive first (failing on a
-//! miss); a miss is compiled as before and added. The archive is written back every few seconds
-//! while pipelines are being added (on a thread of its own: a write takes about half a second
-//! and the frame's thread used to wait for it), and when the backend is dropped, so a run that
-//! is killed loses at most the last few seconds' pipelines. A file Metal refuses (another GPU or
-//! OS) is replaced by an empty archive.
+//! Compiled pipeline states kept across runs in `MTLBinaryArchive`s, one file a run in the library
+//! cache's folder (`disk::use_dir`). A run loads every archive file of its GPU, newest first, up
+//! to [`MAX_ARCHIVE_BYTES`] and [`MAX_ARCHIVE_FILES`], and looks a pipeline up in all of them first
+//! (failing on a miss); a miss is compiled as before and queued for an archive of the run's own,
+//! which only that run writes. The `pipeline-archive` thread adds what is queued and writes that
+//! archive every few seconds (a write takes from half a second to several seconds, and no lookup
+//! or compile waits for it), and so does the backend when it is dropped, so a run that is killed
+//! loses what is still queued or not yet written (the sleep plus a write in progress). A file Metal refuses (another GPU or OS) is
+//! deleted.
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::*;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, RwLock};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::time::{Duration, Instant, SystemTime};
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 
-/// Maximum size of the shared `MTLBinaryArchive` file before [`Archive::open_in`] starts a fresh
-/// one. Because `metal/` outlives translator builds (#19), every translator change whose DXIL
-/// differs adds pipelines while `MTLBinaryArchive` has no entry eviction; left unbounded, start-up
-/// loads and the 5 s background serialisations grow forever. One world run is ~30-80 MiB, so 512
-/// MiB holds several distinct translator iterations before resetting (converted Metal libraries in
-/// `metal/` stay warm across a reset).
-const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+/// Most archive files [`Archive::open_in`] loads, newest first; the rest are deleted. Each run with
+/// a miss writes a file, so many short runs left many small files, and every lookup searches all of
+/// them.
+const MAX_ARCHIVE_FILES: usize = 64;
+
+/// Most bytes of pipeline archives [`Archive::open_in`] loads, the files used most recently first;
+/// the rest are deleted. Because `metal/` outlives translator builds (#19), every translator change
+/// whose DXIL differs adds pipelines while `MTLBinaryArchive` has no entry eviction. A world run
+/// adds ~30-80 MiB and a full offline warm about 800 MiB, so 2 GiB keeps a warm and many runs
+/// beside it (converted Metal libraries in `metal/` stay warm past it).
+const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// A pipeline queued for the archive: adds it, saying whether Metal took it.
+type Add = Box<dyn FnOnce(&ProtocolObject<dyn MTLBinaryArchive>) -> bool + Send>;
+type List = NSArray<ProtocolObject<dyn MTLBinaryArchive>>;
 
 pub(crate) struct Archive {
     archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
-    list: Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>,
+    /// The run's own archive first, then the files loaded.
+    list: Retained<List>,
+    /// The files loaded alone: what a lookup searches while the run's own archive is added to.
+    loaded: Retained<List>,
     path: std::path::PathBuf,
-    added: AtomicU32,
-    /// Held for writing to add a pipeline, for reading to look one up or to write the file.
-    /// Guess: Apple does not say an archive may be added to while another thread uses it.
+    /// Pipelines to add before the next write, added by the writer alone: a compile never waits
+    /// for a write (an add waited 4.5 s behind one, and the lookups behind the add with it).
+    pending: Mutex<Vec<(&'static str, Add)>>,
+    /// Held for writing while the writer adds, for reading by a lookup that searches the run's own
+    /// archive; a lookup that finds it taken searches `loaded` instead, so none waits for an add
+    /// (a cold one can take as long as a compile, b538852f about 51 s). Guess: Apple does not say
+    /// an archive may be added to while another thread uses it. The write does not take it: only
+    /// the writer adds, and lookups went on during writes before too.
     changing: RwLock<()>,
 }
 
@@ -57,61 +77,89 @@ impl Archive {
     }
 
     fn open_in_capped(dev: &Dev, dir: &std::path::Path, max_bytes: u64) -> Option<Arc<Archive>> {
+        Self::open_in_limited(dev, dir, max_bytes, MAX_ARCHIVE_FILES)
+    }
+
+    fn open_in_limited(dev: &Dev, dir: &std::path::Path, max_bytes: u64, max_files: usize) -> Option<Arc<Archive>> {
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
-        let path = dir.join(format!("pipelines-{}.metalarchive", &gpu[..8]));
-        let load_existing = match std::fs::metadata(&path) {
-            Ok(meta) if meta.len() > max_bytes => {
-                eprintln!(
-                    "metal: pipeline archive {} ({} MiB) exceeds {} MiB cap; starting a fresh archive",
-                    path.display(),
-                    meta.len() >> 20,
-                    max_bytes >> 20,
-                );
-                let _ = std::fs::remove_file(&path);
-                false
+        let prefix = format!("pipelines-{}", &gpu[..8]);
+        let now = SystemTime::now();
+        let mut loaded = Vec::new();
+        let mut total = 0u64;
+        for (file, len) in archive_files(dir, &prefix, now) {
+            let fits_bytes = total.saturating_add(len) <= max_bytes;
+            let fits_count = loaded.len() < max_files;
+            let fits = fits_bytes && fits_count;
+            let archive = fits.then(|| {
+                let d = MTLBinaryArchiveDescriptor::new();
+                d.setUrl(Some(&url(&file)));
+                dev.newBinaryArchiveWithDescriptor_error(&d).ok()
+            });
+            if let Some(Some(a)) = archive {
+                total += len;
+                // Not touched: every file that fits is loaded each run, so a stamp would tie them
+                // all and the cap would then keep an arbitrary set rather than the newest.
+                loaded.push(a);
+            } else {
+                if !fits_bytes {
+                    eprintln!(
+                        "metal: deleting pipeline archive {} ({} MiB): newer archives pass {} MiB",
+                        file.display(),
+                        len >> 20,
+                        max_bytes >> 20,
+                    );
+                } else if !fits_count {
+                    eprintln!(
+                        "metal: deleting pipeline archive {} ({} MiB): keeping the {} newest archives",
+                        file.display(),
+                        len >> 20,
+                        max_files,
+                    );
+                }
+                // Past the cap, or refused by Metal (another GPU or OS).
+                let _ = std::fs::remove_file(&file);
             }
-            Ok(_) => true,
-            Err(_) => false,
-        };
-        let make = |load: bool| {
-            let d = MTLBinaryArchiveDescriptor::new();
-            if load {
-                d.setUrl(Some(&url(&path)));
-            }
-            dev.newBinaryArchiveWithDescriptor_error(&d)
-        };
-        let archive = match load_existing.then(|| make(true)) {
-            Some(Ok(a)) => a,
-            _ => {
-                let _ = std::fs::remove_file(&path);
-                make(false).ok()?
-            }
-        };
-        let list = NSArray::from_retained_slice(&[archive.clone()]);
-        let archive = Arc::new(Archive { archive, list, path, added: AtomicU32::new(0), changing: RwLock::new(()) });
+        }
+        sweep_scratch(now);
+        let archive = dev.newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new()).ok()?;
+        let secs = now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        static OPENED: AtomicU32 = AtomicU32::new(0);
+        let n = OPENED.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{prefix}-{secs}-{}-{n}.metalarchive", std::process::id()));
+        let list = NSArray::from_retained_slice(&[std::slice::from_ref(&archive), &loaded].concat());
+        let loaded = NSArray::from_retained_slice(&loaded);
+        let archive = Arc::new(Archive { archive, list, loaded, path, pending: Mutex::default(), changing: RwLock::new(()) });
         let weak = Arc::downgrade(&archive);
         let _ = std::thread::Builder::new().name("pipeline-archive".into()).spawn(move || {
             loop {
                 std::thread::sleep(SAVE_EVERY);
                 let Some(a) = weak.upgrade() else { return };
-                a.save();
+                a.save_within(SAVE_EVERY);
             }
         });
         Some(archive)
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
-        self.changing.read().unwrap_or_else(|e| e.into_inner())
+    /// What `make` makes once `archives` has named the archives to search: the run's own one too,
+    /// unless the writer is adding to it just then.
+    fn lookup<P>(&self, archives: impl FnOnce(&List), make: impl FnOnce() -> Option<P>) -> Option<P> {
+        let reading = match self.changing.try_read() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        archives(if reading.is_some() { &self.list } else { &self.loaded });
+        make()
     }
 
-    /// Counts a pipeline `add` put in the archive.
-    fn add(&self, what: &str, add: impl FnOnce() -> bool) {
-        let started = Instant::now();
-        let _changing = self.changing.write().unwrap_or_else(|e| e.into_inner());
-        if add() {
-            self.added.fetch_add(1, Ordering::Relaxed);
-        }
-        note(started, what);
+    /// Queues the pipeline of `d` for the next write; `add` puts it in the archive.
+    fn queue<D: objc2::Message + 'static>(&self, what: &'static str, d: Retained<D>, add: fn(&ProtocolObject<dyn MTLBinaryArchive>, &D) -> bool) {
+        let d = Sendable(d);
+        let add: Add = Box::new(move |a| {
+            let d = d;
+            add(a, &d.0)
+        });
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).push((what, add));
     }
 
     /// The pipeline of `d`: from the archive, else compiled and added.
@@ -122,25 +170,20 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
         let started = Instant::now();
-        d.setBinaryArchives(Some(&self.list));
-        let reading = self.read();
-        if let Ok(p) = dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::FailOnBinaryArchiveMiss,
-            None,
+        if let Some(p) = self.lookup(
+            |l| d.setBinaryArchives(Some(l)),
+            || dev.newRenderPipelineStateWithDescriptor_options_reflection_error(d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).ok(),
         ) {
             note(started, "render pipeline from the archive");
             return Ok(p);
         }
-        drop(reading);
         // No archive to look in this time: the miss is known, and the compile would read the
         // archive without holding `changing`.
         d.setBinaryArchives(None);
-        let kept = self.keep_late("render", objc2_foundation::NSCopying::copy(d), |a, d| a.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok());
+        let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLRenderPipelineDescriptor| a.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok();
+        let kept = self.keep_late("render", objc2_foundation::NSCopying::copy(d), add);
         let p = compile_render(dev, d, crash_key, Some(kept))?;
-        self.add("render pipeline added to the archive", || {
-            self.archive.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok()
-        });
+        self.queue("render pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
         Ok(p)
     }
 
@@ -153,23 +196,18 @@ impl Archive {
             return Ok(p);
         }
         d.setBinaryArchives(None);
-        let kept = self.keep_late("mesh", objc2_foundation::NSCopying::copy(d), |a, d| a.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok());
+        let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLMeshRenderPipelineDescriptor| a.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok();
+        let kept = self.keep_late("mesh", objc2_foundation::NSCopying::copy(d), add);
         let p = compile_mesh(dev, d, crash_key, Some(kept))?;
-        self.add("mesh pipeline added to the archive", || {
-            self.archive.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok()
-        });
+        self.queue("mesh pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
         Ok(p)
     }
 
     fn archived_mesh(&self, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor) -> Option<RenderPso> {
-        d.setBinaryArchives(Some(&self.list));
-        let _reading = self.read();
-        dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::FailOnBinaryArchiveMiss,
-            None,
+        self.lookup(
+            |l| d.setBinaryArchives(Some(l)),
+            || dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).ok(),
         )
-        .ok()
     }
 
     /// As [`Self::render`], for a compute function.
@@ -180,23 +218,18 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
         let started = Instant::now();
-        d.setBinaryArchives(Some(&self.list));
-        let reading = self.read();
-        if let Ok(p) = dev.newComputePipelineStateWithDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::FailOnBinaryArchiveMiss,
-            None,
+        if let Some(p) = self.lookup(
+            |l| d.setBinaryArchives(Some(l)),
+            || dev.newComputePipelineStateWithDescriptor_options_reflection_error(d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).ok(),
         ) {
             note(started, "compute pipeline from the archive");
             return Ok(p);
         }
-        drop(reading);
         d.setBinaryArchives(None);
-        let kept = self.keep_late("compute", objc2_foundation::NSCopying::copy(d), |a, d| a.addComputePipelineFunctionsWithDescriptor_error(d).is_ok());
+        let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLComputePipelineDescriptor| a.addComputePipelineFunctionsWithDescriptor_error(d).is_ok();
+        let kept = self.keep_late("compute", objc2_foundation::NSCopying::copy(d), add);
         let p = compile_compute(dev, d, crash_key, Some(kept))?;
-        self.add("compute pipeline added to the archive", || {
-            self.archive.addComputePipelineFunctionsWithDescriptor_error(d).is_ok()
-        });
+        self.queue("compute pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
         Ok(p)
     }
 
@@ -213,28 +246,57 @@ impl Archive {
         let job = Sendable((Arc::downgrade(self), d));
         Box::new(move || {
             let job = job;
-            let (archive, d) = &job.0;
+            let (archive, d) = job.0;
             // A backend dropped since has written its archive; nothing to add to.
             let Some(a) = archive.upgrade() else { return };
-            a.add("late pipeline added to the archive", || add(&a.archive, d));
+            a.queue("late pipeline added to the archive", d, add);
             eprintln!("metal: a {what} pipeline that compiled past its deadline is kept in the archive for the next run");
         })
     }
 
-    /// Writes the archive back (to a temporary name, then renamed) if pipelines were added.
+    /// Adds every queued pipeline and writes the archive back.
     fn save(&self) {
-        // One writer at a time: the temporary name is the process's.
-        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        self.save_within(Duration::MAX);
+    }
+
+    /// Adds the queued pipelines for at most about `budget` (the rest stay queued, so a burst of
+    /// new pipelines does not put the write off without bound), then writes the archive back (to a
+    /// temporary name, then renamed) if Metal took any.
+    fn save_within(&self, budget: Duration) {
+        // One writer at a time: the temporary name is the process's, and only the writer adds.
+        static WRITING: Mutex<()> = Mutex::new(());
         let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-        if self.added.swap(0, Ordering::Relaxed) == 0 {
+        let mut queued = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner())).into_iter();
+        if queued.len() == 0 {
+            return;
+        }
+        let adding = Instant::now();
+        let mut added = false;
+        let changing = self.changing.write().unwrap_or_else(|e| e.into_inner());
+        for (what, add) in queued.by_ref() {
+            let started = Instant::now();
+            added |= add(&self.archive);
+            note(started, what);
+            if adding.elapsed() >= budget {
+                break;
+            }
+        }
+        drop(changing);
+        // What is left goes back ahead of what was queued meanwhile.
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let later = std::mem::take(&mut *pending);
+        pending.extend(queued.chain(later));
+        drop(pending);
+        if !added {
             return;
         }
         let started = Instant::now();
-        let _reading = self.read();
         let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
+        let scratch = Scratch::lock();
         if self.archive.serializeToURL_error(&url(&tmp)).is_err() || std::fs::rename(&tmp, &self.path).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
+        drop(scratch);
         note(started, "pipeline archive written");
     }
 
@@ -478,6 +540,141 @@ fn with_deadline<T: Send + 'static>(
     }
 }
 
+/// Numeric `(secs, seq)` parsed from `pipelines-<gpu>-<secs>-<pid>-<seq>.metalarchive` (`(0, 0)`
+/// for the old shared `pipelines-<gpu>.metalarchive`), so equal-mtime ties order newer names first
+/// even when `secs` or `seq` changes digit count.
+fn archive_name_key(name: &str, prefix: &str) -> (u64, u32) {
+    let Some(rest) = name
+        .strip_prefix(prefix)
+        .and_then(|s| s.strip_prefix('-'))
+        .and_then(|s| s.strip_suffix(".metalarchive"))
+    else {
+        return (0, 0);
+    };
+    let mut parts = rest.split('-');
+    let secs = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    let _pid = parts.next();
+    let seq = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    (secs, seq)
+}
+
+/// The pipeline archives of this GPU in `dir`, written most recently first (two written in the
+/// same tick by `(secs, seq)` from `<prefix>-<secs>-<pid>-<seq>.metalarchive`, with the old shared
+/// `<prefix>.metalarchive` oldest), with their sizes. Each
+/// run writes the pipelines it compiled to a file of its own and reads every file: while all runs
+/// rewrote one shared file from what they had loaded, a long offline warm (`translate --cache`)
+/// and the game runs beside it kept replacing each other's pipelines, and the warm's file passed
+/// the old 512 MiB cap, so the next run deleted it and compiled everything cold. Temporary files
+/// left by a run killed while writing are deleted after an hour.
+fn archive_files(dir: &std::path::Path, prefix: &str, now: SystemTime) -> Vec<(std::path::PathBuf, u64)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let meta = e.metadata().ok()?;
+            let used = meta.modified().ok()?;
+            if !name.starts_with(prefix) {
+                return None;
+            }
+            if name.ends_with(".tmp") {
+                if now.duration_since(used).is_ok_and(|age| age > SCRATCH_KEPT) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+                return None;
+            }
+            let (secs, seq) = archive_name_key(&name, prefix);
+            name.ends_with(".metalarchive")
+                .then(|| (used, secs, seq, e.path(), meta.len()))
+        })
+        .collect();
+    files.sort_by(|a, b| (b.0, b.1, b.2, &b.3).cmp(&(a.0, a.1, a.2, &a.3)));
+    files.into_iter().map(|(_, _, _, p, len)| (p, len)).collect()
+}
+
+/// Metal leaves a folder (`gpuarchiver-XXXXXX`, hundreds of MB for a world's archive) under the
+/// user's cache folder for every archive it writes, and never deletes it: with a write every
+/// [`SAVE_EVERY`], runs filled the disk (over 200 GB in a day). Guess: the folder is only scratch
+/// for the write, as nothing reads it once the write is done (an archive written, its folder
+/// deleted and written again still loads and hits; tested below).
+const SCRATCH_KEPT: Duration = Duration::from_secs(60 * 60);
+
+/// `<user cache folder>/<bundle id>/com.apple.gpuarchiver`, held for writing by our processes
+/// (a lock file beside it): what appears in it during a write is that write's, and deleted.
+struct Scratch {
+    dir: std::path::PathBuf,
+    before: std::collections::HashSet<std::ffi::OsString>,
+    _lock: Option<std::fs::File>,
+}
+
+impl Scratch {
+    fn dir() -> Option<std::path::PathBuf> {
+        let mut buf = [0u8; 1024];
+        // SAFETY: `buf` is writable for its length.
+        let n = unsafe { libc::confstr(libc::_CS_DARWIN_USER_CACHE_DIR, buf.as_mut_ptr().cast(), buf.len()) };
+        if n == 0 || n > buf.len() {
+            return None;
+        }
+        let mut dir = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n - 1]));
+        if let Some(id) = objc2_foundation::NSBundle::mainBundle().bundleIdentifier() {
+            dir.push(id.to_string());
+        }
+        Some(dir.join("com.apple.gpuarchiver"))
+    }
+
+    fn names(dir: &std::path::Path) -> std::collections::HashSet<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().starts_with("gpuarchiver-"))
+            .collect()
+    }
+
+    fn lock() -> Option<Scratch> {
+        let dir = Self::dir()?;
+        let parent = dir.parent()?;
+        let _ = std::fs::create_dir_all(parent);
+        let lock = std::fs::File::create(parent.join("baremetal-gpuarchiver.lock")).ok();
+        if let Some(f) = &lock {
+            // SAFETY: `f` is an open file.
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+        }
+        Some(Scratch { before: Self::names(&dir), dir, _lock: lock })
+    }
+}
+
+/// The write folders [`Scratch`] deleted, for the tests: another process may write its own folders
+/// into the same place meanwhile, so counting the folder can not tell.
+#[cfg(test)]
+static DELETED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for name in Self::names(&self.dir).difference(&self.before) {
+            let p = self.dir.join(name);
+            let _ = std::fs::remove_dir_all(&p);
+            #[cfg(test)]
+            DELETED.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+        }
+    }
+}
+
+/// Deletes write folders over [`SCRATCH_KEPT`] old: left by builds before this one, or by a run
+/// killed while writing.
+fn sweep_scratch(now: SystemTime) {
+    let Some(scratch) = Scratch::lock() else { return };
+    for name in &scratch.before {
+        let p = scratch.dir.join(name);
+        if std::fs::metadata(&p).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > SCRATCH_KEPT)) {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+    // Nothing was written: `Drop` finds no new folder.
+}
+
 fn url(p: &std::path::Path) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()))
 }
@@ -627,6 +824,145 @@ mod tests {
             .expect("the pipeline kept late is in the reopened archive");
     }
 
+    fn compute_descriptor(dev: &Dev, name: &str) -> Retained<MTLComputePipelineDescriptor> {
+        let source = format!("kernel void {name}(device uint *o [[buffer(0)]], uint i [[thread_position_in_grid]]) {{ o[i] = i * {}u; }}", name.len());
+        let library = dev.newLibraryWithSource_options_error(&NSString::from_str(&source), None).expect("test shader");
+        let d = MTLComputePipelineDescriptor::new();
+        d.setComputeFunction(library.newFunctionWithName(&NSString::from_str(name)).as_deref());
+        d
+    }
+
+    fn archived_compute(a: &Archive, dev: &Dev, name: &str) -> bool {
+        let d = compute_descriptor(dev, name);
+        d.setBinaryArchives(Some(&a.list));
+        dev.newComputePipelineStateWithDescriptor_options_reflection_error(&d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).is_ok()
+    }
+
+    /// Writing the archive leaves none of Metal's `gpuarchiver-` folders behind, and the folder
+    /// is not needed afterwards: a second write and a later run still find every pipeline. It
+    /// checks the folders the writes made, not the count: other processes write there too.
+    #[test]
+    fn writing_the_archive_leaves_no_metal_folders() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        if Scratch::dir().is_none() {
+            return;
+        }
+        let deleted = || DELETED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let before = deleted();
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        for name in ["scratch_one", "scratch_two_kernel"] {
+            a.compute(&dev, &compute_descriptor(&dev, name), name).unwrap();
+            a.save();
+        }
+        drop(a);
+        let ours: Vec<_> = deleted().into_iter().filter(|p| !before.contains(p)).collect();
+        assert!(ours.len() >= 2, "each write made a folder and deleted it: {ours:?}");
+        assert!(ours.iter().all(|p| !p.exists()), "Metal's write folders are deleted");
+        let b = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(archived_compute(&b, &dev, "scratch_one"));
+        assert!(archived_compute(&b, &dev, "scratch_two_kernel"));
+    }
+
+    /// Three runs' files, oldest A; B and A written in the same second (tied): within the cap,
+    /// the newest are kept, B before A by name, and A is deleted. A cap on the number of files
+    /// keeps the newest the same way.
+    #[test]
+    fn the_cap_keeps_the_newest_archives() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let make = |dir: &std::path::Path| {
+            let mut files = Vec::new();
+            for (secs, kernel) in [(1000, "run_a_kernel"), (2000, "run_b_kernel_x"), (3000, "run_c_kernel_xy")] {
+                let a = Archive::open_in_limited(&dev, dir, u64::MAX, usize::MAX).unwrap();
+                a.compute(&dev, &compute_descriptor(&dev, kernel), kernel).unwrap();
+                a.save();
+                let path = a.path.clone();
+                drop(a);
+                let name = path.file_name().unwrap().to_str().unwrap();
+                let prefix = &name[..name.find('-').unwrap() + 9];
+                let named = dir.join(format!("{prefix}-{secs}-1-0.metalarchive"));
+                std::fs::rename(&path, &named).unwrap();
+                // A and B tie; C is newer.
+                let t = SystemTime::UNIX_EPOCH + Duration::from_secs(if secs == 3000 { 3000 } else { 2000 });
+                std::fs::File::options().write(true).open(&named).unwrap().set_modified(t).unwrap();
+                files.push(named);
+            }
+            files
+        };
+        let len = |p: &std::path::PathBuf| std::fs::metadata(p).unwrap().len();
+
+        let tied = SystemTime::UNIX_EPOCH + Duration::from_secs(2000);
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, c] = <[_; 3]>::try_from(make(dir.path())).unwrap();
+        assert_eq!(
+            std::fs::metadata(&a).unwrap().modified().unwrap(),
+            tied,
+            "loading A in later runs leaves its write mtime unchanged",
+        );
+        let opened = Archive::open_in_limited(&dev, dir.path(), len(&c) + len(&b), usize::MAX).unwrap();
+        assert!(!a.exists() && b.exists() && c.exists(), "A, the oldest, goes");
+        assert!(archived_compute(&opened, &dev, "run_b_kernel_x") && archived_compute(&opened, &dev, "run_c_kernel_xy"));
+        assert!(!archived_compute(&opened, &dev, "run_a_kernel"));
+        drop(opened);
+
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, c] = <[_; 3]>::try_from(make(dir.path())).unwrap();
+        drop(Archive::open_in_limited(&dev, dir.path(), u64::MAX, 2).unwrap());
+        assert!(!a.exists() && b.exists() && c.exists(), "two files kept: B and C");
+
+        // Equal write mtimes break by numeric `(secs, seq)` with the old shared archive oldest.
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
+        let prefix = format!("pipelines-{}", &gpu[..8]);
+        let legacy = dir.path().join(format!("{prefix}.metalarchive"));
+        let secs_999 = dir.path().join(format!("{prefix}-999-1-0.metalarchive"));
+        let seq_9 = dir.path().join(format!("{prefix}-1000-1-9.metalarchive"));
+        let seq_10 = dir.path().join(format!("{prefix}-1000-1-10.metalarchive"));
+        for p in [&legacy, &secs_999, &seq_9, &seq_10] {
+            std::fs::File::create(p).unwrap().set_modified(tied).unwrap();
+        }
+        let ordered: Vec<_> = archive_files(dir.path(), &prefix, tied).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(ordered, vec![seq_10, seq_9, secs_999, legacy]);
+    }
+
+    /// Two archives open at once (an offline warm beside a game run) keep each other's pipelines.
+    #[test]
+    fn archives_open_side_by_side_keep_each_others_pipelines() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let warm = Archive::open_in(&dev, dir.path()).unwrap();
+        let run = Archive::open_in(&dev, dir.path()).unwrap();
+        warm.compute(&dev, &compute_descriptor(&dev, "warm_kernel"), "w").unwrap();
+        run.compute(&dev, &compute_descriptor(&dev, "run_kernel_x"), "r").unwrap();
+        run.save();
+        warm.save();
+        run.save();
+        drop((warm, run));
+        let next = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(archived_compute(&next, &dev, "warm_kernel"));
+        assert!(archived_compute(&next, &dev, "run_kernel_x"));
+    }
+
+    /// A run that loads the archive keeps it: its own file starts empty and the earlier one is
+    /// left for later runs to read.
+    #[test]
+    fn a_later_run_keeps_what_earlier_runs_put_in_the_archive() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let first = Archive::open_in(&dev, dir.path()).unwrap();
+        first.compute(&dev, &compute_descriptor(&dev, "first_run"), "a").unwrap();
+        first.save();
+        drop(first);
+        let second = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(archived_compute(&second, &dev, "first_run"));
+        second.compute(&dev, &compute_descriptor(&dev, "second_run_kernel"), "b").unwrap();
+        second.save();
+        drop(second);
+        let third = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(archived_compute(&third, &dev, "second_run_kernel"), "the second run's pipeline");
+        assert!(archived_compute(&third, &dev, "first_run"), "the first run's pipeline");
+    }
+
     #[test]
     fn an_archive_over_the_size_cap_starts_fresh() {
         let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
@@ -658,6 +994,83 @@ mod tests {
         assert!(reopened.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some());
     }
 
+    /// A compile is not held up by a write: the write used to hold `changing` for reading for its
+    /// whole length (4.6 s in a run before #178), and the compile's add, taking it for writing,
+    /// waited for it, and every lookup after the add waited behind it.
+    #[test]
+    fn a_compile_does_not_wait_for_a_write() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            // What the old write held while it serialised.
+            let writing = a.changing.read().unwrap();
+            s.spawn(|| tx.send(a.compute(&dev, &compute_descriptor(&dev, "during_write"), "w").is_ok()).unwrap());
+            let made = rx.recv_timeout(Duration::from_secs(30));
+            drop(writing);
+            assert_eq!(made, Ok(true), "the compile waited for the write");
+        });
+        a.save();
+        drop(a);
+        let next = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(archived_compute(&next, &dev, "during_write"), "queued, then added at the write");
+    }
+
+    /// A lookup is not held up by an add (a cold one can take as long as a compile): it searches
+    /// the files loaded without the run's own archive meanwhile.
+    #[test]
+    fn a_lookup_does_not_wait_for_an_add() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let first = Archive::open_in(&dev, dir.path()).unwrap();
+        first.compute(&dev, &compute_descriptor(&dev, "loaded_kernel"), "l").unwrap();
+        first.save();
+        drop(first);
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            // What the writer holds while it adds.
+            let adding = a.changing.write().unwrap();
+            s.spawn(|| tx.send(a.compute(&dev, &compute_descriptor(&dev, "loaded_kernel"), "l").is_ok()).unwrap());
+            let found = rx.recv_timeout(Duration::from_secs(30));
+            drop(adding);
+            assert_eq!(found, Ok(true), "the lookup waited for the add");
+        });
+        // Found in the loaded file, not compiled: nothing to write.
+        a.save();
+        assert!(!a.path.exists());
+    }
+
+    /// A write adds queued pipelines for about its budget only; the rest stay queued, in order,
+    /// ahead of what is queued after.
+    #[test]
+    fn a_write_adds_for_its_budget_and_keeps_the_rest_queued() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let slow = |n: u8| -> (&'static str, Add) {
+            let tx = tx.clone();
+            (
+                "test add",
+                Box::new(move |_| {
+                    std::thread::sleep(Duration::from_millis(30));
+                    tx.send(n).unwrap();
+                    false
+                }),
+            )
+        };
+        a.pending.lock().unwrap().extend([slow(1), slow(2), slow(3)]);
+        a.save_within(Duration::from_millis(50));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 2]);
+        a.pending.lock().unwrap().push(slow(4));
+        a.save();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [3, 4]);
+        // Nothing Metal took, nothing written.
+        assert!(!a.path.exists());
+    }
+
     #[test]
     fn compute_archive_hits_after_flush_across_reloaded_libraries() {
         let Some(m) = crate::metal::Metal::new().ok() else { return };
@@ -676,7 +1089,7 @@ mod tests {
         a1.compute(&m.dev, &d1, "affine").unwrap();
         // What the `pipeline-archive` thread does every `SAVE_EVERY`, with no drop (`Title` is in a static).
         a1.save();
-        assert_eq!(a1.added.load(Ordering::Relaxed), 0);
+        assert!(a1.pending.lock().unwrap().is_empty());
         assert!(a1.path.exists());
 
         // Reload the converted metallib from a fresh temporary URL (as a second run does)

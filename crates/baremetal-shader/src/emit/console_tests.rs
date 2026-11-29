@@ -21,6 +21,13 @@ pub(super) fn lower_body_options(
     let native = body_native(body, threads, lds_bytes);
     let mut p = ir::build(&native.code, native.wave64, native.vgprs)?;
     p.thread_counts = options.thread_counts;
+    if options.paired_waves {
+        // Lockstep's paired form, as `lockstep::retry` takes it for a group of several waves.
+        let q = super::lockstep::branches(&p);
+        let mut st = structure::lockstep(&q)?;
+        st.paired = true;
+        return lower_structured(&native, &q, &st, options);
+    }
     lower_native_options(&native, &p, options)
 }
 
@@ -31,7 +38,7 @@ pub(super) fn with_body_parts<R>(
 ) -> Result<R, ShaderError> {
     let native = body_native(body, threads, lds_bytes);
     let p = ir::build(&native.code, native.wave64, native.vgprs)?;
-    with_native_parts(&native, &p, f)
+    with_native_parts(&native, &p, &structure::structure(&p)?, f)
 }
 
 /// `body` between [`lower_body`]'s prologue and epilogue, as a wave64 compute program of
@@ -88,17 +95,24 @@ pub(super) fn lower_native_program(
 }
 
 fn lower_native_options(native: &NativeProgram, p: &ir::Program, options: super::Options) -> Result<Lowered, ShaderError> {
-    with_native_parts(native, p, |parts| lower::lower_graphics_pruned(parts, false, None, options))?
+    lower_structured(native, p, &structure::structure(p)?, options)
 }
 
-fn with_native_parts<R>(native: &NativeProgram, p: &ir::Program, f: impl FnOnce(&Parts) -> R) -> Result<R, ShaderError> {
-    let st = structure::structure(p)?;
-    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+fn lower_structured(
+    native: &NativeProgram, p: &ir::Program, st: &structure::Structured, options: super::Options,
+) -> Result<Lowered, ShaderError> {
+    with_native_parts(native, p, st, |parts| lower::lower_graphics_pruned(parts, false, None, options))?
+}
+
+fn with_native_parts<R>(
+    native: &NativeProgram, p: &ir::Program, st: &structure::Structured, f: impl FnOnce(&Parts) -> R,
+) -> Result<R, ShaderError> {
+    let res = resource::track(p, &native.layout, native.stage, Some(st))?;
     let io = io::raise(p, native)?;
     Ok(f(&Parts {
         native,
         p,
-        st: &st,
+        st,
         io: &io,
         res: &res,
         inputs: vec![],
@@ -335,4 +349,55 @@ fn a_whole_wave_section_outside_the_sum_simulator_uses_console_flow() {
     let l = lower_body(&body, 64, false).unwrap();
     assert!(l.console_flow && l.exchanges);
     assert_eq!(l.wave_size, Some(32));
+}
+
+/// `ds_append` (`ds_consume`) under a divergent EXEC in lockstep's paired form (each console wave
+/// one host wave, two lanes a thread): one atomic per console wave, of the valid lanes of both
+/// lanes of each thread, by the first host thread with a valid lane, and its pre-op value in every
+/// valid lane of the wave; the others keep theirs (7).
+#[test]
+fn a_paired_append_is_one_atomic_per_console_wave() {
+    // (the compare, the DS instruction, the counter's byte offset, the console lanes it takes, the
+    // host thread that leads, whether it subtracts)
+    let cases = [
+        // v_cmp_gt_u32 vcc, 40, v4 (lanes 0-39, in both halves), ds_append v1
+        (0x7D88_08A8, 0xD8F8_0000, 0, 0..40, 0, false),
+        // v_cmp_lt_u32 vcc, 39, v4 (lanes 40-63: no lower lane valid, so threads 0-7 have no valid
+        // lane), ds_consume v1 offset:4
+        (0x7D82_08A7, 0xD8F4_0004, 4, 40..64, 8, true),
+    ];
+    for (cmp, ds, offset, lanes, lead, sub) in cases {
+        let body = [
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xD834_0000 | offset, 0x0000_0101, // ds_write_b32 v1, v1 offset:<offset> (the counter, 0)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBF8A_0000, // s_barrier
+            0x7E02_0287, // v_mov_b32 v1, 7
+            0xBEFC_0380, // s_mov_b32 m0, 0
+            0x3608_00BF, // v_and_b32 v4, 63, v0
+            cmp,
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0002, // s_cbranch_execz +2
+            ds, 0x0100_0000, // v1
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            0x7E04_0301, // v_mov_b32 v2, v1
+        ];
+        let options = super::Options { wave32_host: true, paired_waves: true, ..Default::default() };
+        let l = lower_body_options(&body, 128, 512, options).unwrap();
+        let n = lanes.len() as u32;
+        for reverse in [false, true] {
+            let got = l.values.as_ref().unwrap().run_paired(64, reverse);
+            for &(id, at, old, new) in &got.lds_atomics {
+                assert_eq!((id % 32, at), (lead, offset as usize / 4), "the leading thread, at M0 + offset");
+                assert_eq!(if sub { old.wrapping_sub(new) } else { new.wrapping_sub(old) }, n);
+            }
+            assert_eq!(got.lds_atomics.len(), 2, "one atomic per console wave");
+            // Each wave's base: the old value of the atomic its host wave (threads 32 w..) made.
+            let base = |w: usize| got.lds_atomics.iter().find(|a| a.0 / 32 == w).unwrap().2;
+            for (lane, &x) in got.output.iter().enumerate() {
+                let want = if lanes.contains(&(lane % 64)) { base(lane / 64) } else { 7 };
+                assert_eq!(x, want, "lane {lane}");
+            }
+        }
+    }
 }

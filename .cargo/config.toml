@@ -7,7 +7,6 @@ linker = "tools/macos/gnullvm-cc.sh"
 
 # Tests run one at a time unless told otherwise (#20): with libtest's default thread count,
 # `cargo test -p baremetal-gpu` hung a 16 GB M1 Pro's GPU within a second and the Mac panicked.
-# `RUST_TEST_THREADS` in the environment, or `-- --test-threads=N`, overrides this (Windows CI
-# sets its own count).
+# `RUST_TEST_THREADS` in the environment, or `-- --test-threads=N`, overrides this.
 [env]
 RUST_TEST_THREADS = { value = "1", force = false }
