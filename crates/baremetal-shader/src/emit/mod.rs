@@ -283,6 +283,8 @@ mod wave32_tests;
 #[cfg(test)]
 mod console_tests;
 #[cfg(test)]
+mod equiv_fuzz_tests;
+#[cfg(test)]
 mod synchronized_tests;
 #[cfg(test)]
 mod communicating_tests;
