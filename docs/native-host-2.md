@@ -436,6 +436,24 @@ dwords N to N", 28 "a value the translation could not make", 2 others). Of the w
 run's 677 dropped compute dispatches a frame (20261127-235056), the 85 programs now translated
 made 181.
 
+## The title's wall meshes over Metal's 32 KiB limit (#3)
+
+The interior walls of the first story scene (issue #3) are such programs. On a tree that
+checked each mesh program's size before linking it (`lit-world/base-3`) they were refused,
+and the walls had holes. Linked and fitted (our dump of 6,685 mesh programs and the 341 pairs
+our run logs name: 330 fit as linked, 9 reordered, 2 split, none over the limit), they are:
+`1c451759513efb4c` with pixel program `43fba4644854c38e` (38,400 bytes as linked) and with
+`64d9a8c65c927eaf` (36,864), each split into four passes of 124 vertices (32,736 and 32,240
+bytes a pass: 264 and 260 bytes a vertex, four clip distances kept); `a9184e594aae6932` and
+`b68376181e9c8b2f` (33,792 each) are reordered to 29,696 and 28,160. A split pass is 32 bytes
+under the limit, so the measure must be exact on the title's programs as well as ours:
+`baremetal-gpu` `mesh_tests::title_pairs::the_titles_mesh_programs_over_metals_limit_are_built_once_fitted`
+links and fits these pairs, checks that every pass is within the limit and keeps its clip
+distances, and has Metal build each pipeline with all its passes. It runs on your own dump of
+the title's containers (`BAREMETAL_TITLE_SHADERS=<folder>` of `<stage>_<hash>.bin`; other pairs
+with `BAREMETAL_TITLE_MESH_PAIRS=<file>`, one `mesh pixel` pair of hashes a line) and is skipped
+without it.
+
 ## A split submission still pays its fence signals
 
 Issue #10 asked to confirm that a refused submission still commits and signals. On the default path (one command buffer a submission) it does:
