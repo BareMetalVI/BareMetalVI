@@ -1250,9 +1250,9 @@ impl<B: ResourceBackend> Tracked<B> {
     /// Whether this texture is a glyph cache (#229): a single-mip 2D non-target non-UAV texture of
     /// at most `PROBE_WHOLE` bytes not kept from memory, and either rewritten in place
     /// (`partial_rewrites >= GLYPH_CACHE_REWRITES`) or an uploaded `A8_UNORM` atlas
-    /// ([`TextureInfo::is_alpha_atlas`]). Probed whole ahead of the round-robin cursor at each
-    /// submission so new glyphs reach the host before the draw that samples them, even when world
-    /// streaming fills `hot_keys` past `PROBE_BUDGET`.
+    /// ([`TextureInfo::is_alpha_atlas`]). Tracked in `Title::glyph_keys` and probed whole at most
+    /// once per frame outside `hot_keys`'s round-robin budget so new glyphs reach the host within a
+    /// frame without hashing 4 MiB on every submission of a multi-submission world frame.
     fn is_glyph_cache(&self) -> bool {
         self.uploads > 0
             && self.info.dimension == Dimension::Tex2d
@@ -1437,9 +1437,9 @@ fn probe_hash(
 /// whose fine mips are still unmapped) of the `size` bytes at `at` are not all zero: a blank
 /// texture's probe (a few hundred blank textures are probed every submission).
 ///
-/// shortcut: a first write that misses both the middle and the coarse mip samples (a glyph in a
-/// blank single-mip atlas) waits for the scanner; textures written whole or streamed coarse-first
-/// are seen at once.
+/// shortcut: a first write that misses both the middle and the coarse mip samples of a blank
+/// texture outside [`TextureInfo::is_alpha_atlas`] (which [`probe_nonzero_whole`] checks once per
+/// frame) waits for the scanner; textures written whole or streamed coarse-first are seen at once.
 fn probe_nonzero(at: usize, size: usize, layout: &Layout, scratch: &mut Vec<u8>) -> bool {
     if size == 0 {
         return false;
@@ -1575,6 +1575,117 @@ static WHOLE_PROBES: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::Ato
 /// that had been at that address before.
 static REPLACED: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// Retains live glyph/blank-glyph caches in `glyph_keys` (`O(glyph_keys.len())`, typically 1-2
+/// entries) while keeping `glyph_cursor` aligned to the same next unvisited entry.
+fn retain_glyph_keys<B: ResourceBackend>(
+    textures: &mut Textures<B>,
+    glyph_keys: &mut Vec<usize>,
+    glyph_cursor: &mut usize,
+    sync_serial: u64,
+) {
+    let clamp = (*glyph_cursor).min(glyph_keys.len());
+    let mut kept_before = 0usize;
+    let mut i = 0usize;
+    glyph_keys.retain(|key| {
+        let keep = textures.get_mut(key).is_some_and(|t| {
+            if t.kept_from_memory() {
+                return false;
+            }
+            if t.is_blank_glyph_cache() {
+                return true;
+            }
+            if t.hot_until != 0 && t.hot_until < sync_serial && !t.stay_hot(sync_serial) {
+                t.hot_until = 0;
+            }
+            t.hot_until != 0 && t.is_glyph_cache()
+        });
+        if keep && i < clamp {
+            kept_before += 1;
+        }
+        i += 1;
+        keep
+    });
+    *glyph_cursor = if glyph_keys.is_empty() { 0 } else { kept_before % glyph_keys.len() };
+}
+
+/// Removes `removed` keys from `keys` while keeping `cursor` pointing at the same next entry.
+fn remove_from_round(keys: &mut Vec<usize>, cursor: &mut usize, removed: &[usize]) {
+    if removed.is_empty() || keys.is_empty() {
+        return;
+    }
+    *cursor = keys[..(*cursor).min(keys.len())].iter().filter(|k| !removed.contains(k)).count();
+    keys.retain(|k| !removed.contains(k));
+    if keys.is_empty() {
+        *cursor = 0;
+    } else {
+        *cursor %= keys.len();
+    }
+}
+
+/// Probes `glyph_keys` whole round-robin from `glyph_cursor`, bounded by `MAX_GLYPH_PROBES` and
+/// `GLYPH_PROBE_BUDGET` (#229). Returns `(hot_elapsed, blank_elapsed, visited_keys)` so the locked
+/// reference path accounts for glyph-probe time without deducting it from `hot_keys` or
+/// `blank_keys`'s `PROBE_BUDGET`.
+#[allow(clippy::too_many_arguments)]
+fn probe_glyph_round<B: ResourceBackend>(
+    memory: &PoolTable,
+    textures: &mut Textures<B>,
+    glyph_keys: &mut Vec<usize>,
+    glyph_cursor: &mut usize,
+    blank_keys: &mut Vec<usize>,
+    blank_cursor: &mut usize,
+    sync_serial: u64,
+    scratch: &mut Vec<u8>,
+    dirty: &mut std::collections::HashSet<usize>,
+) -> ([std::time::Duration; 2], [usize; MAX_GLYPH_PROBES], usize) {
+    retain_glyph_keys(textures, glyph_keys, glyph_cursor, sync_serial);
+    let mut visited = [0usize; MAX_GLYPH_PROBES];
+    if glyph_keys.is_empty() {
+        return ([std::time::Duration::ZERO; 2], visited, 0);
+    }
+    let len = glyph_keys.len();
+    let start = *glyph_cursor % len;
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    let mut elapsed = [std::time::Duration::ZERO; 2];
+    let mut blank_written = Vec::new();
+    let (mut whole, mut spare) = (0usize, 0usize);
+    let mut next_idx = start;
+    for step in 0..len {
+        if count >= MAX_GLYPH_PROBES || bytes >= GLYPH_PROBE_BUDGET {
+            break;
+        }
+        let idx = (start + step) % len;
+        let key = glyph_keys[idx];
+        let Some(t) = textures.get_mut(&key) else { continue };
+        if count > 0 && bytes + t.info.size > GLYPH_PROBE_BUDGET {
+            break;
+        }
+        visited[count] = key;
+        count += 1;
+        bytes += t.info.size;
+        next_idx = (idx + 1) % len;
+        let at = t.info.memory as usize;
+        let t0 = std::time::Instant::now();
+        if t.blank {
+            let written = probe_nonzero_whole(Some(memory), at, t.info.size, t.partial, scratch);
+            elapsed[1] += t0.elapsed();
+            if apply_probe(t, key, None, ProbeSample::Blank(written), dirty, &mut whole, &mut spare) {
+                blank_written.push(key);
+            }
+        } else {
+            WHOLE_PROBES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            WHOLE_PROBES[1].fetch_add(t.info.size as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = probe_hash(Some(memory), at, t.info.size, Some(&t.info.layout), true, t.partial, scratch);
+            elapsed[0] += t0.elapsed();
+            apply_probe(t, key, Some(sync_serial), ProbeSample::Whole(hash), dirty, &mut whole, &mut spare);
+        }
+    }
+    *glyph_cursor = next_idx;
+    remove_from_round(blank_keys, blank_cursor, &blank_written);
+    (elapsed, visited, count)
+}
+
 /// Probes `keys` round-robin from `cursor`, each at most once. An expired deadline, or
 /// `WHOLE_BUDGET` of whole reads, stops the round after at least `MIN_SYNC_HOT` probes (no deadline:
 /// neither does). Those whose memory changed, and the hot ones to be read whole to tell, go to
@@ -1589,6 +1700,7 @@ fn probe_round<B: ResourceBackend>(
     cursor: &mut usize,
     until: Option<std::time::Instant>,
     hot_serial: Option<u64>,
+    skip_keys: &[usize],
     scratch: &mut Vec<u8>,
     dirty: &mut std::collections::HashSet<usize>,
 ) {
@@ -1600,50 +1712,6 @@ fn probe_round<B: ResourceBackend>(
     let mut whole = 0;
     let mut spare = 0;
     let mut probed = 0;
-    let mut priority = [0usize; MAX_GLYPH_PROBES];
-    let mut priority_len = 0usize;
-    let mut priority_bytes = 0usize;
-    let mut priority_removed = Vec::new();
-    for &key in keys.iter() {
-        if priority_len >= MAX_GLYPH_PROBES || priority_bytes >= GLYPH_PROBE_BUDGET {
-            break;
-        }
-        let Some(t) = textures.get_mut(&key) else { continue };
-        let is_priority = if let Some(sync_serial) = hot_serial {
-            !t.kept_from_memory()
-                && t.hot_until != 0
-                && (t.hot_until >= sync_serial || t.stay_hot(sync_serial))
-                && t.is_glyph_cache()
-        } else {
-            t.is_blank_glyph_cache()
-        };
-        if !is_priority || (priority_bytes > 0 && priority_bytes + t.info.size > GLYPH_PROBE_BUDGET) {
-            continue;
-        }
-        priority[priority_len] = key;
-        priority_len += 1;
-        priority_bytes += t.info.size;
-        probed += 1;
-        let at = t.info.memory as usize;
-        let sample = if hot_serial.is_some() {
-            WHOLE_PROBES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            WHOLE_PROBES[1].fetch_add(t.info.size as u64, std::sync::atomic::Ordering::Relaxed);
-            ProbeSample::Whole(probe_hash(Some(memory), at, t.info.size, Some(&t.info.layout), true, t.partial, scratch))
-        } else {
-            ProbeSample::Blank(probe_nonzero_whole(Some(memory), at, t.info.size, t.partial, scratch))
-        };
-        if apply_probe(t, key, hot_serial, sample, dirty, &mut whole, &mut spare) {
-            priority_removed.push(key);
-        }
-    }
-    if !priority_removed.is_empty() {
-        *cursor = keys[..(*cursor).min(keys.len())].iter().filter(|k| !priority_removed.contains(k)).count();
-        keys.retain(|k| !priority_removed.contains(k));
-        if keys.is_empty() {
-            *cursor = 0;
-            return;
-        }
-    }
     // Partition invariant:
     // - Before wrap (`wrapped == false`, `start <= idx <= keys.len()`):
     //   `keys[0..start]` is unvisited, `keys[start..idx]` was visited and kept, and
@@ -1677,7 +1745,7 @@ fn probe_round<B: ResourceBackend>(
             break;
         }
         let key = keys[idx];
-        if priority[..priority_len].contains(&key) {
+        if skip_keys.contains(&key) {
             idx += 1;
             continue;
         }
@@ -1736,7 +1804,7 @@ fn apply_probe<B: ResourceBackend>(
         // Its samples at the last upload (`sync_apply` moves them on).
         let before = t.probe;
         let changed = before != Some(sampled);
-        if !changed && t.uploads >= 2 && t.info.size <= PROBE_WHOLE {
+        if !changed && !t.is_glyph_cache() && t.uploads >= 2 && t.info.size <= PROBE_WHOLE {
             let every = if t.sampled_sees_writes {
                 WHOLE_EVERY << u32::from(t.unchanged_whole).min(WHOLE_BACKOFF_MAX)
             } else {
@@ -2415,6 +2483,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let size = t.info.size as u64;
         self.hot_keys.retain(|&k| k != owner);
         self.blank_keys.retain(|&k| k != owner);
+        remove_from_round(&mut self.glyph_keys, &mut self.glyph_cursor, &[owner]);
         watch(|w| w.released(owner));
         self.unloaded.insert(owner);
         let mut keys = vec![owner];
@@ -2573,6 +2642,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.unloaded.remove(&key);
         self.hot_keys.retain(|&k| k != key);
         self.blank_keys.retain(|&k| k != key);
+        remove_from_round(&mut self.glyph_keys, &mut self.glyph_cursor, &[key]);
         watch(|w| w.released(key));
         if let Some(placed) = follow
             && !self.copies_of.iter().any(|(&k, (o, _))| *o == placed && !is_placed_key(k))
@@ -3059,11 +3129,44 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
+    fn due_for_glyph_probe(&self, frame: u64) -> bool {
+        !self.glyph_keys.is_empty() && (frame == 0 || self.glyph_probe_frame != frame)
+    }
+
     /// [`Self::sync_jobs`] with `budget` of time for each round of probes (none: every hot and
     /// blank texture is probed).
     pub(super) fn sync_jobs_within(&mut self, budget: Option<std::time::Duration>) -> Vec<Job> {
+        self.sync_jobs_within_for_frame(budget, crate::frame::current())
+    }
+
+    pub(super) fn sync_jobs_within_for_frame(
+        &mut self,
+        budget: Option<std::time::Duration>,
+        frame: u64,
+    ) -> Vec<Job> {
         let mut dirty = self.begin_sync();
         let pools = self.host.memory();
+        let phase_started = std::time::Instant::now();
+        let (glyph_elapsed, glyph_visited, glyph_count) =
+            if budget.is_none() || self.due_for_glyph_probe(frame) {
+                let out = probe_glyph_round(
+                    &pools,
+                    &mut self.textures,
+                    &mut self.glyph_keys,
+                    &mut self.glyph_cursor,
+                    &mut self.blank_keys,
+                    &mut self.blank_cursor,
+                    self.sync_serial,
+                    &mut self.probe_buf,
+                    &mut dirty,
+                );
+                if frame != 0 && out.2 > 0 {
+                    self.glyph_probe_frame = frame;
+                }
+                out
+            } else {
+                ([std::time::Duration::ZERO; 2], [0; MAX_GLYPH_PROBES], 0)
+            };
         // Hot textures (a movie's planes, a glyph cache) are probed synchronously, round-robin within
         // a time budget so world streaming (thousands of blank textures) never stalls submissions;
         // the ones that changed lately first, then the blank ones.
@@ -3073,18 +3176,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // submissions, and the probes under the host lock cost about 55 ms of it. A submission
         // after the frame's budget is spent probes only the `MIN_SYNC_HOT` minimum.
         // shortcut: a texture write is noticed up to a frame late (the scanner may catch it first).
-        let frame = crate::frame::current();
         let budget = budget.map(|b| self.round_probe_budget(frame, b));
         let until = budget.map(|budget| started + budget);
-        probe_round(&pools, &mut self.textures, &mut self.hot_keys, &mut self.hot_cursor, until, Some(self.sync_serial), &mut self.probe_buf, &mut dirty);
+        probe_round(&pools, &mut self.textures, &mut self.hot_keys, &mut self.hot_cursor, until, Some(self.sync_serial), &glyph_visited[..glyph_count], &mut self.probe_buf, &mut dirty);
         // The blank ones get a budget of their own: a busy movie must not starve its next planes.
         let hot = std::time::Instant::now();
         let until = budget.map(|budget| hot + budget);
-        probe_round(&pools, &mut self.textures, &mut self.blank_keys, &mut self.blank_cursor, until, None, &mut self.probe_buf, &mut dirty);
-        sync_phase(lock_traced(), 3, started);
-        self.record_probe_time(frame, started.elapsed());
+        probe_round(&pools, &mut self.textures, &mut self.blank_keys, &mut self.blank_cursor, until, None, &glyph_visited[..glyph_count], &mut self.probe_buf, &mut dirty);
+        sync_phase(lock_traced(), 3, phase_started);
+        let probe_spent = [(hot - started) + glyph_elapsed[0], hot.elapsed() + glyph_elapsed[1]];
+        self.record_probe_time(frame, probe_spent[0] + probe_spent[1]);
         if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
-            SyncCost { probe: [hot - started, hot.elapsed()], hot: self.hot_keys.len() as u64, ..Default::default() }.log(self.shared.len());
+            SyncCost { probe: probe_spent, hot: self.hot_keys.len() as u64, ..Default::default() }.log(self.shared.len());
         }
         let unloaded = std::mem::take(&mut self.unloaded);
         self.jobs(keys_to_sync(&unloaded, &dirty))
@@ -3138,54 +3241,60 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             t.hot_until != 0
         });
         self.blank_keys.retain(|key| self.textures.get(key).is_some_and(|t| t.blank && !t.kept_from_memory()));
-        let budget = self.round_probe_budget(frame, PROBE_BUDGET);
-        let cap = if budget.is_zero() { MIN_SYNC_HOT } else { PROBE_JOBS };
-        let snapshot = |keys: &[usize], cursor: usize, hot: bool| {
-            let mut out = Vec::new();
-            let mut priority = [0usize; MAX_GLYPH_PROBES];
-            let mut priority_len = 0usize;
-            let mut priority_bytes = 0usize;
-            for &key in keys {
-                if priority_len >= MAX_GLYPH_PROBES.min(cap) || priority_bytes >= GLYPH_PROBE_BUDGET {
+        retain_glyph_keys(&mut self.textures, &mut self.glyph_keys, &mut self.glyph_cursor, serial);
+        let mut glyphs = Vec::new();
+        let mut glyph_visited = [0usize; MAX_GLYPH_PROBES];
+        let mut glyph_count = 0usize;
+        if self.due_for_glyph_probe(frame) {
+            let len = self.glyph_keys.len();
+            let start = self.glyph_cursor % len;
+            let mut bytes = 0usize;
+            for step in 0..len {
+                if glyph_count >= MAX_GLYPH_PROBES || bytes >= GLYPH_PROBE_BUDGET {
                     break;
                 }
+                let key = self.glyph_keys[(start + step) % len];
                 let Some(t) = self.textures.get(&key) else { continue };
-                let is_priority = if hot { t.is_glyph_cache() } else { t.is_blank_glyph_cache() };
-                if !is_priority || (priority_bytes > 0 && priority_bytes + t.info.size > GLYPH_PROBE_BUDGET) {
-                    continue;
+                if glyph_count > 0 && bytes + t.info.size > GLYPH_PROBE_BUDGET {
+                    break;
                 }
-                priority[priority_len] = key;
-                priority_len += 1;
-                priority_bytes += t.info.size;
-                out.push(ProbeJob {
+                glyph_visited[glyph_count] = key;
+                glyph_count += 1;
+                bytes += t.info.size;
+                glyphs.push(ProbeJob {
                     key, serial: t.serial, last: t.last, uploads: t.uploads,
                     at: t.info.memory as usize, size: t.info.size, layout: t.info.layout.clone(),
-                    partial: t.partial, priority: true,
+                    partial: t.partial, blank: t.blank,
                 });
             }
-            out.extend(
-                keys.iter()
-                    .cycle()
-                    .skip(if keys.is_empty() { 0 } else { cursor % keys.len() })
-                    .take(keys.len())
-                    .filter(|key| !priority[..priority_len].contains(key))
-                    .take(cap.saturating_sub(out.len()))
-                    .filter_map(|key| {
-                        let t = self.textures.get(key)?;
-                        Some(ProbeJob {
-                            key: *key, serial: t.serial, last: t.last, uploads: t.uploads,
-                            at: t.info.memory as usize, size: t.info.size, layout: t.info.layout.clone(),
-                            partial: t.partial, priority: false,
-                        })
-                    }),
-            );
-            out
+            if frame != 0 && !glyphs.is_empty() {
+                self.glyph_probe_frame = frame;
+            }
+        }
+        let budget = self.round_probe_budget(frame, PROBE_BUDGET);
+        let cap = if budget.is_zero() { MIN_SYNC_HOT } else { PROBE_JOBS };
+        let snapshot = |keys: &[usize], cursor: usize| {
+            keys.iter()
+                .cycle()
+                .skip(if keys.is_empty() { 0 } else { cursor % keys.len() })
+                .take(keys.len())
+                .filter(|key| !glyph_visited[..glyph_count].contains(key))
+                .take(cap)
+                .filter_map(|key| {
+                    let t = self.textures.get(key)?;
+                    Some(ProbeJob {
+                        key: *key, serial: t.serial, last: t.last, uploads: t.uploads,
+                        at: t.info.memory as usize, size: t.info.size, layout: t.info.layout.clone(),
+                        partial: t.partial, blank: t.blank,
+                    })
+                })
+                .collect()
         };
         let jobs = ProbeJobs {
-            memory: self.host.memory(), serial, frame, budget,
+            memory: self.host.memory(), serial, frame, budget, glyphs,
             rounds: [
-                snapshot(&self.hot_keys, self.hot_cursor, true),
-                snapshot(&self.blank_keys, self.blank_cursor, false),
+                snapshot(&self.hot_keys, self.hot_cursor),
+                snapshot(&self.blank_keys, self.blank_cursor),
             ],
         };
         (initial, jobs)
@@ -3196,15 +3305,39 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub(super) fn apply_probes(&mut self, results: ProbeResults) -> Vec<Job> {
         self.record_probe_time(results.frame, results.elapsed[0] + results.elapsed[1]);
         let mut dirty = std::collections::HashSet::new();
+        if !results.glyphs.is_empty() {
+            let mut last_glyph = None;
+            let mut blank_written = Vec::new();
+            let (mut whole, mut spare) = (0usize, 0usize);
+            for (job, sample) in results.glyphs {
+                last_glyph = Some(job.key);
+                let Some(t) = self.textures.get_mut(&job.key).filter(|t| job.current(t) && job.blank == t.blank) else {
+                    #[cfg(target_os = "macos")]
+                    baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeStale, 1);
+                    continue;
+                };
+                if job.blank {
+                    if apply_probe(t, job.key, None, sample, &mut dirty, &mut whole, &mut spare) {
+                        blank_written.push(job.key);
+                    }
+                } else {
+                    apply_probe(t, job.key, Some(results.serial), sample, &mut dirty, &mut whole, &mut spare);
+                }
+            }
+            if !self.glyph_keys.is_empty()
+                && let Some(pos) = last_glyph.and_then(|last| self.glyph_keys.iter().position(|&k| k == last))
+            {
+                self.glyph_cursor = (pos + 1) % self.glyph_keys.len();
+            }
+            remove_from_round(&mut self.blank_keys, &mut self.blank_cursor, &blank_written);
+        }
         for (round, entries) in results.rounds.into_iter().enumerate() {
             let mut last = None;
             let mut remove = std::collections::HashSet::new();
             let (mut whole, mut spare) = (0, 0);
             for (visited, (job, sample)) in entries.into_iter().enumerate() {
                 if visited >= MIN_SYNC_HOT && whole >= WHOLE_BUDGET { break; }
-                if !job.priority {
-                    last = Some(job.key);
-                }
+                last = Some(job.key);
                 let Some(t) = self.textures.get_mut(&job.key).filter(|t| job.current(t)) else {
                     #[cfg(target_os = "macos")]
                     baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeStale, 1);
@@ -3277,6 +3410,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             sync_serial,
             hot_keys,
             blank_keys,
+            glyph_keys,
             stats,
             ..
         } = self;
@@ -3329,9 +3463,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if !t.info.render_target() {
                 if r.blank && !t.blank {
                     blank_keys.push(key);
-                } else if !r.blank && (t.uploads > 0 || t.info.is_alpha_atlas()) {
-                    // Written again after its first upload (or a single-mip A8 atlas already
-                    // holding its first glyphs): hot for the next `HOT` submissions.
+                } else if !r.blank && t.uploads > 0 {
+                    // Written again after its first upload: hot for the next `HOT` submissions.
                     if sampled.is_some() && !t.sampled_sees_writes {
                         t.partial_rewrites = t.partial_rewrites.saturating_add(1);
                     }
@@ -3375,6 +3508,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     stats.undetilable += 1;
                     tracing::warn!(texture = key, error = %e, "a title texture was not detiled");
                 }
+            }
+            if (t.is_glyph_cache() || t.is_blank_glyph_cache()) && !glyph_keys.contains(&key) {
+                glyph_keys.push(key);
             }
             if !t.kept_from_memory() {
                 read.push((key, entry, r.hash, r.unreadable));
@@ -3425,7 +3561,7 @@ struct ProbeJob {
     size: usize,
     layout: Layout,
     partial: bool,
-    priority: bool,
+    blank: bool,
 }
 #[cfg(target_os = "macos")]
 impl ProbeJob {
@@ -3439,6 +3575,7 @@ pub(super) struct ProbeJobs {
     serial: u64,
     frame: u64,
     budget: std::time::Duration,
+    glyphs: Vec<ProbeJob>,
     rounds: [Vec<ProbeJob>; 2],
 }
 #[cfg(target_os = "macos")]
@@ -3446,6 +3583,7 @@ pub(super) struct ProbeResults {
     serial: u64,
     frame: u64,
     elapsed: [std::time::Duration; 2],
+    glyphs: Vec<(ProbeJob, ProbeSample)>,
     rounds: [Vec<(ProbeJob, ProbeSample)>; 2],
 }
 
@@ -3457,6 +3595,7 @@ impl ProbeJobs {
             serial,
             frame: 0,
             budget: PROBE_BUDGET,
+            glyphs: Vec::new(),
             rounds: [Vec::new(), Vec::new()],
         }
     }
@@ -3472,30 +3611,45 @@ impl ProbeResults {
 #[cfg(target_os = "macos")]
 pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
     let mut scratch = Vec::new();
-    let mut rounds = [Vec::new(), Vec::new()];
+    let mut glyphs = Vec::with_capacity(jobs.glyphs.len());
     let mut elapsed = [std::time::Duration::ZERO; 2];
+    for job in jobs.glyphs {
+        let t0 = std::time::Instant::now();
+        let sample = if job.blank {
+            let written = probe_nonzero_whole(Some(&jobs.memory), job.at, job.size, job.partial, &mut scratch);
+            elapsed[1] += t0.elapsed();
+            ProbeSample::Blank(written)
+        } else {
+            WHOLE_PROBES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            WHOLE_PROBES[1].fetch_add(job.size as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = probe_hash(Some(&jobs.memory), job.at, job.size, Some(&job.layout), true, job.partial, &mut scratch);
+            elapsed[0] += t0.elapsed();
+            ProbeSample::Whole(hash)
+        };
+        glyphs.push((job, sample));
+    }
+    #[cfg(target_os = "macos")]
+    if !glyphs.is_empty() {
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeReads, glyphs.len() as u64);
+    }
+    let mut rounds = [Vec::new(), Vec::new()];
     for (round, entries) in jobs.rounds.into_iter().enumerate() {
         let started = std::time::Instant::now();
         let until = started + jobs.budget;
         for job in entries {
             if rounds[round].len() >= MIN_SYNC_HOT && std::time::Instant::now() >= until { break; }
-            let sample = match (round, job.priority) {
-                (0, true) => {
-                    WHOLE_PROBES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    WHOLE_PROBES[1].fetch_add(job.size as u64, std::sync::atomic::Ordering::Relaxed);
-                    ProbeSample::Whole(probe_hash(Some(&jobs.memory), job.at, job.size, Some(&job.layout), true, job.partial, &mut scratch))
-                }
-                (0, false) => ProbeSample::Hot(probe_hash(Some(&jobs.memory), job.at, job.size, Some(&job.layout), false, job.partial, &mut scratch)),
-                (_, true) => ProbeSample::Blank(probe_nonzero_whole(Some(&jobs.memory), job.at, job.size, job.partial, &mut scratch)),
-                (_, false) => ProbeSample::Blank(probe_nonzero(job.at, job.size, &job.layout, &mut scratch)),
+            let sample = if round == 0 {
+                ProbeSample::Hot(probe_hash(Some(&jobs.memory), job.at, job.size, Some(&job.layout), false, job.partial, &mut scratch))
+            } else {
+                ProbeSample::Blank(probe_nonzero(job.at, job.size, &job.layout, &mut scratch))
             };
             rounds[round].push((job, sample));
         }
-        elapsed[round] = started.elapsed();
+        elapsed[round] += started.elapsed();
         #[cfg(target_os = "macos")]
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeReads, rounds[round].len() as u64);
     }
-    ProbeResults { serial: jobs.serial, frame: jobs.frame, elapsed, rounds }
+    ProbeResults { serial: jobs.serial, frame: jobs.frame, elapsed, glyphs, rounds }
 }
 
 /// A texture whose memory a submission reads: what the reading needs, taken under the host's lock
@@ -5086,6 +5240,7 @@ mod tests {
             &mut cursor,
             None,
             Some(sync_serial),
+            &[],
             &mut scratch,
             &mut dirty,
         );
@@ -5126,6 +5281,7 @@ mod tests {
                     &mut cursor,
                     None,
                     Some(sync_serial),
+                    &[],
                     &mut scratch,
                     &mut dirty,
                 );
@@ -5234,6 +5390,7 @@ mod tests {
                 &mut cursor,
                 Some(t0 + PROBE_BUDGET),
                 Some(s),
+                &[],
                 &mut scratch,
                 &mut dirty,
             );
@@ -5396,6 +5553,57 @@ mod offlock_probe_tests {
         assert_eq!(t.textures[&0].hot_until, u64::MAX, "until its first write");
         assert_eq!(t.textures[&1].hot_until, 7 + u64::from(HOT));
         assert_eq!(t.hot_keys, [0, 1], "each is in the list once");
+    }
+
+    /// #229: `glyph_keys` probes whole at most once per non-zero frame, rotates `glyph_cursor`
+    /// across `GLYPH_PROBE_BUDGET`, and does not steal `PROBE_BUDGET` from `hot_keys`/`blank_keys`.
+    #[test]
+    fn glyph_probes_run_once_per_frame_rotate_cursor_and_leave_round_budgets_intact() {
+        let atlas_mem = vec![0x42u8; PROBE_WHOLE];
+        let hot_mem = [0x11u8; 256];
+        let mut t = fixture(&hot_mem, MIN_SYNC_HOT * 2);
+        // Five 4 MiB alpha atlases (20 MiB > `GLYPH_PROBE_BUDGET` = 16 MiB): four fit per frame,
+        // so `glyph_cursor` must rotate so all five are visited across two frames.
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width: 2048, height: 2048, depth: 1, mips: 1,
+            element_bytes: 1, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
+        }).unwrap();
+        let hash = crate::native::content_hash::hash(&atlas_mem);
+        let atlas_keys: Vec<usize> = (1000..1005).collect();
+        for &key in &atlas_keys {
+            let mut tr = tracked(&hot_mem, key);
+            tr.info = TextureInfo {
+                dimension: Dimension::Tex2d, format: 65, width: 2048, height: 2048, depth_or_layers: 1,
+                flags: 0, layout: layout.clone(), memory: atlas_mem.as_ptr(), size: PROBE_WHOLE,
+            };
+            tr.last = Some(hash);
+            tr.probe = Some(hash);
+            t.textures.insert(key, tr);
+            t.hot_keys.push(key);
+            t.glyph_keys.push(key);
+        }
+
+        // Frame 20, submission 1: probes 4 atlases (`16 MiB`) and leaves `rounds[0]` with its own
+        // `PROBE_BUDGET`.
+        let (_, f20_sub1) = t.probe_jobs_for_frame(20);
+        let first_visited: Vec<usize> = f20_sub1.glyphs.iter().map(|j| j.key).collect();
+        assert_eq!(first_visited, vec![1000, 1001, 1002, 1003]);
+        assert_eq!(f20_sub1.budget, PROBE_BUDGET);
+        t.apply_probes(read_probes(f20_sub1));
+        assert_eq!(t.glyph_cursor, 4);
+
+        // Frame 20, submission 2: skipped for `glyphs` (already probed in frame 20).
+        let (_, f20_sub2) = t.probe_jobs_for_frame(20);
+        assert!(f20_sub2.glyphs.is_empty(), "glyph caches are probed whole at most once per frame");
+        t.apply_probes(read_probes(f20_sub2));
+        assert_eq!(t.glyph_cursor, 4, "an empty glyph round keeps `glyph_cursor` where it left off");
+
+        // Frame 21, submission 1: resumes from `glyph_cursor == 4`, visiting `1004` first.
+        let (_, f21_sub1) = t.probe_jobs_for_frame(21);
+        let second_visited: Vec<usize> = f21_sub1.glyphs.iter().map(|j| j.key).collect();
+        assert_eq!(second_visited, vec![1004, 1000, 1001, 1002]);
+        t.apply_probes(read_probes(f21_sub1));
+        assert_eq!(t.glyph_cursor, 3);
     }
 
     /// #148: `probe_jobs` takes the process-wide `WATCH.dirty` set, which an earlier test's

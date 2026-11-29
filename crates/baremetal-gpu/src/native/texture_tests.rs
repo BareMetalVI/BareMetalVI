@@ -556,7 +556,8 @@ fn a_glyph_written_into_a_4_mib_atlas_long_after_its_last_change_uploads_next_su
     let total = STREAMED_OFF + STREAMED * STRIDE;
     let Some(pool) = pool(9199, total / page_size() + 2) else { return };
     // 32 small static A8 UI masks loaded non-blank ahead of the 4 MiB glyph atlas (26 observed at
-    // boot in the title): they must neither stay hot nor crowd out the 2048x2048 atlas.
+    // boot in the title): #258 keeps them sampled in `hot_keys` until a first write, and they must
+    // not enter `glyph_keys` or crowd whole probes of the 2048x2048 atlas.
     for i in 0..SMALL_A8 {
         pool.write(i * SMALL_STRIDE, &[0x80u8; 64 * 64]);
     }
@@ -581,10 +582,18 @@ fn a_glyph_written_into_a_4_mib_atlas_long_after_its_last_change_uploads_next_su
         assert_eq!(t.uploads_of(atlas), 1, "initial blank upload");
 
         // First glyph packed near the top of the blank 4 MiB atlas (page 3, missed by `probe_nonzero`'s
-        // middle sample) must upload at the very next submission, and a second glyph at page 5 too.
+        // middle sample) must upload on the next frame, and a second glyph at page 5 on the frame
+        // after (using explicit frame numbers so earlier `frame::tests` cannot leave a non-zero
+        // `frame::current()` frozen across submissions).
+        let test_frame = std::cell::Cell::new(crate::frame::current().saturating_add(1000));
+        let next_frame = || {
+            let f = test_frame.get() + 1;
+            test_frame.set(f);
+            f
+        };
         pool.write(ATLAS_OFF + 3 * 4096 + 128, &[0xE0u8; 32]);
         let submit_offlock = |t: &mut crate::native::glue::MetalTitle| {
-            let (mut jobs, snap) = t.probe_jobs();
+            let (mut jobs, snap) = t.probe_jobs_for_frame(next_frame());
             let res = crate::native::textures::read_probes(snap);
             let extra = t.apply_probes(res);
             let mut seen: std::collections::HashSet<_> = jobs.iter().map(|j| j.key).collect();
@@ -592,10 +601,10 @@ fn a_glyph_written_into_a_4_mib_atlas_long_after_its_last_change_uploads_next_su
             t.sync(jobs);
         };
         submit_offlock(t);
-        assert_eq!(t.uploads_of(atlas), 2, "first glyph into blank atlas uploads at next submission");
+        assert_eq!(t.uploads_of(atlas), 2, "first glyph into blank atlas uploads on next frame");
         pool.write(ATLAS_OFF + 5 * 4096 + 128, &[0xE0u8; 32]);
         submit_offlock(t);
-        assert_eq!(t.uploads_of(atlas), 3, "second glyph batch uploads at next submission");
+        assert_eq!(t.uploads_of(atlas), 3, "second glyph batch uploads on next frame");
 
         // Streamed textures become hot after the atlas, filling `hot_keys` past `MIN_SYNC_HOT`.
         let full = vec![0x5Au8; 64 * 64 * 4];
@@ -618,9 +627,10 @@ fn a_glyph_written_into_a_4_mib_atlas_long_after_its_last_change_uploads_next_su
             submit_offlock(t);
         }
         assert!(
-            small_icons.iter().all(|k| !t.hot_keys.contains(k)),
-            "small static A8 masks must not stay hot forever"
+            small_icons.iter().all(|k| !t.glyph_keys.contains(k)),
+            "small static A8 masks must not enter glyph_keys or crowd whole glyph probes"
         );
+        assert!(t.glyph_keys.contains(&atlas), "2048x2048 A8 atlas stays in glyph_keys");
         for i in 0..STREAMED {
             pool.write(STREAMED_OFF + i * STRIDE, &vec![0x6Bu8; 64 * 64 * 4]);
         }
@@ -636,7 +646,7 @@ fn a_glyph_written_into_a_4_mib_atlas_long_after_its_last_change_uploads_next_su
         // And on the locked reference path after another quiet spell past `HOT`.
         age_past_hot(t);
         for _ in 0..16 {
-            let jobs = t.sync_jobs_within(Some(std::time::Duration::ZERO));
+            let jobs = t.sync_jobs_within_for_frame(Some(std::time::Duration::ZERO), next_frame());
             t.sync(jobs);
         }
         for i in 0..STREAMED {
@@ -646,9 +656,9 @@ fn a_glyph_written_into_a_4_mib_atlas_long_after_its_last_change_uploads_next_su
         t.hot_cursor = 0;
 
         pool.write(ATLAS_OFF + 260 * 2048 + 900, &[0xEEu8; 24]);
-        let jobs = t.sync_jobs_within(Some(std::time::Duration::ZERO));
+        let jobs = t.sync_jobs_within_for_frame(Some(std::time::Duration::ZERO), next_frame());
         t.sync(jobs);
-        assert_eq!(t.uploads_of(atlas), 5, "locked path uploads new glyph at the next submission");
+        assert_eq!(t.uploads_of(atlas), 5, "locked path uploads new glyph on next frame");
 
         // Also cover a non-A8 (RGBA8) single-mip glyph cache identified by `GLYPH_CACHE_REWRITES`.
         t.texture_released(atlas);
