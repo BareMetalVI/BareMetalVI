@@ -8,10 +8,10 @@
 //!
 //! It goes from what runs saw, not from the game's files: the title hands the native host pieces
 //! and the container is put together there, so a container found in a file has another cache key.
-//! Only the plain translation is made (`native::shaders::translate`, what a run's prewarm asks
-//! for): the translations a run asks for by how a shader is drawn (rectangle lists, extra
-//! parameters, thread counts) and the render pipelines, which need a run's state, are still the
-//! run's.
+//! The plain translation is made (`native::shaders::translate`, what a run's prewarm asks for),
+//! and `--cache` also links the mesh+pixel pairs earlier runs drew ([`link`]). The translations a
+//! run asks for by how a shader is drawn (rectangle lists, extra parameters, thread counts) and
+//! the render pipelines, which need a run's state, are still the run's.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -43,7 +43,48 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
         files.len(),
         started.elapsed().as_secs_f64()
     );
+    let pairs = shaders::linked_pairs();
+    let started = Instant::now();
+    let [cached, linked, refused, damaged] = link(&pairs, threads);
+    println!(
+        "mesh pairs   {} in {:.1} s: {cached} already cached, {linked} linked, {refused} refused, {damaged} damaged",
+        pairs.len(),
+        started.elapsed().as_secs_f64()
+    );
     Ok(())
+}
+
+/// Links the mesh+pixel pairs earlier runs linked (`shaders::linked_pairs`) into the linked
+/// shader cache on `threads` workers: a draw of a mesh program links it to its pixel program, a
+/// translation of its own, and after a translator change a run puts off the world's first frame's
+/// mesh draws until those are made. Returns how many were cached already, linked now, refused
+/// now, and missing or damaged (a container a run kept is gone or cut short).
+fn link(pairs: &[(PathBuf, Option<PathBuf>)], threads: usize) -> [usize; 4] {
+    let counts = [const { AtomicUsize::new(0) }; 4];
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads.clamp(1, pairs.len().max(1)) {
+            s.spawn(|| {
+                while let Some((mesh, pixel)) = pairs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let mesh = shaders::read_kept(mesh);
+                    let pixel = pixel.as_deref().map(shaders::read_kept);
+                    let read = match (mesh, pixel) {
+                        (Some(mesh), None) => Some(shaders::link(&mesh, None)),
+                        (Some(mesh), Some(Some(pixel))) => Some(shaders::link(&mesh, Some(&pixel))),
+                        _ => None,
+                    };
+                    let k = match read {
+                        Some((true, _)) => 0,
+                        Some((false, true)) => 1,
+                        Some((false, false)) => 2,
+                        None => 3,
+                    };
+                    counts[k].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    counts.map(AtomicUsize::into_inner)
 }
 
 fn cores() -> usize {
@@ -340,6 +381,19 @@ mod tests {
             translate(&files, 2, false, &progress, false).0,
             [1, 0, 0, 1]
         );
+
+        // A pair a run linked: a pixel program in the mesh's place, so the link is refused, and
+        // the refusal is cached like a link; one whose container is gone is counted as damaged.
+        let name = &blake3::hash(&container).to_hex()[..16];
+        let pairs = dir.join("linked-pairs");
+        std::fs::create_dir_all(&pairs).unwrap();
+        std::fs::write(pairs.join(format!("{name}-none")), b"").unwrap();
+        std::fs::write(pairs.join(format!("{name}-00000000000000bb")), b"").unwrap();
+        std::fs::write(pairs.join("not-a-pair"), b"").unwrap();
+        let found = shaders::linked_pairs();
+        assert_eq!(found.len(), 2);
+        assert_eq!(link(&found, 2), [0, 0, 1, 1]);
+        assert_eq!(link(&found, 2), [1, 0, 0, 1], "the second warm-up finds it cached");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
