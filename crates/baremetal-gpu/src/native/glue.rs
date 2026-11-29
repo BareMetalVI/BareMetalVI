@@ -1969,6 +1969,41 @@ fn pass_config(v: &str) -> (String, u64, i64) {
     (dir, skip, presents)
 }
 
+/// Whether the pass trace's window opens at this present: `skip` world presents have gone by
+/// and, with `BAREMETAL_TRACE_PASSES_WHEN=<file>`, that file exists, or with
+/// `BAREMETAL_TRACE_PASSES_EVERY=<seconds>`, that long has passed since the last window opened
+/// (`since`, `None` before the first). A person playing can then open a window at a moment of
+/// play (`touch <file>`; the window removes the file, so touch it again for another), or leave
+/// windows to open on their own through a long run, without guessing a present count.
+fn pass_due(world: u64, skip: u64, when: Option<&std::path::Path>, every: Option<u64>, since: Option<u64>) -> bool {
+    let timed = every.map(|e| since.is_none_or(|s| s >= e));
+    world >= skip
+        && match (when, timed) {
+            (None, None) => true,
+            (when, timed) => when.is_some_and(std::path::Path::exists) || timed == Some(true),
+        }
+}
+#[cfg(test)]
+#[test]
+fn pass_trace_waits_for_its_file_when_given_one() {
+    let file = std::env::temp_dir().join(format!("baremetal-pass-when-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    assert!(!pass_due(3, 4, None, None, None));
+    assert!(pass_due(4, 4, None, None, None));
+    assert!(!pass_due(9, 4, Some(&file), None, None));
+    // On a timer: the first window after `skip`, then one each `every` seconds.
+    assert!(pass_due(9, 4, None, Some(90), None));
+    assert!(!pass_due(9, 4, None, Some(90), Some(89)));
+    assert!(pass_due(9, 4, None, Some(90), Some(90)));
+    assert!(!pass_due(3, 4, None, Some(90), None));
+    std::fs::write(&file, b"").unwrap();
+    assert!(!pass_due(3, 4, Some(&file), None, None));
+    assert!(pass_due(9, 4, Some(&file), None, None));
+    // Both: the file opens one before the timer is due.
+    assert!(pass_due(9, 4, Some(&file), Some(90), Some(10)));
+    let _ = std::fs::remove_file(&file);
+    assert!(!pass_due(9, 4, Some(&file), Some(90), Some(10)));
+}
 #[cfg(test)]
 #[test]
 fn skip_draws_takes_full_hashes_only() {
@@ -2082,8 +2117,23 @@ fn pass_present(resource: This) {
     if rec - LASTREC.swap(rec, Ordering::Relaxed) >= 500 {
         WORLD.fetch_add(1, Ordering::Relaxed);
     }
-    if left == i64::MIN {
-        if WORLD.load(Ordering::Relaxed) >= skip {
+    static WHEN: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let when = WHEN.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_PASSES_WHEN").map(Into::into)).as_deref();
+    static EVERY: OnceLock<Option<u64>> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES_EVERY").ok().and_then(|v| v.trim().parse().ok()));
+    // When the last window opened (seconds from the first present), `u64::MAX` before the first.
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let opened = OPENED.load(Ordering::Relaxed);
+    let since = (opened != u64::MAX).then(|| now.saturating_sub(opened));
+    // Waiting: before the first window, and with a file or a timer, after each window too.
+    if left == i64::MIN || (left < 0 && (when.is_some() || every.is_some())) {
+        if pass_due(WORLD.load(Ordering::Relaxed), skip, when, every, since) {
+            OPENED.store(now, Ordering::Relaxed);
+            // The file is used up: `touch` it again for another window.
+            if let Some(file) = when {
+                let _ = std::fs::remove_file(file);
+            }
+            PASS_KEYS.lock().unwrap_or_else(|e| e.into_inner()).clear();
             LEFT.store(presents, Ordering::Relaxed);
             super::PASS_ON.store(true, Ordering::Relaxed);
             eprintln!("PASSWINDOW start present={num} t={now}");
@@ -3283,13 +3333,19 @@ fn half(lo: u8, hi: u8) -> f32 {
 
 /// Level 0 of each texture the captured HDR draws name (and the compute shaders of
 /// `BAREMETAL_TRACE_FLOW_TEXTURES=<hash>,...`), of every depth twin plane, and of the copies
-/// `BAREMETAL_TRACE_FLOW_SNAP` made: [`texel_stats`], and the largest finite channel of the HDR
-/// formats (DXGI 10, 26).
+/// `BAREMETAL_TRACE_FLOW_SNAP` made: [`texel_stats`], and for the HDR formats (DXGI 10, 26) the
+/// largest finite channel and how many channels are not finite (NaN or infinity: #133).
 fn flow_late_draw_textures(after: u32) {
     let keys = FLOW_DRAW_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     with_title(|t| {
         let hdr_max = |format: u32, raw: &[u8], bpp: usize| {
             matches!(format, 10 | 26).then(|| raw.chunks_exact(bpp).flat_map(|p| decode_hdr(format, p)).filter(|v| v.is_finite()).fold(0f32, f32::max))
+        };
+        let not_finite = |format: u32, raw: &[u8], bpp: usize| match format {
+            // Half floats by their bits: `decode_hdr` folds infinities.
+            10 => Some(raw.chunks_exact(2).filter(|p| u16::from_le_bytes([p[0], p[1]]) & 0x7c00 == 0x7c00).count()),
+            26 => Some(raw.chunks_exact(bpp).flat_map(|p| decode_hdr(format, p)).filter(|v| !v.is_finite()).count()),
+            _ => None,
         };
         for named in keys {
             let key = named.key;
@@ -3304,7 +3360,7 @@ fn flow_late_draw_textures(after: u32) {
             let bpp = bytes as usize;
             let mut raw = vec![0u8; w * h * depth * bpp];
             baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
-            tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), format = info.format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(info.format, &raw, bpp), "flow: late draw texture");
+            tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), format = info.format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(info.format, &raw, bpp), not_finite = ?not_finite(info.format, &raw, bpp), "flow: late draw texture");
             if after == 1 {
                 flow_image(info.address as usize, info.format, [w, h, depth], &raw, bpp);
             }
@@ -3358,7 +3414,7 @@ fn flow_late_draw_textures(after: u32) {
                 let bpp = bytes as usize;
                 let mut raw = vec![0u8; texels * bpp];
                 baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
-                tracing::info!(seq, what, format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(format, &raw, bpp), grid = ?(depth == 1).then(|| texel_grid(w, h, |i| raw[i * bpp..][..bpp].iter().any(|&b| b != 0))), "flow: target as the GPU had it");
+                tracing::info!(seq, what, format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(format, &raw, bpp), not_finite = ?not_finite(format, &raw, bpp), grid = ?(depth == 1).then(|| texel_grid(w, h, |i| raw[i * bpp..][..bpp].iter().any(|&b| b != 0))), "flow: target as the GPU had it");
             }
         }
     });
@@ -3559,6 +3615,24 @@ fn flow_late(after: u32) {
     tracing::info!(after, none, some = some.len(), unread, persistent_none = persistent.0, persistent_some = persistent.1, groups, with_groups = ?some, "flow: late mesh records");
 }
 
+/// Whether the flow capture may start, its seconds gone by: with `BAREMETAL_TRACE_FLOW_WHEN=<file>`,
+/// once that file exists, so a person playing can start it at a moment of play (#133's dark
+/// picture comes after minutes of play, at no fixed time).
+fn flow_due(when: Option<&std::path::Path>) -> bool {
+    when.is_none_or(std::path::Path::exists)
+}
+#[cfg(test)]
+#[test]
+fn flow_capture_waits_for_its_file_when_given_one() {
+    let file = std::env::temp_dir().join(format!("baremetal-flow-when-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    assert!(flow_due(None));
+    assert!(!flow_due(Some(&file)));
+    std::fs::write(&file, b"").unwrap();
+    assert!(flow_due(Some(&file)));
+    let _ = std::fs::remove_file(&file);
+}
+
 /// At a present: starts and stops the capture.
 fn flow_present() {
     use std::sync::atomic::AtomicU32;
@@ -3576,8 +3650,15 @@ fn flow_present() {
     if START.get_or_init(std::time::Instant::now).elapsed().as_secs() < after {
         return;
     }
+    // `BAREMETAL_TRACE_FLOW_WHEN=<file>`: the capture also waits for that file (removed as it starts).
+    static WHEN: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let when = WHEN.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_FLOW_WHEN").map(Into::into)).as_deref();
     match LEFT.load(Ordering::Relaxed) {
+        u32::MAX if !flow_due(when) => {}
         u32::MAX => {
+            if let Some(file) = when {
+                let _ = std::fs::remove_file(file);
+            }
             LEFT.store(frames, Ordering::Relaxed);
             FLOW_ON.store(true, Ordering::Relaxed);
             tracing::info!("flow: capture starts");

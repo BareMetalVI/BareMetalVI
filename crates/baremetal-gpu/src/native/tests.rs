@@ -30,6 +30,8 @@ mod legacy_fma_tests;
 mod double_tests;
 #[path = "mesh_tests.rs"]
 mod mesh_tests;
+#[path = "nan_tests.rs"]
+mod nan_tests;
 #[path = "rect_tests.rs"]
 mod rect_tests;
 #[path = "scaled_vertex_tests.rs"]
