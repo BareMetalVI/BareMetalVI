@@ -8,7 +8,7 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 <p align="center">
 <img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
 <img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
-<img alt="Overall progress about 62 percent" src="https://img.shields.io/badge/progress-~62%25-orange">
+<img alt="Overall progress about 66 percent" src="https://img.shields.io/badge/progress-~66%25-orange">
 <img alt="Private development" src="https://img.shields.io/badge/development-private-critical">
 </p>
 
@@ -17,9 +17,11 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 
 ## Where we are
 
-**Status on 28 November 2026: the opening scene of the story is on screen, lit, with walls, on Metal. It is not playable yet: it runs at 1 to 3 frames per second and the picture still has faults.**
+**Status on 29 November 2026: the opening scene of the story is on screen on Metal, and interiors now get the title's own ray-traced bounced light (with the draft PRs below). It is not playable yet: it runs at 2 to 6 frames per second and the picture still has faults.**
 
-The title boots, plays its opening movie, shows its start screen and every setup screen at full speed with sound and controller input, loads the story and runs into the first scene with dialogue playing. As of today's `dev` branch the first interior is lit and its walls are drawn. Both were missing until now.
+The title boots, plays its opening movie, shows its start screen and every setup screen at full speed with sound and controller input, loads the story and runs into the first scene with dialogue playing. The first interior is lit and its walls are drawn. Outdoors (sun, sky, water, foliage) looks close to right.
+
+**Indoor lighting, 29 November.** Rooms were near black because the title's ray-traced bounced light never arrived: the probe tracer read the ray-tracing structure's address as 0, so every ray missed. Draft #252 fixes that. Together with #213 (most of the shaders refused as "descriptor read as data" now translate, about 142 refused down to 22) and #244 (the BVH builder no longer crashes the world load), lamps now light rooms and characters, with natural falloff into the corners. These are not on `dev` yet; to try them, see #250. The lead for #252 and #244 came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him. A constant stand-in light (#246, `BAREMETAL_AMBIENT=1`) is there for testing without the builder.
 
 ### Progress
 
@@ -33,12 +35,12 @@ These numbers are our own estimates, not measurements. The shader figure is coun
 | Audio | `████████░░` | 80% | Reverb and convolution effects are silent |
 | Shader translation | `█████████░` | 93% | About 1,500 of 21,600 shaders are still refused; a few translate wrongly |
 | Loading into the story | `███████░░░` | 70% | The world takes about 4 minutes to appear; after a translator change, about 70 s of shader preparation (with a progress bar) before the title starts |
-| Picture correctness in the world | `██████░░░░` | 60% | Speckles on dark surfaces, some draws dropped, depth-twin and typed-view faults |
-| Lighting | `██████░░░░` | 55% | Interior now lit; shadows and ray-traced passes are not verified |
-| Stability in the world | `█████░░░░░` | 50% | A freeze about 2 minutes in, GPU time-outs, a crash at the first mission's preload |
-| Frame rate in the world | `█░░░░░░░░░` | 8% | 1 to 3 fps against a 30 fps target |
+| Picture correctness in the world | `██████░░░░` | 65% | Rooms and characters now read well indoors; broken geometry in one prologue scene (#14), white wall patches, grey skin, some draws dropped |
+| Lighting | `███████░░░` | 70% | Ray-traced bounced light indoors works with drafts #252, #213 and #244 (builder on), not yet on `dev`; blocky light squares and warm spots remain |
+| Stability in the world | `██████░░░░` | 55% | 10-minute runs with the BVH builder on no longer crash (draft #244); GPU time-outs and a crash at the first mission's preload remain |
+| Frame rate in the world | `█░░░░░░░░░` | 10% | 2 to 6 fps against a 30 fps target (parked: picture first) |
 | Running without Rosetta (arm64 recompile) | `██░░░░░░░░` | 20% | On `dev` since #160: ran 10 minutes without a crash on its pre-merge branch, no faster than Rosetta; not yet run on `dev`; follow-ups in #166 |
-| **Overall, toward a playable first hour** | `██████░░░░` | **~62%** | |
+| **Overall, toward a playable first hour** | `███████░░░` | **~66%** | |
 
 ### What works
 
@@ -47,17 +49,18 @@ These numbers are our own estimates, not measurements. The shader figure is coun
 - The console's Direct3D 12 command stream is executed on Metal by our own GPU host.
 - The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
 - Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
-- The first story scene: outdoors lit correctly, interior lit, walls and furniture drawn, characters without broken geometry.
+- The first story scene: outdoors lit correctly, interior lit (with real bounced light using the drafts above), walls and furniture drawn.
 
 ### What is broken
 
 The full list is the [issue tracker](../../issues), ranked P0 to P2. The top of it:
 
-1. **Frame rate.** 1 to 3 fps in the world.
-2. **Speckles** around hair and on dark walls and floors.
-3. **Freezes and GPU time-outs** a few minutes into the world.
-4. **Dropped draws.** About 1 in 25 world draws has no pipeline and draws nothing.
-5. **Slow loading.** About 4 minutes to the first world frame.
+1. **Broken geometry in a prologue scene** (#14): huge flat polygons in the G-buffer, and the temporal passes then smear them across the screen.
+2. **Frame rate.** 2 to 6 fps in the world.
+3. **White patches and speckle** on walls, and grey skin (#11, #67, #230).
+4. **Freezes and GPU time-outs** a few minutes into the world.
+5. **Dropped draws.** About 1 in 25 world draws has no pipeline and draws nothing.
+6. **Slow loading.** About 4 minutes to the first world frame.
 
 ## How it is built
 
