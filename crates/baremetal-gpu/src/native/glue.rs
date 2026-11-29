@@ -2618,17 +2618,13 @@ fn pass_present(resource: This) {
             match info.format {
                 2 | 10 | 24 | 26 => {
                     let rgb: Vec<[f32; 3]> = raw.chunks_exact(bpp).map(|p| decode_hdr(info.format, p)).collect();
-                    let (mut max, mut min, mut sum, mut bad, mut neg) = (f32::MIN, f32::MAX, 0f64, 0usize, 0usize);
-                    for v in rgb.iter().flatten() {
-                        if !v.is_finite() { bad += 1; continue; }
-                        max = max.max(*v); min = min.min(*v); sum += f64::from(*v); neg += usize::from(*v < 0.0);
-                    }
-                    // format 10: count infinities and NaNs by their bits (decode_hdr folds inf).
-                    let mut nan16 = 0usize;
-                    if info.format == 10 {
-                        nan16 = raw.chunks_exact(2).filter(|p| u16::from_le_bytes([p[0], p[1]]) & 0x7c00 == 0x7c00).count();
-                    }
-                    extra = format!(" max={max} min={min} mean={} notfinite={bad} infnan16={nan16} negative={neg}", sum / (rgb.len() * 3).max(1) as f64);
+                    // Keep the existing raw half-component count, including alpha.
+                    let infnan16 = if info.format == 10 {
+                        raw.chunks_exact(2).filter(|p| u16::from_le_bytes([p[0], p[1]]) & 0x7c00 == 0x7c00).count()
+                    } else {
+                        0
+                    };
+                    extra = pass_hdr_stats(&rgb, infnan16);
                     // A few texels of 32-bit floats (exposure and histogram results): every channel, alpha too.
                     if info.format == 2 && w * h <= 16 {
                         let v: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
@@ -2649,6 +2645,52 @@ fn pass_present(resource: This) {
             eprintln!("PASSTEX present={num} key={key:#x} fmt={} {w}x{h} at={:#x} nonzero={nonzero:.4}{slices}{extra} file={name}", info.format, info.memory as usize);
         }
     });
+}
+
+/// Report finite RGB coverage independently of the legacy raw-byte and channel counts.
+fn pass_hdr_stats(rgb: &[[f32; 3]], infnan16: usize) -> String {
+    let (mut max, mut min, mut sum) = (f32::MIN, f32::MAX, 0f64);
+    let (mut bad, mut negative) = (0, 0);
+    let (mut finite_nonzero_texels, mut nonfinite_texels) = (0, 0);
+    for texel in rgb {
+        let mut nonzero = false;
+        let mut finite = true;
+        for &channel in texel {
+            if !channel.is_finite() {
+                bad += 1;
+                finite = false;
+                continue;
+            }
+            max = max.max(channel);
+            min = min.min(channel);
+            sum += f64::from(channel);
+            negative += usize::from(channel < 0.0);
+            nonzero |= channel != 0.0;
+        }
+        finite_nonzero_texels += usize::from(finite && nonzero);
+        nonfinite_texels += usize::from(!finite);
+    }
+    let mean = sum / (rgb.len() * 3).max(1) as f64;
+    format!(
+        " max={max} min={min} mean={mean} notfinite={bad} infnan16={infnan16} negative={negative} finite_nonzero_texels={finite_nonzero_texels} nonfinite_texels={nonfinite_texels}"
+    )
+}
+
+#[test]
+fn pass_hdr_coverage_excludes_nonfinite_texels_and_ignores_alpha() {
+    // R11G11B10: all zero, finite red, invalid red and green, and finite red with invalid blue.
+    let packed = [0u32, 0x3c0, 0x7c1 | (0x7c0 << 11), 0x3c0 | (0x3e0 << 22)];
+    let rgb = packed.map(|bits| decode_hdr(26, &bits.to_le_bytes()));
+    let stats = pass_hdr_stats(&rgb, 0);
+    assert!(stats.contains(" notfinite=3 "));
+    assert!(stats.ends_with(" finite_nonzero_texels=1 nonfinite_texels=2"));
+
+    // RGBA16F: alpha alone (even infinity) and signed zero do not contribute to RGB coverage.
+    let halves = [0u64, 0x7c00_0000_0000_8000, 0x0000_0000_0000_b800];
+    let rgb = halves.map(|bits| decode_hdr(10, &bits.to_le_bytes()));
+    let stats = pass_hdr_stats(&rgb, 1);
+    assert!(stats.contains(" notfinite=0 infnan16=1 negative=1 "));
+    assert!(stats.ends_with(" finite_nonzero_texels=1 nonfinite_texels=0"));
 }
 
 /// For a single 2D texture `PASSTEX` decodes no image of (block-compressed ones): the share of
