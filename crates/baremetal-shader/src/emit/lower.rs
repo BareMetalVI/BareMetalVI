@@ -611,6 +611,9 @@ struct Lower<'a> {
     users: std::cell::OnceCell<Map<Value, Users>>,
     /// Where each value an instruction writes is written (block, index), for [`Lower::def_inst`].
     defs: std::cell::OnceCell<Map<Value, (usize, usize)>>,
+    /// VGPRs read by any cross-lane instruction (`DPP`, `v_readlane`, `ds_swizzle`, etc.),
+    /// computed on demand for [`Lower::dead_on_edge`].
+    cross_lane_vgprs: std::cell::OnceCell<Set<Reg>>,
     /// Per IR block: barrier phase bitmask on entry ([`barrier_phases`]), computed on demand.
     barrier_phases: std::cell::OnceCell<Vec<Option<u64>>>,
     /// Constant values written to VGPRs by plain `v_mov_b32` (`None` if unguarded, `Some(guard)`
@@ -1561,6 +1564,7 @@ impl<'a> Lower<'a> {
             writes_uavs,
             users: Default::default(),
             defs: Default::default(),
+            cross_lane_vgprs: Default::default(),
             barrier_phases: Default::default(),
             guarded_const: Map::default(),
             guarded_uniform: Map::default(),
@@ -16837,7 +16841,7 @@ impl<'a> Lower<'a> {
         // the constant) is no offset; any other makes `off` computed, which
         // the typed store below refuses.
         let so = so.filter(|_| {
-            !(typed && store && self.konst_operand(&HashMap::new(), inst, soffset) == Some(0))
+            !(typed && store && self.konst_operand(&HashMap::new(), site.0, inst, soffset) == Some(0))
         });
         let src = self
             .descriptors
@@ -18343,6 +18347,107 @@ impl<'a> Lower<'a> {
     /// A write under a guard (EXEC narrowed with no branch) replaces it where the guard is on:
     /// a lane under that guard does not find it, and in the write's block nor does the wave
     /// when the write is to an SGPR (the wave runs the write whichever lanes are on).
+    /// Whether `r` is a VGPR destination written by `inst` without reading `r`'s old value as an
+    /// input operand (i.e. `r` is in `inst.reads` only because `ir.rs` records kept destinations
+    /// for inactive lanes).
+    fn writes_without_reading_dst(inst: &Inst, r: Reg) -> bool {
+        let Reg::V(d) = r else { return false };
+        if !inst.writes.iter().any(|&(w, _)| w == r) {
+            return false;
+        }
+        let name = inst.name();
+        let op_has_v = |op: &Operand| match *op {
+            Operand::Vector { reg, dwords } => d >= reg && d < reg.saturating_add(dwords),
+            _ => false,
+        };
+        match &inst.fields {
+            Fields::Valu(v) => {
+                if v.sdwa.is_some()
+                    || v.dpp.is_some()
+                    || Self::writes_single_half(name)
+                    || matches!(
+                        name,
+                        "v_fma_mixlo_f16"
+                            | "v_fma_mixhi_f16"
+                            | "v_cvt_pk_u8_f32"
+                            | "v_swap_b32"
+                            | "v_swaprel_b32"
+                    )
+                    || name.starts_with("v_fmac")
+                    || name.starts_with("v_mac")
+                    || name.starts_with("v_dot")
+                    || name.starts_with("v_pk_fmac")
+                    || name.starts_with("v_writelane")
+                    || name.starts_with("v_permlane")
+                    || name.starts_with("v_movrel")
+                    || name.starts_with("v_interp_p2")
+                    || name.contains("_d16")
+                    || (name.ends_with("_f16") && name != "v_cvt_f32_f16")
+                    || name.ends_with("_u16")
+                    || name.ends_with("_i16")
+                    || name.ends_with("_b16")
+                {
+                    return false;
+                }
+                !v.src.iter().any(op_has_v)
+            }
+            Fields::Vintrp { src, .. } => {
+                matches!(name, "v_interp_p1_f32" | "v_interp_mov_f32") && !op_has_v(src)
+            }
+            Fields::Ds { addr, data, .. } => {
+                name.starts_with("ds_read")
+                    && !name.contains("_d16")
+                    && !name.contains("_hi")
+                    && !addr.iter().chain(data).any(op_has_v)
+            }
+            Fields::Buffer {
+                addr,
+                rsrc,
+                soffset,
+                lds,
+                tfe,
+                ..
+            } => {
+                !lds
+                    && name.contains("_load_")
+                    && !tfe
+                    && !name.contains("_d16")
+                    && !name.contains("_tfe")
+                    && !name.contains("_lwe")
+                    && ![addr, rsrc, soffset].into_iter().any(op_has_v)
+            }
+            Fields::Image {
+                addr,
+                rsrc,
+                sampler,
+                d16,
+                tfe,
+                lwe,
+                ..
+            } => {
+                !name.contains("_store")
+                    && !name.contains("_atomic_")
+                    && !d16
+                    && !tfe
+                    && !lwe
+                    && !addr.iter().chain([rsrc]).chain(sampler).any(op_has_v)
+            }
+            Fields::Flat {
+                addr,
+                data,
+                saddr,
+                lds,
+                ..
+            } => {
+                !lds
+                    && name.contains("_load_")
+                    && !name.contains("_d16")
+                    && ![addr, data, saddr].into_iter().flatten().any(op_has_v)
+            }
+            _ => false,
+        }
+    }
+
     fn dead_on_edge(&self, b: usize, n: usize, reg: Reg) -> bool {
         if self.console_cf { return false; }
         let p = self.x.p;
@@ -18352,20 +18457,56 @@ impl<'a> Lower<'a> {
         // Where the stale value is, each with the guards of writes since that replaced it
         // where they were on: it is still there only where all of them were off.
         type Held = BTreeMap<Reg, Vec<Bool>>;
-        let mut work = vec![(b, n, HashMap::new(), Held::from([(reg, Vec::new())]))];
-        // Per block reached and registers holding tainted values on entry:
-        // the phi values known there, over the paths so far.
-        let mut at: HashMap<(usize, Held), HashMap<Value, u32>> = HashMap::new();
-        // Whether a lane under `guard` (on whenever it is reached if `None`) can find it in `r`.
-        let sees = |regs: &Held, r: Reg, guard: Option<Bool>| {
-            regs.get(&r).is_some_and(|offs| {
-                let mut all: Vec<(Bool, bool)> = offs.iter().map(|&g| (g, false)).collect();
-                all.extend(guard.map(|g| (g, true)));
-                all.is_empty() || st.bools.meet(&all)
-            })
+        // Most recent forward-edge lane conditions `(cond, holds)` known along the path from the
+        // initial edge `(pred -> b)` (cleared on back edges, where loop-carried values can change).
+        type Path = Vec<(Bool, bool)>;
+        type Env = HashMap<Value, u32>;
+        type State = (Env, Path);
+        type SeenStates = HashMap<(usize, Held), State>;
+        type Pending = BTreeMap<(usize, usize, Held), State>;
+        let push_cond = |path: &mut Path, cond: Bool, holds: bool| {
+            if cond == Bool::TRUE && holds || cond == Bool::FALSE && !holds {
+                return;
+            }
+            let item = (cond, holds);
+            if let Some(pos) = path.iter().position(|x| x == &item) {
+                path.remove(pos);
+            } else if path.len() >= 8 {
+                path.remove(0);
+            }
+            path.push(item);
         };
-        let mut visits = 0;
-        while let Some((b, n, mut env, mut regs)) = work.pop() {
+        // Lane-divergent path facts are only sound for per-lane VGPRs: on the console an SGPR
+        // or SCC is wave-wide and the wave executes both arms of a divergent branch, so lanes on
+        // the other arm can still read a scalar written on this edge.
+        let mut init_path = Path::new();
+        let pred = p.blocks[b].preds[n];
+        if matches!(reg, Reg::V(_)) && self.rpo[pred] < self.rpo[b] {
+            if let Some(&r) = st.reach.get(pred) {
+                push_cond(&mut init_path, r, true);
+            }
+            if let LaneExit::Branch { when, taken, not_taken } = st.exits[pred] {
+                if taken == b && not_taken != b {
+                    push_cond(&mut init_path, when, true);
+                } else if not_taken == b && taken != b {
+                    push_cond(&mut init_path, when, false);
+                }
+            }
+        }
+        // Per block reached and registers holding tainted values on entry:
+        // the phi values and path conditions agreed on over all paths so far.
+        let mut at: SeenStates = HashMap::new();
+        // Worklist ordered by `(rpo[b], b, regs)` so forward-edge joins merge before the
+        // join block is processed, avoiding quadratic re-visits across diamond chains.
+        let mut pending: Pending = BTreeMap::new();
+        let enqueue = |b: usize,
+                       n: usize,
+                       mut env: Env,
+                       regs: Held,
+                       mut path: Path,
+                       tainted: &mut HashSet<Value>,
+                       at: &SeenStates,
+                       pending: &mut Pending| {
             let block = &p.blocks[b];
             let known: Vec<_> = block
                 .phis
@@ -18378,41 +18519,208 @@ impl<'a> Lower<'a> {
                     None => env.remove(&v),
                 };
             }
+            let vgprs_only = regs.keys().all(|r| matches!(r, Reg::V(_)));
+            if !vgprs_only {
+                path.clear();
+            }
+            let mut decided_phis = Vec::new();
+            if vgprs_only && self.rpo[block.preds[n]] < self.rpo[b] {
+                for phi in &block.phis {
+                    if !matches!(phi.reg, Reg::S(c) if !p.wave64 || c % 2 == 0) {
+                        continue;
+                    }
+                    let Some(phi_bool) = st.bools.atom_bool(Atom::Phi(phi.value)) else {
+                        continue;
+                    };
+                    let Some(&m) = st.masks.get(&phi.args[n]) else {
+                        continue;
+                    };
+                    if m == Bool::TRUE {
+                        decided_phis.push((phi_bool, true));
+                    } else if m == Bool::FALSE {
+                        decided_phis.push((phi_bool, false));
+                    } else if path.contains(&(m, true)) {
+                        decided_phis.push((phi_bool, true));
+                    } else if path.contains(&(m, false)) {
+                        decided_phis.push((phi_bool, false));
+                    } else if !path.is_empty() {
+                        let can = |val: bool| {
+                            let mut check = path.clone();
+                            check.push((m, val));
+                            st.bools.meet_bounded(&check, 256)
+                        };
+                        match (can(false), can(true)) {
+                            (false, true) => decided_phis.push((phi_bool, true)),
+                            (true, false) => decided_phis.push((phi_bool, false)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for (phi_bool, holds) in decided_phis {
+                push_cond(&mut path, phi_bool, holds);
+            }
             for phi in &block.phis {
-                if regs.contains_key(&phi.reg) {
+                if !matches!(phi.reg, Reg::V(_)) && regs.contains_key(&phi.reg) {
                     tainted.insert(phi.value);
                 }
             }
-            let key = (b, regs.clone());
-            if let Some(old) = at.get(&key) {
-                let agreed: HashMap<Value, u32> = old
+            let merge = |old_env: &HashMap<Value, u32>,
+                         old_path: &Path,
+                         new_env: &HashMap<Value, u32>,
+                         new_path: &Path| {
+                let agreed_env: HashMap<Value, u32> = old_env
                     .iter()
-                    .filter(|&(v, k)| env.get(v) == Some(k))
+                    .filter(|&(v, k)| new_env.get(v) == Some(k))
                     .map(|(&v, &k)| (v, k))
                     .collect();
-                if agreed.len() == old.len() {
-                    continue;
+                let agreed_path: Path = old_path
+                    .iter()
+                    .copied()
+                    .filter(|c| new_path.contains(c))
+                    .collect();
+                (agreed_env, agreed_path)
+            };
+            if let Some((old_env, old_path)) = at.get(&(b, regs.clone())) {
+                let (agreed_env, agreed_path) = merge(old_env, old_path, &env, &path);
+                if agreed_env.len() == old_env.len() && agreed_path.len() == old_path.len() {
+                    return;
                 }
-                env = agreed;
+                env = agreed_env;
+                path = agreed_path;
             }
-            at.insert(key, env.clone());
+            let pkey = (self.rpo[b], b, regs);
+            match pending.entry(pkey) {
+                std::collections::btree_map::Entry::Occupied(mut e) => {
+                    let (old_env, old_path) = e.get();
+                    let merged = merge(old_env, old_path, &env, &path);
+                    *e.get_mut() = merged;
+                }
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert((env, path));
+                }
+            }
+        };
+        enqueue(
+            b,
+            n,
+            HashMap::new(),
+            Held::from([(reg, Vec::new())]),
+            init_path,
+            &mut tainted,
+            &at,
+            &mut pending,
+        );
+        // Whether a lane on `path` under `guard` (and optional `extra` condition) can find it in `r`.
+        let sees = |regs: &Held, path: &Path, r: Reg, guard: Option<Bool>, extra: Option<(Bool, bool)>| {
+            regs.get(&r).is_some_and(|offs| {
+                if offs.first() == Some(&Bool::TRUE) {
+                    return false;
+                }
+                if offs.is_empty() && guard.is_none() && extra.is_none() {
+                    return true;
+                }
+                let mut all: Vec<(Bool, bool)> = path.clone();
+                all.extend(offs.iter().map(|&g| (g, false)));
+                all.extend(guard.map(|g| (g, true)));
+                all.extend(extra);
+                st.bools.meet_bounded(&all, 512)
+            })
+        };
+        let reads_tainted = |inst: &Inst,
+                             regs: &Held,
+                             path: &Path,
+                             fresh: &HashSet<Reg>,
+                             guard: Option<Bool>|
+         -> bool {
+            // `v_cndmask_b32 dst, src0, src1, mask` only selects `src0` where `mask` is false
+            // and `src1` where `mask` is true.
+            if inst.name() == "v_cndmask_b32"
+                && let Fields::Valu(v) = &inst.fields
+                && v.sdwa.is_none()
+                && v.dpp.is_none()
+                && !regs.contains_key(&Reg::S(EXEC))
+                && !regs.contains_key(&Reg::S(EXEC + 1))
+            {
+                let mask_bool = match v.src.get(2) {
+                    Some(&Operand::Scalar { code, .. }) if code != NULL => {
+                        let mask_tainted = (0..if p.wave64 { 2 } else { 1 }).any(|k| {
+                            let r = Reg::S(code + k);
+                            !fresh.contains(&r) && sees(regs, path, r, guard, None)
+                        });
+                        if mask_tainted {
+                            return true;
+                        }
+                        inst.read(Reg::S(code))
+                            .and_then(|m| st.masks.get(&m).or_else(|| st.other.get(&m)).copied())
+                    }
+                    Some(&Operand::Const(k)) => match crate::resource::inline(k) {
+                        Some(0) => Some(Bool::FALSE),
+                        Some(u32::MAX) => Some(Bool::TRUE),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(mask) = mask_bool {
+                    let op_tainted = |op: Option<&Operand>, extra: (Bool, bool)| match op {
+                        Some(&Operand::Vector { reg: r, dwords }) => (0..dwords).any(|k| {
+                            let r = Reg::V(r + k);
+                            !fresh.contains(&r) && sees(regs, path, r, guard, Some(extra))
+                        }),
+                        Some(&Operand::Scalar { code, dwords }) if code != NULL => (0..dwords)
+                            .any(|k| {
+                                let r = Reg::S(code + k);
+                                !fresh.contains(&r) && sees(regs, path, r, guard, Some(extra))
+                            }),
+                        Some(&Operand::Const(253)) => {
+                            !fresh.contains(&Reg::Scc)
+                                && sees(regs, path, Reg::Scc, guard, Some(extra))
+                        }
+                        _ => false,
+                    };
+                    return op_tainted(v.src.first(), (mask, false))
+                        || op_tainted(v.src.get(1), (mask, true));
+                }
+            }
+            let cross_lane = Self::is_cross_lane(inst);
+            inst.reads.iter().any(|r| {
+                !fresh.contains(&r.0)
+                    && !Self::writes_without_reading_dst(inst, r.0)
+                    && if cross_lane && matches!(r.0, Reg::V(_)) {
+                        regs.contains_key(&r.0)
+                    } else {
+                        sees(regs, path, r.0, guard, None)
+                    }
+            })
+        };
+        let mut visits = 0;
+        while let Some(((_, b, mut regs), (env, mut path))) = pending.pop_first() {
+            let block = &p.blocks[b];
+            let key = (b, regs.clone());
+            at.insert(key, (env.clone(), path.clone()));
             visits += 1;
             if visits > 4 * p.blocks.len() + 64 {
                 return false;
             }
             // SGPRs a guarded write replaced earlier in the block.
             let mut fresh: HashSet<Reg> = HashSet::new();
+            let mut last_clean_guard: Option<Bool> = None;
             for (i, inst) in block.insts.iter().enumerate() {
                 if regs.is_empty() {
                     break;
                 }
                 let guard = st.guards[b][i];
-                if guard.is_some_and(|g| self.touches(g, &env, &tainted)) {
-                    return false;
+                if let Some(g) = guard
+                    && last_clean_guard != Some(g)
+                {
+                    if self.touches(g, &env, &tainted) {
+                        return false;
+                    }
+                    last_clean_guard = Some(g);
                 }
                 // The closing branch is the lane's exit, tested below.
-                if inst.reads.iter().any(|r| !fresh.contains(&r.0) && sees(&regs, r.0, guard))
-                    && !inst.name().starts_with("s_cbranch")
+                if !inst.name().starts_with("s_cbranch")
+                    && reads_tainted(inst, &regs, &path, &fresh, guard)
                 {
                     // Scalar arithmetic and compares into SGPRs only pass the value on.
                     let pure = (matches!(inst.fields, Fields::Sop { .. })
@@ -18432,7 +18740,12 @@ impl<'a> Lower<'a> {
                     for &(r, w) in &inst.writes {
                         fresh.remove(&r);
                         regs.insert(r, Vec::new());
-                        tainted.insert(w);
+                        if !matches!(r, Reg::V(_)) {
+                            path.clear();
+                            if tainted.insert(w) {
+                                last_clean_guard = None;
+                            }
+                        }
                     }
                 } else {
                     for w in &inst.writes {
@@ -18444,12 +18757,37 @@ impl<'a> Lower<'a> {
                                 if !matches!(w.0, Reg::V(_)) {
                                     fresh.insert(w.0);
                                 }
+                                let mut remove_dead = false;
                                 if let Some(offs) = regs.get_mut(&w.0)
-                                    && offs.len() < 8
-                                    && !offs.contains(&g)
+                                    && offs.first() != Some(&Bool::TRUE)
                                 {
-                                    offs.push(g);
-                                    offs.sort_unstable();
+                                    let dead = g == Bool::TRUE
+                                        || path.contains(&(g, true))
+                                        || ((!path.is_empty() || !offs.is_empty()) && {
+                                            let mut all = path.clone();
+                                            all.extend(offs.iter().map(|&o| (o, false)));
+                                            all.push((g, false));
+                                            !st.bools.meet_bounded(&all, 512)
+                                        });
+                                    if dead {
+                                        if self.cross_lane_vgprs().contains(&w.0) {
+                                            // Overwritten in every lane on `path`, so per-lane
+                                            // readers cannot see the stale value even if `path`
+                                            // later drops conditions; keep the entry so cross-lane
+                                            // readers (DPP) still treat a guarded overwrite
+                                            // conservatively (#135).
+                                            offs.clear();
+                                            offs.push(Bool::TRUE);
+                                        } else {
+                                            remove_dead = true;
+                                        }
+                                    } else if offs.len() < 8 && !offs.contains(&g) {
+                                        offs.push(g);
+                                        offs.sort_unstable();
+                                    }
+                                }
+                                if remove_dead {
+                                    regs.remove(&w.0);
                                 }
                             }
                         }
@@ -18460,13 +18798,18 @@ impl<'a> Lower<'a> {
                 continue;
             }
             let into = |t: usize| p.blocks[t].preds.iter().position(|&q| q == b);
-            let mut go = |t: usize, env, mut regs: Held| match into(t) {
+            let mut go = |t: usize,
+                          env,
+                          mut regs: Held,
+                          mut path: Path,
+                          tainted: &mut HashSet<Value>| match into(t) {
                 Some(n) => {
-                    // A guard's values are a trip's: on the next one it tells nothing.
+                    // A guard's and branch's values are a trip's: on the next one they tell nothing.
                     if self.rpo[t] <= self.rpo[b] {
                         regs.values_mut().for_each(Vec::clear);
+                        path.clear();
                     }
-                    work.push((t, n, env, regs));
+                    enqueue(t, n, env, regs, path, tainted, &at, &mut pending);
                     true
                 }
                 None => false,
@@ -18474,16 +18817,45 @@ impl<'a> Lower<'a> {
             let ok = match st.exits[b] {
                 LaneExit::End => true,
                 LaneExit::Indirect => false,
-                LaneExit::Jump(t) => go(t, env, regs),
+                LaneExit::Jump(t) => go(t, env, regs, path, &mut tainted),
                 LaneExit::Branch {
                     when,
                     taken,
                     not_taken,
                 } => {
-                    let (no, yes) = self.can_be(when, &env, &mut HashMap::new());
-                    !(no && yes && self.touches(when, &env, &tainted))
-                        && (!yes || go(taken, env.clone(), regs.clone()))
-                        && (!no || go(not_taken, env, regs))
+                    let (mut no, mut yes) = self.can_be(when, &env, &mut HashMap::new());
+                    if no && yes && self.touches(when, &env, &tainted) {
+                        false
+                    } else {
+                        if !path.is_empty() {
+                            if yes {
+                                if path.contains(&(when, false)) {
+                                    yes = false;
+                                } else if !path.contains(&(when, true)) {
+                                    let mut check = path.clone();
+                                    check.push((when, true));
+                                    yes = st.bools.meet_bounded(&check, 512);
+                                }
+                            }
+                            if no {
+                                if path.contains(&(when, true)) {
+                                    no = false;
+                                } else if !path.contains(&(when, false)) {
+                                    let mut check = path.clone();
+                                    check.push((when, false));
+                                    no = st.bools.meet_bounded(&check, 512);
+                                }
+                            }
+                        }
+                        let vgprs_only = regs.keys().all(|r| matches!(r, Reg::V(_)));
+                        let mut taken_path = path.clone();
+                        if vgprs_only {
+                            push_cond(&mut taken_path, when, true);
+                            push_cond(&mut path, when, false);
+                        }
+                        (!yes || go(taken, env.clone(), regs.clone(), taken_path, &mut tainted))
+                            && (!no || go(not_taken, env, regs, path, &mut tainted))
+                    }
                 }
             };
             if !ok {
@@ -18493,9 +18865,48 @@ impl<'a> Lower<'a> {
         true
     }
 
+    fn is_cross_lane(inst: &Inst) -> bool {
+        match &inst.fields {
+            Fields::Valu(v) => {
+                let n = inst.name();
+                v.dpp.is_some()
+                    || n.starts_with("v_readlane")
+                    || n.starts_with("v_readfirstlane")
+                    || n.starts_with("v_writelane")
+                    || n.starts_with("v_permlane")
+            }
+            Fields::Ds { .. } => {
+                let n = inst.name();
+                n.contains("permute") || n.starts_with("ds_swizzle")
+            }
+            _ => false,
+        }
+    }
+
+    fn cross_lane_vgprs(&self) -> &Set<Reg> {
+        self.cross_lane_vgprs.get_or_init(|| {
+            let mut set = Set::default();
+            for block in &self.x.p.blocks {
+                for inst in &block.insts {
+                    if Self::is_cross_lane(inst) {
+                        for &(r, _) in &inst.reads {
+                            if matches!(r, Reg::V(_)) {
+                                set.insert(r);
+                            }
+                        }
+                    }
+                }
+            }
+            set
+        })
+    }
+
     /// Whether deciding `b`, given the values in `env`, may test an atom
     /// of a `tainted` value.
     fn touches(&self, b: Bool, env: &HashMap<Value, u32>, tainted: &HashSet<Value>) -> bool {
+        if tainted.is_empty() {
+            return false;
+        }
         let mut stack = vec![b];
         let mut seen = HashSet::new();
         while let Some(b) = stack.pop() {
@@ -18800,15 +19211,24 @@ impl<'a> Lower<'a> {
         defs.get(&v).filter(|d| d.0 == b).copied()
     }
 
-    /// The constant `v` holds, `env` giving phi values: moves of constants.
+    /// The constant `v` holds, `env` giving phi values: moves of constants (and `src_scc` after
+    /// a single-predecessor `s_cbranch_scc0`/`s_cbranch_scc1` edge).
     fn konst(&self, env: &HashMap<Value, u32>, v: Value) -> Option<u32> {
         if let Some(&k) = env.get(&v) {
             return Some(k);
         }
-        let inst = self.def_inst(v)?;
+        let (b, i) = self.def_site(v)?;
+        let inst = &self.x.p.blocks[b].insts[i];
         let op = match &inst.fields {
             Fields::Valu(w)
-                if inst.name() == "v_mov_b32" && w.sdwa.is_none() && w.dpp.is_none() =>
+                if inst.name() == "v_mov_b32"
+                    && self.x.st.guards[b][i].is_none()
+                    && w.sdwa.is_none()
+                    && w.dpp.is_none()
+                    && w.abs == 0
+                    && w.neg == 0
+                    && !w.clamp
+                    && w.omod == 0 =>
             {
                 w.src.first()?
             }
@@ -18857,11 +19277,64 @@ impl<'a> Lower<'a> {
             }
             _ => return None,
         };
-        self.konst_operand(env, inst, op)
+        self.konst_operand(env, b, inst, op)
     }
 
-    fn konst_operand(&self, env: &HashMap<Value, u32>, inst: &Inst, op: &Operand) -> Option<u32> {
+    /// Constant value (`0` or `1`) of `src_scc` read by `inst` in block `b` when `b` has a single
+    /// predecessor closing with `s_cbranch_scc0`/`s_cbranch_scc1` on that same SCC value.
+    fn branch_known_scc(&self, b: usize, inst: &Inst) -> Option<u32> {
+        let scc = inst.read(Reg::Scc)?;
+        let [pred] = self.x.p.blocks[b].preds.as_slice() else {
+            return None;
+        };
+        let pred_blk = &self.x.p.blocks[*pred];
+        let br = pred_blk.insts.last()?;
+        if br.read(Reg::Scc) != Some(scc) {
+            return None;
+        }
+        let Exit::Branch { taken, not_taken } = pred_blk.exit else {
+            return None;
+        };
+        if taken == not_taken {
+            return None;
+        }
+        // Only fold `src_scc` when the predecessor actually branched on the uniform SCC value
+        // (not a per-lane `scc_lane` mask condition, where a lane taking the branch does not
+        // fix the wave-wide SCC).
+        let LaneExit::Branch { when, .. } = self.x.st.exits[*pred] else {
+            return None;
+        };
+        if !matches!(
+            self.x.st.bools.node(when),
+            Some((
+                Atom::Uniform(u),
+                Bool::FALSE,
+                Bool::TRUE,
+            ) | (
+                Atom::Uniform(u),
+                Bool::TRUE,
+                Bool::FALSE,
+            )) if u == scc
+        ) {
+            return None;
+        }
+        let is_taken = if b == taken {
+            true
+        } else if b == not_taken {
+            false
+        } else {
+            return None;
+        };
+        match br.name() {
+            "s_cbranch_scc0" => Some(u32::from(!is_taken)),
+            "s_cbranch_scc1" => Some(u32::from(is_taken)),
+            _ => None,
+        }
+    }
+
+    fn konst_operand(&self, env: &HashMap<Value, u32>, b: usize, inst: &Inst, op: &Operand) -> Option<u32> {
         match *op {
+            Operand::Const(253) => self.branch_known_scc(b, inst),
             Operand::Const(c) => crate::resource::inline(c),
             Operand::Literal(x) => Some(x),
             Operand::Scalar { code, .. } if code != NULL => {
@@ -18875,24 +19348,26 @@ impl<'a> Lower<'a> {
     /// The lane's bit of the 32-bit integer compare writing `v` (a VALU
     /// result before EXEC masking, or SCC), when its operands are constants.
     fn compared(&self, env: &HashMap<Value, u32>, v: Value) -> Option<bool> {
-        let inst = self.def_inst(v)?;
+        let (b, i) = self.def_site(v)?;
+        let inst = &self.x.p.blocks[b].insts[i];
         let name = inst.name();
         let rest = ["v_cmpx_", "v_cmp_", "s_cmp_"]
             .iter()
             .find_map(|p| name.strip_prefix(p))?;
         let (op, ty) = rest.rsplit_once('_')?;
-        let (a, b) = match &inst.fields {
+        let (a, bb) = match &inst.fields {
             Fields::Valu(w) if w.sdwa.is_none() && w.dpp.is_none() => {
                 (w.src.first()?, w.src.get(1)?)
             }
             Fields::Sop { src, .. } => (src.first()?, src.get(1)?),
             _ => return None,
         };
-        let (a, b) = (
-            self.konst_operand(env, inst, a)?,
-            self.konst_operand(env, inst, b)?,
+        let (a, bb) = (
+            self.konst_operand(env, b, inst, a)?,
+            self.konst_operand(env, b, inst, bb)?,
         );
-        let (sa, sb) = (a as i32, b as i32);
+        let (sa, sb) = (a as i32, bb as i32);
+        let b = bb;
         Some(match (op, ty) {
             ("f", _) => false,
             ("t", _) => true,
@@ -22274,6 +22749,129 @@ mod tests {
         let tail = [&DPP_V2_FROM_V1[..], &read_and_branch(2)].concat();
         let dpp = if_else_over_a_timestamp(ELSE, &tail);
         assert!(kept_refusal(&dpp).is_some(), "a kept join read by DPP translated");
+    }
+
+    #[test]
+    fn dead_on_edge_tracks_path_cndmask_full_overwrites_and_branch_scc() {
+        // Stale timestamp written on the `then` arm (`vcc_lo == true`), skipped by
+        // `v_cndmask_b32 v2, v1, v0, vcc_lo` (reads `v1` only where `vcc_lo == false`),
+        // then overwritten by `overwrite`.
+        let cndmask_prog = |cndmask: u32, overwrite: u32| -> Vec<u32> {
+            let head = [
+                0x7E02_0282, // v_mov_b32 v1, 2
+                0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+                0xBE84_3C6A, // s_and_saveexec_b32 s4, vcc_lo
+                0xBF88_0003, // s_cbranch_execz +3
+                0xF490_0180,
+                0,           // s_memtime s[6:7]
+                0x7E02_0206, // v_mov_b32 v1, s6
+                0x887E_047E, // s_or_b32 exec_lo, exec_lo, s4
+                cndmask,
+                overwrite,
+            ];
+            [&head[..], &read_and_branch(2)].concat()
+        };
+        const CNDMASK_SAFE: u32 = 0x0204_0101; // v_cndmask_b32 v2, v1, v0, vcc_lo
+        const CNDMASK_STALE: u32 = 0x0204_0300; // v_cndmask_b32 v2, v0, v1, vcc_lo
+        // Full 32-bit overwrites (`v_mov_b32`, `v_cvt_f32_f16`) kill the stale value.
+        assert_eq!(kept_refusal(&cndmask_prog(CNDMASK_SAFE, 0x7E02_0287)), None); // v_mov_b32 v1, 7
+        assert_eq!(kept_refusal(&cndmask_prog(CNDMASK_SAFE, 0x7E02_1700)), None); // v_cvt_f32_f16 v1, v0
+        // Partial/accumulating writes (`v_cvt_f16_f32`, `v_fmac_f32`) still read old bits of `v1`.
+        assert!(kept_refusal(&cndmask_prog(CNDMASK_SAFE, 0x7E02_1500)).is_some()); // v_cvt_f16_f32 v1, v0
+        assert!(kept_refusal(&cndmask_prog(CNDMASK_SAFE, 0x5602_0100)).is_some()); // v_fmac_f32 v1, v0, v0
+        // Swapping `v_cndmask_b32` selects stale `v1` in the `then` lanes: must stay refused.
+        assert!(kept_refusal(&cndmask_prog(CNDMASK_STALE, 0x7E02_0287)).is_some());
+
+        // `branch_known_scc`: `s_mov_b32 s5, src_scc` on single-predecessor arms of a uniform
+        // `s_cbranch_scc0` folds to `1` (fallthrough) / `0` (taken), proving the stale arm skips
+        // the `v1` read when `s_cmp_lg_i32 s5, 0; s_cbranch_scc1` jumps around it.
+        let scc_prog = |skip_branch: u32| -> Vec<u32> {
+            let head = [
+                0x7E04_0280, // v_mov_b32 v2, 0
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                0xBF84_0005, // s_cbranch_scc0 -> else (skip 5 dwords)
+                0xF490_0180,
+                0,           // s_memtime s[6:7]
+                0x7E02_0206, // v_mov_b32 v1, s6
+                0xBE85_03FD, // s_mov_b32 s5, src_scc (= 1)
+                0xBF82_0002, // s_branch -> join (skip 2 dwords)
+                0x7E02_0282, // else: v_mov_b32 v1, 2
+                0xBE85_03FD, // s_mov_b32 s5, src_scc (= 0)
+                0xBF01_8005, // join: s_cmp_lg_i32 s5, 0
+                skip_branch, // s_cbranch_scc1/0 +1
+                0x4A04_0101, // v_add_nc_u32 v2, v1, v0
+                0x7E02_0287, // skip: v_mov_b32 v1, 7
+            ];
+            [&head[..], &read_and_branch(2)].concat()
+        };
+        assert_eq!(kept_refusal(&scc_prog(0xBF85_0001)), None); // s_cbranch_scc1 +1 skips read on stale arm
+        assert!(kept_refusal(&scc_prog(0xBF84_0001)).is_some()); // s_cbranch_scc0 +1 reads stale arm
+    }
+
+    #[test]
+    fn scalar_written_in_divergent_then_and_read_in_else_triggers_scalar_lane_join() {
+        // Wave32 compute: `s5` is written in the divergent `then` arm (`v0 < 16`) by
+        // `v_readfirstlane_b32` and read in the `else` arm (`v0 >= 16`). On the console `s5` is
+        // wave-wide, so `dead_on_edge` must NOT prune `else` using the `then` arm's lane path
+        // and must leave `read_vals` with both values so the fast path requests `SCALAR_LANE_JOIN`.
+        let words: [u32; 12] = [
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBE85_0387, // s_mov_b32 s5, 7
+            0xBE84_3C6A, // s_and_saveexec_b32 s4, vcc_lo
+            0xBF88_0001, // s_cbranch_execz ELSE
+            0x7E0A_0500, // THEN: v_readfirstlane_b32 s5, v0
+            0x897E_047E, // ELSE: s_xor_b32 exec_lo, exec_lo, s4
+            0xBF88_0004, // s_cbranch_execz END
+            0x7E04_0205, // E: v_mov_b32 v2, s5
+            0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+            0xDC70_8000,
+            0x0002_0203, // global_store_dword v3, v2, s[2:3]
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 7,
+                threads: [32, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let err = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            mesh_fit: Default::default(),
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: true,
+            zero_copy_memory: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            bvh_no_hit: false,
+            view_marks: false,
+        })
+        .err()
+        .expect("wave32 SGPR written on divergent arm must trigger SCALAR_LANE_JOIN");
+        assert!(
+            matches!(err, crate::ShaderError::Unsupported { what, .. } if what == super::SCALAR_LANE_JOIN),
+            "expected SCALAR_LANE_JOIN, got {err}"
+        );
     }
 
     #[test]

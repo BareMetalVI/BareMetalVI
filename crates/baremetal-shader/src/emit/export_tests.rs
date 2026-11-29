@@ -970,3 +970,34 @@ fn pixel_discard_cselect_exec_translates_without_reading_live_mask_as_data() {
         4
     );
 }
+
+/// A first interpolation half (`v_interp_p1_f32`) written on one branch arm, skipped by
+/// `v_cndmask_b32` for that arm's lanes, and overwritten by a full 32-bit `v_cvt_f32_f16` is
+/// dead on that incoming phi edge and must translate instead of refusing as
+/// `"the first half of an interpolation"`.
+#[test]
+fn first_half_of_interpolation_skipped_by_cndmask_and_overwritten_translates() {
+    let mut attr0 = element("TEXCOORD", 0, 0, 0, 4, false);
+    attr0.interp = 2;
+    let ops = [
+        0x7E04_0280u32, // v_mov_b32 v2, 0
+        0x7E08_02F2,    // v_mov_b32 v4, 1.0
+        0x7C02_00F0,    // v_cmp_lt_f32 vcc_lo, 0.5, v0
+        0xBE84_3C6A,    // s_and_saveexec_b32 s4, vcc_lo
+        0xBF88_0001,    // s_cbranch_execz +1
+        0xC808_0000,    // v_interp_p1_f32 v2, v0, attr0.x
+        0x887E_047E,    // s_or_b32 exec_lo, exec_lo, s4
+        0x0206_0902,    // v_cndmask_b32 v3, v2, v4, vcc_lo (reads v2 only where !vcc_lo)
+        0x7E04_1704,    // v_cvt_f32_f16 v2, v4 (full 32-bit overwrite of v2)
+        0xF800_180F,
+        0x0202_0303,    // exp mrt0 v3, v3, v2, v2 done vm
+        0xBF81_0000,    // s_endpgm
+    ];
+    let l = lowered_ps(
+        &ops,
+        vec![attr0],
+        vec![element("SV_Target", 0, 16, 0, 4, false)],
+        false,
+    );
+    assert!(l.is_ok(), "{:?}", l.err());
+}
