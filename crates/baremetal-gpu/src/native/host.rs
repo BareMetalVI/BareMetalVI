@@ -8,7 +8,7 @@
 use super::addr::{self, Mapping, Pages, Pairs};
 use super::descriptors::{Decoded, Res, decode, typed_buffer};
 use super::list::{
-    Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, StageHeapAccess, StageHeapElem, Targets,
+    Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, StageHeapAccess, StageHeapElem, Targets, TitleView,
 };
 use super::memory::PoolTable;
 use std::cell::{Cell, RefCell};
@@ -37,6 +37,10 @@ use baremetal_metal::frame_time::{self, Metric, Timer};
 thread_local! {
     /// Signature walks to compare or build direct title wraps, for tests.
     pub(crate) static SIGNATURES: Cell<u64> = const { Cell::new(0) };
+    /// Views [`NativeHost::follow_title_pages`] tested, for tests.
+    pub(crate) static FOLLOW_VISITS: Cell<u64> = const { Cell::new(0) };
+    /// Entries [`NativeHost::follow_title_pages`] mirrored again, for tests.
+    pub(crate) static FOLLOW_MIRRORED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Buffers over ranges of the title's own addresses, by `(start, end)`: the signature of the
@@ -115,6 +119,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Heap buffer views one pool run holds are followed when the title's pages under them
     /// change ([`Self::follow_title_pages`]), unless `BAREMETAL_FOLLOW_POOL_VIEWS=0`.
     follow_pool_views: bool,
+    /// [`Self::follow_title_pages`] walks only the views over the ranges the pool table changed,
+    /// unless `BAREMETAL_FOLLOW_CHANGED=0` (every view).
+    follow_changed: bool,
     dense_entries: bool,
     /// Read descriptor records with plain loads where the heap's memory is known readable
     /// (`BAREMETAL_RECORD_LOADS=0`, or `BAREMETAL_DENSE_ENTRIES=0`: always through the kernel).
@@ -555,6 +562,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick_mirrored: Cell::new(0),
             fast_buffers: std::env::var("BAREMETAL_BUFFER_FAST").as_deref() != Ok("0"),
             follow_pool_views: std::env::var("BAREMETAL_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
+            follow_changed: std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             clean_tables: Default::default(),
             last_pool: RefCell::default(),
@@ -1398,9 +1406,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// G-buffer culling programs' 174 MB view, #258), so no bound table brings it back to
     /// [`Self::remirror_tables`], and the title writes the entry once, early, while it keeps
     /// mapping pages into the range. Costs one comparison while the pool table is unchanged.
-    // shortcut: every followed view's range is walked at each look (4.7 ms a look with up to
-    // 570,000 views in a 300 s world run); walk only the views over the ranges the pool table
-    // changed since the last look if the looks get slow.
     fn follow_title_pages(&self) {
         let generation = self.memory.generation();
         let since = self.followed.replace(generation);
@@ -1411,10 +1416,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // views over ranges whose mappings changed since the last look are walked (the pool
         // table's change log, `PoolTable::changed_since`); every view when the log does not reach
         // back that far. Measured before: this look ran about 5 times a world frame over ~800,000
-        // views, the bulk of ~65 ms a frame of submission bookkeeping under the lock.
-        static FOLLOW_CHANGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let only_changed = *FOLLOW_CHANGED.get_or_init(|| std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"));
-        let changed = if only_changed { self.memory.changed_since(since) } else { None };
+        // views, the bulk of ~65 ms a frame of submission bookkeeping under the lock. The views
+        // are found through the heap's address index (`TitleViews::near`), not by walking all.
+        let changed = if self.follow_changed { self.memory.changed_since(since) } else { None };
         let touches = |range: (u64, u64)| match &changed {
             None => true,
             Some(c) => {
@@ -1441,21 +1445,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // The title copies one view into many entries (54 of the 174 MiB one in a world run): each
         // range's walk is made once a look (about 3 ms a look before, the pool table locked).
         let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+        let mut visited = 0u64;
         for heap in heaps {
-            let moved: Vec<_> = heap
-                .title_views
-                .borrow()
-                .iter()
-                .filter_map(|(index, &(addr, len, was))| {
-                    let now = match Self::alias_range(addr, len) {
-                        Some(range) if !touches(range) => return None,
-                        Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
-                        None => None,
-                    };
-                    (now != was).then_some((index, addr, len, was, now))
-                })
-                .collect();
+            let views = heap.title_views.borrow();
+            let mut check = |index: usize, &(addr, len, was): &TitleView| {
+                visited += 1;
+                let now = match Self::alias_range(addr, len) {
+                    Some(range) if !touches(range) => return None,
+                    Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
+                    None => None,
+                };
+                (now != was).then_some((index, addr, len, was, now))
+            };
+            let moved: Vec<_> = match &changed {
+                Some(c) => views.near(c).into_iter().filter_map(|i| check(i, views.get(&i)?)).collect(),
+                None => views.iter().filter_map(|(i, v)| check(i, v)).collect(),
+            };
+            drop(views);
             for (index, addr, len, was, now) in moved {
+                #[cfg(test)]
+                FOLLOW_MIRRORED.with(|m| m.borrow_mut().push(index));
                 let handle = heap.start + index as u64 * Self::step(heap.kind);
                 let result = self.mirror(handle);
                 if let Ok(false) = result {
@@ -1473,6 +1482,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
+        #[cfg(test)]
+        FOLLOW_VISITS.with(|n| n.set(n.get() + visited));
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors { frame_time::count(Metric::FollowVisited, visited); }
+        let _ = visited;
     }
 
     /// What the host keeps besides texture copies, for `BAREMETAL_TRACE_MEMORY`: buffers over pools
@@ -1743,7 +1757,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             addresses: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
-            title_views: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
+            title_views: RefCell::new(super::list::TitleViews::new(count, self.dense_entries)),
             images: RefCell::new(super::list::Shown::new(count, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             unmapped: Default::default(),
@@ -3350,7 +3364,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             addresses: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
-            title_views: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
+            title_views: RefCell::new(super::list::TitleViews::new(0, self.dense_entries)),
             images: RefCell::new(super::list::Shown::new(0, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             unmapped: Default::default(),

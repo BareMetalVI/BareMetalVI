@@ -170,7 +170,7 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// `Some` for a view one pool run holds or a wrap of the title's own pages, `None` for the
     /// null view a gap left. The host mirrors such an entry again when that changes
     /// (`NativeHost::follow_title_pages`).
-    pub title_views: std::cell::RefCell<Entries<TitleView>>,
+    pub title_views: std::cell::RefCell<TitleViews>,
     /// Unmaterialized `texture_buffer` entry bits set by `NativeHost::mirror` and promoted lazily
     /// at draw or dispatch when a bound shader uses DXIL `TypedBuffer` operations.
     pub typed_pending: std::cell::RefCell<PendingTyped>,
@@ -198,6 +198,79 @@ pub enum Records {
 /// A heap buffer view over title memory: its address, length and the signature of the mappings
 /// under it when written (see [`NativeHeap::title_views`]).
 pub type TitleView = (u64, u64, Option<u64>);
+
+/// [`NativeHeap::title_views`]: the entries, read as [`Entries`], and an index of them by address
+/// kept by the same `insert` and `remove`, so `NativeHost::follow_title_pages` finds the views over
+/// the ranges the pool table changed without walking all of them (up to ~800,000 in a world run).
+pub struct TitleViews {
+    entries: Entries<TitleView>,
+    /// Views shorter than [`Self::SMALL`], by `(address, entry)`.
+    small: std::collections::BTreeSet<(u64, usize)>,
+    /// The other entries (a few dozen: the copies of the 174 MiB view, null addresses), visited
+    /// at every look.
+    large: std::collections::BTreeSet<usize>,
+}
+
+impl TitleViews {
+    const SMALL: u64 = 1 << 20;
+    /// The host page a view's wrap is rounded out to (`NativeHost::alias_range`).
+    const PAGE: u64 = 1 << 14;
+
+    pub fn new(count: usize, dense: bool) -> Self {
+        Self { entries: Entries::new(count, dense), small: Default::default(), large: Default::default() }
+    }
+
+    /// Whether `(addr, len)` is kept in `small`: short, and with a wrap range that cannot overflow.
+    fn is_small(addr: u64, len: u64) -> bool {
+        addr != 0 && len != 0 && len < Self::SMALL && addr < u64::MAX - 2 * Self::SMALL
+    }
+
+    fn index(&mut self, index: usize, (addr, len, _): TitleView, add: bool) {
+        match (Self::is_small(addr, len), add) {
+            (true, true) => drop(self.small.insert((addr, index))),
+            (true, false) => drop(self.small.remove(&(addr, index))),
+            (false, true) => drop(self.large.insert(index)),
+            (false, false) => drop(self.large.remove(&index)),
+        }
+    }
+
+    pub fn insert(&mut self, index: usize, view: TitleView) -> Option<TitleView> {
+        let old = self.entries.insert(index, view);
+        // A new signature over the same range (most writes) leaves the index as it is.
+        if old.is_none_or(|o| (o.0, o.1) != (view.0, view.1)) {
+            if let Some(o) = old { self.index(index, o, false); }
+            self.index(index, view, true);
+        }
+        old
+    }
+
+    pub fn remove(&mut self, index: &usize) -> Option<TitleView> {
+        let old = self.entries.remove(index)?;
+        self.index(*index, old, false);
+        Some(old)
+    }
+
+    /// The entries, in index order and once each, whose view may touch one of `changes` (sorted
+    /// title ranges `(start, end)`): every large one, and the small ones whose wrap range (rounded
+    /// out to host pages) can reach a change. The caller tests each exactly.
+    pub fn near(&self, changes: &[(usize, usize)]) -> Vec<usize> {
+        let mut found: Vec<usize> = self.large.iter().copied().collect();
+        for &(a, b) in changes {
+            // A small view ends before `addr + SMALL + PAGE` and its wrap starts after `addr - PAGE`.
+            let lo = (a as u64).saturating_sub(Self::SMALL + Self::PAGE);
+            let hi = (b as u64).saturating_add(Self::PAGE);
+            found.extend(self.small.range((lo, 0)..(hi, 0)).map(|&(_, i)| i));
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
+
+impl std::ops::Deref for TitleViews {
+    type Target = Entries<TitleView>;
+    fn deref(&self) -> &Entries<TitleView> { &self.entries }
+}
 
 /// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
 /// may be stale: an entry counts only while `of` still names the texture).
@@ -2435,5 +2508,39 @@ mod cap_tests {
         note_capped(Capped::Mesh, &"first");
         assert!(!note_capped(Capped::Mesh, &"second"));
         assert!(!note_capped(Capped::Mesh, &"third"));
+    }
+}
+
+#[cfg(test)]
+mod title_view_tests {
+    use super::TitleViews;
+
+    /// The address index follows inserts, removes and moves: a range query finds the live views
+    /// near it and every large one, never an entry removed or moved away.
+    #[test]
+    fn the_address_index_finds_only_live_views_near_a_change() {
+        for dense in [true, false] {
+            let mut v = TitleViews::new(16, dense);
+            v.insert(0, (0x10_0000, 256, None));
+            v.insert(1, (0x40_0000, 256, Some(1)));
+            v.insert(2, (0x80_0000, 64 << 20, Some(2)));
+            v.insert(3, (0, 0, None));
+            assert_eq!(v.near(&[(0x10_0000, 0x10_4000)]), [0, 2, 3]);
+            // A new signature over the same range, then a move far away.
+            v.insert(1, (0x40_0000, 256, Some(9)));
+            assert_eq!(v.near(&[(0x40_0000, 0x40_4000)]), [1, 2, 3]);
+            v.insert(1, (0x900_0000, 256, Some(1)));
+            assert_eq!(v.near(&[(0x40_0000, 0x40_4000)]), [2, 3], "dense {dense}: the old address stayed indexed");
+            assert_eq!(v.near(&[(0x900_0000, 0x900_4000)]), [1, 2, 3]);
+            v.remove(&0);
+            v.remove(&2);
+            v.remove(&2);
+            assert_eq!(v.near(&[(0x10_0000, 0x10_4000)]), [3], "dense {dense}: a removed view stayed indexed");
+            // A view starting in the page a change ends in, or ending just past its start.
+            v.insert(4, (0x20_3f00, 0x200, None));
+            v.insert(5, (0x1f_0000, 0x1_0001, None));
+            assert_eq!(v.near(&[(0x20_0000, 0x20_0100)]), [3, 4, 5]);
+            assert_eq!((v.len(), v.get(&1).copied()), (4, Some((0x900_0000, 256, Some(1)))));
+        }
     }
 }
