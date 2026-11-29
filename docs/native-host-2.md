@@ -20,6 +20,18 @@ Guesses: the console's system reports itself as Windows 10.0, and the build is t
 - `minidump::tests` (header, system information, exception stream and context, unreadable pointers, the caller's streams)
 - `kernel::tests::native_module_paths_main_exports_dbghelp_and_callers`, step 3, which writes a dump through the bridge into a real file
 
+## The recompiled (arm64) path: CPU features and diagnostics (#166)
+
+**CPU features.** `IsProcessorFeaturePresent` (`host_posix/system.rs`) reports SSE through SSE4.2, RDTSC, NX, CX16, XSAVE and RDRAND on every host, and AVX and AVX2 only on the arm64 path, whose recompiled code lifts them; the Rosetta path keeps the answer it had before that port. The runtime's CPUID (`rt_host.c`, `rt_cpuid`) answers as a retail Zen 2 with the console's core count ([recompiler.md](recompiler.md), "Runtime"). Guesses, marked in the code: the console's own `IsProcessorFeaturePresent` includes AVX and AVX2 (its Zen 2 has them), and the CPUID family, model and brand string match a retail part rather than values read from a console (the title's feature checks are the only consumer).
+
+**Diagnostics** (off unless set):
+
+- `BAREMETAL_TRACE_IMPORTS=1`: the switch the Rosetta path's bridge reads (native-host.md, "Bring-up diagnostics"); on the arm64 path the runtime prints one `imp` line per import call, with the thread, the first four integer arguments and the result.
+- `BAREMETAL_TRAP_TLS=1`: when lifted code traps (`rt_trap`), also logs the thread's TLS array (its first two slots and the first one's epoch).
+- `BAREMETAL_TRACE_RESUME=1`: logs each resume at an unwound context (`resume rip .. ret .. rsp ..`), the landing pads an exception reaches.
+
+The old `VICTORY_*` names still work for these, as for every switch: `main` copies a `VICTORY_X` variable to `BAREMETAL_X` unless that is set (`old_switch_names`), so `VICTORY_LIFT_DIR` reaches `native_arch.rs` too.
+
 ## Shader and pipeline cache on disk (native path)
 
 On by default; `BAREMETAL_NO_SHADER_CACHE=1` turns it off (an empty value or `0` leaves it on). Everything lives under the cache folder (`cache_subdir("native-shaders")`, for example `~/.cache/baremetal/native-shaders/`), never in the repo, and is never sent anywhere. Translations live per translator build under `<translator>/translated/`, while `metal/`, `first-binds.txt` and `containers/` sit beside the build folders and are shared across translator changes (#19). Three layers, each written to a temporary name and renamed:

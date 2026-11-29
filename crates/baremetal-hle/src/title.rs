@@ -347,7 +347,7 @@ pub mod arm64 {
         stub_named(address, None)
     }
 
-    /// [`stub_for`], the thunk named `name` (what `RT_TRACE_IMPORTS` prints) when this call makes it.
+    /// [`stub_for`], the thunk named `name` (what `BAREMETAL_TRACE_IMPORTS` prints) when this call makes it.
     fn stub_named(address: usize, name: Option<String>) -> Option<usize> {
         // Nothing to hand it to (unit tests of the runtime call functions directly).
         if !baremetal_rt::is_loaded() {
