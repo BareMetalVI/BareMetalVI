@@ -19,6 +19,16 @@ use baremetal_backend::backend::{
     Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
 };
 use baremetal_backend::resources::*;
+
+/// What a table entry names, for `BAREMETAL_TRACE_IC` ([`NativeHost::entry_view`]).
+#[derive(Clone, Debug)]
+pub enum EntryView {
+    /// A buffer view: its first element's title address, its bytes, the bytes of an element and
+    /// its typed format (none for raw and structured views).
+    Buffer { addr: u64, size: u32, element: u32, format: Option<Format> },
+    /// A texture view of this resource.
+    Image(usize),
+}
 use super::twin::{self, Twin};
 #[cfg(target_os = "macos")]
 use baremetal_metal::frame_time::{self, Metric, Timer};
@@ -1382,7 +1392,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
     // changed since the last look if the looks get slow.
     fn follow_title_pages(&self) {
         let generation = self.memory.generation();
-        if self.followed.replace(generation) == generation {
+        let since = self.followed.replace(generation);
+        if since == generation {
+            return;
+        }
+        // BAREMETAL_FOLLOW_CHANGED (on by default; `=0` walks every view as before): only the
+        // views over ranges whose mappings changed since the last look are walked (the pool
+        // table's change log, `PoolTable::changed_since`); every view when the log does not reach
+        // back that far. Measured before: this look ran about 5 times a world frame over ~800,000
+        // views, the bulk of ~65 ms a frame of submission bookkeeping under the lock.
+        static FOLLOW_CHANGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let only_changed = *FOLLOW_CHANGED.get_or_init(|| std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"));
+        let changed = if only_changed { self.memory.changed_since(since) } else { None };
+        let touches = |range: (u64, u64)| match &changed {
+            None => true,
+            Some(c) => {
+                let (a, b) = (range.0 as usize, range.1 as usize);
+                // The first change ending after `a`; it touches when it starts before `b`.
+                let i = c.partition_point(|&(_, end)| end <= a);
+                c.get(i).is_some_and(|&(start, _)| start < b)
+            }
+        };
+        if changed.as_ref().is_some_and(|c| c.is_empty()) {
             return;
         }
         let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
@@ -1406,6 +1437,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .iter()
                 .filter_map(|(index, &(addr, len, was))| {
                     let now = match Self::alias_range(addr, len) {
+                        Some(range) if !touches(range) => return None,
                         Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
                         None => None,
                     };
@@ -1768,6 +1800,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The heap `handle` (a descriptor's address, a root table's) lies in, and the entry's index.
+    /// The record the entry at `handle` was last mirrored from, if it was.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn mirrored_record(&self, handle: u64) -> Option<[u8; 12]> {
+        let (heap, index) = self.heap_at(handle)?;
+        heap.mirrored.borrow().get(&index).map(|stamp| stamp.record)
+    }
+
     pub fn heap_at(&self, handle: u64) -> Option<(Rc<NativeHeap<B>>, usize)> {
         self.heaps.borrow().iter().find_map(|h| {
             let index = (handle.checked_sub(h.start)? / Self::step(h.kind)) as usize;
@@ -2645,6 +2684,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::TableClean, 1);
                     frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
                 }
+                super::descriptor_trace::record(h.start, slot, (*at, end), 0, 0);
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -2768,7 +2808,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if complete && whole && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             }) { self.clean_tables.mark(table, dependencies); }
-            super::descriptor_trace::record(h.start, checked, changed);
+            super::descriptor_trace::record(h.start, slot, (*at, end), checked, changed);
         }
     }
 
@@ -3559,6 +3599,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let changed = changed_entries(note, reads.iter().chain(&writes));
         if !changed.is_empty() {
             eprintln!("PASSSUB exec={exec} li={li} ci={ci} changed={changed:?}");
+        }
+    }
+
+    /// `BAREMETAL_TRACE_IC` ([`super::ic_trace`]): what entry `entry` of the resource table at root
+    /// parameter `slot` names: a buffer view's title range, element size and typed format, or a
+    /// texture view's resource.
+    #[cfg(target_os = "macos")]
+    pub(super) fn entry_view(&self, root: &[Option<Root<B>>], slot: usize, entry: u64) -> Option<EntryView> {
+        let Some(Some(Root::Table(h, at))) = root.get(slot) else { return None };
+        if h.kind != HeapKind::Resource || *at as u64 + entry >= h.count as u64 {
+            return None;
+        }
+        let view = crate::descriptor::view(h.start + (*at as u64 + entry) * Self::step(HeapKind::Resource))?;
+        let resources = self.resources.borrow();
+        match decode(&view, &resources)? {
+            Decoded::Buffer { addr, size } => {
+                let format = typed_buffer(&view, &resources).map(|(f, ..)| f);
+                let element = match format {
+                    Some(f) => f.block().1 as u32,
+                    None => super::descriptors::stride_word(&view, &resources) & baremetal_shader::emit::VIEW_STRIDE_BITS,
+                };
+                Some(EntryView::Buffer { addr, size, element: element.max(1), format })
+            }
+            Decoded::Image { resource, .. } => Some(EntryView::Image(resource)),
+            Decoded::Sampler { .. } => None,
         }
     }
 

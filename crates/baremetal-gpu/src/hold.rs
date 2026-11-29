@@ -75,6 +75,18 @@ pub(crate) enum Item<S> {
     FenceWait(usize, u64),
 }
 
+/// What holds a queue's head.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HoldKind {
+    /// A segment's waits on memory values: those that did not hold when it was found held (all
+    /// of them in a release or a break).
+    Value(Vec<ValueWait>),
+    /// A fence Wait: its token and the value it waits for.
+    Fence { token: usize, value: u64 },
+    /// A Signal or ordered action the caller could not queue yet (retried, never broken).
+    Action { token: usize },
+}
+
 /// Work completed by a pump.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(crate) struct Pumped {
@@ -88,6 +100,34 @@ pub(crate) struct Pumped {
     pub(crate) retired_waits: Vec<usize>,
     /// Waits with a comparison we do not know (taken as holding).
     pub(crate) unknown: u32,
+    /// Heads found held for the first time in this pump: their queue and what holds them.
+    pub(crate) held: Vec<(usize, HoldKind)>,
+    /// Heads that had been held and went on in this pump: their queue, what held them and for
+    /// how long (from when they were first found held).
+    pub(crate) released: Vec<(usize, HoldKind, Duration)>,
+}
+
+/// A queue head held at least as long as a limit ([`Held::break_held_longer_than`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Hold {
+    pub(crate) queue: usize,
+    /// Items the queue holds, the head included.
+    pub(crate) items: usize,
+    /// How long the head has been held, from when it was first found held.
+    pub(crate) held_for: Duration,
+    pub(crate) kind: HoldKind,
+}
+
+/// Records a Signal or fence-Wait head found held for the first time, or released.
+fn note(done: &mut Pumped, queue: usize, held_since: &mut Option<Instant>, ok: bool, kind: HoldKind) {
+    match (ok, *held_since) {
+        (false, None) => {
+            *held_since = Some(Instant::now());
+            done.held.push((queue, kind));
+        }
+        (true, Some(at)) => done.released.push((queue, kind, at.elapsed())),
+        _ => {}
+    }
 }
 
 /// Every queue's held work.
@@ -95,9 +135,10 @@ pub(crate) struct Held<S> {
     queues: Vec<(usize, Fifo<S>)>,
 }
 
-/// A queue's items, each with when it was pushed and whether it is fresh
-/// (not yet found waiting).
-type Fifo<S> = VecDeque<(Item<S>, Instant, bool)>;
+/// A queue's items, each with when it was pushed and when it was first found
+/// held at the head (`None` while fresh: whether it waited is decided by its
+/// first test).
+type Fifo<S> = VecDeque<(Item<S>, Instant, Option<Instant>)>;
 
 impl<S> Default for Held<S> {
     fn default() -> Self {
@@ -130,8 +171,8 @@ impl<S> Held<S> {
     pub(crate) fn push(&mut self, queue: usize, item: Item<S>) {
         let now = Instant::now();
         match self.queues.iter_mut().find(|(q, _)| *q == queue) {
-            Some((_, items)) => items.push_back((item, now, true)),
-            None => self.queues.push((queue, VecDeque::from([(item, now, true)]))),
+            Some((_, items)) => items.push_back((item, now, None)),
+            None => self.queues.push((queue, VecDeque::from([(item, now, None)]))),
         }
     }
 
@@ -145,36 +186,41 @@ impl<S> Held<S> {
                 loop {
                     let ready = match items.front_mut() {
                         None => false,
-                        Some((Item::Segment(_, waits), since, fresh)) => {
-                            let mut ok = true;
+                        Some((Item::Segment(_, waits), since, held_since)) => {
+                            let mut unmet = Vec::new();
                             for wait in waits.iter() {
                                 match wait.holds(w.read) {
                                     Some(true) => {}
-                                    Some(false) => ok = false,
+                                    Some(false) => unmet.push(*wait),
                                     None => done.unknown += 1,
                                 }
                             }
+                            let ok = unmet.is_empty();
                             if !ok {
-                                *fresh = false;
-                            } else if !*fresh {
+                                if held_since.is_none() {
+                                    *held_since = Some(Instant::now());
+                                    done.held.push((*queue, HoldKind::Value(unmet)));
+                                }
+                            } else if let Some(at) = held_since {
                                 done.waited.push((*queue, since.elapsed()));
+                                done.released.push((*queue, HoldKind::Value(waits.clone()), at.elapsed()));
                             }
                             ok
                         }
                         // A Signal or Wait keeps its place: the piece before
                         // it runs first.
-                        Some((Item::Signal(token, value), ..)) => {
+                        Some((Item::Signal(token, value), _, held_since)) => {
                             if !piece.is_empty() {
                                 (w.run)(*queue, std::mem::take(&mut piece));
                                 done.pieces += 1;
                             }
-                            (w.signal)(*token, *value)
+                            let ok = (w.signal)(*token, *value);
+                            note(&mut done, *queue, held_since, ok, HoldKind::Action { token: *token });
+                            ok
                         }
-                        Some((Item::FenceWait(fence, value), _, fresh)) => {
+                        Some((Item::FenceWait(fence, value), _, held_since)) => {
                             let ok = (w.fence)(*fence) >= *value;
-                            if !ok {
-                                *fresh = false;
-                            }
+                            note(&mut done, *queue, held_since, ok, HoldKind::Fence { token: *fence, value: *value });
                             ok
                         }
                     };
@@ -204,8 +250,64 @@ impl<S> Held<S> {
         done
     }
 
-    /// The queues still holding work: (queue, items, how long the head
+    /// Every queue head that has been found held, with how long and what holds it (a segment's
+    /// waits that do not hold now).
+    pub(crate) fn holds(&self, read: &dyn Fn(u64, u8) -> Option<u64>) -> Vec<Hold> {
+        self.queues
+            .iter()
+            .filter_map(|(queue, items)| {
+                let (head, _, held_since) = items.front()?;
+                let at = (*held_since)?;
+                let kind = match head {
+                    Item::Segment(_, waits) => {
+                        HoldKind::Value(waits.iter().filter(|w| w.holds(read) == Some(false)).copied().collect())
+                    }
+                    Item::Signal(token, _) => HoldKind::Action { token: *token },
+                    Item::FenceWait(token, value) => HoldKind::Fence { token: *token, value: *value },
+                };
+                Some(Hold { queue: *queue, items: items.len(), held_for: at.elapsed(), kind })
+            })
+            .collect()
+    }
+
+    /// Breaks every queue head held at least `limit` (from when it was first found held, not
+    /// when it was pushed): a segment loses its waits and runs at the next pump; a fence Wait is
+    /// popped, its token returned in the hold for the caller to retire. A Signal or ordered
+    /// action is never broken (it is retried: dropping it would lose a signal).
+    // shortcut: host policy, not console behaviour. A last resort against a wait nothing will
+    // satisfy (a GPU that stopped reporting, a write we lost), which holds the title's fences
+    // until its watchdog ends the run (#10); the caller logs every break as an error.
+    pub(crate) fn break_held_longer_than(&mut self, limit: Duration) -> Vec<Hold> {
+        self.break_held_at(Instant::now(), limit)
+    }
+
+    fn break_held_at(&mut self, now: Instant, limit: Duration) -> Vec<Hold> {
+        let mut broken = Vec::new();
+        for (queue, items) in &mut self.queues {
+            let n = items.len();
+            let Some((head, _, Some(at))) = items.front_mut() else { continue };
+            let held_for = now.saturating_duration_since(*at);
+            if held_for < limit {
+                continue;
+            }
+            let kind = match head {
+                Item::Segment(_, waits) => HoldKind::Value(std::mem::take(waits)),
+                Item::FenceWait(token, value) => HoldKind::Fence { token: *token, value: *value },
+                Item::Signal(..) => continue,
+            };
+            if matches!(kind, HoldKind::Fence { .. }) {
+                items.pop_front();
+            }
+            broken.push(Hold { queue: *queue, items: n, held_for, kind });
+        }
+        self.queues.retain(|(_, items)| !items.is_empty());
+        broken
+    }
+
+    /// The queues still holding work (the Windows path's report; the native path uses
+    /// [`Self::holds`]): (queue, items, how long the head
     /// waited, the head's waits that do not hold).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn blocked(&self, read: &dyn Fn(u64, u8) -> Option<u64>) -> Vec<(usize, usize, Duration, Vec<ValueWait>)> {
         self.queues
             .iter()
@@ -243,6 +345,7 @@ impl<S> Held<S> {
     // shortcut: a safety valve against waits nothing will satisfy (a write
     // we do not emulate), which would hold the title's fences back until
     // its 30 s watchdog ends the run; remove once runs show it never fires.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn force_older_than(&mut self, limit: Duration) -> Vec<(usize, Vec<ValueWait>)> {
         let mut forced = Vec::new();
         for (q, items) in &mut self.queues {
@@ -563,5 +666,90 @@ mod tests {
         assert_eq!(forced, [(2, vec![ge(0x100, 1)])]);
         pump(&mut held, &fake);
         assert_eq!(fake.borrow().log, ["q2: stuck"]);
+    }
+
+    /// `BAREMETAL_TRACE_HOLD`'s events: a head is reported held once, however many pumps find it
+    /// held, and released once, with what held it.
+    #[test]
+    fn pumped_reports_each_hold_and_release_once() {
+        let fake = RefCell::new(Fake::default());
+        let mut held = Held::default();
+        held.push(2, Item::Segment("value", vec![ge(0x100, 1), ge(0x200, 0)]));
+        held.push(3, Item::FenceWait(9, 4));
+        let p = pump(&mut held, &fake);
+        assert_eq!(p.held, [(2, HoldKind::Value(vec![ge(0x100, 1)])), (3, HoldKind::Fence { token: 9, value: 4 })]);
+        assert!(p.released.is_empty());
+        let p = pump(&mut held, &fake);
+        assert!(p.held.is_empty() && p.released.is_empty(), "still held: nothing new to report");
+        fake.borrow_mut().memory.insert(0x100, 1);
+        fake.borrow_mut().fences.insert(9, 4);
+        let p = pump(&mut held, &fake);
+        let released: Vec<_> = p.released.iter().map(|(q, k, _)| (*q, k.clone())).collect();
+        assert_eq!(released, [(2, HoldKind::Value(vec![ge(0x100, 1), ge(0x200, 0)])), (3, HoldKind::Fence { token: 9, value: 4 })]);
+        assert!(p.held.is_empty());
+        assert!(held.is_empty());
+    }
+
+    /// A head that ran at once is never reported: only waits that held something are.
+    #[test]
+    fn a_head_that_runs_at_once_reports_no_hold() {
+        let fake = RefCell::new(Fake::default());
+        let mut held = Held::default();
+        held.push(2, Item::Segment("free", vec![ge(0x100, 0)]));
+        held.push(2, Item::Signal(5, 1));
+        let p = pump(&mut held, &fake);
+        assert!(p.held.is_empty() && p.released.is_empty(), "{p:?}");
+    }
+
+    /// The break times a head from when it was found held, not from when it was pushed: work
+    /// queued long ago behind other held work is not broken the moment it reaches the head.
+    #[test]
+    fn a_head_queued_behind_others_is_timed_from_when_it_is_held() {
+        let fake = RefCell::new(Fake::default());
+        let mut held = Held::default();
+        held.push(2, Item::Segment("first", vec![ge(0x100, 1)]));
+        held.push(2, Item::Segment("second", vec![ge(0x200, 1)]));
+        // Both were pushed a minute ago.
+        let long_ago = Instant::now() - Duration::from_secs(60);
+        for (_, items) in &mut held.queues {
+            for (_, pushed, _) in items.iter_mut() {
+                *pushed = long_ago;
+            }
+        }
+        pump(&mut held, &fake);
+        fake.borrow_mut().memory.insert(0x100, 1);
+        pump(&mut held, &fake);
+        assert_eq!(fake.borrow().log, ["q2: first"]);
+        let limit = Duration::from_secs(20);
+        assert!(held.break_held_at(Instant::now(), limit).is_empty(), "\"second\" was only just found held");
+        let later = Instant::now() + limit;
+        let broken = held.break_held_at(later, limit);
+        assert_eq!(broken.len(), 1);
+        assert_eq!((broken[0].queue, broken[0].items, broken[0].kind.clone()), (2, 1, HoldKind::Value(vec![ge(0x200, 1)])));
+        assert!(broken[0].held_for >= limit);
+    }
+
+    /// A broken value wait runs at the next pump; a broken fence wait is popped and the work
+    /// behind it runs. A Signal the caller could not queue is never broken.
+    #[test]
+    fn the_break_releases_an_old_value_wait_and_an_old_fence_wait() {
+        let fake = RefCell::new(Fake::default());
+        let mut held = Held::default();
+        held.push(2, Item::Segment("value", vec![ge(0x100, 1)]));
+        held.push(3, Item::FenceWait(9, 4));
+        held.push(3, Item::Segment("after fence", vec![]));
+        held.push(4, Item::Signal(7, 1));
+        assert!(held.break_held_at(Instant::now() + Duration::from_secs(60), Duration::ZERO).is_empty(), "nothing found held yet");
+        let read = |_: u64, _: u8| Some(0);
+        let mut run = |q: usize, segments: Vec<&'static str>| fake.borrow_mut().log.push(format!("q{q}: {}", segments.join(" ")));
+        let mut refuse = |_, _| false;
+        held.pump(&mut World { read: &read, fence: &|_| 0, run: &mut run, signal: &mut refuse });
+        let broken = held.break_held_at(Instant::now() + Duration::from_secs(21), Duration::from_secs(20));
+        let kinds: Vec<_> = broken.iter().map(|b| (b.queue, b.kind.clone())).collect();
+        assert_eq!(kinds, [(2, HoldKind::Value(vec![ge(0x100, 1)])), (3, HoldKind::Fence { token: 9, value: 4 })]);
+        let p = held.pump(&mut World { read: &read, fence: &|_| 0, run: &mut run, signal: &mut refuse });
+        assert_eq!(fake.borrow().log, ["q2: value", "q3: after fence"]);
+        assert!(p.retired_waits.is_empty(), "the broken fence wait was handed back by the break, not retired by the pump");
+        assert!(held.holds_work(4) && !held.holds_work(2) && !held.holds_work(3), "the signal stays held for retry");
     }
 }

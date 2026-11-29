@@ -9,6 +9,8 @@
 //! order in which they move here. Only memory, threads and synchronisation
 //! have landed. On any other OS the crate is empty.
 
+#[cfg(target_os = "macos")]
+pub mod cpu;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod mem;
 #[cfg(any(windows, target_os = "macos"))]
