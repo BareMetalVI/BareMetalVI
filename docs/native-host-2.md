@@ -22,7 +22,7 @@ Guesses: the console's system reports itself as Windows 10.0, and the build is t
 
 ## The recompiled (arm64) path: CPU features and diagnostics (#166)
 
-**CPU features.** `IsProcessorFeaturePresent` (`host_posix/system.rs`) reports SSE through SSE4.2, RDTSC, NX, CX16, XSAVE and RDRAND on every host, and AVX and AVX2 only on the arm64 path, whose recompiled code lifts them; the Rosetta path keeps the answer it had before that port. The runtime's CPUID (`rt_host.c`, `rt_cpuid`) answers as a retail Zen 2 with the console's core count ([recompiler.md](recompiler.md), "Runtime"). Guesses, marked in the code: the console's own `IsProcessorFeaturePresent` includes AVX and AVX2 (its Zen 2 has them), and the CPUID family, model and brand string match a retail part rather than values read from a console (the title's feature checks are the only consumer).
+**CPU features.** `IsProcessorFeaturePresent` (`host_posix/system.rs`) reports SSE through SSE4.2, RDTSC, NX, CX16, XSAVE and RDRAND on every host, and AVX and AVX2 only on the arm64 path, whose recompiled code lifts them; the Rosetta path keeps the answer it had before that port. The runtime's CPUID (`rt_host.c`, `rt_cpuid`) answers as a retail Zen 2 with the console's core count ([recompiler.md](recompiler.md), "Runtime"). The GDK reference settles the instruction sets: the Series X|S CPU supports AVX2, BMI and FMA, and not AVX-512 (#40). Guesses, marked in the code: the console's own `IsProcessorFeaturePresent` answers yes for AVX and AVX2 (the reference gives the instruction sets, not that function's answers), and the CPUID family, model and brand string match a retail part rather than values read from a console (the title's feature checks are the only consumer).
 
 **Diagnostics** (off unless set):
 
