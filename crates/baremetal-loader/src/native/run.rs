@@ -350,7 +350,6 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static MAIN_QOS: AtomicU32 = AtomicU32::new(0);
-    static QOS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     extern "C" fn record_main_qos() -> u32 {
         MAIN_QOS.store(thread::current_qos_class(), Ordering::SeqCst);
@@ -404,7 +403,8 @@ mod tests {
 
     #[test]
     fn run_entry_and_spawn_title_thread_apply_each_qos_mode() {
-        let _guard = QOS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Its title threads call other tests' thread callbacks, and it sets the watch's image.
+        let _turn = crate::native::title_state_lock();
         let stub = super::super::bridge::host_callbacks(&[(
             record_main_qos as *const () as usize,
             false,

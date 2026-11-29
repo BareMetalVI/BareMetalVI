@@ -196,6 +196,27 @@ impl Table {
     }
 }
 
+/// The ranges of the table in use (into `a`) and of the one before it (into `b`), for the
+/// handler: how many in each. The one before is skipped if it is being written: the pages
+/// read-only then are all in the one in use. The one in use is never written while it is in use,
+/// so a read of it that fails means updates went on meanwhile, and the handler reads again. A
+/// handler slowed down for two updates found both tables being written in turn, and took a store
+/// into a watched page for someone else's fault (#148). Signal safe.
+fn read_both(
+    tables: &[Table; 2],
+    current: &AtomicUsize,
+    a: &mut [(usize, usize); RANGES],
+    b: &mut [(usize, usize); RANGES],
+) -> (usize, usize) {
+    loop {
+        let c = current.load(Ordering::Acquire);
+        if let Some(na) = tables[c].read(a) {
+            return (na, tables[1 - c].read(b).unwrap_or(0));
+        }
+        std::hint::spin_loop();
+    }
+}
+
 /// The two tables, the one in use, and whether any page may be read-only.
 static TABLES: [Table; 2] = [Table::new(), Table::new()];
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -226,12 +247,8 @@ pub fn on_write_fault(addr: usize, rip: usize) -> bool {
         IMAGE[0].load(Ordering::Relaxed),
         IMAGE[1].load(Ordering::Acquire),
     );
-    // The table in use and the one before it (skipped if it is being written: the pages read-only
-    // then are all in the one in use).
-    let current = CURRENT.load(Ordering::Acquire);
     let (mut a, mut b) = ([(0, 0); RANGES], [(0, 0); RANGES]);
-    let na = TABLES[current].read(&mut a).unwrap_or(0);
-    let nb = TABLES[1 - current].read(&mut b).unwrap_or(0);
+    let (na, nb) = read_both(&TABLES, &CURRENT, &mut a, &mut b);
     let ranges = a[..na].iter().chain(&b[..nb]).copied();
     let at = match classify(addr, rip, ranges, image, page) {
         Fault::NotOurs => return false,
@@ -386,5 +403,28 @@ mod tests {
         assert_eq!(t.read(&mut out), None);
         t.seq.fetch_add(1, Ordering::Relaxed);
         assert_eq!(t.read(&mut out), Some(2));
+    }
+
+    /// A handler slowed down across two updates finds each table being written in turn (#148).
+    /// Here both are mid-write when it reads, and the one in use is finished a moment later: the
+    /// handler must wait for it, not take the fault for someone else's.
+    #[test]
+    fn a_handler_that_finds_both_tables_being_written_reads_again() {
+        let tables = [Table::new(), Table::new()];
+        let current = AtomicUsize::new(0);
+        tables[0].write(&[(0x10_0000, 0x10_0040)]);
+        tables[1].write(&[(0x20_0000, 0x20_0040)]);
+        tables[0].seq.fetch_add(1, Ordering::Relaxed);
+        tables[1].seq.fetch_add(1, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                tables[0].seq.fetch_add(1, Ordering::Release);
+            });
+            let (mut a, mut b) = ([(0, 0); RANGES], [(0, 0); RANGES]);
+            let (na, nb) = read_both(&tables, &current, &mut a, &mut b);
+            assert_eq!(a[..na], [(0x10_0000, 0x10_0040)]);
+            assert_eq!(nb, 0, "the other table is still being written");
+        });
     }
 }
