@@ -59,6 +59,10 @@ fn every() -> Option<u64> {
     })
 }
 
+pub(super) fn is_enabled() -> bool {
+    every().is_some()
+}
+
 /// A view copied on the GPU into row `row` of the snapshot texture: `skip` bytes from the row's
 /// start (the copy starts at the 16-byte unit below the view) up to `len` bytes.
 #[derive(Clone)]

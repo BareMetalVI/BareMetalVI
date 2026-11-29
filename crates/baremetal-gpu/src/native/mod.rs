@@ -46,6 +46,8 @@ pub mod host;
 #[cfg(target_os = "macos")]
 pub(crate) mod ic_trace;
 pub mod list;
+#[cfg(target_os = "macos")]
+pub(crate) mod list_local;
 pub mod memory;
 pub use memory::set_pool_release_hook;
 #[cfg(target_os = "macos")]
