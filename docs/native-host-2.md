@@ -1444,3 +1444,12 @@ tolerated only where nothing live reads it: a non-effect instruction that read i
 edge proven dead or unread got `i32 0` and now gets the true value, a read edge went through `copied_number`, the
 same value built elsewhere. A review traced each path: no live read changes value. Test:
 `gfx_refusal_tests::a_pair_swap_of_a_mask_and_data_gives_the_data_back_as_a_number`.
+## One scalar load of two descriptors read as data (#1)
+
+The console compiler loads two adjacent image descriptors of a table with one `s_load_dwordx16`, then reads the second one's size bits as data (its dword 1, the load's dword 9). `Lower::load_use` mapped a load to the first descriptor that used it, so only dwords 0 to 7 got host values. Dword 9 was refused as "a descriptor's address or format read as data: a dword outside the descriptor". The table now holds, for each first dword of a load, the first descriptor the program uses there. `descriptor_data` rebuilds the fields of each (`Lower::descriptor_words`) at that descriptor's own dwords. A dword no descriptor covers is still refused as before.
+
+Compute `7b38de48`, refused every frame in the dark room (273 dropped dispatches a run), writes 64^3 RGBA16F volumes that the room's full-screen material draws read. It now translates. Test: `lower::tests::a_load_of_two_image_descriptors_gives_each_its_own_size_fields`, which fails without the change.
+
+Measured on 40,644 shaders (`cache40k`, the run's switches: paired waves, console compute, BVH builder), against `dev` 527d5961:
+* 3 newly translated (compute: `317fb0e0`, `7b38de48`, `8561b131`), 0 regressions, 0 refused for another reason.
+* 2,031 outputs changed (511 compute, 1,520 graphics). Each changed shader has a load that holds several descriptors: a probe found one in all 150 changed shaders tried, and in none of 200 unchanged ones. Before, the later descriptors' dwords had no value. These shaders translated anyway, so their output never read those dwords. The change builds those descriptors' size fields too (size queries, read-none), and nothing reads them. The host-side layout is the same in 147 of the 150. The other 3 now bind the view-address table, because their dword-0 descriptor's address words are built wherever the program reads that SGPR at all. That check predates this change and is coarse. The native host serves that table.
