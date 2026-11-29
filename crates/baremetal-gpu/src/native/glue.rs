@@ -2162,6 +2162,19 @@ pub(crate) fn set_pipeline(this: This, pipeline: This) {
     with_plain_list(this, |l| l.pipeline = pipeline as usize);
 }
 
+/// The texture layouts a barrier gives (`Cmd::Layouts`): each title texture, and whether its new
+/// layout allows unordered access.
+pub(crate) fn layouts(this: This, layouts: &[(usize, bool)]) {
+    if layouts.is_empty() {
+        return;
+    }
+    // Not joined across a command the list's own recording keeps to merge in here.
+    with_plain_list(this, |l| {
+        let join = !l.fast.has_cmd_at(l.done.len(), l.list.cmds_len());
+        l.list.layouts(layouts, join)
+    });
+}
+
 pub(crate) fn barrier(this: This) {
     with_plain_list(this, |l| {
         if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || !l.list.ends_with_barrier() {

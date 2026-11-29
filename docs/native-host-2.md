@@ -2051,17 +2051,25 @@ before. The heap entries that show a depth texture or a twin plane are now count
 - At a fixed heap index: that entry's use, a write if the stage writes there.
 - At indices a shader computes: the use of every twinned texture the heap shows, its depth side
   if an entry shows the depth texture and its twin side if one shows a plane. The host cannot
-  tell which entry such a write hits, so a stage that writes through a computed index makes every
-  twin with a plane's unordered view in the heap the newer side, and the depth texture is copied
-  back before its next depth use. Only a 2D, 2D-array or cube texture handle can show a plane: a
-  buffer, 1D or 3D handle cannot, since a view's dimension must match the handle's (the image
-  instruction's `dim` gives the translated handle's kind). `StageHeapAccess::unbounded_texture_writes`
-  says whether a stage has such a handle (an unannotated handle counts).
+  tell which entry such a write hits, so a stage that writes through a computed index may have
+  written any twin with a plane's unordered view in the heap. Such a twin becomes the newer
+  side, and its depth texture is copied back before its next depth use, when both of these hold:
+  - The stage has a 2D, 2D-array or cube texture write handle
+    (`StageHeapAccess::unbounded_texture_writes`; an unannotated handle counts). A buffer, 1D or
+    3D handle cannot show a plane, since a view's dimension must match the handle's (the image
+    instruction's `dim` gives the translated handle's kind).
+  - The depth texture's layout allows unordered access (`Twin::uav_layout`). The title's
+    barriers say so: an enhanced texture barrier's layout after (`UNORDERED_ACCESS`, its direct
+    and compute queue forms, and the common layouts), or a transition's state after (`COMMON` or
+    one with `UNORDERED_ACCESS`), at level 0 of slice 0. The list keeps them in order as
+    `Cmd::Layouts`, which encodes nothing. A twin is taken to allow it until a barrier says
+    otherwise. In a depth, shader resource or copy layout no view of the texture can be written.
 
 The twins a heap shows are listed once per submission. A shader that reads no twin still waits
-for the copy. Taken for a write of every twin for any stage with an unordered heap handle, buffers
-included, the title made 1.5 million copies by frame 2240, still in the menus, where there had
-been none (run leo4-C, 28-nov).
+for the copy. Measured on the setup screens:
+- Every stage with an unordered heap handle, buffers included (run leo4-C, 28-nov): about
+  36,000 copies a frame, where dev made none.
+- Texture handles only (run leo4-D, 29-nov): about 1,400 a frame, with 108 twins.
 
 Counters in the "native draws so far" line: `twin_heap_copies` counts the copies before a
 command for its heap uses, and `twin_heap_write_copies` the copies back into a depth texture
@@ -2075,8 +2083,12 @@ view at entry 1):
   `a_computed_heap_index_read_of_a_twin_follows_the_depth_texture`: a pixel shader with a fixed
   index and a compute program that takes the index from memory read entry 1: 0.5; before, 0.25
   and no copy.
-- `a_computed_heap_index_write_of_a_twin_reaches_the_depth_texture`: a compute program stores
-  0.75 through entry 0, at an index it takes from memory, and the depth texture is then copied to
-  memory: texel (0, 0) is 0.75; before, 0.5 (the write stayed in the twin).
+- `a_computed_heap_index_write_of_a_twin_reaches_the_depth_texture`: after a barrier to an
+  unordered access layout, a compute program stores 0.75 through entry 0, at an index it takes
+  from memory, and the depth texture is then copied to memory: texel (0, 0) is 0.75; before, 0.5
+  (the write stayed in the twin).
+- `a_computed_heap_index_write_leaves_a_twin_in_a_depth_layout_alone`: the same after a barrier
+  to a depth layout copies nothing back.
+- `list::barrier_layout_tests`: which barrier layouts, states and subresource ranges count.
 - `a_computed_heap_index_buffer_write_leaves_the_twins_alone`: the same store through a buffer
   descriptor taken at a computed index copies nothing back.

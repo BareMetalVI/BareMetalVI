@@ -690,6 +690,24 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// The textures that `barriers`' transitions (kind 0; a split one's second half) move, at level
+/// 0 of slice 0 (subresource 0 or all), each with whether its state after allows unordered
+/// access: `COMMON` (0) or one with `UNORDERED_ACCESS` (0x8). A transition's `second` holds the
+/// subresource and the state before, `last` the state after.
+#[cfg(target_os = "macos")]
+fn transition_layouts(barriers: &[Barrier]) -> Vec<(usize, bool)> {
+    const BEGIN_ONLY: u32 = 1;
+    barriers
+        .iter()
+        .filter(|b| b.kind == 0 && b.flags & BEGIN_ONLY == 0 && !b.first.is_null())
+        .filter(|b| matches!(b.second as u32, 0 | u32::MAX))
+        .map(|b| {
+            let after = b.last as u32;
+            (b.first as usize, after == 0 || after & 0x8 != 0)
+        })
+        .collect()
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(target_os = "macos")]
@@ -697,6 +715,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         const BEGIN_ONLY: u32 = 1;
         // SAFETY: the title passes `count` barriers.
         let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        crate::native::glue::layouts(this, &transition_layouts(slice));
         if slice.iter().any(|b| !(b.kind == 0 && b.flags & BEGIN_ONLY != 0)) {
             crate::native::glue::barrier(this);
         }
@@ -2346,6 +2365,28 @@ const _: () = assert!(size_of::<BarrierGroup>() == 16);
 #[cfg(target_os = "macos")]
 const _: () = assert!(size_of::<TextureBarrier>() == 64);
 
+/// Whether a texture barrier's subresource range (`D3D12_BARRIER_SUBRESOURCE_RANGE`) holds level
+/// 0 of slice 0 of plane 0, what a depth twin follows: a subresource index (no level count) of
+/// 0 or all, or a range from level 0, slice 0 and plane 0.
+#[cfg(target_os = "macos")]
+fn texture_barrier_reaches_level_0(range: &[u32; 6]) -> bool {
+    let [index_or_first_level, levels, first_slice, _, first_plane, _] = *range;
+    if levels == 0 {
+        matches!(index_or_first_level, 0 | u32::MAX)
+    } else {
+        index_or_first_level == 0 && first_slice == 0 && first_plane == 0
+    }
+}
+
+/// Whether an enhanced barrier layout (`D3D12_BARRIER_LAYOUT`) allows unordered access:
+/// `UNORDERED_ACCESS` (3) and its direct (20) and compute (26) queue forms, and, to be safe,
+/// the common layouts (0, 18, 24), which allow it on a queue's own work. Any other layout is
+/// for render target, depth, shader resource, copy or video use only.
+#[cfg(target_os = "macos")]
+fn layout_allows_unordered_access(layout: u32) -> bool {
+    matches!(layout, 0 | 3 | 18 | 20 | 24 | 26 | u32::MAX)
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
@@ -2361,6 +2402,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         const FLAG_DISCARD: u32 = 0x1;
         let ownership = crate::native::textures::barrier_ownership();
         let mut orders = false;
+        let mut layouts: Vec<(usize, bool)> = Vec::new();
         // SAFETY: the title passes `count` 16-byte barrier groups.
         let groups = unsafe { std::slice::from_raw_parts(_groups.cast::<BarrierGroup>(), count as usize) };
         for g in groups {
@@ -2381,11 +2423,15 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                         if ownership && (tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & FLAG_DISCARD) != 0) {
                             crate::native::glue::barrier_gpu_owned(tb.resource);
                         }
+                        if !tb.resource.is_null() && texture_barrier_reaches_level_0(&tb.subresources) {
+                            layouts.push((tb.resource as usize, layout_allows_unordered_access(tb.layout_after)));
+                        }
                     }
                 }
                 _ => orders = true,
             }
         }
+        crate::native::glue::layouts(this, &layouts);
         if orders {
             crate::native::glue::barrier(this);
         }
@@ -2986,5 +3032,45 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod barrier_layout_tests {
+    use super::*;
+
+    /// Transitions give their textures' states after at level 0 of slice 0; begin-only halves,
+    /// other subresources and other barrier kinds give none.
+    #[test]
+    fn transitions_give_whether_the_state_after_allows_unordered_access() {
+        let t = |first: usize, flags: u32, sub: u32, before: u32, after: u32| Barrier {
+            kind: 0,
+            flags,
+            first: first as This,
+            second: u64::from(sub) | u64::from(before) << 32,
+            last: u64::from(after),
+        };
+        let barriers = [
+            t(0x100, 0, 0, 0x10, 0x8),          // DEPTH_WRITE to UNORDERED_ACCESS
+            t(0x200, 0, u32::MAX, 0x8, 0x20),   // all subresources to DEPTH_READ
+            t(0x300, 2, 0, 0x8, 0),             // end of a split one, to COMMON
+            t(0x400, 1, 0, 0x10, 0x8),          // begin only: not yet
+            t(0x500, 0, 1, 0x10, 0x8),          // level 1
+            Barrier { kind: 2, flags: 0, first: 0x600 as This, second: 0, last: 0 }, // UAV barrier
+        ];
+        assert_eq!(transition_layouts(&barriers), [(0x100, true), (0x200, false), (0x300, true)]);
+    }
+
+    #[test]
+    fn enhanced_layouts_and_ranges_that_reach_a_depth_twin() {
+        for (layout, uav) in [(0, true), (3, true), (4, false), (5, false), (6, false), (1, false), (20, true), (21, false), (26, true), (8, false)] {
+            assert_eq!(layout_allows_unordered_access(layout), uav, "layout {layout}");
+        }
+        assert!(texture_barrier_reaches_level_0(&[u32::MAX, 0, 0, 0, 0, 0]), "all subresources");
+        assert!(texture_barrier_reaches_level_0(&[0, 0, 0, 0, 0, 0]), "subresource 0");
+        assert!(!texture_barrier_reaches_level_0(&[3, 0, 0, 0, 0, 0]), "subresource 3");
+        assert!(texture_barrier_reaches_level_0(&[0, 1, 0, 1, 0, 1]), "level 0, slice 0, plane 0");
+        assert!(!texture_barrier_reaches_level_0(&[1, 2, 0, 1, 0, 1]), "levels 1 and 2");
+        assert!(!texture_barrier_reaches_level_0(&[0, 1, 0, 1, 1, 1]), "the stencil plane");
     }
 }

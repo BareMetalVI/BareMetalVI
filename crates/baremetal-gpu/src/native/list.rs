@@ -1518,6 +1518,11 @@ pub enum Cmd<B: GraphicsBackend> {
     },
     /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title.
     Barrier,
+    /// The layouts the title's barriers give textures from here on: each texture's key, and
+    /// whether its new layout (or state) allows unordered access. Only level 0 of slice 0
+    /// (what a depth twin holds) is followed. Encodes nothing and orders nothing: the depth
+    /// twin planner reads it (`NativeHost::twin_copies_before`).
+    Layouts(Vec<(usize, bool)>),
 }
 
 impl<B: GraphicsBackend> Clone for Cmd<B> {
@@ -1650,6 +1655,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 records: *records,
             },
             Cmd::Barrier => Cmd::Barrier,
+            Cmd::Layouts(l) => Cmd::Layouts(l.clone()),
         }
     }
 }
@@ -1905,11 +1911,23 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier))
+        !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier | Cmd::Layouts(_)))
     }
 
     pub fn barrier(&mut self) {
         self.cmds.push(Cmd::Barrier);
+    }
+
+    /// Texture layouts a barrier gives (`Cmd::Layouts`), joined to the previous ones if `join`
+    /// and nothing was recorded in between.
+    pub fn layouts(&mut self, layouts: &[(usize, bool)], join: bool) {
+        if layouts.is_empty() {
+            return;
+        }
+        match self.cmds.last_mut() {
+            Some(Cmd::Layouts(l)) if join => l.extend_from_slice(layouts),
+            _ => self.cmds.push(Cmd::Layouts(layouts.to_vec())),
+        }
     }
 
     #[cfg(target_os = "macos")]
