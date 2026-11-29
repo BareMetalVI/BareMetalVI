@@ -29,7 +29,7 @@ const DST: usize = 0x6_0000;
 /// What the fast path refuses `words` for (five user SGPRs, two wave64 waves a group, which
 /// lockstep does not take).
 fn refusal(words: &[u32]) -> Option<String> {
-    try_translate_wave(words, 5, 0, 128, true, shaders::options()).err().map(|e| e.to_string())
+    try_translate_wave(words, 5, 0, 128, true, fast_path()).err().map(|e| e.to_string())
 }
 
 /// [`refusal`] of a program of 32-lane waves, one a group.
@@ -2530,7 +2530,13 @@ fn a_lane_read_in_a_group_of_four_waves_reads_each_waves_own_lane() {
 
 /// What the fast path refuses `words` for in a wave64 group of `threads`.
 fn refusal_of(words: &[u32], threads: u32) -> Option<String> {
-    try_translate_wave(words, 5, 0, threads, true, without_other_forms(shaders::options())).err().map(|e| e.to_string())
+    try_translate_wave(words, 5, 0, threads, true, without_other_forms(fast_path())).err().map(|e| e.to_string())
+}
+
+/// The native host's options without lockstep's paired retry, for the refusals of the paths before
+/// it (the host retries with it by default, `shaders::paired_waves`).
+fn fast_path() -> baremetal_shader::emit::Options {
+    baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() }
 }
 
 /// `options` with the other forms for groups of several console waves off (if-conversion,
@@ -2834,25 +2840,27 @@ fn paired_lanes_at_the_scale_of_a_world_dispatch() {
 }
 
 /// Waves 2 and 3 of a group of four end before a title barrier (an early exit, as the tiled
-/// lighting's waves with no lane on screen), while waves 0 and 1 meet at it and read each other's
-/// LDS, then a lane of their own (`v_readlane_b32`, which the fast path refuses here). In the
-/// paired form a console wave is one host wave, so two host waves of each group end and the other
-/// two wait at the group barrier: `lockstep::group_blocks`' guess that Metal's barrier does not
-/// wait for a simdgroup that ended, at the scale of a world dispatch (the tiled lighting ran
+/// lighting's waves with no lane on screen), while the threads below 100 (wave 0 whole, wave 1 its
+/// lanes 0..35) meet at it, each reads the LDS word thread 99 - t wrote (across the two waves), then
+/// its wave's lane 35 (`v_readlane_b32` under wave 1's partial EXEC, which the fast path refuses).
+/// In the paired form a console wave is one host wave, so two host waves of each group end and the
+/// other two wait at the group barrier: `lockstep::group_blocks`' guess that Metal's barrier does
+/// not wait for a simdgroup that ended, at the scale of a world dispatch (the tiled lighting ran
 /// 754,883 such groups in one run). A wrong guess hangs the GPU here, not in the game.
-/// (llvm-mc's encodings for gfx1030, wave64; the branch distance filled in.)
-const EARLY_EXIT_BEFORE_BARRIER: [u32; 20] = [
+/// (llvm-mc's encodings for gfx1030, wave64.)
+const EARLY_EXIT_BEFORE_BARRIER: [u32; 21] = [
     0x3402_0082, // v_lshlrev_b32 v1, 2, v0
     0x7D88_00FF,
-    0x0000_0080, // v_cmp_gt_u32 vcc, 0x80, v0 (waves 0 and 1)
+    0x0000_0064, // v_cmp_gt_u32 vcc, 100, v0
     0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
-    skip_execz(14), // waves 2 and 3: to the end
+    skip_execz(15), // waves 2 and 3: to the end
     0xD834_0000,
     0x0000_0001, // ds_write_b32 v1, v0
     S_WAITCNT_LGKM,
     0xBF8A_0000, // s_barrier
-    0x3A06_02FF,
-    0x0000_0100, // v_xor_b32 v3, 0x100, v1 (thread id ^ 64: the other wave's)
+    0x4C06_00FF,
+    0x0000_0063, // v_sub_nc_u32 v3, 99, v0
+    0x3406_0682, // v_lshlrev_b32 v3, 2, v3
     0xD8D8_0000,
     0x0200_0003, // ds_read_b32 v2, v3
     S_WAITCNT_LGKM,
@@ -2867,12 +2875,15 @@ const EARLY_EXIT_BEFORE_BARRIER: [u32; 20] = [
 #[test]
 fn waves_that_end_before_a_barrier_leave_the_others_at_it_in_the_paired_form_at_world_scale() {
     let w = &EARLY_EXIT_BEFORE_BARRIER;
-    let fast = baremetal_shader::emit::Options { paired_waves: false, ..without_other_forms(shaders::options()) };
-    assert!(try_translate_wave(w, 5, 1 << 15, 256, true, fast).is_err(), "refused on the fast path");
-    // Thread t of waves 0 and 1 stores t ^ 64 plus its wave's lane 35 of that: 99 in wave 0, 35 in
-    // wave 1. Waves 2 and 3 store nothing.
+    assert!(refusal_of(w, 256).is_some(), "refused on the fast path");
+    // Thread t below 100 stores 99 - t plus its wave's lane 35 of that: 64 in wave 0, 0 in wave 1
+    // (thread 99). The rest store nothing.
     let want: Vec<u32> = (0..256u32)
-        .map(|t| if t < 128 { (t ^ 64) + if t < 64 { 99 } else { 35 } } else { CANARY })
+        .map(|t| match t {
+            0..64 => 99 - t + 64,
+            64..100 => 99 - t,
+            _ => CANARY,
+        })
         .collect();
     for groups in [1u32, 4_096] {
         let Some(mut t) = title() else { return };
