@@ -60,6 +60,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    #[cfg(target_os = "macos")]
+    digest: [u8; 32],
     /// The container's length, as logged once its bytes are gone.
     size: usize,
     /// Classified before prewarming can release the container.
@@ -197,9 +199,12 @@ fn with_first_binds<R>(f: impl FnOnce(&mut crate::prewarm::FirstBinds) -> R) -> 
 
 impl Shader {
     fn new(stage: &'static str, bytes: &[u8]) -> Shader {
+        let digest = blake3::hash(bytes);
         Shader {
             stage,
-            hash: blake3::hash(bytes).to_hex()[..16].to_owned(),
+            hash: digest.to_hex()[..16].to_owned(),
+            #[cfg(target_os = "macos")]
+            digest: *digest.as_bytes(),
             size: bytes.len(),
             #[cfg(target_os = "macos")]
             builder: stage == "compute" && is_builder_container(bytes),
@@ -262,7 +267,7 @@ pub(crate) struct Linked {
 #[cfg(target_os = "macos")]
 type LinkKey = ([u8; 32], Option<[u8; 32]>);
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn link_key(mesh: &[u8], pixel: Option<&[u8]>) -> LinkKey {
     (*blake3::hash(mesh).as_bytes(), pixel.map(|p| *blake3::hash(p).as_bytes()))
 }
@@ -332,20 +337,26 @@ fn linked_slots() -> &'static LinkedMap {
 
 #[cfg(target_os = "macos")]
 impl Shader {
-    /// Whether [`Self::native_linked`] already has `(self, pixel)` in memory or in the on-disk
-    /// linked shader cache (`#112`).
-    pub(crate) fn linked_ready(&self, pixel: Option<&Shader>) -> bool {
-        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        let key = link_key(&mesh, ps.as_deref());
-        if linked_slots()
+    fn linked_key(&self, pixel: Option<&Shader>) -> LinkKey {
+        (self.digest, pixel.map(|shader| shader.digest))
+    }
+
+    /// A linked result already in memory, including a cached refusal.
+    fn linked_in_memory(&self, pixel: Option<&Shader>) -> bool {
+        linked_slots()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
+            .get(&self.linked_key(pixel))
             .is_some_and(|slot| slot.get().is_some())
-        {
+    }
+
+    /// Whether [`Self::native_linked`] already has the result in memory or on disk.
+    pub(crate) fn linked_ready(&self, pixel: Option<&Shader>) -> bool {
+        if self.linked_in_memory(pixel) {
             return true;
         }
+        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
         let settings = linked_settings(&crate::native::shaders::options(), crate::native::shaders::mesh_fit());
         crate::linked_cache::present(&mesh, ps.as_deref(), &settings)
     }
@@ -355,9 +366,7 @@ impl Shader {
     /// `BAREMETAL_MESH_FIT=0` it is left as linked). Kept in memory per `(mesh, pixel)` pair and
     /// persisted on disk through [`crate::linked_cache`].
     pub(crate) fn native_linked(&self, pixel: Option<&Shader>) -> Result<Linked, String> {
-        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        let key = link_key(&mesh, ps.as_deref());
+        let key = self.linked_key(pixel);
         let slot = Arc::clone(
             linked_slots()
                 .lock()
@@ -366,6 +375,8 @@ impl Shader {
                 .or_insert_with(|| Arc::new(OnceLock::new())),
         );
         slot.get_or_init(|| {
+            let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
             let options = crate::native::shaders::options();
             let fit = crate::native::shaders::mesh_fit();
             let settings = linked_settings(&options, fit);
@@ -624,6 +635,35 @@ pub(crate) fn native_stages(
     let p = pipeline(this);
     let stages = p.shaders.iter().map(|s| (s.stage, s.clone())).collect();
     Some((stages, p.graphics.as_deref().cloned()))
+}
+
+/// The owned stages of a described mesh pipeline whose linked result still needs preparation.
+#[cfg(target_os = "macos")]
+pub(crate) fn cold_mesh_stages(this: This) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    p.graphics.as_ref()?;
+    if p.shaders.iter().any(|stage| !matches!(stage.stage, "mesh" | "pixel")) {
+        return None;
+    }
+    let mesh = p.shaders.iter().find(|stage| stage.stage == "mesh")?;
+    let pixel = p.shaders.iter().find(|stage| stage.stage == "pixel");
+    (!mesh.linked_in_memory(pixel.map(Arc::as_ref))).then(|| (mesh.clone(), pixel.cloned()))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn failed_mesh_link_is_ready_only_for_the_same_stage_pair() {
+    let mesh = Shader::for_test("mesh", b"off-lock mesh cache test, non-container");
+    let pixel = Shader::for_test("pixel", b"off-lock mesh cache test, pixel");
+    let other = Shader::for_test("pixel", b"off-lock mesh cache test, other pixel");
+    assert!(!mesh.linked_in_memory(Some(&pixel)));
+    assert!(mesh.native_linked(Some(&pixel)).is_err());
+    assert!(mesh.linked_in_memory(Some(&pixel)));
+    assert!(!mesh.linked_in_memory(Some(&other)));
+    assert!(!mesh.linked_in_memory(None));
 }
 
 /// Stage names, in description order.
