@@ -313,8 +313,8 @@ fn planes_made_over_old_bytes_are_probed_until_each_is_written() {
 fn other_textures_made_over_old_bytes_are_left_to_the_scanner() {
     let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
     const STRIDE: usize = 256 << 10;
-    // Four bytes a texel, a mip chain, blocks, and one shaders may write (0x4).
-    let kinds = [(1, 28, 0), (3, 61, 0), (1, 80, 0), (1, 61, 0x4)];
+    // Four bytes a texel, a mip chain, blocks, one shaders may write (0x4), and an A8 mask.
+    let kinds = [(1, 28, 0), (3, 61, 0), (1, 80, 0), (1, 61, 0x4), (1, 65, 0)];
     let Some(pool) = pool(9371, kinds.len() * STRIDE / page_size() + 1) else { return };
     pool.write(0, &vec![0x5Au8; kinds.len() * STRIDE]);
     let keys: Vec<usize> = kinds

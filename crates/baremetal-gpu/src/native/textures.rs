@@ -1263,14 +1263,16 @@ impl<B: ResourceBackend> Tracked<B> {
 /// bytes until its round gets there (seconds, with `BAREMETAL_TEXTURE_SCAN_MBPS`).
 ///
 /// Guess: one mip of one or two bytes a texel (so no blocks) that shaders do not write tells
-/// planes from what a world streams, which is too much to probe. shortcuts: one that is never
+/// planes from what a world streams, which is too much to probe. `A8_UNORM` (DXGI 65) is left
+/// out (a guess too): the planes seen are R8, and the A8 ones seen are the interface's static
+/// masks and a glyph atlas, which needs a rule of its own (#229, #286). shortcuts: one that is never
 /// written is probed for as long as it lives (docs/native-host-2.md, "Movie planes made over old
 /// bytes", has the runs and what it cost); and over 2 KiB a probe reads only samples (whole reads
 /// start at the second upload), so a small first write that misses them, as a glyph cache's can,
 /// still waits for the scanner.
 fn awaits_first_write(info: &TextureInfo) -> bool {
     let desc = &info.layout.desc;
-    desc.mips == 1 && desc.element_bytes <= 2 && info.flags & UNORDERED_ACCESS == 0
+    desc.mips == 1 && desc.element_bytes <= 2 && info.format != 65 && info.flags & UNORDERED_ACCESS == 0
 }
 
 /// The other format of an sRGB pair.

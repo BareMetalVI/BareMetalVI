@@ -1803,9 +1803,11 @@ if its last upload was blank (`blank_keys`) or it is hot (`hot_keys`), which tak
 One made over old bytes (memory the title uses again) was neither after its first upload: its first
 write waited for the texture scanner, which reads at most 300 MiB a second
 (`BAREMETAL_TEXTURE_SCAN_MBPS`), and until then the host showed the old bytes. Now such a texture is
-hot until its first write if it has one mip of one or two bytes a texel and no unordered-access flag
-(`textures::awaits_first_write`). Guess: that tells a movie's planes from the textures a world
-streams. The scanner's limit stays. shortcuts: one that is never written is probed for as long as it
+hot until its first write if it has one mip of one or two bytes a texel, no unordered-access flag
+and a format other than `A8_UNORM` (`textures::awaits_first_write`). Guess: that tells a movie's
+planes from the textures a world streams. A8 is left out as a guess too: the planes seen are R8, and
+the A8 textures seen are the interface's static masks and a glyph atlas, which needs a rule of its
+own (#229, #286). The scanner's limit stays. shortcuts: one that is never written is probed for as long as it
 lives; and over 2 KiB a probe reads only samples (whole reads start at the second upload), so a
 small first write that misses them, as a glyph cache's can, still waits for the scanner.
 
