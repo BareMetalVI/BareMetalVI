@@ -49,14 +49,123 @@ fn render_stages(bits: u8) -> MTLRenderStages {
     s
 }
 
-/// A fence chaining the encoders of one command buffer, and whether one has run: what a pass waits
-/// for and updates when the queue's buffers are made resident by a set instead of named.
-struct Order {
-    fence: Option<Retained<ProtocolObject<dyn MTLFence>>>,
-    started: Cell<bool>,
+type MtlFence = Retained<ProtocolObject<dyn MTLFence>>;
+
+/// Fences ordering the encoders of one command buffer when the queue's buffers are made resident
+/// by a set instead of named: one fence chaining every encoder by default, or two waves when
+/// `BAREMETAL_FENCE_ON_BARRIER=1` is set so passes with no title barrier between them can overlap.
+pub(crate) struct Order<'a> {
+    dev: &'a ProtocolObject<dyn MTLDevice>,
+    single: Option<(MtlFence, Cell<bool>)>,
+    prev_wave: RefCell<Vec<MtlFence>>,
+    curr_wave: RefCell<Vec<MtlFence>>,
 }
 
-type Ordering<'a> = Option<(&'a ProtocolObject<dyn MTLFence>, &'a Cell<bool>)>;
+impl<'a> Order<'a> {
+    fn new(dev: &'a ProtocolObject<dyn MTLDevice>, fence_on_barrier: bool) -> Self {
+        Self {
+            dev,
+            single: (!fence_on_barrier).then(|| dev.newFence().map(|f| (f, Cell::new(false)))).flatten(),
+            prev_wave: RefCell::new(Vec::new()),
+            curr_wave: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn barrier(&self) {
+        if self.single.is_some() {
+            return;
+        }
+        let mut curr = self.curr_wave.borrow_mut();
+        if !curr.is_empty() {
+            let mut prev = self.prev_wave.borrow_mut();
+            prev.clear();
+            std::mem::swap(&mut *prev, &mut *curr);
+        }
+    }
+
+    fn reset_piece(&self) {
+        if let Some((_, started)) = &self.single {
+            started.set(false);
+        }
+        self.prev_wave.borrow_mut().clear();
+        self.curr_wave.borrow_mut().clear();
+    }
+
+    fn wait_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        if let Some((f, started)) = &self.single {
+            if started.get() {
+                e.waitForFence(f);
+            }
+            return;
+        }
+        for f in self.prev_wave.borrow().iter() {
+            e.waitForFence(f);
+        }
+    }
+
+    fn update_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        if let Some((f, started)) = &self.single {
+            e.updateFence(f);
+            started.set(true);
+            return;
+        }
+        if let Some(f) = self.dev.newFence() {
+            e.updateFence(&f);
+            self.curr_wave.borrow_mut().push(f);
+        }
+    }
+
+    fn wait_blit(&self, e: &ProtocolObject<dyn MTLBlitCommandEncoder>) {
+        if let Some((f, started)) = &self.single {
+            if started.get() {
+                e.waitForFence(f);
+            }
+            return;
+        }
+        for f in self.prev_wave.borrow().iter() {
+            e.waitForFence(f);
+        }
+    }
+
+    fn update_blit(&self, e: &ProtocolObject<dyn MTLBlitCommandEncoder>) {
+        if let Some((f, started)) = &self.single {
+            e.updateFence(f);
+            started.set(true);
+            return;
+        }
+        if let Some(f) = self.dev.newFence() {
+            e.updateFence(&f);
+            self.curr_wave.borrow_mut().push(f);
+        }
+    }
+
+    fn wait_render(&self, e: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
+        let stages = MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh;
+        if let Some((f, started)) = &self.single {
+            if started.get() {
+                e.waitForFence_beforeStages(f, stages);
+            }
+            return;
+        }
+        for f in self.prev_wave.borrow().iter() {
+            e.waitForFence_beforeStages(f, stages);
+        }
+    }
+
+    fn update_render(&self, e: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
+        if let Some((f, started)) = &self.single {
+            e.updateFence_afterStages(f, MTLRenderStages::Fragment);
+            started.set(true);
+            return;
+        }
+        if let Some(f) = self.dev.newFence() {
+            e.updateFence_afterStages(&f, MTLRenderStages::Fragment);
+            self.curr_wave.borrow_mut().push(f);
+        }
+    }
+}
+
+type Ordering<'a> = Option<&'a Order<'a>>;
 
 /// `IRDescriptorTableEntry`: `{ gpuVA, textureViewID, metadata }`.
 const ENTRY: usize = 24;
@@ -1278,6 +1387,8 @@ impl Metal {
         root: &RootArgs,
         heaps: &Heaps<'_, Metal>,
         statics: Option<&StaticSamplers>,
+        bound_heaps: &mut [Option<usize>; 2],
+        bound_static: &mut Option<usize>,
     ) {
         let root = StaticSamplers::args(statics, &root.0);
         if !root.is_empty() {
@@ -1291,15 +1402,26 @@ impl Metal {
             };
         }
         if let Some(t) = StaticSamplers::table(statics) {
-            e.useResource_usage(t, MTLResourceUsage::Read);
+            let key = t as *const ProtocolObject<dyn MTLResource> as usize;
+            if *bound_static != Some(key) {
+                e.useResource_usage(t, MTLResourceUsage::Read);
+                *bound_static = Some(key);
+            }
         }
-        for (h, slot) in [
+        for (i, (h, slot)) in [
             (heaps.resource, HEAP_SLOT[0]),
             (heaps.sampler, HEAP_SLOT[1]),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if let Some(h) = h {
-                // SAFETY: a live buffer at an in-range slot.
-                unsafe { e.setBuffer_offset_atIndex(Some(&h.buf), 0, slot) };
+                let key = Retained::as_ptr(&h.buf) as *const u8 as usize;
+                if bound_heaps[i] != Some(key) {
+                    // SAFETY: a live buffer at an in-range slot.
+                    unsafe { e.setBuffer_offset_atIndex(Some(&h.buf), 0, slot) };
+                    bound_heaps[i] = Some(key);
+                }
             }
         }
     }
@@ -2147,6 +2269,10 @@ impl GraphicsBackend for Metal {
         // the pool's set on the queue, the title's buffers), so Metal cannot order them: this
         // command buffer starts after the previous one finished, and each encoder after the one
         // before.
+        static FENCE_ON_BARRIER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fence_on_barrier = *FENCE_ON_BARRIER.get_or_init(|| {
+            std::env::var("BAREMETAL_FENCE_ON_BARRIER").as_deref() == Ok("1")
+        });
         let set_on_queue = queue.1.get();
         let order = set_on_queue.then(|| {
             let n = queue.3.get();
@@ -2154,12 +2280,9 @@ impl GraphicsBackend for Metal {
             if n > 0 {
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
             }
-            Order {
-                fence: self.dev.newFence(),
-                started: Cell::new(false),
-            }
+            Order::new(&self.dev, fence_on_barrier)
         });
-        let order = order.as_ref().and_then(|o| o.fence.as_ref().map(|f| (&**f, &o.started)));
+        let order = order.as_ref();
         // A pass that cannot be encoded must not take the submission's fence signals and
         // bottom-of-pipe value writes with it: the title's compute queues wait for those writes,
         // and a lost one is `Unsignaled CrossQueueBarrier` (the title then dies). The failing pass
@@ -2202,6 +2325,16 @@ impl GraphicsBackend for Metal {
         };
         let mut first = 0;
         for (n, pass) in work.passes.iter().enumerate() {
+            let barrier_before = match pass {
+                Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before),
+                Pass::Render(rp) => rp.barrier_before,
+                Pass::Blit(_) | Pass::ClearColorRects { .. } => true,
+            };
+            if let Some(o) = order
+                && barrier_before
+            {
+                o.barrier();
+            }
             let encoded = match pass {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
@@ -2254,7 +2387,12 @@ impl GraphicsBackend for Metal {
                 let piece_owed = self.commit_piece(queue, &cb, owed, piece, tinfo);
                 first = n + 1;
                 cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
-                    Ok(cb) => cb,
+                    Ok(cb) => {
+                        if let Some(o) = order {
+                            o.reset_piece();
+                        }
+                        cb
+                    }
                     Err(e) => {
                         // The current piece never started: every pass from `first` on was lost,
                         // and the earlier pieces did commit. Their fills are paid once the last
@@ -3687,10 +3825,9 @@ impl Metal {
             None => cb.blitCommandEncoder(),
         }
         .ok_or("no blit encoder")?;
-        if let Some((f, started)) = order
-            && started.get()
-        {
-            e.waitForFence(f);
+        if let Some(o) = order {
+            o.barrier();
+            o.wait_blit(&e);
         }
         let off = |b: &Buffer, p: *const u8| p as usize - b.base as usize;
         let tex_dims = |t: &ProtocolObject<dyn MTLTexture>, mip: usize| {
@@ -3998,9 +4135,9 @@ impl Metal {
                 }
             }
         }
-        if let Some((f, started)) = order {
-            e.updateFence(f);
-            started.set(true);
+        if let Some(o) = order {
+            o.update_blit(&e);
+            o.barrier();
         }
         if self.trace_fails {
             let fills = ops.iter().filter(|o| matches!(o, BlitOp::Fill { .. })).count();
@@ -4196,16 +4333,18 @@ kernel void gate(device const uint *count [[buffer(20)]],
                  device atomic_uint *stats [[buffer(25)]]) {
     gate_one(count, record, out, at, trace, stats);
 }
-// A render pass's records at once, a thread each (`Metal::encode_gates`): the count word and the
-// record by their GPU addresses, `at` and the trace's pipeline, 40 bytes; ten words out a record.
+// A pass's or barrier-free compute span's records at once, a thread each (`Metal::encode_gates_into`):
+// the count word and the record by their GPU addresses, `at` and the trace's pipeline, 40 bytes;
+// ten words out a record starting at `trace.w`; `trace.z` bounds the grid.
 struct GateEntry { device const uint *count; device const uint *record; uint index, words, counted, kind, pipe, pad; };
 kernel void gates(constant GateEntry *table [[buffer(20)]],
                   device uint *out [[buffer(22)]],
                   constant uint4 &trace [[buffer(24)]],
                   device atomic_uint *stats [[buffer(25)]],
                   uint3 at [[thread_position_in_grid]]) {
+    if (at.x >= trace.z) { return; }
     GateEntry e = table[at.x];
-    gate_one(e.count, e.record, out + at.x * 10u, uint4(e.index, e.words, e.counted, e.kind),
+    gate_one(e.count, e.record, out + (trace.w + at.x) * 10u, uint4(e.index, e.words, e.counted, e.kind),
              uint4(trace.x, e.pipe, 0u, 0u), stats);
 }
 "#;
@@ -4343,12 +4482,24 @@ impl Metal {
         records: &[GateRecord<'_>],
         set_on_queue: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
+        let out = self.gate_buffer(records.len())?;
+        self.encode_gates_into(e, records, set_on_queue, (&out, 0), Some(MTLBarrierScope::Buffers))?;
+        Ok(out)
+    }
+
+    fn encode_gates_into(
+        &self,
+        e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        records: &[GateRecord<'_>],
+        set_on_queue: bool,
+        (out, out_first): (&ProtocolObject<dyn MTLBuffer>, usize),
+        pre_scope: Option<MTLBarrierScope>,
+    ) -> Result<(), String> {
         let _gate = Timer::new(Metric::EncGate);
         frame_time::count(Metric::Gates, records.len() as u64);
         if let Some(r) = records.iter().find(|r| r.words as usize * 8 > GATE_STRIDE) {
             return Err(format!("a gated record of {} words: more than its place in the gates' buffer", r.words));
         }
-        let out = self.gate_buffer(records.len())?;
         let mut table: Vec<u8> = Vec::with_capacity(records.len() * GATE_STRIDE);
         for r in records {
             let counted = u32::from(r.count.is_some());
@@ -4365,35 +4516,51 @@ impl Metal {
                 table.extend(word.to_le_bytes());
             }
         }
-        // SAFETY: `table` is that long and is copied before the call returns.
-        let table = unsafe {
-            self.dev.newBufferWithBytes_length_options(
-                NonNull::new(table.as_ptr().cast_mut().cast()).ok_or("no indirect records to gate")?,
-                table.len(),
-                MTLResourceOptions::StorageModeShared,
+        let table_buf = if table.len() > 4096 {
+            // SAFETY: `table` is that long and is copied before the call returns.
+            Some(
+                unsafe {
+                    self.dev.newBufferWithBytes_length_options(
+                        NonNull::new(table.as_ptr().cast_mut().cast()).ok_or("no indirect records to gate")?,
+                        table.len(),
+                        MTLResourceOptions::StorageModeShared,
+                    )
+                }
+                .ok_or("no buffer for a pass's gate table")?,
             )
-        }
-        .ok_or("no buffer for a pass's gate table")?;
+        } else {
+            None
+        };
         if let Some((stats, _)) = &self.gate_stats {
             e.useResource_usage(ProtocolObject::from_ref(&**stats), MTLResourceUsage::Read | MTLResourceUsage::Write);
         }
-        // What the work before wrote (the counts, the records) is seen.
-        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        if let Some(scope) = pre_scope {
+            // What the work before wrote (the counts, the records, and any texture barrier) is seen.
+            e.memoryBarrierWithScope(scope);
+        }
         e.setComputePipelineState(self.gate_kernel(&self.gates, "gates")?);
-        let trace = [u32::from(self.gate_stats.is_some()), 0, 0, 0];
-        // SAFETY: live buffers; the bytes are copied before the call returns.
+        let trace = [u32::from(self.gate_stats.is_some()), 0, records.len() as u32, out_first as u32];
+        // SAFETY: live buffers; inline bytes (<= 4 KiB) are copied before the call returns.
         unsafe {
-            e.setBuffer_offset_atIndex(Some(&table), 0, 20);
-            e.setBuffer_offset_atIndex(Some(&out), 0, 22);
+            match &table_buf {
+                Some(buf) => e.setBuffer_offset_atIndex(Some(buf), 0, 20),
+                None => e.setBytes_length_atIndex(
+                    NonNull::new(table.as_ptr().cast_mut().cast()).ok_or("no indirect records to gate")?,
+                    table.len(),
+                    20,
+                ),
+            }
+            e.setBuffer_offset_atIndex(Some(out), 0, 22);
             e.setBytes_length_atIndex(NonNull::new(trace.as_ptr().cast_mut().cast()).unwrap(), 16, 24);
             // Without the trace the kernel never touches it: the gates' own buffer stands in.
-            e.setBuffer_offset_atIndex(Some(self.gate_stats.as_ref().map_or(&*out, |(b, _)| &**b)), 0, 25);
+            e.setBuffer_offset_atIndex(Some(self.gate_stats.as_ref().map_or(out, |(b, _)| &**b)), 0, 25);
         }
-        e.dispatchThreadgroups_threadsPerThreadgroup(size([records.len(), 1, 1]), size([1, 1, 1]));
+        let width = records.len().min(64);
+        e.dispatchThreadgroups_threadsPerThreadgroup(size([records.len().div_ceil(width), 1, 1]), size([width, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
         self.gate_dispatches.set(self.gate_dispatches.get() + 1);
         e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-        Ok(out)
+        Ok(())
     }
 
     /// Whether encoder `use` calls are needed for `b`: not when the queue has the pool residency set
@@ -4414,33 +4581,52 @@ impl Metal {
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
     ) -> Result<(), String> {
+        static BATCH_GATES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static CONCURRENT_COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let batch_gates = *BATCH_GATES.get_or_init(|| {
+            std::env::var("BAREMETAL_COMPUTE_BATCH_GATES").as_deref() != Ok("0")
+        });
+        let concurrent = *CONCURRENT_COMPUTE.get_or_init(|| {
+            std::env::var("BAREMETAL_CONCURRENT_COMPUTE").as_deref() != Ok("0")
+        });
+        let dispatch_type = if concurrent {
+            MTLDispatchType::Concurrent
+        } else {
+            MTLDispatchType::Serial
+        };
         let runs = |d: &crate::backend::Dispatch<'_, Metal>| {
             d.indirect.is_some() || !d.groups.contains(&0)
         };
-        if !dispatches.iter().any(runs) {
+        let mut active: Vec<(&crate::backend::Dispatch<'_, Metal>, bool)> = Vec::with_capacity(dispatches.len());
+        let mut carry_barrier = false;
+        for d in dispatches {
+            carry_barrier |= d.barrier_before;
+            if runs(d) {
+                let b = carry_barrier && !active.is_empty();
+                carry_barrier = false;
+                active.push((d, b));
+            }
+        }
+        if active.is_empty() {
             return Ok(());
         }
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
-            let ran: Vec<_> = dispatches.iter().filter(|d| runs(d)).collect();
-            let ids = crate::pass_timing::tally(ran.iter().map(|d| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
+            let ids = crate::pass_timing::tally(active.iter().map(|(d, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
-            s.compute(crate::pass_timing::key("compute", "dispatches", ran.len(), &pipes))
+            s.compute(crate::pass_timing::key("compute", "dispatches", active.len(), &pipes), dispatch_type)
         });
         let e = match &timed {
             Some(d) => cb.computeCommandEncoderWithDescriptor(d),
-            None => cb.computeCommandEncoder(),
+            None => cb.computeCommandEncoderWithDispatchType(dispatch_type),
         }
         .ok_or("no compute encoder")?;
-        if let Some((f, started)) = order
-            && started.get()
-        {
-            e.waitForFence(f);
+        if let Some(o) = order {
+            o.wait_compute(&e);
         }
         self.use_heaps_encoder(
-            dispatches
+            active
                 .iter()
-                .filter(|d| runs(d))
-                .map(|d| (&d.heaps, d.heap_access, STAGE_BIT_VERTEX)),
+                .map(|(d, _)| (&d.heaps, d.heap_access, STAGE_BIT_VERTEX)),
             false,
             |slice, usage, _| {
                 if let Some(ptr) = NonNull::new(slice.as_ptr().cast_mut()) {
@@ -4451,35 +4637,81 @@ impl Metal {
         );
         // Every indirect record goes through the gate: the count buffer's limit, and the most
         // groups a record may ask for. Their words share one buffer.
-        let records = dispatches.iter().filter(|d| runs(d) && d.indirect.is_some()).count();
+        let records = active.iter().filter(|(d, _)| d.indirect.is_some()).count();
         // An open encoder left behind makes Metal abort at the next pass's encoder.
         let gate_out = if records > 0 { Some(self.gate_buffer(records).inspect_err(|_| e.endEncoding())?) } else { None };
-        let mut gates = 0;
-        for d in dispatches.iter().filter(|d| runs(d)) {
-            let gated = match (d.indirect, &gate_out) {
-                (Some(record), Some(out)) => {
-                    let at = gates * GATE_STRIDE;
-                    gates += 1;
-                    self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, Retained::as_ptr(&d.pipeline.0) as *const u8 as usize as u32, (out, at))
-                        .inspect_err(|_| e.endEncoding())?;
-                    Some((&**out, at))
+        let mut gates = 0usize;
+        let mut wave_end = 0usize;
+        let mut batch_records: Vec<GateRecord<'_>> = Vec::new();
+        let mut bound_pso: Option<usize> = None;
+        let mut bound_heaps: [Option<usize>; 2] = [None, None];
+        let mut bound_static: Option<usize> = None;
+        for (idx, &(d, barrier_before)) in active.iter().enumerate() {
+            let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+            let gated = if batch_gates {
+                if idx >= wave_end {
+                    let mut end = idx + 1;
+                    while end < active.len() && !active[end].1 {
+                        end += 1;
+                    }
+                    if idx > 0 {
+                        e.memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
+                    }
+                    if let Some(out) = &gate_out {
+                        batch_records.clear();
+                        for &(bd, _) in &active[idx..end] {
+                            if let Some(record) = bd.indirect {
+                                let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
+                                batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
+                            }
+                        }
+                        if !batch_records.is_empty() {
+                            self.encode_gates_into(&e, &batch_records, set_on_queue, (out, gates), None)
+                                .inspect_err(|_| e.endEncoding())?;
+                            bound_pso = None;
+                        }
+                    }
+                    wave_end = end;
                 }
-                _ => None,
+                match (d.indirect, &gate_out) {
+                    (Some(_), Some(out)) => {
+                        let at = gates * GATE_STRIDE;
+                        gates += 1;
+                        Some((&**out, at))
+                    }
+                    _ => None,
+                }
+            } else {
+                if concurrent && barrier_before {
+                    e.memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
+                }
+                match (d.indirect, &gate_out) {
+                    (Some(record), Some(out)) => {
+                        let at = gates * GATE_STRIDE;
+                        gates += 1;
+                        self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, pso_key as u32, (out, at))
+                            .inspect_err(|_| e.endEncoding())?;
+                        bound_pso = None;
+                        Some((&**out, at))
+                    }
+                    _ => None,
+                }
             };
             if let (true, Some((g, at))) = (self.trace_fails, &gated) {
-                let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
-                let name = self.pipe_names.borrow().get(&k).cloned().unwrap_or_else(|| format!("{k:#x}"));
+                let name = self.pipe_names.borrow().get(&pso_key).cloned().unwrap_or_else(|| format!("{pso_key:#x}"));
                 self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize + at, 3));
             }
             if self.gate_stats.is_some() {
-                let id = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize as u32;
-                self.cb_pipes.borrow_mut().push((id, if d.indirect.is_some() { [0; 3] } else { d.groups.map(|g| g as u32) }));
+                self.cb_pipes.borrow_mut().push((pso_key as u32, if d.indirect.is_some() { [0; 3] } else { d.groups.map(|g| g as u32) }));
             }
-            e.setComputePipelineState(&d.pipeline.0);
+            if bound_pso != Some(pso_key) {
+                e.setComputePipelineState(&d.pipeline.0);
+                bound_pso = Some(pso_key);
+            }
             for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
                 self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
             }
-            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref());
+            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut bound_heaps, &mut bound_static);
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 e.useResource_usage(
                     ProtocolObject::from_ref(&*b.buf),
@@ -4499,9 +4731,8 @@ impl Metal {
             }
             frame_time::count(Metric::Dispatches, 1);
         }
-        if let Some((f, started)) = order {
-            e.updateFence(f);
-            started.set(true);
+        if let Some(o) = order {
+            o.update_compute(&e);
         }
         if self.trace_fails {
             let names = self.pipe_names.borrow();
@@ -4589,6 +4820,7 @@ impl Metal {
                 color: vec![ColorTarget { texture: &scratch, clear: Some(color) }],
                 depth: None,
                 draws: vec![],
+                barrier_before: true,
             },
             set_on_queue,
             order,
@@ -4723,14 +4955,12 @@ impl Metal {
                 (records.len() - 1) * GATE_STRIDE
             }));
         }
-        let gated = if records.is_empty() {
-            None
+        let (gated, gate_fence) = if records.is_empty() {
+            (None, None)
         } else {
             let c = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-            if let Some((f, started)) = order
-                && started.get()
-            {
-                c.waitForFence(f);
+            if let Some(o) = order {
+                o.wait_compute(&c);
             }
             let g = self.encode_gates(&c, &records, set_on_queue).inspect_err(|_| c.endEncoding())?;
             if self.trace_fails {
@@ -4741,12 +4971,22 @@ impl Metal {
                     args.push((name, at + gates[draw].unwrap_or(0), r.words as usize));
                 }
             }
-            if let Some((f, started)) = order {
-                c.updateFence(f);
-                started.set(true);
-            }
+            let gf = match order {
+                Some(o) if o.single.is_some() => {
+                    o.update_compute(&c);
+                    None
+                }
+                Some(_) => {
+                    let gf = self.dev.newFence();
+                    if let Some(f) = &gf {
+                        c.updateFence(f);
+                    }
+                    gf
+                }
+                None => None,
+            };
             c.endEncoding();
-            Some(g)
+            (Some(g), gf)
         };
         if let Some(dp) = &rp.depth {
             let a = desc.depthAttachment();
@@ -4792,9 +5032,10 @@ impl Metal {
                 rp.draws.len()
             )
         })?;
-        if let Some((f, started)) = order
-            && started.get()
-        {
+        if let Some(o) = order {
+            o.wait_render(&e);
+        }
+        if let Some(f) = &gate_fence {
             e.waitForFence_beforeStages(f, MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh);
         }
         // The draws that run, with the stage bit that reads their heaps before the pixel shader.
@@ -5153,9 +5394,8 @@ impl Metal {
             }
             frame_time::count(Metric::Draws, 1);
         }
-        if let Some((f, started)) = order {
-            e.updateFence_afterStages(f, MTLRenderStages::Fragment);
-            started.set(true);
+        if let Some(o) = order {
+            o.update_render(&e);
         }
         if self.trace_fails {
             // Each distinct pipeline once, with its draw count: names the pass's shaders.
@@ -5626,6 +5866,7 @@ mod render_target_tests {
                 indirect: None,
                 count: None,
             }).collect(),
+            barrier_before: true,
         })];
         metal.submit_passes(&queue, &PassSubmission {
             passes: &passes,

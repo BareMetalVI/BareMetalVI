@@ -692,6 +692,15 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    #[cfg(target_os = "macos")]
+    if count > 0 && !barriers.is_null() {
+        const BEGIN_ONLY: u32 = 1;
+        // SAFETY: the title passes `count` barriers.
+        let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        if slice.iter().any(|b| !(b.kind == 0 && b.flags & BEGIN_ONLY != 0)) {
+            crate::native::glue::barrier(this);
+        }
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1501,10 +1510,14 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 }
 
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
-/// bottom of the pipe `(flags, control, address, size)`. Host lists order
-/// their own work and every submission is waited for, so there is nothing
-/// to do.
-extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {}
+/// bottom of the pipe `(flags, control, address, size)`. On Metal, compute
+/// dispatches in one pass run concurrently unless a barrier separates them.
+extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
+    #[cfg(target_os = "macos")]
+    crate::native::glue::barrier(this);
+    #[cfg(not(target_os = "macos"))]
+    let _ = this;
+}
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
@@ -2313,24 +2326,41 @@ const _: () = assert!(size_of::<TextureBarrier>() == 64);
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(target_os = "macos")]
-    if count > 0 && !_groups.is_null() && crate::native::textures::barrier_ownership() {
+    if count > 0 && !_groups.is_null() {
+        const GLOBAL_GROUP: u32 = 0;
         const TEXTURE_GROUP: u32 = 1;
+        const BUFFER_GROUP: u32 = 2;
         const LAYOUT_UNDEFINED: u32 = u32::MAX;
         const FLAG_DISCARD: u32 = 0x1;
+        let ownership = crate::native::textures::barrier_ownership();
+        let mut orders = false;
         // SAFETY: the title passes `count` 16-byte barrier groups.
         let groups = unsafe { std::slice::from_raw_parts(_groups.cast::<BarrierGroup>(), count as usize) };
         for g in groups {
-            if g.kind == TEXTURE_GROUP && g.count > 0 && !g.barriers.is_null() {
-                // SAFETY: texture barrier group with `g.count` 64-byte entries.
-                let tbs = unsafe {
-                    std::slice::from_raw_parts(g.barriers.cast::<TextureBarrier>(), g.count as usize)
-                };
-                for tb in tbs {
-                    if tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & FLAG_DISCARD) != 0 {
-                        crate::native::glue::barrier_gpu_owned(tb.resource);
+            if g.count == 0 || g.barriers.is_null() {
+                continue;
+            }
+            match g.kind {
+                GLOBAL_GROUP | BUFFER_GROUP => orders = true,
+                TEXTURE_GROUP => {
+                    // SAFETY: texture barrier group with `g.count` 64-byte entries.
+                    let tbs = unsafe {
+                        std::slice::from_raw_parts(g.barriers.cast::<TextureBarrier>(), g.count as usize)
+                    };
+                    for tb in tbs {
+                        if tb.sync_before != 0 {
+                            orders = true;
+                        }
+                        if ownership && (tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & FLAG_DISCARD) != 0) {
+                            crate::native::glue::barrier_gpu_owned(tb.resource);
+                        }
                     }
                 }
+                _ => orders = true,
             }
+        }
+        if orders {
+            crate::native::glue::barrier(this);
         }
     }
     #[cfg(windows)]
@@ -2839,5 +2869,67 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn barriers_and_syncs_mark_the_native_list_while_discard_and_split_begin_do_not() {
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        let cmds_len = || {
+            crate::native::glue::with_list(list, |_, l| l.list.cmd_count()).expect("Metal device")
+        };
+        let reset_cmds = || {
+            crate::native::glue::with_list(list, |_, l| l.list.reset()).expect("Metal device");
+        };
+
+        // Split-barrier BEGIN_ONLY does not order yet; UAV / transition completion does, and deduplicates.
+        reset_cmds();
+        let split_begin = Barrier { kind: 0, flags: 1, first: null, second: 0, last: 0 };
+        barrier(list, 1, &split_begin);
+        assert_eq!(cmds_len(), 0);
+        barrier(list, 1, &UAV_BARRIER);
+        barrier(list, 1, &UAV_BARRIER);
+        assert_eq!(cmds_len(), 1);
+
+        // Enhanced barriers: `sync_before == 0` texture init does not order; `sync_before != 0` and buffer/global do.
+        reset_cmds();
+        let tex_init = TextureBarrier {
+            sync_before: 0,
+            sync_after: 4,
+            access_before: 0,
+            access_after: 2,
+            layout_before: u32::MAX,
+            layout_after: 1,
+            resource: null,
+            subresources: [0; 6],
+            flags: 0,
+        };
+        let g_init = BarrierGroup { kind: 1, count: 1, barriers: (&raw const tex_init).cast() };
+        barrier_groups(list, 1, (&raw const g_init).cast());
+        assert_eq!(cmds_len(), 0);
+
+        let tex_sync = TextureBarrier { sync_before: 8, ..tex_init };
+        let g_sync = BarrierGroup { kind: 1, count: 1, barriers: (&raw const tex_sync).cast() };
+        barrier_groups(list, 1, (&raw const g_sync).cast());
+        assert_eq!(cmds_len(), 1);
+
+        reset_cmds();
+        let dummy_buf = [0u8; 40];
+        let g_buf = BarrierGroup { kind: 2, count: 1, barriers: dummy_buf.as_ptr() };
+        barrier_groups(list, 1, (&raw const g_buf).cast());
+        assert_eq!(cmds_len(), 1);
+
+        // Console pipeline syncs (`0x418` / `0x420`) record a barrier.
+        reset_cmds();
+        sync(list, 1, 0, 0, 0);
+        assert_eq!(cmds_len(), 1);
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
     }
 }

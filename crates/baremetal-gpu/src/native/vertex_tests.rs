@@ -34,6 +34,8 @@ pub(super) struct Capture {
     pub(super) views: RefCell<Vec<ViewDesc>>,
     // For each draw, the (slot, pool base, resolved address) bindings received.
     draws: RefCell<Vec<Vec<(usize, usize, usize)>>>,
+    compute_barriers: RefCell<Vec<Vec<bool>>>,
+    render_barriers: RefCell<Vec<bool>>,
     host_buffers: RefCell<Vec<Box<[u8]>>>,
     // (heap index, pool base, resolved address, size) for each buffer descriptor write.
     pub(super) buffer_writes: RefCell<Vec<(usize, usize, usize, u32)>>,
@@ -75,16 +77,24 @@ impl GraphicsBackend for Capture {
             });
         }
         for pass in work.passes {
-            let Pass::Render(render) = pass else {
-                continue;
-            };
-            for draw in &render.draws {
-                self.draws.borrow_mut().push(
-                    draw.vertex_buffers
-                        .iter()
-                        .map(|&(slot, base, address)| (slot, *base, address as usize))
-                        .collect(),
-                );
+            match pass {
+                Pass::Compute(dispatches) => {
+                    self.compute_barriers
+                        .borrow_mut()
+                        .push(dispatches.iter().map(|d| d.barrier_before).collect());
+                }
+                Pass::Render(render) => {
+                    self.render_barriers.borrow_mut().push(render.barrier_before);
+                    for draw in &render.draws {
+                        self.draws.borrow_mut().push(
+                            draw.vertex_buffers
+                                .iter()
+                                .map(|&(slot, base, address)| (slot, *base, address as usize))
+                                .collect(),
+                        );
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -273,4 +283,42 @@ fn a_submitted_piece_leaves_its_value_writes_to_the_gpu() {
     list.fill(alias + 0x100, 8, 0xAB);
     host.execute(&(), &[&list], &[], &[]).unwrap();
     assert_eq!(&mem[0x100..0x108], &[0; 8], "the host wrote a fill the GPU was given");
+}
+
+#[test]
+fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_record_indirect() {
+    use super::list::ComputePso;
+    let host = NativeHost::new(Capture::default());
+    let mem = vec![0u8; 0x4000].into_boxed_slice();
+    let alias = aliased_pool(&host, &mem);
+    let pso = Rc::new(ComputePso {
+        pso: (),
+        threads: [64, 1, 1],
+        binding: None,
+    });
+    let mut list = NativeList::default();
+    list.set_compute_pipeline(&pso);
+    list.dispatch(1, 1, 1).unwrap();
+    list.dispatch(2, 1, 1).unwrap();
+    list.barrier();
+    list.indirect_records(alias + 0x100, 12, 3, None, |l, rec, _| l.dispatch_indirect(rec))
+        .unwrap();
+    // A barrier before a dropped draw (no render target) must carry forward to the kept render pass.
+    list.barrier();
+    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1))], None);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+
+    host.execute(&(), &[&list], &[], &[]).unwrap();
+    assert_eq!(
+        *host.backend.compute_barriers.borrow(),
+        vec![vec![false, false, true, false, false]],
+        "only the first record after a barrier has barrier_before=true"
+    );
+    assert_eq!(
+        *host.backend.render_barriers.borrow(),
+        vec![true],
+        "barrier before a dropped draw carries onto the next kept render pass"
+    );
 }

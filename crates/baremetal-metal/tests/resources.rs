@@ -42,6 +42,7 @@ fn srv_and_uav_through_a_descriptor_table() {
             threads_per_group: [64, 1, 1],
             indirect: None,
             count: None,
+            barrier_before: false,
         }];
         run(&m, &w);
         let out: Vec<u32> = a.read(half, N);
@@ -130,6 +131,7 @@ impl Grid<'_> {
             threads_per_group: [4, 4, 1],
             indirect: None,
             count: None,
+            barrier_before: false,
         }];
         run(m, &w);
         let f: Vec<f32> = a.read(0, cells * 4);
@@ -682,6 +684,7 @@ fn indirect_dispatch_reads_its_group_counts_from_title_memory() {
             threads_per_group: [64, 1, 1],
             indirect: Some((&a.buf, a.at(record) as *const u8)),
             count: None,
+            barrier_before: false,
         }];
         run(&m, &w);
         let out: Vec<u32> = a.read(dst, N);
@@ -710,6 +713,7 @@ fn indirect(m: &Metal, record: [u32; 3]) -> Vec<u32> {
         threads_per_group: [64, 1, 1],
         indirect: Some((&a.buf, a.at(at) as *const u8)),
         count: None,
+        barrier_before: false,
     }];
     run(m, &w);
     a.read(dst, N)
@@ -762,6 +766,7 @@ fn a_count_buffer_limits_the_indirect_dispatches_that_run() {
                     threads_per_group: [64, 1, 1],
                     indirect: Some((&a.buf, a.at(records + 12 * i as usize) as *const u8)),
                     count: Some((&a.buf, a.at(counter) as *const u8, i)),
+                    barrier_before: false,
                 })
                 .collect();
             run(&m, &w);
@@ -799,6 +804,7 @@ fn zero_sized_dispatch_and_blit_do_not_fail_validation() {
             threads_per_group: [64, 1, 1],
             indirect: None,
             count: None,
+            barrier_before: false,
         }];
         let blits = vec![
             BlitOp::Fill { dst: (&a.buf, a.at(0) as *const u8), len: 0, value: 0xaa },
@@ -919,6 +925,7 @@ fn fill(m: &Metal, dxil: &[u8], tex: &<Metal as ResourceBackend>::Texture, k: &[
             threads_per_group: g,
             indirect: None,
             count: None,
+            barrier_before: false,
         }],
     );
 }
@@ -983,4 +990,177 @@ fn a_compute_store_into_bgr5a1() {
         })
         .collect();
     assert_eq!(out, want);
+}
+
+#[test]
+fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_split_producers() {
+    let Some(m) = backend() else { return };
+    let p = m.create_compute_pipeline(&fixture("heap_rw")).unwrap();
+    let a = Arena::new(&m, INDIRECT_ARENA.div_ceil(page_size()));
+    let (dst, records, counter) = (a.region.len / 2, N * 4, N * 4 + 256);
+    a.write(0, &(0..N as u32).collect::<Vec<_>>());
+    a.write(dst, &vec![0u32; N]);
+    for i in 0..4 {
+        a.write(records + 12 * i, &[(N / 256) as u32, 1, 1]);
+    }
+    a.write(counter, &[3u32]);
+    let heap = m.create_heap(HeapKind::Resource, 32).unwrap();
+    for i in 0..4u32 {
+        let off = i as usize * (N / 4) * 4;
+        m.write_buffer(&heap, 2 * i as usize, &a.buf, a.at(off), (N * 4 / 4) as u32);
+        m.write_buffer(&heap, 2 * i as usize + 1, &a.buf, a.at(dst + off), (N * 4 / 4) as u32);
+    }
+
+    // Four barrier-free indirect dispatches run under a single batched `gates` dispatch.
+    let before = m.gate_dispatches();
+    let w: Vec<_> = (0..4u32)
+        .map(|i| Dispatch {
+            pipeline: &p,
+            root: RootArgs::default()
+                .constants(&[5, 7])
+                .address(m.heap_address(&heap, 2 * i as usize)),
+            resources: vec![],
+            heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
+            heap_access: Default::default(),
+            groups: [0, 0, 0],
+            threads_per_group: [64, 1, 1],
+            indirect: Some((&a.buf, a.at(records + 12 * i as usize) as *const u8)),
+            count: Some((&a.buf, a.at(counter) as *const u8, i)),
+            barrier_before: false,
+        })
+        .collect();
+    run(&m, &w);
+    assert_eq!(m.gate_dispatches() - before, 1, "barrier-free span gates all 4 records in 1 dispatch");
+    let out: Vec<u32> = a.read(dst, N);
+    let written = 3 * (N / 4);
+    assert!(out[..written].iter().enumerate().all(|(i, v)| *v == i as u32 * 5 + 7));
+    assert!(out[written..].iter().all(|v| *v == 0));
+
+    // Producer indirect dispatch writes a consumer's record `[N / 64, 1, 1]` into `gen_rec`,
+    // separated by `barrier_before: true`: must split into 2 gate dispatches and see the write.
+    let (gen_src, gen_rec) = (N * 4 + 512, N * 4 + 768);
+    a.write(gen_src, &[(N / 64) as u32, 1, 1]);
+    a.write(gen_rec, &[0u32, 0, 0]);
+    a.write(dst, &vec![0u32; N]);
+    m.write_buffer(&heap, 16, &a.buf, a.at(gen_src), 64 * 4);
+    m.write_buffer(&heap, 17, &a.buf, a.at(gen_rec), 64 * 4);
+    m.write_buffer(&heap, 18, &a.buf, a.at(0), (N * 4) as u32);
+    m.write_buffer(&heap, 19, &a.buf, a.at(dst), (N * 4) as u32);
+    let before = m.gate_dispatches();
+    let chained = [
+        Dispatch {
+            pipeline: &p,
+            root: RootArgs::default().constants(&[1, 0]).address(m.heap_address(&heap, 16)),
+            resources: vec![],
+            heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
+            heap_access: Default::default(),
+            groups: [0, 0, 0],
+            threads_per_group: [64, 1, 1],
+            indirect: Some((&a.buf, a.at(records) as *const u8)),
+            count: None,
+            barrier_before: false,
+        },
+        Dispatch {
+            pipeline: &p,
+            root: RootArgs::default().constants(&[3, 9]).address(m.heap_address(&heap, 18)),
+            resources: vec![],
+            heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
+            heap_access: Default::default(),
+            groups: [0, 0, 0],
+            threads_per_group: [64, 1, 1],
+            indirect: Some((&a.buf, a.at(gen_rec) as *const u8)),
+            count: None,
+            barrier_before: true,
+        },
+    ];
+    run(&m, &chained);
+    assert_eq!(m.gate_dispatches() - before, 2, "barrier_before splits indirect gate batches");
+    let out: Vec<u32> = a.read(dst, N);
+    assert!(out.iter().enumerate().all(|(i, v)| *v == i as u32 * 3 + 9));
+
+    // A direct dispatch interleaved between two indirect dispatches with `barrier_before: false`
+    // stays in the same concurrent wave and gates both indirect records in a single gate dispatch.
+    a.write(dst, &vec![0u32; N]);
+    let before = m.gate_dispatches();
+    let mixed = [
+        Dispatch {
+            pipeline: &p,
+            root: RootArgs::default().constants(&[2, 1]).address(m.heap_address(&heap, 0)),
+            resources: vec![],
+            heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
+            heap_access: Default::default(),
+            groups: [0, 0, 0],
+            threads_per_group: [64, 1, 1],
+            indirect: Some((&a.buf, a.at(records) as *const u8)),
+            count: None,
+            barrier_before: false,
+        },
+        Dispatch {
+            pipeline: &p,
+            root: RootArgs::default().constants(&[2, 1]).address(m.heap_address(&heap, 2)),
+            resources: vec![],
+            heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
+            heap_access: Default::default(),
+            groups: [N / 256, 1, 1],
+            threads_per_group: [64, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: false,
+        },
+        Dispatch {
+            pipeline: &p,
+            root: RootArgs::default().constants(&[2, 1]).address(m.heap_address(&heap, 4)),
+            resources: vec![],
+            heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
+            heap_access: Default::default(),
+            groups: [0, 0, 0],
+            threads_per_group: [64, 1, 1],
+            indirect: Some((&a.buf, a.at(records + 24) as *const u8)),
+            count: None,
+            barrier_before: false,
+        },
+    ];
+    run(&m, &mixed);
+    assert_eq!(m.gate_dispatches() - before, 1, "mixed direct+indirect barrier-free wave uses 1 gate dispatch");
+    let out: Vec<u32> = a.read(dst, 3 * (N / 4));
+    assert!(out.iter().enumerate().all(|(i, v)| *v == i as u32 * 2 + 1));
+
+    // Two direct dispatches under `MTLDispatchType::Concurrent` with a UAV data dependency across
+    // `barrier_before: true`: wave 1 writes `i * 4 + 3` into `mid`, wave 2 reads `mid` and writes `(x) * 2 + 5`.
+    let mid = a.region.len / 4;
+    a.write(mid, &vec![0u32; N / 4]);
+    a.write(dst, &vec![0u32; N / 4]);
+    m.write_buffer(&heap, 20, &a.buf, a.at(0), (N * 4 / 4) as u32);
+    m.write_buffer(&heap, 21, &a.buf, a.at(mid), (N * 4 / 4) as u32);
+    m.write_buffer(&heap, 22, &a.buf, a.at(mid), (N * 4 / 4) as u32);
+    m.write_buffer(&heap, 23, &a.buf, a.at(dst), (N * 4 / 4) as u32);
+    let direct_dep = [
+        Dispatch {
+            pipeline: &p,
+            root: RootArgs::default().constants(&[4, 3]).address(m.heap_address(&heap, 20)),
+            resources: vec![],
+            heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
+            heap_access: Default::default(),
+            groups: [N / 256, 1, 1],
+            threads_per_group: [64, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: false,
+        },
+        Dispatch {
+            pipeline: &p,
+            root: RootArgs::default().constants(&[2, 5]).address(m.heap_address(&heap, 22)),
+            resources: vec![],
+            heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
+            heap_access: Default::default(),
+            groups: [N / 256, 1, 1],
+            threads_per_group: [64, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: true,
+        },
+    ];
+    run(&m, &direct_dep);
+    let out: Vec<u32> = a.read(dst, N / 4);
+    assert!(out.iter().enumerate().all(|(i, v)| *v == (i as u32 * 4 + 3) * 2 + 5));
 }

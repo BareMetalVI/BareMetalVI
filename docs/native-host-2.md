@@ -1392,6 +1392,9 @@ In the opening interior room, `77e145c1726c0912` (`8x8x1` threads, Wave32, two w
 ## Switches
 
 - `BAREMETAL_MIRROR_DEFER=1`: on macOS, the mirrors of descriptor copies into view and sampler heaps made while another thread holds the host lock are queued and made by the next holder, first, instead of waiting; a view's creation is never queued. Off by default; see [Host-lock second pass](host-lock-second-pass.md).
+- `BAREMETAL_CONCURRENT_COMPUTE=0`: open Metal compute encoders with `MTLDispatchType::Serial` instead of `MTLDispatchType::Concurrent` (both untimed and under `BAREMETAL_PASS_TIMING=1`). Concurrent compute is on by default (#129).
+- `BAREMETAL_COMPUTE_BATCH_GATES=0`: gate indirect compute dispatches one by one (`encode_gate`) instead of batching each barrier-free wave's records into a single `[64, 1, 1]` `encode_gates_into` dispatch. Batched wave gating is on by default (#129).
+- `BAREMETAL_FENCE_ON_BARRIER=1`: replace the single per-command-buffer `MTLFence` chain in `submit_passes` with two-wave fence lists so consecutive `Compute` and `Render` passes with no title barrier between them can overlap on the GPU (`Blit` and `ClearColorRects` still fence on both sides). Off by default (#129).
 
 ## A command list's upload memory is graphics memory (#54, #23)
 
@@ -1443,3 +1446,20 @@ tolerated only where nothing live reads it: a non-effect instruction that read i
 edge proven dead or unread got `i32 0` and now gets the true value, a read edge went through `copied_number`, the
 same value built elsewhere. A review traced each path: no live read changes value. Test:
 `gfx_refusal_tests::a_pair_swap_of_a_mask_and_data_gives_the_data_back_as_a_number`.
+
+## Concurrent compute encoders and barrier-wave indirect gating (#129, #23)
+
+Under `BAREMETAL_PASS_TIMING=1`, the large multi-dispatch world compute passes (`6a04b371a8e26853` + `7de0f9db96ddd295` at 335–821 dispatches, `0e45e59e93b736e4` + `d3d595d35a4ee7bb` at 106–742 dispatches, and `660814153af43185` + `caf96a3229145fa6` at 446–570 indirect dispatches) cost 12–34 ms a pass (~20–45 µs per dispatch, twenty times the 1.0–1.25 µs hardware floor). Splitting them with `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` and `BAREMETAL_TRACE_INDIRECT_GPU=1` showed two backend causes:
+
+1. `MTLCommandBuffer::computeCommandEncoder` and `MTLComputePassDescriptor::computePassDescriptor` both default to `MTLDispatchType::Serial`, which drains all GPU cores and flushes caches after every `dispatchThreadgroups` call — serializing hundreds of 1-threadgroup dispatches (and 71.5 %-empty indirect dispatches) that run concurrently on D3D12/Xbox until a barrier.
+2. Because macOS command lists dropped `ResourceBarrier` (`0xd0`), enhanced `Barrier` (`0x490`) ordering, and console pipeline `sync`s (`0x418`/`0x420`), `encode_compute` gated every indirect compute record one by one (`encode_gate`: ~1,267 extra `[1, 1, 1]` dispatches and ~2,534 buffer barriers a world frame).
+
+Command lists on macOS now record `Cmd::Barrier` through `with_plain_list` (without taking `TITLE`) on `barrier` (`0xd0`, skipping `BEGIN_ONLY` split-barrier starts), `barrier_groups` (`0x490` global/buffer groups and texture barriers with `sync_before != 0`), and `sync` (`0x418`/`0x420`). `NativeHost::execute` propagates `barrier_before` onto `Dispatch` and `RenderPass` (carrying barriers across dropped commands while keeping multi-record `ExecuteIndirect` expansions `1..n` unsplit). `encode_compute` and `pass_timing::Samples::compute` open compute encoders with `MTLDispatchType::Concurrent` (`BAREMETAL_CONCURRENT_COMPUTE=0` restores `Serial`), partition active dispatches into barrier-free waves separated by `memoryBarrierWithScope(Buffers | Textures)`, batch all indirect records in each wave into one `[64, 1, 1]` `encode_gates_into` dispatch (`BAREMETAL_COMPUTE_BATCH_GATES=0` restores per-record gating; inline `setBytes` up to 4 KiB), and skip redundant pipeline, heap, and static-sampler binds.
+
+Measured on an M5 Pro 48 GB, Series S, `1280x720` lit-world switches (`3926a6a4`, 220 s headless):
+
+- `BAREMETAL_TRACE_FRAME_TIME=1` settled world `gpu`: **72.90 ms to 51.10 ms median** (**-21.80 ms/frame, -29.9 %**; mean 75.30 to 52.36 ms, p90 92.10 to 66.00 ms) on the matched 245-frame window, and **72.40 ms to 52.00 ms median** (-20.40 ms/frame, mean 74.88 to 52.95 ms) across all 468 settled world frames (`last frame` 1515 to 1770, `dispatches` 4,152 to 2,893/frame, `enc_gate` 1.00 to 0.40 ms, 0 GPU errors).
+- `BAREMETAL_PASS_TIMING=1`: `6a04b371a8e26853` (>=500 dispatches) **12.78 to 2.60 ms/pass** (4.9x) and (368 dispatches) **3.53 to 0.56 ms/pass** (1.52 µs/dispatch); `0e45e59e93b736e4` (100–399 dispatches) **4.68 to 1.20 ms/pass** (3.9x); `660814153af43185` (525–570 indirect dispatches) **14.09 to <0.9 ms/pass** (>15x); `a1bf269d5b19f025` (36 dispatches) **3.57 to 1.91 ms/pass**. (`b0095eb50222e808`, 1 dispatch/frame inside the 11-dispatch `5e436c09d90ed218` pass, accounts for ~9.8 ms/frame via `synchronized.rs` `comm_waves` lowering and is a translator follow-up.)
+- Inter-pass `BAREMETAL_FENCE_ON_BARRIER=1` experiment: two-wave fence lists raised pass-timing coverage to 100–107 % of command-buffer GPU time (1–7 % inter-pass overlap), but per-pass `newFence` + multi-fence `waitForFence` fan-out raised matched `gpu` from 51.10 to 53.10 ms because consecutive dispatches already merge into one `Pass::Compute`; single-fence encoder chaining remains the default.
+- `BAREMETAL_TRACE_PASSES` (`skip=40, presents=2`): 0 `PASSFAIL` across 7,647 commands, matching non-zero coverage and channel means across `1280x720`, `853x480`, `426x240`, and `427x240` targets.
+- Tests: `list::tests::barriers_and_syncs_mark_the_native_list_while_discard_and_split_begin_do_not`, `native::vertex_tests::barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_record_indirect`, `resources::barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_split_producers`.
