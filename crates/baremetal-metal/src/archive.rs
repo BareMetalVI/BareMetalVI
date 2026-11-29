@@ -74,7 +74,9 @@ impl Archive {
         let mut loaded = Vec::new();
         let mut total = 0u64;
         for (file, len) in archive_files(dir, &prefix, now) {
-            let fits = total.saturating_add(len) <= max_bytes && loaded.len() < max_files;
+            let fits_bytes = total.saturating_add(len) <= max_bytes;
+            let fits_count = loaded.len() < max_files;
+            let fits = fits_bytes && fits_count;
             let archive = fits.then(|| {
                 let d = MTLBinaryArchiveDescriptor::new();
                 d.setUrl(Some(&url(&file)));
@@ -86,12 +88,18 @@ impl Archive {
                 // all and the cap would then keep an arbitrary set rather than the newest.
                 loaded.push(a);
             } else {
-                if !fits {
+                if !fits_bytes {
                     eprintln!(
-                        "metal: deleting pipeline archive {} ({} MiB): the newer archives pass {} MiB or {} files",
+                        "metal: deleting pipeline archive {} ({} MiB): newer archives pass {} MiB",
                         file.display(),
                         len >> 20,
                         max_bytes >> 20,
+                    );
+                } else if !fits_count {
+                    eprintln!(
+                        "metal: deleting pipeline archive {} ({} MiB): keeping the {} newest archives",
+                        file.display(),
+                        len >> 20,
                         max_files,
                     );
                 }
@@ -499,8 +507,27 @@ fn with_deadline<T: Send + 'static>(
     }
 }
 
+/// Numeric `(secs, seq)` parsed from `pipelines-<gpu>-<secs>-<pid>-<seq>.metalarchive` (`(0, 0)`
+/// for the old shared `pipelines-<gpu>.metalarchive`), so equal-mtime ties order newer names first
+/// even when `secs` or `seq` changes digit count.
+fn archive_name_key(name: &str, prefix: &str) -> (u64, u32) {
+    let Some(rest) = name
+        .strip_prefix(prefix)
+        .and_then(|s| s.strip_prefix('-'))
+        .and_then(|s| s.strip_suffix(".metalarchive"))
+    else {
+        return (0, 0);
+    };
+    let mut parts = rest.split('-');
+    let secs = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    let _pid = parts.next();
+    let seq = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    (secs, seq)
+}
+
 /// The pipeline archives of this GPU in `dir`, written most recently first (two written in the
-/// same tick by name, `<prefix>-<secs>-..`, descending), with their sizes. Each
+/// same tick by `(secs, seq)` from `<prefix>-<secs>-<pid>-<seq>.metalarchive`, with the old shared
+/// `<prefix>.metalarchive` oldest), with their sizes. Each
 /// run writes the pipelines it compiled to a file of its own and reads every file: while all runs
 /// rewrote one shared file from what they had loaded, a long offline warm (`translate --cache`)
 /// and the game runs beside it kept replacing each other's pipelines, and the warm's file passed
@@ -524,11 +551,13 @@ fn archive_files(dir: &std::path::Path, prefix: &str, now: SystemTime) -> Vec<(s
                 }
                 return None;
             }
-            name.ends_with(".metalarchive").then(|| (used, e.path(), meta.len()))
+            let (secs, seq) = archive_name_key(&name, prefix);
+            name.ends_with(".metalarchive")
+                .then(|| (used, secs, seq, e.path(), meta.len()))
         })
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    files.into_iter().map(|(_, p, len)| (p, len)).collect()
+    files.sort_by(|a, b| (b.0, b.1, b.2, &b.3).cmp(&(a.0, a.1, a.2, &a.3)));
+    files.into_iter().map(|(_, _, _, p, len)| (p, len)).collect()
 }
 
 /// Metal leaves a folder (`gpuarchiver-XXXXXX`, hundreds of MB for a world's archive) under the
@@ -829,8 +858,14 @@ mod tests {
         };
         let len = |p: &std::path::PathBuf| std::fs::metadata(p).unwrap().len();
 
+        let tied = SystemTime::UNIX_EPOCH + Duration::from_secs(2000);
         let dir = tempfile::tempdir().unwrap();
         let [a, b, c] = <[_; 3]>::try_from(make(dir.path())).unwrap();
+        assert_eq!(
+            std::fs::metadata(&a).unwrap().modified().unwrap(),
+            tied,
+            "loading A in later runs leaves its write mtime unchanged",
+        );
         let opened = Archive::open_in_limited(&dev, dir.path(), len(&c) + len(&b), usize::MAX).unwrap();
         assert!(!a.exists() && b.exists() && c.exists(), "A, the oldest, goes");
         assert!(archived_compute(&opened, &dev, "run_b_kernel_x") && archived_compute(&opened, &dev, "run_c_kernel_xy"));
@@ -841,6 +876,20 @@ mod tests {
         let [a, b, c] = <[_; 3]>::try_from(make(dir.path())).unwrap();
         drop(Archive::open_in_limited(&dev, dir.path(), u64::MAX, 2).unwrap());
         assert!(!a.exists() && b.exists() && c.exists(), "two files kept: B and C");
+
+        // Equal write mtimes break by numeric `(secs, seq)` with the old shared archive oldest.
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
+        let prefix = format!("pipelines-{}", &gpu[..8]);
+        let legacy = dir.path().join(format!("{prefix}.metalarchive"));
+        let secs_999 = dir.path().join(format!("{prefix}-999-1-0.metalarchive"));
+        let seq_9 = dir.path().join(format!("{prefix}-1000-1-9.metalarchive"));
+        let seq_10 = dir.path().join(format!("{prefix}-1000-1-10.metalarchive"));
+        for p in [&legacy, &secs_999, &seq_9, &seq_10] {
+            std::fs::File::create(p).unwrap().set_modified(tied).unwrap();
+        }
+        let ordered: Vec<_> = archive_files(dir.path(), &prefix, tied).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(ordered, vec![seq_10, seq_9, secs_999, legacy]);
     }
 
     /// Two archives open at once (an offline warm beside a game run) keep each other's pipelines.
