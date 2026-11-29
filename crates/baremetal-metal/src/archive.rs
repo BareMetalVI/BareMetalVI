@@ -5,7 +5,7 @@
 //! which only that run writes. The `pipeline-archive` thread adds what is queued and writes that
 //! archive every few seconds (a write takes from half a second to several seconds, and no lookup
 //! or compile waits for it), and so does the backend when it is dropped, so a run that is killed
-//! loses at most the last few seconds' pipelines. A file Metal refuses (another GPU or OS) is
+//! loses what is still queued or not yet written (the sleep plus a write in progress). A file Metal refuses (another GPU or OS) is
 //! deleted.
 
 use objc2::rc::Retained;
