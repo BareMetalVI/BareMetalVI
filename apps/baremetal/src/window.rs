@@ -287,6 +287,173 @@ fn pass_key_on() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES_KEY").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// A step of a `BAREMETAL_SCRIPT_INPUT` script.
+#[derive(Debug, PartialEq)]
+enum ScriptStep {
+    /// A key held down for `ms`, then released.
+    Hold { code: u16, ms: u64 },
+    /// A key-down and key-up with nothing between them.
+    Tap { code: u16 },
+    /// Nothing pressed.
+    Wait(u64),
+}
+
+/// The raw code a script names a key by (`w`, `f9`, `up`...), the same codes `key_event` reads.
+fn script_code(name: &str) -> Option<u16> {
+    Some(match name.trim() {
+        "a" => 0,
+        "s" => 1,
+        "d" => 2,
+        "f" => 3,
+        "h" => 4,
+        "z" => 6,
+        "x" => 7,
+        "c" => 8,
+        "v" => 9,
+        "b" => 11,
+        "q" => 12,
+        "w" => 13,
+        "e" => 14,
+        "r" => 15,
+        "y" => 16,
+        "t" => 17,
+        "1" => 18,
+        "2" => 19,
+        "3" => 20,
+        "4" => 21,
+        "5" => 23,
+        "6" => 22,
+        "7" => 26,
+        "8" => 28,
+        "9" => 25,
+        "0" => 29,
+        "escape" => 53,
+        "enter" | "return" => 36,
+        "space" => 49,
+        "left" => 123,
+        "right" => 124,
+        "down" => 125,
+        "up" => 126,
+        "shift" => 0x38,
+        "f1" => 122,
+        "f2" => 120,
+        "f3" => 99,
+        "f4" => 118,
+        "f5" => 96,
+        "f6" => 97,
+        "f7" => 98,
+        "f8" => 100,
+        "f9" => 101,
+        "f10" => 109,
+        "f11" => 103,
+        "f12" => 111,
+        _ => return None,
+    })
+}
+
+/// Parses a script: one step per line, `#` starts a comment. `w:5000` holds `w` for 5000 ms,
+/// `f9` taps it, `wait:1000` presses nothing. Every line a parser cannot read is an error
+/// naming its line, so a script that silently does half its steps cannot hide.
+fn parse_script(text: &str) -> Result<Vec<ScriptStep>, String> {
+    let mut steps = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (name, ms) = match line.split_once(':') {
+            Some((name, ms)) => (name, Some(ms)),
+            None => (line, None),
+        };
+        let bad_number = || format!("line {}: \"{}\" is not a number of ms", n + 1, line);
+        if name == "wait" {
+            let ms = ms.ok_or_else(|| format!("line {}: wait needs a duration", n + 1))?;
+            steps.push(ScriptStep::Wait(ms.trim().parse().map_err(|_| bad_number())?));
+            continue;
+        }
+        let code = script_code(name)
+            .ok_or_else(|| format!("line {}: \"{}\" is not a key this script knows", n + 1, name))?;
+        steps.push(match ms {
+            Some(ms) => ScriptStep::Hold { code, ms: ms.trim().parse().map_err(|_| bad_number())? },
+            None => ScriptStep::Tap { code },
+        });
+    }
+    Ok(steps)
+}
+
+/// A synthetic key NSEvent of `kind` (10 down, 11 up) for `code`, like the ones the tests build.
+unsafe fn synthetic_key(kind: usize, code: u16) -> *mut AnyObject {
+    let empty = NSString::from_str("");
+    let null: *mut AnyObject = std::ptr::null_mut();
+    // SAFETY: the documented AppKit factory for synthetic key NSEvents; the same shape the
+    // `key_event` tests use.
+    unsafe {
+        msg_send![
+            class!(NSEvent),
+            keyEventWithType: kind,
+            location: NSPoint::new(0.0, 0.0),
+            modifierFlags: 0usize,
+            timestamp: 0.0f64,
+            windowNumber: 0isize,
+            context: null,
+            characters: &*empty,
+            charactersIgnoringModifiers: &*empty,
+            isARepeat: Bool::NO,
+            keyCode: code
+        ]
+    }
+}
+
+/// `BAREMETAL_SCRIPT_INPUT=<script file>`: replays the script's keys through [`key_event`] on a
+/// thread of their own, so a bug that needs the camera to move can be reproduced with nobody at
+/// the keyboard (#282). Off unless the variable names a readable file; a bad script logs and does
+/// nothing rather than running half its steps.
+fn script_input() {
+    let Some(path) = std::env::var_os("BAREMETAL_SCRIPT_INPUT") else {
+        return;
+    };
+    let warn = |what: std::fmt::Arguments| tracing::warn!("script input: {what}");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        warn(format_args!("cannot read {:?}; no keys scripted", path));
+        return;
+    };
+    let steps = match parse_script(&text) {
+        Ok(steps) if !steps.is_empty() => steps,
+        Ok(_) => {
+            warn(format_args!("{:?} holds no steps; no keys scripted", path));
+            return;
+        }
+        Err(e) => {
+            warn(format_args!("{e}; no keys scripted"));
+            return;
+        }
+    };
+    tracing::info!(steps = steps.len(), "script input: starting");
+    let _ = std::thread::Builder::new()
+        .name("script-input".into())
+        .spawn(move || {
+            for step in steps {
+                let (code, ms) = match step {
+                    ScriptStep::Hold { code, ms } => (code, ms),
+                    ScriptStep::Tap { code } => (code, 1),
+                    ScriptStep::Wait(ms) => {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        continue;
+                    }
+                };
+                autoreleasepool(|_| {
+                    // SAFETY: both events are made by `synthetic_key` just above their use.
+                    unsafe {
+                        key_event(synthetic_key(10, code));
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        key_event(synthetic_key(11, code));
+                    }
+                });
+            }
+            tracing::info!("script input: done");
+        });
+}
+
 /// The controller `poll_controller` read last (its address, 0 for none), so
 /// that a change of controller is logged once.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -565,6 +732,8 @@ impl Bar {
 unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
     let mut stats = TitleStats::default();
+    // The scripted keys replay once the window's loop is live (#282).
+    script_input();
     // SAFETY: the window's content view hosts our layer (`open`).
     let layer: *mut AnyObject = unsafe {
         let view: *mut AnyObject = msg_send![window, contentView];
@@ -893,5 +1062,34 @@ mod tests {
             }
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_script_parses_into_holds_taps_and_waits() {
+        let steps = parse_script(
+            "# walk forward, turn, tap the trace key\nwait: 1000  # let the world settle\nw:5000\nd\nf9\nf9\n",
+        )
+        .expect("every line is valid");
+        assert_eq!(
+            steps,
+            vec![
+                ScriptStep::Wait(1000),
+                ScriptStep::Hold { code: 13, ms: 5000 },
+                ScriptStep::Tap { code: 2 },
+                ScriptStep::Tap { code: 101 },
+                ScriptStep::Tap { code: 101 },
+            ]
+        );
+        // Empty lines and comments only.
+        assert_eq!(parse_script("# nothing\n\n   \n"), Ok(Vec::new()));
+        // Unknown key, and a duration that is not a number: named by line, no steps.
+        assert!(parse_script("nope").unwrap_err().starts_with("line 1"));
+        assert!(parse_script("w:soon").unwrap_err().starts_with("line 1"));
+        assert!(parse_script("wait").unwrap_err().starts_with("line 1"));
+        // The keys the scripts name are the codes key_event reads.
+        assert_eq!(script_code("w"), Some(13));
+        assert_eq!(script_code("f9"), Some(101));
+        assert_eq!(script_code("up"), Some(126));
+        assert_eq!(script_code("Q"), None, "names are lowercase");
     }
 }
