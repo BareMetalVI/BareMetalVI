@@ -68,6 +68,13 @@ On by default when `baremetal run --execute` starts (`baremetal_gpu::native::cpu
 - **During prewarm and gameplay:** a background `cpu-load-watch` thread samples every 10 s (first check after 3 s). Checking total host CPU alone would misfire whenever `baremetal` itself saturates cores in `warm::before_title`, `shader-prewarm`, title threads or out-of-process `MTLCompilerService` XPC compiles. Each window subtracts our own `getrusage(RUSAGE_SELF)` user+system time (`baremetal_platform::cpu::process_cpu_time`) and our in-flight Metal XPC compile core-time (`baremetal_metal::compile_cpu_time`) from Mach `HOST_CPU_LOAD_INFO` busy cores (`baremetal_platform::cpu::host_ticks`, wrapping 32-bit kernel tick counters per state). When total host busy is at least 50 % of logical cores and `other_cores` is at least 25 % of logical cores (minimum 2.0), it logs `host CPU is busy with other work; loading and frame rate will be slower` with `frame`, `other_cores`, `self_cores`, `metal_compile_cores`, `host_busy_pct`, `logical_cores` and `load_1m`, rate-limited to once per 60 s.
 - Tests: `baremetal_platform::cpu::tests`, `baremetal_metal::archive::tests::compile_clock_integrates_overlapping_and_in_flight_compiles`, `baremetal_gpu::native::cpu_watch::tests`.
 
+## Game Mode bundle, HUD commit and opt-in title QoS (#29)
+
+- **Game Mode bundle (`tools/macos/native-binary.sh`, `run-native.sh`, `native-setup.sh`, `apps/baremetal/src/window.rs`):** stages the built `baremetal` executable inside `baremetal.app` (`LSApplicationCategoryType = public.app-category.games`, `LSSupportsGameMode = true`, `NSHighResolutionCapable = true`), tracking the source binary via `baremetal.app.sha256` beside the bundle (kept outside `Contents/` so strict bundle signing stays clean across rebuilds, and written only once `codesign --force --sign -` succeeds so unchanged Mach-O builds are not re-copied or re-signed and failed signings retry), and sets `NSWindowCollectionBehaviorFullScreenPrimary` (`1 << 7`) on the window. `run-native.sh` execs `Contents/MacOS/baremetal` directly to preserve `baremetal.log` redirection and signal handling; full-screen Game Mode engagement can be checked via the menu bar icon or `log stream --predicate 'subsystem == "com.apple.gamepolicy"'`. On the first launch from a newly staged bundle identity, Metal may recompile pipelines once despite a warm `pipelines-<gpu>.metalarchive` before subsequent launches hit the archive again.
+- **Opt-in title QoS (`BAREMETAL_TITLE_QOS`):** off by default (`0`, `off`, or unset), leaving title threads at default QoS (promoting `title-main` slowed or stalled world loading on an M5 Pro); `=frame` promotes `title-main` (`run_entry_with`) and `queue::present` to `QOS_CLASS_USER_INTERACTIVE` via `pthread_set_qos_class_self_np` (logging a non-zero return once to stderr/`baremetal.log`), and `=all` (`=1`) promotes `CreateThread` workers too.
+- **HUD commit (`apps/baremetal/build.rs`, `build_git.rs`, `window.rs`):** watches the worktree `HEAD`, `logs/HEAD`, and shared `commondir` branch ref / `packed-refs` so `BAREMETAL_GIT_COMMIT` in `baremetal  |  <Series S|Series X> (<commit>)  |  <fps>  |  <avg>  |  <worst>` updates across commits.
+- Tests: `tools/macos/tests/target-directory.sh` (`game_mode_bundle`), `window::tests::staged_bundle_exposes_game_mode_info_dictionary_to_nsbundle`, `window::tests::title_shows_console_commit_fps_and_frame_times`, `build_git_tests`, `conformance::title_qos_modes_parse_and_scope_promotion`, `run::tests::run_entry_and_spawn_title_thread_apply_each_qos_mode`.
+
 ## Ray-tracing structure builder defaults off
 
 The native host suppresses the title's BVH builder unless `BAREMETAL_BVH_BUILDER=1`.
@@ -459,6 +466,14 @@ Host to title (`call_win64(fn, &[u64])`): four register arguments, the rest on t
 `native::bind_imports` takes an `ImportResolver` (the same trait the Wine path uses, so `baremetal_hle::HleResolver` works unchanged), writes a stub address into each IAT slot (title exports are bound directly), and reports counts. `HostPolicy` on macOS resolves allowed DLLs (`kernel32`, `kernelbase`, `api-ms-win-core-*`) to `baremetal-hle::host_posix`, which is the first slice of "the host's own Win32, reimplemented on POSIX": `GetLastError`, `SetLastError`, ids, time (`QueryPerformanceCounter`, `GetTickCount(64)`, `Sleep`), `VirtualAlloc/Free/Protect`, `TlsAlloc/Free/GetValue/SetValue`, events, semaphores, `WaitForSingleObject`, `CloseHandle` and `CreateThread` (title threads), over a handle table. Everything else lands in the unimplemented-import stub, named. This module is x86-64 only for now because it reads the TEB; once the recompiler defines its thread context it moves behind a `current_teb()` that both hosts provide.
 
 The HLE functions are `extern "system"`, which is System V on macOS (x86-64 and arm64 alike), so no change to the 100+ existing HLE modules is needed to bridge them. The ones that compile on macOS today (the portable modules: `kernel`, `xgameruntime`, `gameinput`, `d3d12x`, `audio`, `dsp`, `xg`, `rpcrt4`) are in the registry; `files`, `xmem`, `lifecycle`, `net`, `media`, `dstorage`, `apu`, `xsystem` and `fidelityfx` are `cfg(windows)` and are the porting backlog.
+
+### Load-time patching of Rosetta cache-line loops (#110)
+
+On by default (`BAREMETAL_PATCH_ROSETTA_LOOPS=0` opts out so `seh::signal` handles every loop trap as before, skipping a whole `clwb`/`clflushopt` flush loop in one signal and zeroing the whole `clzero` clearing loop; `dump.rs` logs both `EMULATED` and `CACHE_HINTS_SKIPPED`). While an image is still `READ_WRITE` at the start of `NativeImage::finalize` (`baremetal_loader::rosetta_loops`), whole executable sections (`IMAGE_SCN_MEM_EXECUTE`, covering leaf helpers with no `.pdata` entry) are scanned:
+
+- **13–14-byte `clwb [p]` / `clflushopt [p]; add p, 0x40; cmp p, limit; jbe/jb` flush loops** (8 sites in the main image) have their 4- or 5-byte hint instruction replaced in place with a multi-byte `nop`, leaving the loop's own `add`, `cmp` and `jb`/`jbe` intact.
+- **12-byte `clzero; add rax, 0x40; cmp rax, <limit>; jb` clearing loops** (6 sites in the main image) have only their leading 7 bytes (`clzero; add rax, 0x40`) replaced with `jmp rel32; 66 90` to per-site stubs mapped within ±2 GiB of the image (protected `READ_EXECUTE` before any jump is written into the image, and released in `NativeImage::unmap`), leaving `cmp rax, <limit>; jb` at `site + 7..12` intact for rotated `while` loops entering at `cmp`. Assumptions: no caller branches into `site + 3..7`, and the stub pool has no `.pdata` unwind entries, so a fault inside a stub stops `walk_frames` there (never reaching an enclosing `__try`) and the unaligned stub path temporarily pushes one scratch register.
+- Tests: `rosetta_loops::tests`, `native::image::tests::finalize_patches_clzero_and_cache_hint_loops_and_runs_without_sigill`.
 
 ## Lockstep: refused one-wave compute on a 32-lane host
 
@@ -1228,3 +1243,30 @@ In the opening interior room, `77e145c1726c0912` (`8x8x1` threads, Wave32, two w
 ## Switches
 
 - `BAREMETAL_MIRROR_DEFER=1`: on macOS, the mirrors of descriptor copies into view and sampler heaps made while another thread holds the host lock are queued and made by the next holder, first, instead of waiting; a view's creation is never queued. Off by default; see [Host-lock second pass](host-lock-second-pass.md).
+
+## A command list's upload memory is graphics memory (#54, #23)
+
+Command list method 0x4a0 (`list::allocate_upload`) hands the title memory the CPU writes and the GPU reads at
+the same address. The title's ray-tracing structure builder puts its geometry descriptions there (32 bytes a
+geometry: vertex and index buffer addresses, stride, format), and its update pass, compute `5062bc7a48e842f8`,
+reads them through a root view. On macOS that memory was a `Vec` of the host heap: at `0x7f…`, above 2^40 and in
+no pool, where the native host's GPU reads zeros (a root view's view pair falls back to the null view, with no
+count or log). So every update pass computed from zeros: it left each structure's primitive count at 3 and its
+box empty, nothing rebuilt it (0 rebuilds in a run where 32 structures were followed pass by pass), and the
+builder's later programs (3df629ff, 5552dac6, f6e47efa, b0fc38d3) wrote over neighbouring structures from those
+counts. The copy program `c42a31951201f9a0` then read a node's child pointer as its count and ran every lane to
+the loop limit: 81 % of the GPU's time with `BAREMETAL_BVH_BUILDER=1`, and the title's access violations on
+pointers overwritten with floats came only in that mode (3 of 25 runs, none of 48 without it).
+
+Upload memory now comes from small graphics blocks (`hle::modules::xmem_blocks`, registered with
+`resource::use_graphics_blocks`): size classes over 64 MiB chunks of `xmem::graphics_alloc`, below 2^40 and
+pool-backed; blocks over 1 MiB get graphics memory of their own; free lists are kept outside the blocks. A list's
+reset or release gives its blocks to the command allocator it recorded with, and that allocator's reset or
+release frees them, as D3D12 frees a list's memory (the title resets an allocator only once the GPU has run what
+was recorded with it). Freed at the list's own reset, a block was reused while held work still read it, and a
+late write into it broke the free list (a host segmentation fault in the first world frame). Without graphics
+blocks (no runtime registered them, or graphics memory ran out) upload memory is a host-heap `Vec` as before.
+
+Measured on an M5 Pro, Series S, builder on, nothing skipped: world frame 614 ms to 266 ms, GPU 530 ms to 119 ms a
+frame, `c42a31951201f9a0` out of the twelve longest passes, no GPU error. Tests:
+`list::tests::upload_memory_is_a_graphics_block_and_is_zeroed`, `xmem_blocks::tests`.

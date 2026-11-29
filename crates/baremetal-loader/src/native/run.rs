@@ -207,7 +207,31 @@ pub unsafe fn spawn_title_thread_with(
     on_start: impl FnOnce() + Send + 'static,
     on_exit: impl FnOnce(u32) + Send + 'static,
 ) -> std::io::Result<Thread> {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        spawn_title_thread_with_qos(
+            name,
+            stack_size,
+            start,
+            param,
+            thread::TitleQos::configured(),
+            on_start,
+            on_exit,
+        )
+    }
+}
+
+unsafe fn spawn_title_thread_with_qos(
+    name: &str,
+    stack_size: usize,
+    start: usize,
+    param: usize,
+    qos: thread::TitleQos,
+    on_start: impl FnOnce() + Send + 'static,
+    on_exit: impl FnOnce(u32) + Send + 'static,
+) -> std::io::Result<Thread> {
     thread::spawn(name, stack_size, move || {
+        thread::apply_worker_thread_qos_for(qos);
         on_start();
         notify_threads(DLL_THREAD_ATTACH);
         // SAFETY: forwarded from the caller.
@@ -244,6 +268,15 @@ pub unsafe fn run_entry_with(
     image: &'static NativeImage,
     dlls: &[&'static super::dll::TitleDll],
 ) -> Result<u32> {
+    // SAFETY: forwarded from the caller.
+    unsafe { run_entry_with_qos(image, dlls, thread::TitleQos::configured()) }
+}
+
+unsafe fn run_entry_with_qos(
+    image: &'static NativeImage,
+    dlls: &[&'static super::dll::TitleDll],
+    qos: thread::TitleQos,
+) -> Result<u32> {
     let entry = image.entry().context("image has no entry point")?;
     let stack = usize::try_from(image.info().stack_reserve)
         .unwrap_or(usize::MAX)
@@ -259,6 +292,7 @@ pub unsafe fn run_entry_with(
     let failure = std::sync::Arc::new(Mutex::new(None::<String>));
     let failed = failure.clone();
     let thread = thread::spawn("title-main", stack, move || {
+        thread::apply_frame_thread_qos_for(qos);
         // SAFETY: forwarded from the caller.
         unsafe {
             for (i, dll) in dlls.iter().enumerate() {
@@ -287,5 +321,121 @@ pub unsafe fn run_entry_with(
     match failure.lock().unwrap_or_else(|e| e.into_inner()).take() {
         Some(message) => Err(anyhow::anyhow!(message)),
         None => Ok(code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static MAIN_QOS: AtomicU32 = AtomicU32::new(0);
+    static QOS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    extern "C" fn record_main_qos() -> u32 {
+        MAIN_QOS.store(thread::current_qos_class(), Ordering::SeqCst);
+        11
+    }
+
+    extern "win64" fn noop_entry(arg: usize) -> u32 {
+        arg as u32
+    }
+
+    fn entry_probe_pe(target: u64) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x400];
+        let put16 = |d: &mut [u8], at: usize, v: u16| d[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |d: &mut [u8], at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |d: &mut [u8], at: usize, v: u64| d[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        pe[0..2].copy_from_slice(b"MZ");
+        put32(&mut pe, 0x3C, 0x40);
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        put16(&mut pe, 0x44, baremetal_pe::MACHINE_AMD64);
+        put16(&mut pe, 0x46, 1);
+        put16(&mut pe, 0x54, 240);
+        put16(&mut pe, 0x56, 0x0022);
+        let opt = 0x58;
+        put16(&mut pe, opt, 0x20B);
+        put32(&mut pe, opt + 16, 0x1000); // AddressOfEntryPoint = 0x1000
+        put64(&mut pe, opt + 24, 0x6200_0000_0000);
+        put32(&mut pe, opt + 32, 0x1000);
+        put32(&mut pe, opt + 36, 0x200);
+        put32(&mut pe, opt + 56, 0x2000);
+        put32(&mut pe, opt + 60, 0x200);
+        put32(&mut pe, opt + 72, 1 << 20); // SizeOfStackReserve
+        put32(&mut pe, opt + 108, 16);
+        put32(&mut pe, opt + 112 + baremetal_pe::layout::dir::BASERELOC * 8, 0x1040);
+        put32(&mut pe, opt + 112 + baremetal_pe::layout::dir::BASERELOC * 8 + 4, 8);
+        let sec = opt + 240;
+        pe[sec..sec + 5].copy_from_slice(b".text");
+        put32(&mut pe, sec + 8, 0x200);
+        put32(&mut pe, sec + 12, 0x1000);
+        put32(&mut pe, sec + 16, 0x200);
+        put32(&mut pe, sec + 20, 0x200);
+        put32(&mut pe, sec + 36, 0x6000_0020);
+        // RVA 0x1000: `mov rax, target; jmp rax` (tail-calls bridged `record_main_qos`).
+        pe[0x200..0x202].copy_from_slice(&[0x48, 0xB8]);
+        pe[0x202..0x20A].copy_from_slice(&target.to_le_bytes());
+        pe[0x20A..0x20C].copy_from_slice(&[0xFF, 0xE0]);
+        // Empty reloc block at RVA 0x1040 (file 0x240) so `map` can relocate anywhere.
+        put32(&mut pe, 0x240, 0x1000);
+        put32(&mut pe, 0x244, 8);
+        pe
+    }
+
+    #[test]
+    fn run_entry_and_spawn_title_thread_apply_each_qos_mode() {
+        let _guard = QOS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let stub = super::super::bridge::host_callbacks(&[(
+            record_main_qos as *const () as usize,
+            false,
+        )])
+        .unwrap()[0] as u64;
+        let image: &'static NativeImage =
+            Box::leak(Box::new(NativeImage::map(&entry_probe_pe(stub), None).unwrap()));
+        image.finalize().unwrap();
+
+        let cases = [
+            (thread::TitleQos::Off, false, false),
+            (thread::TitleQos::Frame, true, false),
+            (thread::TitleQos::All, true, true),
+        ];
+        for (mode, want_main, want_worker) in cases {
+            MAIN_QOS.store(0, Ordering::SeqCst);
+            // SAFETY: `image` is finalized and its entry tail-calls a bridged host callback.
+            let rc = unsafe { run_entry_with_qos(image, &[], mode) }.unwrap();
+            assert_eq!(rc, 11);
+            let main_qos = MAIN_QOS.load(Ordering::SeqCst);
+            assert_eq!(
+                main_qos == thread::QOS_CLASS_USER_INTERACTIVE,
+                want_main,
+                "mode={mode:?} main_qos={main_qos:#x}"
+            );
+
+            let worker_qos = std::sync::Arc::new(AtomicU32::new(0));
+            let worker_qos_start = worker_qos.clone();
+            // SAFETY: `noop_entry` is a pure `extern "win64"` function of one `usize` argument.
+            let handle = unsafe {
+                spawn_title_thread_with_qos(
+                    "qos-worker-probe",
+                    1 << 20,
+                    noop_entry as *const () as usize,
+                    7,
+                    mode,
+                    move || {
+                        worker_qos_start.store(thread::current_qos_class(), Ordering::SeqCst);
+                    },
+                    |_| {},
+                )
+                .unwrap()
+            };
+            assert_eq!(handle.join(), 7);
+            let seen_worker = worker_qos.load(Ordering::SeqCst);
+            assert_eq!(
+                seen_worker == thread::QOS_CLASS_USER_INTERACTIVE,
+                want_worker,
+                "mode={mode:?} worker_qos={seen_worker:#x}"
+            );
+        }
+        baremetal_platform::watch::set_image(0, 0);
     }
 }
