@@ -994,6 +994,21 @@ fn watch_in<R>(watched: &Watched, f: impl FnOnce(&mut Watch) -> R) -> R {
     f(watched.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
 }
 
+/// `BAREMETAL_TRACE_XMEM_PROTECT=1`: the textures the scanner watches and their bytes, by the
+/// protection the title gave the range each starts in (#23, `cpu_kind`). Render targets apart:
+/// the scanner reads them too, though the GPU writes them.
+fn trace_watched_protection(watched: &Watched) {
+    let (targets, others): (Vec<_>, Vec<_>) =
+        watch_in(watched, |w| w.entries.values().map(|&(at, size, target, _)| (target, (at as u64, size as u64))).collect::<Vec<_>>())
+            .into_iter()
+            .partition(|(target, _)| *target);
+    let text = |items: Vec<(bool, (u64, u64))>| {
+        let split = crate::native::cpu_kind::split(items.into_iter().map(|(_, i)| i));
+        crate::native::cpu_kind::rows(&split.iter().map(|(s, n, b)| (s.map_or("none".to_string(), |s| s.to_string()), *n, *b)).collect::<Vec<_>>())
+    };
+    tracing::info!(textures = %text(others), targets = %text(targets), "texture scanner memory by protection");
+}
+
 /// One round of the scanner: hashes the memory of each texture `watched` lists, without holding
 /// it, and marks those that changed since they were last read whole.
 fn scan_round(watched: &Watched, buf: &mut [u8]) {
@@ -1098,8 +1113,13 @@ fn start_scanner() {
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("baremetal texture scan".into()).spawn(|| {
             let mut buf = vec![0u8; 1 << 20];
+            let mut traced = std::time::Instant::now();
             loop {
                 let started = std::time::Instant::now();
+                if crate::native::cpu_kind::trace_on() && traced.elapsed().as_secs() >= 10 {
+                    traced = started;
+                    trace_watched_protection(&WATCH);
+                }
                 scan_round(&WATCH, &mut buf);
                 SCAN_ROUND[0].store(started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
                 SCAN_ROUND[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

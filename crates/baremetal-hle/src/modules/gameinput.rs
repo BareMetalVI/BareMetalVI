@@ -21,6 +21,11 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+// Switches for play at a few frames a second (`BAREMETAL_INPUT_LATCH`,
+// `BAREMETAL_STICK_DEADZONE`), off by default.
+#[path = "gameinput_slow.rs"]
+mod slow;
+
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
@@ -362,6 +367,8 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// The input latch and stick dead zone.
+    slow: slow::Slow,
 }
 
 pub struct Hub {
@@ -404,6 +411,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                slow: slow::Slow::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -421,6 +429,7 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
+        hub.state().slow = slow::Slow::from_env();
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -498,17 +507,20 @@ impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
-        pads: [Option<PadState>; PADS],
+        mut pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
     ) -> Vec<Event> {
         let now = now();
+        self.slow.dead_zones(&mut pads);
         let mut events = std::mem::take(&mut self.pending);
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
+            let pad = self.slow.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(stand_in_pad(&keys)));
-        self.update(devices, FALLBACK, fallback, now, &mut events);
+        let fallback = (!any_pad).then(|| stand_in_pad(&keys, &self.slow));
+        let fallback = self.slow.latch(FALLBACK, fallback, now);
+        self.update(devices, FALLBACK, fallback.map(Value::Pad), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -559,43 +571,116 @@ impl State {
     }
 }
 
+/// The virtual key of a scripted key name: a letter, a digit, or `Enter`,
+/// `Esc`, `Tab`, `Back`, `Up`, `Down`, `Left`, `Right`.
+#[cfg(any(not(windows), feature = "diagnostics", test))]
+fn key_named(key: &str) -> Option<u8> {
+    Some(match key.trim() {
+        "Enter" => 0x0D,
+        "Esc" => 0x1B,
+        "Tab" => 0x09,
+        "Back" => 0x08,
+        "Up" => 0x26,
+        "Down" => 0x28,
+        "Left" => 0x25,
+        "Right" => 0x27,
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
+        _ => return None,
+    })
+}
+
+/// How long a scripted key is held.
+#[cfg(any(not(windows), feature = "diagnostics", test))]
+const HELD: Duration = Duration::from_millis(200);
+
 /// Debugging aid: `BAREMETAL_KEYS=<seconds>:<key>,...` holds each key for
 /// 0.2 s that long after input starts, with or without focus. A key is a
 /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
 /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+/// `BAREMETAL_KEYS_FILE=<path>` adds live keys for a headless run: each line
+/// appended to that file while the game runs (one key name) is held 0.2 s from
+/// when the host reads it ([`LiveKeys`]).
 #[cfg(any(not(windows), feature = "diagnostics"))]
 fn scripted() -> Vec<u8> {
     static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8)>)> = LazyLock::new(|| {
         let list = std::env::var("BAREMETAL_KEYS").unwrap_or_default();
         let keys = list.split(',').filter_map(|entry| {
             let (at, key) = entry.split_once(':')?;
-            let vk = match key.trim() {
-                "Enter" => 0x0D,
-                "Esc" => 0x1B,
-                "Tab" => 0x09,
-                "Back" => 0x08,
-                "Up" => 0x26,
-                "Down" => 0x28,
-                "Left" => 0x25,
-                "Right" => 0x27,
-                k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-                    k.as_bytes()[0].to_ascii_uppercase()
-                }
-                _ => return None,
-            };
-            Some((
-                Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?,
-                vk,
-            ))
+            Some((Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?, key_named(key)?))
         });
         (Instant::now(), keys.collect())
     });
+    static LIVE: LazyLock<Option<std::sync::Mutex<LiveKeys>>> = LazyLock::new(|| {
+        std::env::var_os("BAREMETAL_KEYS_FILE").map(|p| std::sync::Mutex::new(LiveKeys::new(p.into())))
+    });
     let (start, keys) = &*SCRIPT;
     let now = start.elapsed();
-    keys.iter()
-        .filter(|&&(at, _)| (at..at + Duration::from_millis(200)).contains(&now))
-        .map(|&(_, vk)| vk)
-        .collect()
+    let mut held: Vec<u8> = keys.iter().filter(|&&(at, _)| (at..at + HELD).contains(&now)).map(|&(_, vk)| vk).collect();
+    if let Some(live) = &*LIVE {
+        held.extend(live.lock().unwrap_or_else(|e| e.into_inner()).held(Instant::now()));
+    }
+    held
+}
+
+/// `BAREMETAL_KEYS_FILE`: keys appended to a file while the game runs. The file
+/// is read from where the last read stopped, at most every 100 ms; each new
+/// complete line naming a key ([`key_named`]) is held for [`HELD`] from then.
+/// Lines already in the file when the run starts are skipped, so one file can
+/// serve several runs.
+#[cfg(any(not(windows), feature = "diagnostics", test))]
+struct LiveKeys {
+    path: std::path::PathBuf,
+    read: u64,
+    checked: Option<Instant>,
+    pressed: Vec<(Instant, u8)>,
+}
+
+#[cfg(any(not(windows), feature = "diagnostics", test))]
+impl LiveKeys {
+    fn new(path: std::path::PathBuf) -> Self {
+        let read = std::fs::metadata(&path).map_or(0, |m| m.len());
+        LiveKeys { path, read, checked: None, pressed: Vec::new() }
+    }
+
+    /// The keys held at `now`, after reading lines appended since the last read.
+    fn held(&mut self, now: Instant) -> Vec<u8> {
+        if self.checked.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(100)) {
+            self.checked = Some(now);
+            self.poll(now);
+        }
+        self.pressed.retain(|&(until, _)| until > now);
+        self.pressed.iter().map(|&(_, vk)| vk).collect()
+    }
+
+    fn poll(&mut self, now: Instant) {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = std::fs::File::open(&self.path) else { return };
+        let len = file.metadata().map_or(0, |m| m.len());
+        if len < self.read {
+            // Truncated or replaced: start over from its start.
+            self.read = 0;
+        }
+        if len == self.read || file.seek(SeekFrom::Start(self.read)).is_err() {
+            return;
+        }
+        let mut text = String::new();
+        if file.take(len - self.read).read_to_string(&mut text).is_err() {
+            return;
+        }
+        // Only complete lines; a line still being written is read next time.
+        let Some(end) = text.rfind('\n') else { return };
+        self.read += end as u64 + 1;
+        for line in text[..end].lines() {
+            match key_named(line) {
+                Some(vk) => {
+                    tracing::info!(key = line.trim(), "live key (BAREMETAL_KEYS_FILE)");
+                    self.pressed.push((now + HELD, vk));
+                }
+                None if !line.trim().is_empty() => tracing::warn!(line, "BAREMETAL_KEYS_FILE: not a key name"),
+                None => {}
+            }
+        }
+    }
 }
 
 /// Snapshot of a connected macOS `GCExtendedGamepad` (Xbox, DualSense, or MFi),
@@ -692,14 +777,16 @@ pub fn release_live_pad() {
 
 /// Stand-in pad state: on macOS, merges any live physical `GCController` pad
 /// with the keyboard and `BAREMETAL_KEYS`; on Windows, keyboard fallback only.
-fn stand_in_pad(keys: &[KeyState]) -> PadState {
+/// The controller's sticks go through the dead zone first (`BAREMETAL_STICK_DEADZONE`).
+fn stand_in_pad(keys: &[KeyState], slow: &slow::Slow) -> PadState {
     let kb = fallback(keys);
     #[cfg(not(windows))]
     {
-        merge_pad(*lock(&LIVE_PAD), kb)
+        merge_pad(slow.dead_zone_pad(*lock(&LIVE_PAD)), kb)
     }
     #[cfg(windows)]
     {
+        let _ = slow;
         kb
     }
 }
@@ -919,7 +1006,7 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -944,7 +1031,14 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
-    hand(out, found)
+    let handed = found.and_then(|r| hub.index(r.device));
+    let hr = hand(out, found);
+    if hr == S_OK
+        && let Some(index) = handed
+    {
+        state.slow.handed(index, now());
+    }
+    hr
 }
 
 /// The reading after (`forward`) or before `reference`: on `device`, or with
@@ -1032,9 +1126,13 @@ extern "system" fn temporal_reading(
     let Some(index) = hub.index(device) else {
         return fail(out, E_INVALIDARG);
     };
-    let state = hub.state();
+    let mut state = hub.state();
     let history = &state.slots[index].history;
-    hand(out, history.iter().rev().find(|r| r.timestamp <= time))
+    let hr = hand(out, history.iter().rev().find(|r| r.timestamp <= time));
+    if hr == S_OK {
+        state.slow.handed(index, now());
+    }
+    hr
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -1583,6 +1681,32 @@ mod tests {
     use crate::HleResolver;
     use crate::HostPolicy;
     use baremetal_loader::Provenance;
+
+    /// `BAREMETAL_KEYS_FILE`: lines in the file before the run are skipped; each
+    /// complete line appended later is held 0.2 s from the read that sees it; a
+    /// half-written line waits; reads are at most every 100 ms.
+    #[test]
+    fn live_keys_hold_lines_appended_while_running() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys");
+        std::fs::write(&path, "Enter\n").unwrap();
+        let mut live = LiveKeys::new(path.clone());
+        let t0 = Instant::now();
+        assert!(live.held(t0).is_empty(), "a line from before the run");
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"Down\nnonsense\nEnt").unwrap();
+        assert!(live.held(t0 + Duration::from_millis(50)).is_empty(), "read again only after 100 ms");
+        let t1 = t0 + Duration::from_millis(100);
+        assert_eq!(live.held(t1), [0x28]);
+        f.write_all(b"er\n").unwrap();
+        let t2 = t1 + Duration::from_millis(150);
+        assert_eq!(live.held(t2), [0x28, 0x0D]);
+        assert_eq!(live.held(t2 + Duration::from_millis(60)), [0x0D], "Down let go after 0.2 s");
+        assert!(live.held(t2 + Duration::from_millis(400)).is_empty());
+        assert_eq!(key_named(" q "), Some(b'Q'));
+        assert_eq!(key_named("Escape"), None);
+    }
     use baremetal_pe::ImportSymbol;
 
     #[derive(Default)]
@@ -1733,6 +1857,58 @@ mod tests {
             Some(Provenance::Hle)
         );
         assert_eq!(r.classify("GameInput.dll", &ImportSymbol::Ordinal(2)), None);
+    }
+
+    /// `BAREMETAL_INPUT_LATCH`, end to end: a tap between two readings is seen
+    /// once, and a held button in every reading while it is held (after
+    /// halfwave50/VIctory-macOS-halfwave50 52e0325).
+    #[test]
+    fn latch_shows_a_tap_between_readings_once_and_held_buttons_while_held() {
+        let (hub, host) = fake();
+        let set = |buttons| {
+            host.lock().unwrap().pads[1] = Some(PadState {
+                buttons,
+                left_x: 0.1,
+                ..Default::default()
+            })
+        };
+        let read = || {
+            let r = current(hub, GAMEPAD_KIND, 1).unwrap();
+            let buttons = pad(r).buttons;
+            release(r);
+            buttons
+        };
+        let tap = || {
+            set(A);
+            hub.poll();
+            set(0);
+            hub.poll();
+        };
+        set(0);
+        hub.poll();
+        // Off (the default): the title never sees a tap between two readings.
+        tap();
+        assert_eq!(read(), 0);
+
+        hub.state().slow = slow::latch_for_tests(0);
+        hub.poll();
+        assert_eq!(read(), 0);
+        tap();
+        assert_eq!(read(), A, "the tap");
+        hub.poll();
+        assert_eq!(read(), 0, "once");
+        hub.poll();
+        assert_eq!(read(), 0);
+
+        // Held across readings: down in each, up in the first after release.
+        set(B);
+        for _ in 0..3 {
+            hub.poll();
+            assert_eq!(read(), B);
+        }
+        set(0);
+        hub.poll();
+        assert_eq!(read(), 0);
     }
 
     #[test]
@@ -1985,6 +2161,29 @@ mod tests {
         };
         assert_eq!(pad_from_snapshot(both).buttons, VIEW | A);
         assert_eq!(pad_from_snapshot(ControllerSnapshot::default()).buttons, 0);
+    }
+
+    #[cfg(not(windows))]
+    /// `BAREMETAL_STICK_DEADZONE` reaches the macOS controller, the one host pad this port has.
+    #[test]
+    fn live_controller_stick_inside_the_dead_zone_reads_centred() {
+        let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        release_live_keys();
+        release_live_pad();
+        let hub = Hub::new(host());
+        hub.state().slow = slow::dead_zone_for_tests(0.25);
+        set_live_pad(ControllerSnapshot {
+            left_x: 0.2,
+            right_y: -1.0,
+            ..Default::default()
+        });
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let p = pad(r);
+        release(r);
+        release_live_pad();
+        assert_eq!((p.left_x, p.left_y), (0.0, 0.0));
+        assert_eq!(p.right_y, -1.0);
     }
 
     #[cfg(not(windows))]

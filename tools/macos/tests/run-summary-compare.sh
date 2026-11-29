@@ -90,6 +90,9 @@ lines 14, log span 16.0s, last frame 256
   Timeout        t=+8.0s frame~192
   Timeout        t=+8.0s frame~192
 
+-- host CPU (cpu_watch)
+  no "host CPU is busy" line
+
 -- audio
   no audio lines
 
@@ -128,6 +131,9 @@ lines 15, log span 12.0s, last frame 384
 
 -- GPU errors
   none
+
+-- host CPU (cpu_watch)
+  no "host CPU is busy" line
 
 -- audio
   no audio lines
