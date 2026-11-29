@@ -514,7 +514,9 @@ impl Written {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn presented() -> u64 {
+/// Frames the title has presented so far (`PresentX` calls): the count everything that runs
+/// "once the title presents" keys on, such as the scripted keys' `wait_frames` (#282).
+pub fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 

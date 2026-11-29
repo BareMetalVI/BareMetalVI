@@ -294,8 +294,11 @@ enum ScriptStep {
     Hold { code: u16, ms: u64 },
     /// A key-down and key-up with nothing between them.
     Tap { code: u16 },
-    /// Nothing pressed.
+    /// Nothing pressed, for `ms` of wall-clock.
     Wait(u64),
+    /// Nothing pressed until the title has presented `N` frames (#282: the first frames take
+    /// as long as the shader warm-up takes, so wall-clock fires into them).
+    WaitFrames(u64),
 }
 
 /// The raw code a script names a key by (`w`, `f9`, `up`...), the same codes `key_event` reads.
@@ -352,8 +355,11 @@ fn script_code(name: &str) -> Option<u16> {
 }
 
 /// Parses a script: one step per line, `#` starts a comment. `w:5000` holds `w` for 5000 ms,
-/// `f9` taps it, `wait:1000` presses nothing. Every line a parser cannot read is an error
-/// naming its line, so a script that silently does half its steps cannot hide.
+/// `f9` taps it, `wait:1000` presses nothing for 1000 ms of wall-clock, and `wait_frames:60`
+/// presses nothing until the title has presented 60 frames — the step a script begins with, so
+/// its keys land once frames are flowing instead of inside the shader warm-up. Every line a
+/// parser cannot read is an error naming its line, so a script that silently does half its
+/// steps cannot hide.
 fn parse_script(text: &str) -> Result<Vec<ScriptStep>, String> {
     let mut steps = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -365,18 +371,39 @@ fn parse_script(text: &str) -> Result<Vec<ScriptStep>, String> {
             Some((name, ms)) => (name, Some(ms)),
             None => (line, None),
         };
-        let bad_number = || format!("line {}: \"{}\" is not a number of ms", n + 1, line);
-        if name == "wait" {
-            let ms = ms.ok_or_else(|| format!("line {}: wait needs a duration", n + 1))?;
-            steps.push(ScriptStep::Wait(ms.trim().parse().map_err(|_| bad_number())?));
-            continue;
-        }
-        let code = script_code(name)
-            .ok_or_else(|| format!("line {}: \"{}\" is not a key this script knows", n + 1, name))?;
-        steps.push(match ms {
-            Some(ms) => ScriptStep::Hold { code, ms: ms.trim().parse().map_err(|_| bad_number())? },
-            None => ScriptStep::Tap { code },
-        });
+        let bad_number =
+            |what: &str| format!("line {}: \"{}\" is not a number of {what}", n + 1, line);
+        let step = match name {
+            "wait" => ScriptStep::Wait(
+                ms.ok_or_else(|| format!("line {}: wait needs a duration", n + 1))?
+                    .trim()
+                    .parse()
+                    .map_err(|_| bad_number("ms"))?,
+            ),
+            "wait_frames" => ScriptStep::WaitFrames(
+                ms.ok_or_else(|| format!("line {}: wait_frames needs a frame count", n + 1))?
+                    .trim()
+                    .parse()
+                    .map_err(|_| bad_number("frames"))?,
+            ),
+            _ => {
+                let code = script_code(name).ok_or_else(|| {
+                    format!(
+                        "line {}: \"{}\" is not a key this script knows",
+                        n + 1,
+                        name
+                    )
+                })?;
+                match ms {
+                    Some(ms) => ScriptStep::Hold {
+                        code,
+                        ms: ms.trim().parse().map_err(|_| bad_number("ms"))?,
+                    },
+                    None => ScriptStep::Tap { code },
+                }
+            }
+        };
+        steps.push(step);
     }
     Ok(steps)
 }
@@ -407,7 +434,8 @@ unsafe fn synthetic_key(kind: usize, code: u16) -> *mut AnyObject {
 /// `BAREMETAL_SCRIPT_INPUT=<script file>`: replays the script's keys through [`key_event`] on a
 /// thread of their own, so a bug that needs the camera to move can be reproduced with nobody at
 /// the keyboard (#282). Off unless the variable names a readable file; a bad script logs and does
-/// nothing rather than running half its steps.
+/// nothing rather than running half its steps. A script that should begin once the title is
+/// presenting starts with `wait_frames:N`; `wait:ms` stays wall-clock for those who want it.
 fn script_input() {
     let Some(path) = std::env::var_os("BAREMETAL_SCRIPT_INPUT") else {
         return;
@@ -438,6 +466,19 @@ fn script_input() {
                     ScriptStep::Tap { code } => (code, 1),
                     ScriptStep::Wait(ms) => {
                         std::thread::sleep(std::time::Duration::from_millis(ms));
+                        continue;
+                    }
+                    ScriptStep::WaitFrames(frames) => {
+                        // The title's first frames take as long as its shader warm-up takes, so
+                        // wall-clock fires the script into them (two runs: 150 s, 0 frames).
+                        // Poll the presented count instead (#282): the first real step begins
+                        // when frames are flowing.
+                        if baremetal_gpu::queue::presented() < frames {
+                            tracing::info!(frames, "script input: waiting for presented frames");
+                        }
+                        while baremetal_gpu::queue::presented() < frames {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
                         continue;
                     }
                 };
@@ -1067,12 +1108,16 @@ mod tests {
     #[test]
     fn a_script_parses_into_holds_taps_and_waits() {
         let steps = parse_script(
-            "# walk forward, turn, tap the trace key\nwait: 1000  # let the world settle\nw:5000\nd\nf9\nf9\n",
+            "# wait for the title to present, walk forward, turn, tap the trace key\n\
+             wait_frames: 60  # frames, not wall-clock: the warm-up takes as long as it takes\n\
+             wait: 1000  # then let the world settle\n\
+             w:5000\nd\nf9\nf9\n",
         )
         .expect("every line is valid");
         assert_eq!(
             steps,
             vec![
+                ScriptStep::WaitFrames(60),
                 ScriptStep::Wait(1000),
                 ScriptStep::Hold { code: 13, ms: 5000 },
                 ScriptStep::Tap { code: 2 },
@@ -1086,6 +1131,11 @@ mod tests {
         assert!(parse_script("nope").unwrap_err().starts_with("line 1"));
         assert!(parse_script("w:soon").unwrap_err().starts_with("line 1"));
         assert!(parse_script("wait").unwrap_err().starts_with("line 1"));
+        // The frame wait needs its own number: `wait_frames:0` waits for none (the step a
+        // wall-clock script begins with is `wait`).
+        assert!(parse_script("wait_frames").unwrap_err().starts_with("line 1"));
+        assert!(parse_script("wait_frames:soon").unwrap_err().starts_with("line 1"));
+        assert_eq!(parse_script("wait_frames:0"), Ok(vec![ScriptStep::WaitFrames(0)]));
         // The keys the scripts name are the codes key_event reads.
         assert_eq!(script_code("w"), Some(13));
         assert_eq!(script_code("f9"), Some(101));
