@@ -281,6 +281,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) back: super::textures::Back<B>,
     /// Keys of textures realized but not yet uploaded once.
     pub(super) unloaded: std::collections::HashSet<usize>,
+    /// Title copies the GPU was asked to run into title memory (`Cmd::Copy`) that no sync has
+    /// seen yet, their ranges and work marks ([`Self::fill_forward`], `BAREMETAL_FILL_FORWARD`).
+    pub(super) title_copies: Vec<super::textures::TitleCopy>,
     /// Keys of textures marked GPU-owned by an enhanced barrier (`UNDEFINED` or `DISCARD`).
     pub(super) barrier_owned: std::collections::HashSet<usize>,
     /// Barrier-owned textures already cleared on pre-write `Map` that may still be `Unmap`-ped.
@@ -425,6 +428,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             budget: Default::default(),
             back,
             unloaded: std::collections::HashSet::new(),
+            title_copies: Vec::new(),
             barrier_owned: std::collections::HashSet::new(),
             barrier_mapped: std::collections::HashSet::new(),
             sync_serial: 0,

@@ -68,13 +68,19 @@ pub(super) mod switch {
     /// `BAREMETAL_PROBE_PER_FRAME=1`: the hot and blank texture probes share one budget per
     /// presented frame instead of per submission (`Title::round_probe_budget`).
     pub const PROBE_PER_FRAME: u32 = 32;
-    const NAMES: [(&str, u32); 6] = [
+    /// `BAREMETAL_FILL_FORWARD=1`: the fill of a texture whose title memory the GPU was asked
+    /// to copy into (`Cmd::Copy`) reads the copy's bytes as soon as the copy has landed, not a
+    /// probe round later ([`Title::fill_forward`], [`TitleCopy`]). Off: the write is noticed by
+    /// a probe round once it has landed, as before.
+    pub const FILL_FORWARD: u32 = 64;
+    const NAMES: [(&str, u32); 7] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
         ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
         ("BAREMETAL_PROBE_PER_FRAME", PROBE_PER_FRAME),
+        ("BAREMETAL_FILL_FORWARD", FILL_FORWARD),
     ];
 
     #[cfg(test)]
@@ -136,6 +142,73 @@ pub(super) mod switch {
     #[cfg(all(test, target_os = "macos"))]
     pub fn force_off(bits: u32) -> Guard {
         guard(&FORCED_OFF, bits)
+    }
+}
+
+/// A title copy the GPU was asked to run into title memory (`Cmd::Copy`, a blit between pool
+/// buffers that wrap the same pages the title maps), for fill-forward (`BAREMETAL_FILL_FORWARD`
+/// = 1): the range it writes, and the backend work mark of the submission that asked for it
+/// (`None` where the backend cannot place work: nothing is in flight then). The copy's bytes
+/// land in the pool pages when the GPU runs it, which nothing on the host observes: a probe
+/// round sees them one round later, about 100 ms ([`Watch`]).
+#[derive(Clone, Copy)]
+pub(crate) struct TitleCopy {
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+    /// The backend's `work_mark` after the submission that recorded this copy: once
+    /// `work_done(mark)`, the copy has landed and a fill over the range reads its bytes.
+    pub(crate) mark: Option<u64>,
+}
+
+/// How many title copies fill-forward keeps: the newest. A copy past them falls back to the
+/// probes, as before the switch.
+pub(crate) const TITLE_COPIES_KEPT: usize = 512;
+
+/// How the title copies recorded cover the title memory a fill must read
+/// (`BAREMETAL_FILL_FORWARD=1`): [`Cover::Covered`] names the covering copy's work mark (the
+/// newest when several cover the range), so the fill may read the range at once once that mark
+/// is done — the bytes the copy wrote are in the pool pages, what a probe round would find a
+/// round later. [`Cover::Partial`] (copies overlap the range without any one covering it) and
+/// [`Cover::NotCovered`] keep today's behaviour: the probes see the write once it lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cover {
+    /// One copy writes the whole range; the fill waits on its mark before reading the bytes.
+    Covered(Option<u64>),
+    /// Copies overlap the range without any one covering it: the fill falls back to the probes.
+    Partial,
+    /// No copy overlaps the range.
+    NotCovered,
+}
+
+/// The newer of two covering copies' marks: the fill waits for the last copy to land. A copy
+/// the backend cannot place (`None`) was never in flight: it is done before any with a mark.
+fn newest_mark(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (mark, None) | (None, mark) => mark,
+    }
+}
+
+/// How the recorded title copies cover `[at, at + len)` ([`Cover`], [`Title::fill_forward`]).
+pub(super) fn cover(at: u64, len: u64, copies: &[TitleCopy]) -> Cover {
+    let end = at.saturating_add(len);
+    let mut whole: Option<Option<u64>> = None;
+    let mut partial = false;
+    for c in copies {
+        let c_end = c.at.saturating_add(c.len);
+        if c.at <= at && end <= c_end {
+            whole = Some(match whole {
+                Some(mark) => newest_mark(mark, c.mark),
+                None => c.mark,
+            });
+        } else if c.at < end && at < c_end {
+            partial = true;
+        }
+    }
+    match whole {
+        Some(mark) => Cover::Covered(mark),
+        None if partial => Cover::Partial,
+        None => Cover::NotCovered,
     }
 }
 
@@ -2980,7 +3053,45 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.trim_heap_reads();
         sync_phase(timed, 2, t);
         self.stale_audit();
-        watch(|w| std::mem::take(&mut w.dirty))
+        let mut dirty = watch(|w| std::mem::take(&mut w.dirty));
+        self.fill_forward(&mut dirty);
+        dirty
+    }
+
+    /// `BAREMETAL_FILL_FORWARD=1`: the hot and blank textures whose title memory the GPU was
+    /// asked to copy into ([`TitleCopy`]) are filled at the next sync once the copy has landed,
+    /// reading the copy's bytes, instead of waiting for a probe round to see them (a round is
+    /// about 100 ms; a copy-written texture was noticed up to a frame late). The fill is the
+    /// ordinary read of the next sync ([`prepare`]): the copy's bytes are in the pool pages, so
+    /// it reads exactly what a probe round would find a round later. A copy that has not landed
+    /// yet, or a range no one copy covers whole ([`Cover::Partial`]), keeps today's behaviour.
+    pub(super) fn fill_forward(&mut self, dirty: &mut std::collections::HashSet<usize>) {
+        if !switch::on(switch::FILL_FORWARD) {
+            return;
+        }
+        self.title_copies.append(&mut self.host.take_title_copies());
+        if self.title_copies.is_empty() {
+            return;
+        }
+        let landed = |mark: Option<u64>| mark.is_none_or(|m| self.host.backend.work_done(m));
+        for keys in [&self.hot_keys, &self.blank_keys] {
+            for key in keys.iter() {
+                let Some(t) = self.textures.get(key) else { continue };
+                if t.kept_from_memory() {
+                    continue;
+                }
+                let covered = cover(t.info.memory as u64, t.info.size as u64, &self.title_copies);
+                if let Cover::Covered(mark) = covered
+                    && landed(mark)
+                {
+                    dirty.insert(*key);
+                }
+            }
+        }
+        // A landed copy's bytes are in the pool pages from here on, and a texture made over its
+        // range later is filled from title memory as every new texture is: seen by one sync.
+        // The rest wait for the GPU as today, and go only when they land.
+        self.title_copies.retain(|c| !landed(c.mark));
     }
 
     /// What a submission syncs without probing (`BAREMETAL_PROBES_ASYNC` while the probe worker
@@ -4294,6 +4405,57 @@ mod tests {
         rest.sort_unstable();
         assert!(first.iter().copied().eq(0..20_000));
         assert!(rest.iter().copied().eq(20_000..30_000));
+    }
+
+    #[test]
+    fn fill_forward_cover_reports_whole_partial_and_not_covered() {
+        let copy = |at: u64, len: u64, mark: Option<u64>| TitleCopy { at, len, mark };
+        let copies = [copy(0x1000, 0x100, Some(7)), copy(0x2000, 0x40, None)];
+        // Whole: the fill's range is inside one copy, whose mark waits before its bytes are read.
+        assert_eq!(cover(0x1080, 0x20, &copies), Cover::Covered(Some(7)));
+        assert_eq!(cover(0x1000, 0x100, &copies), Cover::Covered(Some(7)));
+        // The newest of several whole covers: the fill waits for the last copy to land.
+        let two = [copies[0], copy(0x1080, 0x100, Some(9))];
+        assert_eq!(cover(0x10a0, 0x10, &two), Cover::Covered(Some(9)));
+        // A copy the backend cannot place was never in flight: it is done before any with a mark.
+        let unplaced = [copy(0x1000, 0x100, None), copy(0x1000, 0x100, Some(9))];
+        assert_eq!(cover(0x1000, 0x100, &unplaced), Cover::Covered(Some(9)));
+        // Partial: a copy overlaps the range without covering it.
+        assert_eq!(cover(0x10f0, 0x20, &copies), Cover::Partial);
+        assert_eq!(cover(0x0ff0, 0x20, &copies), Cover::Partial);
+        // Not covered: adjacent ranges do not overlap.
+        assert_eq!(cover(0x0f00, 0x100, &copies), Cover::NotCovered);
+        assert_eq!(cover(0x1100, 0x10, &copies), Cover::NotCovered);
+        assert_eq!(cover(0x2000, 0x40, &copies), Cover::Covered(None));
+    }
+
+    #[test]
+    fn a_landed_title_copy_fills_a_blank_texture_at_once() {
+        let _forced = switch::force(switch::FILL_FORWARD);
+        let mut f = super::super::host::mirror_tests::CoveredCopies::new();
+        let key = f.place(0, 32);
+        assert!(f.title.realize(key), "the fixture's placed texture is made");
+        let t = f.title.textures.get_mut(&key).expect("tracked");
+        t.blank = true;
+        f.title.blank_keys.push(key);
+        let (at, size) = (t.info.memory as u64, t.info.size as u64);
+        // A copy the backend cannot place work for (the recording backend): landed at once, so
+        // the fill reads its bytes in this sync, without a probe round to see them.
+        f.title.host.note_title_copy(at, size, None);
+        let mut dirty = std::collections::HashSet::new();
+        f.title.fill_forward(&mut dirty);
+        assert!(dirty.contains(&key), "a landed copy fills it at once");
+        // Seen by one sync, a landed copy goes; one over another range leaves the texture to
+        // the probes, as today.
+        f.title.host.note_title_copy(at + 0x10_0000, 0x100, None);
+        let mut dirty = std::collections::HashSet::new();
+        f.title.fill_forward(&mut dirty);
+        assert!(!dirty.contains(&key), "another range changes nothing");
+        // A partial copy does not fill the texture either ([`Cover::Partial`]).
+        f.title.host.note_title_copy(at + size - 1, 0x100, None);
+        let mut dirty = std::collections::HashSet::new();
+        f.title.fill_forward(&mut dirty);
+        assert!(!dirty.contains(&key), "a partial copy falls back");
     }
 
     fn watched(entries: impl Into<HashMap<usize, (usize, usize, bool, u64)>>) -> Watched {

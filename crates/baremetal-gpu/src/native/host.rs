@@ -210,6 +210,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// The same keys always, for the title side to stop filling them from title memory
     /// ([`Self::take_gpu_written`]).
     gpu_written: RefCell<std::collections::HashSet<usize>>,
+    /// Title copies the GPU was asked to run into title memory (`Cmd::Copy`), for fill-forward
+    /// (`BAREMETAL_FILL_FORWARD=1`, `super::textures::switch::FILL_FORWARD`): taken by the title
+    /// side at each sync ([`Self::take_title_copies`]). Empty unless the switch is on.
+    title_copies: RefCell<Vec<super::textures::TitleCopy>>,
     /// Textures given up under the texture budget (`Title::keep_to_budget`) and not made again.
     evicted: RefCell<std::collections::HashSet<usize>>,
     /// Covered placed copies stay null until the title places them again. Unlike budget
@@ -605,6 +609,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             typed_views: std::cell::Cell::new(0),
             written: Default::default(),
             gpu_written: Default::default(),
+            title_copies: Default::default(),
             evicted: Default::default(),
             covered: Default::default(),
             wanted: Default::default(),
@@ -2675,6 +2680,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(target_os = "macos")]
     pub(super) fn take_gpu_written(&self) -> Vec<usize> {
         self.gpu_written.borrow_mut().drain().collect()
+    }
+
+    /// Records that a submission asked the GPU to copy `len` bytes of title memory to `at`
+    /// (`Cmd::Copy`), its work behind mark `mark` (fill-forward, `BAREMETAL_FILL_FORWARD=1`;
+    /// taken by [`Self::take_title_copies`]). The newest [`super::textures::TITLE_COPIES_KEPT`]
+    /// are kept.
+    pub(super) fn note_title_copy(&self, at: u64, len: u64, mark: Option<u64>) {
+        let kept = super::textures::TITLE_COPIES_KEPT;
+        let mut copies = self.title_copies.borrow_mut();
+        copies.push(super::textures::TitleCopy { at, len, mark });
+        let past = copies.len().saturating_sub(kept);
+        copies.drain(..past);
+    }
+
+    /// The title copies recorded since the last take (fill-forward, `BAREMETAL_FILL_FORWARD=1`):
+    /// the ranges the GPU was asked to write into title memory, and the work marks their
+    /// landing hides behind.
+    pub(super) fn take_title_copies(&self) -> Vec<super::textures::TitleCopy> {
+        std::mem::take(&mut *self.title_copies.borrow_mut())
     }
 
     /// Notes the textures the tables `root` binds hold unordered access views of: what a prepared
@@ -4960,6 +4984,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     tracing::warn!("native host pays a lost submission's value writes on the CPU (first time; each after at debug level)");
                 });
                 tracing::debug!("native host paid {paid} value writes of a submission that never committed on the CPU: {f}");
+            }
+        }
+        // Fill-forward (`BAREMETAL_FILL_FORWARD=1`): the copies this submission asked the GPU to
+        // run into title memory, with the mark their landing hides behind. Once that mark is
+        // done, the fill of a texture over one of these ranges reads the copy's bytes at the
+        // next sync (`super::textures::cover`, `Title::fill_forward`), not a probe round later.
+        // A refused submission records none: its copies may never run, and the probes see
+        // whatever lands as before.
+        if submitted.is_ok() && super::textures::switch::on(super::textures::switch::FILL_FORWARD) {
+            let mark = self.backend.work_mark();
+            for c in &cmds {
+                if let Cmd::Copy { dst, len, .. } = c {
+                    self.note_title_copy(*dst, *len as u64, mark);
+                }
             }
         }
         submitted.map_err(|e| e.to_string())
