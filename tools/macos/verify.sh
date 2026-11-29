@@ -56,14 +56,16 @@ if [ "$(uname)" = "Darwin" ] && [ ! -f "$MSC" ]; then
     exit 1
 fi
 
+# One test thread for suite-hle and suite-gpu: their tests share process-wide
+# memory state, and running them in parallel segfaults (#148).
 run_gate "suite-hle" sh -c \
-    "$RUNNER cargo test $HLE_TARGET -p baremetal-hle -p baremetal-loader -p baremetal"
+    "$RUNNER cargo test $HLE_TARGET -p baremetal-hle -p baremetal-loader -p baremetal --locked -- --test-threads=1"
 
 run_gate "suite-shader" sh -c \
-    "$RUNNER cargo test -p baremetal-shader -p baremetal-hle"
+    "$RUNNER cargo test -p baremetal-shader -p baremetal-hle --locked"
 
 run_gate "suite-gpu" sh -c \
-    "$RUNNER cargo test -p baremetal-gpu"
+    "$RUNNER cargo test -p baremetal-gpu --locked -- --test-threads=1"
 
 if [ "$GATE" = "full" ]; then
     run_gate "policy" sh -c \

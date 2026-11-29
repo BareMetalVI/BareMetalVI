@@ -104,6 +104,9 @@ pub(crate) struct Lowered {
     /// Heap handles written.
     #[cfg(test)]
     pub heap_handles: u32,
+    /// Heap handles constructed before dead-instruction pruning.
+    #[cfg(test)]
+    pub built_handles: usize,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
@@ -2412,6 +2415,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             heap_handles: self.s.m.written_calls("dx.op.createHandleFromHeap") as u32,
+            #[cfg(test)]
+            built_handles: self.handles.len() + self.entry_handles.len(),
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
@@ -8525,34 +8530,67 @@ impl<'a> Lower<'a> {
                     || a.dynamic.and_then(lane_index).is_some()
                         && a.dynamic.and_then(lane_index) == b.dynamic.and_then(lane_index))
         };
+        let in_range = |site: Site| {
+            let mut u = use_of(site)?;
+            u.retain(|&(_, first)| u32::from(first) < count);
+            (!u.is_empty()).then_some(u)
+        };
         let address = self.scalar.get(&site);
-        let use_at = use_of(site).or_else(|| {
+        let use_at = in_range(site).or_else(|| {
             self.x
                 .res
                 .scalar
                 .iter()
                 .filter(|&(s, a)| *s != site && address.is_some_and(|b| same(a, b)))
-                .find_map(|&(s, _)| use_of(s))
+                .find_map(|&(s, _)| in_range(s))
         });
         let Some(uses) = use_at else {
             return self.view_addresses(inst, site, code, count);
         };
         // Each descriptor's fields, by the load's dword; a dword no descriptor's fields cover
-        // has no host value.
+        // has no host value. A descriptor that cannot be built (for example a constant buffer)
+        // records its refusal only on its own dwords so sibling descriptors in the same load keep
+        // their size fields (#164).
         let mut words: Vec<(u32, V)> = Vec::new();
         let mut buffers = Vec::new();
+        let mut failed: Vec<(u32, Why)> = Vec::new();
         for (at, first) in uses {
-            let (fields, image) = self.descriptor_words(inst, site, code, count, at, first)?;
-            if !image {
-                buffers.push(u32::from(first));
+            let start = u32::from(first);
+            match self.descriptor_words(inst, site, code, count, at, first) {
+                Ok((fields, image)) => {
+                    if !image {
+                        buffers.push(start);
+                    }
+                    words.extend(fields.into_iter().map(|(rel, x)| (rel + start, x)));
+                }
+                Err(why) => {
+                    let span = if matches!(
+                        self.x.p.blocks[at.0].insts[at.1].fields,
+                        Fields::Image { .. }
+                    ) {
+                        8
+                    } else {
+                        4
+                    };
+                    for k in start..(start + span).min(count) {
+                        failed.push((k, why));
+                    }
+                }
             }
-            words.extend(fields.into_iter().map(|(rel, x)| (rel + u32::from(first), x)));
         }
         for k in 0..count {
             match words.iter().find(|w| w.0 == k) {
                 Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
                 None => {
-                    let why = if buffers.iter().any(|&f| k.wrapping_sub(f) == 3) { BUFFER_FORMAT } else { OUTSIDE };
+                    let why = failed
+                        .iter()
+                        .find(|f| f.0 == k)
+                        .map(|f| f.1)
+                        .unwrap_or(if buffers.iter().any(|&f| k.wrapping_sub(f) == 3) {
+                            BUFFER_FORMAT
+                        } else {
+                            OUTSIDE
+                        });
                     if let Some(v) = inst.write(Reg::S(code + k as u8)) {
                         self.vals.insert(v, Val::Missing(why));
                     }
@@ -8714,7 +8752,9 @@ impl<'a> Lower<'a> {
                 // (bits 20-28) being nonzero for every image format, and 0 for a null descriptor
                 // (all zeros), whose size the host reads as 0. When the code reads nothing else of
                 // the dword, set a format bit for a view and give 0 for a null one.
-                let d1_value = inst.write(Reg::S(code + first + 1));
+                let d1_value = (u32::from(first) + 1 < count)
+                    .then(|| inst.write(Reg::S(code + first + 1)))
+                    .flatten();
                 if d1_value.is_some_and(|v| self.width_bits_or_null_test(v)) {
                     let format = k(self, 1 << 20);
                     let view = self.s.m.bin(c, Bin::Or, d1, format);
@@ -8777,8 +8817,10 @@ impl<'a> Lower<'a> {
                             })
                     })
                 };
-                let d3 = inst.write(Reg::S(code + first + 3));
-                if u32::from(first) + 3 < count && d3.is_some_and(|x| as_data(self, x)) {
+                let d3 = (u32::from(first) + 3 < count)
+                    .then(|| inst.write(Reg::S(code + first + 3)))
+                    .flatten();
+                if d3.is_some_and(|x| as_data(self, x)) {
                     v.push((3, self.s.m.i32(DST_SEL | 22 << 12 | 1 << 24 | raw)));
                 }
                 v.extend(words);
@@ -20445,6 +20487,117 @@ mod tests {
         };
         let layout = vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)];
         lower_with(&words, layout, vec![image(0, 0), image(8, 1)]).unwrap();
+    }
+
+    /// One `s_load_dwordx8` holding a buffer SRV whose record count is read as data alongside a
+    /// constant buffer used only by `s_buffer_load_dword` lowers in either slot order, while a
+    /// read of the CBV's own dwords as data still reports the CBV refusal and a read of the SRV's
+    /// unbuilt format dword still reports the buffer-format refusal (#164).
+    #[test]
+    fn srv_size_field_beside_cbv_in_one_load_lowers() {
+        let program = |srv_at_zero: bool, read_sgpr: u32| -> Vec<u32> {
+            let (buf_rsrc, cbv_load) = if srv_at_zero {
+                (0x8002_0100u32, [0xF420_0406u32, 0xFA00_0000])
+            } else {
+                (0x8003_0100u32, [0xF420_0404u32, 0xFA00_0000])
+            };
+            vec![
+                0xBE84_0300, // s_mov_b32 s4, s0
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF40C_0202,
+                0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], null
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x7E00_0280, // v_mov_b32 v0, 0
+                0xE030_2000,
+                buf_rsrc, // buffer_load_dword v1, v0, s[srv], 0 idxen
+                cbv_load[0],
+                cbv_load[1], // s_buffer_load_dword s16, s[cbv], 0
+                0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+                0x8011_1000 | read_sgpr, // s_add_u32 s17, s<read_sgpr>, s16
+                0x7E04_0211, // v_mov_b32 v2, s17
+                0xD834_0000,
+                0x0000_0200, // ds_write_b32 v0, v2
+                0xD834_0000,
+                0x0000_0100, // ds_write_b32 v0, v1
+                S_ENDPGM,
+            ]
+        };
+        let entry = |kind, at, stride, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride,
+            dwords: 4,
+            user_data: 0,
+            slot,
+        };
+        let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)];
+
+        // [SRV@0 (s8..s11), CBV@4 (s12..s15)]: reading SRV record count s10 lowers.
+        let used_srv_first = vec![
+            entry(ResourceType::Srv, 0, 4, 0),
+            entry(ResourceType::Cbv, 4, 0, 1),
+        ];
+        lower_with(&program(true, 10), layout(), used_srv_first.clone()).unwrap();
+
+        // [CBV@0 (s8..s11), SRV@4 (s12..s15)]: reading SRV record count s14 lowers.
+        let used_cbv_first = vec![
+            entry(ResourceType::Cbv, 0, 0, 0),
+            entry(ResourceType::Srv, 4, 4, 1),
+        ];
+        lower_with(&program(false, 14), layout(), used_cbv_first.clone()).unwrap();
+
+        // Reading a CBV dword (s14 when CBV@4, s10 when CBV@0) still reports the CBV refusal.
+        for (srv_at_zero, bad_sgpr, used) in [
+            (true, 14, used_srv_first),
+            (false, 10, used_cbv_first),
+        ] {
+            let why = refusal(lower_with(&program(srv_at_zero, bad_sgpr), layout(), used));
+            assert!(
+                why.as_deref()
+                    .is_some_and(|w| w.contains("a constant buffer's descriptor read as data")),
+                "{why:?}"
+            );
+        }
+    }
+
+    /// A narrower data-only `s_load_dwordx4` that borrows `uses` from a wider `s_load_dwordx8` at
+    /// the same dynamic base skips descriptors at `first >= count` instead of emitting an unused
+    /// heap handle and `getDimensions` for descriptors the narrower load never read (#164).
+    #[test]
+    fn narrower_data_load_borrowing_wider_uses_skips_descriptors_past_its_count() {
+        // `s_load_dwordx8 s[12:19], s[4:5], s1` loads `[SRV@0, UAV@4]` at dynamic offset `s1` (2
+        // heap handles); `s_load_dwordx4 s[8:11], s[4:5], s1` reloads only `SRV@0` to read its
+        // record count `s10` (1 heap handle, not 2: `first = 4 >= count = 4` must be skipped).
+        let words = [
+            0x8004_0100, // s_add_u32 s4, s0, s1
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0302,
+            0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], null
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E04_020A, // v_mov_b32 v2, s10
+            0xE030_2000,
+            0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 idxen
+            0xE070_2000,
+            0x8004_0100, // buffer_store_dword v1, v0, s[16:19], 0 idxen
+            0xD834_0000,
+            0x0000_0200, // ds_write_b32 v0, v2
+            S_ENDPGM,
+        ];
+        let layout = vec![
+            root(RootType::ResourceHeap, 0, 0),
+            root(RootType::Constants, 1, 1),
+        ];
+        let out = lower_with(&words, layout, vec![])
+            .unwrap_or_else(|e| panic!("unexpected refusal: {e}"));
+        assert_eq!(
+            out.built_handles, 3,
+            "narrower 4-dword load must not construct a fourth heap handle for UAV@4 past its count"
+        );
     }
 
     #[test]

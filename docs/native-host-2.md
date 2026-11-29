@@ -20,6 +20,18 @@ Guesses: the console's system reports itself as Windows 10.0, and the build is t
 - `minidump::tests` (header, system information, exception stream and context, unreadable pointers, the caller's streams)
 - `kernel::tests::native_module_paths_main_exports_dbghelp_and_callers`, step 3, which writes a dump through the bridge into a real file
 
+## The recompiled (arm64) path: CPU features and diagnostics (#166)
+
+**CPU features.** `IsProcessorFeaturePresent` (`host_posix/system.rs`) reports SSE through SSE4.2, RDTSC, NX, CX16, XSAVE and RDRAND on every host, and AVX and AVX2 only on the arm64 path, whose recompiled code lifts them; the Rosetta path keeps the answer it had before that port. The runtime's CPUID (`rt_host.c`, `rt_cpuid`) answers as a retail Zen 2 with the console's core count ([recompiler.md](recompiler.md), "Runtime"). Guesses, marked in the code: the console's own `IsProcessorFeaturePresent` includes AVX and AVX2 (its Zen 2 has them), and the CPUID family, model and brand string match a retail part rather than values read from a console (the title's feature checks are the only consumer).
+
+**Diagnostics** (off unless set):
+
+- `BAREMETAL_TRACE_IMPORTS=1`: the switch the Rosetta path's bridge reads (native-host.md, "Bring-up diagnostics"); on the arm64 path the runtime prints one `imp` line per import call, with the thread, the first four integer arguments and the result.
+- `BAREMETAL_TRAP_TLS=1`: when lifted code traps (`rt_trap`), also logs the thread's TLS array (its first two slots and the first one's epoch).
+- `BAREMETAL_TRACE_RESUME=1`: logs each resume at an unwound context (`resume rip .. ret .. rsp ..`), the landing pads an exception reaches.
+
+The old `VICTORY_*` names still work for these, as for every switch: `main` copies a `VICTORY_X` variable to `BAREMETAL_X` unless that is set (`old_switch_names`), so `VICTORY_LIFT_DIR` reaches `native_arch.rs` too.
+
 ## Shader and pipeline cache on disk (native path)
 
 On by default; `BAREMETAL_NO_SHADER_CACHE=1` turns it off (an empty value or `0` leaves it on). Everything lives under the cache folder (`cache_subdir("native-shaders")`, for example `~/.cache/baremetal/native-shaders/`), never in the repo, and is never sent anywhere. Translations live per translator build under `<translator>/translated/`, while `metal/`, `first-binds.txt` and `containers/` sit beside the build folders and are shared across translator changes (#19). Three layers, each written to a temporary name and renamed:
@@ -651,6 +663,31 @@ resource limits, dispatch cost and rendered shadows remain unverified.
 Each of the three fallbacks has its own switch, read by the native host (`native::shaders::options`, part of the options and so of the shader cache key): `BAREMETAL_NO_IF_CONVERT=1` (acyclic if-conversion), `BAREMETAL_NO_SYNC_LOOPS=1` (synchronized loops) and `BAREMETAL_NO_COMM_WAVES=1` (the communicating schedule, round 3). The `sweep` example takes `--no-if-convert`, `--no-sync-loops` and `--no-comm-waves`.
 
 **Checked on the GPU and in game (28 November, M5 Pro 48 GB, `dev` d6584fa1, #1).** The 21 Metal value tests of these paths pass on the device, none skipped (`split_wave_tests::communicating_multi_wave` 9, `synchronized_multi_wave` 8, `predicated_multi_wave` 4). The light-list programs of the prologue's first shot translate through them: `0c028454b58543f0` (16x16, four console waves), `eae3498e6553afa8` and `b8f3f7979d6bbc50` (1024 threads, sixteen waves) through the communicating schedule (refused at 0x6e8, 0xf8c and 0xf9c with `--no-comm-waves`), and `191ecaed66eea3b1` (16x16) through if-conversion (refused at 0x3f8c with `--no-if-convert`); `BAREMETAL_PAIRED_WAVES=1` gives the same outputs. In a windowed 300 s run with the README's lit-world switches and `BAREMETAL_TRACE_PASSES` over two world frames of that shot, Metal accepted their pipelines and all four ran (no pass dropped in the window: 18,082 ran). `0c028454b58543f0`'s two targets hold data: the R32F 853x480 target is 91.9 % non-zero and the R16U 426x240 one 94.0 % (both 0 % on `lit-world/base-3`, where the four were refused). The light-list buffer's five writers ran and its 29 readers a frame too (18 of them were refused there). The tile masks at 27x15, 54x30 and 7x4 are non-zero, apart from three textures whose writers ran (not followed). The deferred light target (R16G16B16A16F 853x480, written by the draws that read the light lists) lights the room: outside the window its mean (as dumped) is 23.3 with 0.1 % black texels, against 10.9 and 24.8 % on `lit-world/base-3`, and the character is lit by the window instead of black (99.2 % black there). That comparison is between two branches, not these programs alone. With `BAREMETAL_NO_COMM_WAVES=1` on `dev` (two runs) the presented frame at 285 s of the same shot loses the window's light on the character's hair and shoulders; the brightness of the rest of the room varies between runs of the same switches as much as between the switches (interior mean 20.7 with the schedule, 22.3 and 22.4 without), so no difference there is claimed. Dispatch cost was not measured.
+
+## Caps on direct draws and dispatches (#20)
+
+A count past what any of the title's calls asks for is a garbage value: a record or argument the title left unfinished, or read at the wrong place. Metal runs whatever it is given, and a command buffer of billions of vertices or groups never ends. Every command behind it on the queue then times out. On a 16 GB Mac, the WindowServer waits on the GPU until its watchdog panics the kernel, and a process stopped in that state can keep about 14 to 20 GB wired.
+
+Indirect records were already capped on the GPU by the gate (baremetal-metal `GATE`, "The most groups a record may ask for" in native-host.md's ExecuteIndirect section):
+
+- a dispatch or mesh dispatch runs nothing past 2^22 groups in all;
+- a draw draws nothing past 2^20 instances or 2^26 vertices (or indices) in all.
+
+Direct calls had no cap. `NativeList` now applies the same limits when the call is recorded (`list::MAX_GROUPS`, `MAX_INSTANCES`, `MAX_VERTICES`) to:
+
+- `Dispatch`, `DispatchX` with thread counts (the groups it rounds up to), and `DispatchMesh`;
+- `DrawInstanced` and `DrawIndexedInstanced`.
+
+A call past a cap records nothing, but still needs its pipeline set, as an empty call does. The first call of each kind is logged as "a direct call asks for more work than any of the title's should", with the counts it asked for. The stats line ("native draws so far") counts them all as `capped_dispatch`, `capped_draw` and `capped_mesh`. The products are taken in 128 bits, so three garbage words cannot overflow back under the cap.
+
+Guess: no direct call of the title's comes near the caps. Its indirect records ask for 9,192 groups at most here, and a 3840 x 2160 compute pass of 8 x 8 groups is 129,600. If a run logs the line for a real call, raise the cap for that kind rather than removing it.
+
+Tests (CPU only, the `Recording` backend: no GPU runs): `native::list::cap_tests`.
+
+Not done here, still open in #20:
+
+- **A translated loop with no iteration counter.** Every loop header gets one today (`LOOP_LIMIT`, 2^14 passes, `BAREMETAL_SHADER_LOOP_LIMIT`), so there is nothing to refuse yet.
+- **The GPU tests in parallel.** `cargo test -p baremetal-gpu` with the default thread count hung a 16 GB M1 Pro's GPU in about a second (80 command queues), then the kernel panicked. Run them one at a time (`--test-threads=1`) on such a Mac until the tests share a device and queue or take a lock.
 
 ### The two wave votes used as branches on the default path (#2, 28 November)
 
@@ -1479,7 +1516,8 @@ Compute `7b38de48`, refused every frame in the dark room (273 dropped dispatches
 
 Measured on 40,644 shaders (`cache40k`, the run's switches: paired waves, console compute, BVH builder), against `dev` 527d5961:
 * 3 newly translated (compute: `317fb0e0`, `7b38de48`, `8561b131`), 0 regressions, 0 refused for another reason.
-* 2,031 outputs changed (511 compute, 1,520 graphics). Each changed shader has a load that holds several descriptors: a probe found one in all 150 changed shaders tried, and in none of 200 unchanged ones. Before, the later descriptors' dwords had no value. These shaders translated anyway, so their output never read those dwords. The change builds those descriptors' size fields too (size queries, read-none), and nothing reads them. The host-side layout is the same in 147 of the 150. The other 3 now bind the view-address table, because their dword-0 descriptor's address words are built wherever the program reads that SGPR at all. That check predates this change and is coarse. The native host serves that table.
+* 2,031 outputs changed (511 compute, 1,520 graphics). Each changed shader has a load that holds several descriptors: a probe found one in all 150 changed shaders tried, and in none of 200 unchanged ones. Before, the later descriptors' dwords had no value. These shaders translated anyway, so their output never read those dwords. The change builds those descriptors' size fields too (size queries, read-none), and nothing reads them. The host-side layout is the same in 147 of the 150. The other 3 now bind the view-address table, because their dword-0 descriptor's address words are built wherever the program reads that SGPR at all (`548dc5d4`: when a sibling at `first > 0` appeared earlier in `res.descriptors`, `load_use` previously visited only `first > 0` and skipped `first == 0`). That check predates this change and is coarse. The native host serves that table.
+* Follow-up (#164): `descriptor_data` now scopes any `descriptor_words` error to that descriptor's own dwords (`first..first + 8` for an image, `first..first + 4` otherwise) instead of failing the whole load, so an unsupported sibling (such as a CBV used only by `s_buffer_load_dword`) no longer refuses a sibling SRV/UAV's size fields while reads of the failed descriptor's own dwords still report its refusal; `use_at` also filters `u32::from(first) < count` so a narrower load borrowing uses from a wider load at the same base does not build handles or size queries for descriptors past its count. Swept on 40,645 containers (`BAREMETAL_PAIRED_WAVES=1 BAREMETAL_CONSOLE_COMPUTE=1 BAREMETAL_BVH_BUILDER=1`): 0 regressions, 0 changed outputs, 0 changed refusal reasons. Tests: `lower::tests::srv_size_field_beside_cbv_in_one_load_lowers`, `lower::tests::narrower_data_load_borrowing_wider_uses_skips_descriptors_past_its_count`.
 
 ## `ds_append` in lockstep's paired form (#1)
 
@@ -1519,5 +1557,7 @@ Still dropped, logged once per signature ("indirect execution dropped"), except 
 - Mesh dispatches whose pipeline is undecoded, fails translation/conversion, or exceeds the output-storage limit (native-host.md, "Mesh programs over Metal's output limit").
 - Mesh dispatches (type 10) under a pipeline that is not a mesh pipeline, and draws of a mesh pipeline ("a mesh dispatch of a vertex pipeline", "a draw of a mesh pipeline"). A guessed pipeline whose vertex program exports primitives is a mesh pipeline (native-host.md, "Guessed graphics pipelines"); its type-10 records run as `drawMeshThreadgroupsWithIndirectBuffer`, counted ones gated like the rest. Test: `baremetal-gpu` `a_counted_indirect_mesh_dispatch_runs_only_the_records_below_the_count`.
 - Indirect draws of guessed rectangle strips and indexed rectangle lists (topology 17) remain dropped. Described non-indexed rectangles now expand GPU records and shader outputs (native-host.md, "Described pipeline rectangle-list draws complete their outputs"). The older guessed path draws instances of four vertices and still needs its own count mapping. The title's indexed signature (stride 20) is one (run 1 dropped it on this path, the only one an indexed record without a count buffer drops on); so are direct indexed rectangle lists, which the host also drops. First windowed run with this change (2026-11-27, Series S): the draw, dispatch and type-105 signatures ran, and only the mesh signature and the indexed rectangle-list draw dropped.
+
+Direct draws and dispatches have the same caps, applied when they are recorded: see [Caps on direct draws and dispatches](#caps-on-direct-draws-and-dispatches-20).
 
 Type 105 is the console's `DISPATCH_L2` (the GDK reference also names it `DISPATCH_SINGLE`; #40, this was a guess until checked there). Its record is `DISPATCH`'s three group counts, and its argument description carries one more word, the dispatch flags (`D3D12XBOX_DISPATCH_FLAGS`, as `DispatchX` takes). The title passes 0; its stride, 12, fits the record. With the flag `USE_THREAD_DIMENSIONS` (0x20) the counts would be threads: the host does not decode such a signature (`signature::command`), so its executions are dropped and logged once per signature ("indirect execution dropped") instead of run as up to 64 times as many lanes. The other flags (wave32, cache and ordering hints) leave the record as it is.
