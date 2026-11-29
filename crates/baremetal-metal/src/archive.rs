@@ -12,15 +12,17 @@
 //! failed (`expecting 'fragment' stage`); of 600 small ones saved eight at a time, 280 were kept
 //! and no write failed. Written once each, all are kept.
 //!
-//! **An archive is also kept small.** Metal's compiler service crashes (and the write fails) when
-//! one write is too big: about 415 MB on an M5 with macOS 26.5.1, under Rosetta, whether it was 391
-//! pipelines or 1,102 (kept compute pipelines in three orders, each limit tried three times). The
-//! first write of every run with misses was over it, so the same pipelines were lost each time.
-//! Metal does not tell an archive's size before it is written, so a write is at most [`MAX_WRITE`]
-//! pipelines, and one that still crashes the service is split (`Archive::write_out`).
+//! **An archive is also kept small.** Metal's compiler service can crash on a big write, which
+//! then fails. On an M5 with macOS 26.5.1, under Rosetta, 1,123 kept compute pipelines failed above
+//! about 415 MB, whether that was 391 or 1,102 of them (three orders, each limit tried three
+//! times). **Size is not all of it:** later, one write of 1,942 (821 MB) worked. Those were already
+//! in macOS's cache and slow to add; the 1,123 had just been compiled and were quick to add.
+//! Whether that is why is not known. So a write is at most [`MAX_WRITE`] pipelines, and one that
+//! still crashes the service is split (`Archive::write_out`).
 //!
 //! Limits: a run killed outright (SIGKILL, a reset) loses what it added since its last write, up
-//! to about [`WRITE_EVERY`] and a round's adds and write, and what is still queued. A pipeline that
+//! to about [`WRITE_EVERY`] (32 times that late in a long run, [`DOUBLE_AFTER`]) and a round's adds
+//! and write, what is still queued and parts of a split not yet written. A pipeline that
 //! crashes the service in a write of its own is lost for later runs, which add it again; so are
 //! those of a write that fails otherwise (a full disk), or at an exit with no time left to split
 //! it. A file Metal refuses (another GPU or OS) is deleted.
@@ -41,13 +43,25 @@ const SAVE_EVERY: Duration = Duration::from_secs(5);
 /// is a file of its own, which every later run opens and searches, so writes are few.
 const WRITE_EVERY: Duration = Duration::from_secs(60);
 
-/// Most pipelines of one write (see the top of this file). Guess: far enough below the size Metal
-/// fails at. The 280 largest of 1,123 compute pipelines made 367 MB and were written; render and
+/// A run's timed writes (those [`WRITE_EVERY`] sets off, not full archives) after which the wait
+/// doubles, again and again up to [`MAX_DOUBLINGS`]: a long run that misses a little all the time
+/// wrote a file a minute, and every later run opens and searches them all. With this a run makes
+/// about 40 in its first four hours.
+const DOUBLE_AFTER: u32 = 8;
+const MAX_DOUBLINGS: u32 = 5;
+
+/// How long a split may go on in one round of the writer. An exit waits for the round, for 8 s in
+/// all; what is left goes on in the next round, or at the exit in its time. It is asked between
+/// parts and between the pipelines added again, so an add or a write under way can pass it.
+const SPLIT_FOR: Duration = Duration::from_secs(1);
+
+/// Most pipelines of one write (see the top of this file). Guess: far enough below the sizes Metal
+/// was seen to fail at. The 280 largest of 1,123 compute pipelines made 367 MB and were written; render and
 /// mesh pipelines were not measured, so a write that fails is split too.
 const MAX_WRITE: usize = 128;
 
-/// Most small archive files (under [`BIG_ARCHIVE_BYTES`]) [`Archive::open_in`] loads, newest
-/// written first; the rest are deleted. Each run with a miss writes a file, so many short runs left
+/// Most small archive files (those of runs with none of [`BIG_ARCHIVE_BYTES`]) [`Archive::open_in`]
+/// loads, whole runs, newest first (the newest run whatever its number); the rest are deleted. Each run with a miss writes a file, so many short runs left
 /// many small files, and every lookup searches all of them. Big files don't count (#207).
 const MAX_ARCHIVE_FILES: usize = 64;
 
@@ -66,38 +80,52 @@ const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// budget newest first and pushed the warm out (review of #237).
 const BIG_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Why [`keep_archives`] drops a file.
+/// Why [`keep_runs`] drops a run's files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dropped {
     Bytes,
     Count,
 }
 
-/// Which of `files` (newest written first, with their lengths) the caps keep: big files
-/// ([`BIG_ARCHIVE_BYTES`]) take the byte budget first, newest first; then small files, newest
-/// first, while bytes are left and fewer than `max_files` small ones are kept. Returns, in the
-/// input order, `None` for a file kept or why it is dropped. shortcut: the plan comes before
+/// The files one run wrote, as the caps see them.
+struct Run {
+    files: usize,
+    bytes: u64,
+    /// Whether one of its files alone is at least [`BIG_ARCHIVE_BYTES`].
+    big: bool,
+}
+
+/// Which of `runs` (newest first) the caps keep, each whole: big runs take the byte budget first,
+/// newest first; then small runs, newest first, while bytes are left, until one more would make
+/// the small runs' files more than `max_files` (the newest is kept whatever its number). Returns,
+/// in the input order, `None` for a run kept or why it is dropped. shortcut: the plan comes before
 /// loading, so a file Metal then refuses (another GPU or OS) still took its share of the bytes
 /// and may have pushed out one that would have fitted; it is deleted, so the next run plans
 /// without it.
-fn keep_archives(files: &[u64], max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
-    let mut out = vec![None; files.len()];
+fn keep_runs(runs: &[Run], max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
+    let mut out = vec![None; runs.len()];
     let mut total = 0u64;
-    for (i, &len) in files.iter().enumerate().filter(|&(_, &l)| l >= BIG_ARCHIVE_BYTES) {
-        match total.checked_add(len).filter(|&t| t <= max_bytes) {
-            Some(t) => total = t,
-            None => out[i] = Some(Dropped::Bytes),
+    let mut fits = |bytes: u64| match total.checked_add(bytes).filter(|&t| t <= max_bytes) {
+        Some(t) => {
+            total = t;
+            true
+        }
+        None => false,
+    };
+    for (run, out) in runs.iter().zip(&mut out).filter(|(run, _)| run.big) {
+        if !fits(run.bytes) {
+            *out = Some(Dropped::Bytes);
         }
     }
-    let mut small = 0usize;
-    for (i, &len) in files.iter().enumerate().filter(|&(_, &l)| l < BIG_ARCHIVE_BYTES) {
-        if small >= max_files {
-            out[i] = Some(Dropped::Count);
-        } else if let Some(t) = total.checked_add(len).filter(|&t| t <= max_bytes) {
-            total = t;
-            small += 1;
+    let (mut small, mut full) = (0usize, false);
+    for (run, out) in runs.iter().zip(&mut out).filter(|(run, _)| !run.big) {
+        full |= small > 0 && small + run.files > max_files;
+        if full {
+            *out = Some(Dropped::Count);
+        } else if fits(run.bytes) {
+            small += run.files;
         } else {
-            out[i] = Some(Dropped::Bytes);
+            *out = Some(Dropped::Bytes);
         }
     }
     out
@@ -115,27 +143,31 @@ fn run_of<'a>(name: &'a str, prefix: &str) -> &'a str {
     }
 }
 
-/// [`keep_archives`] for `files` (newest written first), the files of one run taken together: they
-/// hold what a run's one file did, so they count as one, their lengths are added (a warm in
-/// several files is still big) and they are kept or dropped together. A run is as new as its
-/// newest file.
-fn keep_files(files: &[(std::path::PathBuf, u64)], prefix: &str, max_bytes: u64, max_runs: usize) -> Vec<Option<Dropped>> {
-    let mut runs: Vec<(&str, u64)> = Vec::new();
+/// [`keep_runs`] for `files` (newest written first), grouped by the run that wrote them: the files
+/// of one run are kept or dropped together, and it is as new as its newest. Their sum does not make
+/// a run big: a cold run's parts add up to hundreds of MiB, and runs that counted as warms would
+/// push out a real one, which is one file (#207, the reviews of #237 and #275). On a Mac nothing
+/// writes a warm now (`translate --cache` makes no pipelines there); older builds' are single files.
+fn keep_files(files: &[(std::path::PathBuf, u64)], prefix: &str, max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
+    let (mut names, mut runs): (Vec<&str>, Vec<Run>) = Default::default();
     let of: Vec<usize> = files
         .iter()
         .map(|(path, len)| {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            let run = run_of(name, prefix);
-            let at = runs.iter().position(|r| r.0 == run).unwrap_or_else(|| {
-                runs.push((run, 0));
+            let name = run_of(name, prefix);
+            let at = names.iter().position(|n| *n == name).unwrap_or_else(|| {
+                names.push(name);
+                runs.push(Run { files: 0, bytes: 0, big: false });
                 runs.len() - 1
             });
-            runs[at].1 = runs[at].1.saturating_add(*len);
+            let run = &mut runs[at];
+            run.files += 1;
+            run.bytes = run.bytes.saturating_add(*len);
+            run.big |= *len >= BIG_ARCHIVE_BYTES;
             at
         })
         .collect();
-    let lens: Vec<u64> = runs.iter().map(|r| r.1).collect();
-    let kept = keep_archives(&lens, max_bytes, max_runs);
+    let kept = keep_runs(&runs, max_bytes, max_files);
     of.into_iter().map(|run| kept[run]).collect()
 }
 
@@ -177,6 +209,21 @@ type Add = Box<dyn Fn(&ProtocolObject<dyn MTLBinaryArchive>) -> bool + Send>;
 #[cfg(test)]
 type Fault = Box<dyn Fn(&ProtocolObject<dyn MTLBinaryArchive>, usize) -> bool + Send>;
 type List = NSArray<ProtocolObject<dyn MTLBinaryArchive>>;
+/// Pipelines to write in one archive.
+struct Part {
+    /// Made when the first of `again` is added.
+    archive: Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>>,
+    /// Those it holds.
+    added: Vec<Add>,
+    /// Those of a split archive still to be added to it.
+    again: Vec<Add>,
+}
+
+impl Part {
+    fn len(&self) -> usize {
+        self.added.len() + self.again.len()
+    }
+}
 
 pub(crate) struct Archive {
     dev: Dev,
@@ -197,6 +244,8 @@ pub(crate) struct Archive {
     most: usize,
     /// The writes tried so far.
     writes: AtomicU32,
+    /// Parts of split archives still to be written: the writer's, as `pending`'s adds are.
+    parts: Mutex<Vec<Part>>,
     /// Lookups that found their pipeline, and those that did not.
     looked: [AtomicU32; 2],
     #[cfg(test)]
@@ -210,6 +259,8 @@ struct Own {
     /// The pipelines added to it, and when the first was.
     added: Vec<Add>,
     since: Option<Instant>,
+    /// The timed writes so far ([`DOUBLE_AFTER`]).
+    timed: u32,
     /// What a lookup searches: `adding` first, those written before, then the files loaded.
     list: Retained<List>,
 }
@@ -275,7 +326,7 @@ impl Archive {
                     );
                 } else if dropped == Some(Dropped::Count) {
                     eprintln!(
-                        "metal: deleting pipeline archive {} ({} MiB): keeping the {} newest runs' small archives",
+                        "metal: deleting pipeline archive {} ({} MiB): keeping the newest runs' small archives, {} at most",
                         file.display(),
                         len >> 20,
                         max_files,
@@ -293,7 +344,7 @@ impl Archive {
         let path = dir.join(format!("{prefix}-{secs}-{}-{n}.metalarchive", std::process::id()));
         let list = NSArray::from_retained_slice(&[std::slice::from_ref(&adding), &loaded].concat());
         let loaded = NSArray::from_retained_slice(&loaded);
-        let own = Own { adding, added: Vec::new(), since: None, list };
+        let own = Own { adding, added: Vec::new(), since: None, timed: 0, list };
         let archive = Arc::new(Archive {
             dev: dev.clone(),
             loaded,
@@ -302,6 +353,7 @@ impl Archive {
             changing: RwLock::new(own),
             most,
             writes: AtomicU32::new(0),
+            parts: Mutex::default(),
             looked: Default::default(),
             #[cfg(test)]
             fault: Mutex::default(),
@@ -472,15 +524,22 @@ impl Archive {
     /// Adds the queued pipelines for at most about `budget`, the writes of full archives included
     /// (the rest stay queued, so a burst of new pipelines does not put the last write off without
     /// bound), then writes those added and not yet written once the first of them has waited
-    /// `wait`. With no `wait` (an exit) a failed write is split only within `budget`. Returns how
-    /// many are still queued.
+    /// `wait`. Parts of archives split before go first. A split goes on for [`SPLIT_FOR`], and what
+    /// is left for the next round; with no `wait` (an exit), it goes on for
+    /// `budget`, and what is left is lost. Returns how many pipelines are still queued or in parts.
     fn round(&self, budget: Duration, wait: Duration) -> usize {
         // One writer at a time: the temporary name is the process's, and only the writer adds.
         static WRITING: Mutex<()> = Mutex::new(());
         let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         let mut queued = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner())).into_iter();
         let begun = Instant::now();
-        let until = if wait.is_zero() { begun.checked_add(budget) } else { None };
+        let exit = wait.is_zero();
+        let until = || match exit {
+            true => begun.checked_add(budget),
+            false => Instant::now().checked_add(SPLIT_FOR.min(budget)),
+        };
+        let parts = std::mem::take(&mut *self.parts.lock().unwrap_or_else(|e| e.into_inner()));
+        self.write_out(parts, until(), exit);
         let mut left = 0;
         if queued.len() > 0 {
             let mut took = 0usize;
@@ -501,7 +560,7 @@ impl Archive {
                 let full = own.added.len() >= self.most;
                 drop(own);
                 if full {
-                    self.write(Duration::ZERO, until);
+                    self.write(Duration::ZERO, until(), exit);
                 }
                 if begun.elapsed() >= budget {
                     break;
@@ -517,16 +576,17 @@ impl Archive {
                 eprintln!("metal: pipeline archive round: added {took} in {} ms (with the writes of full archives), {left} still queued", begun.elapsed().as_millis());
             }
         }
-        self.write(wait, until);
-        left
+        self.write(wait, until(), exit);
+        left + self.parts.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Part::len).sum::<usize>()
     }
 
-    /// Begins another archive to add to, if the first pipeline added to this one has waited `wait`,
-    /// and writes this one ([`Self::write_out`]), once: it is only looked in from here on (see the
+    /// Begins another archive to add to, if the first pipeline added to this one has waited `wait`
+    /// (doubled after enough timed writes, [`DOUBLE_AFTER`]), and writes this one ([`Self::write_out`]), once: it is only looked in from here on (see the
     /// top of this file). Called by the one writer.
-    fn write(&self, wait: Duration, until: Option<Instant>) {
+    fn write(&self, wait: Duration, until: Option<Instant>, exit: bool) {
         let mut own = self.changing.write().unwrap_or_else(|e| e.into_inner());
-        if own.since.is_none_or(|since| since.elapsed() < wait) {
+        let doubled = wait.saturating_mul(1 << (own.timed / DOUBLE_AFTER).min(MAX_DOUBLINGS));
+        if own.since.is_none_or(|since| since.elapsed() < doubled) {
             return;
         }
         // Until there is another to add to, this one is not written.
@@ -543,50 +603,80 @@ impl Archive {
         let full = std::mem::replace(&mut own.adding, next);
         let added = std::mem::take(&mut own.added);
         own.since = None;
+        own.timed += u32::from(!wait.is_zero());
         drop(own);
         let started = Instant::now();
-        self.write_out(full, added, until);
+        self.write_out(vec![Part { archive: Some(full), added, again: Vec::new() }], until, exit);
         note(started, "pipeline archive written");
     }
 
-    /// Writes `archive`, which holds `added`, to a file of its own. If that crashes Metal's
-    /// compiler service (too big, or a pipeline it cannot write), each half goes into a new archive
-    /// and is written the same way, down to one pipeline; past `until` it is not split. Those that
-    /// could not be written are lost for later runs, which add them again.
-    fn write_out(&self, archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>, added: Vec<Add>, until: Option<Instant>) {
-        let mut todo = vec![(Some(archive), added)];
-        while let Some((archive, mut added)) = todo.pop() {
-            let archive = match archive {
-                Some(archive) => archive,
-                None => match empty(&self.dev) {
-                    Ok(archive) => {
-                        let half = added.len();
-                        added.retain(|add| add(&archive));
-                        if added.len() < half {
-                            eprintln!("metal: {} pipelines of a split archive were not added again", half - added.len());
-                        }
-                        if added.is_empty() {
-                            continue;
-                        }
-                        archive
-                    }
-                    Err(e) => {
-                        eprintln!("metal: {} pipelines could not be written: no new pipeline archive ({})", added.len(), e.localizedDescription());
-                        continue;
-                    }
-                },
+    /// Writes each archive of `todo` (one made here for a part of a split archive, which has none),
+    /// with the pipelines it holds, to a file of its own. If that crashes Metal's compiler service
+    /// (too big, or a pipeline it cannot write), each half goes into a new archive and is written
+    /// the same way, down to one pipeline. The first is always begun; past `until` no other is, and
+    /// no more pipelines are added again. A part not whole then is kept with its archive for the
+    /// next round, as the others are (so slow adds do not make small files); at an `exit` what it
+    /// holds is written, and the rest lost. Those that could not be written are lost for later
+    /// runs, which add them again.
+    fn write_out(&self, mut todo: Vec<Part>, until: Option<Instant>, exit: bool) {
+        let late = || until.is_some_and(|until| Instant::now() >= until);
+        let mut first = true;
+        while let Some(part) = todo.pop() {
+            if !std::mem::take(&mut first) && late() {
+                todo.push(part);
+                break;
+            }
+            let Part { archive, mut added, again } = part;
+            let archive = match archive.map_or_else(|| empty(&self.dev), Ok) {
+                Ok(archive) => archive,
+                Err(e) => {
+                    eprintln!("metal: {} pipelines could not be written: no new pipeline archive ({})", again.len(), e.localizedDescription());
+                    continue;
+                }
             };
+            let (mut again, mut refused) = (again.into_iter(), 0);
+            for add in again.by_ref() {
+                if add(&archive) {
+                    added.push(add);
+                } else {
+                    refused += 1;
+                }
+                if late() {
+                    break;
+                }
+            }
+            if refused > 0 {
+                eprintln!("metal: {refused} pipelines of a split archive were not added again");
+            }
+            let again: Vec<Add> = again.collect();
+            if !again.is_empty() {
+                if !exit {
+                    todo.push(Part { archive: Some(archive), added, again });
+                    break;
+                }
+                todo.push(Part { archive: None, added: Vec::new(), again });
+            }
+            if added.is_empty() {
+                continue;
+            }
             let Err((path, e)) = self.write_file(&archive, added.len()) else { continue };
-            let splits = added.len() > 1 && is_compiler_crash(&e) && until.is_none_or(|until| Instant::now() < until);
+            let splits = added.len() > 1 && is_compiler_crash(&e);
             if splits {
                 if trace_archive() {
                     eprintln!("metal: pipeline archive write of {} pipelines failed and is split ({e})", added.len());
                 }
                 let rest = added.split_off(added.len() / 2);
-                todo.extend([(None, rest), (None, added)]);
+                todo.extend([rest, added].map(|again| Part { archive: None, added: Vec::new(), again }));
             } else {
                 eprintln!("metal: {} pipelines could not be written to {} ({e})", added.len(), path.display());
             }
+        }
+        if exit && !todo.is_empty() {
+            let lost: usize = todo.iter().map(Part::len).sum();
+            eprintln!("metal: {lost} pipelines of split archives could not be written before the exit");
+        } else {
+            let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+            parts.extend(todo);
         }
     }
 
@@ -1005,6 +1095,12 @@ fn url(p: &std::path::Path) -> Retained<NSURL> {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    /// [`keep_runs`] for runs of one file each, with these lengths.
+    fn keep_archives(files: &[u64], max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
+        let runs: Vec<Run> = files.iter().map(|&bytes| Run { files: 1, bytes, big: bytes >= BIG_ARCHIVE_BYTES }).collect();
+        keep_runs(&runs, max_bytes, max_files)
+    }
 
     /// A big warm written first, then 64 small run files after it: the warm stays while the total
     /// is under the byte cap; the count cap drops only small files, and the byte cap drops small
@@ -1623,9 +1719,9 @@ mod tests {
         assert!(!archived_compute(&later, &dev, "never_added_to_any"));
     }
 
-    /// The caps take the files of one run together, as the one file they were: a run counts once,
-    /// a warm in several files is big by their sum, and a run goes as a whole. Names without a
-    /// write's number (older builds' and a run's first) and the old shared one are runs too.
+    /// The caps take the files of one run together: it goes as a whole, and counts with all of its
+    /// files. Names without a write's number (older builds' and a run's first) and the old shared
+    /// one are runs too.
     #[test]
     fn the_files_of_one_run_are_kept_or_dropped_together() {
         const MIB: u64 = 1 << 20;
@@ -1634,18 +1730,171 @@ mod tests {
         for (name, run) in [("-100-7-0", "-100-7-0"), ("-100-7-0-1", "-100-7-0"), ("-100-7-0-12", "-100-7-0"), ("-100-7-1-1", "-100-7-1"), ("-100-70-1", "-100-70-1"), ("", "")] {
             assert_eq!(run_of(&format!("{p}{name}.metalarchive"), p), format!("{p}{run}"), "{name}");
         }
-        // Newest first: two runs of three and two files, then a warm of four files of 100 MiB.
+        // Newest first: two runs of three and two files, then one of four files of 100 MiB.
         let mut files = vec![file("-300-9-0-2", 2), file("-200-8-0-1", 2), file("-300-9-0-1", 2), file("-300-9-0", 2), file("-200-8-0", 2)];
         files.extend((0..4).map(|n| file(&if n == 0 { "-100-7-0".into() } else { format!("-100-7-0-{n}") }, 100)));
         let (none, count, bytes) = (None, Some(Dropped::Count), Some(Dropped::Bytes));
-        assert_eq!(keep_files(&files, p, 2048 * MIB, 2), vec![none; 9], "two small runs, and a warm that does not count");
-        // One small run: the older one goes with both of its files, though one is newer than two
-        // of the other's.
-        assert_eq!(keep_files(&files, p, 2048 * MIB, 1), vec![none, count, none, none, count, none, none, none, none]);
-        // Bytes for the warm and the newest run: the warm is taken first, and whole.
-        assert_eq!(keep_files(&files, p, 406 * MIB, 64), vec![none, bytes, none, none, bytes, none, none, none, none]);
-        // Too few bytes for the warm: none of its files stays.
-        assert_eq!(keep_files(&files, p, 399 * MIB, 64)[5..], [bytes; 4]);
+        assert_eq!(keep_files(&files, p, 2048 * MIB, 9), vec![none; 9], "nine files in all");
+        assert_eq!(keep_files(&files, p, 2048 * MIB, 8), [vec![none; 5], vec![count; 4]].concat(), "the oldest run goes whole");
+        // Four files: the newest run, and neither of the others, though one of their files is newer
+        // than two of its.
+        assert_eq!(keep_files(&files, p, 2048 * MIB, 4), [vec![none, count, none, none, count], vec![count; 4]].concat());
+        // Bytes for the two newest runs only: none of the third's files stays.
+        assert_eq!(keep_files(&files, p, 406 * MIB, 64), [vec![none; 5], vec![bytes; 4]].concat());
+    }
+
+    /// Review of #275: a cold run's parts add up to more than [`BIG_ARCHIVE_BYTES`], but none is
+    /// that big, so the run is not a warm: three of them, newer than a real warm, do not push it
+    /// out (as 17 world runs' files did not in #237's).
+    #[test]
+    fn cold_runs_in_parts_do_not_push_out_a_warm() {
+        const MIB: u64 = 1 << 20;
+        let p = "pipelines-0123abcd";
+        let file = |run: u32, part: u32, mib: u64| (std::path::PathBuf::from(format!("/x/{p}-{run}-7-0-{part}.metalarchive")), mib * MIB);
+        let mut files: Vec<_> = [400, 300, 200].into_iter().flat_map(|run| (1..10).map(move |part| (run, part))).map(|(run, part)| file(run, part, 50)).collect();
+        files.push(file(100, 0, 800));
+        let kept = keep_files(&files, p, 2048 * MIB, 64);
+        assert_eq!(kept[27], None, "the warm stays");
+        assert!(kept[..18].iter().all(Option::is_none), "two cold runs (900 MiB) fit beside it");
+        assert!(kept[18..27].iter().all(|k| *k == Some(Dropped::Bytes)), "the oldest goes whole");
+    }
+
+    /// Review of #275: the count cap bounds the files a run opens and searches, not the runs. Whole
+    /// runs go, oldest first; the newest stays whatever its number.
+    #[test]
+    fn the_count_cap_counts_files() {
+        let p = "pipelines-0123abcd";
+        let runs = |counts: &[usize]| -> Vec<_> {
+            counts.iter().zip((1..=counts.len()).rev()).flat_map(|(&n, run)| (0..n).map(move |part| (std::path::PathBuf::from(format!("/x/{p}-{run}-7-0-{part}.metalarchive")), 1 << 20))).collect()
+        };
+        let kept = |counts: &[usize]| keep_files(&runs(counts), p, u64::MAX, 64).iter().filter(|k| k.is_none()).count();
+        assert_eq!(kept(&[30, 30, 10, 2]), 60, "a run that passes the cap goes whole, and so do older ones");
+        assert_eq!(kept(&[1; 100]), 64, "runs of one file, as before");
+        assert_eq!(kept(&[70, 1]), 70, "the newest run is kept");
+    }
+
+    /// Review of #275: a run that misses a little all the time makes fewer files as it goes on.
+    #[test]
+    fn a_long_run_writes_less_often() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        let round = |timed: u32, waited: u64| {
+            a.compute(&dev, &compute_descriptor(&dev, &format!("trickle_{timed}_{waited}")), "a").unwrap();
+            assert_eq!(a.round(Duration::MAX, Duration::from_secs(3600)), 0);
+            let mut own = a.changing.write().unwrap();
+            (own.timed, own.since) = (timed, Instant::now().checked_sub(Duration::from_secs(waited)));
+            drop(own);
+            let before = std::fs::read_dir(dir.path()).unwrap().count();
+            assert_eq!(a.round(Duration::MAX, Duration::from_secs(1)), 0);
+            std::fs::read_dir(dir.path()).unwrap().count() > before
+        };
+        assert!(round(0, 1), "the usual wait");
+        assert!(!round(DOUBLE_AFTER, 1), "twice as long after {DOUBLE_AFTER} timed writes");
+        assert!(round(DOUBLE_AFTER, 2));
+        assert_eq!(a.changing.read().unwrap().timed, DOUBLE_AFTER + 1, "each timed write counts");
+        assert!(round(u32::MAX - 1, 32), "and no longer than 32 times");
+    }
+
+    /// Review of #275: a split stops after its time in a round and goes on in the next, so an exit
+    /// does not wait for all of it; and at an exit no part is begun past the exit's time.
+    #[test]
+    fn a_split_goes_on_in_the_next_round_and_an_exit_begins_no_part_late() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let wait = Duration::from_nanos(1);
+        let a = most(&dev, dir.path(), 8);
+        let all = names("split_later", 4);
+        queue_all(&a, &dev, &all);
+        let (tx, tries) = mpsc::channel();
+        let slow = tx.clone();
+        *a.fault.lock().unwrap() = Some(Box::new(move |_, n| {
+            std::thread::sleep(if n == 4 { SPLIT_FOR } else { Duration::ZERO });
+            slow.send(n).unwrap();
+            n > 1
+        }));
+        assert_eq!(a.round(Duration::MAX, wait), 4, "both halves are left");
+        assert_eq!(tries.try_iter().collect::<Vec<_>>(), [4]);
+        assert_eq!(a.round(Duration::MAX, wait), 0);
+        assert_eq!(tries.try_iter().count(), 6, "two halves, each split in two");
+        drop(a);
+        assert_eq!(kept_of(&dev, dir.path(), &all), (4, 4));
+
+        let other = tempfile::tempdir().unwrap();
+        let b = most(&dev, other.path(), 8);
+        queue_all(&b, &dev, &names("exit_split", 4));
+        assert_eq!(b.round(Duration::MAX, WRITE_EVERY), 0);
+        *b.fault.lock().unwrap() = Some(Box::new(move |_, n| {
+            tx.send(n).unwrap();
+            std::thread::sleep(if n == 2 { Duration::from_millis(600) } else { Duration::ZERO });
+            n == 4
+        }));
+        assert_eq!(b.save_within(Duration::from_millis(500)), 0);
+        assert_eq!(tries.try_iter().collect::<Vec<_>>(), [4, 2], "the second half is not begun");
+        *b.fault.lock().unwrap() = None;
+    }
+
+    /// Adding a split's pipelines again can be slow (Metal may compile them again: about half a
+    /// second each for 1,942 kept ones), so a part keeps its time while it is added too. It goes on
+    /// in the next round, in the same archive, so that slow adds do not make small files; an exit
+    /// writes what was added by then.
+    #[test]
+    fn a_part_added_slowly_keeps_its_time_and_goes_on_in_its_archive() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let slow = |a: &Arc<Archive>, what: &str, again: Duration| {
+            let all = names(what, 4);
+            for name in &all {
+                let (d, adds) = (Sendable(compute_descriptor(&dev, name)), AtomicU32::new(0));
+                let add: Add = Box::new(move |archive| {
+                    let d = &d;
+                    if adds.fetch_add(1, Ordering::Relaxed) > 0 {
+                        std::thread::sleep(again);
+                    }
+                    archive.addComputePipelineFunctionsWithDescriptor_error(&d.0).is_ok()
+                });
+                a.pending.lock().unwrap().push(("slow", add));
+            }
+            all
+        };
+        let tried = |a: &Arc<Archive>| {
+            let (tx, tries) = mpsc::channel();
+            *a.fault.lock().unwrap() = Some(Box::new(move |_, n| tx.send(n).is_ok() && n == 4));
+            tries
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let wait = Duration::from_nanos(1);
+        let a = most(&dev, dir.path(), 8);
+        let all = slow(&a, "slow_part", SPLIT_FOR);
+        let tries = tried(&a);
+        assert_eq!(a.round(Duration::MAX, wait), 4, "one is added again, and its time is over");
+        assert_eq!(tries.try_iter().collect::<Vec<_>>(), [4], "a part not whole is not written");
+        assert_eq!(a.round(Duration::MAX, wait), 2, "the part is written once whole");
+        assert_eq!(a.round(Duration::MAX, wait), 2);
+        assert_eq!(a.round(Duration::MAX, wait), 0);
+        assert_eq!(tries.try_iter().collect::<Vec<_>>(), [2, 2]);
+        drop(a);
+        assert_eq!(kept_of(&dev, dir.path(), &all), (4, 2));
+
+        // At an exit: one is added again past its time, and written; the other three are lost.
+        let dir = tempfile::tempdir().unwrap();
+        let b = most(&dev, dir.path(), 8);
+        let all = slow(&b, "slow_exit", Duration::from_millis(600));
+        let tries = tried(&b);
+        assert_eq!(b.save_within(Duration::from_millis(500)), 0);
+        assert_eq!(tries.try_iter().collect::<Vec<_>>(), [4, 1]);
+        drop(b);
+        assert_eq!(kept_of(&dev, dir.path(), &all), (1, 1));
+
+        // A part begun in a round and not whole is written at an exit too.
+        let dir = tempfile::tempdir().unwrap();
+        let c = most(&dev, dir.path(), 8);
+        let all = slow(&c, "slow_both", SPLIT_FOR);
+        let tries = tried(&c);
+        assert_eq!(c.round(Duration::MAX, wait), 4);
+        assert_eq!(c.save_within(Duration::from_millis(1)), 0);
+        assert_eq!(tries.try_iter().collect::<Vec<_>>(), [4, 2]);
+        drop(c);
+        assert_eq!(kept_of(&dev, dir.path(), &all), (2, 1));
     }
 
     /// Each lookup counts once, as found or not: one with no file and nothing added to search too.
@@ -1691,7 +1940,7 @@ mod tests {
         (0..n).map(|k| format!("{what}_{k}")).collect()
     }
 
-    /// Metal's compiler service crashes on a write that is too big, so a full archive is written
+    /// Metal's compiler service can crash on a big write, so a full archive is written
     /// at once, in a round that would not write yet, and the rest wait for their time.
     #[test]
     fn a_full_archive_is_written_at_once_and_another_begun() {
