@@ -1459,7 +1459,8 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
         let mode = if format == 28 { BackMode::All } else { BackMode::Water };
         t.back.set_mode(&t.host, mode);
         let dxil: &[u8] = if format == 36 { uint_fill } else { float_fill };
-        let res = crate::resource::test_texture_at(pool.va(0), (u64::from(width), width), 1, format, swizzle.0, 4);
+        let flags = if format == 36 || (format == 16 && width == 64) { 5 } else { 4 };
+        let res = crate::resource::test_texture_at(pool.va(0), (u64::from(width), width), 1, format, swizzle.0, flags);
         let info = crate::resource::texture_info(res).unwrap();
         let key = res as usize;
         pool.write(0, &vec![0u8; info.size]);
@@ -1498,6 +1499,25 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
             }
             assert_eq!(t.stats.copy_back_checks, checks, "checked a stale mapping");
             assert_eq!(t.stats.copied_back, copied, "wrote into a stale mapping");
+            value += 1;
+        }
+        if format == 36 {
+            t.submit(queue, vec![(dispatch(), vec![])]);
+            t.signal_queue(queue, fence, 0, value);
+            // A first write to a render target has no previous upload. Its submission
+            // baseline must still protect a newer CPU write before fence completion.
+            let cpu_bytes = vec![0x5A; info.size];
+            pool.write(0, &cpu_bytes);
+            let start = std::time::Instant::now();
+            while !t.try_wait(fence, 0, value) {
+                assert!(start.elapsed().as_secs() < 10, "the dispatch did not complete");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let mut out = vec![0; info.size];
+            assert!(crate::native::safe_read(pool.va(0) as *const u8, &mut out));
+            assert_eq!(out, cpu_bytes, "{label}: first copy overwrote the CPU");
+            assert_eq!(t.stats.copied_back, copied, "{label}: first copy counted");
+            pool.write(0, &vec![0; info.size]);
             value += 1;
         }
         t.submit(queue, vec![(dispatch(), vec![])]);

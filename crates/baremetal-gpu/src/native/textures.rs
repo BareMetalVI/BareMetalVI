@@ -727,6 +727,32 @@ fn read_checked(out: &mut [u8], mut read: impl FnMut(&mut [u8])) -> bool {
 /// logged once and left alone.
 const BACK_LIMIT: usize = 4 << 20;
 
+fn water_shape(info: &TextureInfo) -> bool {
+    info.dimension == Dimension::Tex2d
+        && info.depth_or_layers == 1
+        && matches!(
+            (info.width, info.height, info.format),
+            (256, 256, 41 | 16) | (64, 64, 16) | (128, 128, 36)
+        )
+}
+
+/// The shape matches the Windows readback selector even if the Metal view is
+/// later rejected by a flag, mapping or content check.
+fn trace_water_back(key: usize, info: &TextureInfo, stage: &'static str) {
+    if !env_set!("BAREMETAL_TRACE_WATER_READBACK") || !water_shape(info) {
+        return;
+    }
+    type Event = (usize, u32, u32, u32, &'static str);
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<Event>>> =
+        std::sync::Mutex::new(None);
+    let (format, width, height, flags) = (info.format, info.width, info.height, info.flags);
+    if SEEN.lock().unwrap_or_else(|error| error.into_inner()).get_or_insert_with(Default::default)
+        .insert((key, format, width, height, stage))
+    {
+        tracing::info!(key, format, width, height, flags, stage, "water readback");
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum BackMode {
     #[default]
@@ -745,31 +771,27 @@ impl BackMode {
     }
 
     fn includes(self, info: &TextureInfo) -> bool {
-        if info.flags & UNORDERED_ACCESS == 0 || info.render_target() {
+        if info.flags & UNORDERED_ACCESS == 0 || info.flags & DEPTH_STENCIL != 0 {
             return false;
         }
         match self {
             Self::Off => false,
-            Self::All => true,
-            Self::Water => {
-                // The shapes found by the CPU read watch in the Windows fix (victory-fork #999).
-                info.dimension == Dimension::Tex2d
-                    && info.depth_or_layers == 1
-                    && matches!(
-                        (info.width, info.height, info.format),
-                        (256, 256, 41 | 16) | (64, 64, 16) | (128, 128, 36)
-                    )
-            }
+            Self::All => !info.render_target(),
+            // Windows #999 selects these shapes when bound as UAVs, even when the
+            // resource also allows render-target use.
+            Self::Water => water_shape(info),
         }
     }
 }
 
 /// The texture and the specific title mapping named when the work went to the GPU.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct BackTarget {
     key: usize,
     serial: u64,
     mapped_at: u64,
+    /// Render targets can receive GPU writes before an upload establishes a baseline.
+    initial_hash: Option<crate::native::content_hash::Hash>,
 }
 
 /// Textures compute work wrote, to be copied back into title memory once it completes
@@ -845,19 +867,38 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
         let targets: Vec<_> = written.into_iter().filter_map(|key| {
             let t = textures.get(&key)?;
             let info = &t.info;
+            trace_water_back(key, info, "bound_for_compute");
             if !self.mode.includes(info) {
+                trace_water_back(key, info, "filtered_flags");
                 return None;
             }
             if info.size > BACK_LIMIT {
+                trace_water_back(key, info, "filtered_size");
                 if self.logged.insert(key) {
                     let cpu = crate::native::cpu_kind::of(info.memory as u64);
                     tracing::info!(texture = key, layout = ?info.layout.desc, ?cpu, "a GPU-written texture is too large to copy back");
                 }
                 return None;
             }
-            pools.with_linear_mapping(info.memory as u64, info.size as u64, |_, _, mapped_at| {
-                BackTarget { key, serial: t.serial, mapped_at }
-            })
+            let target = pools.with_linear_mapping(info.memory as u64, info.size as u64, |_, at, mapped_at| {
+                let initial_hash = if info.render_target() && t.last.is_none() {
+                    let mut bytes = vec![0; info.size];
+                    if !super::safe_read(at, &mut bytes) {
+                        trace_water_back(key, info, "initial_baseline_unreadable");
+                        return None;
+                    }
+                    Some(crate::native::content_hash::hash(&bytes))
+                } else {
+                    None
+                };
+                Some(BackTarget { key, serial: t.serial, mapped_at, initial_hash })
+            });
+            match target {
+                Some(Some(_)) => trace_water_back(key, info, "queued"),
+                None => trace_water_back(key, info, "no_linear_mapping"),
+                Some(None) => {}
+            }
+            target.flatten()
         }).collect();
         if !targets.is_empty() {
             self.pending.push((fence, value, targets));
@@ -1670,7 +1711,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if done.is_empty() {
             return;
         }
-        done.sort_unstable();
+        done.sort_unstable_by_key(|target| (target.key, target.serial, target.mapped_at));
         done.dedup();
         let start = std::time::Instant::now();
         for target in done {
@@ -1687,6 +1728,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return;
         };
         let info = &t.info;
+        trace_water_back(key, info, "completed");
         let address = info.memory as u64;
         let placed_pool = self.placed.get(&address).filter(|&&(k, _)| k == key).map(|&(_, pool)| pool);
         let current = |pool, mapped_at| {
@@ -1696,24 +1738,31 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if pools.with_linear_mapping(address, info.size as u64, |pool, _, version| {
             current(pool.id, version)
         }) != Some(true) {
+            trace_water_back(key, info, "mapping_changed");
             return;
         }
         self.stats.copy_back_checks += 1;
         let mut tiled = vec![0u8; info.size];
         // Preserve title writes and refuse a partial snapshot (which would fill holes with zero).
-        if read_into(Some(&pools), info.memory as usize, &mut tiled, t.partial)
-            || t.last != Some(crate::native::content_hash::hash(&tiled))
-        {
+        if read_into(Some(&pools), info.memory as usize, &mut tiled, t.partial) {
+            trace_water_back(key, info, "partial_title_memory");
+            return;
+        }
+        let baseline = t.last.or(target.initial_hash);
+        if baseline != Some(crate::native::content_hash::hash(&tiled)) {
+            trace_water_back(key, info, "baseline_mismatch");
             return;
         }
         if let Err(error) = download(&self.host.backend, &t.texture, info, &mut tiled) {
+            trace_water_back(key, info, "download_failed");
             if self.back.logged.insert(key) {
                 tracing::warn!(texture = key, ?described, layout = ?info.layout.desc, %error, "a GPU-written texture was not copied back");
             }
             return;
         }
         let hash = crate::native::content_hash::hash(&tiled);
-        if t.last == Some(hash) {
+        if baseline == Some(hash) {
+            trace_water_back(key, info, "unchanged");
             return;
         }
         // With BAREMETAL_TRACE_FREED=1, a copy-back into a range the title's allocator freed is
@@ -1734,12 +1783,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             true
         });
         if written != Some(true) {
+            trace_water_back(key, info, "mapping_changed_at_write");
             return;
         }
         // What the host texture holds, so the scanner's sighting of this write uploads nothing.
         t.last = Some(hash);
         self.stats.copied_back += 1;
         self.stats.copied_back_bytes += tiled.len() as u64;
+        trace_water_back(key, info, "copied");
         let cpu = crate::native::cpu_kind::of(address);
         if cpu == Some(crate::native::cpu_kind::Kind::Cached) {
             self.stats.copied_back_cached_bytes += tiled.len() as u64;
@@ -1776,6 +1827,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let Some(info) = self.pending.remove(&key) else {
             return false;
         };
+        trace_water_back(key, &info, "realize");
         // A texture a GPU copy named at its top level keeps every level ([`Self::full_levels`]).
         let dropped = if self.full.contains(&key) { 0 } else { info.dropped_levels() };
         let Some(desc) = info.host_desc_without(dropped) else {
@@ -4397,10 +4449,16 @@ mod tests {
         };
         for (width, height, format) in [(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)] {
             (info.width, info.height, info.format) = (width, height, format);
+            info.flags = UNORDERED_ACCESS;
             assert!(BackMode::Water.includes(&info));
             assert!(!BackMode::Off.includes(&info));
+            info.flags |= RENDER_TARGET;
+            assert!(BackMode::Water.includes(&info));
+            assert!(!BackMode::All.includes(&info));
+            info.flags = RENDER_TARGET;
+            assert!(!BackMode::Water.includes(&info));
         }
-        info.flags |= RENDER_TARGET;
+        info.flags = UNORDERED_ACCESS | DEPTH_STENCIL;
         assert!(!BackMode::Water.includes(&info));
         info.flags = UNORDERED_ACCESS;
         info.depth_or_layers = 2;
