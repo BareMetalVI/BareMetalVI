@@ -241,9 +241,11 @@ unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
             };
             let at = if fault != 0 { fault as usize } else { si_addr };
             // SAFETY: inside this thread's validated TEB block.
-            let base = gs_teb().map_or(0, |teb| unsafe { ((teb + OFF_STACK_BASE) as *const usize).read() });
-            // SAFETY: as above.
-            if err & 2 != 0 && unsafe { crate::native::pool_watch::on_write_fault(at, regs, base) } {
+            let stack = gs_teb().map_or((0, 0), |teb| unsafe {
+                (((teb + OFF_STACK_LIMIT) as *const usize).read(), ((teb + OFF_STACK_BASE) as *const usize).read())
+            });
+            // SAFETY: as above; the TEB's stack bounds are this thread's mapped stack.
+            if err & 2 != 0 && unsafe { crate::native::pool_watch::on_write_fault(at, regs, stack) } {
                 return;
             }
         }

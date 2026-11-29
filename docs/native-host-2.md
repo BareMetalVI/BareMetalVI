@@ -1183,14 +1183,18 @@ so the rebuilt handle (generation + 1) is never found. Since the hang watchdog i
   slot and a free-list link for a freed one. The probe logs `spin: thread <id> pool probe: handle
   ... the slot's generation word ... descriptor ... object ...`, and the image offsets of qwords that
   hold the descriptor's address or the generation words' address (what `BAREMETAL_WATCH_POOL`
-  takes). Numbers and addresses only. Test: `native::dump::tests::the_probe_pairs_a_handle_with_the_descriptor_whose_generation_word_agrees`.
+  takes). When no register or stack word leads to a descriptor, it logs `rcx` as a handle and the
+  registers, then looks for descriptors in the image or named by an image qword, then in every
+  resident writable region below the end of user space (read-only mappings such as the shared
+  cache are skipped), for one whose slot holds a pointer the spinner has. Numbers and addresses only. Test: `native::dump::tests::the_probe_pairs_a_handle_with_the_descriptor_whose_generation_word_agrees`.
 - **`BAREMETAL_WATCH_POOL=<d|p|g><hex rva>[,<hex bytes>]`** (off by default; on macOS): an exact
   write watch on a pool's generation words (`native::pool_watch`). `d<rva>`: a descriptor at
   image+rva; `p<rva>`: an image qword pointing at a descriptor; `g<rva>`: an image qword pointing at
   the generation words; bytes default 0x20000. Every half second the address is read again and the
   watch moved if it changed (`BAREMETAL_WATCH_POOL: watching <start>..<end>`). The pages are kept
   read-only. A write to them faults; the signal handler (`seh::signal::on_signal`, before
-  anything else) records the writer's registers, 448 words from its stack pointer and the 32-bit
+  anything else) records the writer's registers, up to 448 words from its stack pointer (only when
+  the stack pointer is inside the thread's stack, between the TEB's limit and base) and the 32-bit
   word before the store, opens the page and sets the trap flag; after the store the single-step trap
   reads the new value, closes the page and puts the trap flag back as it was. So every store into the
   range is seen, but for those another thread makes in the one instruction the page is open. Rosetta

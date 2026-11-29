@@ -674,19 +674,57 @@ fn image_descriptors(handles: &[u32], (base, len): (usize, usize)) -> Vec<usize>
     found
 }
 
-/// Pool descriptors anywhere in readable memory for `handle` whose slot holds one of `objects`
-/// (a pointer the spinner has, inside the slot `base + slot * stride`) and whose generation word
-/// for the slot agrees with the handle. A scan of every resident region: seconds, once.
-fn memory_descriptors(handle: Handle, objects: &[usize]) -> Vec<PoolDesc> {
-    let read32 = |at: usize| read_checked(at & !7).map(|q| (q >> (8 * (at & 7))) as u32);
+/// The descriptors among `words` (memory read from `at`) for `handle` whose slot holds one of
+/// `objects` (a pointer inside the slot `base + slot * stride`) and whose generation word for the
+/// slot agrees with the handle (`read32` reads it).
+fn descriptors_in(
+    words: &[u64],
+    at: usize,
+    handle: Handle,
+    objects: &[usize],
+    read32: &dyn Fn(usize) -> Option<u32>,
+) -> Vec<PoolDesc> {
     let slot = handle.slot as u64;
     let mut found = Vec::new();
+    for (i, w) in words.windows(6).enumerate() {
+        let (base, stride, gens) = (w[0], w[1], w[5]);
+        if !(8..=1 << 20).contains(&stride) || base < 0x1_0000 || gens < 0x1_0000 || gens & 3 != 0 {
+            continue;
+        }
+        let Some(object) = base.checked_add(slot * stride) else { continue };
+        if !objects.iter().any(|&o| (o as u64).wrapping_sub(object) < stride) {
+            continue;
+        }
+        let d = PoolDesc { at: at + 8 * i, base: base as usize, stride: stride as usize, generations: gens as usize };
+        if read32(d.generations + 4 * slot as usize).is_some_and(|w| w >> 17 == handle.generation) {
+            found.push(d);
+        }
+    }
+    found
+}
+
+/// The end of the user address space: no region past it is searched.
+const USER_END: usize = 0x8000_0000_0000;
+
+/// Pool descriptors in writable memory for `handle` whose slot holds one of `objects` and whose
+/// generation word agrees ([`descriptors_in`]). A scan of every resident writable region (a
+/// descriptor lives in the image's data or on the heap, never in read-only mappings such as the
+/// shared cache): seconds, once.
+fn memory_descriptors(handle: Handle, objects: &[usize]) -> Vec<PoolDesc> {
+    let read32 = |at: usize| read_checked(at & !7).map(|q| (q >> (8 * (at & 7))) as u32);
+    let writable = baremetal_platform::mem::Protect::READ_WRITE.0;
+    let mut found = Vec::new();
     let mut chunk = vec![0u64; 0x2_0000];
+    let own = chunk.as_ptr() as usize..chunk.as_ptr() as usize + chunk.len() * 8;
     let mut at = 0x1_0000usize;
-    while let Some(r) = baremetal_platform::mem::next_region(at) {
-        let (start, end) = (r.base.max(at), r.base + r.len);
+    while at < USER_END && found.len() < 8 {
+        let Some(r) = baremetal_platform::mem::next_region(at) else { break };
+        let (start, end) = (r.base.max(at), r.base.saturating_add(r.len).min(USER_END));
+        if end <= at {
+            break;
+        }
         at = end;
-        if r.protect.0 & 1 == 0 || found.len() >= 8 {
+        if r.protect.0 & writable != writable {
             continue;
         }
         let mut p = start;
@@ -696,22 +734,9 @@ fn memory_descriptors(handle: Handle, objects: &[usize]) -> Vec<PoolDesc> {
                 break;
             }
             if resident(p, n * 8) && read_into(p, &mut chunk[..n]) {
-                let own = chunk.as_ptr() as usize..chunk.as_ptr() as usize + chunk.len() * 8;
-                for i in 0..n - 5 {
-                    let (base, stride, gens) = (chunk[i], chunk[i + 1], chunk[i + 5]);
-                    if !(8..=1 << 20).contains(&stride) || base < 0x1_0000 || gens < 0x1_0000 || gens & 3 != 0 {
-                        continue;
-                    }
-                    let Some(object) = base.checked_add(slot * stride) else { continue };
-                    let holds = objects.iter().any(|&o| (o as u64).wrapping_sub(object) < stride);
-                    let d = PoolDesc { at: p + 8 * i, base: base as usize, stride: stride as usize, generations: gens as usize };
-                    if holds
-                        && !own.contains(&d.at)
-                        && read32(d.generations + 4 * slot as usize).is_some_and(|w| w >> 17 == handle.generation)
-                    {
-                        found.push(d);
-                    }
-                }
+                found.extend(
+                    descriptors_in(&chunk[..n], p, handle, objects, &read32).into_iter().filter(|d| !own.contains(&d.at)),
+                );
             }
             p += (n - 5) * 8;
         }
@@ -753,7 +778,7 @@ fn pool_probe(s: &Snapshot, image: Option<(usize, usize)>) -> (Vec<String>, Vec<
         // Nor there: any descriptor in memory whose slot for the handle in rcx holds a pointer
         // the spinner has.
         let h = Handle::of(ctx.gpr[1] as u32);
-        let objects: Vec<usize> = values.iter().copied().filter(|&v| v >= 0x1_0000 && v < 0x8000_0000_0000).collect();
+        let objects: Vec<usize> = values.iter().copied().filter(|v| (0x1_0000..USER_END).contains(v)).collect();
         let found = memory_descriptors(h, &objects);
         head.push(format!(
             "pool probe: {} descriptor(s) in memory hold an object the spinner points at for rcx's handle: {:x?}",
@@ -1036,7 +1061,7 @@ mod tests {
     #[test]
     fn the_image_search_finds_a_descriptor_in_the_image_and_one_it_points_at() {
         // Generation words: slot 3 holds generation 2 (freed, a link).
-        let mut gens = vec![0u32; 16];
+        let mut gens = [0u32; 16];
         gens[3] = 2 << 17 | 5;
         let slots = vec![0u64; 64];
         // A descriptor on the "heap", and a made-up image holding an embedded one and a pointer.
@@ -1058,24 +1083,61 @@ mod tests {
 
     #[test]
     fn the_memory_search_finds_the_descriptor_whose_slot_holds_the_object() {
-        let mut gens = vec![0u32; 16];
-        gens[3] = 6 << 17 | 9;
-        let slots = vec![0u64; 64];
-        let object = slots.as_ptr() as usize + 3 * 0x40 + 0x10; // inside slot 3
-        let desc: Vec<u64> = vec![slots.as_ptr() as u64, 0x40, 0, 0, 0, gens.as_ptr() as u64];
+        // Made-up memory: slots at 0x20000 (stride 0x40), generation words at 0x30000; slot 3's
+        // word holds generation 6. The descriptor sits at word 2 of a window read from 0x9000.
+        let read32 = |at: usize| (at == 0x30000 + 4 * 3).then_some(6 << 17 | 9);
+        let words = [0x55, 0x1, 0x20000, 0x40, 0, 0, 0, 0x30000, 0x77];
+        let object = 0x20000 + 3 * 0x40 + 0x10; // inside slot 3
         let h = Handle { slot: 3, pool: 4, generation: 6 };
-        let found = memory_descriptors(h, &[0x1234, object]);
-        assert!(found.iter().any(|d| d.at == desc.as_ptr() as usize), "{found:x?}");
+        let found = descriptors_in(&words, 0x9000, h, &[0x1234, object], &read32);
+        assert_eq!(found, [PoolDesc { at: 0x9010, base: 0x20000, stride: 0x40, generations: 0x30000 }]);
         // Not for an object in another slot, nor for another generation.
-        assert!(!memory_descriptors(h, &[slots.as_ptr() as usize]).iter().any(|d| d.at == desc.as_ptr() as usize));
-        assert!(!memory_descriptors(Handle { generation: 5, ..h }, &[object]).iter().any(|d| d.at == desc.as_ptr() as usize));
+        assert!(descriptors_in(&words, 0x9000, h, &[0x20000], &read32).is_empty());
+        assert!(descriptors_in(&words, 0x9000, Handle { generation: 5, ..h }, &[object], &read32).is_empty());
     }
 
-    #[inline(never)]
+    #[test]
+    fn the_memory_search_finds_a_descriptor_on_this_heap_and_stops_at_the_end_of_user_space() {
+        let mut gens = [0u32; 16];
+        gens[3] = 6 << 17 | 9;
+        let slots = vec![0u64; 64];
+        let object = slots.as_ptr() as usize + 3 * 0x40 + 0x10;
+        let desc: Vec<u64> = vec![slots.as_ptr() as u64, 0x40, 0, 0, 0, gens.as_ptr() as u64];
+        let found = memory_descriptors(Handle { slot: 3, pool: 4, generation: 6 }, &[object]);
+        assert!(found.iter().any(|d| d.at == desc.as_ptr() as usize), "{found:x?}");
+    }
+
+    // A loop whose every instruction lies between two labels, in debug and release builds alike
+    // (a Rust loop calls `AtomicBool::load` and `spin_loop` out of line when unoptimised, and its
+    // `rip` is then often outside the function): spins until the byte at `rdi` is not 0.
+    std::arch::global_asm!(
+        ".p2align 4",
+        ".globl _baremetal_test_spin_loop",
+        "_baremetal_test_spin_loop:",
+        "2:",
+        "pause",
+        "cmp byte ptr [rdi], 0",
+        "je 2b",
+        "ret",
+        ".globl _baremetal_test_spin_loop_end",
+        "_baremetal_test_spin_loop_end:",
+    );
+    unsafe extern "C" {
+        fn baremetal_test_spin_loop(stop: *const AtomicBool);
+        static baremetal_test_spin_loop_end: u8;
+    }
+
     fn spin_until(stop: &AtomicBool) {
-        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-            std::hint::spin_loop();
-        }
+        // SAFETY: the loop only reads the flag's byte.
+        unsafe { baremetal_test_spin_loop(stop) }
+    }
+
+    /// The test loop's code, `start..end`.
+    fn spin_loop_range() -> (usize, usize) {
+        let start = baremetal_test_spin_loop as *const () as usize;
+        // Only the label's address is taken.
+        let end = &raw const baremetal_test_spin_loop_end as usize;
+        (start, end)
     }
 
     #[test]
@@ -1098,8 +1160,9 @@ mod tests {
             let _ = held.recv();
         });
         let (spin_teb, wait_teb) = (rx.recv().unwrap(), wrx.recv().unwrap());
-        let f = spin_until as *const () as usize;
-        let sites = [SpinSite { name: "test loop", start: f, end: f + 0x80 }];
+        let (start, end) = spin_loop_range();
+        assert!(end > start && end - start < 0x40, "{start:#x}..{end:#x}");
+        let sites = [SpinSite { name: "test loop", start, end }];
         let mut t = SpinTracker::default();
         let tid = |teb| super::super::teb::live_threads().into_iter().find(|x| x.0 == teb).unwrap().2;
         let (spin_id, wait_id) = (tid(spin_teb), tid(wait_teb));

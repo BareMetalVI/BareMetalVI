@@ -97,12 +97,14 @@ fn me() -> u32 {
 }
 
 /// A write fault at `addr`, with the thread's saved state words (`regs`, writable: the trap flag
-/// is set in them) and the top of its stack (`stack_base`, 0 if not known). True when the fault
-/// was the watch's and the store is to run again. Signal safe.
+/// is set in them) and its stack's bounds (`stack`: limit and base, `(0, 0)` if not known; the top
+/// of the stack is copied only when `rsp` is inside them). True when the fault was the watch's and
+/// the store is to run again. Signal safe.
 ///
 /// # Safety
-/// `regs` is the faulting thread's saved thread state (21 words) in the signal's machine context.
-pub unsafe fn on_write_fault(addr: usize, regs: *mut u64, stack_base: usize) -> bool {
+/// `regs` is the faulting thread's saved thread state (21 words) in the signal's machine context,
+/// and `stack` the bounds of that thread's stack, all of it mapped.
+pub unsafe fn on_write_fault(addr: usize, regs: *mut u64, (stack_limit, stack_base): (usize, usize)) -> bool {
     if !active() {
         return false;
     }
@@ -130,8 +132,10 @@ pub unsafe fn on_write_fault(addr: usize, regs: *mut u64, stack_base: usize) -> 
             hit.before = unsafe { ((addr & !3) as *const u32).read_volatile() };
             hit.regs.copy_from_slice(words);
             let rsp = words[T_RSP] as usize & !7;
-            let n = if stack_base > rsp { ((stack_base - rsp) / 8).min(STACK_WORDS) } else { 0 };
-            // SAFETY: this thread's own stack, from its rsp up to its base.
+            // Only from inside the thread's stack: an rsp below its limit (the guard page, the
+            // emergency stack, another stack while gs holds this TEB) is not copied.
+            let n = if (stack_limit..stack_base).contains(&rsp) { ((stack_base - rsp) / 8).min(STACK_WORDS) } else { 0 };
+            // SAFETY: this thread's own stack, from its rsp (checked inside it) up to its base.
             unsafe { std::ptr::copy_nonoverlapping(rsp as *const u64, hit.stack.as_mut_ptr(), n) };
             hit.stack_words = n;
             hit.state.store(2, Ordering::Release);
@@ -140,14 +144,20 @@ pub unsafe fn on_write_fault(addr: usize, regs: *mut u64, stack_base: usize) -> 
             DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
-    // A slot for this thread's step.
-    let tf = words[T_RFLAGS] & TRAP_FLAG != 0;
     // Its own slot if it has one (a store that faulted again before its step), else a free one.
-    let slot = (0..PENDING).find(|&k| PEND_PORT[k].load(Ordering::Acquire) == port).or_else(|| {
+    let own = (0..PENDING).find(|&k| PEND_PORT[k].load(Ordering::Acquire) == port);
+    let slot = own.or_else(|| {
         (0..PENDING).find(|&k| PEND_PORT[k].compare_exchange(0, port, Ordering::AcqRel, Ordering::Relaxed).is_ok())
     });
     match slot {
         Some(k) => {
+            // Whether the thread had the trap flag set before the watch touched it. A store that
+            // faults again before its step has the flag the first fault set: the first fault's
+            // record of it holds.
+            let tf = match own {
+                Some(_) => PEND_HIT[k].load(Ordering::Acquire) >> 63 == 1,
+                None => words[T_RFLAGS] & TRAP_FLAG != 0,
+            };
             // A store that faults again before its step (another thread's step closed the page
             // first): its earlier record is dropped, this one has the same `before`.
             let old = PEND_HIT[k].load(Ordering::Acquire) & !(1 << 63);
@@ -465,6 +475,65 @@ mod tests {
         mem::query(at).expect("mapped").protect
     }
 
+    /// The watch is one per process: its tests take turns.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_store_that_faults_again_before_its_step_leaves_the_trap_flag_as_the_thread_had_it() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let page = mem::page_size();
+        // SAFETY: fresh memory of this test's.
+        let p = unsafe { mem::alloc(None, page, Protect::READ_WRITE) }.unwrap() as usize;
+        arm(p + 0x40, p + 0x80);
+        for had in [0, TRAP_FLAG] {
+            // Made-up registers of this thread, as a signal's machine context holds them.
+            let mut regs = [0u64; 21];
+            regs[T_RFLAGS] = had;
+            regs[T_RIP] = 0x1000;
+            // SAFETY: the registers are ours; no stack is copied (no bounds given).
+            assert!(unsafe { on_write_fault(p + 0x40, regs.as_mut_ptr(), (0, 0)) });
+            assert_ne!(regs[T_RFLAGS] & TRAP_FLAG, 0, "the step's flag is set");
+            // Another thread's step closed the page before this store ran: it faults again, now
+            // with the flag the first fault set.
+            // SAFETY: the watched page.
+            unsafe { mprotect(p as *mut _, page, READ) };
+            // SAFETY: as above.
+            assert!(unsafe { on_write_fault(p + 0x40, regs.as_mut_ptr(), (0, 0)) });
+            // The store ran: the trap after it puts the flag back as the thread had it.
+            regs[T_RIP] = 0x1004;
+            // SAFETY: as above.
+            assert!(unsafe { on_step(regs.as_mut_ptr()) });
+            assert_eq!(regs[T_RFLAGS] & TRAP_FLAG, had, "the flag as the thread had it");
+            // The slot is free again: a later trap of this thread is not the watch's.
+            // SAFETY: as above.
+            assert!(!unsafe { on_step(regs.as_mut_ptr()) });
+        }
+        disarm();
+    }
+
+    #[test]
+    fn a_stack_pointer_outside_the_threads_stack_is_not_copied() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let page = mem::page_size();
+        // SAFETY: fresh memory of this test's.
+        let p = unsafe { mem::alloc(None, page, Protect::READ_WRITE) }.unwrap() as usize;
+        arm(p + 0x40, p + 0x80);
+        let mut regs = [0u64; 21];
+        regs[T_RIP] = 0x1000;
+        // Below the stack's limit and unmapped: copying from it would fault.
+        regs[T_RSP] = 0x10;
+        let stack = (0x7000_0000_0000, 0x7000_0010_0000);
+        // SAFETY: the registers are ours; the bounds are made up and the copy must skip them.
+        assert!(unsafe { on_write_fault(p + 0x48, regs.as_mut_ptr(), stack) });
+        regs[T_RIP] = 0x1004;
+        // SAFETY: as above.
+        assert!(unsafe { on_step(regs.as_mut_ptr()) });
+        let h = history(p + 0x48);
+        assert_eq!(h.len(), 1, "the write is kept");
+        assert!(h[0].chain.len() <= 1, "nothing to unwind: {:x?}", h[0].chain);
+        disarm();
+    }
+
     #[test]
     fn the_spec_names_the_generation_words_three_ways() {
         assert_eq!(parse("d1000"), Some(Spec { kind: b'd', rva: 0x1000, len: 0x2_0000 }));
@@ -483,6 +552,7 @@ mod tests {
 
     #[test]
     fn every_store_into_the_range_is_kept_with_its_values_and_the_page_closes_again() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         crate::native::seh::signal::install();
         let page = mem::page_size();
         // SAFETY: fresh memory of this test's.
