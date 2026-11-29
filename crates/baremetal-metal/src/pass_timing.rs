@@ -38,7 +38,13 @@ const TOP_PROGRAMS: usize = 40;
 
 /// Whether the switch is on.
 pub(crate) fn asked() -> bool {
-    std::env::var("BAREMETAL_PASS_TIMING").is_ok_and(|v| v.trim() == "1")
+    asked_value(std::env::var("BAREMETAL_PASS_TIMING").ok().as_deref())
+}
+
+/// Whether the switch is on for `v`, its value: anything but unset, empty or `0`. A value meant as
+/// an interval or a repeat count (`=12`) turns it on rather than off without a word.
+fn asked_value(v: Option<&str>) -> bool {
+    v.is_some_and(|v| !matches!(v.trim(), "" | "0"))
 }
 
 /// What the timed passes added up to since the last line.
@@ -374,6 +380,17 @@ pub(crate) fn tally(ids: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_switch_is_on_for_any_value_but_zero() {
+        assert!(!asked_value(None), "unset is off");
+        assert!(!asked_value(Some("")), "empty is off");
+        assert!(!asked_value(Some("0")), "0 is off");
+        assert!(!asked_value(Some(" 0 ")), "0 with spaces is off");
+        assert!(asked_value(Some("1")), "1 is on");
+        assert!(asked_value(Some("12")), "a value meant as a count is on, not silently off");
+        assert!(asked_value(Some("true")), "any other value is on");
+    }
 
     #[test]
     fn the_report_ranks_passes_by_time_and_shares_the_buffers_time() {

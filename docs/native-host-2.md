@@ -1796,6 +1796,42 @@ whole readback, including every dumped slice. This separates useful RGB coverage
 values when comparing lighting inputs. The existing `nonzero` ratio counts any nonzero raw byte,
 including alpha, and `notfinite` counts individual RGB channels.
 
+## Movie planes made over old bytes
+
+A write to a sampled texture is seen at the next submission, within the probes' time budget, only
+if its last upload was blank (`blank_keys`) or it is hot (`hot_keys`), which takes a second upload.
+One made over old bytes (memory the title uses again) was neither after its first upload: its first
+write waited for the texture scanner, which reads at most 300 MiB a second
+(`BAREMETAL_TEXTURE_SCAN_MBPS`), and until then the host showed the old bytes. Now such a texture is
+hot until its first write if it has one mip of one or two bytes a texel and no unordered-access flag
+(`textures::awaits_first_write`). Guess: that tells a movie's planes from the textures a world
+streams. The scanner's limit stays. shortcuts: one that is never written is probed for as long as it
+lives; and over 2 KiB a probe reads only samples (whole reads start at the second upload), so a
+small first write that misses them, as a glyph cache's can, still waits for the scanner.
+
+Checked in game (24 GB M5, Series S, 1280x720, windowed, 29 November; one run of each, seen in the
+window). Some of the opening's title cards were coloured noise, in places with the text showing
+through. A pass trace found it in the interface plane, drawn from a 2560x1440 target made from three
+R8 textures (2560x1440 and twice 1280x720).
+
+| `textures.rs` | scan limit | title cards |
+| --- | --- | --- |
+| `dev` 01ac164f | 300 (default) | noise |
+| with this change | 300 (default) | all clean |
+
+Those two builds differ only in `textures.rs`. Before, with another build without this change, the
+cards were all clean with `BAREMETAL_TEXTURE_SCAN_MBPS=0` and noise again with the limit back. Not
+traced: that these planes' first uploads held old bytes, and when their first write was seen.
+
+Cost, with `BAREMETAL_TRACE_TEXTURE_SYNC=1`, over the 64 frames (1216 to 1280) where the opening
+starts: hot textures 280 with the change and 159 without (medians of one line a second; all of them,
+not only these), their off-lock probes 1.5 and 1.0 ms a submission, the 64 frames 16.5 and 15.8 s.
+One run of each, so neither a cost in frame time nor its absence is shown. A lit world was not
+measured.
+
+Tests: `texture_tests::planes_made_over_old_bytes_are_probed_until_each_is_written` and
+`texture_tests::other_textures_made_over_old_bytes_are_left_to_the_scanner`.
+
 ## Opening the pass trace on a key, and whether a table entry's mirror is current
 
 `BAREMETAL_TRACE_PASSES_KEY=1` (with `BAREMETAL_TRACE_PASSES=<dir>,<skip>,<presents>`, off unless set)
