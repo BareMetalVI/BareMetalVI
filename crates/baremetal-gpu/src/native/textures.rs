@@ -1009,9 +1009,27 @@ fn trace_watched_protection(watched: &Watched) {
     tracing::info!(textures = %text(others), targets = %text(targets), "texture scanner memory by protection");
 }
 
+/// What one scanner round did, render targets apart from other textures (for the trace, #109):
+/// entries hashed, bytes read and entries marked changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RoundCount {
+    targets: [u64; 3],
+    textures: [u64; 3],
+}
+
+impl RoundCount {
+    fn add(&mut self, o: RoundCount) {
+        for i in 0..3 {
+            self.targets[i] += o.targets[i];
+            self.textures[i] += o.textures[i];
+        }
+    }
+}
+
 /// One round of the scanner: hashes the memory of each texture `watched` lists, without holding
 /// it, and marks those that changed since they were last read whole.
-fn scan_round(watched: &Watched, buf: &mut [u8]) {
+fn scan_round(watched: &Watched, buf: &mut [u8]) -> RoundCount {
+    let mut count = RoundCount::default();
     let list: Vec<(usize, (usize, usize, bool, u64))> = watch_in(watched, |w| {
         let Watch { entries, pools, seen, partial, epoch, .. } = w;
         pools.retain(|k, _| entries.contains_key(k));
@@ -1041,6 +1059,9 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
             scan_pace(n);
         }
         let h = h.finalize();
+        let kind = if target { &mut count.targets } else { &mut count.textures };
+        kind[0] += 1;
+        kind[1] += size as u64;
         watch_in(watched, |w| {
             // Released, or begun/applied by a submission while it was hashed here: this reading is
             // the older one, and the next round compares with the submission's.
@@ -1055,9 +1076,11 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
             w.seen.insert(key, h);
             if before != Some(h) && !(target && before.is_none()) {
                 w.dirty.insert(key);
+                kind[2] += 1;
             }
         });
     }
+    count
 }
 
 /// The scanner's rate in MiB a second from `BAREMETAL_TEXTURE_SCAN_MBPS`: 300 when unset or
@@ -1114,13 +1137,28 @@ fn start_scanner() {
         let _ = std::thread::Builder::new().name("baremetal texture scan".into()).spawn(|| {
             let mut buf = vec![0u8; 1 << 20];
             let mut traced = std::time::Instant::now();
+            let (mut counted, mut rounds) = (RoundCount::default(), 0u64);
             loop {
                 let started = std::time::Instant::now();
                 if crate::native::cpu_kind::trace_on() && traced.elapsed().as_secs() >= 10 {
                     traced = started;
                     trace_watched_protection(&WATCH);
+                    let [t, tb, td] = counted.targets;
+                    let [x, xb, xd] = counted.textures;
+                    tracing::info!(
+                        rounds,
+                        targets_read = t,
+                        targets_mib = tb >> 20,
+                        targets_changed = td,
+                        textures_read = x,
+                        textures_mib = xb >> 20,
+                        textures_changed = xd,
+                        "texture scanner marks since the last line"
+                    );
+                    (counted, rounds) = (RoundCount::default(), 0);
                 }
-                scan_round(&WATCH, &mut buf);
+                counted.add(scan_round(&WATCH, &mut buf));
+                rounds += 1;
                 SCAN_ROUND[0].store(started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
                 SCAN_ROUND[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -4192,7 +4230,7 @@ mod tests {
     }
 
     fn dirty_this_round(watched: &Watched) -> std::collections::HashSet<usize> {
-        scan_round(watched, &mut [0; 2]);
+        let _ = scan_round(watched, &mut [0; 2]);
         watch_in(watched, |w| std::mem::take(&mut w.dirty))
     }
 
@@ -4215,6 +4253,20 @@ mod tests {
 
         watch_in(&w, |w| w.entries.insert(1, entry));
         assert_eq!(dirty_this_round(&w), [1].into());
+    }
+
+    /// The trace's counts: a target's first reading is its baseline, a texture's first is a change.
+    #[test]
+    fn a_scanner_round_counts_targets_apart_from_textures() {
+        let mut target = [3u8; 4];
+        let texture = [5u8; 2];
+        let w = watched([
+            (1, (target.as_ptr() as usize, target.len(), true, 0)),
+            (2, (texture.as_ptr() as usize, texture.len(), false, 0)),
+        ]);
+        assert_eq!(scan_round(&w, &mut [0; 2]), RoundCount { targets: [1, 4, 0], textures: [1, 2, 1] });
+        target[0] = 4;
+        assert_eq!(scan_round(&w, &mut [0; 2]), RoundCount { targets: [1, 4, 1], textures: [1, 2, 0] });
     }
 
     #[test]
