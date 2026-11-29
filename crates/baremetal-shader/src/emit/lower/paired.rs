@@ -163,6 +163,9 @@ impl Lower<'_> {
         if matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) {
             self.inst(b, i)?;
             self.mirror(inst);
+            if inst.name() == "s_barrier" {
+                self.lds_last = None;
+            }
             return Ok(());
         }
         let name = inst.name();

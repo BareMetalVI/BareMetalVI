@@ -362,6 +362,7 @@ impl TestProgram {
                                     let new = match a[2] {
                                         0 => old.wrapping_add(value),
                                         6 => old.min(value),
+                                        7 => old.max(value),
                                         _ => panic!("unimplemented buffer atomic {}", a[2]),
                                     };
                                     memory.insert(at, new);
@@ -417,11 +418,15 @@ impl TestProgram {
                 return out;
             }
             let mut progress = false;
-            // Only a complete group releases a group barrier.
+            // Only a complete group releases a group-sync barrier (`mode & 1 != 0`).
             if let Some(i) = waiting[0]
                 && waiting.iter().all(|x| *x == Some(i))
-                && matches!(self.insts[i as usize].op,
-                    Op::Call(f, _) if self.funcs[f as usize] == "dx.op.barrier")
+                && matches!(
+                    &self.insts[i as usize].op,
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize] == "dx.op.barrier"
+                            && self.get(&lanes[0], args[1])[0] & 1 != 0
+                )
             {
                 out.barriers += 1;
                 for lane in &mut lanes {
@@ -440,6 +445,14 @@ impl TestProgram {
                 };
                 let name = self.funcs[f as usize].as_str();
                 if name == "dx.op.barrier" {
+                    if self.get(&lanes[start], args[1])[0] & 1 != 0 {
+                        continue;
+                    }
+                    out.barriers += 1;
+                    for lane in &mut lanes[start..end] {
+                        lane.at += 1;
+                    }
+                    progress = true;
                     continue;
                 }
                 let values: Vec<_> = (start..end)
