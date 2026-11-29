@@ -2523,8 +2523,10 @@ const MORE_METHODS: [(usize, *const ()); 12] = [
 /// Newer titles' lists have two more methods in the console part of the
 /// base list, after the clears (0x198/0x1a0 as before) and before
 /// ExecuteIndirect, which moved from 0x1d8 to 0x1e8: every slot from 0x1d8
-/// on is two later (taken here as starting exactly at 0x1d8). Inferred from
-/// The title's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
+/// on is two later (taken here as starting exactly at 0x1d8). The GDK reference (#40) names the
+/// two: InsertGpuMarker and InsertTimingMarker, after EndEvent; its 2026.10 list table is this
+/// newer layout, and every slot bound here has the method it names there. Inferred first from
+/// the title's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
 /// writes 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate
 /// 0x3f0/0x400, syncs 0x418/0x420, ResetX 0x458 (asserts on failure).
 const fn newer_slot(slot: usize) -> usize {
@@ -2534,9 +2536,13 @@ const fn newer_slot(slot: usize) -> usize {
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// called from the title's state flush with its result unused: the GDK reference's
+/// OMSetSampleMaskX, a quad sample mask.
+/// shortcut: the sample mask is ignored.
+/// Guess: in the 2026.10 reference Barrier is 0x488 and AllocateFromCommandAllocatorX 0x498, one
+/// slot before where the title calls them (0x490, 0x4a0). So the title's layout has one method
+/// more between OMSetSampleMaskX (0x470) and Barrier, and its OMSetFrontAndBackStencilRef would
+/// be 0x498 (not bound: a call to it logs as a missing method).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
     (142, ignored_state as *const ()),
     (146, barrier_groups as *const ()),
