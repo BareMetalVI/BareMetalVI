@@ -1536,6 +1536,7 @@ In the opening interior room, `77e145c1726c0912` (`8x8x1` threads, Wave32, two w
 ## Switches
 
 - `BAREMETAL_TRACE_SILENT=1`: on macOS, counts the places the host hands the GPU zeros instead of what the title asked, without dropping the command; see "Silent zeros" below. Off by default.
+- `BAREMETAL_TRACE_WARM_FAILS=1`: on macOS, logs the name and Metal's error of each compute pipeline that fails in the warm-up before the title; see "Naming warm-up failures" below. Off by default.
 - `BAREMETAL_MIRROR_DEFER=1`: on macOS, the mirrors of descriptor copies into view and sampler heaps made while another thread holds the host lock are queued and made by the next holder, first, instead of waiting; a view's creation is never queued. Off by default; see [Host-lock second pass](host-lock-second-pass.md).
 - `BAREMETAL_CONCURRENT_COMPUTE=0`: open Metal compute encoders with `MTLDispatchType::Serial` instead of `MTLDispatchType::Concurrent` (both untimed and under `BAREMETAL_PASS_TIMING=1`). Concurrent compute is on by default (#129).
 - `BAREMETAL_COMPUTE_BATCH_GATES=0`: gate indirect compute dispatches one by one (`encode_gate`) instead of batching each barrier-free wave's records into a single `[64, 1, 1]` `encode_gates_into` dispatch. Batched wave gating is on by default (#129).
@@ -1654,13 +1655,52 @@ nothing, so no `dropped_*` counter sees them: an SRV or UAV root view outside ev
 table. List upload memory on the host heap went unseen that way until #138, while the ray-tracing structure
 builder's update read zeros from it. `BAREMETAL_TRACE_SILENT=1` counts each such use, keyed by kind, pipeline
 (`Binding.name`, the shaders' hashes), root parameter and the address's class, and logs the most frequent sixteen
-keys every two seconds:
+keys every two seconds, and once more when the process stops on a signal (the `--seconds` stop) or a fatal fault
+(`silent::flush`, with `try_lock`, so a fault taken while a thread holds the counts skips it):
 
-`silent: <kind> <program> slot=<n> class=<class> n=<count> first=<address>`
+`silent: <kind> <program> slot=<n> class=<class> n=<count> uses=<all> first=<address>`
 
 Kinds: `root-view` (null view pair), `root-address` (root dwords outside every pool), `upload` (list upload memory
-on the host heap, when no graphics block was given). Classes: `host-heap` (above 2^40, never title memory),
-`host-buffer` (a buffer the host owns, outside the pool table), `unmapped`, `null` (address 0, which a title also
-sets on purpose for a parameter a shader does not read). A key with a real address and a large count is a
-candidate for the next fix; check whether its shader reads that parameter before chasing it. Test:
-`native::silent::tests`.
+on the host heap, when no graphics block was given), `table-view` (a descriptor table entry `remirror_tables`
+failed to mirror at a submission: it keeps its old view for that submission and is tried again at the next).
+Classes: `host-heap` (above 2^40, never title memory), `host-buffer` (a buffer the host owns, outside the pool
+table), `unmapped`, `entry` (`table-view` only: `first` is the entry's handle, not an address read), `null`
+(address 0). `uses` counts every use of the same kind, program and root parameter in the same two seconds,
+silent or not (for `table-view`, the entries remirrored), so `n/uses` is the share that read zeros; `upload` has
+none. A title sets address 0 on purpose for a parameter its shader does not read (r3: the two keys seen, both
+behind a flag in the root constants), so `null` keys are not ranked: one `silent: null n=<count> keys=<k>` line
+sums them. A key with a real address and a large count is a candidate for the next fix; check whether its shader
+reads that parameter before chasing it. `tools/macos/run-summary.sh` sums the lines over a run (older logs'
+ranked `class=null` keys go to the null count). Tests: `native::silent::tests`.
+
+## Naming warm-up failures: `BAREMETAL_TRACE_WARM_FAILS`
+
+The compute pipelines made before the title (`prepare_compute_round`) are summed in one line, `compute pipelines
+made before the title ... failed=N`, which named none of the failures (r3: `failed=1`, where an older tree had
+`failed=0`). `BAREMETAL_TRACE_WARM_FAILS=1` logs each one: `warm: compute pipeline <name> failed before the title:
+<error>`, the name being the program's hashes and the error Metal's. Off by default; the variable is read at each
+failure only.
+
+## Pass timing by program and unsampled command buffers
+
+`BAREMETAL_PASS_TIMING=1` (docs/native-host.md) named its twelve longest pass keys only, and in a world run they
+held 25 to 30% of the GPU time (r3, 01:11:37: 695 of 2,313 ms): a key is a pass's pipelines and counts, so one program's time was spread
+over many keys. Each line is now followed by `pass timing by program: <P> programs; the top <n> hold <x>% of <t>
+ms; <y>% is from passes of several programs, shared by count: [<ms> ms x<count>: <program>] ...`: every timed
+pass's time goes to its programs (a pass of no pipeline, a blit or a render pass that only clears, goes to
+`<kind> (no pipeline)`), the forty longest are named. A pass of several programs is shared among them by their
+dispatch or draw counts, an estimate (dispatches of one pass do not take equal time); `y` says how much of the
+total that is. With `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` each compute pass is one program and the split is exact,
+at the cost described above. The `pass timing` line also counts the command buffers `not sampled`: a submission
+split into pieces (`BAREMETAL_PASSES_PER_BUFFER`, counted once however many pieces), one whose sample buffer
+could not be made, and one the GPU failed. Their time is in neither the passes nor the `covered` share. Tests:
+`pass_timing::tests`.
+
+## `run-summary.sh`: silent zeros and a busy host
+
+`tools/macos/run-summary.sh` has two more sections: `silent zeros` (the `BAREMETAL_TRACE_SILENT` lines summed by
+key over the run, the twelve largest, each with its share of the uses in the windows where it was reported, and
+the null count), and `host CPU (cpu_watch)`, the `host CPU is busy` lines with time, frame, `other_cores` and
+`host_busy_pct`. A run measured for speed should have none after its start. `--compare` gets the rows `host CPU
+busy lines` and, when the switch was on, `silent zeros (not null)` and `silent zeros null`. `--self-test` covers
+them.

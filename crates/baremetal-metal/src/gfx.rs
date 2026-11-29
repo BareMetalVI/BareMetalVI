@@ -2321,7 +2321,11 @@ impl GraphicsBackend for Metal {
         // BAREMETAL_PASS_TIMING: the passes' samples (not for a submission split into pieces).
         *self.samples.borrow_mut() = match (&self.pass_timing, &pieces) {
             (Some(t), None) => t.samples(&self.dev, work.passes.len()),
-            _ => None,
+            (Some(t), Some(_)) => {
+                t.unsampled();
+                None
+            }
+            (None, _) => None,
         };
         let mut first = 0;
         let mut wave_has_render = false;
@@ -2535,10 +2539,11 @@ impl GraphicsBackend for Metal {
                     done.kernelEndTime(),
                 );
             }
-            if done.error().is_none()
-                && let Some((sink, samples)) = &timed
-            {
-                sink.add(samples, done.GPUEndTime() - done.GPUStartTime());
+            if let Some((sink, samples)) = &timed {
+                match done.error() {
+                    None => sink.add(samples, done.GPUEndTime() - done.GPUStartTime()),
+                    Some(_) => sink.unsampled(),
+                }
             }
             trace_done(serial, done);
             landed(serial, queue_id, done.error().is_some());

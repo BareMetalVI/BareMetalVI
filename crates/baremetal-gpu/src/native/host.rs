@@ -1192,6 +1192,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Some((wrap.clone()?, addr as *const u8))
     }
 
+    /// Whether a host-memory buffer holds `addr`: [`Self::own_buffer`]'s lookup without making
+    /// or caching its wrap (`BAREMETAL_TRACE_SILENT` only asks).
+    fn has_own_buffer(&self, addr: u64) -> bool {
+        self.own.borrow().range(..=(addr, usize::MAX)).next_back().is_some_and(|(_, (stop, _))| addr < *stop)
+    }
+
     /// Drops what the host keeps of pools released since the last call: their buffers, and their
     /// view pairs (free for other pools from now on). [`Self::released_pools`] lists them.
     fn forget_released(&self) {
@@ -2669,6 +2675,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pool_gen = self.memory.generation();
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
+        let program = binding.map_or("no binding", |b| &*b.name);
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let mut checked = 0;
@@ -2732,6 +2739,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if trace {
                     causes.add(self.remirror_cause(h, index, read.then_some(record), pool_gen, res_gen));
                 }
+                if super::silent::on() {
+                    super::silent::used("table-view", program, slot as u32);
+                }
                 let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
                 #[cfg(target_os = "macos")]
                 if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
@@ -2760,6 +2770,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if trace { causes.failed += 1; }
                         complete = false;
                         tracing::debug!(error = %e, handle = format!("{handle:#x}"), "a table entry was not mirrored at submission");
+                        // The entry keeps its old view for this submission (`BAREMETAL_TRACE_SILENT`).
+                        if super::silent::on() {
+                            super::silent::note("table-view", program, slot as u32, handle, "entry");
+                        }
                     }
                 }
                 // Only mirror() records success. In particular a null view
@@ -2978,9 +2992,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     (RootType::Descriptor, Root::View(a)) if u.dword < 2 => {
                         // The shader computes addresses from these dwords through the page table:
                         // outside every pool they read zeros (`BAREMETAL_TRACE_SILENT`).
-                        if u.dword == 0 && super::silent::on() && self.memory.mapping_at(*a).is_none() {
-                            let class = super::silent::class(*a, self.own_buffer(*a, 1).is_some());
-                            super::silent::note("root-address", &b.name, u32::from(u.slot), *a, class);
+                        if u.dword == 0 && super::silent::on() {
+                            super::silent::used("root-address", &b.name, u32::from(u.slot));
+                            if self.memory.mapping_at(*a).is_none() {
+                                let class = super::silent::class(*a, self.has_own_buffer(*a));
+                                super::silent::note("root-address", &b.name, u32::from(u.slot), *a, class);
+                            }
                         }
                         (a >> (32 * u.dword)) as u32
                     }
@@ -2998,12 +3015,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         p.heap = Some(heap.clone());
                         let (view, offset) = self.root_view(&heap, *a);
                         // The null view pair: the shader reads zeros there (`BAREMETAL_TRACE_SILENT`).
-                        if u.dword != ROOT_VIEW_OFFSET
-                            && super::silent::on()
-                            && view == addr::pair_index(heap.count as u32, 0)
-                        {
-                            let class = super::silent::class(*a, self.own_buffer(*a, 1).is_some());
-                            super::silent::note("root-view", &b.name, u32::from(u.slot), *a, class);
+                        if u.dword != ROOT_VIEW_OFFSET && super::silent::on() {
+                            super::silent::used("root-view", &b.name, u32::from(u.slot));
+                            if view == addr::pair_index(heap.count as u32, 0) {
+                                let class = super::silent::class(*a, self.has_own_buffer(*a));
+                                super::silent::note("root-view", &b.name, u32::from(u.slot), *a, class);
+                            }
                         }
                         match u.dword {
                             ROOT_SRV_VIEW => view,
