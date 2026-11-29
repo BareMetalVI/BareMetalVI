@@ -1820,6 +1820,32 @@ mod tests {
         assert!(err.to_string().contains("lane-mask join"), "{err}");
     }
 
+    /// An NGG/mesh epilogue that saves `exec = 1` in `s[8:9]`, restores `exec` from `s[8:9]`
+    /// before `s_cbranch_execz`, and then overwrites `s8` with `v_readfirstlane_b32` (such as
+    /// `f89a0ef85ac9fbda` and `5b54d21b22f3c507`): because `exec` is a non-zero constant,
+    /// `s_cbranch_execz` is never taken and every lane sees the `v_readfirstlane_b32` result in
+    /// `s8` instead of the old lane mask.
+    #[test]
+    fn a_mesh_program_reading_first_lane_behind_a_constant_execz_branch_translates() {
+        let code = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0xBE88_047E, // s_mov_b64 s[8:9], exec
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5 (128 mesh threads)
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+            0xBF88_0002, // s_cbranch_execz join
+            0x7E02_0287, // v_mov_b32 v1, 7
+            0x7E10_0501, // v_readfirstlane_b32 s8, v1
+            0xBEFE_04C1, // join: s_mov_b64 exec, -1
+            0x7E02_0208, // v_mov_b32 v1, s8 (read s8 as data)
+            0xF800_08CF, 0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let shader = mesh(&code).unwrap();
+        assert_eq!(shader.stage, HwStage::Ms);
+    }
+
     /// The title's mesh programs read root constants of two dwords (b500, user data 13 and 14 in
     /// their metadata, which gives one) just below the descriptor heap's SGPR (15, inferred).
     /// The constants reach up to the heap, so the second dword is user data, not a hardware SGPR.

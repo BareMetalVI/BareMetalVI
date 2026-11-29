@@ -1065,7 +1065,9 @@ fn a_spill_join_of_two_stale_descriptor_dwords_stays_refused_with_stale_joins() 
 /// y each see the other as an edge, but neither brings a value, and it stays refused (the two
 /// dwords are different values, so the structure does not take the reload for one of them). So
 /// does a join of A's dword 7 with the register as the program found it (undefined), on the path
-/// that skips the write.
+/// that skips the write. So does a lane written round a back edge from an SGPR not made yet when
+/// the lane's join is filled, whose own joins bring A's and B's dwords 7 (with a constant there,
+/// it translates).
 #[test]
 fn a_stale_descriptor_dword_round_nested_loops_or_with_an_undefined_lane_stays_refused() {
     use crate::native::tests::{fspx, fspx_resource};
@@ -1109,6 +1111,25 @@ fn a_stale_descriptor_dword_round_nested_loops_or_with_an_undefined_lane_stays_r
         0xD760_001C, // join:
         0x0001_0104, // v_readlane_b32 s28, v4, 0
     ];
+    // The loop header's spill join takes A's dword 7 on entry and, round the back edge, s19 as
+    // the inner join leaves it: A's dword 7 or (`other`) a copy of B's. When the spill join is
+    // filled, that s19 is not made yet, so it counts as a value and the entry edge brings 0; the
+    // filling of s19's own joins then decides.
+    let unmade = |other: u32| {
+        [
+            0xD761_0004,
+            0x0001_0013, // v_writelane_b32 v4, s19, 0
+            0xD760_001C, // loop:
+            0x0001_0104, // v_readlane_b32 s28, v4, 0
+            0xBF06_800C, // s_cmp_eq_u32 s12, 0
+            0xBF85_0001, // s_cbranch_scc1 skip
+            other,       // s_mov_b32 s19, <other>
+            0xD761_0004, // skip:
+            0x0001_0013, // v_writelane_b32 v4, s19, 0
+            0xBF06_800D, // s_cmp_eq_u32 s13, 0
+            0xBF85_FFF7, // s_cbranch_scc1 loop
+        ]
+    };
     let tail = [
         0x7E04_021C, // v_mov_b32 v2, s28
         0xBF8C_3F70, // s_waitcnt vmcnt(0)
@@ -1120,13 +1141,23 @@ fn a_stale_descriptor_dword_round_nested_loops_or_with_an_undefined_lane_stays_r
     ];
     let resources =
         [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0), fspx_resource(0, 3, 16, 1, 4, 0)];
-    for (name, body) in [("nested loops", &nested[..]), ("undefined lane", &undefined[..])] {
+    let translate = |body: &[u32]| {
         let code: Vec<u32> = [&head[..], body, &tail[..]].concat();
         let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
         let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
         lower::STALE_JOINS.set(Some(true));
-        let err = translate_with(&container, Options::default()).err();
+        let made = translate_with(&container, Options::default());
         lower::STALE_JOINS.set(None);
+        made
+    };
+    // With a constant on the inner path, s19's joins bring a value: it translates.
+    let made = translate(&unmade(0xBE93_0387)); // s_mov_b32 s19, 7
+    assert!(made.is_ok(), "{:?}", made.err());
+    let unmade_b7 = unmade(0xBE93_031B); // s_mov_b32 s19, s27 (B's dword 7)
+    for (name, body) in
+        [("nested loops", &nested[..]), ("undefined lane", &undefined[..]), ("an SGPR not made yet", &unmade_b7[..])]
+    {
+        let err = translate(body).err();
         assert!(
             matches!(err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
             "{name}: {err:?}"

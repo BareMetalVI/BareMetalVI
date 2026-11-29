@@ -228,6 +228,10 @@ unsafe extern "C" {
 
 /// Title pages made of pool pages in any order, mapped for real at a title address of this
 /// process (as the title maps its physical pages), and registered with the host's pool table.
+/// The range starts on a multiple of 64 KiB, as a title's reservations do (`VirtualAlloc`'s
+/// granularity in `baremetal-hle`): a plain `mach_vm_allocate` is aligned only to 4 KiB under
+/// Rosetta, and the host's 16 KiB wraps (`alias_range`) of a range starting or ending off
+/// 16 KiB reach past its pages: a test then read the pool linearly in about half its runs (#148).
 struct TitlePages {
     va: u64,
     len: usize,
@@ -238,13 +242,26 @@ struct TitlePages {
 impl TitlePages {
     /// One title page of `page` bytes per pool offset in `from`, in that order.
     fn new(h: &Host, pool: &Alias, info: &PoolInfo, from: &[usize], page: usize) -> TitlePages {
+        const GRANULARITY: u64 = 64 << 10;
         let len = from.len() * page;
         let mut va = 0u64;
-        // SAFETY: Mach VM calls on our own task; each remap overwrites a page of our reservation
-        // with a view of a page of the pool's own mapping.
+        // SAFETY: Mach VM calls on our own task; the ends of the padded reservation are given
+        // back, and each remap overwrites a page of what is left with a view of a page of the
+        // pool's own mapping.
         unsafe {
             let t = mach_task_self();
-            assert_eq!(mach_vm_allocate(t, &mut va, len as u64, 1), 0);
+            // VM_FLAGS_ANYWHERE, padded so that a multiple of 64 KiB lies inside.
+            let padded = len as u64 + GRANULARITY;
+            assert_eq!(mach_vm_allocate(t, &mut va, padded, 1), 0);
+            let start = va.next_multiple_of(GRANULARITY);
+            if start > va {
+                assert_eq!(mach_vm_deallocate(t, va, start - va), 0);
+            }
+            let end = start + len as u64;
+            if va + padded > end {
+                assert_eq!(mach_vm_deallocate(t, end, va + padded - end), 0);
+            }
+            va = start;
             for (k, &off) in from.iter().enumerate() {
                 let (mut at, mut cur, mut max) = (va + (k * page) as u64, 0, 0);
                 // VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, shared (not copied).
@@ -541,11 +558,9 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
     run(&h, &[&l]);
     // The copies' range compared (the output's is not: no mapping under it changed,
     // `PoolTable::changed_since`), and the remapped wrap validated. The output's entry, mirrored
-    // again for the table (the pool table changed), takes its mapping's signature without a walk
-    // where its 16 KiB pages are all in that mapping; they are not where the title pages here are
-    // not aligned to 16 KiB (4 KiB host pages: x86-64 under Rosetta).
-    let reaches_out = !title.va.is_multiple_of(16384);
-    assert_eq!(walks(), 2 + u64::from(reaches_out));
+    // again for the table (the pool table changed), takes its mapping's signature without a walk:
+    // its 16 KiB pages are all in that mapping (`TitlePages` starts on 64 KiB).
+    assert_eq!(walks(), 2);
     let expect: Vec<u32> = (0..64u32).map(|i| if i < 32 { i * 3 + 1 } else { (i + 68) * 3 + 1 }).collect();
     assert_eq!(title.read::<u32>(dst, 64), expect);
     drop(slots);

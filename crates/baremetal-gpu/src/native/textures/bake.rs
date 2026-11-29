@@ -37,6 +37,28 @@ const CBV_BYTES: usize = 4096;
 /// scanned for candidate indices; skips larger geometry/instance buffers.
 const SBUF_BYTES: usize = 512;
 
+/// An Fx-style hasher for the scan's sets: their keys are small integers, and the default SipHash
+/// was a large part of the scan's time (thousands of buffers and their words a frame).
+#[derive(Default)]
+pub(crate) struct Fx(u64);
+impl std::hash::Hasher for Fx {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+type FxBuild = std::hash::BuildHasherDefault<Fx>;
+
 /// Counters: heap-indexed draws looked at, texture entries their words named, of those null or
 /// stale at the submission, not yet uploaded before the submission sync, made/mirrored again, and
 /// still null after the attempt.
@@ -186,10 +208,10 @@ pub(crate) fn candidates<B: GraphicsBackend>(
 pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     memory: std::sync::Arc<PoolTable>,
     buf: Vec<u8>,
-    seen_buffers: HashSet<(u64, u64, usize)>,
-    seen_tables: HashSet<(u64, u64, usize, usize, u64)>,
-    seen_indices: HashSet<(u64, usize)>,
-    by_heap: HashMap<u64, (Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64)>,
+    seen_buffers: HashSet<(u64, u64, usize), FxBuild>,
+    seen_tables: HashSet<(u64, u64, usize, usize, u64), FxBuild>,
+    seen_indices: HashSet<(u64, usize), FxBuild>,
+    by_heap: HashMap<u64, (Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64), FxBuild>,
     since: Option<std::time::Instant>,
 }
 
@@ -198,10 +220,10 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         Self {
             memory,
             buf: Vec::new(),
-            seen_buffers: HashSet::new(),
-            seen_tables: HashSet::new(),
-            seen_indices: HashSet::new(),
-            by_heap: HashMap::new(),
+            seen_buffers: HashSet::default(),
+            seen_tables: HashSet::default(),
+            seen_indices: HashSet::default(),
+            by_heap: HashMap::default(),
             since: None,
         }
     }
@@ -238,7 +260,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         let count = heap.count;
         let heap_start = heap.start;
         let mut scan_bytes = |indices: &mut Vec<usize>,
-                              seen_indices: &mut HashSet<(u64, usize)>,
+                              seen_indices: &mut HashSet<(u64, usize), FxBuild>,
                               addr: u64,
                               max_len: usize,
                               fallback_256: bool| {

@@ -611,6 +611,17 @@ struct Lower<'a> {
     users: std::cell::OnceCell<Map<Value, Users>>,
     /// Where each value an instruction writes is written (block, index), for [`Lower::def_inst`].
     defs: std::cell::OnceCell<Map<Value, (usize, usize)>>,
+    /// Per IR block: barrier phase bitmask on entry ([`barrier_phases`]), computed on demand.
+    barrier_phases: std::cell::OnceCell<Vec<Option<u64>>>,
+    /// Constant values written to VGPRs by plain `v_mov_b32` (`None` if unguarded, `Some(guard)`
+    /// if written under a structured guard): maps the written SSA value to `(guard, constant)`.
+    guarded_const: Map<Value, (Option<Bool>, u32)>,
+    /// Wave-uniform values loaded from an LDS-write-free barrier phase by a guarded `ds_read_b32`
+    /// at a constant address: maps the written SSA value to `(guard, loaded_value)`.
+    /// Note: if `guard` were a non-constant mask that can be empty in some console wave, hardware
+    /// `v_readfirstlane_b32` would return lane 0's old VGPR whereas the broadcast returns the
+    /// loaded word; this shortcut is meant for non-empty guards such as a constant lane-0 mask.
+    guarded_uniform: Map<Value, (Bool, V)>,
     /// [`Lowered::heap`], [`Lowered::heap_writes`].
     heap: [bool; 2],
     /// src0 of the current instruction as DPP fetched it.
@@ -1550,6 +1561,9 @@ impl<'a> Lower<'a> {
             writes_uavs,
             users: Default::default(),
             defs: Default::default(),
+            barrier_phases: Default::default(),
+            guarded_const: Map::default(),
+            guarded_uniform: Map::default(),
             heap: [false; 2],
             src0: None,
             console_lanes,
@@ -7122,6 +7136,46 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
+    /// Whether an LDS read at `(b, i)` runs in a single post-barrier phase that no LDS write in
+    /// the program can execute in, so every thread reading the same constant LDS address in that
+    /// block observes the exact same word without racing across host waves.
+    fn lds_read_phase_clean(&self, b: usize, i: usize) -> bool {
+        let phases = self.barrier_phases.get_or_init(|| barrier_phases(self.x.p));
+        let k = self.x.p.blocks[b].insts[..i]
+            .iter()
+            .filter(|x| x.name() == "s_barrier")
+            .count() as u32;
+        let Some(n) = phases[b].and_then(|e| shift_phases(e, k)) else {
+            return false;
+        };
+        if n.count_ones() != 1 || n & 1 != 0 {
+            return false;
+        }
+        let writes_lds = |inst: &Inst| {
+            matches!(inst.fields, Fields::Ds { gds: false, .. })
+                && !["ds_read", "ds_swizzle", "ds_permute", "ds_bpermute"]
+                    .iter()
+                    .any(|k| inst.name().starts_with(k))
+                || matches!(
+                    inst.fields,
+                    Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. }
+                )
+        };
+        self.x.p.blocks.iter().enumerate().all(|(q, blk)| {
+            let mut seen = 0u32;
+            blk.insts.iter().all(|w| {
+                let cur = seen;
+                if w.name() == "s_barrier" {
+                    seen += 1;
+                }
+                !writes_lds(w)
+                    || phases[q]
+                        .and_then(|e| shift_phases(e, cur))
+                        .is_some_and(|m| m & n == 0)
+            })
+        })
+    }
+
     /// LDS (thread-group shared memory) and `ds_swizzle`.
     fn ds(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Ds {
@@ -7235,7 +7289,33 @@ impl<'a> Lower<'a> {
             n if n.starts_with("ds_gws") => "an LDS address: a ds_gws instruction has none (M0)",
             _ => "an LDS address",
         };
-        let a = self.vgprs(inst, addr.as_ref().ok_or_else(no_address)?, 1)?[0];
+        // A guarded `ds_read_b32` whose address was set to a constant under the same guard (or
+        // unguarded) in an LDS-write-free barrier phase reads the same constant word in every lane
+        // of the block (inactive lanes still keep their old VGPR in `write(..., guard)`). Using
+        // the constant address avoids out-of-bounds LDS loads in inactive lanes and lets a matching
+        // `v_readfirstlane_b32` read the uniform word directly across both 32-lane halves of a
+        // wave64 mesh wave (e.g. wave 1's count reads in non-`once` blocks).
+        let const_guarded = if !self.paired
+            && name == "ds_read_b32"
+            && guard.is_some()
+            && let Some(gb) = self.x.st.guards[b][i]
+            && let Some(Operand::Vector { reg: ar, .. }) = addr
+            && let Some(av) = inst.read(Reg::V(*ar))
+            && let Some(&(gb_addr, base)) = self.guarded_const.get(&av)
+            && (gb_addr.is_none() || gb_addr == Some(gb))
+            && base
+                .checked_add(offset)
+                .is_some_and(|word| word / 4 < self.s.lds_dwords)
+            && self.lds_read_phase_clean(b, i)
+        {
+            Some((gb, base))
+        } else {
+            None
+        };
+        let a = match const_guarded {
+            Some((_, base)) => self.s.m.i32(base),
+            None => self.vgprs(inst, addr.as_ref().ok_or_else(no_address)?, 1)?[0],
+        };
         // shortcut: LDS addresses are taken as aligned to what they access
         // and in bounds (out-of-bounds console accesses read 0 and drop
         // writes); a half at a dword's last byte reaches the next dword
@@ -7328,6 +7408,12 @@ impl<'a> Lower<'a> {
                     let p = dword(self, off + 4 * k);
                     let x = self.s.m.load(self.cur, p);
                     self.write(inst, Reg::V(reg + n), x, guard);
+                    if let Some((gb, _)) = const_guarded
+                        && n == 0
+                        && let Some(new) = inst.write(Reg::V(reg))
+                    {
+                        self.guarded_uniform.insert(new, (gb, x));
+                    }
                     n += 1;
                 }
             }
@@ -11884,7 +11970,18 @@ impl<'a> Lower<'a> {
                     return float(self, a);
                 }
                 match s(self, 0) {
-                    Ok(a) => int(self, a),
+                    Ok(a) => {
+                        if v.sdwa.is_none()
+                            && v.dpp.is_none()
+                            && self.src0.is_none()
+                            && let Some(Operand::Vector { reg: dreg, .. }) = v.dst
+                            && let Some(k) = v.src.first().and_then(Self::const_u32)
+                            && let Some(new) = inst.write(Reg::V(dreg))
+                        {
+                            self.guarded_const.insert(new, (self.x.st.guards[self.cur_ir][self.here], k));
+                        }
+                        int(self, a)
+                    }
                     Err(w)
                         if guard.is_none()
                             && v.sdwa.is_none()
@@ -12631,6 +12728,15 @@ impl<'a> Lower<'a> {
                     && let Some(&res) = self.section_lanes.get(&(x, lane)) =>
             {
                 int(self, res?)
+            }
+            "v_readfirstlane_b32"
+                if !self.paired
+                    && let Some(Operand::Vector { reg, .. }) = v.src.first()
+                    && let Some(src_val) = inst.read(Reg::V(*reg))
+                    && let Some(&(gb_def, x)) = self.guarded_uniform.get(&src_val)
+                    && self.x.st.guards[self.cur_ir][self.here] == Some(gb_def) =>
+            {
+                int(self, x)
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;

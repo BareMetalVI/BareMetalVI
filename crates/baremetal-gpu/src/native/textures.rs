@@ -4255,6 +4255,12 @@ impl CoveredHistory {
 
 /// `BAREMETAL_TRACE_TITLE_LOCK=1`: once a second, how long the macOS host's `TITLE` lock was waited
 /// for and held, by the line of `glue.rs` that took it (the 12 that held it longest).
+/// `BAREMETAL_NAMES_SKIP_PROTECTED` (on unless `0`): see [`Title::covered_needs_names`].
+fn names_skip_protected() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_NAMES_SKIP_PROTECTED").map_or(true, |v| v != "0"))
+}
+
 pub(super) fn lock_traced() -> bool {
     env_set!("BAREMETAL_TRACE_TITLE_LOCK")
 }
@@ -4546,7 +4552,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             && self.budget.live > self.budget.limit
             && self.budget.serial.saturating_add(1) >= self.budget.next_check;
         over || self.host.any_evicted() || self.budget.trace_due()
-            || (self.covered_clear && !self.covered.is_empty())
+            || (self.covered_clear && self.covered_needs_names())
+    }
+
+    /// Whether a covered copy might be given up this sync, so the lists' names must be known
+    /// first. One heap-read lately is skipped by [`Self::give_up_covered`] whatever the lists
+    /// name, so it needs none. With `BAREMETAL_BAKE_SOURCES` the bake revives covered copies and
+    /// stamps them heap-read, and counting those sent every submission down the names path
+    /// (materialized segments and `keep_named`). `BAREMETAL_NAMES_SKIP_PROTECTED=0` restores the
+    /// old test (any covered copy).
+    pub(super) fn covered_needs_names(&self) -> bool {
+        if !names_skip_protected() {
+            return !self.covered.is_empty();
+        }
+        self.covered.keys().any(|&k| !self.heap_read_lately(k))
     }
 
     fn retire_gpu_epochs(&mut self) {

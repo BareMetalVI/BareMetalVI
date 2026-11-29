@@ -3776,10 +3776,17 @@ fn a_heap_indexed_draw_gets_back_a_covered_texture_its_constants_name() {
     assert!(t.heap_read_lately(key));
     // Marked covered again, it is not given up while such draws name it.
     t.covered.insert(key, 1);
+    // Protected as heap-read, it is skipped by give_up_covered whatever the lists name, so it
+    // does not need the names path (it used to send every submission down it).
+    assert!(!t.covered_needs_names(), "a heap-read covered copy needs no names");
     let _ = t.sync_jobs();
     assert!(t.host.texture_at(key).is_some(), "kept");
     let again = t.heap_draw_sources(&heap, &indices, "test");
     assert_eq!((again.textures, again.null), (1, 0));
+    // Once its heap-read stamp is older than HEAP_READ_KEEP submissions, it may be given up
+    // again, and the names are wanted for it.
+    t.sync_serial += super::super::textures::HEAP_READ_KEEP + 2;
+    assert!(t.covered_needs_names(), "an unprotected covered copy needs the names");
     drop(views);
 }
 
