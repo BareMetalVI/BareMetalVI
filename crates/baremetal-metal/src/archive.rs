@@ -32,12 +32,13 @@ const MAX_ARCHIVE_FILES: usize = 64;
 /// files fill what is left, so newer run files never push out a warm that fits (#207).
 const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// An archive file at least this big is a warm (an offline `translate --cache` or a long world
-/// run), kept ahead of small run files by both caps. Files are never stamped on load (#193), so
-/// write age is all the caps can see: without this, a warm every run hits was the oldest file
-/// and went first (#207). Guess: 64 MiB, above a world run's own file (~30-80 MiB, which then
-/// also counts as big, harmlessly) and far below a warm.
-const BIG_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+/// An archive file at least this big is a warm (an offline `translate --cache`, about 800 MiB),
+/// kept ahead of run files by both caps. Files are never stamped on load (#193), so write age is
+/// all the caps can see: without this, a warm every run hits was the oldest file and went first
+/// (#207). Guess: 256 MiB, well above a world run's own file (~30-80 MiB), so run files always
+/// compete as small ones. At 64 MiB, 16 newer world-run files of ~78 MiB counted as big, took the
+/// budget newest first and pushed the warm out (review of #237).
+const BIG_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Why [`keep_archives`] drops a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +50,10 @@ enum Dropped {
 /// Which of `files` (newest written first, with their lengths) the caps keep: big files
 /// ([`BIG_ARCHIVE_BYTES`]) take the byte budget first, newest first; then small files, newest
 /// first, while bytes are left and fewer than `max_files` small ones are kept. Returns, in the
-/// input order, `None` for a file kept or why it is dropped.
+/// input order, `None` for a file kept or why it is dropped. shortcut: the plan comes before
+/// loading, so a file Metal then refuses (another GPU or OS) still took its share of the bytes
+/// and may have pushed out one that would have fitted; it is deleted, so the next run plans
+/// without it.
 fn keep_archives(files: &[u64], max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
     let mut out = vec![None; files.len()];
     let mut total = 0u64;
@@ -751,6 +755,15 @@ mod tests {
         assert_eq!(small_kept, 18, "18 x 40 MiB fit beside the warm in 1.5 GiB");
         assert!(kept[..18].iter().all(Option::is_none), "the newest small files are the ones kept");
         assert!(kept[18..30].iter().all(|k| *k == Some(Dropped::Bytes)));
+        // World runs write ~30-80 MiB: 17 newer files of 78 MiB (1.29 GiB) beside an 800 MiB warm
+        // under 2 GiB. They are small files, so the byte cap drops them (oldest first) before the
+        // warm. With a 64 MiB threshold they counted as big and the warm went (review of #237).
+        let mut files = vec![78 * MIB; 17];
+        files.push(800 * MIB);
+        let kept = keep_archives(&files, 2048 * MIB, 64);
+        assert_eq!(kept[17], None, "the warm stays beside 17 world-run files");
+        assert!(kept[..16].iter().all(Option::is_none), "16 x 78 MiB (1,248 MiB) fit beside it");
+        assert_eq!(kept[16], Some(Dropped::Bytes), "the oldest world-run file goes");
         // Two warms over the cap: the older warm goes.
         let kept = keep_archives(&[900 * MIB, 900 * MIB, MIB], 1024 * MIB, 64);
         assert_eq!(kept, vec![None, Some(Dropped::Bytes), None]);
