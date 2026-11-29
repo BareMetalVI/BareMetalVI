@@ -18,7 +18,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::time::{Duration, Instant, SystemTime};
 
-const SAVE_EVERY: Duration = Duration::from_secs(5);
+const SAVE_EVERY: Duration = Duration::from_secs(30);
 
 /// Most small archive files (under [`BIG_ARCHIVE_BYTES`]) [`Archive::open_in`] loads, newest
 /// written first; the rest are deleted. Each run with a miss writes a file, so many short runs left
