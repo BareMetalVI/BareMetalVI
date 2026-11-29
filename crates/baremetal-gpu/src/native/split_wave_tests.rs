@@ -26,15 +26,21 @@ const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
 /// Pool offset of `dst`, at `VA_A + 0x4_0000`.
 const DST: usize = 0x6_0000;
 
+/// The native host's options without lockstep's paired form (on by default since #2), so a
+/// refusal is the fast path's whatever `BAREMETAL_PAIRED_WAVES` says.
+fn fast_path() -> baremetal_shader::emit::Options {
+    baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() }
+}
+
 /// What the fast path refuses `words` for (five user SGPRs, two wave64 waves a group, which
-/// lockstep does not take).
+/// lockstep does not take without the paired form).
 fn refusal(words: &[u32]) -> Option<String> {
-    try_translate_wave(words, 5, 0, 128, true, shaders::options()).err().map(|e| e.to_string())
+    try_translate_wave(words, 5, 0, 128, true, fast_path()).err().map(|e| e.to_string())
 }
 
 /// [`refusal`] of a program of 32-lane waves, one a group.
 fn refusal32(words: &[u32]) -> Option<String> {
-    try_translate_wave(words, 5, 0, 32, false, shaders::options()).err().map(|e| e.to_string())
+    try_translate_wave(words, 5, 0, 32, false, fast_path()).err().map(|e| e.to_string())
 }
 
 /// [`run`] of a program of 32-lane waves, one a group.
@@ -2530,7 +2536,7 @@ fn a_lane_read_in_a_group_of_four_waves_reads_each_waves_own_lane() {
 
 /// What the fast path refuses `words` for in a wave64 group of `threads`.
 fn refusal_of(words: &[u32], threads: u32) -> Option<String> {
-    try_translate_wave(words, 5, 0, threads, true, without_other_forms(shaders::options())).err().map(|e| e.to_string())
+    try_translate_wave(words, 5, 0, threads, true, without_other_forms(fast_path())).err().map(|e| e.to_string())
 }
 
 /// `options` with the other forms for groups of several console waves off (if-conversion,
@@ -2711,7 +2717,7 @@ fn a_title_barrier_in_a_loop_the_waves_of_a_group_run_differently_is_refused() {
         0x0002_0501, // global_store_dword v1, v5, s[2:3]
         S_ENDPGM,
     ];
-    let fast = try_translate_wave(&w, 5, 1 << 15, 128, true, shaders::options()).err();
+    let fast = try_translate_wave(&w, 5, 1 << 15, 128, true, fast_path()).err();
     assert!(fast.is_some(), "refused on the fast path");
     let why = try_translate_wave(&w, 5, 1 << 15, 128, true, several_waves())
         .err()
@@ -2941,8 +2947,9 @@ fn a_mask_anded_with_exec_into_vcc_under_an_exec_skip_skips_only_waves_without_a
 // takes them after the fast path's refusal is if-conversion (`emit/lower/predicate.rs`). These
 // pin the values on Metal and that a world-scale dispatch of them does not hang the GPU.
 
-/// The native host's options as they are by default, whatever the environment: the paired form off,
-/// if-conversion, synchronized loops and communicating waves on.
+/// The native host's fast-path forms, whatever the environment: if-conversion, synchronized loops
+/// and communicating waves on, and the paired form off (it is on by default since #2, but these
+/// tests are about what the fast path translates before lockstep's retry).
 fn default_forms() -> baremetal_shader::emit::Options {
     baremetal_shader::emit::Options {
         paired_waves: false,
