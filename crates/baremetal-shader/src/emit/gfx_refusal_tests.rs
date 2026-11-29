@@ -953,7 +953,9 @@ fn descriptor_dwords_read_as_data_are_served() {
 /// read after the join under the condition that guarded the write (the console compiler reuses
 /// the register; the condition is a run-time value, so no constant proves the other edge dead):
 /// refused by default, naming the dword, and translated with `BAREMETAL_STALE_JOINS=1`, which
-/// takes the join as two variables sharing a register.
+/// takes the join as two variables sharing a register. The dword is dword 7 of an eight-dword
+/// load of a buffer's descriptor (a buffer's dword 3 has the host's nominal word now). Only the
+/// outcome is checked: these helpers do not run the program, so the 0 the edge brings is not.
 #[test]
 fn a_join_of_data_with_a_stale_descriptor_dword_translates_with_stale_joins() {
     use crate::native::tests::{fspx, fspx_resource};
@@ -962,17 +964,17 @@ fn a_join_of_data_with_a_stale_descriptor_dword_translates_with_stale_joins() {
         0x7E04_0280, // v_mov_b32 v2, 0
         0xF408_0202,
         0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
-        0xF408_0302,
-        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0xF40C_0302,
+        0xFA00_0020, // s_load_dwordx8 s[12:19], s[4:5], 0x20 (the buffer is s[12:15])
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         0xE030_1000,
         0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 offen
         0xBF06_800C, // s_cmp_eq_u32 s12, 0
         0xBF85_0001, // s_cbranch_scc1 past the write
-        0xBE8F_0387, // s_mov_b32 s15, 7 (the register of the descriptor's dword 3, reused)
+        0xBE93_0387, // s_mov_b32 s19, 7 (the register of the load's dword 7, reused)
         0xBF06_800C, // s_cmp_eq_u32 s12, 0
         0xBF85_0001, // s_cbranch_scc1 past the read
-        0x7E04_020F, // v_mov_b32 v2, s15
+        0x7E04_0213, // v_mov_b32 v2, s19
         0xBF8C_3F70, // s_waitcnt vmcnt(0)
         0x4A02_0501, // v_add_nc_u32 v1, v1, v2
         0xE070_0000,
@@ -986,7 +988,7 @@ fn a_join_of_data_with_a_stale_descriptor_dword_translates_with_stale_joins() {
     lower::STALE_JOINS.set(Some(false));
     let err = translate_with(&container, Options::default()).err();
     assert!(
-        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a buffer's dword 3 (format and type)")),
+        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
         "{err:?}"
     );
     lower::STALE_JOINS.set(Some(true));
