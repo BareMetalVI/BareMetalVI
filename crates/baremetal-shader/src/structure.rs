@@ -1590,8 +1590,7 @@ impl<'a> Lanes<'a> {
             SplitPair::Select { scc, a, c } => {
                 let (a, d0) = eval_pair(self, a.0, a.1)?;
                 let (c, d1) = eval_pair(self, c.0, c.1)?;
-                let born = self.born(scc);
-                let u = self.b.atom(Atom::Uniform(scc), born);
+                let u = self.select_scc(scc);
                 Some((self.b.ite(u, a, c), d0 || d1))
             }
             SplitPair::Bin {
@@ -1911,8 +1910,7 @@ impl<'a> Lanes<'a> {
                 let (old, d) = self.operand(inst, &dst_op?)?;
                 derived |= d;
                 let scc = inst.read(Reg::Scc)?;
-                let born = self.born(scc);
-                let u = self.b.atom(Atom::Uniform(scc), born);
+                let u = self.select_scc(scc);
                 (self.b.ite(u, a, old), None)
             }
             "not" => {
@@ -1931,8 +1929,7 @@ impl<'a> Lanes<'a> {
             "cselect" => {
                 let (a, c) = (arg(0, self)?, arg(1, self)?);
                 let scc = inst.read(Reg::Scc)?;
-                let born = self.born(scc);
-                let u = self.b.atom(Atom::Uniform(scc), born);
+                let u = self.select_scc(scc);
                 (self.b.ite(u, a, c), None)
             }
             _ => {
@@ -1947,6 +1944,21 @@ impl<'a> Lanes<'a> {
             derived,
             scc,
         })
+    }
+
+    /// Condition of a scalar select (`s_cselect` / `s_cmov`): when `scc` comes from a pixel
+    /// discard (`self.kills`), use the same surviving+helper mask (`self.scc_lane`) that the
+    /// discard's closing branch uses instead of introducing `Atom::Uniform(scc)` (the raw
+    /// mask-op SCC) as a spurious guard on the fallthrough path.
+    fn select_scc(&mut self, scc: Value) -> Bool {
+        if !self.lockstep
+            && self.defs.get(&scc).is_some_and(|at| self.kills.contains(at))
+            && let Some(&m) = self.scc_lane.get(&scc)
+        {
+            return m;
+        }
+        let born = self.born(scc);
+        self.b.atom(Atom::Uniform(scc), born)
     }
 
     fn combine(&mut self, f: &str, a: Bool, c: Bool) -> Option<Bool> {
@@ -2264,12 +2276,79 @@ impl<'a> Lanes<'a> {
         false
     }
 
+    /// Whether `inst` reads `EXEC` as a non-zero constant bitmask set directly (not masked with
+    /// entry `EXEC`, which on a partial wave may have that bit off). On the hardware a wave-wide
+    /// `s_cbranch_execz` on such a mask is never taken (`Bool::FALSE`) and `s_cbranch_execnz` is
+    /// always taken (`Bool::TRUE`); treating it as a per-lane branch skips wave-wide scalar writes
+    /// (such as `v_readfirstlane_b32`) on all other lanes.
+    fn nonzero_const_exec(&self, inst: &Inst) -> bool {
+        let Some((lo, hi)) = self.key(|r| inst.read(r), EXEC) else {
+            return false;
+        };
+        let Some(c0) = self.const_exec_half(lo) else {
+            return false;
+        };
+        if !self.p.wave64 {
+            return c0 != 0;
+        }
+        let Some(c1) = self.const_exec_half(hi) else {
+            return false;
+        };
+        (c0 | c1) != 0
+    }
+
+    /// 32-bit constant half of an `EXEC` bitmask, following `s_mov_b64` register copies as well
+    /// as [`Self::const32`] (constants, `s_mov_b32`, `s_movk_i32`, `s_bfm_*`, spills).
+    fn const_exec_half(&self, mut v: Value) -> Option<u32> {
+        for _ in 0..16 {
+            if let Some(c) = self.const32(v) {
+                return Some(c);
+            }
+            if let Some(next) = self.unwrap_half_step(v) {
+                v = next;
+                continue;
+            }
+            let &(b, i) = self.defs.get(&v)?;
+            let inst = &self.p.blocks[b].insts[i];
+            let Fields::Sop { src, .. } = &inst.fields else {
+                return None;
+            };
+            let high = inst.writes.iter().position(|&(_, x)| x == v)? as u8;
+            match (inst.name(), src.as_slice()) {
+                ("s_mov_b64", [Operand::Scalar { code, .. }]) if *code != NULL => {
+                    v = inst.read(Reg::S(code + high))?;
+                }
+                ("s_mov_b32", [Operand::Scalar { code, .. }]) if *code != NULL => {
+                    v = inst.read(Reg::S(*code))?;
+                }
+                ("s_mov_b64", [Operand::Scalar { code: NULL, .. }]) => return Some(0),
+                ("s_mov_b64", [Operand::Literal(x)]) => {
+                    return Some(if high == 0 { *x } else { 0 });
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// The per-lane condition under which a block's closing branch is taken.
     fn branch(&mut self, inst: &Inst) -> Bool {
         let exec = self.exec(inst);
         match inst.name() {
-            "s_cbranch_execz" => self.b.not(exec),
-            "s_cbranch_execnz" => exec,
+            "s_cbranch_execz" => {
+                if self.nonzero_const_exec(inst) {
+                    Bool::FALSE
+                } else {
+                    self.b.not(exec)
+                }
+            }
+            "s_cbranch_execnz" => {
+                if self.nonzero_const_exec(inst) {
+                    Bool::TRUE
+                } else {
+                    exec
+                }
+            }
             n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
                 let vcc = match self.key(|r| inst.read(r), VCC) {
                     Some(k) => self.mask(k).0,
@@ -3110,6 +3189,99 @@ mod tests {
     }
 
     #[test]
+    fn discard_cselect_and_cmov_use_discard_lane_mask_instead_of_uniform_scc() {
+        // Pixel discard followed by `s_cselect_b64 exec, exec, 0; s_cbranch_scc0 .kill_exit`:
+        // `s_andn2_b64` lowers to a host `discard` and keeps `s[4:5]` as the surviving+helper
+        // mask (`scc_lane`). `s_cselect_b64` reading that same SCC must use `scc_lane` too,
+        // leaving the fallthrough block unguarded instead of guarding it with `Atom::Uniform(scc)`.
+        let p = build(
+            &[
+                0xBE84_047E, // s_mov_b64 s[4:5], exec
+                0xBEFE_0A7E, // s_wqm_b64 exec, exec
+                0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0
+                0x8A84_6A04, // s_andn2_b64 s[4:5], s[4:5], vcc
+                0x85FE_807E, // s_cselect_b64 exec, exec, 0
+                0xBF84_0002, // s_cbranch_scc0 -> kill_exit (skip 2 words)
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+                0xF800_0890,
+                0x0000_0000, // kill_exit: exp null off, off, off, off done
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        assert!(!has_any_opaque(&s));
+        assert_eq!(s.discards.len(), 1);
+        assert!(s.discards.contains_key(&(0, 3)));
+        assert_eq!(
+            s.guards[1][0], None,
+            "fallthrough after discard s_cselect must not be guarded by raw SCC"
+        );
+        assert!(matches!(
+            s.exits[0],
+            LaneExit::Branch {
+                when: Bool::FALSE,
+                ..
+            }
+        ));
+
+        // Same for `s_cmov_b64` reading the discard's SCC.
+        let p = build(
+            &[
+                0xBE84_047E, // s_mov_b64 s[4:5], exec
+                0xBEFE_0A7E, // s_wqm_b64 exec, exec
+                0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0
+                0xBE86_0480, // s_mov_b64 s[6:7], 0
+                0x8A84_6A04, // s_andn2_b64 s[4:5], s[4:5], vcc
+                0xBE86_067E, // s_cmov_b64 s[6:7], exec
+                0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+                0xBF84_0002, // s_cbranch_scc0 -> kill_exit (skip 2 words)
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+                0xF800_0890,
+                0x0000_0000, // kill_exit: exp null off, off, off, off done
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        assert!(!has_any_opaque(&s));
+        assert_eq!(s.discards.len(), 1);
+        assert!(s.discards.contains_key(&(0, 4)));
+        assert_eq!(
+            s.guards[1][0], None,
+            "fallthrough after discard s_cmov must not be guarded by raw SCC"
+        );
+
+        // Negative: a non-discard `s_andn2_b64` (branch target is NOT a kill exit) must keep
+        // `Atom::Uniform(scc)` on `s_cselect_b64`, because its wave-wide SCC is 1 in every lane
+        // whenever any lane survives (not per-lane).
+        let p = build(
+            &[
+                0xBE84_047E, // s_mov_b64 s[4:5], exec
+                0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0
+                0x8A84_6A04, // s_andn2_b64 s[4:5], s[4:5], vcc
+                0x85FE_807E, // s_cselect_b64 exec, exec, 0
+                0xBF84_0002, // s_cbranch_scc0 -> other (skip 2 words)
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+                0x7E02_0282, // other: v_mov_b32_e32 v1, 2 (not a kill exit)
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        assert!(s.discards.is_empty());
+        let scc = p.blocks[0].insts[2].write(Reg::Scc).unwrap();
+        let g = s.guards[1][0].expect("non-discard s_cselect must keep Atom::Uniform(scc)");
+        assert_eq!(
+            s.bools.node(g),
+            Some((Atom::Uniform(scc), Bool::FALSE, Bool::TRUE))
+        );
+    }
+
+    #[test]
     fn spilled_wave64_masks_and_partial_spills_resolve_without_opaque() {
         // Direct spill of exec_lo/exec_hi + restore + s_not_b64 + s_cmp_eq_u64 (no EXEC touch on use).
         let p = build(
@@ -3477,6 +3649,80 @@ mod tests {
         assert_eq!(b.given(f, Bool::TRUE), f);
         let _ = b.given(f, Bool::FALSE);
         assert_eq!(b.given(Bool::TRUE, known), Bool::TRUE);
+    }
+
+    #[test]
+    fn nonzero_constant_exec_branch_is_not_per_lane() {
+        // Wave64: `s_mov_b64 exec, 1` saved in `s[8:9]` and restored before `s_cbranch_execz`
+        // (the title's NGG/mesh epilogue): EXEC is unconditionally non-zero, so `s_cbranch_execz`
+        // is never taken (`Bool::FALSE`) while the body's vector ops keep their lane-0 guard.
+        let p = build(
+            &[
+                0xBEFE_0481, // s_mov_b64 exec, 1
+                0xBE88_047E, // s_mov_b64 s[8:9], exec
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+                0xBF88_0002, // s_cbranch_execz +2 (skip next 2 dwords)
+                0x7E02_0287, // v_mov_b32 v1, 7
+                0x7E10_0501, // v_readfirstlane_b32 s8, v1
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch { when, not_taken, .. } = s.exits[0] else {
+            panic!("{:?}", s.exits);
+        };
+        assert_eq!(when, Bool::FALSE);
+        // The body's `v_mov_b32 v1, 7` stays guarded to lane 0 (`Atom::Constant(1)`).
+        let g = s.guards[not_taken][0].expect("body vector op stays guarded to lane 0");
+        assert_eq!(s.bools.support(g), vec![Atom::Constant(1)]);
+
+        // `s_cbranch_execnz` on a non-zero constant EXEC is always taken (`Bool::TRUE`).
+        let p_nz = build(
+            &[
+                0xBEFE_0481, // s_mov_b64 exec, 1
+                0xBF89_0001, // s_cbranch_execnz +1
+                0x7E02_0287, // v_mov_b32 v1, 7
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s_nz = structure(&p_nz).unwrap();
+        assert!(matches!(s_nz.exits[0], LaneExit::Branch { when: Bool::TRUE, .. }));
+
+        // Wave32 copy chain: `s_mov_b32 exec_lo, 1` -> `s8` -> `exec_lo` -> `s_cbranch_execz`.
+        let p32 = build(
+            &[
+                0xBEFE_0381, // s_mov_b32 exec_lo, 1
+                0xBE88_037E, // s_mov_b32 s8, exec_lo
+                0xBEFE_0308, // s_mov_b32 exec_lo, s8
+                0xBF88_0001, // s_cbranch_execz +1
+                0x7E02_0287, // v_mov_b32 v1, 7
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let s32 = structure(&p32).unwrap();
+        assert!(matches!(s32.exits[0], LaneExit::Branch { when: Bool::FALSE, .. }));
+
+        // Masking entry EXEC (`s_and_saveexec_b64`) is NOT a direct constant move: a partial wave
+        // may have bit 0 off at entry, so the branch stays per-lane.
+        let p_and = build(
+            &[
+                0xBE88_2481, // s_and_saveexec_b64 s[8:9], 1
+                0xBF88_0001, // s_cbranch_execz +1
+                0x7E02_0287, // v_mov_b32 v1, 7
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s_and = structure(&p_and).unwrap();
+        let LaneExit::Branch { when, .. } = s_and.exits[0] else {
+            panic!("{:?}", s_and.exits);
+        };
+        assert_eq!(s_and.bools.support(when), vec![Atom::Constant(1)]);
     }
 
     #[test]
