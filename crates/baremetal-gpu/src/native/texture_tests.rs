@@ -3418,7 +3418,7 @@ fn views_of_one_texture_share_one_copy_counted_once() {
     }
     let a = t.texture_of(key).unwrap();
     assert!(std::rc::Rc::ptr_eq(&a, &t.texture_of(key).unwrap()), "one host texture");
-    assert_eq!(t.budget.live, info.size as u64, "counted once, all mips");
+    assert_eq!(t.budget.live, t.textures[&key].host_bytes, "counted once, all mips");
 }
 
 /// Views of memory the title placed itself are keyed by address and resource description, not
@@ -3462,21 +3462,23 @@ fn textures_over_one_memory_each_hold_a_copy_of_their_own() {
     }
     let (ta, tb, tc) = (t.texture_of(a as usize).unwrap(), t.texture_of(b as usize).unwrap(), t.texture_of(kc).unwrap());
     assert!(!std::rc::Rc::ptr_eq(&ta, &tb) && !std::rc::Rc::ptr_eq(&ta, &tc), "three host textures");
-    let counted = (ia.size + ib.size + ic.size) as u64;
+    let counted = t.textures[&(a as usize)].host_bytes
+        + t.textures[&(b as usize)].host_bytes
+        + t.textures[&kc].host_bytes;
     assert_eq!(t.budget.live, counted);
     let under = distinct_bytes(vec![(ia.memory as usize, ia.size), (ib.memory as usize, ib.size), (ic.memory as usize, ic.size)]);
     assert_eq!(under, ia.size as u64, "all three lie in the first one's 16 KiB");
     assert!(counted > under);
     assert_eq!(t.memory_under_copies(), (under, 0), "what the trace logs");
-    // The same pool pages mapped at a second title address: a texture there is over the same
-    // bytes, and counts once too.
+    // The same pool pages mapped at a second title address: an identical texture there shares
+    // the first host texture (until either address is remapped), and counts once.
     let info = PoolInfo { id: 9141, base: pool.mem.primary as usize, len: pool.mem.len, memory_entry: None };
     t.host.memory().mapped(pool.mem.primary as usize, pool.mem.len, &info, 0);
     let d = crate::resource::test_texture_at(pool.mem.primary as u64, (64, 64), 1, 28, Swizzle::LINEAR.0, 0);
     let id = crate::resource::texture_info(d).unwrap();
     t.texture_created(d as usize, id.clone());
     assert!(t.realize(d as usize));
-    assert_eq!(t.budget.live, counted + id.size as u64);
+    assert_eq!(t.budget.live, counted, "VA alias over same pool offset shares one host texture");
     assert_eq!(t.memory_under_copies(), (under, 0), "one memory at two addresses");
 }
 
