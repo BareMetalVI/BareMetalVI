@@ -257,7 +257,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
         match lower_program(parts, guessed, false, keep) {
             Err(ShaderError::Unsupported { what, .. })
                 if eligible && console::retry_reason(what) => why = what,
-            Err(original @ ShaderError::Unsupported { what: DIVERGENT_EXCHANGE, .. })
+            Err(original @ ShaderError::Unsupported { what: DIVERGENT_EXCHANGE | SPLIT_LDS, .. })
                 if predicate::eligible(parts) && predicate::enabled(parts, options) =>
             {
                 let result = crate::structure::structure_console(parts.p).and_then(|st| {
@@ -277,7 +277,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
                 return if predicate::scheduled(parts.p) { result } else { result.or(Err(original)) };
             }
             result => {
-                if trace && matches!(result, Err(ShaderError::Unsupported { what: DIVERGENT_EXCHANGE, .. })) {
+                if trace && matches!(result, Err(ShaderError::Unsupported { what: DIVERGENT_EXCHANGE | SPLIT_LDS, .. })) {
                     let why = predicate::ineligible(parts).unwrap_or_else(|| "switched off".into());
                     eprintln!("console if-conversion: not tried: {why}");
                 }
@@ -1314,16 +1314,28 @@ impl<'a> Lower<'a> {
             // passes between its lanes without a barrier.
             let mut synced = false;
             host32 = x.wave32_host && x.native.wave64;
-            if (x.narrow_waves || host32) && one_wave && lanes > 32 && s.lds_dwords > 0 {
+            paired = host32 && x.st.paired && !one_wave && lanes.is_multiple_of(64);
+            if ((x.narrow_waves && one_wave) || (host32 && !paired)) && lanes > 32 && s.lds_dwords > 0 {
                 // shortcut: a read in divergent code of what divergent code
                 // wrote gets no barrier (none could be placed there); the
                 // program then runs as before.
                 if x.st.lockstep {
                     split_barriers = super::lockstep::lds_barriers(p);
                     synced = true;
-                } else if let Some(b) = split_wave_barriers(p, x.st) {
-                    split_barriers = b;
-                    synced = true;
+                } else {
+                    let uniform = if one_wave {
+                        wave_blocks(p, x.st)
+                    } else {
+                        let mut u = once_blocks(p);
+                        for (o, at_barrier) in u.iter_mut().zip(barrier_blocks(p, x.st, &cs)) {
+                            *o |= at_barrier;
+                        }
+                        u
+                    };
+                    if let Some(b) = split_wave_barriers_in(p, &uniform) {
+                        split_barriers = b;
+                        synced = true;
+                    }
                 }
             }
             // A host whose waves are narrower than WaveSize(64) does not run
@@ -1333,7 +1345,6 @@ impl<'a> Lower<'a> {
             if host32 {
                 // Lockstep's paired form for several console waves (`lower/paired.rs`): one host
                 // wave per console wave, nothing exchanged between host waves.
-                paired = x.st.paired && !one_wave && lanes.is_multiple_of(64);
                 if paired {
                     s.host_threads = Some([lanes / 2, 1, 1]);
                     // A dispatch of thread counts divides each dimension by the host group the
@@ -1350,7 +1361,7 @@ impl<'a> Lower<'a> {
                     && (console_lanes || super::wave::has_sections(p) || x.st.lockstep);
                 // No host wave is 64 lanes: LDS a wave shares unsynced
                 // cannot run.
-                if one_wave && lanes > 32 && s.lds_dwords > 0 && !synced && !console_cf {
+                if !paired && lanes > 32 && s.lds_dwords > 0 && !synced && !console_cf {
                     refuse = Some(SPLIT_LDS);
                 }
                 console_lanes |= halves || paired;
@@ -2674,6 +2685,9 @@ impl<'a> Lower<'a> {
                 .filter(|&q| self.block[q].is_some())
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+            if self.paired {
+                self.lds_last = (!preds.is_empty()).then_some(true);
+            }
             self.each_lane(|l| {
                 for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                     let val = match phi.reg {
@@ -19765,21 +19779,55 @@ pub(crate) fn wave_blocks(p: &Program, st: &Structured) -> Vec<bool> {
 /// at its end syncs there when a successor is not one, so divergent code
 /// after it reads clean LDS. `None`: a read in divergent code may see a
 /// write made in divergent code since the last such block.
+#[cfg(test)]
 pub(crate) fn split_wave_barriers(p: &Program, st: &Structured) -> Option<Set<(usize, usize)>> {
+    split_wave_barriers_in(p, &wave_blocks(p, st))
+}
+
+/// Non-returning LDS atomics whose updates commute across host waves without an intermediate
+/// barrier when no other LDS access intervenes since the last barrier.
+fn commutative_lds_atomic(name: &str) -> Option<u8> {
+    match name {
+        "ds_add_u32" | "ds_sub_u32" => Some(1),
+        "ds_and_b32" => Some(2),
+        "ds_or_b32" => Some(3),
+        "ds_xor_b32" => Some(4),
+        "ds_min_i32" => Some(5),
+        "ds_max_i32" => Some(6),
+        "ds_min_u32" => Some(7),
+        "ds_max_u32" => Some(8),
+        _ => None,
+    }
+}
+
+fn split_wave_barriers_in(p: &Program, uniform: &[bool]) -> Option<Set<(usize, usize)>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Clean,
+        Commutative(u8),
+        Dirty,
+    }
+    let join = |a: State, b: State| match (a, b) {
+        (State::Clean, x) | (x, State::Clean) => x,
+        (State::Commutative(x), State::Commutative(y)) if x == y => State::Commutative(x),
+        _ => State::Dirty,
+    };
     let n = p.blocks.len();
     let succ = |b: usize| p.blocks[b].exit.successors();
-    let uniform = wave_blocks(p, st);
     let order = crate::ir::reverse_postorder(&p.blocks);
-    let mut dirty_out = vec![false; n];
+    let mut state_out = vec![State::Clean; n];
     loop {
         let mut at = Set::default();
         let mut changed = false;
         for &b in &order {
-            let mut dirty = p.blocks[b].preds.iter().any(|&q| dirty_out[q]);
+            let mut state = p.blocks[b]
+                .preds
+                .iter()
+                .fold(State::Clean, |acc, &q| join(acc, state_out[q]));
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 let name = inst.name();
                 if name == "s_barrier" {
-                    dirty = false;
+                    state = State::Clean;
                 }
                 if !matches!(inst.fields, Fields::Ds { .. })
                     || name.starts_with("ds_swizzle")
@@ -19787,19 +19835,38 @@ pub(crate) fn split_wave_barriers(p: &Program, st: &Structured) -> Option<Set<(u
                 {
                     continue;
                 }
-                if dirty && !name.starts_with("ds_write") {
+                if let Some(op) = commutative_lds_atomic(name) {
+                    if state != State::Clean && state != State::Commutative(op) {
+                        if !uniform[b] {
+                            return None;
+                        }
+                        at.insert((b, i));
+                    }
+                    state = State::Commutative(op);
+                    continue;
+                }
+                let conflict = if name.starts_with("ds_write") {
+                    matches!(state, State::Commutative(_))
+                } else {
+                    state != State::Clean
+                };
+                if conflict {
                     if !uniform[b] {
                         return None;
                     }
                     at.insert((b, i));
                 }
-                dirty = !name.starts_with("ds_read");
+                state = if name.starts_with("ds_read") {
+                    State::Clean
+                } else {
+                    State::Dirty
+                };
             }
-            if dirty && uniform[b] && succ(b).iter().any(|&s| !uniform[s]) {
+            if state != State::Clean && uniform[b] && succ(b).iter().any(|&s| !uniform[s]) {
                 at.insert((b, p.blocks[b].insts.len()));
-                dirty = false;
+                state = State::Clean;
             }
-            changed |= std::mem::replace(&mut dirty_out[b], dirty) != dirty;
+            changed |= std::mem::replace(&mut state_out[b], state) != state;
         }
         if !changed {
             return Some(at);
