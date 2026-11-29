@@ -49,14 +49,123 @@ fn render_stages(bits: u8) -> MTLRenderStages {
     s
 }
 
-/// A fence chaining the encoders of one command buffer, and whether one has run: what a pass waits
-/// for and updates when the queue's buffers are made resident by a set instead of named.
-struct Order {
-    fence: Option<Retained<ProtocolObject<dyn MTLFence>>>,
-    started: Cell<bool>,
+type MtlFence = Retained<ProtocolObject<dyn MTLFence>>;
+
+/// Fences ordering the encoders of one command buffer when the queue's buffers are made resident
+/// by a set instead of named: one fence chaining every encoder by default, or two waves when
+/// `BAREMETAL_FENCE_ON_BARRIER=1` is set so passes with no title barrier between them can overlap.
+pub(crate) struct Order<'a> {
+    dev: &'a ProtocolObject<dyn MTLDevice>,
+    single: Option<(MtlFence, Cell<bool>)>,
+    prev_wave: RefCell<Vec<MtlFence>>,
+    curr_wave: RefCell<Vec<MtlFence>>,
 }
 
-type Ordering<'a> = Option<(&'a ProtocolObject<dyn MTLFence>, &'a Cell<bool>)>;
+impl<'a> Order<'a> {
+    fn new(dev: &'a ProtocolObject<dyn MTLDevice>, fence_on_barrier: bool) -> Self {
+        Self {
+            dev,
+            single: (!fence_on_barrier).then(|| dev.newFence().map(|f| (f, Cell::new(false)))).flatten(),
+            prev_wave: RefCell::new(Vec::new()),
+            curr_wave: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn barrier(&self) {
+        if self.single.is_some() {
+            return;
+        }
+        let mut curr = self.curr_wave.borrow_mut();
+        if !curr.is_empty() {
+            let mut prev = self.prev_wave.borrow_mut();
+            prev.clear();
+            std::mem::swap(&mut *prev, &mut *curr);
+        }
+    }
+
+    fn reset_piece(&self) {
+        if let Some((_, started)) = &self.single {
+            started.set(false);
+        }
+        self.prev_wave.borrow_mut().clear();
+        self.curr_wave.borrow_mut().clear();
+    }
+
+    fn wait_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        if let Some((f, started)) = &self.single {
+            if started.get() {
+                e.waitForFence(f);
+            }
+            return;
+        }
+        for f in self.prev_wave.borrow().iter() {
+            e.waitForFence(f);
+        }
+    }
+
+    fn update_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        if let Some((f, started)) = &self.single {
+            e.updateFence(f);
+            started.set(true);
+            return;
+        }
+        if let Some(f) = self.dev.newFence() {
+            e.updateFence(&f);
+            self.curr_wave.borrow_mut().push(f);
+        }
+    }
+
+    fn wait_blit(&self, e: &ProtocolObject<dyn MTLBlitCommandEncoder>) {
+        if let Some((f, started)) = &self.single {
+            if started.get() {
+                e.waitForFence(f);
+            }
+            return;
+        }
+        for f in self.prev_wave.borrow().iter() {
+            e.waitForFence(f);
+        }
+    }
+
+    fn update_blit(&self, e: &ProtocolObject<dyn MTLBlitCommandEncoder>) {
+        if let Some((f, started)) = &self.single {
+            e.updateFence(f);
+            started.set(true);
+            return;
+        }
+        if let Some(f) = self.dev.newFence() {
+            e.updateFence(&f);
+            self.curr_wave.borrow_mut().push(f);
+        }
+    }
+
+    fn wait_render(&self, e: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
+        let stages = MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh;
+        if let Some((f, started)) = &self.single {
+            if started.get() {
+                e.waitForFence_beforeStages(f, stages);
+            }
+            return;
+        }
+        for f in self.prev_wave.borrow().iter() {
+            e.waitForFence_beforeStages(f, stages);
+        }
+    }
+
+    fn update_render(&self, e: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
+        if let Some((f, started)) = &self.single {
+            e.updateFence_afterStages(f, MTLRenderStages::Fragment);
+            started.set(true);
+            return;
+        }
+        if let Some(f) = self.dev.newFence() {
+            e.updateFence_afterStages(&f, MTLRenderStages::Fragment);
+            self.curr_wave.borrow_mut().push(f);
+        }
+    }
+}
+
+type Ordering<'a> = Option<&'a Order<'a>>;
 
 /// `IRDescriptorTableEntry`: `{ gpuVA, textureViewID, metadata }`.
 const ENTRY: usize = 24;
@@ -804,6 +913,37 @@ fn size(a: [usize; 3]) -> MTLSize {
     }
 }
 
+/// Typed buffer views that start inside their texture buffer's alignment, by format, byte past
+/// the aligned start and whether the entry took them (an element offset) or fell back to a raw
+/// entry (offset not a multiple of the element, or more than 255 elements in). Logged at the
+/// 1st, 2nd, 4th, ... and then every 4096th view of each, with the running count.
+fn note_unaligned_typed_view(format: Format, offset: usize, align: usize, size: u32, fits: bool) -> u64 {
+    type Seen = std::collections::HashMap<(Format, usize, bool), u64>;
+    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    let past = offset % align;
+    let count = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let n = seen.get_or_insert_with(Default::default).entry((format, past, fits)).or_insert(0);
+        *n += 1;
+        *n
+    };
+    if count.is_power_of_two() || count.is_multiple_of(4096) {
+        let offset = format!("{offset:#x}");
+        if fits {
+            tracing::info!(
+                offset, align, past, ?format, size, count,
+                "typed buffer view offset is not aligned for MTLTextureTypeTextureBuffer; aligned texture buffer and an element offset in the entry"
+            );
+        } else {
+            tracing::warn!(
+                offset, align, past, ?format, size, count,
+                "typed buffer view offset is not aligned for MTLTextureTypeTextureBuffer; falling back to raw buffer entry (typed loads read 0, stores are lost)"
+            );
+        }
+    }
+    count
+}
+
 impl Metal {
     pub fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Descriptor) {
         self.heap_entry(heap, index, entry.words, entry.keep.clone(), entry.kind, entry.can_write);
@@ -983,6 +1123,10 @@ impl Metal {
         attached_heaps: &mut Vec<*const Heap>,
         after: Option<(&ProtocolObject<dyn MTLSharedEvent>, u64)>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, String> {
+        #[cfg(test)]
+        if after.is_some_and(|(_, piece)| FAIL_AFTER_PIECE.with(|f| f.get()) == Some(piece)) {
+            return Err("no command buffer (test)".to_string());
+        }
         let cb = self.new_command_buffer(queue)?;
         attached_heaps.clear();
         for (f, v) in waits {
@@ -1243,6 +1387,8 @@ impl Metal {
         root: &RootArgs,
         heaps: &Heaps<'_, Metal>,
         statics: Option<&StaticSamplers>,
+        bound_heaps: &mut [Option<usize>; 2],
+        bound_static: &mut Option<usize>,
     ) {
         let root = StaticSamplers::args(statics, &root.0);
         if !root.is_empty() {
@@ -1256,15 +1402,26 @@ impl Metal {
             };
         }
         if let Some(t) = StaticSamplers::table(statics) {
-            e.useResource_usage(t, MTLResourceUsage::Read);
+            let key = t as *const ProtocolObject<dyn MTLResource> as usize;
+            if *bound_static != Some(key) {
+                e.useResource_usage(t, MTLResourceUsage::Read);
+                *bound_static = Some(key);
+            }
         }
-        for (h, slot) in [
+        for (i, (h, slot)) in [
             (heaps.resource, HEAP_SLOT[0]),
             (heaps.sampler, HEAP_SLOT[1]),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if let Some(h) = h {
-                // SAFETY: a live buffer at an in-range slot.
-                unsafe { e.setBuffer_offset_atIndex(Some(&h.buf), 0, slot) };
+                let key = Retained::as_ptr(&h.buf) as *const u8 as usize;
+                if bound_heaps[i] != Some(key) {
+                    // SAFETY: a live buffer at an in-range slot.
+                    unsafe { e.setBuffer_offset_atIndex(Some(&h.buf), 0, slot) };
+                    bound_heaps[i] = Some(key);
+                }
             }
         }
     }
@@ -1521,36 +1678,37 @@ impl ResourceBackend for Metal {
             .minimumTextureBufferAlignmentForPixelFormat(pf)
             .max(elem_bytes);
         let offset = title as usize - buffer.base as usize;
-        let max_elems = (buffer.buf.length().saturating_sub(offset)) / elem_bytes;
-        let width = ((size as usize) / elem_bytes).min(max_elems).min(1 << 26);
-        if width == 0 {
+        // A texture buffer must start at a multiple of `align` (16 bytes here). A view that starts
+        // inside a 16-byte unit gets one that starts at the multiple below, and the entry's
+        // metadata says how many elements past its start the view begins
+        // (`IRDescriptorTableSetBufferView`'s `textureViewOffsetInElements`, bits 32-39, at most
+        // 255), which the converter adds to every typed index (when told to; see `Msc`). Before,
+        // such views fell back to a raw entry, whose texture is the heap's empty one: typed loads
+        // read 0 and typed stores went nowhere.
+        let start = offset / align * align;
+        let skip_bytes = offset - start;
+        let skip = skip_bytes / elem_bytes;
+        let elems = size as usize / elem_bytes;
+        if elems == 0 {
             self.write_buffer(heap, index, buffer, title, size);
             return false;
         }
-        if !offset.is_multiple_of(align) {
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::warn!(
-                    offset = format!("{offset:#x}"),
-                    align,
-                    ?format,
-                    size,
-                    "typed buffer view offset is not aligned for MTLTextureTypeTextureBuffer; falling back to raw buffer entry (first time)"
-                );
-            } else {
-                tracing::debug!(
-                    offset = format!("{offset:#x}"),
-                    align,
-                    ?format,
-                    size,
-                    "typed buffer view offset is not aligned for MTLTextureTypeTextureBuffer"
-                );
+        if skip_bytes != 0 {
+            let fits = skip_bytes.is_multiple_of(elem_bytes) && skip <= 255;
+            note_unaligned_typed_view(format, offset, align, size, fits);
+            if !fits {
+                self.write_buffer(heap, index, buffer, title, size);
+                return false;
             }
+        }
+        let max_elems = buffer.buf.length().saturating_sub(start) / elem_bytes;
+        let width = (elems + skip).min(max_elems).min(1 << 26);
+        if width <= skip {
             self.write_buffer(heap, index, buffer, title, size);
             return false;
         }
-        let key = (offset, width, pf.0, writable);
+        // Keyed by the texture's own start: views that share a unit and a width share a texture.
+        let key = (start, width, pf.0, writable);
         let mut views = buffer.views.borrow_mut();
         let tex = if let Some(tex) = views.get(&key) {
             frame_time::count(Metric::TexbufCached, 1);
@@ -1559,7 +1717,7 @@ impl ResourceBackend for Metal {
             let td = MTLTextureDescriptor::new();
             td.setTextureType(MTLTextureType::TypeTextureBuffer);
             td.setPixelFormat(pf);
-            // SAFETY: `width` is in `1..=(1 << 26)` and fits inside `buffer.buf`.
+            // SAFETY: `width` is in `1..=(1 << 26)` and fits inside `buffer.buf` from `start`.
             unsafe {
                 td.setWidth(width);
             }
@@ -1571,7 +1729,7 @@ impl ResourceBackend for Metal {
             td.setUsage(usage);
             let Some(tex) = buffer
                 .buf
-                .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, width * elem_bytes)
+                .newTextureWithDescriptor_offset_bytesPerRow(&td, start, width * elem_bytes)
             else {
                 self.write_buffer(heap, index, buffer, title, size);
                 return false;
@@ -1587,10 +1745,13 @@ impl ResourceBackend for Metal {
         let gpu = self.gpu_address(buffer, title);
         let tex_id = resource_id(tex.gpuResourceID());
         let keep_buf: Res = ProtocolObject::from_ref(&*buffer.buf).retain();
+        // IRDescriptorTableSetBufferView: the view's own address, the texture buffer, and
+        // metadata = size | the view's element offset in the texture << 32.
+        let metadata = u64::from(size) | (skip as u64) << 32;
         self.heap_entry(
             heap,
             index,
-            [gpu, tex_id, size as u64],
+            [gpu, tex_id, metadata],
             Some(Rc::new((keep_buf, Some(tex)))),
             Metric::MirrorTyped,
             true,
@@ -2060,6 +2221,8 @@ impl GraphicsBackend for Metal {
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        // First, so it drains last, after every local, on each return.
+        let _pool = SubmitPool::push();
         self.let_go_of_done();
         self.log_gate_stats();
         if self.trace_fails {
@@ -2067,6 +2230,21 @@ impl GraphicsBackend for Metal {
             self.trace_enc.borrow_mut().clear();
             self.trace_args.borrow_mut().clear();
         }
+        // The piece event of a split submission (see below) is made before anything else: its
+        // failure is then a submission that never committed with no queue or fence state touched
+        // (the title queues a signal again; the host pays the fills). Made after the queue's order
+        // value was raised, a failure lost that value, and every later command buffer of the
+        // queue waited for it until `recover_lost` paid it 30 s later (#10).
+        let per = self.passes_per_buffer;
+        let pieces = if per > 0 && work.passes.len() > per {
+            #[cfg(test)]
+            let event = if FAIL_PIECE_EVENT.with(|f| f.replace(false)) { None } else { self.dev.newSharedEvent() };
+            #[cfg(not(test))]
+            let event = self.dev.newSharedEvent();
+            Some(track_event(event.ok_or_else(|| SubmitFailure::uncommitted("newSharedEvent failed"))?))
+        } else {
+            None
+        };
         let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut label = String::new();
@@ -2091,6 +2269,10 @@ impl GraphicsBackend for Metal {
         // the pool's set on the queue, the title's buffers), so Metal cannot order them: this
         // command buffer starts after the previous one finished, and each encoder after the one
         // before.
+        static FENCE_ON_BARRIER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fence_on_barrier = *FENCE_ON_BARRIER.get_or_init(|| {
+            std::env::var("BAREMETAL_FENCE_ON_BARRIER").as_deref() == Ok("1")
+        });
         let set_on_queue = queue.1.get();
         let order = set_on_queue.then(|| {
             let n = queue.3.get();
@@ -2098,12 +2280,9 @@ impl GraphicsBackend for Metal {
             if n > 0 {
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
             }
-            Order {
-                fence: self.dev.newFence(),
-                started: Cell::new(false),
-            }
+            Order::new(&self.dev, fence_on_barrier)
         });
-        let order = order.as_ref().and_then(|o| o.fence.as_ref().map(|f| (&**f, &o.started)));
+        let order = order.as_ref();
         // A pass that cannot be encoded must not take the submission's fence signals and
         // bottom-of-pipe value writes with it: the title's compute queues wait for those writes,
         // and a lost one is `Unsignaled CrossQueueBarrier` (the title then dies). The failing pass
@@ -2138,12 +2317,6 @@ impl GraphicsBackend for Metal {
         // next piece, which waits for it; the last piece owes the fence signals and the order
         // event. A piece the GPU fails pays its own share on the CPU, once ([`Owed`]), so the
         // later pieces still run and nothing is paid twice.
-        let per = self.passes_per_buffer;
-        let pieces = if per > 0 && work.passes.len() > per {
-            Some(track_event(self.dev.newSharedEvent().ok_or_else(|| SubmitFailure::uncommitted("newSharedEvent failed"))?))
-        } else {
-            None
-        };
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         // BAREMETAL_PASS_TIMING: the passes' samples (not for a submission split into pieces).
         *self.samples.borrow_mut() = match (&self.pass_timing, &pieces) {
@@ -2151,7 +2324,21 @@ impl GraphicsBackend for Metal {
             _ => None,
         };
         let mut first = 0;
+        let mut wave_has_render = false;
         for (n, pass) in work.passes.iter().enumerate() {
+            // D3D12 keeps draws to the same render target in order without a barrier, so
+            // consecutive render passes never share an unchained wave under FENCE_ON_BARRIER=1.
+            let barrier_before = match pass {
+                Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before),
+                Pass::Render(rp) => rp.barrier_before || wave_has_render,
+                Pass::Blit(_) | Pass::ClearColorRects { .. } => true,
+            };
+            if let Some(o) = order
+                && barrier_before
+            {
+                o.barrier();
+                wave_has_render = false;
+            }
             let encoded = match pass {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
@@ -2171,6 +2358,12 @@ impl GraphicsBackend for Metal {
                     self.encode_color_clear_rects(&cb, target, *color, rects, set_on_queue, order, &mut attached_heaps)
                 }
             };
+            if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
+                wave_has_render = true;
+            }
+            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. }) {
+                wave_has_render = false;
+            }
             if let Err(e) = encoded {
                 // A pass that cannot be encoded (a render target with no attachments, a piece
                 // whose root arguments were never set) is dropped; the passes after it still run,
@@ -2204,7 +2397,13 @@ impl GraphicsBackend for Metal {
                 let piece_owed = self.commit_piece(queue, &cb, owed, piece, tinfo);
                 first = n + 1;
                 cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
-                    Ok(cb) => cb,
+                    Ok(cb) => {
+                        if let Some(o) = order {
+                            o.reset_piece();
+                        }
+                        wave_has_render = false;
+                        cb
+                    }
                     Err(e) => {
                         // The current piece never started: every pass from `first` on was lost,
                         // and the earlier pieces did commit. Their fills are paid once the last
@@ -2219,12 +2418,27 @@ impl GraphicsBackend for Metal {
                                 refund.extend(take_fills(ops));
                             }
                         }
-                        piece_owed.attach_refund(refund);
+                        // So are what the last piece would have raised after its passes (#10):
+                        // the queue's order event (the next command buffer of the queue waits
+                        // for it) and the submission's fence signals. Lost, the queue waited 30 s
+                        // for `recover_lost`, and a fence's waiters until the title's watchdog.
+                        let mut events = Vec::with_capacity(work.signals.len() + 1);
+                        if set_on_queue {
+                            events.push((queue.2.clone(), queue.3.get()));
+                        }
+                        let mut error = e;
+                        for (f, v) in work.signals {
+                            match f.encode_signal(&self.dev, *v) {
+                                Ok(pairs) => events.extend(pairs),
+                                Err(signal) => error = format!("{error}; a fence signal: {signal}"),
+                            }
+                        }
+                        piece_owed.attach_refund(refund, events);
                         refused = lost;
                         return Err(SubmitFailure {
                             committed: true,
                             refused,
-                            error: e,
+                            error,
                         });
                     }
                 };
@@ -2256,12 +2470,40 @@ impl GraphicsBackend for Metal {
                     }
                 }
                 Err(e) => {
+                    // Only a fence the title rewinds or repeats needs a new event here
+                    // (`Fence::encode_signal`). Its epoch is pushed only once that event exists,
+                    // and the waiters it retires first are carried and paid by a later signal,
+                    // so a retry finds nothing half done: the submission reports an error and
+                    // the title queues its lone Signal again (`Title::pump` keeps it for retry).
+                    // A copy-back fence signal lost this way is passed by the next one.
                     first_error.get_or_insert_with(|| e.to_string());
                 }
             }
         }
         let owed = std::sync::Arc::new(Owed::of(events, &work.passes[first..], work.signals.len()));
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+        // Diagnostics (`BAREMETAL_TRACE_INDIRECT_GPU`): the group counts of indirect dispatches as
+        // the GPU left them, read when the command buffer completes, by pipeline name.
+        let indirect_dispatches: Vec<(String, usize)> = match indirect_trace() {
+            Some(filter) => {
+                let names = self.pipe_names.borrow();
+                work.passes
+                    .iter()
+                    .filter_map(|p| match p {
+                        Pass::Compute(d) => Some(*d),
+                        _ => None,
+                    })
+                    .flat_map(|d| d.iter())
+                    .filter_map(|d| {
+                        let (_, at) = d.indirect?;
+                        let key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+                        let name = names.get(&key).cloned().unwrap_or_else(|| format!("{key:#x}"));
+                        IndirectTally::wants(filter, &name).then_some((name, at as usize))
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
         // A command buffer the GPU fails is logged (the first few), not silently dropped.
         let trace = self.trace_fails;
         let tinfo = trace.then(|| (serial, label.clone(), self.trace_enc.borrow().join(" | ")));
@@ -2314,6 +2556,18 @@ impl GraphicsBackend for Metal {
                         done.GPUEndTime() - done.GPUStartTime(),
                         done.kernelEndTime() - done.kernelStartTime()
                     );
+                }
+            }
+            if !indirect_dispatches.is_empty() {
+                static BY: std::sync::Mutex<Option<IndirectTally>> = std::sync::Mutex::new(None);
+                let mut by = BY.lock().unwrap_or_else(|e| e.into_inner());
+                let by = by.get_or_insert_with(|| IndirectTally::new(indirect_trace().cloned().unwrap_or_default()));
+                for (name, at) in &indirect_dispatches {
+                    // SAFETY: title memory the submission resolved; the record's first word only.
+                    let x = u64::from(unsafe { (*at as *const u32).read_volatile() });
+                    if let Some(line) = by.note(name, x) {
+                        eprintln!("{line}");
+                    }
                 }
             }
             if let Some(e) = done.error() {
@@ -2450,6 +2704,30 @@ impl Metal {
         // SAFETY: the buffer holds `len` bytes the GPU has finished writing.
         out[..len].copy_from_slice(unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), len) });
         true
+    }
+}
+
+/// An autorelease pool for one [`GraphicsBackend::submit_passes`], drained when dropped. The
+/// title's threads submit and have no pool of their own (only the pipeline-compile threads and the
+/// window loop do), so the command buffers and encoders Metal hands back autoreleased stayed alive
+/// until the thread exited: two objects or more per submission. A guard rather than
+/// `autoreleasepool(|_| ..)` so the body keeps its early returns; nothing autoreleased escapes it
+/// (the body holds what it keeps as `Retained`, and returns only Rust data). Not `Send`: a pool
+/// is popped on the thread that pushed it.
+struct SubmitPool(*mut std::ffi::c_void);
+
+impl SubmitPool {
+    fn push() -> SubmitPool {
+        // SAFETY: popped once, by `drop`, on this thread (the guard is not `Send`), and pools
+        // pushed inside it are popped first (they are scoped the same way).
+        SubmitPool(unsafe { objc2::ffi::objc_autoreleasePoolPush() })
+    }
+}
+
+impl Drop for SubmitPool {
+    fn drop(&mut self) {
+        // SAFETY: the token `push` returned, popped once.
+        unsafe { objc2::ffi::objc_autoreleasePoolPop(self.0) }
     }
 }
 
@@ -2703,6 +2981,47 @@ impl OwnedDesc {
     }
 }
 
+enum RenderStages<'a, V> {
+    Vertex(V),
+    Mesh(MeshPipelineDesc<'a>),
+}
+
+fn select_render_stages<'a, V>(
+    d: &RenderPipelineDesc<'a>,
+    crashed: impl Fn(&[u8]) -> bool,
+    vertex_stage: impl FnOnce() -> Result<(i32, V), String>,
+) -> Result<RenderStages<'a, V>, String> {
+    let refusal = "Metal's compiler crashed on it on an earlier run";
+    if d.mesh.is_none() && crashed(crash_key(d).as_bytes()) {
+        return Err(refusal.into());
+    }
+    // A mesh producer can also arrive in the vertex slot when its source program exports
+    // primitives. The converter reports the actual stage.
+    let mesh = if let Some(mesh) = &d.mesh {
+        MeshPipelineDesc { ..*mesh }
+    } else {
+        let (stage, vertex) = vertex_stage()?;
+        if stage != crate::msc::STAGE_MESH {
+            return Ok(RenderStages::Vertex(vertex));
+        }
+        MeshPipelineDesc {
+            mesh: d.vs,
+            layout: d.vs_layout,
+            amplification: None,
+            amplification_layout: None,
+            more: &[],
+        }
+    };
+    // Every pass records crashes separately. Check them all before preparing the first one.
+    if std::iter::once(mesh.mesh)
+        .chain(mesh.more.iter().map(Vec::as_slice))
+        .any(|pass| crashed(mesh_crash_key(d, &MeshPipelineDesc { mesh: pass, ..mesh }).as_bytes()))
+    {
+        return Err(refusal.into());
+    }
+    Ok(RenderStages::Mesh(mesh))
+}
+
 /// The part of a render pipeline Metal compiles: all of it may run on another thread.
 impl crate::metal::Compiler {
     /// The converted function of a stage and the converter's stage number (`IRShaderStage`).
@@ -2734,41 +3053,15 @@ impl crate::metal::Compiler {
 
     /// Both described and guessed mesh stages use the reflected mesh path on this thread.
     pub(crate) fn render(&self, d: &RenderPipelineDesc<'_>) -> Result<(RenderState, Option<MeshDispatch>), String> {
-        if crate::disk::crashed(crash_key(d).as_bytes()) {
-            return Err("Metal's compiler crashed on it on an earlier run".into());
-        }
-        // A mesh producer comes described (`d.mesh`, with an optional amplification stage: a
-        // stream pipeline's stages) or as the stage in `d.vs` (a guessed vertex program that
-        // exports primitives, translated as a mesh shader). Both are made by `mesh_pipeline`.
-        let guessed;
-        let mut vertex = None;
-        let mesh_desc = match &d.mesh {
-            Some(ms) => Some(ms),
-            None => {
-                let (stage, vf) = self.stage_function(d.vs, d.vs_layout, false)?;
-                if stage == crate::msc::STAGE_MESH {
-                    guessed = MeshPipelineDesc {
-                        mesh: d.vs,
-                        layout: d.vs_layout,
-                        amplification: None,
-                        amplification_layout: None,
-                        more: &[],
-                    };
-                    Some(&guessed)
-                } else {
-                    vertex = Some(vf);
-                    None
-                }
-            }
-        };
-        let (pso, mesh) = match (mesh_desc, vertex) {
-            (Some(ms), _) => {
-                let (pso, mut dispatch) = self.mesh_pipeline(d, ms)?;
+        let stages = select_render_stages(d, crate::disk::crashed, || self.stage_function(d.vs, d.vs_layout, false))?;
+        let (pso, mesh) = match stages {
+            RenderStages::Mesh(ms) => {
+                let (pso, mut dispatch) = self.mesh_pipeline(d, &ms)?;
                 // The further passes of a split mesh program: the same pipeline of another
                 // mesh function. Any of them failing fails the pipeline: a share of the
                 // primitives alone must never be drawn.
                 for pass in ms.more {
-                    let pass = MeshPipelineDesc { mesh: pass, more: &[], ..*ms };
+                    let pass = MeshPipelineDesc { mesh: pass, more: &[], ..ms };
                     let (state, other) = self.mesh_pipeline(d, &pass)?;
                     if (other.threads, other.object_threads) != (dispatch.threads, dispatch.object_threads) {
                         return Err("the passes of a split mesh program differ in their thread groups".into());
@@ -2777,11 +3070,10 @@ impl crate::metal::Compiler {
                 }
                 (pso, Some(dispatch))
             }
-            (None, Some(vf)) => {
+            RenderStages::Vertex(vf) => {
                 let ff = d.ps.map(|ps| self.stage_function(ps, d.ps_layout, d.needs_dual_source()).map(|f| f.1)).transpose()?;
                 (self.vertex_pipeline(d, &vf, ff.as_deref())?, None)
             }
-            (None, None) => unreachable!("a vertex function or a mesh stage"),
         };
         Ok((pso, mesh))
     }
@@ -2838,7 +3130,7 @@ impl crate::metal::Compiler {
         let crash_key = crash_key(d);
         match &self.archive {
             Some(a) => a.render(&self.dev, &pd, &crash_key),
-            None => crate::archive::compile_render(&self.dev, &pd, &crash_key),
+            None => crate::archive::compile_render(&self.dev, &pd, &crash_key, None),
         }
     }
 }
@@ -2856,16 +3148,26 @@ pub(crate) struct Owed {
     #[allow(clippy::type_complexity)]
     fills: Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)>,
     signals: usize,
-    /// Fills paid once the GPU has run this command buffer's passes, failed or not (#80): the
-    /// fills of later passes a piece boundary stopped from ever being encoded. On the console
-    /// they ran after this command buffer's passes; paying them in the completion handler keeps
-    /// that order, where paying at submit time would let a waiter go on first. Attached after
-    /// the commit (the failure is known when the next piece fails to start), hence the mutex;
-    /// an attach after the completion pays what is there at once, which is that order kept.
-    #[allow(clippy::type_complexity)]
-    refund: std::sync::Mutex<Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)>>,
+    /// What is paid once the GPU has run this command buffer's passes, failed or not (#80, #10):
+    /// the fills of later passes a piece boundary stopped from ever being encoded, then the
+    /// events the submission's last piece would have raised (its fence signals and queue order
+    /// event). On the console they ran after this command buffer's passes; paying them in the
+    /// completion handler keeps that order, where paying at submit time would let a waiter go on
+    /// first. Attached after the commit (the failure is known when the next piece fails to
+    /// start), hence the mutex; an attach after the completion pays what is there at once, which
+    /// is that order kept.
+    refund: std::sync::Mutex<Refund>,
     /// Set by the completion handler before it pays a refund: an attach past it pays at once.
     completed: std::sync::atomic::AtomicBool,
+}
+
+/// Fills (buffer, offset, length, byte) and then events (raised, never lowered) an [`Owed`] pays
+/// from its completion handler.
+#[derive(Default)]
+struct Refund {
+    #[allow(clippy::type_complexity)]
+    fills: Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)>,
+    events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
 }
 
 impl Owed {
@@ -2910,13 +3212,15 @@ impl Owed {
         }
     }
 
-    /// What later passes owe if a piece boundary stopped them from ever being encoded: paid once
-    /// the GPU has run this command buffer ([`Self::pay_refund`]). A completion that already ran
-    /// pays at once — its passes have run, so that is the order kept.
+    /// What later passes owe if a piece boundary stopped them from ever being encoded: their
+    /// fills, then `events` (the fence signals and order event the submission's last piece would
+    /// have raised), paid once the GPU has run this command buffer ([`Self::pay_refund`]). A
+    /// completion that already ran pays at once — its passes have run, so that is the order kept.
     #[allow(clippy::type_complexity)]
     pub(crate) fn attach_refund(
         &self,
         refund: Vec<BlitOp<'_, Metal>>,
+        events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
     ) {
         let fills = refund
             .iter()
@@ -2927,10 +3231,16 @@ impl Owed {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        if fills.is_empty() {
+        if fills.is_empty() && events.is_empty() {
             return;
         }
-        self.refund.lock().unwrap_or_else(|e| e.into_inner()).extend(fills);
+        {
+            // One lock for both: a payer takes the fills and the events together, so an event is
+            // never raised before the fills attached with it are written.
+            let mut r = self.refund.lock().unwrap_or_else(|e| e.into_inner());
+            r.fills.extend(fills);
+            r.events.extend(events);
+        }
         // The completion handler already ran (the command buffer was done before this call): its
         // passes have run, so paying at once is the console's order. Else the handler pays.
         if self.completed.load(std::sync::atomic::Ordering::Acquire) {
@@ -2938,31 +3248,41 @@ impl Owed {
         }
     }
 
-    /// Writes each refunded fill, in order. Called from the completion handler, so a waiter sees
-    /// the writes only after this command buffer's passes have run — the order the console kept.
-    /// The fills are taken out under the lock, so the handler and a racing attach never both pay
-    /// them (a second payment could overwrite a newer value the title wrote in between).
+    /// Writes each refunded fill, in order, then raises each refunded event (never lowers it).
+    /// Called from the completion handler, so a waiter sees the writes and the signals only after
+    /// this command buffer's passes have run — the order the console kept. They are taken out
+    /// under the lock, so the handler and a racing attach never both pay them (a second payment
+    /// could overwrite a newer value the title wrote in between).
     fn pay_refund(&self) {
         let refund = std::mem::take(&mut *self.refund.lock().unwrap_or_else(|e| e.into_inner()));
-        if refund.is_empty() {
+        if refund.fills.is_empty() && refund.events.is_empty() {
             return;
         }
-        for (buf, off, len, value) in refund.iter() {
+        for (buf, off, len, value) in refund.fills.iter() {
             // SAFETY: the range lies inside the wrapped title memory (the caller resolved it).
             unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        for (e, v) in &refund.events {
+            if e.signaledValue() < *v {
+                e.setSignaledValue(*v);
+            }
+        }
         static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
             tracing::warn!(
-                "metal: paid {} value writes of passes a piece boundary stopped from encoding, after the GPU's earlier passes",
-                refund.len()
+                "metal: paid {} value writes and {} signals of passes a piece boundary stopped from encoding, after the GPU's earlier passes",
+                refund.fills.len(),
+                refund.events.len()
             );
         }
     }
 
     /// Writes each fill, in order, then raises each event (never lowers it): a waiter that sees
-    /// its fence reached reads the values the submission wrote before it.
+    /// its fence reached reads the values the submission wrote before it. Then pays the refund
+    /// (what later pieces that never started owe, [`Self::attach_refund`]) and counts the command
+    /// buffer as done, so a later attach pays at once: a command buffer the GPU never reports on
+    /// ([`recover_lost`]) or left at a stop has no completion handler to pay it (#10).
     pub(crate) fn recover(&self) {
         self.recovery.call_once(|| {
             static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2984,6 +3304,8 @@ impl Owed {
                 );
             }
         });
+        self.completed.store(true, std::sync::atomic::Ordering::Release);
+        self.pay_refund();
     }
 }
 
@@ -3341,6 +3663,10 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 std::thread_local! {
     /// Tests: the piece of this thread's split submissions that the GPU drops, as one it fails.
     static DROP_PIECE: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tests: the piece after this one (from 1) gets no command buffer, as when the queue has none.
+    static FAIL_AFTER_PIECE: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tests: this thread's next split submission gets no piece event.
+    static FAIL_PIECE_EVENT: Cell<bool> = const { Cell::new(false) };
 }
 /// Tracing: command buffers committed and not yet completed, by serial: when, and what they carry.
 static IN_FLIGHT: std::sync::Mutex<std::collections::BTreeMap<u64, (std::time::Instant, String)>> =
@@ -3510,10 +3836,9 @@ impl Metal {
             None => cb.blitCommandEncoder(),
         }
         .ok_or("no blit encoder")?;
-        if let Some((f, started)) = order
-            && started.get()
-        {
-            e.waitForFence(f);
+        if let Some(o) = order {
+            o.barrier();
+            o.wait_blit(&e);
         }
         let off = |b: &Buffer, p: *const u8| p as usize - b.base as usize;
         let tex_dims = |t: &ProtocolObject<dyn MTLTexture>, mip: usize| {
@@ -3821,9 +4146,9 @@ impl Metal {
                 }
             }
         }
-        if let Some((f, started)) = order {
-            e.updateFence(f);
-            started.set(true);
+        if let Some(o) = order {
+            o.update_blit(&e);
+            o.barrier();
         }
         if self.trace_fails {
             let fills = ops.iter().filter(|o| matches!(o, BlitOp::Fill { .. })).count();
@@ -4019,16 +4344,18 @@ kernel void gate(device const uint *count [[buffer(20)]],
                  device atomic_uint *stats [[buffer(25)]]) {
     gate_one(count, record, out, at, trace, stats);
 }
-// A render pass's records at once, a thread each (`Metal::encode_gates`): the count word and the
-// record by their GPU addresses, `at` and the trace's pipeline, 40 bytes; ten words out a record.
+// A pass's or barrier-free compute span's records at once, a thread each (`Metal::encode_gates_into`):
+// the count word and the record by their GPU addresses, `at` and the trace's pipeline, 40 bytes;
+// ten words out a record starting at `trace.w`; `trace.z` bounds the grid.
 struct GateEntry { device const uint *count; device const uint *record; uint index, words, counted, kind, pipe, pad; };
 kernel void gates(constant GateEntry *table [[buffer(20)]],
                   device uint *out [[buffer(22)]],
                   constant uint4 &trace [[buffer(24)]],
                   device atomic_uint *stats [[buffer(25)]],
                   uint3 at [[thread_position_in_grid]]) {
+    if (at.x >= trace.z) { return; }
     GateEntry e = table[at.x];
-    gate_one(e.count, e.record, out + at.x * 10u, uint4(e.index, e.words, e.counted, e.kind),
+    gate_one(e.count, e.record, out + (trace.w + at.x) * 10u, uint4(e.index, e.words, e.counted, e.kind),
              uint4(trace.x, e.pipe, 0u, 0u), stats);
 }
 "#;
@@ -4166,12 +4493,24 @@ impl Metal {
         records: &[GateRecord<'_>],
         set_on_queue: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
+        let out = self.gate_buffer(records.len())?;
+        self.encode_gates_into(e, records, set_on_queue, (&out, 0), Some(MTLBarrierScope::Buffers))?;
+        Ok(out)
+    }
+
+    fn encode_gates_into(
+        &self,
+        e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        records: &[GateRecord<'_>],
+        set_on_queue: bool,
+        (out, out_first): (&ProtocolObject<dyn MTLBuffer>, usize),
+        pre_scope: Option<MTLBarrierScope>,
+    ) -> Result<(), String> {
         let _gate = Timer::new(Metric::EncGate);
         frame_time::count(Metric::Gates, records.len() as u64);
         if let Some(r) = records.iter().find(|r| r.words as usize * 8 > GATE_STRIDE) {
             return Err(format!("a gated record of {} words: more than its place in the gates' buffer", r.words));
         }
-        let out = self.gate_buffer(records.len())?;
         let mut table: Vec<u8> = Vec::with_capacity(records.len() * GATE_STRIDE);
         for r in records {
             let counted = u32::from(r.count.is_some());
@@ -4188,35 +4527,51 @@ impl Metal {
                 table.extend(word.to_le_bytes());
             }
         }
-        // SAFETY: `table` is that long and is copied before the call returns.
-        let table = unsafe {
-            self.dev.newBufferWithBytes_length_options(
-                NonNull::new(table.as_ptr().cast_mut().cast()).ok_or("no indirect records to gate")?,
-                table.len(),
-                MTLResourceOptions::StorageModeShared,
+        let table_buf = if table.len() > 4096 {
+            // SAFETY: `table` is that long and is copied before the call returns.
+            Some(
+                unsafe {
+                    self.dev.newBufferWithBytes_length_options(
+                        NonNull::new(table.as_ptr().cast_mut().cast()).ok_or("no indirect records to gate")?,
+                        table.len(),
+                        MTLResourceOptions::StorageModeShared,
+                    )
+                }
+                .ok_or("no buffer for a pass's gate table")?,
             )
-        }
-        .ok_or("no buffer for a pass's gate table")?;
+        } else {
+            None
+        };
         if let Some((stats, _)) = &self.gate_stats {
             e.useResource_usage(ProtocolObject::from_ref(&**stats), MTLResourceUsage::Read | MTLResourceUsage::Write);
         }
-        // What the work before wrote (the counts, the records) is seen.
-        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        if let Some(scope) = pre_scope {
+            // What the work before wrote (the counts, the records, and any texture barrier) is seen.
+            e.memoryBarrierWithScope(scope);
+        }
         e.setComputePipelineState(self.gate_kernel(&self.gates, "gates")?);
-        let trace = [u32::from(self.gate_stats.is_some()), 0, 0, 0];
-        // SAFETY: live buffers; the bytes are copied before the call returns.
+        let trace = [u32::from(self.gate_stats.is_some()), 0, records.len() as u32, out_first as u32];
+        // SAFETY: live buffers; inline bytes (<= 4 KiB) are copied before the call returns.
         unsafe {
-            e.setBuffer_offset_atIndex(Some(&table), 0, 20);
-            e.setBuffer_offset_atIndex(Some(&out), 0, 22);
+            match &table_buf {
+                Some(buf) => e.setBuffer_offset_atIndex(Some(buf), 0, 20),
+                None => e.setBytes_length_atIndex(
+                    NonNull::new(table.as_ptr().cast_mut().cast()).ok_or("no indirect records to gate")?,
+                    table.len(),
+                    20,
+                ),
+            }
+            e.setBuffer_offset_atIndex(Some(out), 0, 22);
             e.setBytes_length_atIndex(NonNull::new(trace.as_ptr().cast_mut().cast()).unwrap(), 16, 24);
             // Without the trace the kernel never touches it: the gates' own buffer stands in.
-            e.setBuffer_offset_atIndex(Some(self.gate_stats.as_ref().map_or(&*out, |(b, _)| &**b)), 0, 25);
+            e.setBuffer_offset_atIndex(Some(self.gate_stats.as_ref().map_or(out, |(b, _)| &**b)), 0, 25);
         }
-        e.dispatchThreadgroups_threadsPerThreadgroup(size([records.len(), 1, 1]), size([1, 1, 1]));
+        let width = records.len().min(64);
+        e.dispatchThreadgroups_threadsPerThreadgroup(size([records.len().div_ceil(width), 1, 1]), size([width, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
         self.gate_dispatches.set(self.gate_dispatches.get() + 1);
         e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-        Ok(out)
+        Ok(())
     }
 
     /// Whether encoder `use` calls are needed for `b`: not when the queue has the pool residency set
@@ -4237,33 +4592,52 @@ impl Metal {
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
     ) -> Result<(), String> {
+        static BATCH_GATES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static CONCURRENT_COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let batch_gates = *BATCH_GATES.get_or_init(|| {
+            std::env::var("BAREMETAL_COMPUTE_BATCH_GATES").as_deref() != Ok("0")
+        });
+        let concurrent = *CONCURRENT_COMPUTE.get_or_init(|| {
+            std::env::var("BAREMETAL_CONCURRENT_COMPUTE").as_deref() != Ok("0")
+        });
+        let dispatch_type = if concurrent {
+            MTLDispatchType::Concurrent
+        } else {
+            MTLDispatchType::Serial
+        };
         let runs = |d: &crate::backend::Dispatch<'_, Metal>| {
             d.indirect.is_some() || !d.groups.contains(&0)
         };
-        if !dispatches.iter().any(runs) {
+        let mut active: Vec<(&crate::backend::Dispatch<'_, Metal>, bool)> = Vec::with_capacity(dispatches.len());
+        let mut carry_barrier = false;
+        for d in dispatches {
+            carry_barrier |= d.barrier_before;
+            if runs(d) {
+                let b = carry_barrier && !active.is_empty();
+                carry_barrier = false;
+                active.push((d, b));
+            }
+        }
+        if active.is_empty() {
             return Ok(());
         }
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
-            let ran: Vec<_> = dispatches.iter().filter(|d| runs(d)).collect();
-            let ids = crate::pass_timing::tally(ran.iter().map(|d| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
+            let ids = crate::pass_timing::tally(active.iter().map(|(d, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
-            s.compute(crate::pass_timing::key("compute", "dispatches", ran.len(), &pipes))
+            s.compute(crate::pass_timing::key("compute", "dispatches", active.len(), &pipes), dispatch_type)
         });
         let e = match &timed {
             Some(d) => cb.computeCommandEncoderWithDescriptor(d),
-            None => cb.computeCommandEncoder(),
+            None => cb.computeCommandEncoderWithDispatchType(dispatch_type),
         }
         .ok_or("no compute encoder")?;
-        if let Some((f, started)) = order
-            && started.get()
-        {
-            e.waitForFence(f);
+        if let Some(o) = order {
+            o.wait_compute(&e);
         }
         self.use_heaps_encoder(
-            dispatches
+            active
                 .iter()
-                .filter(|d| runs(d))
-                .map(|d| (&d.heaps, d.heap_access, STAGE_BIT_VERTEX)),
+                .map(|(d, _)| (&d.heaps, d.heap_access, STAGE_BIT_VERTEX)),
             false,
             |slice, usage, _| {
                 if let Some(ptr) = NonNull::new(slice.as_ptr().cast_mut()) {
@@ -4274,35 +4648,81 @@ impl Metal {
         );
         // Every indirect record goes through the gate: the count buffer's limit, and the most
         // groups a record may ask for. Their words share one buffer.
-        let records = dispatches.iter().filter(|d| runs(d) && d.indirect.is_some()).count();
+        let records = active.iter().filter(|(d, _)| d.indirect.is_some()).count();
         // An open encoder left behind makes Metal abort at the next pass's encoder.
         let gate_out = if records > 0 { Some(self.gate_buffer(records).inspect_err(|_| e.endEncoding())?) } else { None };
-        let mut gates = 0;
-        for d in dispatches.iter().filter(|d| runs(d)) {
-            let gated = match (d.indirect, &gate_out) {
-                (Some(record), Some(out)) => {
-                    let at = gates * GATE_STRIDE;
-                    gates += 1;
-                    self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, Retained::as_ptr(&d.pipeline.0) as *const u8 as usize as u32, (out, at))
-                        .inspect_err(|_| e.endEncoding())?;
-                    Some((&**out, at))
+        let mut gates = 0usize;
+        let mut wave_end = 0usize;
+        let mut batch_records: Vec<GateRecord<'_>> = Vec::new();
+        let mut bound_pso: Option<usize> = None;
+        let mut bound_heaps: [Option<usize>; 2] = [None, None];
+        let mut bound_static: Option<usize> = None;
+        for (idx, &(d, barrier_before)) in active.iter().enumerate() {
+            let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+            let gated = if batch_gates {
+                if idx >= wave_end {
+                    let mut end = idx + 1;
+                    while end < active.len() && !active[end].1 {
+                        end += 1;
+                    }
+                    if idx > 0 {
+                        e.memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
+                    }
+                    if let Some(out) = &gate_out {
+                        batch_records.clear();
+                        for &(bd, _) in &active[idx..end] {
+                            if let Some(record) = bd.indirect {
+                                let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
+                                batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
+                            }
+                        }
+                        if !batch_records.is_empty() {
+                            self.encode_gates_into(&e, &batch_records, set_on_queue, (out, gates), None)
+                                .inspect_err(|_| e.endEncoding())?;
+                            bound_pso = None;
+                        }
+                    }
+                    wave_end = end;
                 }
-                _ => None,
+                match (d.indirect, &gate_out) {
+                    (Some(_), Some(out)) => {
+                        let at = gates * GATE_STRIDE;
+                        gates += 1;
+                        Some((&**out, at))
+                    }
+                    _ => None,
+                }
+            } else {
+                if concurrent && barrier_before {
+                    e.memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
+                }
+                match (d.indirect, &gate_out) {
+                    (Some(record), Some(out)) => {
+                        let at = gates * GATE_STRIDE;
+                        gates += 1;
+                        self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, pso_key as u32, (out, at))
+                            .inspect_err(|_| e.endEncoding())?;
+                        bound_pso = None;
+                        Some((&**out, at))
+                    }
+                    _ => None,
+                }
             };
             if let (true, Some((g, at))) = (self.trace_fails, &gated) {
-                let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
-                let name = self.pipe_names.borrow().get(&k).cloned().unwrap_or_else(|| format!("{k:#x}"));
+                let name = self.pipe_names.borrow().get(&pso_key).cloned().unwrap_or_else(|| format!("{pso_key:#x}"));
                 self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize + at, 3));
             }
             if self.gate_stats.is_some() {
-                let id = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize as u32;
-                self.cb_pipes.borrow_mut().push((id, if d.indirect.is_some() { [0; 3] } else { d.groups.map(|g| g as u32) }));
+                self.cb_pipes.borrow_mut().push((pso_key as u32, if d.indirect.is_some() { [0; 3] } else { d.groups.map(|g| g as u32) }));
             }
-            e.setComputePipelineState(&d.pipeline.0);
+            if bound_pso != Some(pso_key) {
+                e.setComputePipelineState(&d.pipeline.0);
+                bound_pso = Some(pso_key);
+            }
             for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
                 self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
             }
-            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref());
+            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut bound_heaps, &mut bound_static);
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 e.useResource_usage(
                     ProtocolObject::from_ref(&*b.buf),
@@ -4322,9 +4742,8 @@ impl Metal {
             }
             frame_time::count(Metric::Dispatches, 1);
         }
-        if let Some((f, started)) = order {
-            e.updateFence(f);
-            started.set(true);
+        if let Some(o) = order {
+            o.update_compute(&e);
         }
         if self.trace_fails {
             let names = self.pipe_names.borrow();
@@ -4412,6 +4831,7 @@ impl Metal {
                 color: vec![ColorTarget { texture: &scratch, clear: Some(color) }],
                 depth: None,
                 draws: vec![],
+                barrier_before: true,
             },
             set_on_queue,
             order,
@@ -4546,14 +4966,12 @@ impl Metal {
                 (records.len() - 1) * GATE_STRIDE
             }));
         }
-        let gated = if records.is_empty() {
-            None
+        let (gated, gate_fence) = if records.is_empty() {
+            (None, None)
         } else {
             let c = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-            if let Some((f, started)) = order
-                && started.get()
-            {
-                c.waitForFence(f);
+            if let Some(o) = order {
+                o.wait_compute(&c);
             }
             let g = self.encode_gates(&c, &records, set_on_queue).inspect_err(|_| c.endEncoding())?;
             if self.trace_fails {
@@ -4564,12 +4982,22 @@ impl Metal {
                     args.push((name, at + gates[draw].unwrap_or(0), r.words as usize));
                 }
             }
-            if let Some((f, started)) = order {
-                c.updateFence(f);
-                started.set(true);
-            }
+            let gf = match order {
+                Some(o) if o.single.is_some() => {
+                    o.update_compute(&c);
+                    None
+                }
+                Some(_) => {
+                    let gf = self.dev.newFence();
+                    if let Some(f) = &gf {
+                        c.updateFence(f);
+                    }
+                    gf
+                }
+                None => None,
+            };
             c.endEncoding();
-            Some(g)
+            (Some(g), gf)
         };
         if let Some(dp) = &rp.depth {
             let a = desc.depthAttachment();
@@ -4615,9 +5043,10 @@ impl Metal {
                 rp.draws.len()
             )
         })?;
-        if let Some((f, started)) = order
-            && started.get()
-        {
+        if let Some(o) = order {
+            o.wait_render(&e);
+        }
+        if let Some(f) = &gate_fence {
             e.waitForFence_beforeStages(f, MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh);
         }
         // The draws that run, with the stage bit that reads their heaps before the pixel shader.
@@ -4976,9 +5405,8 @@ impl Metal {
             }
             frame_time::count(Metric::Draws, 1);
         }
-        if let Some((f, started)) = order {
-            e.updateFence_afterStages(f, MTLRenderStages::Fragment);
-            started.set(true);
+        if let Some(o) = order {
+            o.update_render(&e);
         }
         if self.trace_fails {
             // Each distinct pipeline once, with its draw count: names the pass's shaders.
@@ -5108,7 +5536,7 @@ impl crate::metal::Compiler {
         let key = mesh_crash_key(d, ms);
         let built = match &self.archive {
             Some(a) => a.mesh(&self.dev, &pd, &key),
-            None => crate::archive::compile_mesh(&self.dev, &pd, &key),
+            None => crate::archive::compile_mesh(&self.dev, &pd, &key, None),
         };
         // `BAREMETAL_DUMP_MESH_PAIRS=<dir>`: the converted libraries and the descriptor's
         // essentials of every mesh pipeline with a pixel stage and no amplification stage,
@@ -5191,6 +5619,110 @@ fn is_depth(f: MTLPixelFormat) -> bool {
 mod compile_tests {
     use super::*;
     use baremetal_backend::backend::{RootLayout, RootParam};
+
+    const CRASH_REFUSAL: &str = "Metal's compiler crashed on it on an earlier run";
+
+    fn split_mesh_desc(more: &[Vec<u8>]) -> RenderPipelineDesc<'_> {
+        RenderPipelineDesc {
+            mesh: Some(MeshPipelineDesc {
+                mesh: b"primary mesh",
+                layout: None,
+                amplification: Some(b"amplification"),
+                amplification_layout: None,
+                more,
+            }),
+            ps: Some(b"pixel"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_split_mesh_with_a_marked_later_pass_is_refused_before_compilation() {
+        let dir = tempfile::tempdir().unwrap();
+        let passes = [b"secondary mesh".to_vec()];
+        let d = split_mesh_desc(&passes);
+        let mesh = d.mesh.as_ref().unwrap();
+        let later = MeshPipelineDesc { mesh: &passes[0], more: &[], ..*mesh };
+        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, &later).as_bytes());
+
+        let stages = select_render_stages::<()>(&d, |key| crate::disk::crashed_in(dir.path(), key), || {
+            panic!("an explicit mesh needs no vertex stage identification")
+        });
+        assert_eq!(stages.err().as_deref(), Some(CRASH_REFUSAL));
+    }
+
+    #[test]
+    fn a_guessed_mesh_is_refused_by_its_mesh_marker_after_stage_identification() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = RenderPipelineDesc { vs: b"mesh in the vertex slot", ps: Some(b"pixel"), ..Default::default() };
+        let mesh = MeshPipelineDesc {
+            mesh: d.vs,
+            layout: None,
+            amplification: None,
+            amplification_layout: None,
+            more: &[],
+        };
+        let identified = std::cell::Cell::new(false);
+        let key = mesh_crash_key(&d, &mesh);
+        let crashed = |candidate: &[u8]| {
+            if candidate == key.as_bytes() {
+                assert!(identified.get(), "the mesh marker requires stage identification");
+            }
+            crate::disk::crashed_in(dir.path(), candidate)
+        };
+        let identify = || {
+            identified.set(true);
+            Ok((crate::msc::STAGE_MESH, ()))
+        };
+
+        assert!(matches!(select_render_stages(&d, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(identified.replace(false));
+
+        crate::disk::remember_crash_in(dir.path(), key.as_bytes());
+        let stages = select_render_stages(&d, crashed, identify);
+        assert!(identified.get());
+        assert_eq!(stages.err().as_deref(), Some(CRASH_REFUSAL));
+    }
+
+    #[test]
+    fn unmarked_split_mesh_passes_are_not_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let passes = [b"secondary mesh".to_vec()];
+        let d = split_mesh_desc(&passes);
+        let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
+        let identify = || -> Result<(i32, ()), String> { panic!("an explicit mesh needs no vertex stage identification") };
+        assert!(matches!(select_render_stages(&d, crashed, identify), Ok(RenderStages::Mesh(_))));
+
+        let mesh = d.mesh.as_ref().unwrap();
+        let later = MeshPipelineDesc { mesh: &passes[0], more: &[], ..*mesh };
+        let later_key = mesh_crash_key(&d, &later);
+        crate::disk::remember_crash_in(dir.path(), later_key.as_bytes());
+        assert!(crashed(later_key.as_bytes()));
+
+        let first_only = split_mesh_desc(&[]);
+        assert!(matches!(select_render_stages(&first_only, crashed, identify), Ok(RenderStages::Mesh(_))));
+
+        let other_passes = [b"different secondary mesh".to_vec()];
+        let other = split_mesh_desc(&other_passes);
+        assert!(matches!(select_render_stages(&other, crashed, identify), Ok(RenderStages::Mesh(_))));
+    }
+
+    #[test]
+    fn ordinary_vertex_and_single_mesh_use_their_existing_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = split_mesh_desc(&[]);
+        let vertex = RenderPipelineDesc { vs: d.mesh.as_ref().unwrap().mesh, ps: d.ps, ..Default::default() };
+        let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
+        let unexpected_stage = || -> Result<(i32, ()), String> { panic!("vertex stage identification must not run") };
+
+        assert!(matches!(select_render_stages(&d, crashed, unexpected_stage), Ok(RenderStages::Mesh(_))));
+        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, d.mesh.as_ref().unwrap()).as_bytes());
+        assert_eq!(select_render_stages(&d, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+
+        assert!(matches!(select_render_stages(&vertex, crashed, || Ok((0, ()))), Ok(RenderStages::Vertex(()))));
+        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex).as_bytes());
+        assert_eq!(select_render_stages(&vertex, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+    }
 
     #[test]
     fn pending_mesh_compile_owns_its_stages_and_layouts() {
@@ -5345,6 +5877,7 @@ mod render_target_tests {
                 indirect: None,
                 count: None,
             }).collect(),
+            barrier_before: true,
         })];
         metal.submit_passes(&queue, &PassSubmission {
             passes: &passes,
@@ -5508,6 +6041,77 @@ mod owed_tests {
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 2)] }).unwrap();
         assert_eq!(m.command_buffers() - before, 1);
         assert!(m.wait(&fence, 2, 5000));
+    }
+
+    /// A piece of a split submission that cannot start (the queue gives no command buffer) loses
+    /// its passes, but not what the submission's last piece would have raised after them (#10):
+    /// once the last committed piece has run, the lost passes' fills are written, the fence is
+    /// signalled and the queue's order event raised, so the queue's next command buffer runs at
+    /// once instead of waiting for `recover_lost`.
+    #[test]
+    fn a_piece_that_cannot_start_still_raises_the_fence_and_order_event() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap().with_passes_per_buffer(4);
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        q.1.set(true); // as with the pool's residency set: the order event is in play
+        let fence = m.create_fence(0).unwrap();
+        // 12 passes, three pieces of 4: pass n fills its own 8 bytes with n + 1.
+        let passes: Vec<_> = (0..12u8)
+            .map(|n| Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(usize::from(n) * 8)), len: 8, value: n + 1 }]))
+            .collect();
+        FAIL_AFTER_PIECE.with(|f| f.set(Some(1)));
+        let before = m.command_buffers();
+        let signals = [(&fence, 1)];
+        let failed = m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &signals });
+        FAIL_AFTER_PIECE.with(|f| f.set(None));
+        let failed = failed.unwrap_err();
+        assert!(failed.committed);
+        assert_eq!(failed.refused, (4..12).collect::<Vec<_>>());
+        assert_eq!(m.command_buffers() - before, 1, "only the first piece committed");
+        assert!(m.wait(&fence, 1, 5000), "the fence signal was lost with the piece that never started");
+        // SAFETY: inside the region; the GPU is done with it, and the refund was paid before the
+        // fence was raised.
+        let bytes = unsafe { std::slice::from_raw_parts(region.ptr, 12 * 8) };
+        for n in 0..12 {
+            assert_eq!(&bytes[n * 8..][..8], &[n as u8 + 1; 8], "pass {n}");
+        }
+        assert_eq!(q.2.signaledValue(), q.3.get(), "the order event reached what the submission owes");
+        // The queue's next command buffer waits for that order value: it runs at once.
+        let started = std::time::Instant::now();
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[], signals: &[(&fence, 2)] }).unwrap();
+        assert!(m.wait(&fence, 2, 5000), "the next submission of the queue was held");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// A split submission whose piece event cannot be made never commits and leaves the queue's
+    /// order value as it was: the queue's next command buffer does not wait for a value nothing
+    /// raises (#10).
+    #[test]
+    fn a_split_submission_without_its_piece_event_leaves_the_queue_order_untouched() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap().with_passes_per_buffer(4);
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        q.1.set(true);
+        let fence = m.create_fence(0).unwrap();
+        let passes: Vec<_> = (0..8u8)
+            .map(|n| Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(usize::from(n) * 8)), len: 8, value: n + 1 }]))
+            .collect();
+        let order = q.3.get();
+        FAIL_PIECE_EVENT.with(|f| f.set(true));
+        let failed = m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 1)] });
+        let failed = failed.unwrap_err();
+        assert!(!failed.committed);
+        assert_eq!(q.3.get(), order, "the queue's order value moved for a submission that never committed");
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[], signals: &[(&fence, 1)] }).unwrap();
+        assert!(m.wait(&fence, 1, 5000), "the next submission of the queue was held");
     }
 
     /// A piece of a split submission that the GPU fails (here one the test drops: its passes and
@@ -5743,6 +6347,30 @@ mod owed_tests {
     /// stopped those passes from being encoded) are paid once the piece's GPU passes have run:
     /// by the completion handler, or at once when it already ran (#80). Either way the waiter
     /// that released the piece saw the writes only after the GPU's earlier passes.
+    /// A last committed piece the GPU never reports on (or one left at a stop) has no completion
+    /// handler: its recovery pays what later pieces that never started owe, fills then signals,
+    /// and an attach after it pays at once (#10).
+    #[test]
+    fn recovery_pays_the_refund_of_pieces_that_never_started() {
+        let m = Metal::new().unwrap();
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        unsafe { std::ptr::write_bytes(region.ptr, 0xEE, 16) };
+        let event = m.dev.newSharedEvent().unwrap();
+        let owed = Owed::of(vec![], &[], 0);
+        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }], vec![(event.clone(), 3)]);
+        assert_eq!(event.signaledValue(), 0, "not paid while in flight");
+        owed.recover();
+        // SAFETY: inside the region.
+        assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr, 8) }, [0x11; 8], "the refunded fill");
+        assert_eq!(event.signaledValue(), 3, "the refunded signal");
+        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, unsafe { region.ptr.add(8) } as *const u8), len: 8, value: 0x22 }], vec![(event.clone(), 4)]);
+        // SAFETY: inside the region.
+        assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr.add(8), 8) }, [0x22; 8], "paid at once after the recovery");
+        assert_eq!(event.signaledValue(), 4);
+    }
+
     #[test]
     fn fills_attached_after_a_piece_commit_are_paid_by_the_completion() {
         let m = Metal::new().unwrap();
@@ -5753,7 +6381,7 @@ mod owed_tests {
         let owed = std::sync::Arc::new(Owed::of(vec![], &[], 0));
 
         // In flight: an attach is stored, not paid (the completion pays it in the GPU's order).
-        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }]);
+        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }], Vec::new());
         // SAFETY: inside the region.
         assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr, 16) }, [0xEE; 16], "not paid while in flight");
 
@@ -5766,7 +6394,7 @@ mod owed_tests {
         assert_eq!(&bytes[8..], &[0xEE; 8], "and only the attached range");
 
         // An attach that races a finished completion pays at once (the order is the same).
-        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, unsafe { region.ptr.add(8) } as *const u8), len: 8, value: 0x22 }]);
+        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, unsafe { region.ptr.add(8) } as *const u8), len: 8, value: 0x22 }], Vec::new());
         // SAFETY: inside the region.
         let bytes = unsafe { std::slice::from_raw_parts(region.ptr, 16) };
         assert_eq!(&bytes[8..], &[0x22; 8], "paid at once past the completion");
@@ -5788,7 +6416,7 @@ mod owed_tests {
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
         let owed = Owed::of(vec![], &[], 0);
         // The attach's store (its first half).
-        owed.refund.lock().unwrap().push((buf.buf.clone(), 0, 8, 0x11));
+        owed.refund.lock().unwrap().fills.push((buf.buf.clone(), 0, 8, 0x11));
         // The completion handler, in between.
         owed.completed.store(true, std::sync::atomic::Ordering::Release);
         owed.pay_refund();
@@ -5819,7 +6447,7 @@ mod owed_tests {
         let q = m.create_queue().unwrap();
         let cb = m.new_command_buffer(&q).unwrap();
         let owed = m.commit_piece(&q, &cb, Owed::of(vec![], &[], 0), 1, None);
-        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }]);
+        owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }], Vec::new());
         cb.waitUntilCompleted();
         // The handler raises the flag before it pays: wait for the bytes.
         let start = std::time::Instant::now();
@@ -7064,5 +7692,163 @@ mod typed_view_tests {
             fresh.as_secs_f64() * 1e6 / n as f64,
             again.as_secs_f64() * 1e6 / n as f64
         );
+    }
+}
+
+/// `BAREMETAL_TRACE_INDIRECT_GPU` (diagnostic, off unless set): `None` off; else the program hashes
+/// it follows (8 to 16 hex digits each, matched in the pipeline's name, `compute <hash>`), or none
+/// for every pipeline (`1`, or no hash in the value). Read once.
+pub(crate) fn indirect_trace() -> Option<&'static Vec<String>> {
+    static FILTER: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    FILTER.get_or_init(|| std::env::var("BAREMETAL_TRACE_INDIRECT_GPU").ok().filter(|v| !v.is_empty() && v != "0").map(|v| IndirectTally::filter_of(&v))).as_ref()
+}
+
+/// `BAREMETAL_TRACE_INDIRECT_GPU`'s count of indirect dispatches as the GPU left them (the record's
+/// group count `x` read when the command buffer completes), by pipeline name: runs, runs with `x`
+/// 0, the sum of `x`; for a filtered trace also the same since the last line and the largest `x`
+/// there. Every pipeline is kept.
+pub(crate) struct IndirectTally {
+    filter: Vec<String>,
+    by: Vec<TallyEntry>,
+    runs: u64,
+    since: Option<std::time::Instant>,
+}
+
+#[derive(Default)]
+struct TallyEntry {
+    name: String,
+    runs: u64,
+    zero: u64,
+    groups: u64,
+    window: [u64; 4],
+}
+
+impl IndirectTally {
+    /// Runs between two lines: of all pipelines, or of the followed ones (a few a frame).
+    const EVERY: u64 = 4096;
+    const EVERY_FILTERED: u64 = 64;
+
+    fn new(filter: Vec<String>) -> Self {
+        Self { filter, by: Vec::new(), runs: 0, since: None }
+    }
+
+    fn filter_of(value: &str) -> Vec<String> {
+        value
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|t| t.len() >= 8 && t.len() <= 16 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+            .collect()
+    }
+
+    fn wants(filter: &[String], name: &str) -> bool {
+        filter.is_empty() || filter.iter().any(|h| name.to_ascii_lowercase().contains(h.as_str()))
+    }
+
+    /// Counts one dispatch of `x` groups; the line to log when one is due.
+    fn note(&mut self, name: &str, x: u64) -> Option<String> {
+        if !Self::wants(&self.filter, name) {
+            return None;
+        }
+        self.since.get_or_insert_with(std::time::Instant::now);
+        let i = match self.by.iter().position(|e| e.name == name) {
+            Some(i) => i,
+            None => {
+                self.by.push(TallyEntry { name: name.to_string(), ..TallyEntry::default() });
+                self.by.len() - 1
+            }
+        };
+        let e = &mut self.by[i];
+        e.runs += 1;
+        e.zero += u64::from(x == 0);
+        e.groups += x;
+        e.window[0] += 1;
+        e.window[1] += u64::from(x == 0);
+        e.window[2] += x;
+        e.window[3] = e.window[3].max(x);
+        self.runs += 1;
+        let every = if self.filter.is_empty() { Self::EVERY } else { Self::EVERY_FILTERED };
+        self.runs.is_multiple_of(every).then(|| self.line())
+    }
+
+    /// Every pipeline (unfiltered), or the followed ones with their window, which starts again.
+    fn line(&mut self) -> String {
+        if self.filter.is_empty() {
+            let lines: Vec<String> = self.by.iter().map(|e| format!("{} runs {} zero {} groups {}", e.name, e.runs, e.zero, e.groups)).collect();
+            return format!("BAREMETAL_TRACE_INDIRECT_GPU: indirect dispatches after the GPU: {}", lines.join(" | "));
+        }
+        let t = self.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
+        let lines: Vec<String> = self
+            .by
+            .iter_mut()
+            .map(|e| {
+                let w = std::mem::take(&mut e.window);
+                format!("{} runs {} zero {} groups {} (last: runs {} zero {} groups {} max {})", e.name, e.runs, e.zero, e.groups, w[0], w[1], w[2], w[3])
+            })
+            .collect();
+        format!("BAREMETAL_TRACE_INDIRECT_GPU: followed indirect dispatches at {t:.1}s: {}", lines.join(" | "))
+    }
+}
+
+#[cfg(test)]
+mod indirect_tally_tests {
+    use super::IndirectTally;
+
+    /// A followed trace keeps only the hashes asked for, counts zero runs and groups, and logs every
+    /// 64 runs with the window since the last line.
+    #[test]
+    fn a_followed_indirect_trace_counts_the_programs_it_names() {
+        let filter = IndirectTally::filter_of("a53a7977, 0a5d4f90;short,zz5a51983c");
+        assert_eq!(filter, ["a53a7977", "0a5d4f90"]);
+        let mut t = IndirectTally::new(filter);
+        assert!(t.note("compute 5a51983c7d66607b", 3).is_none(), "not followed");
+        let mut line = None;
+        for i in 0..64u64 {
+            line = t.note(if i % 2 == 0 { "compute a53a7977fe762268" } else { "compute 0A5D4F90aaaa" }, i % 4);
+        }
+        let line = line.expect("a line at the 64th run");
+        assert!(line.contains("compute a53a7977fe762268 runs 32 zero 16 groups 32 (last: runs 32 zero 16 groups 32 max 2)"), "{line}");
+        assert!(line.contains("compute 0A5D4F90aaaa runs 32 zero 0 groups 64"), "{line}");
+        assert!(!line.contains("5a51983c"));
+        assert!(t.note("compute a53a7977fe762268", 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod unaligned_typed_view_tests {
+    use super::*;
+    use crate::mem::{Region, page_size};
+
+    /// A typed view that starts inside a 16-byte unit gets a texture of its own (made from the
+    /// multiple of the alignment below it) and its entry says how many elements in the view
+    /// starts (metadata bits 32-39), not a raw entry with no texture. One that starts inside an
+    /// element, or more than 255 elements in, still falls back to a raw entry.
+    #[test]
+    fn a_typed_view_inside_a_16_byte_unit_names_a_texture_and_its_element_offset() {
+        let m = Metal::new().unwrap();
+        let region = Region::new(4 * page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let heap = m.create_heap(HeapKind::Resource, 8).unwrap();
+        // SAFETY: inside the region.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let words = |i: usize| -> [u64; 3] {
+            // SAFETY: `i` is inside the heap buffer; the GPU is idle.
+            unsafe { heap.buf.contents().as_ptr().cast::<[u64; 3]>().add(i).read_unaligned() }
+        };
+        for (i, (offset, format, skip)) in
+            [(0x1dd2usize, Format::R16Uint, 1u64), (0x1e88, Format::Rg32Float, 1), (0x100c, Format::R32Uint, 3)]
+                .into_iter()
+                .enumerate()
+        {
+            assert!(m.write_typed_buffer(&heap, i, &buf, at(offset), 64, format, true), "{format:?}");
+            let w = words(i);
+            assert_eq!(w[0], m.gpu_address(&buf, at(offset)), "{format:?}: the view's own address");
+            assert_ne!(w[1], 0, "{format:?}: a texture of its own");
+            assert_eq!(w[2], 64 | skip << 32, "{format:?}: size and element offset");
+        }
+        // Inside an element: raw, no texture.
+        assert!(!m.write_typed_buffer(&heap, 3, &buf, at(0x1002), 64, Format::R32Uint, false));
+        assert_eq!(words(3)[1], 0);
+        assert_eq!(words(3)[2], 64);
     }
 }

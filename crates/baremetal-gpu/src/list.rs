@@ -119,6 +119,10 @@ struct List {
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Upload>>,
+    /// The command allocator the list records with: its upload memory is freed with that
+    /// allocator's reset ([`give_to_allocator`]).
+    #[cfg(not(windows))]
+    allocator: std::sync::atomic::AtomicUsize,
     /// The host lists the calls record into, in order: one, and one more
     /// for every wait the title records after commands ([`wait`]). Shared
     /// with the queues that hold them until their waits hold
@@ -328,6 +332,35 @@ fn leave(to: Option<std::sync::Arc<crate::host::HostList>>, uploads: Vec<Upload>
     }
 }
 
+/// Upload memory (list 0x4a0) of lists reset or released, by the command allocator they recorded
+/// with: freed at that allocator's reset or release, as D3D12 frees a list's memory, which the
+/// title does only once the GPU has run what was recorded (the work may still be held for a fence
+/// or running at the list's own reset; Windows keeps it with the host list that runs it, [`leave`]).
+#[cfg(not(windows))]
+static GIVEN: std::sync::Mutex<Vec<(usize, Vec<Upload>)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(not(windows))]
+fn give_to_allocator(allocator: usize, uploads: Vec<Upload>) {
+    if uploads.is_empty() {
+        return;
+    }
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    match given.iter_mut().find(|(a, _)| *a == allocator) {
+        Some((_, kept)) => kept.extend(uploads),
+        None => given.push((allocator, uploads)),
+    }
+}
+
+/// Frees the upload memory given to `allocator` ([`give_to_allocator`]).
+#[cfg(not(windows))]
+fn allocator_frees(allocator: usize) {
+    let freed = {
+        let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+        given.iter().position(|(a, _)| *a == allocator).map(|i| given.swap_remove(i))
+    };
+    drop(freed);
+}
+
 pub(crate) extern "system" fn create_allocator(
     _: This,
     kind: u32,
@@ -434,6 +467,8 @@ fn new_list_as(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        #[cfg(not(windows))]
+        allocator: std::sync::atomic::AtomicUsize::new(allocator as usize),
         #[cfg(target_os = "macos")]
         native: Default::default(),
         #[cfg(windows)]
@@ -476,11 +511,31 @@ extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) 
     object::answer(ALLOCATOR, iid, found, out)
 }
 extern "system" fn allocator_release(this: This) -> u32 {
+    #[cfg(not(windows))]
+    if !this.is_null() && object::refs(this) == 1 {
+        allocator_frees(this as usize);
+    }
     object::release_boxed::<Allocator>(this)
 }
-/// Nothing is recorded, so there is nothing to free.
-extern "system" fn allocator_reset(_: This) -> HRESULT {
+/// Commands are recorded elsewhere; what lists recorded with it handed out (upload memory) goes.
+extern "system" fn allocator_reset(this: This) -> HRESULT {
+    #[cfg(not(windows))]
+    allocator_frees(this as usize);
+    #[cfg(windows)]
+    let _ = this;
     S_OK
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn new_for_native_test() -> This {
+    let mut out = std::ptr::null();
+    assert_eq!(new_list_as(false, 0, 1usize as This, std::ptr::null(), &LIST_IIDS[0], &mut out), S_OK);
+    out
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn free_for_native_test(this: This) {
+    let _ = list_release(this);
 }
 
 extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -501,6 +556,13 @@ extern "system" fn list_release(this: This) -> u32 {
             let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
             leave(held, uploads, state);
         }
+    }
+    #[cfg(not(windows))]
+    if !this.is_null() && object::refs(this) == 1 {
+        // SAFETY: the title passes one of our lists.
+        let list = unsafe { &*this.cast::<List>() };
+        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        give_to_allocator(list.allocator.load(std::sync::atomic::Ordering::Relaxed), uploads);
     }
     // Its recording holds `Rc`s of the native host: dropped under the host's lock.
     #[cfg(target_os = "macos")]
@@ -538,7 +600,12 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         leave(held, uploads, old);
     }
     #[cfg(not(windows))]
-    drop(uploads);
+    {
+        // SAFETY: the title passes one of our lists.
+        let list = unsafe { &*this.cast::<List>() };
+        let recorded_with = list.allocator.swap(allocator as usize, std::sync::atomic::Ordering::Relaxed);
+        give_to_allocator(recorded_with, uploads);
+    }
     crate::pipeline::bound(pipeline);
     #[cfg(target_os = "macos")]
     {
@@ -625,6 +692,15 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    #[cfg(target_os = "macos")]
+    if count > 0 && !barriers.is_null() {
+        const BEGIN_ONLY: u32 = 1;
+        // SAFETY: the title passes `count` barriers.
+        let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        if slice.iter().any(|b| !(b.kind == 0 && b.flags & BEGIN_ONLY != 0)) {
+            crate::native::glue::barrier(this);
+        }
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1166,7 +1242,7 @@ extern "system" fn clear_rtv(
 /// The title calls this with the depth in `xmm3`: Windows x64 on every target that can say so
 /// (on the native macOS path the bridge keeps the registers as they are for it).
 #[cfg(target_arch = "x86_64")]
-extern "win64" fn clear_dsv(
+extern "efiapi" fn clear_dsv(
     this: This,
     handle: u64,
     flags: u32,
@@ -1198,6 +1274,12 @@ pub(crate) fn win64_methods() -> Vec<usize> {
     return vec![clear_dsv as *const () as usize];
     #[cfg(not(target_arch = "x86_64"))]
     Vec::new()
+}
+
+/// See [`crate::object::method_sigs`].
+pub(crate) fn method_sigs() -> Vec<(usize, &'static str)> {
+    // `clear_dsv(this, handle, flags, depth, stencil, count, rects)`.
+    vec![(clear_dsv as *const () as usize, "iiifiii>v")]
 }
 
 fn clear_dsv_impl(
@@ -1434,10 +1516,17 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 }
 
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
-/// bottom of the pipe `(flags, control, address, size)`. Host lists order
-/// their own work and every submission is waited for, so there is nothing
-/// to do.
-extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {}
+/// bottom of the pipe `(flags, control, address, size)`.
+/// Guess (`docs/native-host-2.md`): console list slots `0x418` and `0x420`
+/// order prior GPU work before subsequent dispatches, so on Metal (where
+/// compute dispatches in a pass run concurrently up to a barrier) they record
+/// a barrier.
+extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
+    #[cfg(target_os = "macos")]
+    crate::native::glue::barrier(this);
+    #[cfg(not(target_os = "macos"))]
+    let _ = this;
+}
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
@@ -1483,8 +1572,12 @@ struct Upload {
     at: usize,
     #[cfg(windows)]
     len: usize,
+    /// The host's heap, when there are no graphics blocks (`resource::use_graphics_blocks`).
     #[cfg(not(windows))]
     block: Vec<u8>,
+    /// A graphics block and the routine that frees it.
+    #[cfg(not(windows))]
+    graphics: Option<(*mut u8, crate::resource::GraphicsFree)>,
 }
 
 impl Upload {
@@ -1526,10 +1619,20 @@ impl Upload {
         Some(Upload { at, len })
     }
 
+    /// Graphics memory the native host's GPU reaches at the same address, else the host's heap.
     #[cfg(not(windows))]
     fn new(len: usize) -> Option<Upload> {
+        if let Some((alloc, free)) = crate::resource::graphics_blocks() {
+            let at = alloc(len, 16);
+            if !at.is_null() {
+                // SAFETY: a block of `len` bytes, reused, so zeroed here.
+                unsafe { at.write_bytes(0, len) };
+                return Some(Upload { block: Vec::new(), graphics: Some((at, free)) });
+            }
+        }
         Some(Upload {
             block: vec![0; len],
+            graphics: None,
         })
     }
 
@@ -1537,7 +1640,19 @@ impl Upload {
         #[cfg(windows)]
         return self.at as *mut u8;
         #[cfg(not(windows))]
-        return self.block.as_ptr().cast_mut();
+        return match self.graphics {
+            Some((at, _)) => at,
+            None => self.block.as_ptr().cast_mut(),
+        };
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for Upload {
+    fn drop(&mut self) {
+        if let Some((at, free)) = self.graphics {
+            free(at);
+        }
     }
 }
 
@@ -1556,7 +1671,6 @@ impl Drop for Upload {
 }
 
 // SAFETY: plain memory, handed out once.
-#[cfg(windows)]
 unsafe impl Send for Upload {}
 
 /// Live list upload blocks and their bytes (the statistics).
@@ -2221,24 +2335,41 @@ const _: () = assert!(size_of::<TextureBarrier>() == 64);
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(target_os = "macos")]
-    if count > 0 && !_groups.is_null() && crate::native::textures::barrier_ownership() {
+    if count > 0 && !_groups.is_null() {
+        const GLOBAL_GROUP: u32 = 0;
         const TEXTURE_GROUP: u32 = 1;
+        const BUFFER_GROUP: u32 = 2;
         const LAYOUT_UNDEFINED: u32 = u32::MAX;
         const FLAG_DISCARD: u32 = 0x1;
+        let ownership = crate::native::textures::barrier_ownership();
+        let mut orders = false;
         // SAFETY: the title passes `count` 16-byte barrier groups.
         let groups = unsafe { std::slice::from_raw_parts(_groups.cast::<BarrierGroup>(), count as usize) };
         for g in groups {
-            if g.kind == TEXTURE_GROUP && g.count > 0 && !g.barriers.is_null() {
-                // SAFETY: texture barrier group with `g.count` 64-byte entries.
-                let tbs = unsafe {
-                    std::slice::from_raw_parts(g.barriers.cast::<TextureBarrier>(), g.count as usize)
-                };
-                for tb in tbs {
-                    if tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & FLAG_DISCARD) != 0 {
-                        crate::native::glue::barrier_gpu_owned(tb.resource);
+            if g.count == 0 || g.barriers.is_null() {
+                continue;
+            }
+            match g.kind {
+                GLOBAL_GROUP | BUFFER_GROUP => orders = true,
+                TEXTURE_GROUP => {
+                    // SAFETY: texture barrier group with `g.count` 64-byte entries.
+                    let tbs = unsafe {
+                        std::slice::from_raw_parts(g.barriers.cast::<TextureBarrier>(), g.count as usize)
+                    };
+                    for tb in tbs {
+                        if tb.sync_before != 0 {
+                            orders = true;
+                        }
+                        if ownership && (tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & FLAG_DISCARD) != 0) {
+                            crate::native::glue::barrier_gpu_owned(tb.resource);
+                        }
                     }
                 }
+                _ => orders = true,
             }
+        }
+        if orders {
+            crate::native::glue::barrier(this);
         }
     }
     #[cfg(windows)]
@@ -2445,6 +2576,65 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tracing::{Event, Metadata, Subscriber, span};
+
+    /// A list's upload memory is a graphics block when the runtime gives them: the native host's
+    /// GPU reads it at its CPU address (the ray-tracing structure builder's geometry descriptions;
+    /// from the host heap they lay above 2^40, where it read zeros). Zeroed, and given back with
+    /// the upload.
+    #[cfg(not(windows))]
+    #[test]
+    fn upload_memory_is_a_graphics_block_and_is_zeroed() {
+        use std::sync::Mutex;
+        static HANDED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        static FREED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        // A block with its length in the 16 bytes before it, dirty, as a reused one is.
+        fn alloc(len: usize, _align: usize) -> *mut u8 {
+            let layout = std::alloc::Layout::from_size_align(len + 16, 16).unwrap();
+            // SAFETY: a non-zero layout.
+            let at = unsafe { std::alloc::alloc(layout) };
+            // SAFETY: `len + 16` bytes.
+            unsafe {
+                at.cast::<usize>().write(len);
+                at.add(16).write_bytes(0xAB, len);
+            }
+            HANDED.lock().unwrap().push(at as usize + 16);
+            // SAFETY: inside the block.
+            unsafe { at.add(16) }
+        }
+        fn free(at: *mut u8) {
+            FREED.lock().unwrap().push(at as usize);
+            // SAFETY: as `alloc` made it.
+            unsafe {
+                let start = at.sub(16);
+                let len = start.cast::<usize>().read();
+                std::alloc::dealloc(start, std::alloc::Layout::from_size_align(len + 16, 16).unwrap());
+            }
+        }
+        // Whether `at` was pushed to `list` after its first `mark` entries. The allocator hands
+        // a freed block straight back, so an address can be there already from earlier.
+        fn since(list: &Mutex<Vec<usize>>, mark: usize, at: usize) -> bool {
+            list.lock().unwrap()[mark..].contains(&at)
+        }
+        let len = |list: &Mutex<Vec<usize>>| list.lock().unwrap().len();
+        crate::resource::use_graphics_blocks(alloc, free);
+        let handed = len(&HANDED);
+        let upload = Upload::new(100).unwrap();
+        let at = upload.start();
+        assert!(since(&HANDED, handed, at as usize), "not a graphics block: {at:p}");
+        // SAFETY: 100 bytes of the upload.
+        assert!(unsafe { std::slice::from_raw_parts(at, 100) }.iter().all(|&b| b == 0));
+        let freed = len(&FREED);
+        drop(upload);
+        assert!(since(&FREED, freed, at as usize), "given back with the upload");
+        // A list's reset gives it to the allocator it recorded with, whose reset frees it.
+        let kept = Upload::new(64).unwrap();
+        let at = kept.start() as usize;
+        let freed = len(&FREED);
+        give_to_allocator(0x1234_5000, vec![kept]);
+        assert!(!since(&FREED, freed, at), "freed at the list's reset");
+        allocator_frees(0x1234_5000);
+        assert!(since(&FREED, freed, at), "kept past the allocator's reset");
+    }
 
     #[test]
     fn dispatch_x_flags_say_when_the_counts_are_threads() {
@@ -2697,5 +2887,67 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn barriers_and_syncs_mark_the_native_list_while_discard_and_split_begin_do_not() {
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        let cmds_len = || {
+            crate::native::glue::with_list(list, |_, l| l.list.cmd_count()).expect("Metal device")
+        };
+        let reset_cmds = || {
+            crate::native::glue::with_list(list, |_, l| l.list.reset()).expect("Metal device");
+        };
+
+        // Split-barrier BEGIN_ONLY does not order yet; UAV / transition completion does, and deduplicates.
+        reset_cmds();
+        let split_begin = Barrier { kind: 0, flags: 1, first: null, second: 0, last: 0 };
+        barrier(list, 1, &split_begin);
+        assert_eq!(cmds_len(), 0);
+        barrier(list, 1, &UAV_BARRIER);
+        barrier(list, 1, &UAV_BARRIER);
+        assert_eq!(cmds_len(), 1);
+
+        // Enhanced barriers: `sync_before == 0` texture init does not order; `sync_before != 0` and buffer/global do.
+        reset_cmds();
+        let tex_init = TextureBarrier {
+            sync_before: 0,
+            sync_after: 4,
+            access_before: 0,
+            access_after: 2,
+            layout_before: u32::MAX,
+            layout_after: 1,
+            resource: null,
+            subresources: [0; 6],
+            flags: 0,
+        };
+        let g_init = BarrierGroup { kind: 1, count: 1, barriers: (&raw const tex_init).cast() };
+        barrier_groups(list, 1, (&raw const g_init).cast());
+        assert_eq!(cmds_len(), 0);
+
+        let tex_sync = TextureBarrier { sync_before: 8, ..tex_init };
+        let g_sync = BarrierGroup { kind: 1, count: 1, barriers: (&raw const tex_sync).cast() };
+        barrier_groups(list, 1, (&raw const g_sync).cast());
+        assert_eq!(cmds_len(), 1);
+
+        reset_cmds();
+        let dummy_buf = [0u8; 40];
+        let g_buf = BarrierGroup { kind: 2, count: 1, barriers: dummy_buf.as_ptr() };
+        barrier_groups(list, 1, (&raw const g_buf).cast());
+        assert_eq!(cmds_len(), 1);
+
+        // Console pipeline syncs (`0x418` / `0x420`) record a barrier.
+        reset_cmds();
+        sync(list, 1, 0, 0, 0);
+        assert_eq!(cmds_len(), 1);
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
     }
 }

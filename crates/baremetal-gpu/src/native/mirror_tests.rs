@@ -485,7 +485,11 @@ fn record_loads_follow_the_heaps_memory() {
     assert_eq!(unsafe { mprotect(memory.add(LEN / 2), LEN / 2, 0) }, 0);
     assert!(!crate::native::readable(start, LEN as u64) && crate::native::readable(start, (LEN / 2) as u64));
     h.prep_scope.set(1);
-    h.remirror_tables(&roots, None);
+    // The trace says so (#15): an unreadable record is not taken for new bytes.
+    let c = super::super::descriptor_trace::capture(|| h.remirror_tables(&roots, None));
+    let unreadable = super::super::descriptor_trace::Why::Unreadable as usize;
+    assert_eq!((c.causes.total(), c.causes.why[unreadable], c.causes.reads_failed), (1, 1, 1));
+    assert_eq!(c.causes.total(), c.causes.made + c.causes.put_off + c.causes.failed);
     assert_eq!(heap.records.get(), Records::Title(Some((1, false))));
     assert_eq!(heap.heap.borrow()[&last], (0x3000_0100, 256));
     assert!(h.mirror(start + (last * 32) as u64).is_ok());
@@ -518,6 +522,57 @@ fn record_loads_follow_the_heaps_memory() {
         heap.records.set(Records::Owned);
         assert!(!h.records_readable(&heap));
     }
+}
+
+/// An unreadable record leaves its entry compared with the zeros the check saw: once the page is
+/// readable again, with nothing written meanwhile, the next check is not taken for new bytes (#15).
+#[test]
+fn the_check_after_an_unreadable_record_is_not_taken_for_new_bytes() {
+    use super::super::descriptor_trace::{Why, capture};
+    unsafe extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+    }
+    const LEN: usize = 2 << 14; // two 16 KiB pages
+    // SAFETY: an anonymous private mapping (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON).
+    let memory = unsafe { mmap(std::ptr::null_mut(), LEN, 3, 0x1002, -1, 0) };
+    assert!(!memory.is_null() && memory as isize != -1);
+    let start = memory as u64;
+    let mut h = NativeHost::new(Recording::default());
+    (h.dense_entries, h.record_loads, h.fast_buffers) = (true, true, true);
+    h.memory.mapped(0x7000_0000, 65536, &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None }, 0);
+    let count = LEN / 32;
+    let heap = h.heap(HeapKind::Resource, start, count).unwrap();
+    let last = count - 1;
+    let roots = [Some(Root::Table(heap.clone(), last))];
+    crate::descriptor::record(start + (last * 32) as u64, crate::descriptor::View::Constant(0x7000_0100, 256));
+    h.remirror_tables(&roots, None);
+    assert_eq!(heap.heap.borrow()[&last], (0x3000_0100, 256));
+    let c = capture(|| {
+        // The second page is taken away and given back, its record never written meanwhile.
+        // SAFETY: the second half of the mapping made above (PROT_NONE).
+        assert_eq!(unsafe { mprotect(memory.add(LEN / 2), LEN / 2, 0) }, 0);
+        h.prep_scope.set(1);
+        h.remirror_tables(&roots, None);
+        assert_eq!(heap.unread.borrow().len(), 1, "the heap holds what the attempt left");
+        // SAFETY: as above (PROT_READ | PROT_WRITE).
+        assert_eq!(unsafe { mprotect(memory.add(LEN / 2), LEN / 2, 3) }, 0);
+        h.prep_scope.set(2);
+        h.remirror_tables(&roots, None);
+        // Mirrored from its record again: current at the next check.
+        h.prep_scope.set(3);
+        h.remirror_tables(&roots, None);
+    });
+    let why = |w: Why| c.causes.why[w as usize];
+    assert_eq!((why(Why::Unreadable), why(Why::AfterUnreadable), why(Why::Bytes)), (1, 1, 0));
+    assert_eq!((c.causes.total(), c.causes.reads_failed), (2, 1));
+    assert!(heap.unread.borrow().is_empty(), "asked at the next attempt");
+    assert_eq!(c.causes.total(), c.causes.made + c.causes.put_off + c.causes.failed);
+    assert_eq!(heap.heap.borrow()[&last], (0x3000_0100, 256));
+    h.drop_heap(start);
+    // SAFETY: the mapping made above, which nothing else names.
+    assert_eq!(unsafe { munmap(memory, LEN) }, 0);
 }
 
 /// The pool list: views alternating over more pools than it holds resolve as the pool table
@@ -2150,4 +2205,127 @@ fn a_description_placed_again_over_other_bytes_is_read_again_at_once() {
     f.title.sync_dirty();
     assert_eq!(f.title.uploads_of(key), 2);
     assert!(f.title.host.knows(key) && f.title.texture_watched(key));
+}
+
+/// `BAREMETAL_TRACE_DESCRIPTORS` (#15): an entry `remirror_tables` mirrors again is counted by what
+/// moved. The same bytes under a stale stamp are a mapping, resource or epoch change, not new bytes.
+#[test]
+fn an_entry_mirrored_again_is_counted_by_what_moved() {
+    use super::super::descriptor_trace::Why;
+    let h = NativeHost::new(Recording::default());
+    let (texture, replacement, counter) = (Rc::new(11), Rc::new(22), Box::new(0u32));
+    let (key, counter_key) = (Rc::as_ptr(&texture) as usize, &*counter as *const u32 as usize);
+    let (unrelated, other) = (Box::new(0u32), Rc::new(33));
+    let (unrelated_key, other_key) = (&*unrelated as *const u32 as usize, Rc::as_ptr(&other) as usize);
+    h.register_texture(key, &texture);
+    h.register_texture(other_key, &other);
+    h.register_buffer(counter_key, 0x1000, 4);
+    let mut slots = [0u32; 16];
+    let handle = slots.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, handle, 2).unwrap();
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    // Entry 0 names one texture; entry 1, a UAV with a counter, names no single resource.
+    crate::descriptor::create_srv(std::ptr::null_mut(), key as _, std::ptr::null(), handle);
+    let mut view = [0u32; 10];
+    (view[0], view[1]) = (28, 4);
+    crate::descriptor::create_uav(std::ptr::null_mut(), key as _, counter_key as _, &view, handle + 32);
+    let cause = |index: usize| {
+        let at = handle + 32 * index as u64;
+        assert!(!h.mirror_current(&heap, index, record_at(at), h.memory.generation(), h.resources_epoch.get()));
+        h.remirror_cause(&heap, index, Some(record_at(at)), h.memory.generation(), h.resources_epoch.get())
+    };
+    assert_eq!((cause(0), cause(1)), (Why::First, Why::First));
+    h.remirror_tables(&roots, None);
+    assert_eq!(h.backend.writes.get(), 2);
+
+    // Another resource changes: only the view that names none goes stale.
+    h.register_buffer(unrelated_key, 0x2000, 4);
+    assert!(h.mirror_current(&heap, 0, record_at(handle), h.memory.generation(), h.resources_epoch.get()));
+    assert_eq!(cause(1), Why::Epoch);
+    h.remirror_tables(&roots, None);
+
+    // The texture entry 0 names is replaced: its resource moved, its bytes did not.
+    h.register_texture(key, &replacement);
+    assert_eq!((cause(0), cause(1)), (Why::Resource, Why::Epoch));
+    h.remirror_tables(&roots, None);
+
+    // A pool appears: every stamp is stale, whatever its view.
+    let mut backing = vec![0u32; 16384];
+    h.memory.pool_created(&PoolInfo { id: 7, base: backing.as_mut_ptr() as usize, len: 65536, memory_entry: None });
+    assert_eq!((cause(0), cause(1)), (Why::Mapping, Why::Mapping));
+    h.remirror_tables(&roots, None);
+
+    // New bytes count as bytes, even under a stale stamp.
+    crate::descriptor::create_srv(std::ptr::null_mut(), other_key as _, std::ptr::null(), handle);
+    let mut more = vec![0u32; 16384];
+    h.memory.pool_created(&PoolInfo { id: 8, base: more.as_mut_ptr() as usize, len: 65536, memory_entry: None });
+    assert_eq!((cause(0), cause(1)), (Why::Bytes, Why::Mapping));
+    crate::descriptor::forget(key);
+    crate::descriptor::forget(counter_key);
+    crate::descriptor::forget(other_key);
+}
+
+/// `BAREMETAL_TRACE_DESCRIPTORS` (#15), through `remirror_tables` itself: each attempt is counted
+/// once with its cause and once with how it ended, a failed mirror is tried again later, and a
+/// table checked again in one submission is a repeat, skipped as clean or with its causes.
+#[test]
+fn the_trace_counts_each_attempt_once_with_its_cause_and_its_outcome() {
+    use super::super::descriptor_trace::{Counts, Why, capture};
+    let h = NativeHost::new(Recording::default());
+    let mut old = vec![0u32; 16384];
+    let mut new = vec![0u32; 16384];
+    let pool = |id, base| PoolInfo { id, base, len: 65536, memory_entry: None };
+    let (a, b) = (pool(1, old.as_mut_ptr() as usize), pool(2, new.as_mut_ptr() as usize));
+    let address = 0x7000_0000usize;
+    h.memory.pool_created(&a);
+    h.memory.pool_created(&b);
+    h.memory.mapped(address, 65536, &a, 0);
+    let mut slots = [0u32; 8];
+    let handle = slots.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, handle, 1).unwrap();
+    let mut res = [0u32; 14];
+    res[0] = 1;
+    let mut view = [0u32; 16];
+    (view[1], view[4], view[8], view[10]) = (1, 1, 1, address as u32);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &res, &view, handle);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let balanced = |c: &Counts| {
+        let one = |w: &super::super::descriptor_trace::Causes| w.total() == w.made + w.put_off + w.failed;
+        one(&c.causes) && c.repeats.iter().all(|r| one(&r.why))
+    };
+    let check = || {
+        let c = capture(|| h.remirror_tables(&roots, None));
+        assert!(balanced(&c), "{c:?}");
+        c
+    };
+    let why = |c: &Counts, w: Why| c.causes.why[w as usize];
+
+    let c = check();
+    assert_eq!((c.causes.total(), why(&c, Why::First), c.causes.made), (1, 1, 1));
+    assert_eq!(check().causes.total(), 0, "nothing moved, nothing mirrored again");
+    // The address now maps another pool: the same bytes, mirrored again for the mapping.
+    h.memory.mapped(address, 65536, &b, 0);
+    let c = check();
+    assert_eq!((c.causes.total(), why(&c, Why::Mapping), c.causes.made), (1, 1, 1));
+    // Unmapped: the attempt fails, and a later check tries again once it is mapped.
+    h.memory.unmapped(address, 65536);
+    let c = check();
+    assert_eq!((c.causes.total(), c.causes.failed), (1, 1));
+    h.memory.mapped(address, 65536, &a, 0);
+    let c = check();
+    assert_eq!((c.causes.total(), why(&c, Why::First) + why(&c, Why::Retry), c.causes.made), (1, 1, 1));
+
+    // One submission: a first check, a repeat skipped as clean, then a repeat after a remap.
+    let c = capture(|| {
+        let _scope = h.clean_tables.begin(true);
+        h.remirror_tables(&roots, None);
+        h.remirror_tables(&roots, None);
+        h.memory.mapped(address, 65536, &b, 0);
+        h.remirror_tables(&roots, None);
+    });
+    assert!(balanced(&c), "{c:?}");
+    let r = &c.repeats[0];
+    assert_eq!((r.tables, r.clean, r.changed_tables, r.records), (2, 1, 1, 1));
+    assert_eq!((r.why.why[Why::Mapping as usize], r.why.made), (1, 1));
+    assert_eq!(c.repeats[1].tables, 0);
 }
