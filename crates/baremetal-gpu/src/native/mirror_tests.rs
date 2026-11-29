@@ -1331,6 +1331,35 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
     assert_eq!(&words()[8..], [0; 8]);
 }
 
+/// A ray-tracing structure SRV (dimension 11, null resource) gets its `Location` in the view
+/// address table (#54); a null `Location` reads all 0.
+#[test]
+fn an_acceleration_structure_view_has_its_location_in_the_view_addresses() {
+    let h = NativeHost::new(Recording::default());
+    let records = [0u32; 8];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[1], srv[4], srv[5]) = (11, 0x8e48_0100, 0x1234_000a);
+    crate::descriptor::create_srv(std::ptr::null(), std::ptr::null_mut(), &srv, start);
+    let mut p = Prep {
+        root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
+        index: None, blit: vec![], indirect: None, count: None, heap: None,
+        heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
+    };
+    h.view_address_args(Some(&heap), &mut p).unwrap();
+    let table = heap.addresses.borrow().as_ref().unwrap().clone();
+    // SAFETY: the table owns one 32-byte entry and no backend work reads or writes it.
+    let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 8).to_vec() };
+    // Dword 1 keeps address bits 32-47: the 0x1234 above bit 48 is dropped.
+    assert_eq!(words(), [0x8e48_0100, 0x0000_000a, u32::MAX, 0x3101_6FAC, 0, 0, 0, 0]);
+    srv[4] = 0;
+    srv[5] = 0;
+    crate::descriptor::create_srv(std::ptr::null(), std::ptr::null_mut(), &srv, start);
+    assert!(h.mirror(start).unwrap());
+    assert_eq!(words(), [0; 8]);
+}
+
 /// Native registrations accept opaque keys, including placed hashes, not just Resource objects.
 /// Preparing the address table walks even entries outside the dispatch's bound root tables.
 #[test]
