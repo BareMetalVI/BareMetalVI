@@ -4047,6 +4047,51 @@ fn a_pair_swap_of_a_mask_and_data_gives_the_data_back_as_a_number() {
     }
 }
 
+/// A wave64 program swaps a lane mask (`s[10:11]`) with data (`s[20:21]`) by three `s_xor_b64`,
+/// where `s20` is a join: 7 on one path, dword 4 of an eight-dword load of a buffer's descriptor
+/// (a dword outside the descriptor: no host value) on the other, the register reused. The first
+/// XOR is a mask to the structure, so only the swap's last XOR reads the join, as the data it
+/// gives back. That read went round `Lower::get`, so the join was never marked read and its
+/// descriptor edge was filled with 0 silently. Now the join is read and refused, naming the dword.
+/// With 5 written over the dword before the branch, the join is of two numbers: it translates,
+/// and run in lockstep's paired form every lane stores the 7 of the path the program takes.
+#[test]
+fn a_swap_giving_back_a_join_reads_the_join() {
+    let body = [
+        0xF40C_0401,
+        0xFA00_0000, // s_load_dwordx8 s[16:23], s[2:3], 0 (s[20:23] outside the descriptor)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x3608_00BF, // v_and_b32 v4, 63, v0 (the lane in its console wave)
+        0xBE95_0380, // s_mov_b32 s21, 0
+        0xBF06_8001, // s_cmp_eq_u32 s1, 0
+        0xBF84_0001, // s_cbranch_scc0 past the write
+        0xBE94_0387, // s_mov_b32 s20, 7 (the register of the load's dword 4, reused)
+        0xD4C4_000A,
+        0x0002_0890, // v_cmp_gt_u32 s[10:11], 16, v4
+        0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21]
+        0x8994_140A, // s_xor_b64 s[20:21], s[10:11], s[20:21] (s[20:21]: the mask)
+        0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21] (s[10:11]: the join)
+        0x7E04_020A, // v_mov_b32 v2, s10
+    ];
+    let options = Options { wave32_host: true, paired_waves: true, ..Default::default() };
+    // The fast path refuses too, naming what its retry without the join could not make.
+    let fast = super::console_tests::lower_body(&body, 128, false);
+    assert!(fast.is_err(), "the fast path translated it");
+    let err = super::console_tests::lower_body_options(&body, 128, 0, options).err();
+    assert!(
+        matches!(&err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
+        "{err:?}"
+    );
+    // s_mov_b32 s20, 5 after the wait: the other edge is a number.
+    let mut numbers = body.to_vec();
+    numbers.insert(3, 0xBE94_0385);
+    let l = super::console_tests::lower_body_options(&numbers, 128, 0, options).unwrap();
+    for reverse in [false, true] {
+        let got = l.values.as_ref().unwrap().run_paired(64, reverse);
+        assert!(got.output.iter().all(|&x| x == 7), "{:?}, reverse {reverse}", got.output);
+    }
+}
+
 /// [`LOCKSTEP_READLANE`] with EXEC set, in the branch, to `s_bitreplicate_b64_b32` of a constant
 /// (bit `i` to bits `2i` and `2i + 1`: 0xff00ff00 is the upper sixteen lanes of each half, as the
 /// world's 64-lane prefix sums select them) before a store. In lockstep the store's guard is that

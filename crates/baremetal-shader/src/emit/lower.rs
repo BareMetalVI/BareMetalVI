@@ -7547,14 +7547,6 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
-    /// `v` as a 32-bit number, when it has one.
-    fn i32_data(&mut self, v: Value) -> Result<V, Why> {
-        match self.vals.get(&v) {
-            Some(&Val::I32(x)) => Ok(x),
-            _ => Err("not data"),
-        }
-    }
-
     fn is_mask(&self, v: Option<Value>) -> bool {
         v.is_some_and(|v| self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v))
     }
@@ -7582,7 +7574,8 @@ impl<'a> Lower<'a> {
                 .map(|&(w, a)| match self.is_mask(Some(a)) {
                     true if self.is_mask(Some(w)) => Ok(None),
                     true => Err("not data"),
-                    false => self.i32_data(a).map(Some),
+                    // Through `get`, so a join read here is marked read and its edges filled.
+                    false => self.i32_of(a).map(Some),
                 })
                 .collect::<Result<Vec<_>, _>>()
             && vals.iter().any(Option::is_some)
