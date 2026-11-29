@@ -172,6 +172,38 @@ enum Console {
     SeriesS,
 }
 
+/// Registers [`save_pipelines_before_exit`] with libc's `atexit`: every way this process ends
+/// normally goes through `exit` (the title's `ExitProcess`, `TerminateProcess` and CRT `exit`, the
+/// signal and fatal-fault stops, `main` returning), while the title's archive sits in a static
+/// that is never dropped (#217).
+#[cfg(target_os = "macos")]
+fn save_pipelines_at_exit() {
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    extern "C" fn at_exit() {
+        save_pipelines_before_exit();
+    }
+    // SAFETY: libSystem's `atexit` with a function that never unwinds (it only waits on a channel).
+    unsafe { atexit(at_exit) };
+}
+
+/// Adds and writes what the pipeline archives still have queued, waiting at most 8 s (5 s of adds,
+/// then the write) on a thread of its own, so an exit cannot hang on it (#217). Pipelines still
+/// queued after that are lost and compiled again next run.
+#[cfg(target_os = "macos")]
+fn save_pipelines_before_exit() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("save-pipelines".into()).spawn(move || {
+        let _ = tx.send(baremetal_gpu::save_pipeline_archives(std::time::Duration::from_secs(5)));
+    });
+    match spawned.ok().map(|_| rx.recv_timeout(std::time::Duration::from_secs(8))) {
+        Some(Ok(0)) => {}
+        Some(Ok(left)) => tracing::warn!(left, "pipelines still queued for the archive at exit"),
+        _ => tracing::warn!("the pipeline archive was not written within 8 s; exiting without it"),
+    }
+}
+
 /// SIGTERM, SIGINT and SIGHUP (and a fatal fault of the title) stop the process after its GPU work is woken and drained
 /// (`baremetal_gpu::stop_gpu`), not in the middle of it: a process killed while its command buffers
 /// sleep on events can leave the GPU memory they hold allocated until a reboot. The signals are
@@ -255,6 +287,8 @@ fn main() -> Result<()> {
     baremetal_core::logging::init("info");
     #[cfg(target_os = "macos")]
     stop_gpu_on_signals();
+    #[cfg(target_os = "macos")]
+    save_pipelines_at_exit();
     // The audio recorder `run` starts for `BAREMETAL_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if baremetal_hle::modules::audio::capture::child() {
