@@ -1192,6 +1192,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Some((wrap.clone()?, addr as *const u8))
     }
 
+    /// Whether a host-memory buffer holds `addr`: [`Self::own_buffer`]'s lookup without making
+    /// or caching its wrap (`BAREMETAL_TRACE_SILENT` only asks).
+    fn has_own_buffer(&self, addr: u64) -> bool {
+        self.own.borrow().range(..=(addr, usize::MAX)).next_back().is_some_and(|(_, (stop, _))| addr < *stop)
+    }
+
     /// Drops what the host keeps of pools released since the last call: their buffers, and their
     /// view pairs (free for other pools from now on). [`Self::released_pools`] lists them.
     fn forget_released(&self) {
@@ -2105,6 +2111,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Undecodable records and image or sampler views the host cannot make still leave the entry
     /// as it was: a buffer in a texture or sampler entry is not something to hand the GPU.
     pub fn mirror(&self, handle: u64) -> Result<bool, String> {
+        self.mirror_expected(handle, None)
+    }
+
+    /// [`Self::mirror`], skipping the slot if `expected` is `Some` and the slot's current 12-byte
+    /// record no longer matches it (a deferred write superseded before drain).
+    pub(crate) fn mirror_expected(&self, handle: u64, expected: Option<[u8; 12]>) -> Result<bool, String> {
         #[cfg(target_os = "macos")]
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
@@ -2118,6 +2130,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let _read = self.trace_mirrors.then(|| Timer::counted(Metric::SafeRead, Metric::SafeReads));
             record_at(handle)
         };
+        if expected.is_some_and(|want| !same_record(&record, &want)) {
+            return Ok(false);
+        }
         let memory = self.memory.generation();
         let epoch = self.resources_epoch.get();
         if self.mirror_current(&heap, index, record, memory, epoch) {
@@ -2137,6 +2152,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         self.mirror_record(&heap, index, record, memory, epoch)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn slot_matches(&self, handle: u64, want: [u8; 12]) -> bool {
+        let record = if let Some((heap, _)) = self.heap_at(handle)
+            && self.records_readable(&heap)
+        {
+            // SAFETY: the heap's whole range is readable, and `handle` is inside it.
+            unsafe { record_loaded(handle) }
+        } else {
+            record_at(handle)
+        };
+        same_record(&record, &want)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn begin_mirror_scope(&self) {
+        self.prep_scope.set(self.prep_scope.get() + 1);
     }
 
     /// What the host noted of entry `index` beyond its backend entry, which a new record there
@@ -2669,6 +2702,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pool_gen = self.memory.generation();
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
+        let program = binding.map_or("no binding", |b| &*b.name);
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let mut checked = 0;
@@ -2732,6 +2766,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if trace {
                     causes.add(self.remirror_cause(h, index, read.then_some(record), pool_gen, res_gen));
                 }
+                if super::silent::on() {
+                    super::silent::used("table-view", program, slot as u32);
+                }
                 let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
                 #[cfg(target_os = "macos")]
                 if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
@@ -2760,6 +2797,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if trace { causes.failed += 1; }
                         complete = false;
                         tracing::debug!(error = %e, handle = format!("{handle:#x}"), "a table entry was not mirrored at submission");
+                        // The entry keeps its old view for this submission (`BAREMETAL_TRACE_SILENT`).
+                        if super::silent::on() {
+                            super::silent::note("table-view", program, slot as u32, handle, "entry");
+                        }
                     }
                 }
                 // Only mirror() records success. In particular a null view
@@ -2991,6 +3032,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // The byte offset of the table's first entry in its heap.
                     (RootType::Table, Root::Table(h, at)) => (*at as u64 * Self::step(h.kind)) as u32,
                     (RootType::Descriptor, Root::View(a)) if u.dword < 2 => {
+                        // The shader computes addresses from these dwords through the page table:
+                        // outside every pool they read zeros (`BAREMETAL_TRACE_SILENT`).
+                        if u.dword == 0 && super::silent::on() {
+                            super::silent::used("root-address", &b.name, u32::from(u.slot));
+                            if self.memory.mapping_at(*a).is_none() {
+                                let class = super::silent::class(*a, self.has_own_buffer(*a));
+                                super::silent::note("root-address", &b.name, u32::from(u.slot), *a, class);
+                            }
+                        }
                         (a >> (32 * u.dword)) as u32
                     }
                     // A view of the pool holding the root view, and the address's offset in it.
@@ -3006,6 +3056,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         };
                         p.heap = Some(heap.clone());
                         let (view, offset) = self.root_view(&heap, *a);
+                        // The null view pair: the shader reads zeros there (`BAREMETAL_TRACE_SILENT`).
+                        if u.dword != ROOT_VIEW_OFFSET && super::silent::on() {
+                            super::silent::used("root-view", &b.name, u32::from(u.slot));
+                            if view == addr::pair_index(heap.count as u32, 0) {
+                                let class = super::silent::class(*a, self.has_own_buffer(*a));
+                                super::silent::note("root-view", &b.name, u32::from(u.slot), *a, class);
+                            }
+                        }
                         match u.dword {
                             ROOT_SRV_VIEW => view,
                             ROOT_UAV_VIEW => view + 1,

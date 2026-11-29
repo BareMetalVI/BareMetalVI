@@ -403,8 +403,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         self.libraries.compute.insert(key, Pipe::Compute(Rc::new(ComputePso { pso, threads, binding: Some(binding) })));
                         false
                     }
-                    Err(_) => {
+                    Err(e) => {
                         failed += 1;
+                        // Read at each failure: they are few (`failed=` of the warm-up line).
+                        if std::env::var_os("BAREMETAL_TRACE_WARM_FAILS").is_some_and(|v| v == "1") {
+                            tracing::warn!("warm: compute pipeline {name} failed before the title: {e}");
+                        }
                         false
                     }
                 }
@@ -461,6 +465,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let put_off = self.shaders.put_off;
         let made = self.make_render(vs, more, ps, graphics, name);
+        #[cfg(target_os = "macos")]
+        if baremetal_metal::metal::render_compile_wait_pending() {
+            return made;
+        }
         if self.shaders.put_off == put_off {
             self.libraries.render.insert(key, made.clone());
         }
@@ -590,6 +598,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             raster: g.raster(),
         };
         match self.host.backend.create_render_pipeline_within(&desc, self.compile_wait) {
+            #[cfg(target_os = "macos")]
+            Ok(None) if baremetal_metal::metal::render_compile_wait_pending() => Pipe::Refused(why::PUT_OFF_COMPILE),
             Ok(None) => self.put_off(),
             Ok(Some(p)) => {
                 self.shaders.pipelines += 1;
