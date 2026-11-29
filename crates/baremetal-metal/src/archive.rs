@@ -1,10 +1,11 @@
-//! Compiled pipeline states kept across runs in an `MTLBinaryArchive` (one file in the library
-//! cache's folder, `disk::use_dir`). A pipeline is looked up in the archive first (failing on a
-//! miss); a miss is compiled as before and added. The archive is written back every few seconds
-//! while pipelines are being added (on a thread of its own: a write takes about half a second
-//! and the frame's thread used to wait for it), and when the backend is dropped, so a run that
-//! is killed loses at most the last few seconds' pipelines. A file Metal refuses (another GPU or
-//! OS) is replaced by an empty archive.
+//! Compiled pipeline states kept across runs in `MTLBinaryArchive`s, one file a run in the library
+//! cache's folder (`disk::use_dir`). A run loads every archive file of its GPU, newest first, up
+//! to [`MAX_ARCHIVE_BYTES`] and [`MAX_ARCHIVE_FILES`], and looks a pipeline up in all of them first
+//! (failing on a miss); a miss is compiled as before and added to an archive of the run's own,
+//! which only that run writes. That archive is written every few seconds while pipelines are being
+//! added (on a thread of its own: a write takes about half a second and the frame's thread used to
+//! wait for it), and when the backend is dropped, so a run that is killed loses at most the last
+//! few seconds' pipelines. A file Metal refuses (another GPU or OS) is deleted.
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -17,6 +18,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::time::{Duration, Instant, SystemTime};
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
+
+/// Most archive files [`Archive::open_in`] loads, newest first; the rest are deleted. Each run with
+/// a miss writes a file, so many short runs left many small files, and every lookup searches all of
+/// them.
+const MAX_ARCHIVE_FILES: usize = 64;
 
 /// Most bytes of pipeline archives [`Archive::open_in`] loads, the files used most recently first;
 /// the rest are deleted. Because `metal/` outlives translator builds (#19), every translator change
@@ -58,13 +64,17 @@ impl Archive {
     }
 
     fn open_in_capped(dev: &Dev, dir: &std::path::Path, max_bytes: u64) -> Option<Arc<Archive>> {
+        Self::open_in_limited(dev, dir, max_bytes, MAX_ARCHIVE_FILES)
+    }
+
+    fn open_in_limited(dev: &Dev, dir: &std::path::Path, max_bytes: u64, max_files: usize) -> Option<Arc<Archive>> {
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
         let prefix = format!("pipelines-{}", &gpu[..8]);
         let now = SystemTime::now();
         let mut loaded = Vec::new();
         let mut total = 0u64;
         for (file, len) in archive_files(dir, &prefix, now) {
-            let fits = total.saturating_add(len) <= max_bytes;
+            let fits = total.saturating_add(len) <= max_bytes && loaded.len() < max_files;
             let archive = fits.then(|| {
                 let d = MTLBinaryArchiveDescriptor::new();
                 d.setUrl(Some(&url(&file)));
@@ -72,16 +82,17 @@ impl Archive {
             });
             if let Some(Some(a)) = archive {
                 total += len;
+                // Not touched: every file that fits is loaded each run, so a stamp would tie them
+                // all and the cap would then keep an arbitrary set rather than the newest.
                 loaded.push(a);
-                // Used: the newest-used files are the ones kept within `max_bytes`.
-                let _ = std::fs::File::options().write(true).open(&file).and_then(|f| f.set_modified(now));
             } else {
                 if !fits {
                     eprintln!(
-                        "metal: deleting pipeline archive {} ({} MiB): the archives used since it pass {} MiB",
+                        "metal: deleting pipeline archive {} ({} MiB): the newer archives pass {} MiB or {} files",
                         file.display(),
                         len >> 20,
                         max_bytes >> 20,
+                        max_files,
                     );
                 }
                 // Past the cap, or refused by Metal (another GPU or OS).
@@ -488,7 +499,8 @@ fn with_deadline<T: Send + 'static>(
     }
 }
 
-/// The pipeline archives of this GPU in `dir`, used most recently first, with their sizes. Each
+/// The pipeline archives of this GPU in `dir`, written most recently first (two written in the
+/// same tick by name, `<prefix>-<secs>-..`, descending), with their sizes. Each
 /// run writes the pipelines it compiled to a file of its own and reads every file: while all runs
 /// rewrote one shared file from what they had loaded, a long offline warm (`translate --cache`)
 /// and the game runs beside it kept replacing each other's pipelines, and the warm's file passed
@@ -515,7 +527,7 @@ fn archive_files(dir: &std::path::Path, prefix: &str, now: SystemTime) -> Vec<(s
             name.ends_with(".metalarchive").then(|| (used, e.path(), meta.len()))
         })
         .collect();
-    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     files.into_iter().map(|(_, p, len)| (p, len)).collect()
 }
 
@@ -572,10 +584,18 @@ impl Scratch {
     }
 }
 
+/// The write folders [`Scratch`] deleted, for the tests: another process may write its own folders
+/// into the same place meanwhile, so counting the folder can not tell.
+#[cfg(test)]
+static DELETED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         for name in Self::names(&self.dir).difference(&self.before) {
-            let _ = std::fs::remove_dir_all(self.dir.join(name));
+            let p = self.dir.join(name);
+            let _ = std::fs::remove_dir_all(&p);
+            #[cfg(test)]
+            DELETED.lock().unwrap_or_else(|e| e.into_inner()).push(p);
         }
     }
 }
@@ -757,12 +777,16 @@ mod tests {
     }
 
     /// Writing the archive leaves none of Metal's `gpuarchiver-` folders behind, and the folder
-    /// is not needed afterwards: a second write and a later run still find every pipeline.
+    /// is not needed afterwards: a second write and a later run still find every pipeline. It
+    /// checks the folders the writes made, not the count: other processes write there too.
     #[test]
     fn writing_the_archive_leaves_no_metal_folders() {
         let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
-        let Some(scratch) = Scratch::dir() else { return };
-        let before = Scratch::names(&scratch).len();
+        if Scratch::dir().is_none() {
+            return;
+        }
+        let deleted = || DELETED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let before = deleted();
         let dir = tempfile::tempdir().unwrap();
         let a = Archive::open_in(&dev, dir.path()).unwrap();
         for name in ["scratch_one", "scratch_two_kernel"] {
@@ -770,10 +794,53 @@ mod tests {
             a.save();
         }
         drop(a);
-        assert!(Scratch::names(&scratch).len() <= before, "Metal's write folders are deleted");
+        let ours: Vec<_> = deleted().into_iter().filter(|p| !before.contains(p)).collect();
+        assert!(ours.len() >= 2, "each write made a folder and deleted it: {ours:?}");
+        assert!(ours.iter().all(|p| !p.exists()), "Metal's write folders are deleted");
         let b = Archive::open_in(&dev, dir.path()).unwrap();
         assert!(archived_compute(&b, &dev, "scratch_one"));
         assert!(archived_compute(&b, &dev, "scratch_two_kernel"));
+    }
+
+    /// Three runs' files, oldest A; B and A written in the same second (tied): within the cap,
+    /// the newest are kept, B before A by name, and A is deleted. A cap on the number of files
+    /// keeps the newest the same way.
+    #[test]
+    fn the_cap_keeps_the_newest_archives() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let make = |dir: &std::path::Path| {
+            let mut files = Vec::new();
+            for (secs, kernel) in [(1000, "run_a_kernel"), (2000, "run_b_kernel_x"), (3000, "run_c_kernel_xy")] {
+                let a = Archive::open_in_limited(&dev, dir, u64::MAX, usize::MAX).unwrap();
+                a.compute(&dev, &compute_descriptor(&dev, kernel), kernel).unwrap();
+                a.save();
+                let path = a.path.clone();
+                drop(a);
+                let name = path.file_name().unwrap().to_str().unwrap();
+                let prefix = &name[..name.find('-').unwrap() + 9];
+                let named = dir.join(format!("{prefix}-{secs}-1-0.metalarchive"));
+                std::fs::rename(&path, &named).unwrap();
+                // A and B tie; C is newer.
+                let t = SystemTime::UNIX_EPOCH + Duration::from_secs(if secs == 3000 { 3000 } else { 2000 });
+                std::fs::File::options().write(true).open(&named).unwrap().set_modified(t).unwrap();
+                files.push(named);
+            }
+            files
+        };
+        let len = |p: &std::path::PathBuf| std::fs::metadata(p).unwrap().len();
+
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, c] = <[_; 3]>::try_from(make(dir.path())).unwrap();
+        let opened = Archive::open_in_limited(&dev, dir.path(), len(&c) + len(&b), usize::MAX).unwrap();
+        assert!(!a.exists() && b.exists() && c.exists(), "A, the oldest, goes");
+        assert!(archived_compute(&opened, &dev, "run_b_kernel_x") && archived_compute(&opened, &dev, "run_c_kernel_xy"));
+        assert!(!archived_compute(&opened, &dev, "run_a_kernel"));
+        drop(opened);
+
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, c] = <[_; 3]>::try_from(make(dir.path())).unwrap();
+        drop(Archive::open_in_limited(&dev, dir.path(), u64::MAX, 2).unwrap());
+        assert!(!a.exists() && b.exists() && c.exists(), "two files kept: B and C");
     }
 
     /// Two archives open at once (an offline warm beside a game run) keep each other's pipelines.
@@ -794,7 +861,8 @@ mod tests {
         assert!(archived_compute(&next, &dev, "run_kernel_x"));
     }
 
-    /// A run that loads the archive and adds to it writes back what it loaded as well.
+    /// A run that loads the archive keeps it: its own file starts empty and the earlier one is
+    /// left for later runs to read.
     #[test]
     fn a_later_run_keeps_what_earlier_runs_put_in_the_archive() {
         let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
