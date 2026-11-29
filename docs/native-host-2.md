@@ -81,6 +81,19 @@ Slow work shows in the log: a translation or a conversion of 20 ms or more logs 
 
 Translations of 20 to 40 s (27 November; 44 to 48 KB pixel shaders) were lowering done over: `lower_graphics` lowered the whole program again for each join with an incoming value that has no DXIL form (574 times for one shader), and `fill_phis` now reports all the joins a pass finds, so two passes do. The shaders were refused in 30 ms until descriptor tracing followed dwords swapped by XORs, and then reached this. `descriptor_data` also searched every descriptor's sources for each load read as data: one table (`load_use`), worth about a tenth of the heaviest translations. The walk in `live_edges` is bounded separately (see "Liveness of phi edges"). A program with several such joins may now be refused for another of them than before, so tallies of refusals by reason shift without any shader changing between translated and refused. Test: `joins_without_a_value_are_found_in_one_pass` (`gfx_refusal_tests`) bounds the passes, not the time.
 
+## Metal shader activity in the memory trace (#8)
+
+On macOS, `BAREMETAL_TRACE_MEMORY=<seconds>` also logs `memory by kind: shader activity`
+alongside the texture and buffer samples. Counts are successful title-shader library loads
+and compute, vertex render and mesh pipeline states obtained since the previous sample,
+including prewarm in the first sample. Archive hits count when they return a state.
+Split mesh programs may obtain several states. The counts describe activity, not live
+allocations, pipeline byte sizes or disk archive size.
+
+`system_wired_mib` is wired memory across macOS at the sample, or `None` if unavailable.
+The Metal initialization log gives the residency mode for the run. For a warm comparison
+use the same save, console profile, cache seed, residency mode and route.
+
 ## Naming refused mesh draws and slow translations (#184)
 
 Three gaps made log-only investigations harder. All three are closed without new switches.
