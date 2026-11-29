@@ -1775,3 +1775,24 @@ busy lines` and, when the switch was on, `silent zeros (not null)` and `silent z
 them.
 
 - **Motion vectors in target dumps** (`#14`): `BAREMETAL_DUMP_TARGETS` writes two-channel half-float targets (DXGI 34, R16G16_FLOAT, such as the G-buffer pass's motion vectors) raw as `t<n>_<second>_<address>_rg34.bin` (width x height pairs of little-endian halves, x then y), and logs each channel's mean and largest magnitude (`two-channel target dumped`). Measured on a still shot (29 November, x86, the switches of the lit picture): the motion target was 0 on 60% of the screen and about 0.8 px a frame, mostly sideways, on objects that turn slightly. That matches the current and previous world matrices the title passes those draws, and each previous matrix equals the frame before's current one. So the horizontal smears of #14 are not wrong motion vectors, and the G-buffer shows no horizontal bias; the bias first appears in the temporal upscale.
+
+
+## Encoder state is sent only when it changes (#23)
+
+A Metal encoder keeps what it is given (pipeline, cull, winding, fill, depth clip, depth bias, depth and
+stencil state, stencil reference, blend colour, viewport, scissor, the buffer at each slot) across draws and
+pipeline changes, until it ends. `encode_render` sent about eleven of those messages and two or three heap
+bindings a stage for every draw, and within a pass they nearly always repeat the draw before: in the world
+runs `enc_render` is 7 to 10 ms a frame (2 to 2.8 us a draw) and `enc_compute` 5 to 7 ms (1.6 to 2.1 us a
+dispatch). Each value is now kept in `SentRender` beside the encoder and sent only when it differs
+(`set_if_changed`); a new encoder starts empty, so nothing carries over from another pass. The heaps'
+residency sets (`use_heap_cb`, timed as `heap_sets`) are attached only when a draw's or dispatch's heaps
+differ from the one before: the command buffer already holds the set, and the heap is not written while
+the pass is encoded. `bind_root_render` binds a heap at its slot only when the buffer, or the stages it
+goes to (vertex, mesh, mesh and object), changed; the compute side already did this for pipelines and heap
+bindings. A split mesh program's further pipelines (`MeshDispatch::more`) forget the pipeline sent, and the
+gates run in an encoder of their own, before the render encoder. Root arguments, draw arguments and
+`useResource` calls are still sent every draw. Expected: about 1 us a draw and 0.5 us a dispatch, 3 to 6 ms
+of a world frame under the host lock; not yet measured in the game.
+`render_target_tests::each_draw_keeps_its_own_state_when_repeated_state_is_not_resent` draws four times in
+one pass (another viewport, scissor and depth state, then the same again) and checks each draw got its own.
