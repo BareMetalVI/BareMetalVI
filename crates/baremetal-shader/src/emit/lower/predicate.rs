@@ -53,18 +53,28 @@ pub(super) fn enabled(x: &Parts, o: super::super::Options) -> bool {
 }
 
 pub(super) fn communicating(x: &Parts) -> bool {
-    let StageIo::Cs(cs) = x.native.io else { return false };
-    cs.lds_bytes() != 0 || shares(x)
+    communicates(x.native, x.p)
+}
+
+/// [`communicating`] of a program before its parts are made: whether round 3 (the
+/// communicating schedule, `BAREMETAL_NO_COMM_WAVES`) is the fallback that may take it.
+pub(crate) fn communicates(native: &NativeProgram, p: &Program) -> bool {
+    let StageIo::Cs(cs) = native.io else { return false };
+    cs.lds_bytes() != 0 || shares_in(native, p)
 }
 
 /// The programs that take the cheaper communicating schedule. An LDS
 /// allocation no instruction uses is still gated by the round 3 switch
 /// (`communicating`), but it must not change the emitted program.
 pub(super) fn shares(x: &Parts) -> bool {
-    let StageIo::Cs(cs) = x.native.io else { return false };
-    let loops = cyclic(x.p);
+    shares_in(x.native, x.p)
+}
+
+fn shares_in(native: &NativeProgram, p: &Program) -> bool {
+    let StageIo::Cs(cs) = native.io else { return false };
+    let loops = cyclic(p);
     cs.threads.iter().product::<u32>() > 256
-        || x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        || p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
             lds_memory(i) || i.name() == "s_barrier"
                 || i.name().contains("atomic")
                     && !(loops && matches!(i.name(), "buffer_atomic_add" | "global_atomic_add"))

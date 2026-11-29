@@ -27,6 +27,7 @@ mod bvh;
 mod halves;
 mod console;
 mod predicate;
+pub(crate) use predicate::communicates;
 mod synchronized;
 mod paired;
 mod rect;

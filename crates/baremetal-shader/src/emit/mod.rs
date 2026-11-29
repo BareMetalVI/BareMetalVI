@@ -734,6 +734,43 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, ShaderError> {
+    if paired_first(native, p, st, &options) {
+        // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
+        let paired = Options { no_comm_waves: true, ..options };
+        if let Ok(s) = emit_retried(c, native, p, st, io, res, paired, keep, fit) {
+            return Ok(s);
+        }
+    }
+    emit_retried(c, native, p, st, io, res, options, keep, fit)
+}
+
+/// Whether a program the communicating schedule may take (round 3: LDS, title barriers or
+/// atomics in a wave64 group of several console waves on a 32-lane host) tries lockstep's paired
+/// form first. Both run every console wave's branches alike, but the schedule makes each
+/// exchange between the two host halves of a console wave a group rendezvous (two barriers and a
+/// slot store and load per thread), while the paired form holds both halves in one host thread
+/// and needs no barrier of its own: one 16x16 world reduction with 22 first-lane reads took about
+/// 13 ms a dispatch through the schedule (docs/native-host-2.md, "Paired form before the
+/// communicating schedule"). The schedule stays the fallback for what the paired form refuses
+/// (a title barrier its waves may reach unevenly, for one).
+fn paired_first(native: &NativeProgram, p: &ir::Program, st: &structure::Structured, options: &Options) -> bool {
+    let crate::native::StageIo::Cs(cs) = &native.io else { return false };
+    let lanes = cs.threads.iter().product::<u32>();
+    !options.no_comm_waves
+        && options.paired_waves
+        && native.wave64
+        && lanes > 64
+        && lockstep::fits(native, st, options)
+        && lower::communicates(native, p)
+}
+
+/// [`emit_kept`] with `options` as they are: the fast translation, then lockstep, then the
+/// unrolled barrier loops.
+#[allow(clippy::too_many_arguments)]
+fn emit_retried(
+    c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
+    io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
+) -> Result<HostShader, ShaderError> {
     let r = match emit_fast(c, native, p, st, io, res, options, keep, fit) {
         Err(ShaderError::Unsupported { what, .. }) if lockstep::fits(native, st, &options) => {
             let r = lockstep::retry(c, native, p, io, res, options);
