@@ -265,10 +265,26 @@ unsafe fn key_event(event: *mut AnyObject) -> bool {
     if flags & (1 << 20) != 0 {
         return false;
     }
+    // F9 (kVK_F9) opens a pass-trace window instead of reaching the title
+    // (`BAREMETAL_TRACE_PASSES_KEY=1`, docs/native-host-2.md).
+    if code == 101 && pass_key_on() {
+        // A held key repeats its key-down: only the first opens a window.
+        // SAFETY: `isARepeat` is valid on key-down events.
+        if kind == 10 && !unsafe { msg_send![event, isARepeat] } {
+            baremetal_gpu::native::pass_key();
+        }
+        return true;
+    }
     if let Some(vk) = virtual_key(code) {
         baremetal_hle::modules::gameinput::set_live_key(vk, kind == 10);
     }
     true
+}
+
+/// `BAREMETAL_TRACE_PASSES_KEY=1`, read once.
+fn pass_key_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES_KEY").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The controller `poll_controller` read last (its address, 0 for none), so
