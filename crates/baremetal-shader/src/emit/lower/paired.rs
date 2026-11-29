@@ -156,7 +156,10 @@ impl Lower<'_> {
     /// lanes at once; everything else is lowered for the lane being lowered and then for the other,
     /// so each lane does what its console lane does. An LDS access gets a group-shared memory fence
     /// first after a write, so what one lane wrote is seen by the other lanes' later accesses (all
-    /// of a console wave's lanes are one host wave, which runs them in order).
+    /// of a console wave's lanes are one host wave, which runs them in order). Every IR block exit
+    /// in lockstep's paired form is proved uniform across that 32-thread host wave (`divergent`,
+    /// `split_branch`), and `lds_fence` (`@air.simdgroup.barrier`) sits before `self.inst`'s
+    /// per-lane `EXEC` guard, so all 32 threads of the host SIMD-group reach it together.
     pub(super) fn paired_inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
