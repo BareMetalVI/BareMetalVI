@@ -2246,8 +2246,6 @@ On the containers earlier runs kept and the 737 mesh + pixel pairs their logs na
 programs with four clip distances, 260 and 264 bytes a vertex in any order: passes of 124
 vertices), none is left over the limit.
 
-The interior walls of the first story scene (issue #3) are such programs: [native-host-2.md](native-host-2.md#the-titles-wall-meshes-over-metals-32-kib-limit-3).
-
 Without the game: `baremetal translate --mesh-pairs <file> <folder of kept containers>` links and
 fits each `mesh pixel` pair of container hashes in the file (a run's `first bind` log lines
 name a pipeline's stages) and prints the outcome and the outputs in element order;

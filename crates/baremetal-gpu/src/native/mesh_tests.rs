@@ -1496,8 +1496,9 @@ fn a_two_wave_meshlet_draws_each_primitive_below_its_count_not_culled() {
 /// measure of Metal's count (`baremetal_shader::emit::mesh_footprint`) is checked on the title's
 /// programs, not only on ours. Needs your own dump of the title's containers (nothing of the
 /// title is in the repository): `BAREMETAL_TITLE_SHADERS=<folder>` of the `<stage>_<hash>.bin`
-/// files `BAREMETAL_DUMP_ALL_SHADERS=1 BAREMETAL_DUMP_REFUSED=<folder>` writes. Skipped without it,
-/// without a pair's containers or without the converter.
+/// files `BAREMETAL_DUMP_ALL_SHADERS=1 BAREMETAL_DUMP_REFUSED=<folder>` writes. Skipped without it
+/// or without the converter. A pair whose containers the folder lacks is passed over, but a folder
+/// with none of the pairs fails: the test has to build at least one.
 mod title_pairs {
     use super::*;
     use baremetal_shader::emit::{Fitted, METAL_MESH_OUTPUT_BYTES, metal_mesh_bytes};
@@ -1663,6 +1664,11 @@ mod title_pairs {
             built += 1;
         }
         eprintln!("{built} pairs built");
+        assert!(
+            built > 0,
+            "BAREMETAL_TITLE_SHADERS={}: none of the pairs' containers are in the folder",
+            dir.display()
+        );
         assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
     }
 }

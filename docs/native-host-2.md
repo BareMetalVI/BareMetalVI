@@ -449,7 +449,8 @@ made 181.
 
 ## The title's wall meshes over Metal's 32 KiB limit (#3)
 
-The interior walls of the first story scene (issue #3) are such programs. On a tree that
+The interior walls of the first story scene (issue #3) are mesh programs whose outputs, as
+linked, are over Metal's 32 KiB limit (fitted as native-host.md's mesh section says). On a tree that
 checked each mesh program's size before linking it (`lit-world/base-3`) they were refused,
 and the walls had holes. Linked and fitted (our dump of 6,685 mesh programs and the 341 pairs
 our run logs name: 330 fit as linked, 9 reordered, 2 split, none over the limit), they are:
@@ -462,8 +463,8 @@ under the limit, so the measure must be exact on the title's programs as well as
 links and fits these pairs, checks that every pass is within the limit and keeps its clip
 distances, and has Metal build each pipeline with all its passes. It runs on your own dump of
 the title's containers (`BAREMETAL_TITLE_SHADERS=<folder>` of `<stage>_<hash>.bin`; other pairs
-with `BAREMETAL_TITLE_MESH_PAIRS=<file>`, one `mesh pixel` pair of hashes a line) and is skipped
-without it.
+with `BAREMETAL_TITLE_MESH_PAIRS=<file>`, one `mesh pixel` pair of hashes a line). It is skipped
+without the folder or the converter, and fails if the folder holds none of the pairs.
 
 ## A split submission still pays its fence signals
 
