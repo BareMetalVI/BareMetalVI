@@ -2047,7 +2047,7 @@ mod pieces_tests {
             // v_mov_b32_dpp v1, v0 row_shr:1: each lane its neighbour's value.
             (&[0x7E02_02FA, 0xFF01_1100], "a value that is no reduction or prefix"),
         ] {
-            let err = crate::native::shaders::translate(&program(step)).err().expect("refused");
+            let err = crate::native::shaders::translate(&program(step)).expect_err("refused");
             assert!(err.ends_with(&format!("{prefix}{why} is not supported")), "{err}");
         }
     }
