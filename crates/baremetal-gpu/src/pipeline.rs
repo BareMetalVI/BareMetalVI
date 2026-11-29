@@ -1445,7 +1445,7 @@ static FUNCTIONS: Table<24> = {
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
-    Table::new(f)
+    Table::new("pipeline", f)
 };
 
 #[cfg(windows)]
@@ -1633,6 +1633,16 @@ mod changed_descriptor_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The slow-translation line names a container by the hash the pipeline lines print.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn slow_translations_are_named_by_the_shader_hash() {
+        let container = b"a console container";
+        let (hash, stage) = crate::shader_cache::translation_names(container, &Err("refused at 0x10".into()));
+        assert_eq!(hash, super::Shader::new("pixel", container).hash);
+        assert_eq!(stage, "refused");
+    }
+
     #[cfg(any(target_os = "macos", all(windows, feature = "diagnostics")))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {

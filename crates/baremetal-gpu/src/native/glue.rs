@@ -2368,13 +2368,57 @@ fn trace_drop(l: &MetalList) {
     l.target_keys.iter().for_each(|&k| trace_bump(k, 2));
 }
 
-/// A dropped draw or execution, by what it was (its shaders and targets), for the frame trace.
-pub(crate) fn trace_drop_pipe(key: String) {
-    let mut d = DROP_PIPES.lock().unwrap_or_else(|e| e.into_inner());
-    match d.iter_mut().find(|(k, _)| *k == key) {
-        Some((_, n)) => *n += 1,
-        None => d.push((key, 1)),
+/// `n` dropped draws or executions, by what they were (their shaders and targets), for the frame
+/// trace.
+pub(crate) fn trace_drop_pipe(key: String, n: u32) {
+    tally(&mut DROP_PIPES.lock().unwrap_or_else(|e| e.into_inner()), key, n);
+}
+
+/// Adds `n` to `key`'s count in `counts`, a new key last.
+fn tally(counts: &mut Vec<(String, u32)>, key: String, n: u32) {
+    match counts.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, c)) => *c += n,
+        None => counts.push((key, n)),
     }
+}
+
+/// `BAREMETAL_TRACE_TARGETS` (the caller checks): `n` refused mesh dispatches of `l`'s pipeline,
+/// counted by its shaders, why and targets in the frame's "draws dropped" lines (all of
+/// `mesh_refused_*`).
+fn trace_mesh_refused(l: &MetalList, why: &str, n: u32) {
+    trace_drop_pipe(mesh_refused_key(&stage_hashes(l.pipeline), why, &l.targets), n);
+}
+
+/// [`trace_mesh_refused`] for a mesh dispatch refused before it reached the list's pipeline
+/// (`DispatchMeshX` with a payload or unknown flags).
+pub(crate) fn trace_mesh_refused_on(this: This, why: &str) {
+    if tracing_targets() {
+        with_list(this, |_, l| trace_mesh_refused(l, why, 1));
+    }
+}
+
+/// What a refused mesh dispatch is counted as in the "draws dropped" lines: its pipeline's shaders
+/// (mesh and pixel), why it was refused, and the formats of its targets.
+fn mesh_refused_key(shaders: &[String], why: &str, targets: &TargetFormats) -> String {
+    format!("{shaders:?} mesh refused {why} into {targets:?}")
+}
+
+#[cfg(test)]
+#[test]
+fn refused_mesh_dispatches_are_counted_by_pipeline_and_reason() {
+    use baremetal_backend::resources::Format;
+    let gbuffer = TargetFormats { color: vec![Format::Rgba8Unorm, Format::Rgba16Float], depth: None };
+    let pair = ["mesh 6727d4b9c8c84c2f".to_string(), "pixel c1e97a61dd4cb575".to_string()];
+    let key = mesh_refused_key(&pair, "NoPipeline", &gbuffer);
+    assert!(key.contains("mesh 6727d4b9c8c84c2f") && key.contains("pixel c1e97a61dd4cb575"), "{key}");
+    assert!(key.contains("mesh refused NoPipeline into") && key.contains("Rgba16Float"), "{key}");
+    let mut counts = Vec::new();
+    tally(&mut counts, key.clone(), 37);
+    tally(&mut counts, mesh_refused_key(&pair, "OverLimit", &gbuffer), 2);
+    tally(&mut counts, mesh_refused_key(&pair[..1], "NoPipeline (DispatchMeshX payload)", &TargetFormats::default()), 1);
+    tally(&mut counts, key.clone(), 3);
+    assert_eq!(counts.len(), 3, "one entry per pipeline, reason and targets");
+    assert_eq!(counts[0], (key, 40), "an execution of n records counts n");
 }
 
 /// Work dropped since the last present, by reason, for the `BAREMETAL_TRACE_TARGETS` frame line.
@@ -3032,6 +3076,9 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         // The frame trace's "dropped" of the targets this dispatch would have drawn into.
         if pass_on() {
             pass_note(t, l, "mesh", &format!("refused {failure:?}"), false, n);
+        }
+        if tracing_targets() {
+            trace_mesh_refused(l, &format!("{failure:?}"), n);
         }
         for _ in 0..n {
             trace_drop(l);
@@ -3926,7 +3973,7 @@ fn dropped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str, record: Option
                 format!("{r:#x} fmt {f} {w}x{h}")
             })
             .collect();
-        trace_drop_pipe(format!("{:?} {how} uavs {uavs:?}", stage_hashes(l.pipeline)));
+        trace_drop_pipe(format!("{:?} {how} uavs {uavs:?}", stage_hashes(l.pipeline)), 1);
     }
 }
 
@@ -4403,7 +4450,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) 
         });
         trace_drop(l);
         if tracing_targets() {
-            trace_drop_pipe(format!("{:?} into {:?}", stage_hashes(l.pipeline), l.targets));
+            trace_drop_pipe(format!("{:?} into {:?}", stage_hashes(l.pipeline), l.targets), 1);
         }
         return None;
     };

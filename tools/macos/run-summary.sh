@@ -52,6 +52,30 @@ function tomsec(v,   n) {
     }
     if (match(line, /frame=[0-9]+/)) bindf[substr(line, RSTART + 6, RLENGTH - 6) + 0]++
   }
+  # Translations of 20 ms or more (shader_cache::native_shader), named by hash and stage (#184).
+  if (line ~ /native shader translation ms=/ && match(line, /ms=[0-9]+/)) {
+    ms = substr(line, RSTART + 3, RLENGTH - 3) + 0
+    ntr++; trtot += ms; trms[ntr] = ms; desc = ""
+    if (match(line, /hash=[0-9a-f]+/)) desc = substr(line, RSTART, RLENGTH)
+    if (match(line, /stage=[A-Za-z]+/)) desc = desc " " substr(line, RSTART, RLENGTH)
+    if (match(line, /size=[0-9]+/)) desc = desc " " substr(line, RSTART, RLENGTH)
+    trdesc[ntr] = desc
+  }
+  if (line ~ /native draws so far/) {
+    if (match(line, /mesh_refused_no_pipeline=[0-9]+/)) mr_np = substr(line, RSTART + 25, RLENGTH - 25) + 0
+    if (match(line, /mesh_refused_over_limit=[0-9]+/)) mr_ol = substr(line, RSTART + 24, RLENGTH - 24) + 0
+    if (match(line, /mesh_refused_conversion=[0-9]+/)) mr_cv = substr(line, RSTART + 24, RLENGTH - 24) + 0
+    if (match(line, /mesh_drawn=[0-9]+/)) mr_dr = substr(line, RSTART + 11, RLENGTH - 11) + 0
+    mr_seen = 1
+  }
+  # BAREMETAL_TRACE_TARGETS: refused mesh dispatches by pipeline, from the
+  # "draws dropped" lines of every present (#184), summed over the run.
+  if (line ~ /draws dropped \(no host pipeline/ && line ~ / mesh refused / && match(line, /[ ]n=[0-9]+/)) {
+    k = substr(line, RSTART + 3, RLENGTH - 3) + 0
+    w = line; sub(/.* what="/, "", w); sub(/"$/, "", w); gsub(/\\"/, "", w)
+    if (!(w in mpipe)) mpk[++nmp] = w
+    mpipe[w] += k
+  }
   if (line ~ /shaders prewarmed/) {
     if (match(line, /n=[0-9]+/)) pre_n = substr(line, RSTART + 2, RLENGTH - 2) + 0
     if (match(line, /dxil_mb=[0-9]+/)) pre_mb = substr(line, RSTART + 8, RLENGTH - 8) + 0
@@ -164,6 +188,9 @@ function metrics(   i, k, w, nw, v, r, u, kd, d, end) { # the --compare rows, on
   emit("row", "first binds", nbind + 0)
   emit("row", "prewarm shaders", pre_n + 0)
   emit("row", "prewarm DXIL MB", pre_mb + 0)
+  emit("row", "slow translations", ntr + 0)
+  emit("row", "slow translation s", sprintf("%.1f", trtot / 1000))
+  emit("row", "mesh refused (no pipeline)", mr_np + 0)
   if (nsub) {
     emit("row", "submit timing: submissions", nsub)
     emit("row", "submit timing: total ms", sprintf("%.1f", sub_tot))
@@ -225,9 +252,25 @@ END {
   nr = 0; for (r in refc) { rc[++nr] = refc[r]; rk[nr] = r }
   k = top(rc, nr, 12, ix)
   for (i = 1; i <= k; i++) printf "    %5d  %s\n", rc[ix[i]], rk[ix[i]]
+  if (ntr) {
+    printf "  slow translations (20 ms or more): %d, total %.1f s; slowest 10:\n", ntr, trtot / 1000
+    k = top(trms, ntr, 10, ix)
+    for (i = 1; i <= k; i++) printf "    %9d ms  %s\n", trms[ix[i]], trdesc[ix[i]]
+  }
   if (nsub) printf "\n  submit timing (BAREMETAL_SUBMIT_TIMING): %d submissions, total %.1f ms (prep %.1f ms, encode+commit %.1f ms), slowest %.1f ms\n", nsub, sub_tot, sub_prep, sub_enc, sub_max
   if (nunm) printf "\n  unmapped mip levels (BAREMETAL_TRACE_UNMAPPED_LEVELS): %d lines, last: %s\n", nunm, substr(unm_last, 1, 150)
   print ""
+
+  if (mr_seen) {
+    printf "-- mesh refused (last native draws line): no pipeline %d, over limit %d, conversion %d; drawn %d\n", mr_np, mr_ol, mr_cv, mr_dr
+    if (nmp) {
+      print "  by pipeline (BAREMETAL_TRACE_TARGETS, all presents):"
+      for (i = 1; i <= nmp; i++) mpn[i] = mpipe[mpk[i]]
+      k = top(mpn, nmp, 10, ix)
+      for (i = 1; i <= k; i++) printf "  %6d  %s\n", mpn[ix[i]], substr(mpk[ix[i]], 1, 150)
+    } else if (mr_np + mr_ol + mr_cv) print "  (BAREMETAL_TRACE_TARGETS=1 names their pipelines)"
+    print ""
+  }
 
   print "-- dropped work / warnings (by template)"
   nd = 0; for (d in drop) { dc[++nd] = drop[d]; dk[nd] = d }
@@ -339,7 +382,12 @@ self_test() {
   sed "s/@ESC@/${esc}/g" > "$f" <<'LOG'
 # fake header
 @ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=64 recorded=1
-@ESC@[2m2026-01-01T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=128 recorded=1
+@ESC@[2m2026-01-01T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=128 recorded=1 mesh_drawn=10 mesh_split_drawn=1 mesh_refused_over_limit=2 mesh_refused_conversion=0 mesh_refused_no_pipeline=40
+@ESC@[2m2026-01-01T00:00:02.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: draws dropped (no host pipeline, or an indirect execution) n=37 what="[\"mesh 6727d4b9c8c84c2f\", \"pixel c1e97a61dd4cb575\"] mesh refused NoPipeline into TargetFormats { color: [Rgba8Unorm], depth: None }"
+@ESC@[2m2026-01-01T00:00:02.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: draws dropped (no host pipeline, or an indirect execution) n=5 what="[\"vertex aa\", \"pixel bb\"] into TargetFormats { color: [Rgba8Unorm], depth: None }"
+@ESC@[2m2026-01-01T00:00:02.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: draws dropped (no host pipeline, or an indirect execution) n=3 what="[\"mesh 6727d4b9c8c84c2f\", \"pixel c1e97a61dd4cb575\"] mesh refused NoPipeline into TargetFormats { color: [Rgba8Unorm], depth: None }"
+@ESC@[2m2026-01-01T00:00:02.300000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::shader_cache: native shader translation ms=82912 hit=false size=250000 hash=0123456789abcdef stage=Ms
+@ESC@[2m2026-01-01T00:00:02.400000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::shader_cache: native shader translation ms=25 hit=false size=1000 hash=fedcba9876543210 stage=refused
 @ESC@[2m2026-01-01T00:00:03.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: first bind pipeline=0x1 frame=100 stage="pixel" size=1 hash=abc took=12.5ms
 @ESC@[2m2026-01-01T00:00:03.050000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: shaders prewarmed n=8192 pending=8 dxil_mb=31
 @ESC@[2m2026-01-01T00:00:03.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::shaders: title shader refused; its work is dropped shader="vertex aa pixel bb" reason=translation: code at 0x10: a thing
@@ -368,6 +416,11 @@ LOG
   chk '1 .*pending queue work or incomplete fence'
   chk 'calls 3 total 9.0 ms'; chk '1  translation: code at H: a thing'
   chk 'prewarm: 8192 shaders, 31 MB of DXIL, from t=+3.0s to t=+3.0s'
+  chk 'slow translations (20 ms or more): 2, total 82.9 s; slowest 10:'
+  chk '82912 ms  hash=0123456789abcdef stage=Ms size=250000'; chk '25 ms  hash=fedcba9876543210 stage=refused size=1000'
+  chk '-- mesh refused (last native draws line): no pipeline 40, over limit 2, conversion 0; drawn 10'
+  chk '    40  .mesh 6727d4b9c8c84c2f, pixel c1e97a61dd4cb575. mesh refused NoPipeline into TargetFormats'
+  printf '%s\n' "$out" | grep -q 'vertex aa, pixel bb' && { echo "self-test FAIL: a draw counted as a mesh refusal"; ok=0; }
   chk 'at frame~128..128 (first t=+3.1s)'
   chk 'output fell back to silence t=+3.5s frame~128 (AudioQueueStart failed with OSStatus N)'
   chk 'mixer seconds: 1, spatial stream activations: 1, DSP connects: 0, DSP streams: 0'
