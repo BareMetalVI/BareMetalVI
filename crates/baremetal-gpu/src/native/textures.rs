@@ -85,10 +85,7 @@ pub(super) mod switch {
         let env = *ENV.get_or_init(|| {
             let bits = NAMES
                 .iter()
-                .filter(|(n, b)| match std::env::var(n) {
-                    Ok(v) => v == "1" || (DEFAULT_ON & b != 0 && v != "0"),
-                    Err(_) => DEFAULT_ON & b != 0,
-                })
+                .filter(|(n, b)| baremetal_core::env_flag(n, DEFAULT_ON & b != 0))
                 .fold(0, |a, (_, b)| a | b);
             if bits != 0 {
                 let on: Vec<&str> = NAMES.iter().filter(|(_, b)| bits & b != 0).map(|(n, _)| *n).collect();

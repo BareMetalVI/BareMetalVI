@@ -284,7 +284,7 @@ unsafe fn key_event(event: *mut AnyObject) -> bool {
 /// `BAREMETAL_TRACE_PASSES_KEY=1`, read once.
 fn pass_key_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES_KEY").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_PASSES_KEY"))
 }
 
 /// The controller `poll_controller` read last (its address, 0 for none), so
