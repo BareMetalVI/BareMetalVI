@@ -66,6 +66,9 @@ printf '# commit cccc333\n# exit code 139\n' > "$dir/segv.log"
 cat > "$dir/expected" <<'OUT'
 lines 14, log span 16.0s, last frame 256
 
+-- startup / warm-up
+  first frame counter:    +0.0s (frame 64)
+
 -- frame rate (per frame block)
   frame    128  +    4.0s    16.0 fps
   frame    192  +    8.0s    16.0 fps
@@ -106,6 +109,10 @@ diff "$dir/expected" "$dir/out" > "$dir/diff" || { cat "$dir/diff" >&2; fail "pl
 /bin/bash "$script" "$dir/after.log" | sed 1d > "$dir/out"
 cat > "$dir/expected" <<'OUT'
 lines 15, log span 12.0s, last frame 384
+
+-- startup / warm-up
+  first frame counter:    +0.0s (frame 64)
+  first world frame:      +6.5s (frame 300)
 
 -- frame rate (per frame block)
   frame    128  +    2.0s    32.0 fps
