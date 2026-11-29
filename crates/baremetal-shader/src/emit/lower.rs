@@ -851,6 +851,20 @@ fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     })
 }
 
+/// Whether `i` is a select or carry-in whose mask holds a constant lane set or a number
+/// (`Atom::Constant`, `Atom::Opaque`): each lane takes its own bit, by its console lane.
+fn selects_by_lane_set(st: &Structured, i: &Inst) -> bool {
+    let Fields::Valu(v) = &i.fields else { return false };
+    if i.name() != "v_cndmask_b32" && !i.name().ends_with("_co_ci_u32") {
+        return false;
+    }
+    let Some(&Operand::Scalar { code, .. }) = v.src.get(2) else { return false };
+    let mask = i.read(Reg::S(code)).and_then(|m| st.masks.get(&m).or_else(|| st.other.get(&m)));
+    mask.is_some_and(|&m| {
+        st.bools.support(m).iter().any(|a| matches!(a, Atom::Opaque(_) | Atom::Constant(_)))
+    })
+}
+
 /// Where half `h` (dword h / 2, the high half when odd) of the parameter
 /// whose first element is in row `a` comes from, when the console packs
 /// 16-bit values two per dword: a row and channel of `elements`, none for
@@ -1266,6 +1280,8 @@ impl<'a> Lower<'a> {
                         || n.contains("addtid")
                         || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                         || reads_mask_as_data(x.st, i)
+                        // A select read only through a join would take 0 there (nothing to retry on).
+                        || selects_by_lane_set(x.st, i)
                 })
                 || {
                     // Masks held as numbers or constant lane sets: the lane
@@ -7547,14 +7563,6 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
-    /// `v` as a 32-bit number, when it has one.
-    fn i32_data(&mut self, v: Value) -> Result<V, Why> {
-        match self.vals.get(&v) {
-            Some(&Val::I32(x)) => Ok(x),
-            _ => Err("not data"),
-        }
-    }
-
     fn is_mask(&self, v: Option<Value>) -> bool {
         v.is_some_and(|v| self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v))
     }
@@ -7582,7 +7590,8 @@ impl<'a> Lower<'a> {
                 .map(|&(w, a)| match self.is_mask(Some(a)) {
                     true if self.is_mask(Some(w)) => Ok(None),
                     true => Err("not data"),
-                    false => self.i32_data(a).map(Some),
+                    // Through `get`, so a join read here is marked read and its edges filled.
+                    false => self.i32_of(a).map(Some),
                 })
                 .collect::<Result<Vec<_>, _>>()
             && vals.iter().any(Option::is_some)
@@ -12366,8 +12375,12 @@ impl<'a> Lower<'a> {
                         Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
                         _ => None,
                     };
+                    // As for `v_cndmask_b32`: a constant or a mask made without EXEC is in `other`.
                     let (mv, m) = m
-                        .and_then(|mv| Some((mv, self.x.st.masks.get(&mv).copied()?)))
+                        .and_then(|mv| {
+                            let st = &self.x.st;
+                            Some((mv, *st.masks.get(&mv).or_else(|| st.other.get(&mv))?))
+                        })
                         .ok_or("a carry-in from an untracked mask")?;
                     self.left_loop_mask(m, mv, false)?;
                     Some(self.boolean(m, c)?)

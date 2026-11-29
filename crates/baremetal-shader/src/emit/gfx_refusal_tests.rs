@@ -4097,6 +4097,111 @@ fn a_pair_swap_of_a_mask_and_data_gives_the_data_back_as_a_number() {
     }
 }
 
+/// A wave64 program swaps a lane mask (`s[10:11]`) with data (`s[20:21]`) by three `s_xor_b64`,
+/// where `s20` is a join: 7 on one path, dword 4 of an eight-dword load of a buffer's descriptor
+/// (a dword outside the descriptor: no host value) on the other, the register reused. The first
+/// XOR is a mask to the structure, so only the swap's last XOR reads the join, as the data it
+/// gives back. That read went round `Lower::get`, so the join was never marked read and its
+/// descriptor edge was filled with 0 silently. Now the join is read and refused, naming the dword.
+/// With 5 written over the dword before the branch, the join is of two numbers: it translates,
+/// and run in lockstep's paired form every lane stores the 7 of the path the program takes.
+#[test]
+fn a_swap_giving_back_a_join_reads_the_join() {
+    let body = [
+        0xF40C_0401,
+        0xFA00_0000, // s_load_dwordx8 s[16:23], s[2:3], 0 (s[20:23] outside the descriptor)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x3608_00BF, // v_and_b32 v4, 63, v0 (the lane in its console wave)
+        0xBE95_0380, // s_mov_b32 s21, 0
+        0xBF06_8001, // s_cmp_eq_u32 s1, 0
+        0xBF84_0001, // s_cbranch_scc0 past the write
+        0xBE94_0387, // s_mov_b32 s20, 7 (the register of the load's dword 4, reused)
+        0xD4C4_000A,
+        0x0002_0890, // v_cmp_gt_u32 s[10:11], 16, v4
+        0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21]
+        0x8994_140A, // s_xor_b64 s[20:21], s[10:11], s[20:21] (s[20:21]: the mask)
+        0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21] (s[10:11]: the join)
+        0x7E04_020A, // v_mov_b32 v2, s10
+    ];
+    let options = Options { wave32_host: true, paired_waves: true, ..Default::default() };
+    // The fast path refuses too, naming what its retry without the join could not make.
+    let fast = super::console_tests::lower_body(&body, 128, false);
+    assert!(fast.is_err(), "the fast path translated it");
+    let err = super::console_tests::lower_body_options(&body, 128, 0, options).err();
+    assert!(
+        matches!(&err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
+        "{err:?}"
+    );
+    // s_mov_b32 s20, 5 after the wait: the other edge is a number.
+    let mut numbers = body.to_vec();
+    numbers.insert(3, 0xBE94_0385);
+    let l = super::console_tests::lower_body_options(&numbers, 128, 0, options).unwrap();
+    for reverse in [false, true] {
+        let got = l.values.as_ref().unwrap().run_paired(64, reverse);
+        assert!(got.output.iter().all(|&x| x == 7), "{:?}, reverse {reverse}", got.output);
+    }
+}
+
+/// A 32-lane program counts lanes by constant lane sets, as the world's compute programs rank
+/// equal keys: a select on a compare ANDed with a constant (`s18`: lanes 1-15), then a carry-in
+/// from a constant (`s10`: lanes 2-31). The carry-in's constant is held with the masks made
+/// without EXEC (`Structured::other`), which only selects looked in: "a carry-in from an untracked
+/// mask". Neither mask is a branch guard, so console lanes came only on a second pass, after "a
+/// constant lane mask" reached an effect; in the world's programs the result reaches the store
+/// only through an else section's guarded write, which keeps a value with no DXIL form as 0, so
+/// nothing was refused and the lanes that ran the ranking stored with 0. Console lanes are now
+/// taken on the first pass.
+const CONSTANT_LANE_SET_SELECT_AND_CARRY: &[u32] = &[
+    0xD4C4_0011,
+    0x0002_0090, // v_cmp_gt_u32 s17, 16, v0
+    0x8712_C211, // s_and_b32 s18, s17, -2
+    0xD501_0001,
+    0x0049_0280, // v_cndmask_b32 v1, 0, 1, s18
+    0xBE8A_03C4, // s_mov_b32 s10, -4
+    0xD528_0A02,
+    0x002A_0280, // v_add_co_ci_u32 v2, s10, 0, v1, s10
+    0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+    0xDC70_8000,
+    0x0002_0203, // global_store_dword v3, v2, s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_select_and_a_carry_in_on_constant_lane_sets_take_each_lanes_bit() {
+    if let Err(e) = emit_cs(CONSTANT_LANE_SET_SELECT_AND_CARRY, false, 32, false) {
+        panic!("{e}");
+    }
+    assert_eq!(lower::PASSES.get(), 1, "console lanes taken on the first pass");
+}
+
+/// A 64-lane program reads the pair s[10:11] as a mask twice, with the same low dword (lanes 2-31)
+/// and two high dwords: 0, then all lanes. The masks are held by low dword for the lowering, so
+/// both selects took the same one and lanes 32-63 of one of them were wrong; such a dword is now
+/// left out and its selects refused.
+const PAIRS_SHARING_A_LOW_DWORD: &[u32] = &[
+    0xBE8A_03C4, // s_mov_b32 s10, -4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xD501_0001,
+    0x0029_0280, // v_cndmask_b32 v1, 0, 1, s[10:11]
+    0xBE8B_03C1, // s_mov_b32 s11, -1
+    0xD501_0002,
+    0x0029_0280, // v_cndmask_b32 v2, 0, 1, s[10:11]
+    0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+    0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+    0xDC70_8000,
+    0x0002_0103, // global_store_dword v3, v1, s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn two_wave64_masks_sharing_a_low_dword_are_not_taken_for_each_other() {
+    let err = emit_cs(PAIRS_SHARING_A_LOW_DWORD, true, 64, false)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("untracked mask"), "{err}");
+}
+
 /// [`LOCKSTEP_READLANE`] with EXEC set, in the branch, to `s_bitreplicate_b64_b32` of a constant
 /// (bit `i` to bits `2i` and `2i + 1`: 0xff00ff00 is the upper sixteen lanes of each half, as the
 /// world's 64-lane prefix sums select them) before a store. In lockstep the store's guard is that
