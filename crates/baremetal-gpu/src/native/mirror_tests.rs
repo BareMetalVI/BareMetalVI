@@ -524,6 +524,35 @@ fn record_loads_follow_the_heaps_memory() {
     }
 }
 
+/// The textures a dispatch may write are read from the same records with plain loads (a heap
+/// known readable) and through the kernel (loads off, or a released heap): the same keys.
+#[test]
+fn written_views_are_the_same_with_plain_loads_and_kernel_reads() {
+    use super::super::list::Records;
+    use crate::descriptor::View;
+    let mut slots = vec![0u32; 4 * 8];
+    let start = slots.as_mut_ptr() as u64;
+    let mut res = [0; 14];
+    res[0] = 4; // mips
+    let mut d = [0; 16];
+    (d[10], d[11]) = (0x4000_0000, 1);
+    crate::descriptor::record(start, View::Unordered(0x5e00_0010, 0, None));
+    crate::descriptor::record(start + 32, View::Placed(true, res, d));
+    crate::descriptor::record(start + 64, View::Shader(0x5e00_0020, None)); // read only: not noted
+    let want: std::collections::HashSet<usize> =
+        [0x5e00_0010, super::super::textures::placed_key(0x1_4000_0000, &res)].into();
+    for (loads, records) in [(true, Records::Owned), (false, Records::Owned), (true, Records::Released)] {
+        let mut h = NativeHost::new(Recording::default());
+        (h.dense_entries, h.record_loads) = (true, loads);
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        heap.records.set(records);
+        assert_eq!(h.records_readable(&heap), loads && records == Records::Owned);
+        h.note_written(&[Some(Root::Table(heap.clone(), 0))], None);
+        let got: std::collections::HashSet<usize> = h.take_gpu_written().into_iter().collect();
+        assert_eq!(got, want, "loads {loads}, {records:?}");
+    }
+}
+
 /// An unreadable record leaves its entry compared with the zeros the check saw: once the page is
 /// readable again, with nothing written meanwhile, the next check is not taken for new bytes (#15).
 #[test]
@@ -1073,6 +1102,96 @@ fn a_two_pool_view_uses_pool_pointers_and_keeps_replaced_spans() {
     assert!(heap.spanned.borrow().is_empty());
 }
 
+/// Following the title's pages through the heap's address index (`TitleViews::near`) mirrors
+/// again exactly the views a walk of every view would (`BAREMETAL_FOLLOW_CHANGED=0`: each whose
+/// signature now differs from the one it was written with), over ~2,000 views of mixed lengths
+/// (some of 16 MiB and more) and random mappings and unmappings, while testing far fewer views.
+/// Between looks the title writes some views again at other addresses, which the index takes in
+/// only at the next look. Every mapping is one page, so a change never alters the signature of a
+/// view outside it (cutting a longer mapping does, and only the full walk sees that: by design).
+#[test]
+fn following_through_the_address_index_mirrors_the_views_a_full_walk_does() {
+    const PAGE: usize = 65536;
+    const PAGES: usize = 1024;
+    const VA: usize = 0x7_4000_0000;
+    const VIEWS: usize = 2000;
+    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 2 * PAGES * PAGE, memory_entry: None };
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let h = NativeHost::new(Recording::default());
+    for k in 0..PAGES {
+        h.memory.mapped(VA + k * PAGE, PAGE, &pool, k * PAGE);
+    }
+    let records = vec![0u32; 8 * VIEWS];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, VIEWS).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    // Writes entry `i` with a random view and mirrors it (a new address, most of the time).
+    let write = |i: u64, next: &mut dyn FnMut() -> u64| {
+        let len = match next() % 100 {
+            0..3 => (16 << 20) + (next() % (8 << 20)),
+            3..10 => (1 << 20) + next() % (3 << 20),
+            10..30 => (64 << 10) + next() % (900 << 10),
+            _ => 16 + next() % (64 << 10),
+        } & !3;
+        let addr = VA as u64 + ((next() % (PAGES * PAGE) as u64) & !255);
+        let mut view = [0u32; 16];
+        (view[1], view[6], view[8], view[10], view[11]) = (1, (len / 4) as u32, 1, addr as u32, (addr >> 32) as u32);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &view, start + 32 * i);
+        let _ = h.mirror(start + 32 * i);
+    };
+    for i in 0..VIEWS as u64 {
+        write(i, &mut next);
+    }
+    h.follow_title_pages();
+    let followed = heap.title_views.borrow().len();
+    assert!(followed > VIEWS / 2 && heap.title_views.borrow().values().any(|v| v.1 >= 16 << 20), "{followed} views followed");
+    let (mut visits, mut walk, mut mirrored) = (0, 0, 0);
+    for step in 0..300 {
+        // Views the title writes again between looks, most at another address: the index learns
+        // of them only at the next look (`TitleViews::near`), and must find them there.
+        for _ in 0..next() % 40 {
+            write(next() % VIEWS as u64, &mut next);
+        }
+        // A few changes between looks, as several pumps' worth of streaming.
+        for _ in 0..1 + next() % 4 {
+            let k = (next() % PAGES as u64) as usize;
+            let run = 1 + (next() % 4) as usize;
+            let unmap = next() % 3 == 0;
+            for page in k..(k + run).min(PAGES) {
+                let offset = (next() % (2 * PAGES) as u64) as usize * PAGE;
+                match unmap {
+                    true => h.memory.unmapped(VA + page * PAGE, PAGE),
+                    false => h.memory.mapped(VA + page * PAGE, PAGE, &pool, offset),
+                }
+            }
+        }
+        // What the full walk mirrors again.
+        let views = heap.title_views.borrow();
+        let expected: Vec<usize> = views
+            .iter()
+            .filter(|&(_, &(addr, len, was))| NativeHost::<Recording>::alias_range(addr, len).and_then(|_| h.alias_signature(addr, len)) != was)
+            .map(|(i, _)| i)
+            .collect();
+        walk += views.len() as u64;
+        drop(views);
+        FOLLOW_VISITS.with(|v| v.set(0));
+        h.follow_title_pages();
+        visits += FOLLOW_VISITS.with(Cell::get);
+        let got = FOLLOW_MIRRORED.with(|m| m.take());
+        assert_eq!(got, expected, "step {step}");
+        mirrored += got.len();
+    }
+    assert!(mirrored > 300, "{mirrored} views mirrored again");
+    assert!(visits * 4 < walk, "the index tested {visits} views, a full walk {walk}");
+}
+
 /// A replaced span buffer is let go once the work submitted before it was replaced has finished,
 /// however many submissions that takes: a count of submissions let it go (and its alias be
 /// unmapped) while command buffers that read it were still queued (docs/hang-notes.md). A backend
@@ -1210,6 +1329,35 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
     assert!(h.mirror(start + 32).unwrap());
     // A null view reads all 0 (#545).
     assert_eq!(&words()[8..], [0; 8]);
+}
+
+/// A ray-tracing structure SRV (dimension 11, null resource) gets its `Location` in the view
+/// address table (#54); a null `Location` reads all 0.
+#[test]
+fn an_acceleration_structure_view_has_its_location_in_the_view_addresses() {
+    let h = NativeHost::new(Recording::default());
+    let records = [0u32; 8];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[1], srv[4], srv[5]) = (11, 0x8e48_0100, 0x1234_000a);
+    crate::descriptor::create_srv(std::ptr::null(), std::ptr::null_mut(), &srv, start);
+    let mut p = Prep {
+        root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
+        index: None, blit: vec![], indirect: None, count: None, heap: None,
+        heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
+    };
+    h.view_address_args(Some(&heap), &mut p).unwrap();
+    let table = heap.addresses.borrow().as_ref().unwrap().clone();
+    // SAFETY: the table owns one 32-byte entry and no backend work reads or writes it.
+    let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 8).to_vec() };
+    // Dword 1 keeps address bits 32-47: the 0x1234 above bit 48 is dropped.
+    assert_eq!(words(), [0x8e48_0100, 0x0000_000a, u32::MAX, 0x3101_6FAC, 0, 0, 0, 0]);
+    srv[4] = 0;
+    srv[5] = 0;
+    crate::descriptor::create_srv(std::ptr::null(), std::ptr::null_mut(), &srv, start);
+    assert!(h.mirror(start).unwrap());
+    assert_eq!(words(), [0; 8]);
 }
 
 /// Native registrations accept opaque keys, including placed hashes, not just Resource objects.
@@ -2328,4 +2476,114 @@ fn the_trace_counts_each_attempt_once_with_its_cause_and_its_outcome() {
     assert_eq!((r.tables, r.clean, r.changed_tables, r.records), (2, 1, 1, 1));
     assert_eq!((r.why.why[Why::Mapping as usize], r.why.made), (1, 1));
     assert_eq!(c.repeats[1].tables, 0);
+}
+
+#[test]
+fn register_texture_keeps_gone_entries_until_remirror_shown_rewrites_them() {
+    let h = NativeHost::new(Recording::default());
+    let records = [0u32; 64];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+    let key = start as usize ^ 0x55aa;
+    let first = Rc::new(11);
+    let second = Rc::new(22);
+    h.register_texture(key, &first);
+    crate::descriptor::record(start + 7 * 32, crate::descriptor::View::Shader(key, None));
+    assert!(h.mirror(start + 7 * 32).unwrap());
+    assert_eq!(heap.heap.borrow()[&7], (11, u32::MAX));
+
+    // Evicting clears slot 7 and moves it to `gone`; slot 7 is never inside a bound table.
+    h.evict_texture(key);
+    assert_eq!(heap.heap.borrow()[&7], (0, 0));
+    assert_eq!(heap.shows_at(7), None);
+
+    // Re-registering drops old stamps while preserving `gone` for `remirror_shown` (#230).
+    h.register_texture(key, &second);
+    assert_eq!(h.remirror_shown(key), 1);
+    assert_eq!(heap.shows_at(7), Some(key));
+    assert_eq!(heap.heap.borrow()[&7], (22, u32::MAX));
+    crate::descriptor::forget(key);
+}
+
+#[test]
+fn execute_remirrors_bindless_depth_srv_after_first_twin() {
+    use crate::descriptor::View;
+    let h = NativeHost::new(Recording::default());
+    let q = h.backend.create_queue().unwrap();
+    let records = [0u32; 64];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+    let key = start as usize ^ 0x77cc;
+    let desc = TextureDesc::d2(Format::D32Float, 8, 8);
+    let depth = h.texture(&desc).unwrap();
+    h.register_texture(key, &depth);
+    h.register_depth(key, &depth, &desc);
+
+    // Bindless slot 5 mirrors a colour SRV before any UAV creates a writable twin.
+    crate::descriptor::record(start + 5 * 32, View::Shader(key, Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])));
+    assert!(h.mirror(start + 5 * 32).unwrap());
+    assert_eq!(heap.heap.borrow()[&5], (*depth, u32::MAX));
+    assert_eq!(heap.depth_srvs.borrow().get(&5), Some(&key));
+    assert!(!heap.twin_srvs.borrow().contains_key(&5));
+
+    // Slot 0 mirrors the first UAV, creating the twin.
+    crate::descriptor::record(start, View::Unordered(key, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])));
+    assert!(h.mirror(start).unwrap());
+    let twin_id = heap.heap.borrow()[&0].0;
+    assert_ne!(twin_id, *depth);
+
+    // Execute with no bound tables: `flush_twin_remirror` still updates bindless slot 5 (#230).
+    let empty = NativeList::default();
+    h.execute(&q, &[&empty], &[], &[]).unwrap();
+    assert_eq!(heap.heap.borrow()[&5].0, twin_id);
+    assert_eq!(heap.twin_srvs.borrow().get(&5), Some(&key));
+    assert!(!heap.depth_srvs.borrow().contains_key(&5));
+    crate::descriptor::forget(key);
+}
+
+/// Releasing a depth texture while its key is queued in `twin_remirror` must not drain the new
+/// `gone` list at the next `execute`, so a texture recreated at `key` still re-mirrors (#268).
+#[test]
+fn releasing_a_queued_twin_remirror_preserves_gone_entries_for_recreated_texture() {
+    use crate::descriptor::View;
+    let h = NativeHost::new(Recording::default());
+    let q = h.backend.create_queue().unwrap();
+    let records = [0u32; 64];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+    let key = start as usize ^ 0x77cd;
+    let desc = TextureDesc::d2(Format::D32Float, 8, 8);
+    let depth = h.texture(&desc).unwrap();
+    h.register_texture(key, &depth);
+    h.register_depth(key, &depth, &desc);
+
+    crate::descriptor::record(start + 5 * 32, View::Shader(key, Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])));
+    assert!(h.mirror(start + 5 * 32).unwrap());
+    crate::descriptor::record(start, View::Unordered(key, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])));
+    assert!(h.mirror(start).unwrap());
+
+    // Release `key` before `execute` runs `flush_twin_remirror`: slot 5 is cleared into `gone`.
+    h.release_resource(key);
+    assert!(!heap.gone_of(key).is_empty());
+
+    let empty = NativeList::default();
+    h.execute(&q, &[&empty], &[], &[]).unwrap();
+    assert_eq!(
+        heap.gone_of(key),
+        vec![0, 5],
+        "flush_twin_remirror must not eat a released key's gone list"
+    );
+
+    // Recreate a depth texture at `key`: `remirror_shown` still sees slots 0 and 5 in `gone`,
+    // creates `depth2`'s writable twin for slot 0's UAV, and mirrors slot 5's SRV to that twin.
+    let depth2 = h.texture(&desc).unwrap();
+    h.register_texture(key, &depth2);
+    h.register_depth(key, &depth2, &desc);
+    h.remirror_shown(key);
+    let new_twin_id = heap.heap.borrow()[&0].0;
+    assert_ne!(new_twin_id, 0);
+    assert_ne!(new_twin_id, *depth2);
+    assert_eq!(heap.shows_at(5), Some(key));
+    assert_eq!(heap.heap.borrow()[&5], (new_twin_id, u32::MAX));
+    crate::descriptor::forget(key);
 }

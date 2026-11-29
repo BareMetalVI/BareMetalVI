@@ -26,7 +26,8 @@ run_gate() {
         echo "PASS (${counts:-ok})"
     else
         echo "FAIL"
-        grep -E "^(error|failures:|---- )" "$log" | head -10 | sed 's/^/    /'
+        # The panic line and the assertion are what a reader needs; the header alone is not.
+        grep -E "^(error|failures:|---- )|panicked at|called .Result|assertion|left:|right:" "$log" | head -12 | sed 's/^/    /'
         tail -3 "$log" | sed 's/^/    /'
         fail=1
     fi

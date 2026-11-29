@@ -3,7 +3,7 @@
 //! Each distinct container is translated once, the slowest first, and results are kept in a cache
 //! outside the repo (`~/.cache/baremetal-sweep-cache`), keyed on the container, the translator's
 //! `SOURCE_HASH`, this file, the options and the `BAREMETAL_*` switches.
-//! `BAREMETAL_PAIRED_WAVES=1` sweeps with lockstep's paired form, as the native host translates with it.
+//! `BAREMETAL_PAIRED_WAVES=0` sweeps without lockstep's paired retry, as the native host translates with it.
 //! A line is `<file> \t ok|refused|panic|timeout|missing \t <output fingerprint or reason> \t <ms>`;
 //! `tools/corpus/compare.sh` tallies one sweep or compares two (docs/native-host.md, "Sweeping a
 //! shader corpus"). The folder holds game data: keep it and `--show` output outside the repo.
@@ -31,8 +31,8 @@ fn main() {
     let (mut jobs, mut list, mut show, mut limit, mut sample) = (4usize, None, false, 120u64, 0u64);
     let mut cache_dir = std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache/baremetal-sweep-cache"));
     let mut options = Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
-    // BAREMETAL_PAIRED_WAVES=1 as the game reads it (#527).
-    options.paired_waves = std::env::var("BAREMETAL_PAIRED_WAVES").is_ok_and(|v| v.trim() == "1");
+    // BAREMETAL_PAIRED_WAVES as the game reads it (`native::shaders::paired_waves`): on unless 0.
+    options.paired_waves = std::env::var("BAREMETAL_PAIRED_WAVES").ok().is_none_or(|v| v.trim() != "0");
     while let Some(a) = args.next() {
         let mut number = || args.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| usage());
         match a.as_str() {

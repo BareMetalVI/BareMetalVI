@@ -21,6 +21,11 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+// Switches for play at a few frames a second (`BAREMETAL_INPUT_LATCH`,
+// `BAREMETAL_STICK_DEADZONE`), off by default.
+#[path = "gameinput_slow.rs"]
+mod slow;
+
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
@@ -362,6 +367,8 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// The input latch and stick dead zone.
+    slow: slow::Slow,
 }
 
 pub struct Hub {
@@ -404,6 +411,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                slow: slow::Slow::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -421,6 +429,7 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
+        hub.state().slow = slow::Slow::from_env();
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -498,17 +507,20 @@ impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
-        pads: [Option<PadState>; PADS],
+        mut pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
     ) -> Vec<Event> {
         let now = now();
+        self.slow.dead_zones(&mut pads);
         let mut events = std::mem::take(&mut self.pending);
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
+            let pad = self.slow.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(stand_in_pad(&keys)));
-        self.update(devices, FALLBACK, fallback, now, &mut events);
+        let fallback = (!any_pad).then(|| stand_in_pad(&keys, &self.slow));
+        let fallback = self.slow.latch(FALLBACK, fallback, now);
+        self.update(devices, FALLBACK, fallback.map(Value::Pad), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -765,14 +777,16 @@ pub fn release_live_pad() {
 
 /// Stand-in pad state: on macOS, merges any live physical `GCController` pad
 /// with the keyboard and `BAREMETAL_KEYS`; on Windows, keyboard fallback only.
-fn stand_in_pad(keys: &[KeyState]) -> PadState {
+/// The controller's sticks go through the dead zone first (`BAREMETAL_STICK_DEADZONE`).
+fn stand_in_pad(keys: &[KeyState], slow: &slow::Slow) -> PadState {
     let kb = fallback(keys);
     #[cfg(not(windows))]
     {
-        merge_pad(*lock(&LIVE_PAD), kb)
+        merge_pad(slow.dead_zone_pad(*lock(&LIVE_PAD)), kb)
     }
     #[cfg(windows)]
     {
+        let _ = slow;
         kb
     }
 }
@@ -992,7 +1006,7 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -1017,7 +1031,14 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
-    hand(out, found)
+    let handed = found.and_then(|r| hub.index(r.device));
+    let hr = hand(out, found);
+    if hr == S_OK
+        && let Some(index) = handed
+    {
+        state.slow.handed(index, now());
+    }
+    hr
 }
 
 /// The reading after (`forward`) or before `reference`: on `device`, or with
@@ -1105,9 +1126,13 @@ extern "system" fn temporal_reading(
     let Some(index) = hub.index(device) else {
         return fail(out, E_INVALIDARG);
     };
-    let state = hub.state();
+    let mut state = hub.state();
     let history = &state.slots[index].history;
-    hand(out, history.iter().rev().find(|r| r.timestamp <= time))
+    let hr = hand(out, history.iter().rev().find(|r| r.timestamp <= time));
+    if hr == S_OK {
+        state.slow.handed(index, now());
+    }
+    hr
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -1834,6 +1859,58 @@ mod tests {
         assert_eq!(r.classify("GameInput.dll", &ImportSymbol::Ordinal(2)), None);
     }
 
+    /// `BAREMETAL_INPUT_LATCH`, end to end: a tap between two readings is seen
+    /// once, and a held button in every reading while it is held (after
+    /// halfwave50/VIctory-macOS-halfwave50 52e0325).
+    #[test]
+    fn latch_shows_a_tap_between_readings_once_and_held_buttons_while_held() {
+        let (hub, host) = fake();
+        let set = |buttons| {
+            host.lock().unwrap().pads[1] = Some(PadState {
+                buttons,
+                left_x: 0.1,
+                ..Default::default()
+            })
+        };
+        let read = || {
+            let r = current(hub, GAMEPAD_KIND, 1).unwrap();
+            let buttons = pad(r).buttons;
+            release(r);
+            buttons
+        };
+        let tap = || {
+            set(A);
+            hub.poll();
+            set(0);
+            hub.poll();
+        };
+        set(0);
+        hub.poll();
+        // Off (the default): the title never sees a tap between two readings.
+        tap();
+        assert_eq!(read(), 0);
+
+        hub.state().slow = slow::latch_for_tests(0);
+        hub.poll();
+        assert_eq!(read(), 0);
+        tap();
+        assert_eq!(read(), A, "the tap");
+        hub.poll();
+        assert_eq!(read(), 0, "once");
+        hub.poll();
+        assert_eq!(read(), 0);
+
+        // Held across readings: down in each, up in the first after release.
+        set(B);
+        for _ in 0..3 {
+            hub.poll();
+            assert_eq!(read(), B);
+        }
+        set(0);
+        hub.poll();
+        assert_eq!(read(), 0);
+    }
+
     #[test]
     fn pads_connect_report_and_disconnect() {
         let (hub, host) = fake();
@@ -2084,6 +2161,29 @@ mod tests {
         };
         assert_eq!(pad_from_snapshot(both).buttons, VIEW | A);
         assert_eq!(pad_from_snapshot(ControllerSnapshot::default()).buttons, 0);
+    }
+
+    #[cfg(not(windows))]
+    /// `BAREMETAL_STICK_DEADZONE` reaches the macOS controller, the one host pad this port has.
+    #[test]
+    fn live_controller_stick_inside_the_dead_zone_reads_centred() {
+        let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        release_live_keys();
+        release_live_pad();
+        let hub = Hub::new(host());
+        hub.state().slow = slow::dead_zone_for_tests(0.25);
+        set_live_pad(ControllerSnapshot {
+            left_x: 0.2,
+            right_y: -1.0,
+            ..Default::default()
+        });
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let p = pad(r);
+        release(r);
+        release_live_pad();
+        assert_eq!((p.left_x, p.left_y), (0.0, 0.0));
+        assert_eq!(p.right_y, -1.0);
     }
 
     #[cfg(not(windows))]
