@@ -8,7 +8,7 @@
 use super::addr_tests::{Fixture, VA_A, halves, title};
 use crate::native::{list::NativeList, shaders, title::Pipe};
 use baremetal_backend::resources::HeapKind;
-use baremetal_shader::emit::{HostShader, emit_with};
+use baremetal_shader::emit::{BarrierFence, HostShader, Options, emit_with};
 use baremetal_shader::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -163,10 +163,10 @@ fn program(code: &[u32]) -> NativeProgram {
     }
 }
 
-pub(super) fn translate(code: &[u32]) -> HostShader {
+pub(super) fn translate(code: &[u32], form: BarrierFence) -> HostShader {
     let native = program(code);
     let mut p = ir::build(&native.code, false, native.vgprs).expect("IR");
-    let options = shaders::options();
+    let options = Options { barrier_fence: form, ..shaders::options() };
     p.thread_counts = options.thread_counts;
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
@@ -181,10 +181,10 @@ pub(super) fn translate(code: &[u32]) -> HostShader {
 
 /// `runs` dispatches of [`GROUPS`] groups of [`FENCED_EXCHANGE`], each with its own run number so
 /// a stale word never holds the value read for: the LDS misses, the UAV misses and the groups.
-fn fenced_exchange(code: &[u32], runs: u32) -> Option<[u32; 3]> {
+fn fenced_exchange(code: &[u32], runs: u32, form: BarrierFence) -> Option<[u32; 3]> {
     let mut t = title()?;
     let f = Fixture::new(&t);
-    let cs = translate(code);
+    let cs = translate(code, form);
     let slots = [0u32; 8];
     let handle = slots.as_ptr() as u64;
     let heap = t.host.heap(HeapKind::Resource, handle, 1).unwrap();
@@ -218,19 +218,39 @@ fn fenced_exchange(code: &[u32], runs: u32) -> Option<[u32; 3]> {
     Some(total)
 }
 
+/// Every form of `BarrierFence` (#323).
+const FORMS: [BarrierFence; 4] = [BarrierFence::Translator, BarrierFence::Combined, BarrierFence::LdsOnly, BarrierFence::Split];
+
 #[test]
 fn a_title_barrier_orders_lds_and_uav_writes_across_the_waves_of_a_group() {
     let runs = 128;
-    let Some([lds, uav, groups]) = fenced_exchange(&FENCED_EXCHANGE, runs) else { return };
-    assert_eq!(groups, runs * GROUPS, "every group ran");
-    assert_eq!(lds, 0, "LDS words read before the barrier's writes landed");
-    assert_eq!(uav, 0, "UAV words read before the barrier's writes landed");
+    for form in FORMS {
+        let Some([lds, uav, groups]) = fenced_exchange(&FENCED_EXCHANGE, runs, form) else { return };
+        assert_eq!(groups, runs * GROUPS, "{form:?}: every group ran");
+        assert_eq!(lds, 0, "{form:?}: LDS words read before the barrier's writes landed");
+        assert_eq!(uav, 0, "{form:?}: UAV words read before the barrier's writes landed");
+    }
 }
 
 #[test]
 fn title_barriers_between_phases_order_lds_reads_and_the_next_writes() {
     let runs = 64;
-    let Some([lds, _, groups]) = fenced_exchange(&PHASES, runs) else { return };
-    assert_eq!(groups, runs * GROUPS, "every group ran");
-    assert_eq!(lds, 0, "LDS words of another phase read");
+    for form in FORMS {
+        let Some([lds, _, groups]) = fenced_exchange(&PHASES, runs, form) else { return };
+        assert_eq!(groups, runs * GROUPS, "{form:?}: every group ran");
+        assert_eq!(lds, 0, "{form:?}: LDS words of another phase read");
+    }
+}
+
+/// The tests above can fail: [`FENCED_EXCHANGE`] with its `s_barrier` made an `s_nop` misses LDS
+/// and UAV words (237,600 and 124,864 in 16 runs on an M5 Max). A race, so not run by default.
+#[test]
+#[ignore = "a race: checks that the barrier tests can fail"]
+fn without_the_barrier_the_exchange_misses_words() {
+    let mut w = FENCED_EXCHANGE;
+    let at = w.iter().position(|&x| x == 0xBF8A_0000).unwrap();
+    w[at] = 0xBF80_0000; // s_nop 0
+    let Some([lds, uav, groups]) = fenced_exchange(&w, 16, BarrierFence::Translator) else { return };
+    assert_eq!(groups, 16 * GROUPS);
+    assert!(lds > 0 && uav > 0, "LDS misses {lds}, UAV misses {uav}");
 }
