@@ -7781,9 +7781,17 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // A 32-lane program moving a mask and data at once (`s_mov_b64` of two registers, one a
+        // compare's mask, the other a float, as `structure::Lanes::pair_dword` reads it): each
+        // dword is its own register, so the data dword is moved as data below, and the mask
+        // dword is left without a value, read as a mask as any other is (issue #12).
+        let mixed_move = !self.x.native.wave64
+            && name == "s_mov_b64"
+            && dst_code.is_some_and(|d| d + 1 < EXEC)
+            && !(self.is_mask(lo) && self.is_mask(dst_code.and_then(|d| inst.write(Reg::S(d + 1)))));
         if inst.write(Reg::S(EXEC)).is_some()
             || (self.x.native.wave64 && inst.write(Reg::S(EXEC + 1)).is_some())
-            || self.is_mask(lo)
+            || self.is_mask(lo) && !mixed_move
         {
             if let Some(scc) = scc {
                 // The result is EXEC when written, else the destination.

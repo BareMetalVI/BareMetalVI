@@ -1649,6 +1649,68 @@ impl<'a> Lanes<'a> {
         }
     }
 
+    /// A 32-lane program working on two mask registers at once (`s_mov_b64 s[24:25], s[58:59]`
+    /// moving two compares' masks, the bitwise ops likewise): each dword a bitwise 64-bit scalar
+    /// operation writes is that operation on its operands' same dword, so `v` is the mask that
+    /// operation makes of them, not an opaque number (issue #12). `None` for anything else: an
+    /// operation that writes EXEC or reads SCC, or a literal's high dword.
+    fn pair_dword(&mut self, v: Value) -> Option<(Bool, bool)> {
+        let p = self.p;
+        if p.wave64 {
+            return None;
+        }
+        let &(b, i) = self.defs.get(&v)?;
+        let inst = &p.blocks[b].insts[i];
+        let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), src, .. } = &inst.fields else {
+            return None;
+        };
+        let op = inst.name().strip_prefix("s_")?.strip_suffix("_b64")?;
+        let binary = matches!(op, "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor");
+        if !binary && !matches!(op, "mov" | "not")
+            || *code >= EXEC - 1
+            || inst.write(Reg::S(EXEC)).is_some()
+        {
+            return None;
+        }
+        let h = if inst.write(Reg::S(*code)) == Some(v) {
+            0
+        } else if inst.write(Reg::S(code + 1)) == Some(v) {
+            1
+        } else {
+            return None;
+        };
+        let mut derived = false;
+        let mut arg = |l: &mut Self, n: usize| -> Option<Bool> {
+            let w = match *src.get(n)? {
+                Operand::Scalar { code: NULL, .. } => 0,
+                Operand::Scalar { code, .. } => {
+                    let x = inst.read(Reg::S(code + h))?;
+                    let (m, d) = l.mask((x, x));
+                    derived |= d;
+                    return Some(m);
+                }
+                // Inline constants sign-extend to 64 bits.
+                Operand::Const(c @ 128..=208) => {
+                    let x = if c <= 192 { i64::from(c) - 128 } else { 192 - i64::from(c) };
+                    (x >> (32 * h)) as u32
+                }
+                Operand::Literal(x) if h == 0 => x,
+                _ => return None,
+            };
+            Some(l.constant(u64::from(w)))
+        };
+        let a = arg(self, 0)?;
+        let m = match op {
+            "mov" => a,
+            "not" => self.b.not(a),
+            _ => {
+                let c = arg(self, 1)?;
+                self.combine(op, a, c)?
+            }
+        };
+        Some((m, derived))
+    }
+
     fn exec(&mut self, inst: &Inst) -> Bool {
         match self.key(|r| inst.read(r), EXEC) {
             Some(k) => self.mask(k).0,
@@ -1702,6 +1764,10 @@ impl<'a> Lanes<'a> {
                     // The last XOR of a swap (also of a pair a 32-lane program swaps with
                     // `s_xor_b64`): the mask it gives back, bit for bit. (Moves are `sop`'s.)
                     let (m, d) = self.mask(src);
+                    (m, d || exec_w)
+                } else if !p.wave64
+                    && let Some((m, d)) = self.pair_dword(k.0)
+                {
                     (m, d || exec_w)
                 } else {
                     // A wave64 pair whose high dword is not the low dword's own (#236).
