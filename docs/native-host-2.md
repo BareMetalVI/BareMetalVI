@@ -1023,6 +1023,15 @@ lanes keeping a timestamp, 7 in the others) and
 `export_tests::a_join_read_only_through_a_kept_value_brings_0_for_an_interpolation_half` (the
 join is not given up on).
 
+The port skipped the second walk (`direct`, the edges live from the phis code reads itself) when
+`read_phis` and `kept_reads` showed no kept read. But a guarded write read only as a later join's
+argument reaches its kept phi through `kept_chain` inside the first walk, which neither shows: the
+kept phi's edge with no form then counted as direct, the join was given up in every lane, and the
+lanes that kept a real value stored 0 with no refusal (#153's review: `P1 -> W -> P2 -> store`
+stored `[2, 0 x15, 0 x16]` for `[2, 7 x15, 0 x16]`). The second walk now always runs. Swept
+against `dev` 177ffd8a with the lighting runs' switches, on the quick sample and the 1,930 kept
+shaders above: no output changes, so none of the 362 changed outputs was this case. Test: `split_wave_tests::a_guarded_write_kept_through_a_second_join_keeps_its_lanes_values`.
+
 #### Which lanes read a kept value (#135)
 
 On the 21,574-shader world corpus, #52 refused 1,421 programs that translated before it (1,194 "the
