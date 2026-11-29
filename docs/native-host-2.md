@@ -1499,3 +1499,25 @@ In lockstep's paired form (`BAREMETAL_PAIRED_WAVES=1`), one host wave of 32 thre
 Compute `785aac59`, refused every frame in the dark room (223 dropped dispatches a run), writes a 768x768 BGRA8 target that the room's G-buffer and shading draws read. It now translates. Test on Metal: `split_wave_tests::ds_append_in_a_block_each_wave_enters_differently_gives_each_lane_its_own_slot`. It uses a group of two console waves where wave 0 is whole and wave 1 keeps its lanes 0 to 35. Each lane stores the old value plus its `v_mbcnt` rank, so the 100 lanes take slots 0 to 99 once each, in lane order within a wave, in either wave order. Without the change it is refused.
 
 Measured on 40,644 shaders (`cache40k`, the run's switches), against `dev` 527d5961: 5 newly translated (compute: `3884b262`, `785aac59`, `b550dc5b`, `bda8690d`, `db6479b6`), 0 outputs changed, 0 regressions.
+
+## Opening the pass trace on a key, and whether a table entry's mirror is current
+
+`BAREMETAL_TRACE_PASSES_KEY=1` (with `BAREMETAL_TRACE_PASSES=<dir>,<skip>,<presents>`, off unless set)
+opens the pass trace's window when F9 is pressed in the game window, instead of after `<skip>`
+world presents: the next present starts a window of `<presents>` presents (`PASSWINDOW start
+present=<n> t=<s> key`), and each press while no window is open starts another. F9 then does
+not reach the title. It is for frames a script cannot reach: a person plays to the moment (an
+on-screen prompt, say) and presses F9. Keep `<presents>` small (3): the window's last present
+dumps every texture its work named, the interface layer and the textures the interface draws
+read included. Test: `glue::a_key_opens_a_pass_window_only_when_none_is_open`.
+
+Each table entry the trace lists that is a view (shader-resource, unordered or placed) now ends
+in `:mir=none` when the host has never mirrored that entry and `:mir=stale` when it mirrored a
+different record from the one title memory holds now, and in nothing when they agree. The
+GPU reads the host's mirror, and the title copies descriptor records with plain stores that no
+call reports, so a stale mirror means the GPU draws with a view the title has replaced. On a
+`PASS` line (when the work is recorded) a mismatch is expected: entries are mirrored when the
+work is submitted. A `PASSSUB` line is written after submission mirrors the tables, and it lists
+an entry again whenever its text changed, so `:mir=` there means the mirror is still not current
+when the GPU runs the work. Test: `host::a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record`.
+Work that fetches views by heap index, not through a table, is not covered.
