@@ -1800,18 +1800,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The heap `handle` (a descriptor's address, a root table's) lies in, and the entry's index.
-    /// The record the entry at `handle` was last mirrored from, if it was.
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn mirrored_record(&self, handle: u64) -> Option<[u8; 12]> {
-        let (heap, index) = self.heap_at(handle)?;
-        heap.mirrored.borrow().get(&index).map(|stamp| stamp.record)
-    }
-
     pub fn heap_at(&self, handle: u64) -> Option<(Rc<NativeHeap<B>>, usize)> {
         self.heaps.borrow().iter().find_map(|h| {
             let index = (handle.checked_sub(h.start)? / Self::step(h.kind)) as usize;
             (index < h.count).then(|| (h.clone(), index))
         })
+    }
+
+    /// The record the entry at `handle` was last mirrored from, if it was.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn mirrored_record(&self, handle: u64) -> Option<[u8; 12]> {
+        let (heap, index) = self.heap_at(handle)?;
+        heap.mirrored.borrow().get(&index).map(|stamp| stamp.record)
     }
 
     /// The title released the heap whose descriptors start at `start`.

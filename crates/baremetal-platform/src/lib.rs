@@ -6,8 +6,9 @@
 //! * `macos/` uses Mach VM, pthreads and `os_sync` (native macOS host).
 //!
 //! `docs/native-host.md` lists every Win32 API still called directly and the
-//! order in which they move here. Only memory, threads and synchronisation
-//! have landed. On any other OS the crate is empty.
+//! order in which they move here. Memory, threads and synchronisation have
+//! landed on Windows and macOS, plus macOS-only `cpu` and `watch` helpers.
+//! On any other OS the crate is empty.
 
 #[cfg(target_os = "macos")]
 pub mod cpu;

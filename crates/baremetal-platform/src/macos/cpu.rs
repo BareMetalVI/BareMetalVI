@@ -24,7 +24,7 @@ struct Timeval {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Rusage {
     ru_utime: Timeval,
     ru_stime: Timeval,
@@ -32,16 +32,6 @@ struct Rusage {
 }
 
 const _: () = assert!(std::mem::size_of::<Rusage>() == 144);
-
-impl Default for Rusage {
-    fn default() -> Self {
-        Self {
-            ru_utime: Timeval::default(),
-            ru_stime: Timeval::default(),
-            ru_opaque: [0; 14],
-        }
-    }
-}
 
 unsafe extern "C" {
     fn mach_host_self() -> MachPort;
