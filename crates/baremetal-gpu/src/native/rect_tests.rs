@@ -252,6 +252,70 @@ fn an_indexed_rectangle_list_of_one_rectangle_draws_its_instances() {
     assert_eq!(r.f.get(records, 15), words, "the title's records are unchanged");
 }
 
+/// An indexed rectangle list of any indices (`DrawCall::IndexedRects`, `BAREMETAL_INDEXED_RECTS`):
+/// the corners are gathered on the GPU in index order, so indices `[3, 4, 5, 0, 1, 2]` from
+/// first index 2 draw the second rectangle as strip instance 0 (blue 0) and the first as instance
+/// 1 (blue 255), the reverse of the stored order. 32-bit indices `[0, 1, 2]` from base vertex 3
+/// draw the second rectangle. Indirect records do the same (base vertex -3 takes `[3, 4, 5]` to
+/// the first rectangle), two records of one `ExecuteIndirect` draw both, and an instanced
+/// record draws nothing. Without the gather the host dropped all of these.
+#[test]
+fn an_indexed_rectangle_list_draws_the_rectangles_its_indices_name() {
+    let Some(r) = Rig::new() else { return };
+    let vertices: Vec<Vertex> = (0..2).flat_map(|n| [0, 1, 2].map(|k| corners(n)[k])).collect();
+    r.f.put(AT, &vertices);
+    let check = |out: &[u8], rects: &[usize], blue: [u8; 2], what: &str| {
+        for y in 0..W {
+            for x in 0..W {
+                let want = expected(x, y, rects, blue[x / 8]);
+                assert!(near(px(out, x, y), want), "{what} pixel ({x},{y}): {:?}, expected {want:?}", px(out, x, y));
+            }
+        }
+    };
+    let (narrow, wide, records) = (AT + 0x2000, AT + 0x2100, AT + 0x1000);
+    r.f.put(narrow, &[7u16, 7, 3, 4, 5, 0, 1, 2]);
+    r.f.put(wide, &[0u32, 1, 2]);
+    // `D3D12_DRAW_INDEXED_ARGUMENTS` over `narrow`: both from index 2; the first rectangle from
+    // base vertex -3; both, instanced.
+    let words = [6u32, 1, 2, 0, 0, 3, 1, 2, -3i32 as u32, 0, 6, 2, 2, 0, 0];
+    r.f.put(records, &words);
+    let va = |at: usize| VA_A + (at - AT) as u64;
+    let with = |l: &mut NativeList<Metal>, at: usize, bytes: u32, is_wide: bool| l.set_index_buffer_sized(va(at), bytes, is_wide);
+
+    let direct = r.picture(true, |l| {
+        with(l, narrow, 16, false);
+        l.draw_indexed_rects(6, 2, 0, None).unwrap()
+    });
+    check(&direct, &[0, 1], [255, 0], "direct, reversed");
+    let based = r.picture(true, |l| {
+        with(l, wide, 12, true);
+        l.draw_indexed_rects(3, 0, 3, None).unwrap()
+    });
+    check(&based, &[1], [0, 0], "direct, 32-bit, base vertex 3");
+    let indirect = r.picture(true, |l| {
+        with(l, narrow, 16, false);
+        l.draw_indexed_rects(0, 0, 0, Some((va(records), None))).unwrap()
+    });
+    check(&indirect, &[0, 1], [255, 0], "indirect, reversed");
+    let negative = r.picture(true, |l| {
+        with(l, narrow, 16, false);
+        l.draw_indexed_rects(0, 0, 0, Some((va(records + 20), None))).unwrap()
+    });
+    check(&negative, &[0], [0, 0], "indirect, base vertex -3");
+    // Both records of one `ExecuteIndirect`: the second draws the first rectangle again, last.
+    let two = r.picture(true, |l| {
+        with(l, narrow, 16, false);
+        l.indirect_records(va(records), 20, 2, None, |l, at, c| l.draw_indexed_rects(0, 0, 0, Some((at, c)))).unwrap()
+    });
+    check(&two, &[0, 1], [0, 0], "two records");
+    let instanced = r.picture(true, |l| {
+        with(l, narrow, 16, false);
+        l.draw_indexed_rects(0, 0, 0, Some((va(records + 40), None))).unwrap()
+    });
+    check(&instanced, &[], [0, 0], "indirect, two instances");
+    assert_eq!(r.f.get(records, 15), words, "the title's records are unchanged");
+}
+
 /// Index buffers that hold one rectangle count up from 0, in 16 or 32 bits.
 #[test]
 fn one_rectangle_index_buffers_count_up_from_zero() {

@@ -1680,6 +1680,8 @@ pub(crate) fn draw_over_cap(call: &DrawCall) -> Option<Capped> {
         DrawCall::Mesh { groups } => groups_over_cap(groups.map(u64::from)).then_some(Capped::Mesh),
         // An indirect record's draw (#13): its counts are only known on the GPU, past the caps.
         DrawCall::Rects | DrawCall::InstancedRect => None,
+        // The backend reads at most `RECT_GATHER_CAP` indices.
+        DrawCall::IndexedRects { .. } => None,
     }
 }
 
@@ -2315,6 +2317,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             }
             DrawCall::Mesh { groups } => groups.contains(&0),
             DrawCall::Rects | DrawCall::InstancedRect => false,
+            DrawCall::IndexedRects { index_count, .. } => index_count < 3,
         };
         let capped = draw_over_cap(&call);
         if empty || capped.is_some() {
@@ -2358,6 +2361,31 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// rectangle (`DrawCall::InstancedRect`), with `count` as [`Self::draw_indirect_counted`]'s.
     pub fn draw_one_rect_indirect(&mut self, record: u64, count: Option<(u64, u32)>) -> Result<(), String> {
         self.draw_from(DrawCall::InstancedRect, Some(record), count)
+    }
+
+    /// An indexed rectangle list of any indices (`DrawCall::IndexedRects`, `BAREMETAL_INDEXED_RECTS`):
+    /// `indices` from `first_index`, each vertex `index + base_vertex`, its corners gathered on the
+    /// GPU. With `record`, an `ExecuteIndirect` record of it instead, `count` as
+    /// [`Self::draw_indirect_counted`]'s.
+    pub fn draw_indexed_rects(
+        &mut self,
+        indices: u32,
+        first_index: u32,
+        base_vertex: i32,
+        record: Option<(u64, Option<(u64, u32)>)>,
+    ) -> Result<(), String> {
+        let (_, size, wide) = self.state.index.ok_or("indexed draw without an index buffer")?;
+        let call = DrawCall::IndexedRects {
+            index_count: indices,
+            first_index,
+            base_vertex,
+            indices: size / if wide { 4 } else { 2 },
+            wide,
+        };
+        match record {
+            Some((record, count)) => self.draw_from(call, Some(record), count),
+            None => self.draw_call(call),
+        }
     }
 
     fn draw_indirect_from(

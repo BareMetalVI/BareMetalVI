@@ -441,7 +441,7 @@ fn push_stage_heap_ranges<B: GraphicsBackend>(
 /// The bytes of an `ExecuteIndirect` argument record of `cmd`'s kind.
 fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
     match cmd {
-        Cmd::Draw { call: DrawCall::Indexed { .. } | DrawCall::InstancedRect, .. } => 20,
+        Cmd::Draw { call: DrawCall::Indexed { .. } | DrawCall::InstancedRect | DrawCall::IndexedRects { .. }, .. } => 20,
         Cmd::Draw { call: DrawCall::Arrays { .. } | DrawCall::Rects, .. } => 16,
         _ => 12,
     }
@@ -4243,7 +4243,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let (buffer, ptr) = self.resolve_span(address, u64::from(size))?;
                         p.vertex.push((slot, buffer, ptr));
                     }
-                    if matches!(call, DrawCall::Indexed { .. })
+                    if matches!(call, DrawCall::Indexed { .. } | DrawCall::IndexedRects { .. })
                         && let Some((a, size, _)) = index
                     {
                         p.index = Some(self.resolve_span(*a, u64::from(*size))?);

@@ -513,6 +513,8 @@ pub struct RenderPipeline {
     /// Each stage's static samplers, which the stage's argument buffer points at.
     vs_static: Option<StaticSamplers>,
     ps_static: Option<StaticSamplers>,
+    /// Each vertex stream's slot and stride, for the corner gather of `DrawCall::IndexedRects`.
+    streams: Vec<(usize, usize)>,
 }
 
 /// One shader stage's static samplers, as Apple's converter reads them: not built into the
@@ -2895,6 +2897,7 @@ impl Metal {
             } else {
                 None
             },
+            streams: d.streams.iter().map(|s| (s.slot, s.stride)).collect(),
         })
     }
 }
@@ -4370,7 +4373,53 @@ kernel void gates(constant GateEntry *table [[buffer(20)]],
     gate_one(e.count, e.record, out + (trace.w + at.x) * 10u, uint4(e.index, e.words, e.counted, e.kind),
              uint4(trace.x, e.pipe, 0u, 0u), stats);
 }
+// An indexed rectangle list (`DrawCall::IndexedRects`, `Metal::encode_rect_gather`): a thread a
+// corner copies vertex `index + base vertex` of one stream to place `3 * rectangle + corner`, so
+// the strips read the corners as a direct rectangle list's. `record`: the gated record
+// (count, instances, first index, base vertex, first instance), unread for a direct draw.
+// Thread 0 of the first stream writes the strips' draw arguments (4, rectangles, 0, 0).
+struct RectGather { uint stride, out_at, vertex_bytes, cap, indices, wide, first; int base;
+                    uint direct, index_skip, vertex_skip, args; };
+kernel void gather_rects(device const uint *record [[buffer(20)]],
+                         device const uchar *ix [[buffer(21)]],
+                         device const uchar *vertices [[buffer(22)]],
+                         device uchar *out [[buffer(23)]],
+                         constant RectGather &g [[buffer(24)]],
+                         uint t [[thread_position_in_grid]]) {
+    bool direct = g.direct != 0u;
+    uint count = direct ? g.cap : record[0];
+    uint first = direct ? g.first : record[2];
+    int base = direct ? g.base : as_type<int>(record[3]);
+    // shortcut: one instance only (an instanced record draws nothing), as a rectangle list's.
+    uint rects = direct || record[1] == 1u ? min(count, g.cap) / 3u : 0u;
+    if (t == 0u && g.args != 0u) {
+        device uint *a = (device uint *)out;
+        a[0] = 4u; a[1] = rects; a[2] = 0u; a[3] = 0u; a[4] = 0u;
+    }
+    if (t >= rects * 3u) { return; }
+    ulong i = ulong(first) + t;
+    long v = -1;
+    if (i < g.indices) {
+        device const uchar *p = ix + g.index_skip + i * (g.wide != 0u ? 4u : 2u);
+        uint index = uint(p[0]) | uint(p[1]) << 8;
+        if (g.wide != 0u) { index |= uint(p[2]) << 16 | uint(p[3]) << 24; }
+        v = long(index) + base;
+    }
+    bool inside = v >= 0 && ulong(v + 1) * g.stride + g.vertex_skip <= g.vertex_bytes;
+    device const uchar *from = vertices + g.vertex_skip + ulong(max(v, 0l)) * g.stride;
+    device uchar *to = out + g.out_at + ulong(t) * g.stride;
+    for (uint b = 0; b < g.stride; b++) { to[b] = inside ? from[b] : uchar(0); }
+}
 "#;
+
+/// The most indices an indexed rectangle list's gather reads (`DrawCall::IndexedRects`).
+/// shortcut: a list of more draws its first 65,536 rectangles; raise it if a title needs more.
+const RECT_GATHER_CAP: u32 = 3 << 16;
+/// Where the gathered corners start in [`Metal::encode_rect_gather`]'s buffer: the strips' draw
+/// arguments come first.
+const RECT_GATHER_ARGS: usize = 32;
+/// An indexed rectangle list's gathered corners: the buffer, and each stream's slot and offset.
+type Gathered = (Retained<ProtocolObject<dyn MTLBuffer>>, Vec<(usize, usize)>);
 
 /// One indirect record of a render pass ([`Metal::encode_gates`]): its count word and index (if
 /// counted), the record, its words, its kind and the trace's name for its pipeline.
@@ -4508,6 +4557,84 @@ impl Metal {
         let out = self.gate_buffer(records.len())?;
         self.encode_gates_into(e, records, set_on_queue, (&out, 0), Some(MTLBarrierScope::Buffers))?;
         Ok(out)
+    }
+
+    /// Gathers the corners of indexed rectangle-list draw `d` (`DrawCall::IndexedRects`) into a
+    /// buffer of its own: the strips' draw arguments at 0, then each stream's corners, rectangle
+    /// `r`'s three at `3 * r` (the stride a strip instance steps). `record`: the gated record of
+    /// an indirect draw. Returns the buffer and where each stream's corners start.
+    fn encode_rect_gather(
+        &self,
+        e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        d: &Draw<'_, Metal>,
+        record: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
+        set_on_queue: bool,
+    ) -> Result<Gathered, String> {
+        let DrawCall::IndexedRects { index_count, first_index, base_vertex, indices, wide } = d.call else {
+            return Err("not an indexed rectangle list".into());
+        };
+        let direct = d.indirect.is_none();
+        if !direct && record.is_none() {
+            return Err("an indirect indexed rectangle list without its gated record".into());
+        }
+        let cap = (if direct { index_count } else { indices }).min(RECT_GATHER_CAP) / 3 * 3;
+        let (ib, ib_title) = d.index_buffer.ok_or("an indexed rectangle list without an index buffer")?;
+        // (slot, corner bytes, buffer, title address, where its corners go)
+        let mut streams = Vec::new();
+        let mut bytes = RECT_GATHER_ARGS;
+        for &(slot, stride) in &d.pipeline.streams {
+            let Some(&(_, b, title)) = d.vertex_buffers.iter().find(|v| v.0 == slot) else { continue };
+            streams.push((slot, stride / 3, b, title, bytes));
+            bytes += (cap as usize * (stride / 3)).next_multiple_of(16);
+        }
+        let out = self
+            .dev
+            .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModePrivate)
+            .ok_or("no buffer for an indexed rectangle list's corners")?;
+        for b in std::iter::once(ib).chain(streams.iter().map(|s| s.2)) {
+            if self.names(b, set_on_queue) {
+                e.useResource_usage(ProtocolObject::from_ref(&*b.buf), MTLResourceUsage::Read);
+            }
+        }
+        e.setComputePipelineState(self.gate_kernel(&self.rect_gather, "gather_rects")?);
+        // Buffers bound at a 4-byte boundary, the rest skipped in the kernel.
+        let ib_off = ib_title as usize - ib.base as usize;
+        let (record, record_at) = record.unwrap_or((&out, 0));
+        // SAFETY: live buffers, offsets inside them.
+        unsafe {
+            e.setBuffer_offset_atIndex(Some(record), record_at, 20);
+            e.setBuffer_offset_atIndex(Some(&ib.buf), ib_off & !3, 21);
+            e.setBuffer_offset_atIndex(Some(&out), 0, 23);
+        }
+        // With no stream, one thread writes the arguments alone.
+        let each = if streams.is_empty() { vec![(0, 0, ib, ib_title, bytes)] } else { streams.clone() };
+        for (j, &(_, stride, b, title, at)) in each.iter().enumerate() {
+            let vb_off = title as usize - b.base as usize;
+            let g: [u32; 12] = [
+                stride as u32,
+                at as u32,
+                (b.buf.length() - (vb_off & !3)) as u32,
+                cap,
+                indices,
+                u32::from(wide),
+                first_index,
+                base_vertex as u32,
+                u32::from(direct),
+                (ib_off & 3) as u32,
+                (vb_off & 3) as u32,
+                u32::from(j == 0),
+            ];
+            // SAFETY: as above; the bytes are copied before the call returns.
+            unsafe {
+                e.setBuffer_offset_atIndex(Some(&b.buf), vb_off & !3, 22);
+                e.setBytes_length_atIndex(NonNull::new(g.as_ptr().cast_mut().cast()).unwrap(), size_of_val(&g), 24);
+            }
+            let threads = if stride == 0 { 1 } else { (cap as usize).max(1) };
+            let width = threads.min(64);
+            e.dispatchThreadgroups_threadsPerThreadgroup(size([threads.div_ceil(width), 1, 1]), size([width, 1, 1]));
+            frame_time::count(Metric::Dispatches, 1);
+        }
+        Ok((out, streams.iter().map(|s| (s.0, s.4)).collect()))
     }
 
     fn encode_gates_into(
@@ -4963,7 +5090,7 @@ impl Metal {
         let mut records = Vec::new();
         for d in &rp.draws {
             let words = match d.call {
-                DrawCall::Indexed { .. } | DrawCall::InstancedRect => 5,
+                DrawCall::Indexed { .. } | DrawCall::InstancedRect | DrawCall::IndexedRects { .. } => 5,
                 DrawCall::Arrays { .. } | DrawCall::Rects => 4,
                 DrawCall::Mesh { .. } => 3,
             };
@@ -4981,15 +5108,37 @@ impl Metal {
                 (records.len() - 1) * GATE_STRIDE
             }));
         }
-        let (gated, gate_fence) = if records.is_empty() {
+        // An indexed rectangle list's corners are gathered after the gates, in the same pass:
+        // `gathered[k]` is draw `k`'s buffer and where each stream's corners start in it.
+        let gathers = rp.draws.iter().any(|d| matches!(d.call, DrawCall::IndexedRects { .. }));
+        let mut gathered: Vec<Option<Gathered>> = Vec::new();
+        let (gated, gate_fence) = if records.is_empty() && !gathers {
             (None, None)
         } else {
             let c = cb.computeCommandEncoder().ok_or("no compute encoder")?;
             if let Some(o) = order {
                 o.wait_compute(&c);
             }
-            let g = self.encode_gates(&c, &records, set_on_queue).inspect_err(|_| c.endEncoding())?;
-            if self.trace_fails {
+            let g = if records.is_empty() {
+                None
+            } else {
+                Some(self.encode_gates(&c, &records, set_on_queue).inspect_err(|_| c.endEncoding())?)
+            };
+            for (k, d) in rp.draws.iter().enumerate().filter(|_| gathers) {
+                gathered.push(match d.call {
+                    DrawCall::IndexedRects { .. } => {
+                        let record = g.as_deref().zip(gates[k]);
+                        self.encode_rect_gather(&c, d, record, set_on_queue)
+                            .inspect_err(|e| {
+                                static ONCE: std::sync::Once = std::sync::Once::new();
+                                ONCE.call_once(|| eprintln!("metal: an indexed rectangle list is dropped: {e}"));
+                            })
+                            .ok()
+                    }
+                    _ => None,
+                });
+            }
+            if let Some(g) = g.as_ref().filter(|_| self.trace_fails) {
                 let at = g.contents().as_ptr() as usize;
                 let mut args = self.trace_args.borrow_mut();
                 for (draw, r) in gates.iter().enumerate().filter_map(|(k, g)| g.map(|_| k)).zip(&records) {
@@ -5012,7 +5161,7 @@ impl Metal {
                 None => None,
             };
             c.endEncoding();
-            (Some(g), gf)
+            (g, gf)
         };
         if let Some(dp) = &rp.depth {
             let a = desc.depthAttachment();
@@ -5068,7 +5217,7 @@ impl Metal {
         let active_draw = |d: &Draw<'_, Metal>| {
             let first_bit = match (d.pipeline.mesh.is_some(), d.call) {
                 (true, DrawCall::Mesh { .. }) => STAGE_BIT_MESH,
-                (false, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects | DrawCall::InstancedRect) => STAGE_BIT_VERTEX,
+                (false, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects | DrawCall::InstancedRect | DrawCall::IndexedRects { .. }) => STAGE_BIT_VERTEX,
                 _ => return None,
             };
             if d.pipeline.targetless != targetless || (d.indirect.is_none() && empty_draw(&d.call)) {
@@ -5108,7 +5257,7 @@ impl Metal {
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh.is_some(), d.call) {
                 (true, DrawCall::Mesh { .. }) => MTLRenderStages::Mesh,
-                (false, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects | DrawCall::InstancedRect) => MTLRenderStages::Vertex,
+                (false, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects | DrawCall::InstancedRect | DrawCall::IndexedRects { .. }) => MTLRenderStages::Vertex,
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| eprintln!("metal: a mesh draw of a vertex pipeline, or the reverse, is dropped"));
@@ -5306,6 +5455,23 @@ impl Metal {
                 Topology::LineStrip => MTLPrimitiveType::LineStrip,
                 Topology::Points => MTLPrimitiveType::Point,
             };
+            if matches!(d.call, DrawCall::IndexedRects { .. }) {
+                // The gathered corners stand in for the title's streams; dropped if not gathered.
+                if let Some((out, streams)) = gathered.get(k).and_then(Option::as_ref) {
+                    // SAFETY: the gather's own live buffer, the offsets inside it.
+                    unsafe {
+                        for &(slot, at) in streams {
+                            e.setVertexBuffer_offset_atIndex(Some(out), at, VERTEX_BUFFERS + slot);
+                        }
+                        e.setVertexBuffer_offset_atIndex(Some(out), 0, DRAW_ARGUMENTS);
+                    }
+                    set_index_type(&e, 0);
+                    // SAFETY: the gather wrote the four argument words at offset 0.
+                    unsafe { e.drawPrimitives_indirectBuffer_indirectBufferOffset(prim, out, 0) };
+                    frame_time::count(Metric::Draws, 1);
+                }
+                continue;
+            }
             // What `IRRuntimeDrawPrimitives` / `IRRuntimeDrawIndexedPrimitives` do: draw arguments
             // (`IRRuntimeDrawParams`, 5 words) at slot 4 and the index type at slot 5 (0 = not indexed,
             // else Metal's index type + 1), then the draw itself.
@@ -5329,6 +5495,7 @@ impl Metal {
                 unsafe { e.setVertexBuffer_offset_atIndex(Some(args), at, DRAW_ARGUMENTS) };
                 match (d.call, d.index_buffer) {
                     (DrawCall::Mesh { .. }, _) => unreachable!("mesh handled above"),
+                    (DrawCall::IndexedRects { .. }, _) => unreachable!("gathered above"),
                     (DrawCall::Arrays { .. } | DrawCall::Rects | DrawCall::InstancedRect, _) => {
                         set_index_type(&e, 0);
                         // SAFETY: as above.
@@ -5367,6 +5534,7 @@ impl Metal {
             let ib: u16;
             match d.call {
                 DrawCall::Mesh { .. } => unreachable!("mesh handled above"),
+                DrawCall::IndexedRects { .. } => unreachable!("gathered above"),
                 DrawCall::Arrays {
                     vertex_count,
                     instance_count,
@@ -5508,6 +5676,7 @@ fn empty_draw(call: &DrawCall) -> bool {
         DrawCall::Mesh { groups } => groups.contains(&0),
         // Only an indirect call.
         DrawCall::Rects | DrawCall::InstancedRect => true,
+        DrawCall::IndexedRects { index_count, .. } => index_count < 3,
     }
 }
 
@@ -5964,6 +6133,7 @@ mod render_target_tests {
             object_static: None,
             vs_static: None,
             ps_static: None,
+            streams: Vec::new(),
         }
     }
 

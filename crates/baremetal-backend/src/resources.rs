@@ -698,6 +698,12 @@ pub enum DrawCall {
     /// constant streams. A record of more than one rectangle, or one that does not start at
     /// vertex 0, draws nothing.
     InstancedRect,
+    /// An indexed rectangle list of any indices (`BAREMETAL_INDEXED_RECTS=1`): before the pass, a
+    /// kernel reads three indices a rectangle on the GPU and gathers those corners of each vertex
+    /// stream, which the rectangle strips then read as a direct rectangle list's. Direct: the
+    /// call's counts; indirect (`index_count` 0): the record's (`D3D12_DRAW_INDEXED_ARGUMENTS`),
+    /// one instance only. `indices`: the most the index buffer holds, which bounds both.
+    IndexedRects { index_count: u32, first_index: u32, base_vertex: i32, indices: u32, wide: bool },
 }
 
 /// A viewport as `RSSetViewports` takes it: top left, size, depth range.

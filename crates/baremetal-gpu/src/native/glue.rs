@@ -4338,6 +4338,12 @@ fn trace_rect_drop(l: &MetalList, first: u32, how: &str) {
 /// indexed rectangle list of it is instances of that rectangle (`DrawCall::InstancedRect`).
 /// Guess: the title's instanced tiles bind an 8-byte buffer of `[0, 1, 2, 3]`; a larger buffer
 /// would need the vertex program to read its indices, and stays dropped.
+/// `BAREMETAL_INDEXED_RECTS=1`: an indexed rectangle list whose index buffer is not one rectangle
+/// is drawn, its corners gathered on the GPU (`DrawCall::IndexedRects`), not dropped. Off by default.
+fn indexed_rects() -> bool {
+    env_set!("BAREMETAL_INDEXED_RECTS")
+}
+
 pub(super) fn one_rect_indices(l: &MetalList) -> bool {
     let Some((at, size, wide)) = l.list.index_buffer() else { return false };
     let width = if wide { 4 } else { 2 };
@@ -4923,6 +4929,17 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
                 }
                 return;
             }
+            if rect && instances == 1 && indexed_rects() {
+                match l.list.draw_indexed_rects(indices, first, base, None) {
+                    Ok(()) => {
+                        ENCODED.fetch_add(1, Ordering::Relaxed);
+                        trace_present_draw(t, l);
+                        l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
+                    }
+                    Err(e) => tracing::warn!(error = %e, "indexed rectangle draw"),
+                }
+                return;
+            }
             if rect || l.topology == 17 {
                 // Indexed expansion also needs the other two indices, not just a vertex ID.
                 trace_rect_drop(l, first, &format!("direct indices {indices} instances {instances} first {first} base {base} first_instance {first_instance}"));
@@ -5070,7 +5087,7 @@ pub(crate) fn execute_indirect(
             with_list(this, |t, l| match (start = std::time::Instant::now(), graphics(t, l, false, one(l))).1 {
                 // shortcut: an indexed rectangle list is drawn only when its index buffer holds one
                 // rectangle (`one_rect_indices`), as directly.
-                Some(rect) if (rect || l.topology == 17) && command == Command::DrawIndexed && !(rect && one(l)) => {
+                Some(rect) if (rect || l.topology == 17) && command == Command::DrawIndexed && !(rect && (one(l) || indexed_rects())) => {
                     let words = flow_words(records).zip(flow_words(records + 12));
                     let first = words.map_or(0, |(a, _)| a[2]);
                     trace_rect_drop(l, first, &format!("indirect max {max} stride {stride} counted {} record {records:#x} words now {words:?}", count.is_some()));
@@ -5089,12 +5106,15 @@ pub(crate) fn execute_indirect(
                     }
                     let indexed = command == Command::DrawIndexed;
                     let one = rect && one(l);
+                    // Any other indexed rectangle list: its corners gathered on the GPU.
+                    let gather = rect && indexed && !one;
                     // The snapshots are after one record's draw: each is then its own command.
                     if flow_snapping() {
                         for i in 0..max {
                             let r = match count {
                                 // As a direct one: four-vertex instances, the record rewritten on the GPU.
                                 _ if one => l.list.draw_one_rect_indirect(at(i), count.map(|c| (c, i))),
+                                _ if gather => l.list.draw_indexed_rects(0, 0, 0, Some((at(i), count.map(|c| (c, i))))),
                                 _ if rect => l.list.draw_rects_indirect(at(i), count.map(|c| (c, i))),
                                 Some(c) => l.list.draw_indirect_counted(at(i), indexed, c, i),
                                 None => l.list.draw_indirect(at(i), indexed),
@@ -5113,6 +5133,7 @@ pub(crate) fn execute_indirect(
                     let r = l.list.indirect_records(at(0), stride, max, count, |l, r, c| match c {
                         // As a direct one: four-vertex instances, the record rewritten on the GPU.
                         _ if one => l.draw_one_rect_indirect(r, c),
+                        _ if gather => l.draw_indexed_rects(0, 0, 0, Some((r, c))),
                         _ if rect => l.draw_rects_indirect(r, c),
                         Some((c, i)) => l.draw_indirect_counted(r, indexed, c, i),
                         None => l.draw_indirect(r, indexed),

@@ -63,6 +63,9 @@ pub struct Metal {
     /// The kernel that gates a render pass's records at once (`Metal::encode_gates`).
     pub(crate) gates:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+    /// The kernel that gathers an indexed rectangle list's corners (`DrawCall::IndexedRects`).
+    pub(crate) rect_gather:
+        std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
     /// Gate dispatches encoded so far ([`Self::gate_dispatches`]).
     pub(crate) gate_dispatches: std::cell::Cell<u64>,
     /// `BAREMETAL_TRACE_GATE=1`: the gates of dispatch records also keep, in this shared buffer, the
@@ -557,6 +560,7 @@ impl Metal {
             trace_args: Default::default(),
             gate: Default::default(),
             gates: Default::default(),
+            rect_gather: Default::default(),
             gate_dispatches: Default::default(),
             gate_stats,
             cb_pipes: Default::default(),
