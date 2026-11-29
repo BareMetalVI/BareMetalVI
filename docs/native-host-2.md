@@ -1918,3 +1918,24 @@ The alpha prepasses' `InterlockedMax` on R32G32_UINT views becomes a 64-bit imag
 - **When:** `baremetal_metal::metal::image_atomics_64()` is false, that is, the GPU is not in the Apple8 family. shortcut: the family stands in for the feature, as Apple's feature tables give it; Metal has no query for the atomics themselves. `BAREMETAL_ATOMIC_LOCKS=0` or `1` overrides it. The option is part of the shader cache key.
 - **Binding:** such a shader's `view_marks` is its lock words, because the native host translates without write marks. `Binding::atomic_locks` adds `u1` of the memory space (`VIEW_WRITES`) as the last root parameter, after the view addresses. The host binds one zeroed buffer of `VIEW_WRITES_BYTES` (`NativeHost::lock_words`), shared by every such shader. Each lock is freed before its shader ends, so the words are 0 again between uses.
 - **Refusal:** "needs write marks" now applies only when the locks are off.
+
+## Pool reads and an address hasher (#23, #202)
+
+Ported from bulbulogludemir's VIctory-Metal fork, with his permission; the numbers are his.
+
+- **Pool reads** (`BAREMETAL_POOL_READS`, on; `=0` turns it off). `native::safe_read` was always a
+  kernel read (`mach_vm_read_overwrite`), and under Rosetta each one is a trap: 295 ms a frame in
+  all. It now first copies from the pool's own read-write mapping when the whole range lies in
+  mapped pool pages (`PoolTable::copy_mapped`); anything else (a gap, the end of a mapping, a
+  range past its pool) goes to the kernel read as before. The copy holds the pool table's lock,
+  and `pool_released` takes that lock before the pool's mapping goes, so a pool cannot vanish
+  under it; reads over 1 MiB relock per MiB. The pool mapping and the title's address are the
+  same pages, so the bytes are the same. His result: kernel reads 295 -> 21 ms a frame, median
+  frame 10-15% faster.
+- **Address hasher** (`BAREMETAL_FAST_HASH`, on; `=0` gives SipHash with fixed keys).
+  `native::IdMap` / `IdSet` fold each word with a 128-bit multiply instead of SipHash. Used for
+  the hot address-keyed maps: the host's evicted and unordered sets and heap-view walk cache, the
+  tables and resources a submission names, the shown-texture index, the textures by key, the
+  budget's named counts, and the title's unloaded, copies-of and at-memory maps. Only the hash
+  changes, not what the maps hold. His result: SipHash was 5% of the submitting thread; median
+  frame 1075 -> 947 ms.

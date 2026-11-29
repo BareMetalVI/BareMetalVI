@@ -432,6 +432,43 @@ impl PoolTable {
         Some(whole)
     }
 
+    /// Copies `[addr, addr + out.len())` from the pools' own read-write mappings when every byte
+    /// of it is mapped in this table; false (with `out` partly written) otherwise. The table stays
+    /// locked during each copy, so `pool_released` (which takes the lock first) cannot let a
+    /// pool's mapping go meanwhile; large reads relock per 1 MiB so title threads that map pages
+    /// are not held up. [`super::safe_read`] uses it in place of a kernel read
+    /// (`BAREMETAL_POOL_READS`).
+    pub fn copy_mapped(&self, addr: usize, out: &mut [u8]) -> bool {
+        const CHUNK: usize = 1 << 20;
+        let Some(end) = addr.checked_add(out.len()) else { return false };
+        let mut cur = addr;
+        while cur < end {
+            let stop = end.min(cur.saturating_add(CHUNK));
+            let g = self.lock();
+            while cur < stop {
+                let Some((&a, m)) = g.maps.range(..=cur).next_back() else { return false };
+                let map_end = a.saturating_add(m.len);
+                if cur >= map_end {
+                    return false;
+                }
+                let Some(pool) = g.pools.get(&m.pool) else { return false };
+                let n = stop.min(map_end) - cur;
+                let offset = m.offset + (cur - a);
+                if pool.base == 0 || offset.checked_add(n).is_none_or(|e| e > pool.len) {
+                    return false;
+                }
+                let at = cur - addr;
+                // SAFETY: the pool's mapping is read-write for `pool.len` bytes and stays mapped
+                // while the table is locked.
+                unsafe {
+                    std::ptr::copy_nonoverlapping((pool.base + offset) as *const u8, out[at..at + n].as_mut_ptr(), n);
+                }
+                cur += n;
+            }
+        }
+        true
+    }
+
     /// Bytes of `[addr, addr + len)` currently mapped in a live pool, coalescing adjacent
     /// mappings like [`Self::read_mapped_with`]. 0 when no mapping overlaps the range.
     pub fn mapped_len(&self, addr: usize, len: usize) -> usize {
@@ -896,5 +933,41 @@ mod signature_timing {
                 }
             });
         }
+    }
+
+    /// A pool read gives the kernel read's bytes, across two mappings' edge too, and refuses
+    /// (so `safe_read` falls back) a range that runs past the mapped pages or the pool.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn copy_mapped_matches_the_kernel_read() {
+        const P: usize = 0x4000;
+        let buf: Vec<u8> = (0..3 * P).map(|i| (i * 7 + i / 251) as u8).collect();
+        let base = buf.as_ptr() as usize;
+        // The pool's own mapping and the title's address are the same bytes here.
+        let t = PoolTable::default();
+        let pool = PoolInfo { id: 1, base, len: 2 * P, memory_entry: None };
+        t.pool_created(&pool);
+        t.mapped(base, P, &pool, 0);
+        t.mapped(base + P, P, &pool, P);
+        let kernel = |at: usize, len: usize| {
+            let mut out = vec![0u8; len];
+            assert!(crate::native::safe_read(at as *const u8, &mut out));
+            out
+        };
+        for (at, len) in [(base, 64), (base + P - 100, 200), (base, 2 * P), (base + 2 * P - 1, 1), (base, 0)] {
+            let mut out = vec![0xaau8; len];
+            assert!(t.copy_mapped(at, &mut out), "{:#x}+{len}", at - base);
+            assert_eq!(out, kernel(at, len), "{:#x}+{len}", at - base);
+        }
+        let mut out = vec![0u8; 200];
+        assert!(!t.copy_mapped(base + 2 * P - 100, &mut out), "runs past the mapped pages");
+        assert!(!t.copy_mapped(base - 100, &mut out), "starts before them");
+        assert_eq!(kernel(base + 2 * P - 100, 200), buf[2 * P - 100..2 * P + 100], "the kernel read still serves it");
+        // A mapping that would run past its pool's end is refused.
+        t.mapped(base + 2 * P, P, &pool, 2 * P);
+        assert!(!t.copy_mapped(base + 2 * P, &mut out));
+        t.unmapped(base + P, P);
+        assert!(!t.copy_mapped(base + P - 100, &mut out), "a hole is refused");
+        drop(buf);
     }
 }

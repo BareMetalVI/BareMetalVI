@@ -836,7 +836,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
     /// That work went to the GPU: if it wrote textures, they are copied back once `signal` is
     /// reached.
     pub(super) fn submitted(
-        &mut self, host: &NativeHost<B>, textures: &HashMap<usize, Tracked<B>>,
+        &mut self, host: &NativeHost<B>, textures: &Textures<B>,
         signal: Option<(Rc<B::Fence>, u64)>,
     ) {
         let written = host.take_written();
@@ -3628,7 +3628,7 @@ pub struct Budget {
     /// Resources the tables of submissions being made (and of their held work) name, with how many
     /// of those submissions name each: never given up until the submission is handed to its queue
     /// ([`Title::keep_named`], [`Title::let_named_go`]).
-    named: HashMap<usize, u32>,
+    named: super::IdMap<usize, u32>,
 }
 
 impl Budget {
@@ -3881,12 +3881,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             || (self.covered_clear && !self.covered.is_empty())
     }
 
-    pub(super) fn keep_named<'a>(&mut self, lists: impl Iterator<Item = &'a NativeList<B>>) -> HashSet<usize>
+    pub(super) fn keep_named<'a>(&mut self, lists: impl Iterator<Item = &'a NativeList<B>>) -> super::IdSet<usize>
     where
         B: 'a,
     {
         if !self.names_wanted() {
-            return HashSet::new();
+            return super::IdSet::default();
         }
         // shortcut: a record changed after this read (before held work is encoded) still gets the
         // cleared entry and `take_wanted`; reading again at encoding needs the title's state there.
@@ -3911,7 +3911,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// The submission that [`Self::keep_named`] returned `named` for is with its queue: what only
     /// it named may be given up again.
-    pub(super) fn let_named_go(&mut self, named: HashSet<usize>) {
+    pub(super) fn let_named_go(&mut self, named: super::IdSet<usize>) {
         for key in named {
             if let Some(n) = self.budget.named.get_mut(&key) {
                 *n -= 1;
@@ -4149,12 +4149,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 }
 
-fn keys_to_sync(unloaded: &HashSet<usize>, dirty: &HashSet<usize>) -> Vec<usize> {
-    unloaded.iter().chain(dirty.difference(unloaded)).copied().collect()
+fn keys_to_sync(unloaded: &super::IdSet<usize>, dirty: &HashSet<usize>) -> Vec<usize> {
+    unloaded.iter().chain(dirty.iter().filter(|k| !unloaded.contains(k))).copied().collect()
 }
 
 /// The textures of a title host, by title resource key.
-pub type Textures<B> = HashMap<usize, Tracked<B>>;
+pub type Textures<B> = super::IdMap<usize, Tracked<B>>;
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {

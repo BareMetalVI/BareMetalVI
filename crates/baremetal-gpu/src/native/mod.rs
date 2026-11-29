@@ -73,6 +73,14 @@ pub use glue::{
 pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
     #[cfg(target_os = "macos")]
     {
+        // Under Rosetta each kernel read is a trap (295 ms a frame in all): title memory a pool
+        // backs is copied from the pool's own mapping instead; anything else falls through.
+        static POOL_READS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *POOL_READS.get_or_init(|| std::env::var_os("BAREMETAL_POOL_READS").is_none_or(|v| v != "0"))
+            && glue::pools().copy_mapped(at as usize, out)
+        {
+            return true;
+        }
         unsafe extern "C" {
             static mach_task_self_: u32;
             fn mach_vm_read_overwrite(
@@ -157,3 +165,92 @@ mod tests;
 
 #[cfg(test)]
 mod vertex_tests;
+
+/// A hasher for the host's address-keyed sets and maps: each word is folded with a 128-bit
+/// multiply. `BAREMETAL_FAST_HASH=0` gives SipHash instead (fixed keys). SipHash of one `usize`
+/// showed as 5% of the submitting thread under Rosetta.
+#[derive(Clone, Copy, Default)]
+pub struct IdState;
+
+pub struct IdHasher {
+    fast: u64,
+    sip: Option<std::hash::DefaultHasher>,
+}
+
+fn fast_hash() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_FAST_HASH").is_none_or(|v| v != "0"))
+}
+
+impl std::hash::BuildHasher for IdState {
+    type Hasher = IdHasher;
+    fn build_hasher(&self) -> IdHasher {
+        IdHasher { fast: 0x243f_6a88_85a3_08d3, sip: (!fast_hash()).then(std::hash::DefaultHasher::new) }
+    }
+}
+
+impl IdHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        let m = u128::from(self.fast ^ word) * 0x9e37_79b9_7f4a_7c15u128;
+        self.fast = (m as u64) ^ ((m >> 64) as u64);
+    }
+}
+
+impl std::hash::Hasher for IdHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(sip) = &mut self.sip {
+            return sip.write(bytes);
+        }
+        let (words, rest) = bytes.as_chunks::<8>();
+        for &c in words {
+            self.mix(u64::from_le_bytes(c));
+        }
+        if !rest.is_empty() {
+            let mut w = [0u8; 8];
+            w[..rest.len()].copy_from_slice(rest);
+            self.mix(u64::from_le_bytes(w) ^ ((rest.len() as u64) << 56));
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        match &mut self.sip {
+            Some(sip) => sip.write_u64(n),
+            None => self.mix(n),
+        }
+    }
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        match &self.sip {
+            Some(sip) => sip.finish(),
+            None => self.fast,
+        }
+    }
+}
+
+/// Address-keyed sets and maps hashed with [`IdState`].
+pub type IdSet<K> = std::collections::HashSet<K, IdState>;
+pub type IdMap<K, V> = std::collections::HashMap<K, V, IdState>;
+
+#[cfg(test)]
+#[test]
+fn id_hasher_spreads_aligned_addresses() {
+    use std::hash::BuildHasher;
+    // Page-aligned keys must not land in a few buckets.
+    let mut buckets = std::collections::HashSet::new();
+    for i in 0..4096u64 {
+        let mut h = IdHasher { fast: 0x243f_6a88_85a3_08d3, sip: None };
+        std::hash::Hasher::write_u64(&mut h, 0x7000_0000 + i * 0x1_0000);
+        buckets.insert(std::hash::Hasher::finish(&h) & 4095);
+    }
+    assert!(buckets.len() > 2048, "{}", buckets.len());
+    let mut s: IdSet<usize> = IdSet::default();
+    s.extend([1, 2, 2, 0x1000]);
+    assert_eq!(s.len(), 3);
+    assert_eq!(IdState.hash_one(5usize), IdState.hash_one(5usize));
+}

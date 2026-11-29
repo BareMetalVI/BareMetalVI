@@ -211,7 +211,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// ([`Self::take_gpu_written`]).
     gpu_written: RefCell<std::collections::HashSet<usize>>,
     /// Textures given up under the texture budget (`Title::keep_to_budget`) and not made again.
-    evicted: RefCell<std::collections::HashSet<usize>>,
+    evicted: RefCell<super::IdSet<usize>>,
     /// Covered placed copies stay null until the title places them again. Unlike budget
     /// evictions, merely reading or copying an old descriptor cannot revive them.
     covered: RefCell<std::collections::HashSet<usize>>,
@@ -219,7 +219,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     wanted: RefCell<Vec<usize>>,
     /// Textures a heap entry showed through an unordered access view: what a shader may write,
     /// so the host texture may hold what title memory does not and is never given up.
-    unordered: RefCell<std::collections::HashSet<usize>>,
+    unordered: RefCell<super::IdSet<usize>>,
     /// The depth textures among the title's, by key, as their descriptions say
     /// ([`Self::register_depth`]).
     depths: DepthTextures<B::Texture>,
@@ -1447,7 +1447,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         // The title copies one view into many entries (54 of the 174 MiB one in a world run): each
         // range's walk is made once a look (about 3 ms a look before, the pool table locked).
-        let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+        let mut walked: super::IdMap<(u64, u64), Option<u64>> = super::IdMap::default();
         let mut visited = 0u64;
         for heap in heaps {
             let mut views = heap.title_views.borrow_mut();
@@ -2674,12 +2674,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(crate) fn resources_named<'a>(
         &self,
         lists: impl Iterator<Item = &'a NativeList<B>>,
-    ) -> std::collections::HashSet<usize>
+    ) -> super::IdSet<usize>
     where
         B: 'a,
     {
         use crate::descriptor::View;
-        let (mut tables, mut named) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        let (mut tables, mut named) = (super::IdSet::default(), super::IdSet::default());
         for cmd in lists.flat_map(|l| &l.cmds) {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),

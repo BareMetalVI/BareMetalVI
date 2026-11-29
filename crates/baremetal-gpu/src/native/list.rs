@@ -328,9 +328,9 @@ impl std::ops::Deref for TitleViews {
 /// may be stale: an entry counts only while `of` still names the texture).
 pub struct Shown {
     of: Entries<usize>,
-    entries: std::collections::HashMap<usize, Vec<usize>>,
+    entries: super::IdMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
-    gone: std::collections::HashMap<usize, Vec<usize>>,
+    gone: super::IdMap<usize, Vec<usize>>,
 }
 
 impl Shown {

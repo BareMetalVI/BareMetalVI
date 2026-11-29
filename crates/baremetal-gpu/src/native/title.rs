@@ -280,7 +280,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// GPU-written textures waiting to be copied back into title memory.
     pub(super) back: super::textures::Back<B>,
     /// Keys of textures realized but not yet uploaded once.
-    pub(super) unloaded: std::collections::HashSet<usize>,
+    pub(super) unloaded: super::IdSet<usize>,
     /// Keys of textures marked GPU-owned by an enhanced barrier (`UNDEFINED` or `DISCARD`).
     pub(super) barrier_owned: std::collections::HashSet<usize>,
     /// Barrier-owned textures already cleared on pre-write `Map` that may still be `Unmap`-ped.
@@ -310,9 +310,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) placed_reach: u64,
     /// Title textures whose host texture is another's, laid out identically over the same memory
     /// ([`Self::realize`]): that other key (in `textures`), and their own description.
-    pub(super) copies_of: HashMap<usize, (usize, super::textures::TextureInfo)>,
+    pub(super) copies_of: super::IdMap<usize, (usize, super::textures::TextureInfo)>,
     /// Keys in `textures` by the title memory they start at.
-    pub(super) at_memory: HashMap<usize, Vec<usize>>,
+    pub(super) at_memory: super::IdMap<usize, Vec<usize>>,
     /// Keys whose host texture keeps every level whatever `BAREMETAL_TEXTURE_DROP_TOP_MIP` says: a
     /// GPU copy named a level it would have been made without ([`Self::full_levels`]).
     pub(super) full: std::collections::HashSet<usize>,
@@ -424,7 +424,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             textures: Default::default(),
             budget: Default::default(),
             back,
-            unloaded: std::collections::HashSet::new(),
+            unloaded: super::IdSet::default(),
             barrier_owned: std::collections::HashSet::new(),
             barrier_mapped: std::collections::HashSet::new(),
             sync_serial: 0,
@@ -439,8 +439,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             placed: Default::default(),
             shared: HashMap::new(),
             placed_reach: 0,
-            copies_of: HashMap::new(),
-            at_memory: HashMap::new(),
+            copies_of: super::IdMap::default(),
+            at_memory: super::IdMap::default(),
             full: Default::default(),
             heap_read: HashMap::new(),
             alias_copies: HashMap::new(),
