@@ -235,17 +235,24 @@ fn prune_signature(elements: &mut Vec<SigElement>, keep: &KeptOutputs) {
     });
 }
 
+#[derive(Clone, Copy)]
+enum Flow {
+    Host,
+    Console,
+    SplitLdsRetry,
+}
+
 pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::Options) -> Result<Lowered, ShaderError> {
     // A lockstep retry already rewrote the branches and checked their uniformity.
     if parts.st.lockstep {
-        return lower_program(parts, guessed, false, keep);
+        return lower_program(parts, guessed, Flow::Host, keep);
     }
     // `BAREMETAL_NO_CONSOLE_FLOW=1`: upstream's lowering alone, never our console-flow one (a GPU
     // value test, `a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`, shows it
     // can compute wrong lane values). The switch is part of the translation cache key.
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| std::env::var_os("BAREMETAL_NO_CONSOLE_FLOW").is_some_and(|v| v == "1")) {
-        return lower_program(parts, guessed, false, keep);
+        return lower_program(parts, guessed, Flow::Host, keep);
     }
     let eligible = console::eligible(parts);
     // `BAREMETAL_TRACE_CONSOLE_FLOW=1`: one line on stderr for each program lowered with the
@@ -256,16 +263,17 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     // in the other half. Select console flow before lowering those programs.
     let mut why = "preferred (a named lane access outside whole-wave sections)";
     if !eligible || !console::preferred(parts) {
-        match lower_program(parts, guessed, false, keep) {
+        match lower_program(parts, guessed, Flow::Host, keep) {
             Err(ShaderError::Unsupported { what, .. })
                 if eligible && console::retry_reason(what) => why = what,
-            Err(original @ ShaderError::Unsupported { what: DIVERGENT_EXCHANGE | SPLIT_LDS, .. })
+            Err(original @ ShaderError::Unsupported { what: reason @ (DIVERGENT_EXCHANGE | SPLIT_LDS), .. })
                 if predicate::eligible(parts) && predicate::enabled(parts, options) =>
             {
                 let result = crate::structure::structure_console(parts.p).and_then(|st| {
                     let mut converted = parts.clone();
                     converted.st = &st;
-                    lower_program(&converted, guessed, true, keep)
+                    let flow = if reason == SPLIT_LDS { Flow::SplitLdsRetry } else { Flow::Console };
+                    lower_program(&converted, guessed, flow, keep)
                 });
                 if trace {
                     let kind = if predicate::scheduled(parts.p) { "schedule" } else { "if-conversion" };
@@ -290,7 +298,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     let st = crate::structure::structure_console(parts.p)?;
     let mut parts = parts.clone();
     parts.st = &st;
-    let lowered = lower_program(&parts, guessed, true, keep);
+    let lowered = lower_program(&parts, guessed, Flow::Console, keep);
     if trace {
         eprintln!("console flow: {} bytes of code, {why}: {}", parts.native.code.len(), match &lowered {
             Ok(_) => "translated".to_string(),
@@ -300,7 +308,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     lowered
 }
 
-fn lower_program(parts: &Parts, guessed: bool, console_cf: bool, keep: Option<&KeptOutputs>) -> Result<Lowered, ShaderError> {
+fn lower_program(parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOutputs>) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     #[cfg(test)]
     PASSES.set(0);
@@ -317,7 +325,8 @@ fn lower_program(parts: &Parts, guessed: bool, console_cf: bool, keep: Option<&K
     loop {
         #[cfg(test)]
         PASSES.set(PASSES.get() + 1);
-        let mut lower = Lower::new(parts, &bad, console, guessed, keep, console_cf);
+        let mut lower = Lower::new(parts, &bad, console, guessed, keep, !matches!(flow, Flow::Host));
+        lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barycentrics = barycentrics;
         match lower.run() {
             Ok(l) => return Ok(l),
@@ -631,6 +640,8 @@ struct Lower<'a> {
     /// block's end), for a one-wave group split across host waves
     /// ([`split_wave_barriers`]).
     split_barriers: Set<(usize, usize)>,
+    /// The multi-wave schedule reached by the split-LDS retry uses LDS-only fences.
+    split_lds_schedule: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1538,6 +1549,7 @@ impl<'a> Lower<'a> {
             split_slot: None,
             no_barrier,
             split_barriers,
+            split_lds_schedule: false,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -2735,8 +2747,7 @@ impl<'a> Lower<'a> {
                         .op(at, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
                 }
                 if self.split_barriers.contains(&(b, i)) {
-                    // These barriers order accesses to LDS across host waves.
-                    self.group_barrier(false);
+                    self.group_barrier(self.writes_uavs && !self.split_lds_schedule);
                     if self.order_fences.contains(&(b, i)) {
                         self.s.m.mark_order_fence(self.cur);
                     }
@@ -2764,7 +2775,7 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
-                self.group_barrier(false);
+                self.group_barrier(self.writes_uavs && !self.split_lds_schedule);
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
@@ -22252,7 +22263,7 @@ mod tests {
     }
 
     #[test]
-    fn split_lds_fences_do_not_flush_uav_writes() {
+    fn fast_path_and_title_lds_fences_keep_uav_scope() {
         let mut words = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -22275,10 +22286,33 @@ mod tests {
             user_data: 4,
             slot: 1,
         };
-        let lowered = lower_wave_on_host(&words, vec![root(RootType::Table, 4, 1)], vec![buffer], true, 128, true).unwrap();
-        assert_eq!(lowered.split_barriers, 1);
-        assert_eq!(lowered.barriers, 2);
-        assert_eq!(lowered.uav_fences, 1);
+        for lanes in [64, 128] {
+            let lowered = lower_wave_on_host(
+                &words, vec![root(RootType::Table, 4, 1)], vec![buffer], true, lanes, true,
+            ).unwrap();
+            assert_eq!(lowered.split_barriers, 1);
+            assert_eq!(lowered.barriers, 2);
+            assert_eq!(lowered.uav_fences, 2);
+        }
+    }
+
+    #[test]
+    fn only_the_split_lds_retry_uses_lds_only_schedule_fences() {
+        let mut body = vec![V_LSHLREV_V1_2_V0];
+        body.extend(DS_WRITE_V1_V0);
+        body.extend(DS_READ_V2_V1_4);
+        body.push(0xBF8A_0000); // s_barrier
+        super::super::console_tests::with_body_parts(&body, 128, 512, |parts| {
+            let st = structure::structure_console(parts.p).unwrap();
+            let mut converted = parts.clone();
+            converted.st = &st;
+            let ordinary = super::lower_program(&converted, false, super::Flow::Console, None).unwrap();
+            let retry = super::lower_program(&converted, false, super::Flow::SplitLdsRetry, None).unwrap();
+            assert!(ordinary.synchronized && retry.synchronized);
+            assert_eq!(ordinary.barriers, retry.barriers);
+            assert!(ordinary.uav_fences > 1);
+            assert_eq!(retry.uav_fences, 1, "the explicit title barrier still fences UAVs");
+        }).unwrap();
     }
 
     #[test]

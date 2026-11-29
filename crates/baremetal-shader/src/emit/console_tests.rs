@@ -403,6 +403,24 @@ fn a_paired_append_is_one_atomic_per_console_wave() {
 }
 
 #[test]
+fn single_wave_lockstep_lds_barriers_keep_their_uav_fence() {
+    let body = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xD834_0000, 0x0000_0001, // ds_write_b32 v1, v0
+        0xD8D8_0004, 0x0200_0001, // ds_read_b32 v2, v1 offset:4
+    ];
+    let native = body_native(&body, 64, 512);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let p = super::lockstep::branches(&p);
+    let st = structure::lockstep(&p).unwrap();
+    let lowered = lower_structured(
+        &native, &p, &st, super::Options { wave32_host: true, ..Default::default() },
+    ).unwrap();
+    assert!(lowered.split_barriers > 0);
+    assert!(lowered.uav_fences >= lowered.split_barriers);
+}
+
+#[test]
 fn multi_wave_divergent_lds_is_refused_on_the_fast_path_and_runs_in_paired_lockstep() {
     let body = [
         0x3402_0082, // v_lshlrev_b32 v1, 2, v0
@@ -475,6 +493,8 @@ fn multi_wave_divergent_lds_is_refused_on_the_fast_path_and_runs_in_paired_locks
     )
     .unwrap();
     assert!(scheduled.synchronized);
+    assert!(scheduled.split_barriers > 0);
+    assert_eq!(scheduled.uav_fences, 0, "the split-LDS retry orders only LDS without a title barrier");
     for reverse in [false, true] {
         let got = scheduled.values.as_ref().unwrap().run(128, &[], reverse);
         assert_eq!(got.output, acc, "scheduled reverse={reverse}");

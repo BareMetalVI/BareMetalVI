@@ -2035,9 +2035,11 @@ Swept across all 40,645 kept containers (`BAREMETAL_PAIRED_WAVES=1`, against `de
 
 ### Memory scope of inserted split-wave barriers (#250)
 
-The barriers inserted by the split-wave LDS analysis synchronize the group and fence thread-group shared memory. The lowering also gave them a UAV fence whenever the shader could write UAVs. Jason's House exposed the difference: bisecting with the Metal pipeline archive disabled found the persistent overexposure at #253. The compute shader `92298455bb30ed0e` writes a 5×1 float texture read by the tone-mapping draw. Recompiling just that shader with LDS-only inserted barriers restored the scene on the same save. Explicit `s_barrier` instructions retain the UAV fence for shaders that can write UAVs.
+The multi-wave split analysis added in #253 can reject the fast lowering when an LDS dependency needs a barrier in divergent code. The shader then retries through the synchronized schedule. That retry inserted LDS barriers with a UAV fence whenever the shader could write UAVs. In Jason's House, the affected compute shader (`92298455bb30ed0e`) writes a 5×1 float texture read by tone mapping. An A/B changing only that shader's generated barrier scope restored the scene on the same save.
 
-The synthetic test `split_lds_fences_do_not_flush_uav_writes` lowers a 128-thread compute group with a split-wave LDS dependency, a UAV write and an explicit `s_barrier`. It checks that both barriers are emitted and only the explicit barrier fences UAV memory.
+In the Metal Shader Converter's AIR for that shader, both variants have 130 thread-group barriers. Each barrier block lies on every entry-to-exit path and none lies on a cycle. In 109 sites, the combined DXIL fence becomes an execution-only rendezvous with a separate atomic fence. The LDS-only variant instead emits a thread-group-memory rendezvous at those sites. An independent Metal compiler check with synthetic `threadgroup_barrier` calls confirmed the AIR flag values 0 for execution-only, 2 for thread-group memory and 3 for combined thread-group and device memory. This shows a difference in how the converter lowers the memory fence. The exact visibility behavior of the separate atomic fence on the GPU is still unverified.
+
+Only the synchronized schedule reached through the split-LDS refusal omits the UAV fence from its synthesized LDS barriers. Explicit console barriers, fast-path barriers, lockstep and schedules reached for other reasons retain their original scope. `only_the_split_lds_retry_uses_lds_only_schedule_fences` verifies both schedule modes and the explicit title barrier. The fast-path and lockstep fixtures check that their barriers still fence UAV memory.
 
 ## Split-wave LDS: write after read and write after write (#254)
 
