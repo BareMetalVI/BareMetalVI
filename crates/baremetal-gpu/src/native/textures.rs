@@ -1204,6 +1204,10 @@ pub struct Tracked<B: ResourceBackend> {
     /// consecutive unchanged whole checks), and probes skipped since. Set at each upload
     /// (`sync_apply`), and returned to periodic checks once a follow-up whole read finds no write.
     sampled_sees_writes: bool,
+    /// Uploads after the first whose write the probe's samples missed: a few new texels in place,
+    /// as a glyph cache gets them (#229). From [`GLYPH_CACHE_REWRITES`] on, it never goes cold
+    /// ([`Tracked::stay_hot`]).
+    partial_rewrites: u8,
     unchanged_whole: u8,
     skipped: u32,
     /// Whether its last whole read met an unmapped or protected range (fine mips not mapped yet).
@@ -1227,6 +1231,23 @@ pub struct Tracked<B: ResourceBackend> {
 }
 
 impl<B: ResourceBackend> Tracked<B> {
+    /// At the end of its hot window: whether it stays hot ([`GLYPH_CACHE_REWRITES`]), renewed to
+    /// `serial + HOT`. It is then read whole only now and then (`sampled_sees_writes`, backing
+    /// off to `WHOLE_EVERY << WHOLE_BACKOFF_MAX` probes), not at every probe: a few MiB every few
+    /// hundred probes. A new glyph found that way is uploaded (`sync_apply`), which makes it read
+    /// whole at every probe again for one window.
+    fn stay_hot(&mut self, serial: u64) -> bool {
+        let keep = self.partial_rewrites >= GLYPH_CACHE_REWRITES
+            && self.info.size <= PROBE_WHOLE
+            && !self.info.render_target()
+            && !self.kept_from_memory();
+        if keep {
+            self.hot_until = serial.wrapping_add(u64::from(HOT)).max(1);
+            self.sampled_sees_writes = true;
+        }
+        keep
+    }
+
     /// Whether the host texture is no longer filled from title memory: the GPU wrote it
     /// ([`Title::gpu_written`]) or an enhanced barrier took ownership (`barrier_owned`).
     /// Otherwise one never uploaded and not a render target takes its first upload.
@@ -1249,6 +1270,14 @@ fn srgb_twin(f: Format) -> Option<Format> {
 
 /// Submissions a texture whose memory changed stays hot without a further change.
 pub(super) const HOT: u32 = 600;
+/// Partial rewrites (`Tracked::partial_rewrites`) from which a texture of at most `PROBE_WHOLE`
+/// bytes stays hot for good: a glyph cache. Its next glyphs can come minutes later (a control-hint
+/// box four minutes into the world, #229), after `HOT` had sent it to the scanner, whose round
+/// takes many seconds in the world.
+///
+/// Guess (not yet checked in a run): two partial rewrites tell a glyph cache from a streamed
+/// texture, which is written whole after its blank upload (its samples see that write).
+pub(super) const GLYPH_CACHE_REWRITES: u8 = 2;
 /// Time one submission spends probing hot textures, and again blank ones. Boot movies and UI
 /// glyph caches have a few hot textures and a few hundred blank ones (the movie's planes among
 /// them, blank until the title decodes into them), all of which a submission must reach: a count
@@ -1527,7 +1556,7 @@ fn probe_round<B: ResourceBackend>(
             continue;
         };
         if let Some(sync_serial) = hot_serial {
-            if t.hot_until == 0 || t.hot_until < sync_serial {
+            if t.hot_until == 0 || (t.hot_until < sync_serial && !t.stay_hot(sync_serial)) {
                 t.hot_until = 0;
                 remove(keys, idx, &mut start, wrapped);
                 continue;
@@ -1589,7 +1618,7 @@ fn apply_probe<B: ResourceBackend>(
         if changed {
             t.skipped = 0;
             dirty.insert(key);
-        } else if t.hot_until <= sync_serial {
+        } else if t.hot_until <= sync_serial && !t.stay_hot(sync_serial) {
             t.hot_until = 0;
         }
         t.hot_until == 0
@@ -1846,6 +1875,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 hot_until: 0,
                 probe: None,
                 sampled_sees_writes: false,
+                partial_rewrites: 0,
                 unchanged_whole: 0,
                 skipped: 0,
                 partial: false,
@@ -2960,7 +2990,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let serial = self.sync_serial;
         self.hot_keys.retain(|key| {
             let Some(t) = self.textures.get_mut(key) else { return false };
-            if t.hot_until < serial || t.kept_from_memory() { t.hot_until = 0; }
+            if t.kept_from_memory() || t.hot_until == 0 || (t.hot_until < serial && !t.stay_hot(serial)) { t.hot_until = 0; }
             t.hot_until != 0
         });
         self.blank_keys.retain(|key| self.textures.get(key).is_some_and(|t| t.blank && !t.kept_from_memory()));
@@ -3117,6 +3147,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     blank_keys.push(key);
                 } else if !r.blank && t.uploads > 0 {
                     // Written again after its first upload: hot for the next `HOT` submissions.
+                    if sampled.is_some() && !t.sampled_sees_writes {
+                        t.partial_rewrites = t.partial_rewrites.saturating_add(1);
+                    }
                     if t.hot_until == 0 {
                         hot_keys.push(key);
                     }
@@ -4821,6 +4854,7 @@ mod tests {
             hot_until,
             probe: Some(probe),
             sampled_sees_writes: true,
+            partial_rewrites: 0,
             unchanged_whole: 1,
             skipped: 0,
             partial: false,
@@ -4975,6 +5009,7 @@ mod tests {
                         hot_until: u64::from(HOT),
                         probe: Some(probe),
                         sampled_sees_writes: true,
+                        partial_rewrites: 0,
                         unchanged_whole: 1,
                         skipped: 0,
                         partial: false,
@@ -5091,7 +5126,7 @@ mod offlock_probe_tests {
             },
             serial: key as u64 + 1, last: Some(crate::native::content_hash::hash(memory)), uploads: 2, uploaded_mips: 1,
             hot_until: 100, probe: Some(crate::native::content_hash::hash(memory)), sampled_sees_writes: false,
-            unchanged_whole: 0, skipped: 0, partial: false, blank: false,
+            partial_rewrites: 0, unchanged_whole: 0, skipped: 0, partial: false, blank: false,
             #[cfg(target_os = "macos")]
             target_views: Vec::new(),
             gpu_written: false, barrier_owned: false, used: 0,
@@ -5103,6 +5138,27 @@ mod offlock_probe_tests {
         for key in 0..count { t.textures.insert(key, tracked(memory, key)); }
         t.hot_keys = (0..count).collect();
         t
+    }
+
+    /// #229: at the end of its hot window a glyph cache (partial rewrites) stays hot, to be read
+    /// whole now and then; a texture written whole still cools and is left to the scanner.
+    #[test]
+    fn a_glyph_cache_stays_hot_after_its_window() {
+        let memory = [0x42; 256];
+        let (mut dirty, mut whole, mut spare) = (std::collections::HashSet::new(), 0, 0);
+        let mut glyphs = tracked(&memory, 1);
+        glyphs.partial_rewrites = GLYPH_CACHE_REWRITES;
+        let end = glyphs.hot_until;
+        let unchanged = ProbeSample::Hot(glyphs.probe.unwrap());
+        assert!(!apply_probe(&mut glyphs, 1, Some(end), unchanged, &mut dirty, &mut whole, &mut spare));
+        assert_eq!(glyphs.hot_until, end + u64::from(HOT));
+        assert!(glyphs.sampled_sees_writes, "then read whole only now and then, not at every probe");
+
+        let mut streamed = tracked(&memory, 2);
+        streamed.partial_rewrites = GLYPH_CACHE_REWRITES - 1;
+        let unchanged = ProbeSample::Hot(streamed.probe.unwrap());
+        assert!(apply_probe(&mut streamed, 2, Some(end), unchanged, &mut dirty, &mut whole, &mut spare));
+        assert_eq!(streamed.hot_until, 0);
     }
 
     #[test]
