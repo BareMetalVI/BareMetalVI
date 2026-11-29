@@ -3558,8 +3558,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Pass trace: the textures `root`'s tables name: shader-resource ones, unordered-access ones, and
     /// how many of the entries hold no view at all. `limits`: entries per table slot (else 24).
+    /// `binding`: the shader's, for which entries a submission mirrors ([`Self::table_span`]).
     #[cfg(target_os = "macos")]
-    pub(super) fn pass_views(&self, root: &[Option<Root<B>>], limits: &[(u8, usize)]) -> (Vec<String>, Vec<String>, usize, Vec<usize>) {
+    pub(super) fn pass_views(&self, root: &[Option<Root<B>>], limits: &[(u8, usize)], binding: Option<&Binding>) -> (Vec<String>, Vec<String>, usize, Vec<usize>) {
         use crate::descriptor::View;
         let (mut reads, mut writes, mut none, mut keys) = (Vec::new(), Vec::new(), 0usize, Vec::new());
         let d = |r: usize, i: Option<super::textures::TextureInfo>| match i {
@@ -3640,13 +3641,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 // Whether the host's mirror of the entry (what the GPU reads) was made from the
                 // record title memory holds now (#43: the title copies records with plain stores).
-                // A null view reads zeros whatever the mirror holds, so it gets no note.
+                // A null view reads zeros whatever the mirror holds, so it gets no note; nor does an
+                // entry past those a submission mirrors (the shader does not reach it).
+                if !mirror_noted(k, slot, binding, Self::TABLE_CHECK) {
+                    continue;
+                }
                 let entry = match reads.get_mut(r0..).and_then(|e| e.first_mut()) {
                     Some(e) => Some(e),
                     None => writes.get_mut(w0..).and_then(|e| e.first_mut()),
                 };
                 if let Some(e) = entry.filter(|e| !e.contains("=null"))
-                    && let Some(m) = mirror_note(self.mirrored_record(handle), record_now(handle))
+                    && let Some(m) = mirror_note(self.mirrored_record(handle), Some(record_read(handle)).filter(|r| r.1).map(|r| r.0))
                 {
                     e.push_str(m)
                 }
@@ -3662,7 +3667,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn pass_at_submit(&self, exec: u64, notes: &[(usize, String)], li: usize, ci: usize, c: &Cmd<B>) {
         // Only work that ran: a dropped draw's note reads its tables to other limits.
         let Some((_, note)) = notes.iter().find(|(at, n)| *at == ci && n.contains("out=\"ran")) else { return };
-        let (root, limits): (&[Option<Root<B>>], Vec<(u8, usize)>) = match c {
+        let (root, limits, binding) = match c {
             Cmd::Draw { root, binding, .. } => {
                 let mut limits: Vec<(u8, usize)> = Vec::new();
                 // As the `PASS` note read them (`glue::pass_note`).
@@ -3675,12 +3680,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         limits.push((255, 0));
                     }
                 }
-                (root, limits)
+                (root, limits, binding.as_deref())
             }
-            Cmd::Dispatch { root, .. } => (root, Vec::new()),
+            Cmd::Dispatch { root, pso, .. } => (root, Vec::new(), pso.binding.as_ref()),
             _ => return,
         };
-        let (reads, writes, _, _) = self.pass_views(root, &limits);
+        let (reads, writes, _, _) = self.pass_views(root, &limits, binding);
         let changed = changed_entries(note, reads.iter().chain(&writes));
         if !changed.is_empty() {
             eprintln!("PASSSUB exec={exec} li={li} ci={ci} changed={changed:?}");
@@ -4826,14 +4831,10 @@ fn texture_info_of(_: usize) -> Option<super::textures::TextureInfo> {
     None
 }
 
-/// The pass trace's name for a shader-resource view the host has no texture for: a buffer the host
-/// knows (`<key>:buf`), a null resource with its view description's format and dimension
-/// (`null:f<format>:dim<dimension>`, read as zeros), or anything else (`<key>:untracked`).
-/// The entries (`<slot>.<index>=<view>`) of `now` that a `PASS` note does not hold as they are.
-#[cfg(any(test, target_os = "macos"))]
-/// The entries of `now` (at submission) that read otherwise than in `note` (at recording), and
-/// those whose mirror is still not current (`:mir=`, see [`mirror_note`]). Only the mirror note
+/// The entries (`<slot>.<index>=<view>`) of `now` (at submission) that read otherwise than in
+/// `note` (at recording), and those whose mirror is still not current (`:mir=`, see [`mirror_note`]). Only the mirror note
 /// changing does not count: entries are mirrored when the work is submitted.
+#[cfg(any(test, target_os = "macos"))]
 fn changed_entries<'a>(note: &str, now: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
     now.filter(|e| {
         e.contains(":mir=")
@@ -4898,11 +4899,23 @@ fn mirror_note(mirrored: Option<[u8; 12]>, now: Option<[u8; 12]>) -> Option<&'st
     }
 }
 
-/// The 12-byte view record title memory holds at `handle` now, if it can be read.
-#[cfg(target_os = "macos")]
-fn record_now(handle: u64) -> Option<[u8; 12]> {
-    let mut r = [0u8; 12];
-    super::safe_read(handle as *const u8, &mut r).then_some(r)
+
+/// Whether the pass trace notes the mirror of entry `k` of the table at root `slot`: only entries
+/// a submission mirrors (`NativeHost::table_span`, at least `floor`) are.
+#[cfg(any(test, target_os = "macos"))]
+fn mirror_noted(k: u64, slot: usize, binding: Option<&Binding>, floor: usize) -> bool {
+    k < table_check_count(slot, binding, floor) as u64
+}
+
+#[cfg(test)]
+#[test]
+fn a_mirror_note_covers_only_the_entries_a_submission_mirrors() {
+    assert!(mirror_noted(15, 0, None, 16));
+    assert!(!mirror_noted(16, 0, None, 16), "a dispatch's entries 16..23 are listed but never mirrored");
+    let b = Binding { table_entries: vec![(1, 20)], ..Binding::default() };
+    assert!(mirror_noted(19, 1, Some(&b), 16));
+    assert!(!mirror_noted(20, 1, Some(&b), 16));
+    assert!(!mirror_noted(16, 0, Some(&b), 16), "another slot's range does not widen this one");
 }
 
 #[cfg(test)]
@@ -4915,6 +4928,9 @@ fn a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record() 
     assert_eq!(mirror_note(Some(a), None), None);
 }
 
+/// The pass trace's name for a shader-resource view the host has no texture for: a buffer the host
+/// knows (`<key>:buf`), a null resource with its view description's format and dimension
+/// (`null:f<format>:dim<dimension>`, read as zeros), or anything else (`<key>:untracked`).
 #[cfg(any(test, target_os = "macos"))]
 fn untextured_srv(r: usize, buffer: bool, desc: Option<[u32; 10]>) -> String {
     match (r, desc) {

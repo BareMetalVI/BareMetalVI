@@ -2144,7 +2144,7 @@ fn pass_tex(k: usize) -> String {
 fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compute: bool, n: u32) {
     let sh = stage_hashes(l.pipeline);
     let (reads, writes, none, keys) = if compute {
-        t.host.pass_views(l.list.compute_args(), &[])
+        t.host.pass_views(l.list.compute_args(), &[], l.list.compute_binding())
     } else {
         let (root, binding) = l.list.graphics_args();
         let mut limits: Vec<(u8, usize)> = Vec::new();
@@ -2155,7 +2155,7 @@ fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compu
             }
             if limits.is_empty() { limits.push((255, 0)); }
         }
-        t.host.pass_views(root, &limits)
+        t.host.pass_views(root, &limits, binding)
     };
     let tg: Vec<String> = if compute { Vec::new() } else { l.target_keys.iter().map(|&k| pass_tex(k)).collect() };
     {
@@ -2275,6 +2275,8 @@ fn pass_present(resource: This) {
     let pressed = key_mode && PASS_KEY.swap(false, Ordering::Relaxed);
     if window_opens(key_mode, pressed, WORLD.load(Ordering::Relaxed), skip, left) {
         LEFT.store(presents, Ordering::Relaxed);
+        // Only textures this window's work names are dumped at its end.
+        PASS_KEYS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         super::PASS_ON.store(true, Ordering::Relaxed);
         eprintln!("PASSWINDOW start present={num} t={now}{}", if pressed { " key" } else { "" });
         return;

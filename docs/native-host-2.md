@@ -1656,7 +1656,7 @@ Type 105 is the console's `DISPATCH_L2` (the GDK reference also names it `DISPAT
 `BAREMETAL_TRACE_PASSES_KEY=1` (with `BAREMETAL_TRACE_PASSES=<dir>,<skip>,<presents>`, off unless set)
 opens the pass trace's window when F9 is pressed in the game window, instead of after `<skip>`
 world presents: the next present starts a window of `<presents>` presents (`PASSWINDOW start
-present=<n> t=<s> key`), and each press while no window is open starts another. F9 then does
+present=<n> t=<s> key`), and each press while no window is open starts another (a held key's repeats do not). F9 then does
 not reach the title. It is for frames a script cannot reach: a person plays to the moment (an
 on-screen prompt, say) and presses F9. Keep `<presents>` small (3): the window's last present
 dumps every texture its work named, the interface layer and the textures the interface draws
@@ -1664,14 +1664,17 @@ read included. Test: `glue::a_key_opens_a_pass_window_only_when_none_is_open`.
 
 Each table entry the trace lists that is a view (shader-resource, unordered or placed) now ends
 in `:mir=none` when the host has never mirrored that entry and `:mir=stale` when it mirrored a
-different record from the one title memory holds now, and in nothing when they agree. The
+different record from the one title memory holds now, and in nothing when the records agree. Only
+the 12-byte record is compared: a mirror the host also renews when the view's pool memory moves
+(its stamp, `mirror_current`) is not checked for that, so no note means the record matches, not
+that the mirror is current in every respect. The
 GPU reads the host's mirror, and the title copies descriptor records with plain stores that no
 call reports, so a stale mirror means the GPU draws with a view the title has replaced. On a
 `PASS` line (when the work is recorded) a mismatch is expected: entries are mirrored when the
 work is submitted. A `PASSSUB` line is written after submission mirrors the tables. It lists
 an entry whose view changed since recording, and every entry still marked `:mir=`: a mirror that
 is not current when the GPU runs the work (an entry only mirrored in between is not listed). Test: `host::a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record`.
-Null views get no note: they read zeros whatever the mirror holds (in the first hand-driven run they were three quarters of the notes at submission). Work that fetches views by heap index, not through a table, is not covered.
+Null views get no note: they read zeros whatever the mirror holds (in the first hand-driven run they were three quarters of the notes at submission). Nor do entries past those a submission mirrors (`table_span`: as far as the shader's table ranges reach, at least 16): the shader does not read them, so before this they showed as never mirrored on every `PASSSUB` line. Test: `host::a_mirror_note_covers_only_the_entries_a_submission_mirrors`. Work that fetches views by heap index, not through a table, is not covered.
 
 ## Silent zeros: `BAREMETAL_TRACE_SILENT` (#23, #54)
 

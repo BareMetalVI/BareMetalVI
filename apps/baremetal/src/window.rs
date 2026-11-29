@@ -268,7 +268,9 @@ unsafe fn key_event(event: *mut AnyObject) -> bool {
     // F9 (kVK_F9) opens a pass-trace window instead of reaching the title
     // (`BAREMETAL_TRACE_PASSES_KEY=1`, docs/native-host-2.md).
     if code == 101 && pass_key_on() {
-        if kind == 10 {
+        // A held key repeats its key-down: only the first opens a window.
+        // SAFETY: `isARepeat` is valid on key-down events.
+        if kind == 10 && !unsafe { msg_send![event, isARepeat] } {
             baremetal_gpu::native::pass_key();
         }
         return true;
