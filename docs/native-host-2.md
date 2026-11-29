@@ -1215,6 +1215,90 @@ the steady state half of the dispatches find a huge dword there (a value like a 
 where a count is expected). What gives the console a count there is not known; skipping the program
 (`BAREMETAL_SKIP_PIPELINES`) brings GPU time back to 114 ms a frame.
 
+## A lookup that never ends: a job holds a freed object (#9)
+
+About 2 to 4 minutes into the world, or at world entry when a save loads, a title job thread spins
+for good in the title's object lookup (image+0x50eb80f..0x50eb9d8), the job that empties the table
+waits for it, and the main thread waits behind that job. The lookup probes an open-addressing
+table in groups and has no exit for a handle that is in no group. It rebuilds the handle from the
+object pointer: pool slot, pool id (bits 17 to 21) and the generation the pool's array holds now
+(bits 22 up). The objects the spinners hold are pool-4 objects freed after they went into the table,
+so the rebuilt handle (generation + 1) is never found. Since the hang watchdog is patched off
+(`hang_watchdog`), the run no longer ends with the watchdog's fault: the picture stops.
+
+- **`BAREMETAL_TRACE_SPIN=<ms>`** (off by default; on macOS): samples every title thread's `rip`
+  at that interval (a bad number: 1000). A thread inside a known endless loop on 5 samples in a row
+  is logged once, `spin: thread <id> in <site> (title image+<start>..<end>) for 5 samples of <ms> ms,
+  <s> s into the run (<n> so far): <its dump line>`, and at the first one every thread's line
+  follows as `spin dump: ...` (as `BAREMETAL_DUMP_THREADS` writes them). The sites are per build,
+  `KnownBuild::spin_sites` in `baremetal-game` (only the object lookup so far); for an unknown build
+  the switch logs that it has nothing to watch. Each sample stops each thread only for one
+  `thread_get_state`. `run-summary.sh` names the first spinner under "how it ended", and
+  `--compare` has a "spinning threads" row. Tests: `native::dump::tests::a_spinner_is_reported_once_per_stay_in_its_site`,
+  `a_thread_spinning_in_a_site_is_found_and_a_waiting_one_is_not`.
+- **The pool probe** (with `BAREMETAL_TRACE_SPIN`): for a spinner, its registers and top 256
+  stack words are searched for a handle and a pool descriptor that agree, read from runs (#9) and
+  not documented anywhere: the handle's slot in bits 0 to 16, pool id in 17 to 21, generation from
+  22; the descriptor's slots at +0, slot stride at +8, and a pointer to 32-bit generation words at
+  +0x28, one a slot, whose generation is from bit 17 and whose low 17 bits are all set for a live
+  slot and a free-list link for a freed one. The probe logs `spin: thread <id> pool probe: handle
+  ... the slot's generation word ... descriptor ... object ...`, and the image offsets of qwords that
+  hold the descriptor's address or the generation words' address (what `BAREMETAL_WATCH_POOL`
+  takes). When no register or stack word leads to a descriptor, it logs `rcx` as a handle and the
+  registers, then looks for descriptors in the image or named by an image qword, then in every
+  resident writable region below the end of user space (read-only mappings such as the shared
+  cache are skipped), for one whose slot holds a pointer the spinner has. Numbers and addresses only. Test: `native::dump::tests::the_probe_pairs_a_handle_with_the_descriptor_whose_generation_word_agrees`.
+- **`BAREMETAL_WATCH_POOL=<d|p|g><hex rva>[,<hex bytes>]`** (off by default; on macOS): an exact
+  write watch on a pool's generation words (`native::pool_watch`). `d<rva>`: a descriptor at
+  image+rva; `p<rva>`: an image qword pointing at a descriptor; `g<rva>`: an image qword pointing at
+  the generation words; bytes default 0x20000. Every half second the address is read again and the
+  watch moved if it changed (`BAREMETAL_WATCH_POOL: watching <start>..<end>`). The pages are kept
+  read-only. A write to them faults; the signal handler (`seh::signal::on_signal`, before
+  anything else) records the writer's registers, up to 448 words from its stack pointer (only when
+  the stack pointer is inside the thread's stack, between the TEB's limit and base) and the 32-bit
+  word before the store, opens the page and sets the trap flag; after the store the single-step trap
+  reads the new value, closes the page and puts the trap flag back as it was. So every store into the
+  range is seen, but for those another thread makes in the one instruction the page is open. Rosetta
+  delivers trap-flag traps (checked on an M5 Max, macOS 26.5), but sometimes before the faulting
+  store has run again; such a trap is told by `rip` still being at the store and waited past
+  (counted as early traps). A reader thread unwinds each write over its copied stack and keeps the
+  last six writes of each word. With `BAREMETAL_TRACE_SPIN` on, a spinner's probed generation word
+  gets its history logged: `pool watch:   <s> s before: thread port <port> wrote <old> -> <new>
+  (generation a -> b, live | free, link ...) from image+ [...]`. Cost: a fault and a trap per store
+  to those pages (other data on them too); a masked store into them would hang Rosetta
+  (`docs/macos.md`, EmulateForward), so a new kind of hang in a watched run is the watch's. Tests:
+  `native::pool_watch::tests` (stores from two threads on a page of the test's, before and after
+  values, the page closed after each, the spec's three forms).
+- **`BAREMETAL_LOOKUP_EXIT`** (on by default for the known build; `=0` leaves the title's code as
+  it is): the lookup gets the "not there" exit it lacks. Ported from maaalrey's `VICTORY_LOOKUP_EXIT`
+  (Native-Victory-macOS #565), with the build's three offsets in `KnownBuild::lookup_exit` and the
+  `int3` written through the byte-checked `resolution::write` (only where the miss path is the
+  `inc eax` and the jump back to the loop head). The startup lines say `lookup exit    on at
+  +0x50eb9d1 (#9)` or why not. The handler (`native::lookup_exit`, first in the exception dispatch)
+  does what the miss path did, or, when the group just probed has an empty control byte (0x80),
+  returns through the function's epilogue, as the function does for an object with nothing to
+  draw; exits are logged (`lookup exit: a lookup met an empty entry before its handle; it returns
+  (#9)`, the first eight, then at powers of two, with the handle). **Guesses**: that a group with an
+  empty byte ends a probe (the insert takes the first byte with bit 7 set on the same probe
+  sequence, and the job that empties the table sets every byte to 0x80; nothing was seen removing
+  single entries); the register roles at the miss path (`eax` the group, `rdx` the table, `rcx` the
+  handle) and that the epilogue sets no value the caller reads are #565's reading of the function,
+  not traced here. Not checked: what else the early return leaves out for that object in that
+  frame. This is a host policy, not console behaviour. Tests: `native::lookup_exit::tests`.
+- **Seen on an M5 Max (64 GB, macOS 26.5, Series X, warm cache), 28 November.** Without changes, a
+  new game and two save loads that reached the world ran to their limits (900 and 840 s, 1,000 to
+  2,500 world frames at 0.8 to 3.8 fps) with no spinner. With `BAREMETAL_SKIP_PIPELINES=6a04b371a8e26853,7de0f9db96ddd295`
+  (derz92's lead on #456: two compute programs that run as long chains in the world), 2 of 4 new
+  games froze, at 276 and 300 s, frames ~3,116 and ~4,056, with the chain of #456 (spinner image+
+  [50eb82c, 31962, 317fd, 25d801b, 221c29c, 2215eca]; the job that empties the table at 55bfc39;
+  the main thread at 509898d). One spinner's `rcx` was a pool-4 handle, slot 0x5cf, generation 6;
+  neither its registers and stack nor the image led to the pool descriptor (it is further away; the
+  memory search was added after). So the order of a free and a job is what differs, and dropping
+  GPU work makes it worse here too. **Not known**: which host behaviour lets the free run ahead
+  (suspects in #456: priority and affinity calls the host ignores, the XAsync and thread-pool
+  order, early GPU completion such as `GetFrameStatistics` answering "flipped now"). No import of
+  the title is unimplemented (`--list-imports`: 0 stubbed), so a stub returning 0 is ruled out.
+
 ## A held wait is broken after `BAREMETAL_HOLD_LIMIT`
 
 Issue #10: windowed runs (M1 Max 64 GB and M3 Max 36 GB, Series X) die entering the intro

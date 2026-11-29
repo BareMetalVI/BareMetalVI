@@ -24,6 +24,11 @@ use baremetal_pe::ImportSymbol;
 
 use crate::{Console, Unimplemented};
 
+/// Whether the object lookup's exit (#9) is placed when `BAREMETAL_LOOKUP_EXIT` is unset: on, so
+/// a lookup of an object freed while a job holds it no longer freezes the world. A host policy, not
+/// console behaviour: what orders the free behind the lookups on the console is not known.
+const LOOKUP_EXIT_DEFAULT: bool = true;
+
 /// Remembers who served each import, for the listing.
 struct Recording<'a> {
     inner: &'a dyn ImportResolver,
@@ -272,6 +277,50 @@ pub fn run(
                 }
                 None => println!("hang watchdog  left on: unknown build"),
             }
+        }
+        let exit = known.and_then(|b| b.lookup_exit);
+        let asked = std::env::var("BAREMETAL_LOOKUP_EXIT").ok();
+        match exit.filter(|_| native::lookup_exit::wanted(asked.as_deref(), LOOKUP_EXIT_DEFAULT)) {
+            Some(e) => {
+                let site = Site { at: e.miss.rva as usize, what: "object lookup's miss path", bytes: e.miss.original };
+                // SAFETY: the image is mapped, writable, and not yet executing.
+                let result = unsafe {
+                    baremetal_loader::resolution::write(
+                        image.base(),
+                        image.info().size_of_image as usize,
+                        &site,
+                        e.miss.replacement,
+                    )
+                };
+                match result {
+                    Patched::Done => {
+                        native::lookup_exit::arm(
+                            image.base(),
+                            native::lookup_exit::Sites {
+                                miss: e.miss.rva as usize,
+                                loop_head: e.loop_head as usize,
+                                ret: e.ret as usize,
+                            },
+                        );
+                        println!("lookup exit    on at +{:#x} (#9)", e.miss.rva);
+                    }
+                    other => println!("lookup exit    not placed at +{:#x}: {other:?}", e.miss.rva),
+                }
+            }
+            None if exit.is_some() => println!("lookup exit    off (BAREMETAL_LOOKUP_EXIT)"),
+            None => {}
+        }
+        if let Some(build) = known {
+            let sites: Vec<native::dump::SpinSite> = build
+                .spin_sites
+                .iter()
+                .map(|r| native::dump::SpinSite {
+                    name: r.name,
+                    start: image.base() + r.start as usize,
+                    end: image.base() + r.end as usize,
+                })
+                .collect();
+            native::dump::add_spin_sites((image.base(), image.info().size_of_image as usize), &sites);
         }
         // SAFETY: before bind/finalize, TLS callbacks, DllMain and the title entry point.
         unsafe {
