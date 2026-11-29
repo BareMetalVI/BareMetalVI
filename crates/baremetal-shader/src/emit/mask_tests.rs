@@ -1067,7 +1067,8 @@ fn a_wave32_program_reads_vcc_hi_before_writing_it_as_zero() {
 /// (`s_mov_b32 s11, 0` after a pair is written) is refused wherever it is used. `Atom::Opaque`
 /// stands for the low dword and lowers with that dword's own high dword (`structure::pair_high`),
 /// so console lanes 32-63 took the old high bits where the console takes 0 (#236). Such a pair is
-/// an `Atom::Split`, which lowers as a refusal: in a select, in EXEC, through a 64-bit add pair.
+/// an `Atom::Split`, which lowers as a refusal: in a select, in EXEC, in a mask built from it,
+/// through a 64-bit add pair.
 /// The same programs without the `s_mov_b32` still translate.
 #[test]
 fn an_opaque_mask_with_a_high_dword_written_apart_is_refused() {
@@ -1098,10 +1099,17 @@ fn an_opaque_mask_with_a_high_dword_written_apart_is_refused() {
         0xD501_0001, // v_cndmask_b32_e64 v1, 0, 1, s[10:11]
         0x0029_0280,
     ];
-    let cases: [(&str, &[u32], &[u32]); 4] = [
+    // A mask built from the pair under another low dword (review of #249).
+    const DERIVED: [u32; 3] = [
+        0x878C_0A7E, // s_and_b64 s[12:13], exec, s[10:11]
+        0xD501_0001, // v_cndmask_b32_e64 v1, 0, 1, s[12:13]
+        0x0031_0280,
+    ];
+    let cases: [(&str, &[u32], &[u32]); 5] = [
         ("a select of a loaded pair", &GETPC, &SELECT),
         ("a select of a 64-bit add", &ADD, &SELECT),
         ("EXEC from a loaded pair", &GETPC, &SAVEEXEC),
+        ("a mask built from a loaded pair", &GETPC, &DERIVED),
         ("a low dword written alone, read with two highs", &ALONE, &SELECT),
     ];
     for (what, make, read) in cases {
