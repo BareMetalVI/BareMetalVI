@@ -2264,12 +2264,79 @@ impl<'a> Lanes<'a> {
         false
     }
 
+    /// Whether `inst` reads `EXEC` as a non-zero constant bitmask set directly (not masked with
+    /// entry `EXEC`, which on a partial wave may have that bit off). On the hardware a wave-wide
+    /// `s_cbranch_execz` on such a mask is never taken (`Bool::FALSE`) and `s_cbranch_execnz` is
+    /// always taken (`Bool::TRUE`); treating it as a per-lane branch skips wave-wide scalar writes
+    /// (such as `v_readfirstlane_b32`) on all other lanes.
+    fn nonzero_const_exec(&self, inst: &Inst) -> bool {
+        let Some((lo, hi)) = self.key(|r| inst.read(r), EXEC) else {
+            return false;
+        };
+        let Some(c0) = self.const_exec_half(lo) else {
+            return false;
+        };
+        if !self.p.wave64 {
+            return c0 != 0;
+        }
+        let Some(c1) = self.const_exec_half(hi) else {
+            return false;
+        };
+        (c0 | c1) != 0
+    }
+
+    /// 32-bit constant half of an `EXEC` bitmask, following `s_mov_b64` register copies as well
+    /// as [`Self::const32`] (constants, `s_mov_b32`, `s_movk_i32`, `s_bfm_*`, spills).
+    fn const_exec_half(&self, mut v: Value) -> Option<u32> {
+        for _ in 0..16 {
+            if let Some(c) = self.const32(v) {
+                return Some(c);
+            }
+            if let Some(next) = self.unwrap_half_step(v) {
+                v = next;
+                continue;
+            }
+            let &(b, i) = self.defs.get(&v)?;
+            let inst = &self.p.blocks[b].insts[i];
+            let Fields::Sop { src, .. } = &inst.fields else {
+                return None;
+            };
+            let high = inst.writes.iter().position(|&(_, x)| x == v)? as u8;
+            match (inst.name(), src.as_slice()) {
+                ("s_mov_b64", [Operand::Scalar { code, .. }]) if *code != NULL => {
+                    v = inst.read(Reg::S(code + high))?;
+                }
+                ("s_mov_b32", [Operand::Scalar { code, .. }]) if *code != NULL => {
+                    v = inst.read(Reg::S(*code))?;
+                }
+                ("s_mov_b64", [Operand::Scalar { code: NULL, .. }]) => return Some(0),
+                ("s_mov_b64", [Operand::Literal(x)]) => {
+                    return Some(if high == 0 { *x } else { 0 });
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// The per-lane condition under which a block's closing branch is taken.
     fn branch(&mut self, inst: &Inst) -> Bool {
         let exec = self.exec(inst);
         match inst.name() {
-            "s_cbranch_execz" => self.b.not(exec),
-            "s_cbranch_execnz" => exec,
+            "s_cbranch_execz" => {
+                if self.nonzero_const_exec(inst) {
+                    Bool::FALSE
+                } else {
+                    self.b.not(exec)
+                }
+            }
+            "s_cbranch_execnz" => {
+                if self.nonzero_const_exec(inst) {
+                    Bool::TRUE
+                } else {
+                    exec
+                }
+            }
             n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
                 let vcc = match self.key(|r| inst.read(r), VCC) {
                     Some(k) => self.mask(k).0,
@@ -3477,6 +3544,80 @@ mod tests {
         assert_eq!(b.given(f, Bool::TRUE), f);
         let _ = b.given(f, Bool::FALSE);
         assert_eq!(b.given(Bool::TRUE, known), Bool::TRUE);
+    }
+
+    #[test]
+    fn nonzero_constant_exec_branch_is_not_per_lane() {
+        // Wave64: `s_mov_b64 exec, 1` saved in `s[8:9]` and restored before `s_cbranch_execz`
+        // (the title's NGG/mesh epilogue): EXEC is unconditionally non-zero, so `s_cbranch_execz`
+        // is never taken (`Bool::FALSE`) while the body's vector ops keep their lane-0 guard.
+        let p = build(
+            &[
+                0xBEFE_0481, // s_mov_b64 exec, 1
+                0xBE88_047E, // s_mov_b64 s[8:9], exec
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+                0xBF88_0002, // s_cbranch_execz +2 (skip next 2 dwords)
+                0x7E02_0287, // v_mov_b32 v1, 7
+                0x7E10_0501, // v_readfirstlane_b32 s8, v1
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch { when, not_taken, .. } = s.exits[0] else {
+            panic!("{:?}", s.exits);
+        };
+        assert_eq!(when, Bool::FALSE);
+        // The body's `v_mov_b32 v1, 7` stays guarded to lane 0 (`Atom::Constant(1)`).
+        let g = s.guards[not_taken][0].expect("body vector op stays guarded to lane 0");
+        assert_eq!(s.bools.support(g), vec![Atom::Constant(1)]);
+
+        // `s_cbranch_execnz` on a non-zero constant EXEC is always taken (`Bool::TRUE`).
+        let p_nz = build(
+            &[
+                0xBEFE_0481, // s_mov_b64 exec, 1
+                0xBF89_0001, // s_cbranch_execnz +1
+                0x7E02_0287, // v_mov_b32 v1, 7
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s_nz = structure(&p_nz).unwrap();
+        assert!(matches!(s_nz.exits[0], LaneExit::Branch { when: Bool::TRUE, .. }));
+
+        // Wave32 copy chain: `s_mov_b32 exec_lo, 1` -> `s8` -> `exec_lo` -> `s_cbranch_execz`.
+        let p32 = build(
+            &[
+                0xBEFE_0381, // s_mov_b32 exec_lo, 1
+                0xBE88_037E, // s_mov_b32 s8, exec_lo
+                0xBEFE_0308, // s_mov_b32 exec_lo, s8
+                0xBF88_0001, // s_cbranch_execz +1
+                0x7E02_0287, // v_mov_b32 v1, 7
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let s32 = structure(&p32).unwrap();
+        assert!(matches!(s32.exits[0], LaneExit::Branch { when: Bool::FALSE, .. }));
+
+        // Masking entry EXEC (`s_and_saveexec_b64`) is NOT a direct constant move: a partial wave
+        // may have bit 0 off at entry, so the branch stays per-lane.
+        let p_and = build(
+            &[
+                0xBE88_2481, // s_and_saveexec_b64 s[8:9], 1
+                0xBF88_0001, // s_cbranch_execz +1
+                0x7E02_0287, // v_mov_b32 v1, 7
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s_and = structure(&p_and).unwrap();
+        let LaneExit::Branch { when, .. } = s_and.exits[0] else {
+            panic!("{:?}", s_and.exits);
+        };
+        assert_eq!(s_and.bools.support(when), vec![Atom::Constant(1)]);
     }
 
     #[test]

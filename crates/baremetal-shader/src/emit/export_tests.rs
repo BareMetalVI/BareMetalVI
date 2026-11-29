@@ -369,6 +369,92 @@ fn a_wave64_mesh_programs_first_lane_read_is_its_console_waves() {
     assert!(!narrow.exchanges, "one host wave per console wave reads its own");
 }
 
+#[test]
+fn guarded_post_barrier_lds_first_lane_read_in_wave_divergent_mesh_block_needs_no_wave_op() {
+    // Two-wave wave64 mesh epilogue: wave 0 writes a count to LDS[0] and hits a barrier; wave 1
+    // hits the barrier, sets `exec` from saved `s[8:9]` (= 1), branches on `s_cbranch_execz`,
+    // loads LDS[0] into `v2` under that lane-0 guard, and broadcasts it into `s8` (overwriting
+    // the saved EXEC mask) via `v_readfirstlane_b32`.
+    // - Without `nonzero_const_exec`, `s_cbranch_execz` skips `v_readfirstlane_b32` on lanes 1..63
+    //   and refuses `s8` as "a lane mask read as data".
+    // - Without `guarded_uniform`, `v_readfirstlane_b32` in the non-`once` wave-1 block falls back
+    //   to `waveReadLaneFirst` (`wave_ops = true`), reading unwritten lane 32 on 32-lane hosts.
+    let words = [
+        0xBEFE_0481u32, // s_mov_b64 exec, 1
+        0xBE88_047E,    // s_mov_b64 s[8:9], exec
+        0xBEFE_04C1,    // s_mov_b64 exec, -1
+        0xBF06_8003,    // s_cmp_eq_i32 s3, 0 (wave 0 vs wave 1)
+        0xBF84_000A,    // s_cbranch_scc0 W1 (+10 dwords)
+        0xBEFE_0408,    // W0: s_mov_b64 exec, s[8:9]
+        0xBF88_0004,    // s_cbranch_execz W0X (+4 dwords)
+        0x7E00_0280,    // v_mov_b32 v0, 0
+        0x7E02_0287,    // v_mov_b32 v1, 7
+        0xD834_0000,
+        0x0000_0100,    // ds_write_b32 v0, v1
+        0xBEFE_04C1,    // W0X: s_mov_b64 exec, -1
+        0xBF8A_0000,    // s_barrier
+        0xBE88_0387,    // s_mov_b32 s8, 7
+        0xBF82_0007,    // s_branch JOIN (+7 dwords)
+        0xBF8A_0000,    // W1: s_barrier
+        0xBEFE_0408,    // s_mov_b64 exec, s[8:9]
+        0xBF88_0004,    // s_cbranch_execz W1X (+4 dwords)
+        0x7E00_0280,    // v_mov_b32 v0, 0
+        0xD8D8_0000,
+        0x0200_0000,    // ds_read_b32 v2, v0
+        0x7E10_0502,    // v_readfirstlane_b32 s8, v2
+        0xBEFE_04C1,    // W1X: s_mov_b64 exec, -1
+        0x7E0C_0208,    // JOIN: v_mov_b32 v6, s8
+        0x7E0E_02F2,    // v_mov_b32 v7, 1.0
+        0xF800_020F,
+        0x0707_0706,    // exp param0 v6, v7, v7, v7
+        0x7E12_02FF,
+        0x0020_0400,    // v_mov_b32 v9, 0x200400
+        0xF800_0941,
+        0x0000_0009,    // exp prim v9, off, off, off done
+        0xF800_08CF,
+        0x0707_0707,    // exp pos0 v7, v7, v7, v7 done
+        0xBF81_0000,    // s_endpgm
+    ];
+    let io = StageIo::Ms(MeshIo {
+        outputs: vec![VsOutput {
+            usage: Usage::Generic,
+            row: 1,
+            param: 0,
+            fp16: false,
+            pack2: false,
+        }],
+        clip_cntl: 0,
+        threads: 128,
+        max_vertices: 128,
+        max_primitives: 128,
+        topology: 2,
+        lds_bytes: 16,
+    });
+    let outputs = vec![
+        element("SV_Position", 0, 3, 0, 4, false),
+        element("TEXCOORD", 0, 0, 1, 4, false),
+    ];
+    let lowered = lowered_waves(HwStage::Ms, io.clone(), &words, outputs.clone(), vec![], true).unwrap();
+    assert!(
+        !lowered.wave_ops,
+        "post-barrier guarded LDS v_readfirstlane_b32 must lower directly without host waveReadLaneFirst"
+    );
+
+    // Without the separating barrier, LDS[0] is written in the same barrier phase as the read,
+    // so `lds_read_phase_clean` stays false and `v_readfirstlane_b32` does not assume uniformity.
+    let mut no_barrier_words = words;
+    for w in &mut no_barrier_words {
+        if *w == 0xBF8A_0000 {
+            *w = 0xBF80_0000; // s_nop 0
+        }
+    }
+    let unsync = lowered_waves(HwStage::Ms, io, &no_barrier_words, outputs, vec![], true).unwrap();
+    assert!(
+        unsync.wave_ops,
+        "same-phase LDS read must not bypass waveReadLaneFirst"
+    );
+}
+
 fn lowered_ps(
     words: &[u32],
     inputs: Vec<SigElement>,
