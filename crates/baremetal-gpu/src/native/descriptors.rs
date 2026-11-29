@@ -112,8 +112,19 @@ fn buffer_dword3(raw: bool) -> u32 {
     DST_SEL | FORMAT_32_FLOAT | RESOURCE_LEVEL | if raw { 3 << 28 } else { 0 }
 }
 
+/// The words of a constant buffer view of `size` bytes at `addr`, as the GDK reference's inline
+/// `CreateConstantBufferView` writes them: a stride of 16 (dword 1 bits 16-29), `NUM_RECORDS` in
+/// 16-byte units, rounded up (dword 2), and a fixed dword 3 ([`CONSTANT_DWORD3`]).
+fn constant_words(addr: u64, size: u32) -> [u32; 4] {
+    [addr as u32, (addr >> 32) as u32 & 0xFFFF | 16 << 16, size.div_ceil(16), CONSTANT_DWORD3]
+}
+
+/// Dword 3 of a constant buffer view, from the GDK reference.
+const CONSTANT_DWORD3: u32 = 0x0002_403C;
+
 /// [`buffer_view_words`] for `view`, when it is a buffer view (as [`decode`] takes them); a view
-/// of a whole buffer or a constant buffer is raw.
+/// of a whole buffer is raw, and a constant buffer view has the console's own words
+/// ([`constant_words`]).
 #[allow(dead_code)] // shortcut: used by tests only while host.rs keeps 437's address words; use it there once mirror_tests agree.
 pub(super) fn buffer_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Option<[u32; 4]> {
     let raw = |addr: u64, size: u64| {
@@ -125,7 +136,7 @@ pub(super) fn buffer_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -
         Res::Texture(_) => None,
     };
     match view {
-        View::Constant(addr, size) => Some(raw(*addr, u64::from(*size))),
+        View::Constant(addr, size) => Some(constant_words(*addr, *size)),
         View::Shader(r, Some(d)) if d[1] == BUFFER => {
             let first = u64::from(d[4]) | u64::from(d[5]) << 32;
             buffer_view_words(buffer_base(r)?, d[0], d[7], d[8], first, d[6])
@@ -1037,9 +1048,12 @@ mod tests {
             buffer_words(&View::Shader(7, Some(srv)), &base),
             Some([0x3456_7000, 0x12 | 4 << 16, 100, structured])
         );
-        // A view of the whole buffer and a constant buffer are raw; a texture view has none.
+        // A view of the whole buffer is raw; a texture view has none.
         assert_eq!(buffer_words(&View::Shader(7, None), &base), Some([0x3456_7000, 0x12, 0x1_0000, raw]));
-        assert_eq!(buffer_words(&View::Constant(0x2000, 256), &base), Some([0x2000, 0, 256, raw]));
+        // A constant buffer view: stride 16 and its size in 16-byte units, rounded up, as the
+        // console's driver writes them (the GDK reference).
+        assert_eq!(buffer_words(&View::Constant(0x12_0000_2000, 256), &base), Some([0x2000, 0x12 | 16 << 16, 16, 0x0002_403C]));
+        assert_eq!(buffer_words(&View::Constant(0x2000, 260), &base), Some([0x2000, 16 << 16, 17, 0x0002_403C]));
         assert_eq!(buffer_words(&View::Shader(8, None), &base), None);
     }
 
