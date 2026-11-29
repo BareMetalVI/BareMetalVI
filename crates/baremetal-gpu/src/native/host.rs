@@ -226,6 +226,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Their writable twins ([`super::twin`]), each made at the first unordered access view of
     /// its texture; `None` where the host could make none.
     twins: RefCell<HashMap<usize, Option<Rc<Twin<B>>>>>,
+    /// Depth keys whose colour SRVs were mirrored before their writable twin existed and must be
+    /// re-mirrored once the current mirror or clear lookup releases `resources` (#230).
+    twin_remirror: RefCell<Vec<usize>>,
     /// Copies between a depth texture and its twin so far, either way.
     twin_copies: std::cell::Cell<u64>,
     /// The colour textures that can be render pass attachments ([`Self::register_attachable`]):
@@ -608,6 +611,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             unordered: Default::default(),
             depths: RefCell::default(),
             twins: RefCell::default(),
+            twin_remirror: RefCell::default(),
             twin_copies: std::cell::Cell::new(0),
             clearable: RefCell::default(),
         }
@@ -790,10 +794,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             };
             // Colour reads mirrored before the first UAV must now follow the twin too,
-            // including resource aliases that share this host texture.
+            // including resource aliases that share this host texture and bindless SRVs
+            // outside any bound table (#230).
             for (&key, res) in self.resources.borrow().iter() {
                 if matches!(res, Res::Texture(t) if Rc::ptr_eq(t, depth)) {
                     self.resources_changed(key);
+                    self.twin_remirror.borrow_mut().push(key);
                 }
             }
             made
@@ -801,6 +807,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let texture = twin.planes.get(plane as usize)?.texture.clone();
         self.twins.borrow_mut().insert(resource, Some(twin));
         Some((texture, format))
+    }
+
+    fn flush_twin_remirror(&self) {
+        if self.twin_remirror.borrow().is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut *self.twin_remirror.borrow_mut());
+        for key in keys {
+            if matches!(self.resources.borrow().get(&key), Some(Res::Texture(_))) {
+                self.remirror_shown(key);
+            }
+        }
     }
 
     /// Draws and clears dropped so far because none of their targets has a host texture.
@@ -1688,6 +1706,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             record_at(handle)
         };
+        if &record[..4] != b"vVIE" {
+            return None;
+        }
         match crate::descriptor::view_record(record)? {
             View::Shader(r, _) => texture_info_of(r).map(|_| (r, None)),
             View::Placed(false, res, d) if res[0] > 1 => {
@@ -1707,6 +1728,55 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.mirror(heap.start + index as u64 * Self::step(heap.kind)).is_ok_and(|done| done)
     }
 
+    /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or Past
+    /// the heap), and for `BAREMETAL_TRACE_HEAP_DRAWS` how its mirror stands against `key`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn entry_mirror_status(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        key: Option<usize>,
+    ) -> ([u8; 12], &'static str) {
+        if index >= heap.count {
+            return ([0; 12], "out");
+        }
+        let handle = heap.start + index as u64 * Self::step(heap.kind);
+        let rec = if self.records_readable(heap) {
+            // SAFETY: the heap's whole range is readable, and `index` is inside it.
+            unsafe { record_loaded(handle) }
+        } else {
+            record_at(handle)
+        };
+        let status = match heap.mirrored.borrow().get(&index) {
+            None if heap.pending_mirror.borrow().contains_key(&index) => "mir=pending",
+            None => "mir=none",
+            Some(st) if st.record != rec => "mir=rec_stale",
+            Some(st)
+                if key.is_some_and(|k| {
+                    st.resources.is_some_and(|(rk, rv)| rk != k || rv != self.resource_version(k))
+                }) =>
+            {
+                "mir=ver_stale"
+            }
+            Some(_) => "mir=ok",
+        };
+        (rec, status)
+    }
+
+    /// Title address and byte length of a buffer view in entry `index` of `heap`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn entry_buffer(&self, heap: &NativeHeap<B>, index: usize) -> Option<(u64, u32)> {
+        let (rec, _) = self.entry_mirror_status(heap, index, None);
+        if &rec[..4] != b"vVIE" {
+            return None;
+        }
+        let view = crate::descriptor::view_record(rec)?;
+        match decode(&view, &self.resources.borrow())? {
+            Decoded::Buffer { addr, size } if addr != 0 && size != 0 => Some((addr, size)),
+            _ => None,
+        }
+    }
+
     pub fn register_texture(&self, key: usize, texture: &Rc<B::Texture>) {
         self.evicted.borrow_mut().remove(&key);
         self.resources
@@ -1717,11 +1787,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // for a depth texture).
         self.depths.borrow_mut().remove(&key);
         self.twins.borrow_mut().remove(&key);
+        self.twin_remirror.borrow_mut().retain(|&k| k != key);
         self.clearable.borrow_mut().remove(&key);
         // The entries cleared when the texture last at this address was released are checked
-        // again: the record the title writes for the new one may equal the old one's.
+        // again: the record the title writes for the new one may equal the old one's. Leave
+        // `gone` intact until `remirror_shown` runs after depth/mip metadata are set (#230).
         for heap in self.heaps.borrow().iter() {
-            for index in heap.take_gone(key) {
+            for index in heap.gone_of(key) {
                 heap.mirrored.borrow_mut().remove(&index);
                 heap.pending_mirror.borrow_mut().remove(&index);
             }
@@ -1960,6 +2032,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let texture = matches!(removed, Some(Res::Texture(_)));
         self.depths.borrow_mut().remove(&key);
         self.twins.borrow_mut().remove(&key);
+        self.twin_remirror.borrow_mut().retain(|&k| k != key);
         self.clearable.borrow_mut().remove(&key);
         if !texture {
             return;
@@ -2185,7 +2258,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn begin_mirror_scope(&self) {
+    pub(crate) fn begin_mirror_scope(&self) {
         self.prep_scope.set(self.prep_scope.get() + 1);
     }
 
@@ -4342,6 +4415,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _counted = super::descriptor_trace::Submission;
         self.submissions.set(self.submissions.get() + 1);
         self.refresh_spans();
+        self.flush_twin_remirror();
         #[cfg(target_os = "macos")]
         let released = Timer::new(Metric::Released);
         // Pools released since the last look are held from here (`forget_released`).
