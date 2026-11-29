@@ -815,7 +815,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let keys = std::mem::take(&mut *self.twin_remirror.borrow_mut());
         for key in keys {
-            self.remirror_shown(key);
+            if matches!(self.resources.borrow().get(&key), Some(Res::Texture(_))) {
+                self.remirror_shown(key);
+            }
         }
     }
 
@@ -1785,6 +1787,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // for a depth texture).
         self.depths.borrow_mut().remove(&key);
         self.twins.borrow_mut().remove(&key);
+        self.twin_remirror.borrow_mut().retain(|&k| k != key);
         self.clearable.borrow_mut().remove(&key);
         // The entries cleared when the texture last at this address was released are checked
         // again: the record the title writes for the new one may equal the old one's. Leave
@@ -2029,6 +2032,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let texture = matches!(removed, Some(Res::Texture(_)));
         self.depths.borrow_mut().remove(&key);
         self.twins.borrow_mut().remove(&key);
+        self.twin_remirror.borrow_mut().retain(|&k| k != key);
         self.clearable.borrow_mut().remove(&key);
         if !texture {
             return;

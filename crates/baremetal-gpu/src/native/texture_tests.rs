@@ -3882,6 +3882,8 @@ fn submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbu
     })));
     list.draw_instanced(3, 1, 0, 0).unwrap();
 
+    // `pool.va(...)` is an unmapped synthetic title VA backed only by `PoolInfo::base`, so this
+    // also exercises `read_title_bytes`'s plain volatile loads through `with_linear_mapping`.
     t.keep_heap_draw_sources(std::iter::once(&list));
     t.sync_dirty_without_probe_deadline();
 

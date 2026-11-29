@@ -711,16 +711,12 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                     t.gpu_written(key);
                 }
             }
-            let want_names = t.names_wanted();
-            let bake_sources = super::textures::switch::on(super::textures::switch::BAKE_SOURCES);
-            if want_names || bake_sources {
+            if t.names_wanted() {
                 let segs = segments(t);
-                if want_names {
-                    named = t.keep_named(segs.iter().map(|(l, _)| l));
-                }
-                if bake_sources {
-                    t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
-                }
+                named = t.keep_named(segs.iter().map(|(l, _)| l));
+                t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+            } else {
+                super::list_local::keep_heap_draw_sources_for_lists(t, lists);
             }
             if let Some(w) = worker {
                 let mut jobs = Vec::new();

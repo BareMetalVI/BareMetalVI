@@ -624,6 +624,65 @@ pub(super) fn build_segments(
     out
 }
 
+/// Scans `lists` and any held segments for heap-reading draws without materialising or cloning
+/// `NativeList` segments when `names_wanted()` is false (#230, #268).
+pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This]) {
+    if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
+        return;
+    }
+    let mut scan = super::textures::bake::HeapDrawScan::new(t.host.memory());
+    let mut root_scratch: Vec<Root<Metal>> = Vec::new();
+    for &raw in lists.iter().filter(|l| !l.is_null()) {
+        let list = crate::list::native(raw);
+        let l = list.lock().unwrap_or_else(|e| e.into_inner());
+        for (seg_list, _) in &l.done {
+            scan.visit_native_list(t, seg_list);
+        }
+        scan.visit_native_list(t, &l.list);
+        for (_, _, fcmd) in &l.fast.cmds {
+            let FastCmd::Draw {
+                binding: Some(b_arc),
+                scalars,
+                tables,
+                heaps: (Some(h_slot), _),
+                ..
+            } = fcmd
+            else {
+                continue;
+            };
+            let b = b_arc.get(t);
+            if !super::textures::bake::is_heap_draw(b) {
+                continue;
+            }
+            let heap = l.fast.heaps[*h_slot as usize].get(t);
+            root_scratch.clear();
+            let len = scalars.len().max(tables.len());
+            let mut slots = Vec::with_capacity(len);
+            for slot in 0..len {
+                if let Some(Some((th_slot, idx))) = tables.get(slot) {
+                    let th = l.fast.heaps[*th_slot as usize].get(t).clone();
+                    slots.push(slot);
+                    root_scratch.push(Root::Table(th, *idx));
+                } else if let Some(Some(r)) = scalars.get(slot) {
+                    slots.push(slot);
+                    root_scratch.push(r.clone());
+                }
+            }
+            scan.visit_draw(
+                t,
+                b,
+                heap,
+                slots.into_iter().zip(root_scratch.iter()),
+            );
+        }
+    }
+    let held: Vec<Rc<super::list::NativeList<Metal>>> = t.held.segments().cloned().collect();
+    for seg in &held {
+        scan.visit_native_list(t, seg);
+    }
+    t.finish_heap_draw_scan(scan);
+}
+
 /// Records the current render targets into `l.fast` under `TITLE` (`OMSetRenderTargets`).
 pub(super) fn sync_targets(l: &mut MetalList) {
     if !enabled() {
