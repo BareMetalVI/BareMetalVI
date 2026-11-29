@@ -455,6 +455,9 @@ pub struct Binding {
     /// Pixel stage's resource-heap access when the render pipeline has a pixel shader (kept even
     /// when `ps` is `None` because the pixel shader had no user-data or root views of its own).
     pub ps_heap_access: Option<StageHeapAccess>,
+    /// The mesh program runs as more than one pass (`MeshPipelineDesc::more`): this binding
+    /// describes its first pass only.
+    pub split_mesh: bool,
     /// The pipeline's name (its shaders' hashes), for diagnostics.
     pub name: Rc<str>,
     /// A described pipeline's rectangle-list variant whose vertex shader fetches stage-in
@@ -546,6 +549,7 @@ impl Binding {
             heap: shader.heap,
             heap_access: info.heap_access,
             ps_heap_access: None,
+            split_mesh: false,
             name: "".into(),
             rect_strip: false,
         }

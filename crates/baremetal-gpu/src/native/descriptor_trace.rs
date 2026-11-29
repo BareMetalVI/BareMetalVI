@@ -9,8 +9,12 @@
 //! also counted by why ([`Why`]: its bytes, a first mirror, a retry, the mappings, its resource, any
 //! resource for a view that names none, a record that could not be read, or the first check after
 //! one), with how its mirror ended, and tables skipped as clean are counted apart among the
-//! repeats. Off, the cost is one read of the switch per table remirror and per submission.
+//! repeats. It also counts, for the tables whose shaders are all known, the entries checked past
+//! the furthest one those shaders can read, and whether another table or read of the same
+//! submission needs them ([`Past`]). Off, the cost is one read of the switch per table remirror,
+//! per draw or dispatch and per submission.
 
+use super::list::{Binding, StageHeapAccess, StageHeapElem};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
@@ -190,6 +194,143 @@ pub(crate) struct Repeat {
     pub why: Causes,
 }
 
+/// Past the shaders' bound (#15): what a check of each table only as far as its shaders can read
+/// it would leave out. Counted for the resource tables whose shader stages are all known
+/// ([`known_reach`]), after the clean skip, and finished at the end of each submission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Past {
+    /// Such tables checked (not skipped as clean).
+    pub tables: u64,
+    /// Their entries checked past the bound.
+    pub entries: u64,
+    /// Mirror attempts among those entries (made, put off or failed).
+    pub attempts: u64,
+    /// Of those attempts, the ones on an entry that nothing else in the same submission needs:
+    /// no table bound there (up to its bound when its stages are all known, else all it checks),
+    /// and no view the shaders take from the heap at a fixed index. What a narrower check would
+    /// save, rather than move to another draw or dispatch.
+    pub unneeded: u64,
+    /// Attempts on a heap bound in the same submission at a draw or dispatch with a shader stage
+    /// that isn't known ([`heap_reads`]): it may read any entry, so whether they are needed is
+    /// not known.
+    pub undetermined: u64,
+    /// Of those, the ones on a heap whose stages were all bounded but read descriptors as data
+    /// (the view addresses), at entries the shaders' metadata doesn't place.
+    pub as_data: u64,
+}
+
+impl Past {
+    fn merge(&mut self, other: &Past) {
+        self.tables += other.tables;
+        self.entries += other.entries;
+        self.attempts += other.attempts;
+        self.unneeded += other.unneeded;
+        self.undetermined += other.undetermined;
+        self.as_data += other.as_data;
+    }
+}
+
+/// What the submission under way needs, for [`Past`]: made at its first hook with the trace on.
+#[derive(Debug, Default)]
+struct Needs {
+    /// Its tables, entries and attempts past a bound so far.
+    past: Past,
+    /// By heap: the entry ranges `[first, end)` its tables and fixed-index reads need.
+    ranges: HashMap<u64, Vec<(usize, usize)>>,
+    /// The entries attempted past a bound: heap and index.
+    attempted: Vec<(u64, usize)>,
+    /// The heaps bound at a draw or dispatch with a shader stage that isn't known, and whether
+    /// one was for another reason than reading descriptors as data.
+    unknown: HashMap<u64, bool>,
+}
+
+impl Needs {
+    /// The submission's counts: each attempt past a bound, needed by something else or not.
+    fn finish(mut self) -> Past {
+        for ranges in self.ranges.values_mut() {
+            ranges.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+            for &(first, end) in ranges.iter() {
+                match merged.last_mut() {
+                    Some(last) if first <= last.1 => last.1 = last.1.max(end),
+                    _ => merged.push((first, end)),
+                }
+            }
+            *ranges = merged;
+        }
+        for &(heap, index) in &self.attempted {
+            if let Some(&other) = self.unknown.get(&heap) {
+                self.past.undetermined += 1;
+                self.past.as_data += u64::from(!other);
+            } else if !self.ranges.get(&heap).is_some_and(|r| covers(r, index)) {
+                self.past.unneeded += 1;
+            }
+        }
+        self.past
+    }
+}
+
+/// Whether sorted ranges that do not overlap hold `index`.
+fn covers(ranges: &[(usize, usize)], index: usize) -> bool {
+    let i = ranges.partition_point(|&(first, _)| first <= index);
+    i > 0 && index < ranges[i - 1].1
+}
+
+/// The pixel stage's resource-heap reads, when the pipeline has a pixel shader.
+fn pixel_access(b: &Binding) -> Option<&StageHeapAccess> {
+    b.ps_heap_access.as_ref().or(b.ps.as_ref().map(|p| &p.heap_access))
+}
+
+/// Whether the resource-heap reads of every shader stage of `b` are statically bounded (#15): a
+/// table entry or a heap index the stage doesn't compute (`StageHeapAccess::unbounded`, not
+/// `Binding::heap`, which a view taken from the heap at a fixed index sets too), and no mesh
+/// pass the binding doesn't describe.
+fn reads_bounded(b: &Binding) -> bool {
+    !b.split_mesh && !b.heap_access.unbounded && !pixel_access(b).is_some_and(|a| a.unbounded)
+}
+
+/// Whether a shader stage of `b` reads descriptors as data, through the view addresses: at
+/// entries its metadata doesn't place (a fixed table offset only counts in `table_entries`).
+fn reads_data(b: &Binding) -> bool {
+    b.view_addresses || b.ps.as_ref().is_some_and(|p| p.view_addresses)
+}
+
+/// Whether every shader stage of `b` is known (#15): its reads bounded ([`reads_bounded`]), and
+/// none of descriptors as data ([`reads_data`]).
+fn stages_known(b: &Binding) -> bool {
+    reads_bounded(b) && !reads_data(b)
+}
+
+/// How many entries of the table bound at root `slot`, from its first, the shader stages of
+/// `binding` can read (#15, [`Past`]): one past the furthest a stage takes a view from or the
+/// translator counted (`table_entries`), 0 when no stage reads it. `None` unless it is a resource
+/// table and every stage is known ([`stages_known`]).
+pub(crate) fn known_reach(resource: bool, binding: Option<&Binding>, slot: usize) -> Option<usize> {
+    let b = binding?;
+    if !resource || !stages_known(b) {
+        return None;
+    }
+    let pixel = pixel_access(b);
+    let mut reach = 0;
+    for access in [Some(&b.heap_access), pixel].into_iter().flatten() {
+        for e in &access.bounded {
+            if let StageHeapElem::Table { slot: s, offset, .. } = *e
+                && usize::from(s) == slot
+            {
+                reach = reach.max(offset as usize + 1);
+            }
+        }
+    }
+    for stage in [Some(b), b.ps.as_deref()].into_iter().flatten() {
+        for &(s, n) in &stage.table_entries {
+            if usize::from(s) == slot {
+                reach = reach.max(n);
+            }
+        }
+    }
+    Some(reach)
+}
+
 /// Remirror counts since the last summary.
 #[derive(Debug, Default)]
 pub(crate) struct Counts {
@@ -205,6 +346,10 @@ pub(crate) struct Counts {
     pub repeats: [Repeat; 2],
     /// The tables (heap, first, end) checked in the submission under way.
     seen: HashSet<(u64, usize, usize)>,
+    /// Past the shaders' bound, over the submissions ended.
+    pub past: Past,
+    /// What the submission under way needs, once a hook asked.
+    needs: Option<Box<Needs>>,
 }
 
 /// What an entry's next check compares its record with: the attempt put off (its bytes, mappings
@@ -254,6 +399,14 @@ impl Counts {
         self.submissions += 1;
         self.most = self.most.max(self.current);
         self.current = 0;
+        if let Some(needs) = self.needs.take() {
+            self.past.merge(&needs.finish());
+        }
+    }
+
+    /// What the submission under way needs, made at the first hook that asks.
+    fn needs(&mut self) -> &mut Needs {
+        self.needs.get_or_insert_default()
     }
 
     /// One line over `frames` frames: totals, then the heaps by records changed, most first.
@@ -278,10 +431,14 @@ impl Counts {
                 r.why.outcomes()
             )
         };
+        let p = &self.past;
         format!(
             "{changed} records changed of {checked} checked over {frames} frames ({} a frame), \
              {} submissions, most in one {}; why: {}; mirrors: {}; reads failed: {}; checked again \
-             in the same submission: slot 0 {}, other slots {}; by heap (changed of checked): {}",
+             in the same submission: slot 0 {}, other slots {}; past the shaders' bound: {} \
+             tables, {} entries checked, {} mirror attempts, {} needed by nothing else in their \
+             submission, {} undetermined ({} of them only for descriptors read as data); by heap \
+             (changed of checked): {}",
             changed / frames.max(1),
             self.submissions,
             self.most,
@@ -290,6 +447,12 @@ impl Counts {
             self.causes.reads_failed,
             again(&self.repeats[0]),
             again(&self.repeats[1]),
+            p.tables,
+            p.entries,
+            p.attempts,
+            p.unneeded,
+            p.undetermined,
+            p.as_data,
             by_heap.join(", ")
         )
     }
@@ -297,13 +460,13 @@ impl Counts {
 
 impl Counts {
     /// The counts of a summary window, leaving the submission under way as it is: the tables it
-    /// checked so far and its changes, so that a summary taken during a preparation neither turns
-    /// a repeat into a first check nor splits the submission's count.
+    /// checked so far, its changes and what it needs, so that a summary taken during a preparation
+    /// neither turns a repeat into a first check nor splits the submission's counts.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn take_window(&mut self) -> Counts {
-        let (seen, current) = (std::mem::take(&mut self.seen), self.current);
+        let (seen, current, needs) = (std::mem::take(&mut self.seen), self.current, self.needs.take());
         let mut window = std::mem::take(self);
-        (self.seen, self.current) = (seen, current);
+        (self.seen, self.current, self.needs) = (seen, current, needs);
         window.current = 0;
         window
     }
@@ -333,6 +496,59 @@ pub(crate) fn clean(heap: u64, slot: usize, span: (usize, usize)) {
             c.table(heap, slot, span, &Causes::default(), true);
         });
     }
+}
+
+/// Entries `range` of heap `heap` are needed by a table a draw or dispatch binds, checked or
+/// skipped as clean ([`Past`]).
+pub(crate) fn needed(heap: u64, range: (usize, usize)) {
+    if on() {
+        with_counts(|c| c.needs().ranges.entry(heap).or_default().push(range));
+    }
+}
+
+/// A table of heap `heap` whose shader stages are all known ([`known_reach`]) was checked, with
+/// `entries` of its entries past their bound, and `attempted` those among them it mirrored again.
+pub(crate) fn past_bound(heap: u64, entries: u64, attempted: &[usize]) {
+    if on() {
+        with_counts(|c| {
+            let needs = c.needs();
+            needs.past.tables += 1;
+            needs.past.entries += entries;
+            needs.past.attempts += attempted.len() as u64;
+            needs.attempted.extend(attempted.iter().map(|&index| (heap, index)));
+        });
+    }
+}
+
+/// What the shader stages of `binding` read of the resource heap `heap` a draw or dispatch binds
+/// besides its tables' ranges ([`Past`]): a view taken from the heap at a fixed index is needed.
+/// A stage that isn't known ([`stages_known`]: it reads the heap or a table at an index it
+/// computes, or descriptors as data, or it is a mesh pass the binding doesn't describe) or a
+/// shader without metadata may read any entry, even past its own table's checked range: what
+/// the heap needs is then unknown for the submission.
+pub(crate) fn heap_reads(heap: Option<u64>, binding: Option<&Binding>) {
+    if !on() {
+        return;
+    }
+    let Some(heap) = heap else { return };
+    with_counts(|c| {
+        let needs = c.needs();
+        let Some(b) = binding else {
+            needs.unknown.insert(heap, true);
+            return;
+        };
+        if !stages_known(b) {
+            *needs.unknown.entry(heap).or_default() |= !reads_bounded(b);
+        }
+        for access in [Some(&b.heap_access), pixel_access(b)].into_iter().flatten() {
+            for e in &access.bounded {
+                if let StageHeapElem::Fixed { index, .. } = *e {
+                    let index = index as usize;
+                    needs.ranges.entry(heap).or_default().push((index, index + 1));
+                }
+            }
+        }
+    });
 }
 
 /// Entry `index` of the heap that holds `unread` was just attempted from a record that could not
@@ -377,6 +593,12 @@ pub(crate) fn capture(run: impl FnOnce()) -> Counts {
     CAPTURED.with(|c| *c.borrow_mut() = Some(Counts::default()));
     run();
     CAPTURED.with(|c| c.borrow_mut().take()).expect("the counts this thread captured")
+}
+
+/// Whether the process's counts hold a submission's needs ([`Past`]): never with the trace off.
+#[cfg(test)]
+pub(crate) fn needs_held() -> bool {
+    counts().needs.is_some()
 }
 
 /// Held through a submission (`NativeHost::execute`): its end, however it returns, counts it.
@@ -479,8 +701,10 @@ mod tests {
              epoch 0, unreadable 0, after unreadable 0, unknown 0; 0 made, 0 put off, 0 failed), \
              other slots 0 tables (0 skipped as clean), 0 with changes, 0 records (bytes 0, first \
              0, retry 0, mapping 0, resource 0, epoch 0, unreadable 0, after unreadable 0, unknown \
-             0; 0 made, 0 put off, 0 failed); by heap (changed of checked): 0x2000 8 of 24, \
-             0x1000 4 of 32"
+             0; 0 made, 0 put off, 0 failed); past the shaders' bound: 0 tables, 0 entries \
+             checked, 0 mirror attempts, 0 needed by nothing else in their submission, 0 \
+             undetermined (0 of them only for descriptors read as data); by heap (changed of \
+             checked): 0x2000 8 of 24, 0x1000 4 of 32"
         );
         assert!(
             Counts::default()
@@ -626,6 +850,138 @@ mod tests {
         assert_eq!((r.tables, r.clean, r.changed_tables, r.records), (1, 1, 0, 0));
         assert_eq!(c.repeats[1].tables, 0);
         assert!(CAPTURED.with(|c| c.borrow().is_none()));
+    }
+
+    /// A stage that takes views from table `slot` at `offsets` only.
+    fn reads(slot: u8, offsets: &[u32]) -> StageHeapAccess {
+        StageHeapAccess {
+            unbounded: false,
+            unbounded_writes: false,
+            bounded: offsets.iter().map(|&offset| StageHeapElem::Table { slot, offset, writes: false }).collect(),
+        }
+    }
+
+    /// A table's reach is known only when every stage of the pipeline is, and covers the
+    /// furthest entry a stage takes a view from or the translator counted (#15).
+    #[test]
+    fn the_reach_of_a_table_is_known_only_when_every_stage_is() {
+        use std::rc::Rc;
+        let known = Binding { heap_access: reads(0, &[1, 5]), ..Binding::default() };
+        assert_eq!(known_reach(true, Some(&known), 0), Some(6));
+        assert_eq!(known_reach(true, Some(&known), 1), Some(0), "a table no stage reads");
+        assert_eq!(known_reach(false, Some(&known), 0), None, "a sampler table");
+        assert_eq!(known_reach(true, None, 0), None, "a shader without metadata");
+        assert_eq!(known_reach(true, Some(&Binding::default()), 0), None, "an index it computes");
+        // The translator's count and the pixel stage's reads reach further.
+        let counted = Binding { table_entries: vec![(0, 9)], ps_heap_access: Some(reads(0, &[11])), ..known.clone() };
+        assert_eq!(known_reach(true, Some(&counted), 0), Some(12));
+        let pixel = Binding {
+            ps: Some(Rc::new(Binding { table_entries: vec![(1, 4)], heap_access: reads(1, &[]), ..Binding::default() })),
+            ..known.clone()
+        };
+        assert_eq!(known_reach(true, Some(&pixel), 1), Some(4));
+        // Any stage that isn't known leaves every table's reach unknown.
+        // A view taken from the heap itself at a fixed index leaves the stage known.
+        let fixed = Binding { heap: true, ..known.clone() };
+        assert_eq!(known_reach(true, Some(&fixed), 0), Some(6));
+        for unknown in [
+            Binding { ps_heap_access: Some(StageHeapAccess::default()), ..known.clone() },
+            Binding { view_addresses: true, ..known.clone() },
+            Binding {
+                ps: Some(Rc::new(Binding { view_addresses: true, heap_access: reads(0, &[]), ..Binding::default() })),
+                ..known.clone()
+            },
+            Binding { split_mesh: true, ..known.clone() },
+        ] {
+            assert_eq!(known_reach(true, Some(&unknown), 0), None, "{unknown:?}");
+        }
+    }
+
+    /// At the end of a submission, an attempt past a bound is unneeded unless a table or a view at
+    /// a fixed index of that submission needs its entry on the same heap, whatever the order they
+    /// came in, and undetermined on a heap bound at a draw with a stage that isn't known (#15).
+    #[test]
+    fn an_attempt_past_a_bound_is_unneeded_unless_its_submission_needs_it() {
+        // A view taken from the heap itself at index 5: `Binding::heap` says the heap is read,
+        // the bound reads say where.
+        let fixed = Binding {
+            heap: true,
+            heap_access: StageHeapAccess {
+                unbounded: false,
+                unbounded_writes: false,
+                bounded: vec![StageHeapElem::Fixed { index: 5, writes: false }],
+            },
+            ..Binding::default()
+        };
+        let c = capture(|| {
+            // Another table needs entries 12 to 27 and the view entry 5, before and after a table
+            // read up to entry 2 of the 16 checked attempts the other 14; another heap needs all.
+            needed(0x1000, (12, 28));
+            needed(0x9000, (0, 64));
+            needed(0x1000, (0, 2));
+            past_bound(0x1000, 14, &(2..16).collect::<Vec<_>>());
+            heap_reads(Some(0x1000), Some(&fixed));
+            heap_reads(None, None);
+            drop(Submission);
+            // The next submission needs none of that.
+            past_bound(0x1000, 1, &[3]);
+            // Heaps bound at draws with a stage that isn't known: one that takes views at an
+            // index it computes, one without metadata, a pixel stage that does, one that reads
+            // descriptors as data, a split mesh.
+            past_bound(0x2000, 2, &[7, 8]);
+            heap_reads(Some(0x2000), Some(&Binding { heap_access: StageHeapAccess::default(), ..fixed.clone() }));
+            past_bound(0x3000, 1, &[0]);
+            heap_reads(Some(0x3000), None);
+            past_bound(0x4000, 1, &[0]);
+            heap_reads(Some(0x4000), Some(&Binding { ps_heap_access: Some(StageHeapAccess::default()), ..fixed.clone() }));
+            past_bound(0x5000, 1, &[0]);
+            heap_reads(Some(0x5000), Some(&Binding { view_addresses: true, ..fixed.clone() }));
+            past_bound(0x6000, 1, &[0]);
+            heap_reads(Some(0x6000), Some(&Binding { split_mesh: true, ..fixed.clone() }));
+            drop(Submission);
+        });
+        // The first submission: 2 to 11 but 5, then the second: 3.
+        assert_eq!(c.past, Past { tables: 7, entries: 21, attempts: 21, unneeded: 10, undetermined: 6, as_data: 1 });
+        assert!(c.past.unneeded + c.past.undetermined <= c.past.attempts && c.past.attempts <= c.past.entries);
+        assert_eq!(c.submissions, 2);
+        assert!(c.needs.is_none(), "finished with its submission");
+        assert!(c.summary(1).contains(
+            "past the shaders' bound: 7 tables, 21 entries checked, 21 mirror attempts, 10 needed \
+             by nothing else in their submission, 6 undetermined (1 of them only for descriptors \
+             read as data);"
+        ));
+    }
+
+    /// A summary taken during a submission keeps what it needs, so the entries a table needed
+    /// before the summary still count afterwards (#15).
+    #[test]
+    fn a_summary_taken_during_a_submission_keeps_what_it_needs() {
+        let mut c = Counts::default();
+        c.needs().ranges.entry(0x1000).or_default().push((12, 28));
+        let window = c.take_window();
+        assert!(window.needs.is_none());
+        let needs = c.needs();
+        needs.past.tables += 1;
+        needs.past.attempts += 1;
+        needs.attempted.push((0x1000, 13));
+        c.submitted();
+        assert_eq!(c.past, Past { tables: 1, attempts: 1, ..Past::default() });
+    }
+
+    /// Off, the hooks keep nothing (#15).
+    #[test]
+    fn the_hooks_keep_nothing_with_the_trace_off() {
+        if on() {
+            return; // the switch is set for the whole test process
+        }
+        let submission = Submission;
+        needed(0x1000, (0, 16));
+        past_bound(0x1000, 14, &[2]);
+        heap_reads(Some(0x1000), None);
+        // Asked before the submission ends, which would drop what it held.
+        assert!(!needs_held());
+        drop(submission);
+        assert!(!needs_held());
     }
 
     #[test]

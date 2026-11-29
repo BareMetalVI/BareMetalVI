@@ -422,6 +422,42 @@ fn a_compute_shader_loads_a_texture_by_heap_index() {
     assert_eq!(f.get(0x2_0000, 2), [0x3F80_0000, super::addr_tests::CANARY]);
 }
 
+/// The descriptor trace reads that program's own metadata (#15). Its view from the heap at the
+/// fixed index 1 sets `heap` but leaves its reads bounded: `heap` alone doesn't make the heap's
+/// entries undetermined. The program also reads view addresses, at entries its metadata doesn't
+/// place, so they are undetermined for that reason only; without it, entry 1 is needed and the
+/// others are not.
+#[test]
+fn a_view_taken_from_the_heap_at_a_fixed_index_is_needed_and_leaves_its_reads_bounded() {
+    use crate::native::descriptor_trace::{Past, Submission, capture, heap_reads, past_bound};
+    use crate::native::list::{Binding, StageHeapElem};
+    let mut uav = [0u8; 32];
+    uav[0] = 0x41;
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[16] = 1;
+    uav[20..23].copy_from_slice(&[4, 4, 0]);
+    let cs = shaders::translate(&crate::pipeline::test_compute_container(CS_HEAP, &[uav], 7)).unwrap();
+    let binding = Binding::of(&cs);
+    assert!(cs.heap && binding.view_addresses && !binding.heap_access.unbounded, "{:?}", binding.heap_access);
+    assert!(
+        binding.heap_access.bounded.iter().any(|e| matches!(e, StageHeapElem::Fixed { index: 1, .. })),
+        "{:?}",
+        binding.heap_access
+    );
+    // Entries 1 and 2 attempted past another table's bound: 1 is the view's, 2 nothing's.
+    let counted = |binding: &Binding| {
+        capture(|| {
+            past_bound(0x1000, 2, &[1, 2]);
+            heap_reads(Some(0x1000), Some(binding));
+            drop(Submission);
+        })
+        .past
+    };
+    assert_eq!(counted(&binding), Past { tables: 1, entries: 2, attempts: 2, unneeded: 0, undetermined: 2, as_data: 2 });
+    let bounded = Binding { view_addresses: false, ..binding.clone() };
+    assert_eq!(counted(&bounded), Past { tables: 1, entries: 2, attempts: 2, unneeded: 1, undetermined: 0, as_data: 0 });
+}
+
 /// A compute program whose lane 0 subtracts 3 from the first dword of the raw UAV in its table
 /// (`buffer_atomic_sub` with `glc`) and stores the value it returns, the old one, in the second.
 const CS_ATOMIC_SUB: &[u32] = &[

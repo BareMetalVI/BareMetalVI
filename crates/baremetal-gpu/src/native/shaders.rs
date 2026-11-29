@@ -644,6 +644,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 Pipe::Render(Rc::new(p), Some(Rc::new(Binding {
                     ps: ps_binding.map(Rc::new),
                     rect_strip,
+                    split_mesh: !more.is_empty(),
                     ..vs_binding
                 })))
             }

@@ -2448,3 +2448,177 @@ fn the_trace_counts_each_attempt_once_with_its_cause_and_its_outcome() {
     assert_eq!((r.why.why[Why::Mapping as usize], r.why.made), (1, 1));
     assert_eq!(c.repeats[1].tables, 0);
 }
+
+/// A resource heap of 32 entries over `slots`, each a constant buffer view of its own in a mapped
+/// pool (#15).
+fn constant_views(h: &NativeHost<Recording>, slots: &mut [u32; 8 * 32]) -> Rc<NativeHeap<Recording>> {
+    h.memory().mapped(0x7000_0000, 65536, &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None }, 0);
+    views_in(h, slots)
+}
+
+/// [`constant_views`] in a pool already mapped.
+fn views_in(h: &NativeHost<Recording>, slots: &mut [u32; 8 * 32]) -> Rc<NativeHeap<Recording>> {
+    let start = slots.as_mut_ptr() as u64;
+    for i in 0..32u64 {
+        crate::descriptor::record(start + i * 32, crate::descriptor::View::Constant(0x7000_0000 + i * 256, 256));
+    }
+    h.heap(HeapKind::Resource, start, 32).unwrap()
+}
+
+/// A binding whose one stage takes views from table slot 0 at entries `0..reach` only (#15).
+fn reading(reach: u32) -> Binding {
+    Binding {
+        heap_access: StageHeapAccess {
+            unbounded: false,
+            unbounded_writes: false,
+            bounded: (0..reach).map(|offset| StageHeapElem::Table { slot: 0, offset, writes: false }).collect(),
+        },
+        ..Binding::default()
+    }
+}
+
+/// What a draw's preparation asks of the trace (#15): its table checks, then its heap reads.
+fn draw(h: &NativeHost<Recording>, heap: &Rc<NativeHeap<Recording>>, at: usize, binding: &Binding) {
+    h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], Some(binding));
+    super::super::descriptor_trace::heap_reads(Some(heap.start), Some(binding));
+}
+
+/// Fewer attempts than entries past the bound, and fewer of them unneeded or undetermined.
+fn consistent(p: &super::super::descriptor_trace::Past) -> bool {
+    p.unneeded + p.undetermined <= p.attempts && p.attempts <= p.entries
+}
+
+/// The entries a table check reads past the furthest one its shaders can read are counted, with
+/// the attempts among them and those nothing else in the submission needs (#15): a table bound
+/// in the same submission takes over what it needs, in either order; a draw whose shader isn't
+/// known may read any entry, so the attempts on its heap are undetermined.
+#[test]
+fn entries_past_the_shaders_bound_are_counted_with_what_else_needs_them() {
+    use super::super::descriptor_trace::{Past, Submission, capture};
+    // Alone: 14 of the 16 entries checked lie past the 2 the shader reads, each mirrored a first
+    // time, and nothing else needs them.
+    let h = NativeHost::new(Recording::default());
+    let mut slots = [0u32; 8 * 32];
+    let heap = constant_views(&h, &mut slots);
+    let c = capture(|| {
+        let _submission = Submission;
+        draw(&h, &heap, 0, &reading(2));
+    });
+    assert_eq!(c.past, Past { tables: 1, entries: 14, attempts: 14, unneeded: 14, undetermined: 0, as_data: 0 });
+    assert_eq!(c.causes.total(), 16);
+
+    // A table at entry 12 whose shader reads its 16 entries, after A in the same submission,
+    // needs A's last four: their attempts are not saved, only moved. B checks nothing past its
+    // own bound.
+    let h = NativeHost::new(Recording::default());
+    let mut slots = [0u32; 8 * 32];
+    let heap = constant_views(&h, &mut slots);
+    let c = capture(|| {
+        let _submission = Submission;
+        draw(&h, &heap, 0, &reading(2));
+        draw(&h, &heap, 12, &reading(16));
+    });
+    assert_eq!(c.past, Past { tables: 2, entries: 14, attempts: 14, unneeded: 10, undetermined: 0, as_data: 0 });
+    assert_eq!(c.causes.total(), 28, "A's 16 entries, then B's 12 that A did not mirror");
+
+    // B first: it mirrors A's last four itself, A attempts the 10 others, and the same 10 are
+    // unneeded.
+    let h = NativeHost::new(Recording::default());
+    let mut slots = [0u32; 8 * 32];
+    let heap = constant_views(&h, &mut slots);
+    let c = capture(|| {
+        let _submission = Submission;
+        draw(&h, &heap, 12, &reading(16));
+        draw(&h, &heap, 0, &reading(2));
+    });
+    assert_eq!(c.past, Past { tables: 2, entries: 14, attempts: 10, unneeded: 10, undetermined: 0, as_data: 0 });
+
+    // A draw at entry 8 whose shader takes views at an index it computes may read past its own
+    // table's checked range: A's attempts on that heap are undetermined. Its table is checked as
+    // before.
+    let h = NativeHost::new(Recording::default());
+    let mut slots = [0u32; 8 * 32];
+    let heap = constant_views(&h, &mut slots);
+    let c = capture(|| {
+        let _submission = Submission;
+        draw(&h, &heap, 0, &reading(2));
+        draw(&h, &heap, 8, &Binding::default());
+    });
+    assert_eq!(c.past, Past { tables: 1, entries: 14, attempts: 14, unneeded: 0, undetermined: 14, as_data: 0 });
+    assert_eq!(c.causes.total(), 24);
+    assert!(consistent(&c.past));
+
+    // A table whose shaders read further than it is checked needs those entries too: B reads
+    // up to entry 20 but its check stops at 16 (its translator count says less), and A's check
+    // from 12 mirrors 16 to 27. Only 21 to 27 are needed by nothing else.
+    let h = NativeHost::new(Recording::default());
+    let mut slots = [0u32; 8 * 32];
+    let heap = constant_views(&h, &mut slots);
+    let c = capture(|| {
+        let _submission = Submission;
+        draw(&h, &heap, 0, &reading(21));
+        draw(&h, &heap, 12, &reading(2));
+    });
+    assert_eq!(c.past, Past { tables: 2, entries: 14, attempts: 12, unneeded: 7, undetermined: 0, as_data: 0 });
+    assert!(consistent(&c.past));
+
+    // Another heap's tables don't cover this one's entries.
+    let h = NativeHost::new(Recording::default());
+    let (mut slots, mut other_slots) = ([0u32; 8 * 32], [0u32; 8 * 32]);
+    let heap = constant_views(&h, &mut slots);
+    let other = views_in(&h, &mut other_slots);
+    let c = capture(|| {
+        let _submission = Submission;
+        draw(&h, &heap, 0, &reading(2));
+        draw(&h, &other, 0, &reading(32));
+    });
+    assert_eq!(c.past, Past { tables: 2, entries: 14, attempts: 14, unneeded: 14, undetermined: 0, as_data: 0 });
+}
+
+/// A table skipped as clean is still needed by its draw (#15): an entry it covers, attempted past
+/// another table's bound in the same submission, is not counted as saved.
+#[test]
+fn a_table_skipped_as_clean_still_needs_its_entries() {
+    use super::super::descriptor_trace::{Past, Submission, capture};
+    let h = NativeHost::new(Recording::default());
+    let mut slots = [0u32; 8 * 32];
+    let heap = constant_views(&h, &mut slots);
+    let start = slots.as_ptr() as u64;
+    let c = capture(|| {
+        let _preparation = h.clean_tables.begin(true);
+        {
+            let _submission = Submission;
+            draw(&h, &heap, 12, &reading(16));
+        }
+        // The title rewrites entry 13 with a plain store, which no device call reports: B's
+        // table stays clean in this preparation.
+        crate::descriptor::record(start + 13 * 32, crate::descriptor::View::Constant(0x7000_0000 + 40 * 256, 256));
+        let _submission = Submission;
+        draw(&h, &heap, 12, &reading(16));
+        draw(&h, &heap, 0, &reading(2));
+    });
+    // B skipped as clean the second time (two tables checked, not three); A's attempts past its
+    // bound are its 10 entries never mirrored and entry 13, which B needs.
+    assert_eq!(c.past, Past { tables: 2, entries: 14, attempts: 11, unneeded: 10, undetermined: 0, as_data: 0 });
+    assert!(consistent(&c.past));
+}
+
+/// Off, the trace keeps no state for what a submission needs, during it or after (#15).
+#[test]
+fn the_trace_off_keeps_nothing_of_what_a_submission_needs() {
+    use super::super::descriptor_trace::{Submission, needs_held, on};
+    if on() {
+        return; // BAREMETAL_TRACE_DESCRIPTORS is set for the whole test process.
+    }
+    let h = NativeHost::new(Recording::default());
+    let mut slots = [0u32; 8 * 32];
+    let heap = constant_views(&h, &mut slots);
+    let submission = Submission;
+    draw(&h, &heap, 0, &reading(2));
+    super::super::descriptor_trace::heap_reads(Some(heap.start), None);
+    // Asked before the submission ends, which would drop what it held.
+    assert!(!needs_held());
+    drop(submission);
+    assert!(!needs_held());
+    assert_eq!(h.backend.writes.get(), 16, "mirrored as usual");
+}
