@@ -125,6 +125,22 @@ Device descriptor writes (`CreatePlacedShaderResourceView` 0x230, `CreateConstan
 
 Measured on `dev` (`d23b1864`, M5 Pro 48 GB, Series S, warm-cache A-B-A 180 s headless runs, settled world frames `draws >= 1500`, `wall < 600 ms`): median `device_mirror` drops from `658.45` to `4.20 ms`/frame (`-99.4%`), `lock_takes` from `18,716` to `361` (`-98.1%`), `hold_mirror` from `31.15` to `0.00 ms`, summed `lock_wait` from `750.20` to `376.15 ms` (`-49.9%`; `712.95` to `323.35 ms` in the last 64 frames), settled `wall` from `215.70 ms` (`4.64 fps`) to `177.60 ms` (`5.63 fps`), last-64 `wall` from `205.30 ms` (`4.87 fps`) to `153.15 ms` (`6.53 fps`), and `run-summary.sh --compare` `fps last` rises from `2.9` to `6.3 fps` (`+194` frames in 180 s), with `0` `Mutex::lock` samples under `descriptor::record`, `copy_simple`, and `start_timer` in a 20 s untraced world `sample`. Tests: `glue::creations_and_copies_while_the_title_is_held_queue_without_waiting_and_survive_staging_reuse`, `glue::overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_drain`, `glue::a_contended_timer_refresh_runs_when_the_current_holder_unlocks`.
 
+## Bindless G-buffer and material textures at submission sync (#230)
+
+In the prison-cell scene, objects drawn by G-buffer and character material passes (`111c1918f26146c4`, `a30d2697f0a0f0b7`, `bdf0551e0727b5fb`, `c724e24cf665192f`) were textured in one run or earlier in a run and `(0, 0, 0)` black in G-buffer albedo in another. Tracing post-`execute` bindless heap indices with `BAREMETAL_TRACE_HEAP_DRAWS` across 555 sampled world frames (521,524 bindless texture references) isolated three causes (`bad = 6,803`):
+
+1. **Covered placed copies cleared outside bound tables (`covered = 4,770`):** world G-buffer materials pass bindless resource-heap indices in bound-table constant buffers (`t1.11`, `t1.5`, `t2.0`) and small fragment parameter SRV buffers (`sbuf1.1` = 68 B, `sbuf1.3` = 288 B, e.g. `sbuf1.3+0x11c -> idx=67270`, a 1024x1024 BC7 sRGB blanket/frame texture), outside any `Root::Table` range. Once streaming placed an overlapping view, default-on `BAREMETAL_COVERED_CLEAR` (`Title::give_up_covered`) cleared `ResourceDescriptorHeap[67270]` to null (`cov=true, sh=false`). `BAREMETAL_BAKE_SOURCES` was off by default, ran at draw-recording time (forcing `list_local` fast recording to miss and missing textures covered between recording and `ExecuteCommandLists`), skipped mesh dispatches and draws where `b.ps` was filtered to `None` (`b.ps_heap_access.unbounded == true`), and only scanned root constants and root views.
+2. **Stale bindless mirrors (`mir_stale = 1,404`):** `BAREMETAL_REMIRROR` was off by default, `NativeHost::register_texture` drained `NativeHeap::take_gone(key)` before `Title::realize` called `remirror_shown(key)` (so cleared bindless entries were never rewritten when a texture was made again), and creating a depth texture's first writable twin (`NativeHost::twin_plane`, e.g. `sbuf1.1+0x14 -> idx=2441`) bumped `resource_version` without re-mirroring bindless colour SRVs outside bound tables.
+3. **Unmirrored CPU-copied heap records (`unmirrored = 310`):** descriptors byte-copied by the title into `ResourceDescriptorHeap` outside bound table spans stayed `mir=none` until visited.
+
+**Fix (`textures/bake.rs`, `textures.rs`, `host.rs`, `glue.rs`, `title.rs`, `list.rs`, `list_local.rs`):**
+- `BAREMETAL_BAKE_SOURCES` and `BAREMETAL_REMIRROR` are now on by default (`=0` disables either).
+- `Title::keep_heap_draw_sources` runs at submission sync (`HoldSync` in `glue::submit` and `Title::submit`, right beside `keep_named` before `probe_jobs` / `sync_dirty`) over incoming and held segments, leaving `list_local` recording lock-free. It checks `b.heap || b.ps.is_some_and(|p| p.heap) || b.ps_heap_access.is_some_and(|a| a.unbounded)` and scans root constants, `View::Cbv` root views (`<= 4096` B), bound-table `View::Constant` CBVs (`<= 4096` B), and read-only `ps_heap_access.bounded` `StageHeapElem::Table` SRV buffers (`<= 512` B), deduplicating table spans and buffer ranges per submission. Missing, unmirrored, or stale (`mir != "mir=ok"`) mapped texture entries are realized, mirrored, stamped in `Title::heap_read` for 64 submissions, and queued in `Title::unloaded` so their texels upload before the draw encodes. Guess (marked): 32-bit words below `heap.count` in those buffers are treated as candidate indices.
+- `NativeHost::register_texture` preserves `gone` via `NativeHeap::gone_of` until `remirror_shown` runs after depth/mip setup, and `NativeHost::execute` flushes `twin_remirror` so bindless depth SRVs follow newly created writable twins.
+- **Diagnostics (off unless set):** `BAREMETAL_TRACE_HEAP_DRAWS=<hash>[,<hash>...][,+all]` logs post-`execute` bindless texture state for matching shader hashes and/or a 15-frame summary (`heap draw scan summary (#230)`).
+- **Measured (420 s headless Series S runs to the prison cell, M5 Pro):** `covered` fell from `4,770` to `0`, `mir_stale` from `1,404` to `4`, and `111c1918f26146c4` / `a30d2697f0a0f0b7` draw traces went from `830 / 3,833` lines with a covered or stale source to `0 / 3,055` (`15.2 s` total scan time across `1,048,779` heap draws, `0` GPU errors).
+- **Tests:** `texture_tests::submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbufs`, `mirror_tests::register_texture_keeps_gone_entries_until_remirror_shown_rewrites_them`, `mirror_tests::execute_remirrors_bindless_depth_srv_after_first_twin`.
+
 ## Ray-tracing structure builder defaults off
 
 The native host suppresses the title's BVH builder unless `BAREMETAL_BVH_BUILDER=1`.
@@ -1796,6 +1812,42 @@ whole readback, including every dumped slice. This separates useful RGB coverage
 values when comparing lighting inputs. The existing `nonzero` ratio counts any nonzero raw byte,
 including alpha, and `notfinite` counts individual RGB channels.
 
+## Movie planes made over old bytes
+
+A write to a sampled texture is seen at the next submission, within the probes' time budget, only
+if its last upload was blank (`blank_keys`) or it is hot (`hot_keys`), which takes a second upload.
+One made over old bytes (memory the title uses again) was neither after its first upload: its first
+write waited for the texture scanner, which reads at most 300 MiB a second
+(`BAREMETAL_TEXTURE_SCAN_MBPS`), and until then the host showed the old bytes. Now such a texture is
+hot until its first write if it has one mip of one or two bytes a texel and no unordered-access flag
+(`textures::awaits_first_write`). Guess: that tells a movie's planes from the textures a world
+streams. The scanner's limit stays. shortcuts: one that is never written is probed for as long as it
+lives; and over 2 KiB a probe reads only samples (whole reads start at the second upload), so a
+small first write that misses them, as a glyph cache's can, still waits for the scanner.
+
+Checked in game (24 GB M5, Series S, 1280x720, windowed, 29 November; one run of each, seen in the
+window). Some of the opening's title cards were coloured noise, in places with the text showing
+through. A pass trace found it in the interface plane, drawn from a 2560x1440 target made from three
+R8 textures (2560x1440 and twice 1280x720).
+
+| `textures.rs` | scan limit | title cards |
+| --- | --- | --- |
+| `dev` 01ac164f | 300 (default) | noise |
+| with this change | 300 (default) | all clean |
+
+Those two builds differ only in `textures.rs`. Before, with another build without this change, the
+cards were all clean with `BAREMETAL_TEXTURE_SCAN_MBPS=0` and noise again with the limit back. Not
+traced: that these planes' first uploads held old bytes, and when their first write was seen.
+
+Cost, with `BAREMETAL_TRACE_TEXTURE_SYNC=1`, over the 64 frames (1216 to 1280) where the opening
+starts: hot textures 280 with the change and 159 without (medians of one line a second; all of them,
+not only these), their off-lock probes 1.5 and 1.0 ms a submission, the 64 frames 16.5 and 15.8 s.
+One run of each, so neither a cost in frame time nor its absence is shown. A lit world was not
+measured.
+
+Tests: `texture_tests::planes_made_over_old_bytes_are_probed_until_each_is_written` and
+`texture_tests::other_textures_made_over_old_bytes_are_left_to_the_scanner`.
+
 ## Opening the pass trace on a key, and whether a table entry's mirror is current
 
 `BAREMETAL_TRACE_PASSES_KEY=1` (with `BAREMETAL_TRACE_PASSES=<dir>,<skip>,<presents>`, off unless set)
@@ -1971,18 +2023,14 @@ What changed:
 
 Swept across all 40,645 kept containers (`BAREMETAL_PAIRED_WAVES=1`, against `dev` `61034a05`): 39,653 translated, 992 refused, **0 regressions**, 0 newly translated, 0 changed refusal reasons, and 97 changed compute outputs (0 graphics, all placement/path changes among already-translated shaders): 14 in `paired.rs`, 14 routed to `synchronized.rs`, and 69 with updated `split_wave_barriers_in` barrier placement (`61` multi-wave groups gaining `once_blocks | barrier_blocks` barriers and `8` one-wave groups eliding redundant barriers between commuting non-returning LDS atomics). Tests: `split_wave_tests::paired_lanes_of_one_thread_read_each_others_lds_after_one_lane_loops` (fails deterministically on Metal without the fix: `got[32..64] == [0; 32]`), `console_tests::multi_wave_divergent_lds_is_refused_on_the_fast_path_and_runs_in_paired_lockstep`, `console_tests::paired_lds_fences_a_join_read_after_an_else_read_and_clears_after_s_barrier`, `console_tests::commutative_non_returning_lds_atomics_between_barriers_keep_the_fast_path`, and `communicating_tests::acyclic_buffer_add_min_max_and_compare_exchange_are_per_lane_with_console_wide_results`.
 
-## Bindless G-buffer and material textures at submission sync (#230)
+## Split-wave LDS: write after read and write after write (#254)
 
-In the prison-cell scene, objects drawn by G-buffer and character material passes (`111c1918f26146c4`, `a30d2697f0a0f0b7`, `bdf0551e0727b5fb`, `c724e24cf665192f`) were textured in one run or earlier in a run and `(0, 0, 0)` black in G-buffer albedo in another. Tracing post-`execute` bindless heap indices with `BAREMETAL_TRACE_HEAP_DRAWS` across 555 sampled world frames (521,524 bindless texture references) isolated three causes (`bad = 6,803`):
+`split_wave_barriers_in` (the fast path's check for a console wave the host runs as two halves) added a group barrier only before a read of LDS that an earlier write had touched. The halves run one after the other between barriers, so a write that follows a read of the other half's address is a hazard too (the other half may read after the write lands), and so is a write after a write. The check now keeps a `Read` state between `Clean` and `Dirty`: a read after reads needs no barrier, any write after a read or a write does. As before, a conflict in group-uniform code gets a barrier, and one in divergent code refuses with `SPLIT_LDS`, which sends the program to a retry form. Test: `console_tests::split_wave_lds_writes_after_reads_and_writes_get_a_barrier` (write after read 1, write after write 1, read after read 0; the write-after-read case gives 0 on `dev`).
 
-1. **Covered placed copies cleared outside bound tables (`covered = 4,770`):** world G-buffer materials pass bindless resource-heap indices in bound-table constant buffers (`t1.11`, `t1.5`, `t2.0`) and small fragment parameter SRV buffers (`sbuf1.1` = 68 B, `sbuf1.3` = 288 B, e.g. `sbuf1.3+0x11c -> idx=67270`, a 1024x1024 BC7 sRGB blanket/frame texture), outside any `Root::Table` range. Once streaming placed an overlapping view, default-on `BAREMETAL_COVERED_CLEAR` (`Title::give_up_covered`) cleared `ResourceDescriptorHeap[67270]` to null (`cov=true, sh=false`). `BAREMETAL_BAKE_SOURCES` was off by default, ran at draw-recording time (forcing `list_local` fast recording to miss and missing textures covered between recording and `ExecuteCommandLists`), skipped mesh dispatches and draws where `b.ps` was filtered to `None` (`b.ps_heap_access.unbounded == true`), and only scanned root constants and root views.
-2. **Stale bindless mirrors (`mir_stale = 1,404`):** `BAREMETAL_REMIRROR` was off by default, `NativeHost::register_texture` drained `NativeHeap::take_gone(key)` before `Title::realize` called `remirror_shown(key)` (so cleared bindless entries were never rewritten when a texture was made again), and creating a depth texture's first writable twin (`NativeHost::twin_plane`, e.g. `sbuf1.1+0x14 -> idx=2441`) bumped `resource_version` without re-mirroring bindless colour SRVs outside bound tables.
-3. **Unmirrored CPU-copied heap records (`unmirrored = 310`):** descriptors byte-copied by the title into `ResourceDescriptorHeap` outside bound table spans stayed `mir=none` until visited.
+Swept on the kept corpus (21,598 containers, against `dev` 84d5eba0): 0 newly translated, 16 regressions and 156 changed outputs.
 
-**Fix (`textures/bake.rs`, `textures.rs`, `host.rs`, `glue.rs`, `title.rs`, `list.rs`, `list_local.rs`):**
-- `BAREMETAL_BAKE_SOURCES` and `BAREMETAL_REMIRROR` are now on by default (`=0` disables either).
-- `Title::keep_heap_draw_sources` runs at submission sync (`HoldSync` in `glue::submit` and `Title::submit`, right beside `keep_named` before `probe_jobs` / `sync_dirty`) over incoming and held segments, leaving `list_local` recording lock-free. It checks `b.heap || b.ps.is_some_and(|p| p.heap) || b.ps_heap_access.is_some_and(|a| a.unbounded)` and scans root constants, `View::Cbv` root views (`<= 4096` B), bound-table `View::Constant` CBVs (`<= 4096` B), and read-only `ps_heap_access.bounded` `StageHeapElem::Table` SRV buffers (`<= 512` B), deduplicating table spans and buffer ranges per submission. Missing, unmirrored, or stale (`mir != "mir=ok"`) mapped texture entries are realized, mirrored, stamped in `Title::heap_read` for 64 submissions, and queued in `Title::unloaded` so their texels upload before the draw encodes. Guess (marked): 32-bit words below `heap.count` in those buffers are treated as candidate indices.
-- `NativeHost::register_texture` preserves `gone` via `NativeHeap::gone_of` until `remirror_shown` runs after depth/mip setup, and `NativeHost::execute` flushes `twin_remirror` so bindless depth SRVs follow newly created writable twins.
-- **Diagnostics (off unless set):** `BAREMETAL_TRACE_HEAP_DRAWS=<hash>[,<hash>...][,+all]` logs post-`execute` bindless texture state for matching shader hashes and/or a 15-frame summary (`heap draw scan summary (#230)`).
-- **Measured (420 s headless Series S runs to the prison cell, M5 Pro):** `covered` fell from `4,770` to `0`, `mir_stale` from `1,404` to `4`, and `111c1918f26146c4` / `a30d2697f0a0f0b7` draw traces went from `830 / 3,833` lines with a covered or stale source to `0 / 3,055` (`15.2 s` total scan time across `1,048,779` heap draws, `0` GPU errors).
-- **Tests:** `texture_tests::submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbufs`, `mirror_tests::register_texture_keeps_gone_entries_until_remirror_shown_rewrites_them`, `mirror_tests::execute_remirrors_bindless_depth_srv_after_first_twin`.
+- **Regressions:** 16 programs translated before without the barrier they need, and their retry form now refuses: 10 with "a join of mismatched values" (#272) and 6 with "an s_barrier the console waves of a lockstep group may reach unevenly" (#273). A refusal was taken over a possibly wrong value (#5).
+- **94 changed outputs keep their form**, and differ only in the number of split-wave barriers (the change in `dx.op.barrier` calls equals the change in split barriers, shader by shader). 39 fast-path programs and 32 console-flow programs gain barriers. 23 console-flow programs lose all their split barriers: their check now meets a conflict in divergent code and returns none, which the console flow allows, since it already places a group barrier before every LDS instruction when it runs as halves (`if self.console_cf && self.halves && !self.synchronized`). The barriers they lose were duplicates.
+- **62 changed outputs take another form:** the fast path now refuses them with `SPLIT_LDS`, and they translate in a retry form that orders their LDS: 34 in the keep-lanes retry (`ir::keep_lanes_to_end`), 18 in the console schedule and 10 in the console flow. 59 have more barriers than before. 3 have fewer (the console schedule replaces scratch release barriers with its existing rendezvous).
+
+The counts come from a local, uncommitted print of `written_calls("dx.op.barrier")` and the split-barrier set in both trees, with `BAREMETAL_TRACE_CONSOLE_FLOW=1` for the form.

@@ -254,6 +254,86 @@ fn a_texture_blank_for_thousands_of_submissions_is_still_probed() {
     });
 }
 
+/// What the submission's probes (not the scanner) find written, over enough rounds to reach every
+/// texture another test left. All that was found is uploaded only at the end, so a mark of the
+/// scanner's cannot hide a probe's.
+fn found_by_probes(t: &mut glue::MetalTitle) -> std::collections::HashSet<usize> {
+    let (mut found, mut jobs) = (std::collections::HashSet::new(), Vec::new());
+    for _ in 0..64 {
+        let (initial, probes) = t.probe_jobs();
+        let written = t.apply_probes(crate::native::textures::read_probes(probes));
+        found.extend(written.iter().map(|j| j.key));
+        jobs.extend(initial);
+        jobs.extend(written);
+    }
+    t.sync(jobs);
+    found
+}
+
+/// A movie's planes made over old bytes (memory the title uses again) are not blank at their first
+/// upload. Each is still probed until it is first written, however long that takes and whenever the
+/// others are: left to the scanner, its old bytes show as noise for as long as a round takes. Once
+/// written it cools as any other.
+#[test]
+fn planes_made_over_old_bytes_are_probed_until_each_is_written() {
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    const STRIDE: usize = 256 << 10;
+    let Some(pool) = pool(9370, 3 * STRIDE / page_size() + 1) else { return };
+    pool.write(0, &vec![0x5Au8; 3 * STRIDE]);
+    let keys: Vec<usize> = [(128, 128), (256, 256), (128, 128)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, size)| crate::resource::test_texture_at(pool.va(i * STRIDE), size, 1, 61, Swizzle::LINEAR.0, 0) as usize)
+        .collect();
+    let sizes: Vec<usize> = keys.iter().map(|&k| crate::resource::texture_info(k as _).unwrap().size).collect();
+    assert!(sizes.iter().all(|&n| n <= STRIDE));
+    with_title(|t| {
+        assert!(keys.iter().all(|&k| t.realize(k)));
+        for _ in 0..2000 {
+            t.sync_dirty();
+        }
+        assert!(keys.iter().all(|&k| t.uploads_of(k) == 1), "the first upload, of the old bytes");
+        for i in 0..3 {
+            pool.write(i * STRIDE, &vec![0x11 * (i as u8 + 1); sizes[i]]);
+            let found = found_by_probes(t);
+            assert!(found.contains(&keys[i]), "plane {i} is found by a probe, not left to the scanner");
+            assert!(keys[i + 1..].iter().all(|k| !found.contains(k)), "the planes not written yet are not");
+            assert_eq!(t.uploads_of(keys[i]), 2, "plane {i} is uploaded again");
+        }
+        for _ in 0..=crate::native::textures::HOT + 1 {
+            t.sync_dirty_without_probe_deadline();
+        }
+        assert!(keys.iter().all(|k| !t.hot_keys.contains(k)), "written once, they cool");
+    });
+}
+
+/// Textures of other kinds made over old bytes are left to the scanner until they are written: the
+/// world streams thousands, and all of them probed would take the time the others' probes need.
+#[test]
+fn other_textures_made_over_old_bytes_are_left_to_the_scanner() {
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    const STRIDE: usize = 256 << 10;
+    // Four bytes a texel, a mip chain, blocks, and one shaders may write (0x4).
+    let kinds = [(1, 28, 0), (3, 61, 0), (1, 80, 0), (1, 61, 0x4)];
+    let Some(pool) = pool(9371, kinds.len() * STRIDE / page_size() + 1) else { return };
+    pool.write(0, &vec![0x5Au8; kinds.len() * STRIDE]);
+    let keys: Vec<usize> = kinds
+        .into_iter()
+        .enumerate()
+        .map(|(i, (mips, format, flags))| {
+            crate::resource::test_texture_at(pool.va(i * STRIDE), (128, 128), mips, format, Swizzle::LINEAR.0, flags) as usize
+        })
+        .collect();
+    with_title(|t| {
+        assert!(keys.iter().all(|&k| t.realize(k)));
+        t.sync_dirty_without_probe_deadline();
+        for (k, kind) in keys.iter().zip(kinds) {
+            assert_eq!(t.uploads_of(*k), 1, "{kind:?}: the first upload");
+            assert!(!t.hot_keys.contains(k) && !t.blank_keys.contains(k), "{kind:?} is probed");
+        }
+    });
+}
+
 /// A blank texture written in the same submission as other blank textures is still probed in it:
 /// one leaving the round after the wrap moved the last key into its place, which was probed a
 /// second time if the round had probed it already, and the key just before the round's start not
