@@ -77,6 +77,29 @@ fn keep_archives(files: &[u64], max_bytes: u64, max_files: usize) -> Vec<Option<
     out
 }
 
+/// The writer's pause after a round that left pipelines queued, instead of [`SAVE_EVERY`]: a cold
+/// run queues pipelines faster than one round a [`SAVE_EVERY`] adds them, and the queue grew
+/// (#217). Long enough for lookups to take the archive between rounds.
+const BACKLOG_PAUSE: Duration = Duration::from_millis(50);
+
+/// Every archive this process opened, for [`save_pipeline_archives`] at exit.
+static OPEN: Mutex<Vec<std::sync::Weak<Archive>>> = Mutex::new(Vec::new());
+
+/// Adds what every open archive still has queued, for at most about `budget` each, and writes
+/// them: for the exit paths, since the title's archive is in a static that is never dropped, so
+/// [`Drop`] never saves it (#217). `apps/baremetal` calls it from an `atexit` hook and, because a
+/// fatal fault ends in `abort()`, from its fault and signal stops too.
+pub fn save_pipeline_archives(budget: Duration) -> usize {
+    let open: Vec<_> = OPEN.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect();
+    open.iter().map(|a| a.save_within(budget)).sum()
+}
+
+/// `BAREMETAL_TRACE_ARCHIVE=1`: one line per writer round, with what was added and what is left.
+fn trace_archive() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_ARCHIVE").is_some_and(|v| v == "1"))
+}
+
 /// A pipeline queued for the archive: adds it, saying whether Metal took it.
 type Add = Box<dyn FnOnce(&ProtocolObject<dyn MTLBinaryArchive>) -> bool + Send>;
 type List = NSArray<ProtocolObject<dyn MTLBinaryArchive>>;
@@ -172,11 +195,19 @@ impl Archive {
         let loaded = NSArray::from_retained_slice(&loaded);
         let archive = Arc::new(Archive { archive, list, loaded, path, pending: Mutex::default(), changing: RwLock::new(()) });
         let weak = Arc::downgrade(&archive);
+        {
+            // Archives dropped since (tests open many) leave dead entries: drop them here.
+            let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+            open.retain(|w| w.strong_count() > 0);
+            open.push(weak.clone());
+        }
         let _ = std::thread::Builder::new().name("pipeline-archive".into()).spawn(move || {
+            let mut left = 0;
             loop {
-                std::thread::sleep(SAVE_EVERY);
+                // A round that left pipelines queued goes again at once, nearly (#217).
+                std::thread::sleep(if left > 0 { BACKLOG_PAUSE } else { SAVE_EVERY });
                 let Some(a) = weak.upgrade() else { return };
-                a.save_within(SAVE_EVERY);
+                left = a.save_within(SAVE_EVERY);
             }
         });
         Some(archive)
@@ -190,6 +221,12 @@ impl Archive {
             Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => None,
         };
+        // No files loaded and the run's own archive being added to: nothing to search, so the miss
+        // is known. Apple doesn't say what `FailOnBinaryArchiveMiss` does with an empty list; if
+        // it compiled, the caller would take the result for a hit and never queue it (#217).
+        if reading.is_none() && self.loaded.count() == 0 {
+            return None;
+        }
         archives(if reading.is_some() { &self.list } else { &self.loaded });
         make()
     }
@@ -303,21 +340,23 @@ impl Archive {
 
     /// Adds the queued pipelines for at most about `budget` (the rest stay queued, so a burst of
     /// new pipelines does not put the write off without bound), then writes the archive back (to a
-    /// temporary name, then renamed) if Metal took any.
-    fn save_within(&self, budget: Duration) {
+    /// temporary name, then renamed) if Metal took any. Returns how many are still queued.
+    fn save_within(&self, budget: Duration) -> usize {
         // One writer at a time: the temporary name is the process's, and only the writer adds.
         static WRITING: Mutex<()> = Mutex::new(());
         let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         let mut queued = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner())).into_iter();
         if queued.len() == 0 {
-            return;
+            return 0;
         }
         let adding = Instant::now();
         let mut added = false;
+        let mut took = 0usize;
         let changing = self.changing.write().unwrap_or_else(|e| e.into_inner());
         for (what, add) in queued.by_ref() {
             let started = Instant::now();
             added |= add(&self.archive);
+            took += 1;
             note(started, what);
             if adding.elapsed() >= budget {
                 break;
@@ -328,9 +367,13 @@ impl Archive {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let later = std::mem::take(&mut *pending);
         pending.extend(queued.chain(later));
+        let left = pending.len();
         drop(pending);
+        if trace_archive() {
+            eprintln!("metal: pipeline archive round: added {took} in {} ms, {left} still queued", adding.elapsed().as_millis());
+        }
         if !added {
-            return;
+            return left;
         }
         let started = Instant::now();
         let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
@@ -340,6 +383,7 @@ impl Archive {
         }
         drop(scratch);
         note(started, "pipeline archive written");
+        left
     }
 
 }
@@ -1147,13 +1191,38 @@ mod tests {
             )
         };
         a.pending.lock().unwrap().extend([slow(1), slow(2), slow(3)]);
-        a.save_within(Duration::from_millis(50));
+        assert_eq!(a.save_within(Duration::from_millis(50)), 1, "one left: the writer goes again at once (#217)");
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 2]);
         a.pending.lock().unwrap().push(slow(4));
-        a.save();
+        assert_eq!(a.save_within(Duration::MAX), 0);
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [3, 4]);
         // Nothing Metal took, nothing written.
         assert!(!a.path.exists());
+        // At exit, what an open archive still has queued is added (#217).
+        a.pending.lock().unwrap().push(slow(5));
+        assert_eq!(save_pipeline_archives(Duration::MAX), 0);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [5]);
+    }
+
+    /// With no files loaded (a first run, a wiped cache) and the writer adding to the run's own
+    /// archive, a lookup has nothing to search: it is a miss without asking Metal, which Apple
+    /// doesn't say how it treats an empty list under `FailOnBinaryArchiveMiss` (#217).
+    #[test]
+    fn a_lookup_with_nothing_to_search_is_a_miss_without_metal() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        assert_eq!(a.loaded.count(), 0);
+        let asked = std::cell::Cell::new(false);
+        // Held on this thread while `lookup` runs on it too: that works only because `lookup`
+        // takes `changing` with `try_read`; with `read` this test would deadlock.
+        let adding = a.changing.write().unwrap();
+        let got = a.lookup(|_| asked.set(true), || Some(()));
+        drop(adding);
+        assert!(got.is_none() && !asked.get(), "a miss, and Metal not asked");
+        // Not being added to: the run's own archive is searched as before.
+        assert_eq!(a.lookup(|l| asked.set(l.count() == 1), || Some(())), Some(()));
+        assert!(asked.get());
     }
 
     #[test]
