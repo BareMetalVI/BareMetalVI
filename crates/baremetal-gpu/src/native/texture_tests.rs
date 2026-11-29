@@ -667,6 +667,9 @@ fn a_page_that_becomes_readable_after_the_upload_is_uploaded() {
     let key = res as usize;
     with_title(|_| pool.write(0, &vec![0xABu8; info.size])).unwrap();
     let hole = pool.va(page) as *mut u8;
+    // Not mapped yet: out of the pool table too, or reads copy it from the pool's own mapping.
+    let pool_info = PoolInfo { id: 9131, base: pool.mem.primary as usize, len: pool.mem.len, memory_entry: None };
+    glue::pool_observer().unmapped(hole as usize, page);
     // SAFETY: a page of this test's pool; protected and opened again only here.
     unsafe { protect(hole, page, Protect::NO_ACCESS).unwrap() };
     let texel = || read_mip(key, 0, 128, 128)[page + 4];
@@ -678,6 +681,7 @@ fn a_page_that_becomes_readable_after_the_upload_is_uploaded() {
     assert_eq!(texel(), 0, "the unreadable page reads zeros");
     // SAFETY: as above.
     unsafe { protect(hole, page, Protect::READ_WRITE).unwrap() };
+    glue::pool_observer().mapped(hole as usize, page, &pool_info, page);
     let filled = (0..200).any(|_| {
         with_title(|t| t.sync_dirty_without_probe_deadline());
         std::thread::sleep(std::time::Duration::from_millis(5));

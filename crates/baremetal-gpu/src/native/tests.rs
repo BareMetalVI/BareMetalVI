@@ -206,6 +206,15 @@ impl Pool {
     }
 }
 
+impl Drop for Pool {
+    // The memory goes with the pool: a mapping left in the shared table would let `safe_read`
+    // copy from freed pages (`PoolTable::copy_mapped`) in a later test.
+    fn drop(&mut self) {
+        use crate::native::memory::PoolObserver as _;
+        crate::native::glue::pools().unmapped(self.mem.alias as usize, self.mem.len);
+    }
+}
+
 unsafe extern "C" {
     fn mach_task_self() -> u32;
     fn mach_vm_allocate(task: u32, addr: *mut u64, size: u64, flags: i32) -> i32;
