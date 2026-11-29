@@ -2020,6 +2020,16 @@ impl<'a> Lanes<'a> {
                     if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
                         self.scc_lane.insert(scc, m);
                     }
+                } else if let Some(&Operand::Scalar { code, .. }) = dst.as_ref()
+                    && let Some(k) = self.key(|r| inst.write(r), code)
+                    && let Some(src) = self.swap_copy(k)
+                    && let (m, true) = self.mask(src)
+                {
+                    // In lockstep, the last XOR of a swap whose operands are data is still a copy
+                    // of the mask it gives back (`mask` takes it as that), within EXEC as it is.
+                    if exec.is_some_and(|e| self.b.implies(m, e)) {
+                        self.active.insert(k.0);
+                    }
                 }
                 // Wave64: `s_or_b32 tmp, lo, hi` sets SCC iff `(lo | hi) != 0`
                 // ("some lane of the 64-bit mask is set").
@@ -2455,6 +2465,42 @@ mod tests {
         for s in [structure(&p).unwrap(), lockstep(&p).unwrap()] {
             assert!(s.masks.contains_key(&copy), "lockstep {}", s.lockstep);
         }
+    }
+
+    /// A compare swapped as a pair (`s_xor_b64`, which `sop` does not follow in a 32-lane
+    /// program) and then by three `s_xor_b32` with data: no operand of the last XOR is a mask the
+    /// pass recorded, yet it is a copy of the compare, so lockstep takes it for that mask and,
+    /// within EXEC as the compare is, marks it active (its number a ballot, not worked out through
+    /// XORs with the data, a descriptor dword with no host value in `c2d8053b05ea9ff9`).
+    #[test]
+    fn a_swap_copy_of_a_mask_through_data_is_that_mask_in_lockstep() {
+        let p = build(
+            &[
+                0xBE94_0381, // s_mov_b32 s20, 1
+                0xBE95_0382, // s_mov_b32 s21, 2
+                0xBE9E_0383, // s_mov_b32 s30, 3
+                0xD4C4_000C,
+                0x0002_0090, // v_cmp_gt_u32 s12, 16, v0
+                0x8994_0C14, // s_xor_b64 s[20:21], s[20:21], s[12:13]
+                0x898C_0C14, // s_xor_b64 s[12:13], s[20:21], s[12:13]
+                0x8994_0C14, // s_xor_b64 s[20:21], s[20:21], s[12:13] (s20: the compare)
+                0x891E_141E, // s_xor_b32 s30, s30, s20
+                0x8914_141E, // s_xor_b32 s20, s30, s20
+                0x891E_141E, // s_xor_b32 s30, s30, s20 (s30: the compare)
+                0xBE90_3C1E, // s_and_saveexec_b32 s16, s30
+                0x7E02_0281, // v_mov_b32 v1, 1
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let at = |offset: usize, r: Reg| {
+            let mut insts = p.blocks.iter().flat_map(|b| &b.insts);
+            insts.find(|i| i.machine.offset == offset).and_then(|i| i.write(r)).unwrap()
+        };
+        let (cmp, copy) = (at(12, Reg::S(12)), at(40, Reg::S(30)));
+        let s = lockstep(&p).unwrap();
+        assert_eq!(s.masks.get(&copy), s.masks.get(&cmp));
+        assert!(s.active.contains(&copy));
     }
 
     #[test]
