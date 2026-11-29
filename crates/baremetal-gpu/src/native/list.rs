@@ -177,6 +177,9 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// Whether the title's records of this heap can be read with plain loads
     /// (`NativeHost::records_readable`).
     pub records: std::cell::Cell<Records>,
+    /// `BAREMETAL_TRACE_DESCRIPTORS` (#15): the entries last attempted from a record that could
+    /// not be read, with what that attempt left them compared with. Here, they go with the heap.
+    pub(crate) unread: super::descriptor_trace::Unread,
 }
 
 /// How the host may read a heap's descriptor records (the title's memory at `NativeHeap::start`).
@@ -474,40 +477,12 @@ struct DxilInfo {
 ///
 /// Defaults conservatively on unrecognized or abbreviated bitcode.
 fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData]) -> DxilInfo {
-    dxil_bitcode(dxil)
+    baremetal_backend::dxil::dxil_bitcode(dxil)
         .and_then(|bc| scan_dxil_info(bc, user_data))
         .unwrap_or(DxilInfo {
             typed_buffers: true,
             heap_access: StageHeapAccess::default(),
         })
-}
-
-fn dxil_bitcode(dxil: &[u8]) -> Option<&[u8]> {
-    if dxil.len() < 32 || &dxil[..4] != b"DXBC" {
-        return None;
-    }
-    let parts = u32::from_le_bytes(dxil[28..32].try_into().ok()?) as usize;
-    if 32usize.checked_add(parts.checked_mul(4)?)? > dxil.len() {
-        return None;
-    }
-    for i in 0..parts {
-        let off = u32::from_le_bytes(dxil[32 + i * 4..36 + i * 4].try_into().ok()?) as usize;
-        let hdr = dxil.get(off..off.checked_add(8)?)?;
-        if &hdr[..4] != b"DXIL" {
-            continue;
-        }
-        let part_len = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
-        let part = dxil.get(off + 8..(off + 8).checked_add(part_len)?)?;
-        if part.len() < 24 || &part[8..12] != b"DXIL" {
-            return None;
-        }
-        let bc_off = 8usize.checked_add(u32::from_le_bytes(part[16..20].try_into().ok()?) as usize)?;
-        let bc_len = u32::from_le_bytes(part[20..24].try_into().ok()?) as usize;
-        let bc = part.get(bc_off..bc_off.checked_add(bc_len)?)?;
-        return (bc.len() >= 4 && &bc[..4] == b"BC\xC0\xDE" && bc.len().is_multiple_of(4))
-            .then(|| &bc[4..]);
-    }
-    None
 }
 
 fn decode_signed(raw: u64) -> i64 {
@@ -565,51 +540,7 @@ fn scan_dxil_info(
         Phi(u32, u16),
     }
 
-    struct BitReader<'a> {
-        words: &'a [u8],
-        bit: usize,
-    }
-    impl BitReader<'_> {
-        fn bits(&mut self, width: u32, end: usize) -> Option<u64> {
-            let mut left = width as usize;
-            if self.bit.checked_add(left)? > end {
-                return None;
-            }
-            let (mut out, mut shift) = (0u64, 0usize);
-            while left > 0 {
-                let word_idx = self.bit >> 5;
-                let bit_in_word = self.bit & 31;
-                let bytes: [u8; 4] = self.words.get(word_idx * 4..word_idx * 4 + 4)?.try_into().ok()?;
-                let word = u32::from_le_bytes(bytes);
-                let take = left.min(32 - bit_in_word);
-                let mask = if take == 32 { u64::from(u32::MAX) } else { (1u64 << take) - 1 };
-                out |= ((u64::from(word) >> bit_in_word) & mask) << shift;
-                self.bit += take;
-                shift += take;
-                left -= take;
-            }
-            Some(out)
-        }
-        fn vbr(&mut self, width: u32, end: usize) -> Option<u64> {
-            let step = width - 1;
-            let hi = 1u64 << step;
-            let (mut out, mut shift) = (0u64, 0u32);
-            loop {
-                let chunk = self.bits(width, end)?;
-                if shift >= 64 {
-                    return None;
-                }
-                out |= (chunk & (hi - 1)) << shift;
-                if chunk & hi == 0 {
-                    return Some(out);
-                }
-                shift += step;
-            }
-        }
-        fn align32(&mut self) {
-            self.bit = (self.bit + 31) & !31;
-        }
-    }
+    use baremetal_backend::dxil::BitReader;
 
     let total_bits = bc.len().checked_mul(8)?;
     let mut r = BitReader { words: bc, bit: 0 };
@@ -1330,6 +1261,14 @@ impl<B: GraphicsBackend> Targets<B> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(super) type DrawStateSnap<B> = (
+    Vec<Option<Root<B>>>,
+    Vec<(usize, u64, u32)>,
+    Option<(u64, u32, bool)>,
+    DrawState,
+);
+
 /// Target and independent depth/stencil clear values (`None` preserves a plane).
 type DepthClear<T> = (Rc<T>, Option<f32>, Option<u8>);
 
@@ -1417,6 +1356,8 @@ pub enum Cmd<B: GraphicsBackend> {
         /// As [`Cmd::Dispatch`]'s: the records of one `ExecuteIndirect`, each its own draw.
         records: (u32, u32),
     },
+    /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title.
+    Barrier,
 }
 
 impl<B: GraphicsBackend> Clone for Cmd<B> {
@@ -1548,6 +1489,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 count: *count,
                 records: *records,
             },
+            Cmd::Barrier => Cmd::Barrier,
         }
     }
 }
@@ -1564,6 +1506,68 @@ struct State<B: GraphicsBackend> {
     vertex: BTreeMap<usize, (u64, u32)>,
     index: Option<(u64, u32, bool)>,
     draw: DrawState,
+}
+
+/// The most groups one direct dispatch or mesh dispatch may ask for in all, and the most
+/// instances and vertices (or indices) in all one direct draw may: the GPU gate's limits on an
+/// indirect record (baremetal-metal `GATE`), kept on direct calls too (#20). A count past them is
+/// what a title left unfinished or misread; Metal would run it, and the queue (and on a 16 GB Mac
+/// the WindowServer, then the kernel) waits for ever. A guard of ours, not a console rule. Guess:
+/// none of the title's direct calls comes near (9,192 groups at most in its indirect records here).
+pub(crate) const MAX_GROUPS: u64 = 1 << 22;
+pub(crate) const MAX_INSTANCES: u64 = 1 << 20;
+pub(crate) const MAX_VERTICES: u64 = 1 << 26;
+
+/// The kinds of direct work the caps drop (`capped`): dispatch, draw, mesh dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Capped {
+    Dispatch,
+    Draw,
+    Mesh,
+}
+
+static CAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether direct `groups` ask for more than [`MAX_GROUPS`] in all.
+pub(crate) fn groups_over_cap(groups: [u64; 3]) -> bool {
+    groups.iter().map(|&g| u128::from(g)).product::<u128>() > u128::from(MAX_GROUPS)
+}
+
+/// The kind of a direct draw call over the caps, if it is.
+pub(crate) fn draw_over_cap(call: &DrawCall) -> Option<Capped> {
+    let many = |vertices: u32, instances: u32| {
+        u64::from(instances) > MAX_INSTANCES || u64::from(vertices) * u64::from(instances) > MAX_VERTICES
+    };
+    match *call {
+        DrawCall::Arrays { vertex_count, instance_count, .. } => many(vertex_count, instance_count).then_some(Capped::Draw),
+        DrawCall::Indexed { index_count, instance_count, .. } => many(index_count, instance_count).then_some(Capped::Draw),
+        DrawCall::Mesh { groups } => groups_over_cap(groups.map(u64::from)).then_some(Capped::Mesh),
+        // An indirect record's draw (#13): its counts are only known on the GPU, past the caps.
+        DrawCall::Rects | DrawCall::InstancedRect => None,
+    }
+}
+
+/// Counts one call of `kind` dropped by the caps; the first of each kind is logged with what it
+/// asked for. Returns whether this one was logged.
+pub(crate) fn note_capped(kind: Capped, asked: &dyn std::fmt::Debug) -> bool {
+    let first = CAPPED[kind as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+    if first {
+        tracing::warn!(
+            ?kind,
+            ?asked,
+            max_groups = MAX_GROUPS,
+            max_instances = MAX_INSTANCES,
+            max_vertices = MAX_VERTICES,
+            "a direct call asks for more work than any of the title's should: it runs nothing (logged once per kind; the count is `capped_*` in the stats line)"
+        );
+    }
+    first
+}
+
+/// Direct dispatches, draws and mesh dispatches the caps dropped so far.
+#[cfg(target_os = "macos")]
+pub(crate) fn capped() -> [u64; 3] {
+    CAPPED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 pub struct NativeList<B: GraphicsBackend> {
@@ -1633,13 +1637,123 @@ impl<B: GraphicsBackend> NativeList<B> {
         !matches!(roots.get(slot), Some(Some(Root::Table(..))))
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_root_table(&mut self, compute: bool, slot: usize) -> Option<Root<B>> {
+        let roots = if compute { &mut self.state.compute_root } else { &mut self.state.graphics_root };
+        let entry = roots.get_mut(slot)?;
+        if matches!(entry, Some(Root::Table(..))) { entry.take() } else { None }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_all_root_tables(&mut self, compute: bool) -> Vec<(usize, Rc<NativeHeap<B>>, usize)> {
+        let roots = if compute { &mut self.state.compute_root } else { &mut self.state.graphics_root };
+        let mut out = Vec::new();
+        for (slot, entry) in roots.iter_mut().enumerate() {
+            if matches!(entry, Some(Root::Table(..)))
+                && let Some(Root::Table(h, idx)) = entry.take()
+            {
+                out.push((slot, h, idx));
+            }
+        }
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_heaps(&mut self) -> Heaps<B> {
+        std::mem::take(&mut self.state.heaps)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn current_targets(&self) -> &Targets<B> {
+        &self.state.targets
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn clone_targets(&self) -> Targets<B> {
+        self.state.targets.clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clone_scalar_roots(roots: &[Option<Root<B>>]) -> Vec<Option<Root<B>>> {
+        roots
+            .iter()
+            .map(|r| match r {
+                None => None,
+                Some(Root::Constants(w)) => Some(Root::Constants(w.clone())),
+                Some(Root::View(a)) => Some(Root::View(*a)),
+                Some(Root::Table(..)) => {
+                    unreachable!("Root::Table must be dematerialized before off-lock snapshot")
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn snapshot_compute_roots(&self) -> Vec<Option<Root<B>>> {
+        Self::clone_scalar_roots(&self.state.compute_root)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn snapshot_draw_state(&self, mesh: bool) -> DrawStateSnap<B> {
+        let vertex = if mesh {
+            Vec::new()
+        } else {
+            self.state.vertex.iter().map(|(&slot, &(addr, size))| (slot, addr, size)).collect()
+        };
+        let index = if mesh { None } else { self.state.index };
+        (Self::clone_scalar_roots(&self.state.graphics_root), vertex, index, self.state.draw)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn cmds_len(&self) -> usize {
+        self.cmds.len()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn merge_cmds(&mut self, mut insertions: Vec<(usize, Cmd<B>)>) {
+        if insertions.is_empty() {
+            return;
+        }
+        if self.cmds.is_empty() {
+            self.cmds = insertions.into_iter().map(|(_, cmd)| cmd).collect();
+            return;
+        }
+        let existing = std::mem::take(&mut self.cmds);
+        let mut merged = Vec::with_capacity(existing.len() + insertions.len());
+        let mut ins = insertions.drain(..).peekable();
+        for (idx, cmd) in existing.into_iter().enumerate() {
+            while ins.peek().is_some_and(|(pos, _)| *pos <= idx) {
+                merged.push(ins.next().expect("peeked").1);
+            }
+            merged.push(cmd);
+        }
+        for (_, cmd) in ins {
+            merged.push(cmd);
+        }
+        self.cmds = merged;
+    }
+
     /// `Reset`: forget everything recorded and set.
     pub fn reset(&mut self) {
         *self = NativeList::default();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.cmds.is_empty()
+        !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier))
+    }
+
+    pub fn barrier(&mut self) {
+        self.cmds.push(Cmd::Barrier);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn ends_with_barrier(&self) -> bool {
+        matches!(self.cmds.last(), Some(Cmd::Barrier))
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn cmd_count(&self) -> usize {
+        self.cmds.len()
     }
 
     /// What was recorded so far as a list of its own, leaving this one empty with its state kept
@@ -1808,6 +1922,11 @@ impl<B: GraphicsBackend> NativeList<B> {
             .clone()
             .ok_or("dispatch without a compute pipeline")?;
         if indirect.is_none() && groups.contains(&0) {
+            return Ok(());
+        }
+        // An indirect record is capped on the GPU, by the gate.
+        if indirect.is_none() && groups_over_cap(groups.map(|g| g as u64)) {
+            note_capped(Capped::Dispatch, &groups);
             return Ok(());
         }
         self.cmds.push(Cmd::Dispatch {
@@ -2055,11 +2174,15 @@ impl<B: GraphicsBackend> NativeList<B> {
             DrawCall::Mesh { groups } => groups.contains(&0),
             DrawCall::Rects | DrawCall::InstancedRect => false,
         };
-        if empty {
+        let capped = draw_over_cap(&call);
+        if empty || capped.is_some() {
             self.state
                 .graphics
                 .as_ref()
                 .ok_or("draw without a graphics pipeline")?;
+            if let (false, Some(kind)) = (empty, capped) {
+                note_capped(kind, &call);
+            }
             return Ok(());
         }
         self.draw_from(call, None, None)
@@ -2232,5 +2355,79 @@ impl<B: GraphicsBackend> NativeList<B> {
             first_instance,
             wide,
         })
+    }
+}
+
+/// The caps on direct work (#20), on a list of the CPU-only `Recording` backend: no GPU runs.
+#[cfg(all(test, target_os = "macos"))]
+mod cap_tests {
+    use super::*;
+    use crate::native::host::mirror_tests::Recording;
+
+    fn list() -> NativeList<Recording> {
+        let mut l = NativeList::<Recording>::default();
+        l.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [64, 1, 1], binding: None }));
+        l.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        l.set_index_buffer(0x1000, true);
+        l
+    }
+
+    #[test]
+    fn work_up_to_the_caps_is_recorded() {
+        let mut l = list();
+        l.dispatch(1 << 11, 1 << 11, 1).unwrap();
+        l.dispatch(9192, 1, 1).unwrap();
+        l.draw_instanced(1 << 6, 1 << 20, 0, 0).unwrap();
+        l.draw_indexed_instanced(1 << 26, 1, 0, 0, 0).unwrap();
+        l.dispatch_mesh(1 << 22, 1, 1).unwrap();
+        assert_eq!(l.cmds.len(), 5);
+    }
+
+    #[test]
+    fn a_direct_call_past_a_cap_records_nothing_and_is_counted() {
+        let before = capped();
+        let mut l = list();
+        // The garbage of #20's record, as direct counts.
+        l.dispatch(3_190_467_240, 1_051_372_204, 2_139_095_039).unwrap();
+        l.dispatch(1 << 11, 1 << 11, 2).unwrap();
+        l.dispatch_threads([u32::MAX, u32::MAX, 1]).unwrap();
+        l.draw_instanced(3, 864_026_624, 0, 0).unwrap();
+        l.draw_instanced((1 << 26) + 1, 1, 0, 0).unwrap();
+        l.draw_indexed_instanced(1 << 14, 1 << 13, 0, 0, 0).unwrap();
+        l.dispatch_mesh(1 << 11, 1 << 11, 2).unwrap();
+        assert!(l.cmds.is_empty());
+        let after = capped();
+        assert!(after[Capped::Dispatch as usize] >= before[Capped::Dispatch as usize] + 3);
+        assert!(after[Capped::Draw as usize] >= before[Capped::Draw as usize] + 3);
+        assert!(after[Capped::Mesh as usize] >= before[Capped::Mesh as usize] + 1);
+    }
+
+    #[test]
+    fn a_capped_draw_still_needs_its_pipeline() {
+        let mut l = NativeList::<Recording>::default();
+        assert!(l.draw_instanced(3, u32::MAX, 0, 0).is_err());
+        assert!(l.dispatch(u32::MAX, u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn the_caps_are_on_the_product_and_do_not_overflow() {
+        assert!(!groups_over_cap([MAX_GROUPS, 1, 1]));
+        assert!(groups_over_cap([MAX_GROUPS + 1, 1, 1]));
+        assert!(groups_over_cap([u64::from(u32::MAX); 3]));
+        assert!(!groups_over_cap([0, u64::from(u32::MAX), u64::from(u32::MAX)]));
+        let arrays = |v, i| DrawCall::Arrays { vertex_count: v, instance_count: i, first_vertex: 0, first_instance: 0 };
+        assert_eq!(draw_over_cap(&arrays(u32::MAX, u32::MAX)), Some(Capped::Draw));
+        assert_eq!(draw_over_cap(&arrays(1, (1 << 20) + 1)), Some(Capped::Draw));
+        assert_eq!(draw_over_cap(&arrays(1 << 6, 1 << 20)), None);
+        assert_eq!(draw_over_cap(&DrawCall::Rects), None);
+    }
+
+    /// One log line per kind: only the first call of a kind is logged.
+    #[test]
+    fn only_the_first_capped_call_of_a_kind_is_logged() {
+        // Whichever test caps a mesh dispatch first logs it; after that none is.
+        note_capped(Capped::Mesh, &"first");
+        assert!(!note_capped(Capped::Mesh, &"second"));
+        assert!(!note_capped(Capped::Mesh, &"third"));
     }
 }

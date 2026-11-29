@@ -687,3 +687,33 @@ fn compressed_export_of_a_half_left_from_a_first_interpolation_half() {
     ];
     lowered_ps(&words, vec![attr0], vec![element("SV_Target", 0, 16, 0, 4, false)], false).unwrap();
 }
+
+/// A join of a first interpolation half (no DXIL form) and 0, which a guarded write keeps in the
+/// lanes outside it, exported after EXEC is restored: those lanes read 0 for the half (a guess,
+/// docs/native-host-2.md "A guarded write that keeps a value with no DXIL form"). Only the kept
+/// value reads the join; #5 refused the program as "the first half of an interpolation" (the
+/// title's; here a second pass gives up on the join and reads it through the guess for kept values).
+#[test]
+fn a_join_read_only_through_a_kept_value_brings_0_for_an_interpolation_half() {
+    let mut attr0 = element("TEXCOORD", 0, 0, 0, 4, false);
+    attr0.interp = 2;
+    let ops = [
+        0x7E04_0280u32, // v_mov_b32 v2, 0
+        0x7C02_00F0, // v_cmp_lt_f32 vcc_lo, 0.5, v0
+        0xBE84_3C6A, // s_and_saveexec_b32 s4, vcc_lo
+        0xBF88_0001, // s_cbranch_execz: the lanes past 0.5 take the half
+        0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+        0x887E_047E, // s_or_b32 exec_lo, exec_lo, s4
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0x7E04_0282, // v_mov_b32 v2, 2 (the other lanes keep the join)
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0xF800_180F,
+        0x0202_0202, // exp mrt0 v2, v2, v2, v2 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let l = lowered_ps(&ops, vec![attr0], vec![element("SV_Target", 0, 16, 0, 4, false)], false);
+    assert!(l.is_ok(), "{:?}", l.err());
+    // Two passes, the second for the barycentrics the half reads directly: the join is not
+    // given up on and lowered a third time.
+    assert_eq!(lower::PASSES.get(), 2);
+}

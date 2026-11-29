@@ -144,9 +144,14 @@ impl Samples {
     }
 
     /// A compute pass descriptor that samples the next pass.
-    pub(crate) fn compute(&mut self, key: String) -> Option<Retained<MTLComputePassDescriptor>> {
+    pub(crate) fn compute(
+        &mut self,
+        key: String,
+        dispatch_type: MTLDispatchType,
+    ) -> Option<Retained<MTLComputePassDescriptor>> {
         let (a, b) = self.next(key)?;
         let d = MTLComputePassDescriptor::computePassDescriptor();
+        d.setDispatchType(dispatch_type);
         // SAFETY: index 0 of the attachment array always exists; the indices are inside the buffer.
         unsafe {
             let s = d.sampleBufferAttachments().objectAtIndexedSubscript(0);

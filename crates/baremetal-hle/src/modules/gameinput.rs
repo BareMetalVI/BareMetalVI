@@ -559,43 +559,116 @@ impl State {
     }
 }
 
+/// The virtual key of a scripted key name: a letter, a digit, or `Enter`,
+/// `Esc`, `Tab`, `Back`, `Up`, `Down`, `Left`, `Right`.
+#[cfg(any(not(windows), feature = "diagnostics", test))]
+fn key_named(key: &str) -> Option<u8> {
+    Some(match key.trim() {
+        "Enter" => 0x0D,
+        "Esc" => 0x1B,
+        "Tab" => 0x09,
+        "Back" => 0x08,
+        "Up" => 0x26,
+        "Down" => 0x28,
+        "Left" => 0x25,
+        "Right" => 0x27,
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
+        _ => return None,
+    })
+}
+
+/// How long a scripted key is held.
+#[cfg(any(not(windows), feature = "diagnostics", test))]
+const HELD: Duration = Duration::from_millis(200);
+
 /// Debugging aid: `BAREMETAL_KEYS=<seconds>:<key>,...` holds each key for
 /// 0.2 s that long after input starts, with or without focus. A key is a
 /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
 /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+/// `BAREMETAL_KEYS_FILE=<path>` adds live keys for a headless run: each line
+/// appended to that file while the game runs (one key name) is held 0.2 s from
+/// when the host reads it ([`LiveKeys`]).
 #[cfg(any(not(windows), feature = "diagnostics"))]
 fn scripted() -> Vec<u8> {
     static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8)>)> = LazyLock::new(|| {
         let list = std::env::var("BAREMETAL_KEYS").unwrap_or_default();
         let keys = list.split(',').filter_map(|entry| {
             let (at, key) = entry.split_once(':')?;
-            let vk = match key.trim() {
-                "Enter" => 0x0D,
-                "Esc" => 0x1B,
-                "Tab" => 0x09,
-                "Back" => 0x08,
-                "Up" => 0x26,
-                "Down" => 0x28,
-                "Left" => 0x25,
-                "Right" => 0x27,
-                k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-                    k.as_bytes()[0].to_ascii_uppercase()
-                }
-                _ => return None,
-            };
-            Some((
-                Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?,
-                vk,
-            ))
+            Some((Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?, key_named(key)?))
         });
         (Instant::now(), keys.collect())
     });
+    static LIVE: LazyLock<Option<std::sync::Mutex<LiveKeys>>> = LazyLock::new(|| {
+        std::env::var_os("BAREMETAL_KEYS_FILE").map(|p| std::sync::Mutex::new(LiveKeys::new(p.into())))
+    });
     let (start, keys) = &*SCRIPT;
     let now = start.elapsed();
-    keys.iter()
-        .filter(|&&(at, _)| (at..at + Duration::from_millis(200)).contains(&now))
-        .map(|&(_, vk)| vk)
-        .collect()
+    let mut held: Vec<u8> = keys.iter().filter(|&&(at, _)| (at..at + HELD).contains(&now)).map(|&(_, vk)| vk).collect();
+    if let Some(live) = &*LIVE {
+        held.extend(live.lock().unwrap_or_else(|e| e.into_inner()).held(Instant::now()));
+    }
+    held
+}
+
+/// `BAREMETAL_KEYS_FILE`: keys appended to a file while the game runs. The file
+/// is read from where the last read stopped, at most every 100 ms; each new
+/// complete line naming a key ([`key_named`]) is held for [`HELD`] from then.
+/// Lines already in the file when the run starts are skipped, so one file can
+/// serve several runs.
+#[cfg(any(not(windows), feature = "diagnostics", test))]
+struct LiveKeys {
+    path: std::path::PathBuf,
+    read: u64,
+    checked: Option<Instant>,
+    pressed: Vec<(Instant, u8)>,
+}
+
+#[cfg(any(not(windows), feature = "diagnostics", test))]
+impl LiveKeys {
+    fn new(path: std::path::PathBuf) -> Self {
+        let read = std::fs::metadata(&path).map_or(0, |m| m.len());
+        LiveKeys { path, read, checked: None, pressed: Vec::new() }
+    }
+
+    /// The keys held at `now`, after reading lines appended since the last read.
+    fn held(&mut self, now: Instant) -> Vec<u8> {
+        if self.checked.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(100)) {
+            self.checked = Some(now);
+            self.poll(now);
+        }
+        self.pressed.retain(|&(until, _)| until > now);
+        self.pressed.iter().map(|&(_, vk)| vk).collect()
+    }
+
+    fn poll(&mut self, now: Instant) {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = std::fs::File::open(&self.path) else { return };
+        let len = file.metadata().map_or(0, |m| m.len());
+        if len < self.read {
+            // Truncated or replaced: start over from its start.
+            self.read = 0;
+        }
+        if len == self.read || file.seek(SeekFrom::Start(self.read)).is_err() {
+            return;
+        }
+        let mut text = String::new();
+        if file.take(len - self.read).read_to_string(&mut text).is_err() {
+            return;
+        }
+        // Only complete lines; a line still being written is read next time.
+        let Some(end) = text.rfind('\n') else { return };
+        self.read += end as u64 + 1;
+        for line in text[..end].lines() {
+            match key_named(line) {
+                Some(vk) => {
+                    tracing::info!(key = line.trim(), "live key (BAREMETAL_KEYS_FILE)");
+                    self.pressed.push((now + HELD, vk));
+                }
+                None if !line.trim().is_empty() => tracing::warn!(line, "BAREMETAL_KEYS_FILE: not a key name"),
+                None => {}
+            }
+        }
+    }
 }
 
 /// Snapshot of a connected macOS `GCExtendedGamepad` (Xbox, DualSense, or MFi),
@@ -1062,6 +1135,12 @@ extern "system" fn register_reading(
     token(out)
 }
 
+/// `register_reading` takes a float by value (its slot's signature is not the arm64 host's default).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn note_methods() {
+    let _ = crate::fn_addr!(register_reading);
+}
+
 /// Device callbacks run on our poll thread when a device comes or goes.
 /// Enumeration reports the devices already there: blocking on the caller's
 /// thread before we return (the title registers holding a lock its callback
@@ -1400,7 +1479,7 @@ pub(crate) fn module() -> HleModule {
         // Titles import it by ordinal only.
         exports: vec![HleExport {
             name: "#1",
-            address: GameInputCreate as *const () as usize,
+            address: crate::fn_addr!(GameInputCreate),
         }],
     }
 }
@@ -1577,6 +1656,32 @@ mod tests {
     use crate::HleResolver;
     use crate::HostPolicy;
     use baremetal_loader::Provenance;
+
+    /// `BAREMETAL_KEYS_FILE`: lines in the file before the run are skipped; each
+    /// complete line appended later is held 0.2 s from the read that sees it; a
+    /// half-written line waits; reads are at most every 100 ms.
+    #[test]
+    fn live_keys_hold_lines_appended_while_running() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys");
+        std::fs::write(&path, "Enter\n").unwrap();
+        let mut live = LiveKeys::new(path.clone());
+        let t0 = Instant::now();
+        assert!(live.held(t0).is_empty(), "a line from before the run");
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"Down\nnonsense\nEnt").unwrap();
+        assert!(live.held(t0 + Duration::from_millis(50)).is_empty(), "read again only after 100 ms");
+        let t1 = t0 + Duration::from_millis(100);
+        assert_eq!(live.held(t1), [0x28]);
+        f.write_all(b"er\n").unwrap();
+        let t2 = t1 + Duration::from_millis(150);
+        assert_eq!(live.held(t2), [0x28, 0x0D]);
+        assert_eq!(live.held(t2 + Duration::from_millis(60)), [0x0D], "Down let go after 0.2 s");
+        assert!(live.held(t2 + Duration::from_millis(400)).is_empty());
+        assert_eq!(key_named(" q "), Some(b'Q'));
+        assert_eq!(key_named("Escape"), None);
+    }
     use baremetal_pe::ImportSymbol;
 
     #[derive(Default)]

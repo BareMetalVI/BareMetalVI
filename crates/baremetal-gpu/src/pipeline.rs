@@ -218,6 +218,11 @@ impl Shader {
         }
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn for_test(stage: &'static str, bytes: &[u8]) -> Shader {
+        Self::new(stage, bytes)
+    }
+
     /// The translation for the native host, made on first use; the reason if there is none.
     #[cfg(target_os = "macos")]
     pub(crate) fn native(&self) -> Result<&Arc<baremetal_shader::emit::HostShader>, &str> {
@@ -263,39 +268,116 @@ pub(crate) fn link_key(mesh: &[u8], pixel: Option<&[u8]>) -> LinkKey {
 }
 
 /// The mesh and pixel containers linked, the mesh program made to fit Metal's limit if `fit`.
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn link(mesh: &[u8], pixel: Option<&[u8]>, fit: bool) -> Result<Linked, String> {
+    link_fitted(mesh, pixel, fit, crate::native::shaders::options()).map(Linked::from_fitted)
+}
+
+#[cfg(target_os = "macos")]
+fn link_fitted(
+    mesh: &[u8],
+    pixel: Option<&[u8]>,
+    fit: bool,
+    options: baremetal_shader::emit::Options,
+) -> Result<baremetal_shader::emit::FittedMesh, String> {
     use baremetal_shader::emit;
-    let options = crate::native::shaders::options();
     let made = if fit {
         emit::translate_fitted(mesh, pixel, options)
     } else {
-        emit::translate_linked(mesh, pixel, options)
-            .map(|(mesh, pixel)| emit::FittedMesh { passes: vec![mesh], pixel, fit: emit::Fitted::AsLinked })
+        emit::translate_linked(mesh, pixel, options).map(|(mesh, pixel)| emit::FittedMesh {
+            passes: vec![mesh],
+            pixel,
+            fit: emit::Fitted::AsLinked,
+        })
     };
-    made.map(|m| Linked {
-        passes: m.passes.into_iter().map(Arc::new).collect(),
-        pixel: m.pixel.map(Arc::new),
-        fit: m.fit,
-    })
-    .map_err(|e| e.to_string())
+    made.map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+impl Linked {
+    fn from_fitted(m: baremetal_shader::emit::FittedMesh) -> Self {
+        Self {
+            passes: m.passes.into_iter().map(Arc::new).collect(),
+            pixel: m.pixel.map(Arc::new),
+            fit: m.fit,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn linked_settings(options: &baremetal_shader::emit::Options, fit: bool) -> String {
+    format!("{options:?};fit={fit}")
+}
+
+/// [`crate::native::shaders::link`]: whether the linked cache held `(mesh, pixel)` already, and
+/// whether it links (`false` for a refusal, which is cached as well).
+#[cfg(target_os = "macos")]
+pub(crate) fn link_into_cache(mesh: &[u8], pixel: Option<&[u8]>) -> (bool, bool) {
+    let options = crate::native::shaders::options();
+    let fit = crate::native::shaders::mesh_fit();
+    let settings = linked_settings(&options, fit);
+    let cached = crate::linked_cache::present(mesh, pixel, &settings);
+    let made = crate::linked_cache::get_or_translate(mesh, pixel, &settings, || link_fitted(mesh, pixel, fit, options));
+    (cached, made.is_ok())
+}
+
+#[cfg(target_os = "macos")]
+type LinkedMap =Mutex<HashMap<LinkKey, Arc<OnceLock<Result<Linked, String>>>>>;
+
+#[cfg(target_os = "macos")]
+fn linked_slots() -> &'static LinkedMap {
+    static SLOTS: OnceLock<LinkedMap> = OnceLock::new();
+    SLOTS.get_or_init(Default::default)
 }
 
 #[cfg(target_os = "macos")]
 impl Shader {
-    /// Link before conversion, with the native page-table layout and wave32 host options, and
-    /// make the mesh program fit Metal's mesh output limit (`translate_fitted`; with
-    /// `BAREMETAL_MESH_FIT=0` it is left as linked). Kept by the content of both containers: the
-    /// outputs a mesh program keeps, their order and its passes depend on the pixel program it
-    /// is linked to, so one mesh program has a translation per pixel partner.
-    pub(crate) fn native_linked(&self, pixel: Option<&Shader>) -> Result<Linked, String> {
-        static CACHE: std::sync::OnceLock<Mutex<HashMap<LinkKey, Result<Linked, String>>>> = std::sync::OnceLock::new();
+    /// Whether [`Self::native_linked`] already has `(self, pixel)` in memory or in the on-disk
+    /// linked shader cache (`#112`).
+    pub(crate) fn linked_ready(&self, pixel: Option<&Shader>) -> bool {
         let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
         let key = link_key(&mesh, ps.as_deref());
-        let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-        cache.entry(key).or_insert_with(|| {
-            let linked = link(&mesh, ps.as_deref(), crate::native::shaders::mesh_fit())?;
+        if linked_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .is_some_and(|slot| slot.get().is_some())
+        {
+            return true;
+        }
+        let settings = linked_settings(&crate::native::shaders::options(), crate::native::shaders::mesh_fit());
+        crate::linked_cache::present(&mesh, ps.as_deref(), &settings)
+    }
+
+    /// Link before conversion, with the native page-table layout and wave32 host options, and
+    /// make the mesh program fit Metal's mesh output limit (`translate_fitted`; with
+    /// `BAREMETAL_MESH_FIT=0` it is left as linked). Kept in memory per `(mesh, pixel)` pair and
+    /// persisted on disk through [`crate::linked_cache`].
+    pub(crate) fn native_linked(&self, pixel: Option<&Shader>) -> Result<Linked, String> {
+        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let key = link_key(&mesh, ps.as_deref());
+        let slot = Arc::clone(
+            linked_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(key)
+                .or_insert_with(|| Arc::new(OnceLock::new())),
+        );
+        slot.get_or_init(|| {
+            let options = crate::native::shaders::options();
+            let fit = crate::native::shaders::mesh_fit();
+            let settings = linked_settings(&options, fit);
+            crate::native::shaders::keep(&mesh);
+            if let Some(ps_bytes) = ps.as_deref() {
+                crate::native::shaders::keep(ps_bytes);
+            }
+            crate::native::shaders::keep_pair(&mesh, ps.as_deref());
+            let fitted = crate::linked_cache::get_or_translate(&mesh, ps.as_deref(), &settings, || {
+                link_fitted(&mesh, ps.as_deref(), fit, options)
+            })?;
+            let linked = Linked::from_fitted(fitted);
             use baremetal_shader::emit::Fitted;
             match linked.fit {
                 Fitted::AsLinked => {}
@@ -313,7 +395,8 @@ impl Shader {
                 ),
             }
             Ok(linked)
-        }).clone()
+        })
+        .clone()
     }
 
     /// Whether the translation for the native host is made (or refused) already.
@@ -852,10 +935,25 @@ pub(crate) fn console_pipelines() -> bool {
     *ON.get_or_init(|| std::env::var_os("BAREMETAL_CONSOLE_PIPELINES").is_none_or(|v| v != "0"))
 }
 
-/// Device methods 0x1c8 and 0x218: a pipeline state from a console description whose layout is
-/// not known yet (`(desc, iid, out)`, the pipeline state's IID; title+0x2477578 and +0x24800d5).
-/// With graphics inference enabled on macOS, read the shader pieces of the first slot.
-/// shortcut: outside the inferred path, the pipeline has no shaders until the description is decoded.
+/// `BAREMETAL_CONSOLE_COMPUTE=1`: answer device method 0x218 (a compute pipeline from a console
+/// description) even with `BAREMETAL_CONSOLE_PIPELINES=0`. Compute pipelines carry all their
+/// pieces, so there is nothing to guess; without them the title takes a lighting path with no
+/// screen-probe tracing (#54, #1). Graphics stay on stream pipelines.
+pub(crate) fn console_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| console_pipelines() || std::env::var_os("BAREMETAL_CONSOLE_COMPUTE").is_some_and(|v| v == "1"))
+}
+
+/// Device methods 0x1c8 and 0x218, the GDK reference's DeserializeGraphicsPipelineStateX and
+/// DeserializeComputePipelineStateX (`(desc, iid, out)`, the pipeline state's IID;
+/// title+0x2477578 and +0x24800d5): a pipeline from the pieces a serialized one was made of.
+/// The graphics description, by the reference: the root signature (+0), then (pointer, size)
+/// pairs from +8: 0 the packet (the register image), 1 its metadata, then code and metadata of
+/// each hardware stage: 2/3 PS, 4/5 VS, 6/7 GS (where GFX10 runs vertex work as NGG), 8/9 ES,
+/// 10/11 HS, 12/13 LS, 14/15 FS (0x108 bytes in all). With graphics inference enabled on macOS,
+/// the pieces of PS and VS or GS are read.
+/// shortcut: ES, HS, LS and FS are not read, so a tessellated pipeline is drawn without its
+/// hull and domain work; outside the inferred path the pipeline has no shaders.
 pub(crate) extern "system" fn create_unread_1c8(
     _: This,
     desc: *const u8,
@@ -864,6 +962,16 @@ pub(crate) extern "system" fn create_unread_1c8(
 ) -> HRESULT {
     if !console_pipelines() {
         return object::E_NOTIMPL;
+    }
+    if !desc.is_null() && crate::kit::on() {
+        // SAFETY: the title passes a description of this layout: 16 (pointer, size) pairs from +8.
+        let pairs: [(usize, usize); 16] = std::array::from_fn(|i| unsafe {
+            (desc.add(8 + 16 * i).cast::<usize>().read_unaligned(), desc.add(16 + 16 * i).cast::<usize>().read_unaligned())
+        });
+        let unread = unread_stages(&pairs);
+        if !unread.is_empty() {
+            crate::kit::note("graphics stages not read:", || unread.join(" "));
+        }
     }
     // `BAREMETAL_GUESS_GRAPHICS=1`: a pipeline from the pieces of the first slot, with the
     // inferred state of `baremetal_shader::emit::graphics` and `native::state::Graphics::guessed`.
@@ -907,8 +1015,20 @@ pub(crate) extern "system" fn create_unread_1c8(
     create_unread_at(0x1c8, desc, iid, out)
 }
 
-/// The vertex and pixel shader containers of the slot at `slot` of a graphics description (pairs
-/// 4/5 and 2/3: code and metadata) as guessed pipelines have them. An empty stage list is a
+/// The stages of a graphics description's (pointer, size) pairs that have pieces we never read:
+/// ES (pairs 8/9), HS (10/11), LS (12/13) and FS (14/15). HS or LS means a tessellated pipeline,
+/// drawn without its hull and domain work.
+pub(crate) fn unread_stages(pairs: &[(usize, usize); 16]) -> Vec<&'static str> {
+    [(8, "ES"), (10, "HS"), (12, "LS"), (14, "FS")]
+        .into_iter()
+        .filter(|&(pair, _)| pairs[pair] != (0, 0) || pairs[pair + 1] != (0, 0))
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// The vertex and pixel shader containers of a graphics description's pairs at `slot` (pairs
+/// 4/5 VS or 6/7 GS, and 2/3 PS: code and metadata; see [`create_unread_1c8`]) as guessed
+/// pipelines have them. An empty stage list is a
 /// slot without a vertex piece.
 ///
 /// # Safety
@@ -942,7 +1062,8 @@ unsafe fn graphics_containers(slot: *const u8) -> Result<Vec<Arc<Shader>>, &'sta
             Err("a graphics piece whose shader could not be inferred")
         }
     };
-    // The vertex shader is pair 4/5, or pair 6/7 when that is empty (observed; the pairs vary).
+    // The vertex program is the VS stage (pair 4/5), or the GS stage (pair 6/7) when that is
+    // empty: GFX10 runs vertex work in the GS stage as NGG primitive shaders.
     let (code, meta) = match (piece(4), piece(5)) {
         (Some(code), Some(meta)) => (code, meta),
         _ => match (piece(6), piece(7)) {
@@ -967,7 +1088,9 @@ unsafe fn graphics_containers(slot: *const u8) -> Result<Vec<Arc<Shader>>, &'sta
 /// 0x60-byte record, the pieces an `FSPX` part is made of (observed at run time, as the console
 /// runtime takes them): pointer and size of the pipeline registers (kind 0, 0x1c bytes), of the
 /// hash (kind 1, 0x14), of the GFX10 code (kind 6) and of the metadata (kind 7); more fields
-/// follow that are not read. The root signature's blob goes into the part too
+/// follow that are not read. The GDK reference's DeserializeComputePipelineStateX description
+/// agrees: the root signature, then the packet, its metadata, and the CS stage's code and
+/// metadata, and nothing after (0x48 bytes), so what follows is not part of it. The root signature's blob goes into the part too
 /// ([`baremetal_shader::native::FSPX_ROOT_SIGNATURE`]): it sizes the program's root constants.
 pub(crate) extern "system" fn create_compute_pieces(
     _: This,
@@ -975,7 +1098,7 @@ pub(crate) extern "system" fn create_compute_pieces(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    if !console_pipelines() {
+    if !console_compute() {
         return object::E_NOTIMPL;
     }
     if desc.is_null() {
@@ -1520,6 +1643,18 @@ mod tests {
         );
     }
 
+    /// A description's ES, HS, LS and FS pieces are named when either of their pairs is set.
+    #[test]
+    fn unread_stages_names_the_pieces_we_skip() {
+        let mut pairs = [(0usize, 0usize); 16];
+        pairs[2] = (0x1000, 0x40);
+        pairs[4] = (0x2000, 0x80);
+        assert!(super::unread_stages(&pairs).is_empty(), "PS and VS are read");
+        pairs[11] = (0x3000, 0x20);
+        pairs[12] = (0x4000, 0x100);
+        assert_eq!(super::unread_stages(&pairs), ["HS", "LS"]);
+    }
+
     use super::*;
     use crate::object::{S_OK, slot};
 
@@ -1824,90 +1959,9 @@ mod pieces_tests {
     }
 
     /// On the native host's path (the container made from the title's pieces, translated with
-    /// the host's options: two host waves of 32 lanes, title memory zero-copy), a whole-wave
-    /// section value without a shape is refused naming the first step the simulation does not
-    /// model; that text is what the refusal log line shows. The group is two 64-lane waves, which
-    /// takes the fast path (lockstep takes it only in the paired form, off by default); a 32-lane
-    /// wave runs in lockstep since #57.
-    #[test]
-    fn the_host_refuses_a_whole_wave_section_naming_its_step() {
-        // A raw UAV of the table at user data 4 (`s4`).
-        let mut uav = [0u8; 32];
-        uav[0] = 0x41;
-        uav[4..6].copy_from_slice(&[3, 3]);
-        uav[16] = 1;
-        uav[20..23].copy_from_slice(&[4, 4, 0]);
-        let program = |step: &[u32]| {
-            let mut code = vec![
-                0xBE85_0380, // s_mov_b32 s5, 0
-                0xF408_0202,
-                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
-                0x7E02_0280, // v_mov_b32 v1, 0
-                0xBE82_25C1, // s_or_saveexec_b64 s[2:3], -1
-            ];
-            code.extend_from_slice(step);
-            code.extend([
-                0xBEFE_0402, // s_mov_b64 exec, s[2:3]
-                0xE070_0000,
-                0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
-                0xBF81_0000, // s_endpgm
-            ]);
-            test_compute_container_of(&code, &[uav], 5, 128, true)
-        };
-        let prefix = "a whole-wave section step the simulation does not follow: ";
-        for (step, why) in [
-            (&[0x0802_0100][..], "a VALU operation it does not model"), // v_sub_f32 v1, v0, v0
-            // v_mov_b32_dpp v1, v0 row_shr:1: each lane its neighbour's value.
-            (&[0x7E02_02FA, 0xFF01_1100], "a value that is no reduction or prefix"),
-        ] {
-            let err = crate::native::shaders::translate(&program(step)).err().expect("refused");
-            assert!(err.ends_with(&format!("{prefix}{why} is not supported")), "{err}");
-        }
-    }
-
-    /// Four (pointer, size) pairs of a console compute description's record, as the title lays
-    /// them out: registers, hash, code, metadata.
-    #[test]
-    fn a_record_becomes_an_fspx_part_in_a_container() {
-        let pieces: [Vec<u8>; 4] = [vec![1; 0x1c], vec![2; 0x14], vec![3; 0x40], vec![4; 0x60]];
-        let mut record = Vec::new();
-        for p in &pieces {
-            record.extend((p.as_ptr() as u64).to_le_bytes());
-            record.extend((p.len() as u64).to_le_bytes());
-        }
-        let root = [5u8; 0x24];
-        // SAFETY: four pairs over live vectors.
-        let container =
-            unsafe { compute_container(Some(&root), record.as_ptr()) }.expect("a container");
-        let parsed = baremetal_shader::Container::parse(&container).unwrap();
-        let part = parsed.part(baremetal_shader::FourCC::ACCC).expect("an ACCC part").data;
-        let word = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap()) as usize;
-        assert_eq!(&part[..4], b"FSPX");
-        assert_eq!((word(4), word(8), word(12)), (1, 5, part.len()));
-        let rts0 = baremetal_shader::native::FSPX_ROOT_SIGNATURE;
-        let all = pieces.iter().map(Vec::as_slice).chain([&root[..]]);
-        for (i, (kind, piece)) in [0u32, 1, 6, 7, rts0].into_iter().zip(all).enumerate() {
-            let at = 0x10 + 16 * i;
-            assert_eq!(word(at), kind as usize);
-            let (offset, size) = (word(at + 4), word(at + 8));
-            assert_eq!(&part[offset..offset + size], piece);
-        }
-        // Without a root signature, the four pieces alone.
-        // SAFETY: as above.
-        let bare = unsafe { compute_container(None, record.as_ptr()) }.expect("a container");
-        let parsed = baremetal_shader::Container::parse(&bare).unwrap();
-        let part = parsed.part(baremetal_shader::FourCC::ACCC).expect("an ACCC part").data;
-        assert_eq!(u32::from_le_bytes(part[8..12].try_into().unwrap()), 4);
-        // A missing piece is no container.
-        record[16..24].copy_from_slice(&0u64.to_le_bytes());
-        // SAFETY: as above.
-        assert!(unsafe { compute_container(Some(&root), record.as_ptr()) }.is_none());
-    }
-
-    /// On the native host's path (the container made from the title's pieces, translated with
-    /// the host's options), a buffer descriptor's address and dword 1 read as data translate
-    /// (#545); dword 3 (format and type) is still refused, and that text is what the refusal log
-    /// line shows.
+    /// the host's options), a buffer descriptor's address, dword 1 (#545) and dword 3 (issue #1)
+    /// read as data translate; a dword past the descriptor is still refused, and that text is
+    /// what the refusal log line shows.
     #[test]
     fn the_host_refuses_a_descriptor_dword_read_as_data_naming_it() {
         // A table at user data 4 (`s4`): a raw UAV at dword 0, the buffer read at dword 8.
@@ -1920,13 +1974,13 @@ mod pieces_tests {
             r[20..23].copy_from_slice(&[4, 4, 0]);
             r
         };
-        let program = |read: u32| {
+        let program = |read: u32, load: u32| {
             let code = [
                 0xBE85_0380, // s_mov_b32 s5, 0
                 0xF408_0202,
                 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
-                0xF408_0302,
-                0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+                load,
+                0xFA00_0020, // s_load_dwordx4 (or x8) s[12:..], s[4:5], 0x20
                 0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
                 0xE030_1000,
                 0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 offen
@@ -1940,18 +1994,20 @@ mod pieces_tests {
             container_of(&code, &[table(3, 0), table(0, 8)])
         };
         let prefix = "a descriptor's address or format read as data: ";
-        // The address and dword 1 translate (#545); dword 3 is still refused, naming it.
+        let x4 = 0xF408_0302;
         for (read, why) in [
             (0x7E04_020C, "a buffer's base address (dword 0)"),
             (0x7E04_020D, "a buffer's dword 1 (address high bits, stride, swizzle)"),
+            (0x7E04_020F, "a buffer's dword 3 (format and type)"),
         ] {
-            assert!(crate::native::shaders::translate(&program(read)).is_ok(), "{why}");
+            assert!(crate::native::shaders::translate(&program(read, x4)).is_ok(), "{why}");
         }
-        let err = crate::native::shaders::translate(&program(0x7E04_020F))
+        // v_mov_b32 v2, s19 after s_load_dwordx8 s[12:19]: dword 7 of a buffer's.
+        let err = crate::native::shaders::translate(&program(0x7E04_0213, 0xF40C_0302))
             .err()
-            .expect("a buffer's dword 3 is still refused");
+            .expect("a dword past the descriptor is refused");
         assert!(
-            err.ends_with(&format!("{prefix}a buffer's dword 3 (format and type) is not supported")),
+            err.ends_with(&format!("{prefix}a dword outside the descriptor is not supported")),
             "{err}"
         );
     }

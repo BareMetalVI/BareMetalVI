@@ -147,6 +147,7 @@ struct ThreadTeb {
 impl ThreadTeb {
     /// Builds the calling thread's TEB. Must run with the host GS base.
     fn new() -> ThreadTeb {
+        #[cfg(target_arch = "x86_64")]
         super::seh::install();
         let layout = Layout::from_size_align(TEB_SIZE, 0x1000).expect("layout");
         // SAFETY: a non-zero layout.
@@ -166,7 +167,7 @@ impl ThreadTeb {
             tls_array[i].store(block as usize, Ordering::Relaxed);
             blocks.push((block, layout));
         }
-        let (top, size) = stack_bounds();
+        let (top, size) = guest_stack_bounds();
         let put = |off: usize, v: usize| {
             // SAFETY: inside the TEB block.
             unsafe { teb.add(off).cast::<usize>().write(v) }
@@ -181,6 +182,7 @@ impl ThreadTeb {
         );
         put(OFF_TLS_ARRAY, tls_array.as_ptr() as usize);
         put(OFF_PEB, peb());
+        #[cfg(target_arch = "x86_64")]
         put(OFF_HOST_TSD, host_tsd_base());
         put(OFF_EMERGENCY_BASE, emergency_stack as usize + EMERGENCY_STACK_SIZE);
         put(OFF_EMERGENCY_LIMIT, emergency_stack as usize);
@@ -265,6 +267,7 @@ pub fn tls_slots() -> *mut usize {
     unsafe { current().add(OFF_TLS_SLOTS).cast() }
 }
 
+#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     fn pthread_self() -> usize;
     fn pthread_get_stackaddr_np(thread: usize) -> usize;
@@ -272,6 +275,7 @@ unsafe extern "C" {
 }
 
 /// Top of the stack and its size.
+#[cfg(target_arch = "x86_64")]
 fn stack_bounds() -> (usize, usize) {
     // SAFETY: queries about the calling thread.
     unsafe {
@@ -280,7 +284,25 @@ fn stack_bounds() -> (usize, usize) {
     }
 }
 
+/// The stack title code runs on. Under Rosetta it is the thread's own; the arm64 host runs lifted
+/// code on a separate guest stack (`baremetal-rt`), which this allocates: lazily committed, never freed.
+#[cfg(target_arch = "x86_64")]
+fn guest_stack_bounds() -> (usize, usize) {
+    stack_bounds()
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn guest_stack_bounds() -> (usize, usize) {
+    const GUEST_STACK: usize = 16 << 20;
+    let layout = Layout::from_size_align(GUEST_STACK, 0x4000).expect("layout");
+    // SAFETY: a non-zero layout; leaked on purpose (the TEB's stack bounds point into it).
+    let lo = unsafe { alloc_zeroed(layout) } as usize;
+    assert!(lo != 0, "out of memory for a guest stack");
+    (lo + GUEST_STACK, GUEST_STACK)
+}
+
 /// Reads `gs:[8 * slot]` of the host's thread-specific data.
+#[cfg(target_arch = "x86_64")]
 fn gs_slot(slot: usize) -> usize {
     let value: usize;
     // SAFETY: slots below 16 exist in every pthread's TSD.
@@ -296,6 +318,7 @@ fn gs_slot(slot: usize) -> usize {
 /// The TSD array sits inside the pthread structure at an offset that differs
 /// between macOS versions (and the structure holds other words equal to
 /// itself), so each candidate has to match the first words read through GS.
+#[cfg(target_arch = "x86_64")]
 fn host_tsd_base() -> usize {
     let me = gs_slot(0);
     (0..0x400)
@@ -312,17 +335,20 @@ mod tests {
 
     #[test]
     fn late_register_tls_populates_already_live_threads() {
+        // A registration lasts as long as the process: every thread that makes its TEB later
+        // copies `INIT`, in this test binary too. So the template's data must outlive this test
+        // (#148: on this test's stack, other tests' new threads read a freed stack and crashed).
+        static INIT: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
         let teb = current();
-        let init: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-        let mut tls_index: u32 = u32::MAX;
         let template = TlsTemplate {
-            start: init.as_ptr() as usize,
-            end: init.as_ptr() as usize + init.len(),
+            start: INIT.as_ptr() as usize,
+            end: INIT.as_ptr() as usize + INIT.len(),
             zero_fill: 8,
-            index_at: (&mut tls_index as *mut u32) as usize,
+            index_at: Box::leak(Box::new(u32::MAX)) as *mut u32 as usize,
         };
         let index = register_tls(template);
-        assert_eq!(tls_index, index);
+        // SAFETY: `register_tls` wrote the index through `index_at`.
+        assert_eq!(unsafe { (template.index_at as *const u32).read() }, index);
 
         // SAFETY: `teb` is this thread's live TEB and `OFF_TLS_ARRAY` points to its TLS array.
         let block = unsafe {
@@ -330,9 +356,9 @@ mod tests {
             (*array.add(index as usize)).load(Ordering::Acquire) as *const u8
         };
         assert!(!block.is_null(), "live thread must receive a TLS block for late-loaded DLL");
-        // SAFETY: `block` has `init.len() + zero_fill` bytes allocated by `alloc_tls_block`.
+        // SAFETY: `block` has `INIT.len() + zero_fill` bytes allocated by `alloc_tls_block`.
         let bytes = unsafe { std::slice::from_raw_parts(block, 16) };
-        assert_eq!(&bytes[..8], &init);
+        assert_eq!(&bytes[..8], &INIT);
         assert_eq!(&bytes[8..16], &[0u8; 8]);
     }
 
