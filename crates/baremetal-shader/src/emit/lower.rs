@@ -123,6 +123,8 @@ pub(crate) struct Lowered {
     /// those for narrow waves).
     #[cfg(test)]
     pub barriers: usize,
+    #[cfg(test)]
+    pub uav_fences: usize,
     /// Whether the DXIL holds the group-shared array host waves exchange in.
     #[cfg(test)]
     pub exchanges: bool,
@@ -233,17 +235,24 @@ fn prune_signature(elements: &mut Vec<SigElement>, keep: &KeptOutputs) {
     });
 }
 
+#[derive(Clone, Copy)]
+enum Flow {
+    Host,
+    Console,
+    SplitLdsRetry,
+}
+
 pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::Options) -> Result<Lowered, ShaderError> {
     // A lockstep retry already rewrote the branches and checked their uniformity.
     if parts.st.lockstep {
-        return lower_program(parts, guessed, false, keep);
+        return lower_program(parts, guessed, Flow::Host, keep);
     }
     // `BAREMETAL_NO_CONSOLE_FLOW=1`: upstream's lowering alone, never our console-flow one (a GPU
     // value test, `a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`, shows it
     // can compute wrong lane values). The switch is part of the translation cache key.
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| std::env::var_os("BAREMETAL_NO_CONSOLE_FLOW").is_some_and(|v| v == "1")) {
-        return lower_program(parts, guessed, false, keep);
+        return lower_program(parts, guessed, Flow::Host, keep);
     }
     let eligible = console::eligible(parts);
     // `BAREMETAL_TRACE_CONSOLE_FLOW=1`: one line on stderr for each program lowered with the
@@ -254,16 +263,17 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     // in the other half. Select console flow before lowering those programs.
     let mut why = "preferred (a named lane access outside whole-wave sections)";
     if !eligible || !console::preferred(parts) {
-        match lower_program(parts, guessed, false, keep) {
+        match lower_program(parts, guessed, Flow::Host, keep) {
             Err(ShaderError::Unsupported { what, .. })
                 if eligible && console::retry_reason(what) => why = what,
-            Err(original @ ShaderError::Unsupported { what: DIVERGENT_EXCHANGE, .. })
+            Err(original @ ShaderError::Unsupported { what: reason @ (DIVERGENT_EXCHANGE | SPLIT_LDS), .. })
                 if predicate::eligible(parts) && predicate::enabled(parts, options) =>
             {
                 let result = crate::structure::structure_console(parts.p).and_then(|st| {
                     let mut converted = parts.clone();
                     converted.st = &st;
-                    lower_program(&converted, guessed, true, keep)
+                    let flow = if reason == SPLIT_LDS { Flow::SplitLdsRetry } else { Flow::Console };
+                    lower_program(&converted, guessed, flow, keep)
                 });
                 if trace {
                     let kind = if predicate::scheduled(parts.p) { "schedule" } else { "if-conversion" };
@@ -277,7 +287,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
                 return if predicate::scheduled(parts.p) { result } else { result.or(Err(original)) };
             }
             result => {
-                if trace && matches!(result, Err(ShaderError::Unsupported { what: DIVERGENT_EXCHANGE, .. })) {
+                if trace && matches!(result, Err(ShaderError::Unsupported { what: DIVERGENT_EXCHANGE | SPLIT_LDS, .. })) {
                     let why = predicate::ineligible(parts).unwrap_or_else(|| "switched off".into());
                     eprintln!("console if-conversion: not tried: {why}");
                 }
@@ -288,7 +298,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     let st = crate::structure::structure_console(parts.p)?;
     let mut parts = parts.clone();
     parts.st = &st;
-    let lowered = lower_program(&parts, guessed, true, keep);
+    let lowered = lower_program(&parts, guessed, Flow::Console, keep);
     if trace {
         eprintln!("console flow: {} bytes of code, {why}: {}", parts.native.code.len(), match &lowered {
             Ok(_) => "translated".to_string(),
@@ -298,7 +308,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     lowered
 }
 
-fn lower_program(parts: &Parts, guessed: bool, console_cf: bool, keep: Option<&KeptOutputs>) -> Result<Lowered, ShaderError> {
+fn lower_program(parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOutputs>) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     #[cfg(test)]
     PASSES.set(0);
@@ -315,7 +325,8 @@ fn lower_program(parts: &Parts, guessed: bool, console_cf: bool, keep: Option<&K
     loop {
         #[cfg(test)]
         PASSES.set(PASSES.get() + 1);
-        let mut lower = Lower::new(parts, &bad, console, guessed, keep, console_cf);
+        let mut lower = Lower::new(parts, &bad, console, guessed, keep, !matches!(flow, Flow::Host));
+        lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barycentrics = barycentrics;
         match lower.run() {
             Ok(l) => return Ok(l),
@@ -664,6 +675,8 @@ struct Lower<'a> {
     /// block's end), for a one-wave group split across host waves
     /// ([`split_wave_barriers`]).
     split_barriers: Set<(usize, usize)>,
+    /// The multi-wave schedule reached by the split-LDS retry uses LDS-only fences.
+    split_lds_schedule: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -883,6 +896,20 @@ fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     ops.into_iter().any(|op| match *op {
         Operand::Scalar { code, .. } if code != NULL => i.read(Reg::S(code)).is_some_and(is_mask),
         _ => false,
+    })
+}
+
+/// Whether `i` is a select or carry-in whose mask holds a constant lane set or a number
+/// (`Atom::Constant`, `Atom::Opaque`): each lane takes its own bit, by its console lane.
+fn selects_by_lane_set(st: &Structured, i: &Inst) -> bool {
+    let Fields::Valu(v) = &i.fields else { return false };
+    if i.name() != "v_cndmask_b32" && !i.name().ends_with("_co_ci_u32") {
+        return false;
+    }
+    let Some(&Operand::Scalar { code, .. }) = v.src.get(2) else { return false };
+    let mask = i.read(Reg::S(code)).and_then(|m| st.masks.get(&m).or_else(|| st.other.get(&m)));
+    mask.is_some_and(|&m| {
+        st.bools.support(m).iter().any(|a| matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Constant(_)))
     })
 }
 
@@ -1301,6 +1328,8 @@ impl<'a> Lower<'a> {
                         || n.contains("addtid")
                         || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                         || reads_mask_as_data(x.st, i)
+                        // A select read only through a join would take 0 there (nothing to retry on).
+                        || selects_by_lane_set(x.st, i)
                 })
                 || {
                     // Masks held as numbers or constant lane sets: the lane
@@ -1323,7 +1352,7 @@ impl<'a> Lower<'a> {
                         x.st.bools
                             .support(g)
                             .iter()
-                            .any(|a| matches!(a, Atom::Opaque(_) | Atom::Constant(_)))
+                            .any(|a| matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Constant(_)))
                     })
                 };
             let wave = if x.native.wave64 { 64 } else { 32 };
@@ -1333,16 +1362,28 @@ impl<'a> Lower<'a> {
             // passes between its lanes without a barrier.
             let mut synced = false;
             host32 = x.wave32_host && x.native.wave64;
-            if (x.narrow_waves || host32) && one_wave && lanes > 32 && s.lds_dwords > 0 {
+            paired = host32 && x.st.paired && !one_wave && lanes.is_multiple_of(64);
+            if ((x.narrow_waves && one_wave) || (host32 && !paired)) && lanes > 32 && s.lds_dwords > 0 {
                 // shortcut: a read in divergent code of what divergent code
                 // wrote gets no barrier (none could be placed there); the
                 // program then runs as before.
                 if x.st.lockstep {
                     split_barriers = super::lockstep::lds_barriers(p);
                     synced = true;
-                } else if let Some(b) = split_wave_barriers(p, x.st) {
-                    split_barriers = b;
-                    synced = true;
+                } else {
+                    let uniform = if one_wave {
+                        wave_blocks(p, x.st)
+                    } else {
+                        let mut u = once_blocks(p);
+                        for (o, at_barrier) in u.iter_mut().zip(barrier_blocks(p, x.st, &cs)) {
+                            *o |= at_barrier;
+                        }
+                        u
+                    };
+                    if let Some(b) = split_wave_barriers_in(p, &uniform) {
+                        split_barriers = b;
+                        synced = true;
+                    }
                 }
             }
             // A host whose waves are narrower than WaveSize(64) does not run
@@ -1352,7 +1393,6 @@ impl<'a> Lower<'a> {
             if host32 {
                 // Lockstep's paired form for several console waves (`lower/paired.rs`): one host
                 // wave per console wave, nothing exchanged between host waves.
-                paired = x.st.paired && !one_wave && lanes.is_multiple_of(64);
                 if paired {
                     s.host_threads = Some([lanes / 2, 1, 1]);
                     // A dispatch of thread counts divides each dimension by the host group the
@@ -1369,7 +1409,7 @@ impl<'a> Lower<'a> {
                     && (console_lanes || super::wave::has_sections(p) || x.st.lockstep);
                 // No host wave is 64 lanes: LDS a wave shares unsynced
                 // cannot run.
-                if one_wave && lanes > 32 && s.lds_dwords > 0 && !synced && !console_cf {
+                if !paired && lanes > 32 && s.lds_dwords > 0 && !synced && !console_cf {
                     refuse = Some(SPLIT_LDS);
                 }
                 console_lanes |= halves || paired;
@@ -1544,6 +1584,7 @@ impl<'a> Lower<'a> {
             split_slot: None,
             no_barrier,
             split_barriers,
+            split_lds_schedule: false,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -2613,6 +2654,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             barriers: self.s.m.written_calls("dx.op.barrier"),
             #[cfg(test)]
+            uav_fences: self.s.m.uav_fence_count(),
+            #[cfg(test)]
             exchanges: self.s.xchg_used(),
             #[cfg(test)]
             texture_calls: [
@@ -2693,6 +2736,9 @@ impl<'a> Lower<'a> {
                 .filter(|&q| self.block[q].is_some())
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+            if self.paired {
+                self.lds_last = (!preds.is_empty()).then_some(true);
+            }
             self.each_lane(|l| {
                 for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                     let val = match phi.reg {
@@ -2736,7 +2782,7 @@ impl<'a> Lower<'a> {
                         .op(at, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
                 }
                 if self.split_barriers.contains(&(b, i)) {
-                    self.group_barrier();
+                    self.group_barrier(self.writes_uavs && !self.split_lds_schedule);
                     if self.order_fences.contains(&(b, i)) {
                         self.s.m.mark_order_fence(self.cur);
                     }
@@ -2764,7 +2810,7 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
-                self.group_barrier();
+                self.group_barrier(self.writes_uavs && !self.split_lds_schedule);
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
@@ -3845,7 +3891,7 @@ impl<'a> Lower<'a> {
             .support(m)
             .into_iter()
             .filter_map(|a| match a {
-                Atom::Lane(x) | Atom::Uniform(x) | Atom::Phi(x) | Atom::Quad(x) | Atom::Opaque(x) => Some(x),
+                Atom::Lane(x) | Atom::Uniform(x) | Atom::Phi(x) | Atom::Quad(x) | Atom::Opaque(x) | Atom::Split(x) => Some(x),
                 Atom::Constant(_) => None,
             })
             .chain([v])
@@ -4650,7 +4696,7 @@ impl<'a> Lower<'a> {
                     return true;
                 };
                 let o = &self.s.outputs[id];
-                if o.comp != 9 {
+                if !matches!(o.comp, 4 | 5 | 9) {
                     return false;
                 }
                 for ch in 0..4u8 {
@@ -5628,6 +5674,8 @@ impl<'a> Lower<'a> {
 
     fn atom(&mut self, atom: Atom, at: usize) -> Result<V, Why> {
         match atom {
+            // Its high dword is not its low dword's own (`structure::pair_high`, #236).
+            Atom::Split(_) => Err("an opaque lane mask read with another high dword than its own"),
             Atom::Lane(v) => self.lane_bits.get(&v).copied().ok_or_else(|| {
                 self.lane_fail
                     .get(&v)
@@ -5851,70 +5899,7 @@ impl<'a> Lower<'a> {
         if !self.x.native.wave64 {
             return None;
         }
-        let p = self.x.p;
-        let pick = |reg: Reg| match reg {
-            Reg::S(c) => Some(Reg::S(c + 1)),
-            _ => None,
-        };
-        if let Some(&(reg, _)) = p.inputs.iter().find(|i| i.1 == lo) {
-            let h = pick(reg)?;
-            return p.inputs.iter().find(|i| i.0 == h).map(|i| i.1);
-        }
-        if let Some(&(b, i)) = self.phi_at.get(&lo) {
-            let h = pick(p.blocks[b].phis[i].reg)?;
-            return p.blocks[b]
-                .phis
-                .iter()
-                .find(|q| q.reg == h)
-                .map(|q| q.value);
-        }
-        let b = *self.def_block.get(&lo)?;
-        let inst = p.blocks[b]
-            .insts
-            .iter()
-            .find(|i| i.writes.iter().any(|w| w.1 == lo))?;
-        let &(reg, _) = inst.writes.iter().find(|w| w.1 == lo)?;
-        let hreg = pick(reg)?;
-        if let Some(hi) = inst.write(hreg) {
-            return Some(hi);
-        }
-        // Split 64-bit add/sub pair: `s_sub_u32` + `s_subb_u32` (or `s_add_u32`
-        // + `s_addc_u32`) sharing SCC into adjacent SGPRs.
-        if let Some(scc) = inst.write(Reg::Scc)
-            && matches!(inst.name(), "s_sub_u32" | "s_add_u32")
-            && let Some(hi) = p.blocks[b].insts.iter().find_map(|u| {
-                (matches!(u.name(), "s_subb_u32" | "s_addc_u32")
-                    && u.read(Reg::Scc) == Some(scc))
-                .then(|| u.write(hreg))
-                .flatten()
-            })
-        {
-            return Some(hi);
-        }
-        // Fallback: a 2-dword scalar operand reading `lo` alongside `reg + 1`.
-        let mut found = None;
-        for block in &p.blocks {
-            for u in &block.insts {
-                let ops: &[Operand] = match &u.fields {
-                    Fields::Sop { src, .. } => src,
-                    Fields::Valu(v) => &v.src,
-                    _ => continue,
-                };
-                for op in ops {
-                    if let Operand::Scalar { code, dwords: 2 } = *op
-                        && u.read(Reg::S(code)) == Some(lo)
-                        && let Some(h) = u.read(Reg::S(code + 1))
-                    {
-                        match found {
-                            None => found = Some(h),
-                            Some(prev) if prev == h => {}
-                            Some(_) => return None,
-                        }
-                    }
-                }
-            }
-        }
-        found
+        crate::structure::pair_high(self.x.p, lo)
     }
 
     /// Whether a constant lane mask repeats identically in every 4-lane quad.
@@ -7240,7 +7225,7 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
-        if self.console_cf && self.halves && !self.synchronized { self.group_barrier(); }
+        if self.console_cf && self.halves && !self.synchronized { self.group_barrier(self.writes_uavs); }
         if matches!(name, "ds_append" | "ds_consume" | "ds_read_addtid_b32" | "ds_write_addtid_b32")
         {
             return self.ds_by_m0(inst, guard, offset, dst_reg);
@@ -7566,11 +7551,10 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Thread-group sync with a shared-memory fence, and a UAV fence when
-    /// the program writes UAVs (the waits before an s_barrier make those
-    /// writes visible on the console).
-    fn group_barrier(&mut self) {
-        let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+    /// Synchronize the group and fence LDS. Console waits before an s_barrier
+    /// also make UAV writes visible, so those barriers can request a UAV fence.
+    fn group_barrier(&mut self, fence_uavs: bool) {
+        let mode = if fence_uavs { 1 | 2 | 8 } else { 1 | 8 };
         let mode = self.s.m.i32(mode);
         let void = self.s.t.void;
         self.s
@@ -7602,7 +7586,7 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
-                self.group_barrier();
+                self.group_barrier(self.writes_uavs);
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -7644,14 +7628,6 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
-    /// `v` as a 32-bit number, when it has one.
-    fn i32_data(&mut self, v: Value) -> Result<V, Why> {
-        match self.vals.get(&v) {
-            Some(&Val::I32(x)) => Ok(x),
-            _ => Err("not data"),
-        }
-    }
-
     fn is_mask(&self, v: Option<Value>) -> bool {
         v.is_some_and(|v| self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v))
     }
@@ -7679,7 +7655,8 @@ impl<'a> Lower<'a> {
                 .map(|&(w, a)| match self.is_mask(Some(a)) {
                     true if self.is_mask(Some(w)) => Ok(None),
                     true => Err("not data"),
-                    false => self.i32_data(a).map(Some),
+                    // Through `get`, so a join read here is marked read and its edges filled.
+                    false => self.i32_of(a).map(Some),
                 })
                 .collect::<Result<Vec<_>, _>>()
             && vals.iter().any(Option::is_some)
@@ -12463,8 +12440,12 @@ impl<'a> Lower<'a> {
                         Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
                         _ => None,
                     };
+                    // As for `v_cndmask_b32`: a constant or a mask made without EXEC is in `other`.
                     let (mv, m) = m
-                        .and_then(|mv| Some((mv, self.x.st.masks.get(&mv).copied()?)))
+                        .and_then(|mv| {
+                            let st = &self.x.st;
+                            Some((mv, *st.masks.get(&mv).or_else(|| st.other.get(&mv))?))
+                        })
                         .ok_or("a carry-in from an untracked mask")?;
                     self.left_loop_mask(m, mv, false)?;
                     Some(self.boolean(m, c)?)
@@ -17565,8 +17546,12 @@ impl<'a> Lower<'a> {
         }
         if let (true, Target::Color(n)) = (e.compressed, e.target) {
             let id = outputs.iter().position(|o| o.kind == 16 && o.row == Some(u32::from(n)));
-            // The halves below are made floats; an integer target's halves are not.
-            if id.is_some_and(|id| outputs[id].comp != 9) {
+            // Compressed colour exports pack two 16-bit values per VGPR. Output `comp` is the
+            // DXIL ComponentType: 9 = F32 (FP16 halves), 5 = U32 (uint16 halves), 4 = I32
+            // (sint16 halves). Today `Format::is_integer` / `Options::integer_targets` only emit
+            // `comp == 5` (unsigned); `comp == 4` is handled for completeness if Sint targets are
+            // mapped later.
+            if id.is_some_and(|id| !matches!(outputs[id].comp, 4 | 5 | 9)) {
                 return Err("a compressed export to an integer target");
             }
             for ch in 0..4u8 {
@@ -17788,18 +17773,39 @@ impl<'a> Lower<'a> {
                 },
                 None => self.i32_of(value)?,
             };
+            let el_comp = elements(self, primitive)[id].comp;
             if let Some(high) = half {
-                // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;
-                if high {
+                if el_comp == 9 {
+                    // An f16 half, declared a 32-bit float on the host.
+                    if high {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    }
+                    let f32t = self.s.t.f32;
+                    let f = self
+                        .s
+                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    x = self.as_int(f);
+                } else if el_comp == 4 {
+                    // Signed 16-bit integer halves for DXIL ComponentType I32 (comp 4),
+                    // sign-extended to i32 (unreachable today until Sint formats map to comp 4).
                     let k16 = self.s.m.i32(16);
-                    x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    if !high {
+                        x = self.s.m.bin(c, Bin::Shl, x, k16);
+                    }
+                    x = self.s.m.bin(c, Bin::AShr, x, k16);
+                } else {
+                    // Unsigned 16-bit integer halves for DXIL ComponentType U32 (comp 5),
+                    // zero-extended to u32.
+                    if high {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    } else {
+                        let mask = self.s.m.i32(0xFFFF);
+                        x = self.s.m.bin(c, Bin::And, x, mask);
+                    }
                 }
-                let f32t = self.s.t.f32;
-                let f = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                x = self.as_int(f);
             }
             let el = &mut elements(self, primitive)[id];
             let el_kind = el.kind;
@@ -18398,7 +18404,8 @@ impl<'a> Lower<'a> {
                 | Atom::Uniform(v)
                 | Atom::Phi(v)
                 | Atom::Quad(v)
-                | Atom::Opaque(v) => Some(v),
+                | Atom::Opaque(v)
+                | Atom::Split(v) => Some(v),
                 Atom::Constant(_) => None,
             };
             if v.is_some_and(|v| tainted.contains(&v)) {
@@ -19142,7 +19149,18 @@ impl<'a> Lower<'a> {
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 let read = live.contains(&(phi.value, n));
-                let x = match (self.vals.get(&arg).copied(), bit) {
+                // A root parameter is loaded on its first use, in the entry block (`user_at`). A
+                // join can be that first use (#272): an input that one arm copies away and back
+                // reaches the join unread on the other, so it is loaded here.
+                let val = match self.vals.get(&arg).copied() {
+                    None if let Some(&(param, dword)) = self.params.get(&arg) => {
+                        let val = self.user(param, dword);
+                        self.vals.insert(arg, val);
+                        Some(val)
+                    }
+                    val => val,
+                };
+                let x = match (val, bit) {
                     // A guarded write whose lanes outside the guard keep a value with no DXIL
                     // form, read past the join (#5): they read 0.
                     #[cfg(test)]
@@ -19414,7 +19432,7 @@ impl<'a> Lower<'a> {
                         if let Some(&m) = self.x.st.other.get(&arg)
                             && (uniform || !self.mask_differs_on_edge(b, &phi.args, n, m))
                             && !self.x.st.bools.support(m).iter().any(|a| {
-                                matches!(a, Atom::Opaque(_) | Atom::Quad(_))
+                                matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Quad(_))
                             }) =>
                     {
                         self.boolean(m, qb).map_err(|w| unsupported(offset, w))?
@@ -19955,21 +19973,59 @@ pub(crate) fn wave_blocks(p: &Program, st: &Structured) -> Vec<bool> {
 /// at its end syncs there when a successor is not one, so divergent code
 /// after it reads clean LDS. `None`: a read in divergent code may see a
 /// write made in divergent code since the last such block.
+#[cfg(test)]
 pub(crate) fn split_wave_barriers(p: &Program, st: &Structured) -> Option<Set<(usize, usize)>> {
+    split_wave_barriers_in(p, &wave_blocks(p, st))
+}
+
+/// Non-returning LDS atomics whose updates commute across host waves without an intermediate
+/// barrier when no other LDS access intervenes since the last barrier.
+fn commutative_lds_atomic(name: &str) -> Option<u8> {
+    match name {
+        "ds_add_u32" | "ds_sub_u32" => Some(1),
+        "ds_and_b32" => Some(2),
+        "ds_or_b32" => Some(3),
+        "ds_xor_b32" => Some(4),
+        "ds_min_i32" => Some(5),
+        "ds_max_i32" => Some(6),
+        "ds_min_u32" => Some(7),
+        "ds_max_u32" => Some(8),
+        _ => None,
+    }
+}
+
+fn split_wave_barriers_in(p: &Program, uniform: &[bool]) -> Option<Set<(usize, usize)>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Clean,
+        /// Only reads since the last barrier: a later read needs none, a later write does (the
+        /// other half may not have read yet, #254).
+        Read,
+        Commutative(u8),
+        Dirty,
+    }
+    let join = |a: State, b: State| match (a, b) {
+        (State::Clean, x) | (x, State::Clean) => x,
+        (State::Read, State::Read) => State::Read,
+        (State::Commutative(x), State::Commutative(y)) if x == y => State::Commutative(x),
+        _ => State::Dirty,
+    };
     let n = p.blocks.len();
     let succ = |b: usize| p.blocks[b].exit.successors();
-    let uniform = wave_blocks(p, st);
     let order = crate::ir::reverse_postorder(&p.blocks);
-    let mut dirty_out = vec![false; n];
+    let mut state_out = vec![State::Clean; n];
     loop {
         let mut at = Set::default();
         let mut changed = false;
         for &b in &order {
-            let mut dirty = p.blocks[b].preds.iter().any(|&q| dirty_out[q]);
+            let mut state = p.blocks[b]
+                .preds
+                .iter()
+                .fold(State::Clean, |acc, &q| join(acc, state_out[q]));
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 let name = inst.name();
                 if name == "s_barrier" {
-                    dirty = false;
+                    state = State::Clean;
                 }
                 if !matches!(inst.fields, Fields::Ds { .. })
                     || name.starts_with("ds_swizzle")
@@ -19977,19 +20033,43 @@ pub(crate) fn split_wave_barriers(p: &Program, st: &Structured) -> Option<Set<(u
                 {
                     continue;
                 }
-                if dirty && !name.starts_with("ds_write") {
+                if let Some(op) = commutative_lds_atomic(name) {
+                    if state != State::Clean && state != State::Commutative(op) {
+                        if !uniform[b] {
+                            return None;
+                        }
+                        at.insert((b, i));
+                    }
+                    state = State::Commutative(op);
+                    continue;
+                }
+                // A write after any access since the last barrier: the other half's earlier read
+                // or write of the slot may not have run yet (write after read, write after write,
+                // #254). A read conflicts only with a write.
+                let conflict = if name.starts_with("ds_write") {
+                    state != State::Clean
+                } else if name.starts_with("ds_read") {
+                    !matches!(state, State::Clean | State::Read)
+                } else {
+                    state != State::Clean
+                };
+                if conflict {
                     if !uniform[b] {
                         return None;
                     }
                     at.insert((b, i));
                 }
-                dirty = !name.starts_with("ds_read");
+                state = if name.starts_with("ds_read") {
+                    State::Read
+                } else {
+                    State::Dirty
+                };
             }
-            if dirty && uniform[b] && succ(b).iter().any(|&s| !uniform[s]) {
+            if state != State::Clean && uniform[b] && succ(b).iter().any(|&s| !uniform[s]) {
                 at.insert((b, p.blocks[b].insts.len()));
-                dirty = false;
+                state = State::Clean;
             }
-            changed |= std::mem::replace(&mut dirty_out[b], dirty) != dirty;
+            changed |= std::mem::replace(&mut state_out[b], state) != state;
         }
         if !changed {
             return Some(at);
@@ -20107,6 +20187,17 @@ mod tests {
         used: Vec<UsedResource>,
         wave64: bool,
     ) -> Result<Lowered, crate::ShaderError> {
+        lower_wave_on_host(words, layout, used, wave64, 1, false)
+    }
+
+    fn lower_wave_on_host(
+        words: &[u32],
+        layout: Vec<RootParam>,
+        used: Vec<UsedResource>,
+        wave64: bool,
+        lanes: u32,
+        wave32_host: bool,
+    ) -> Result<Lowered, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
         let native = NativeProgram {
@@ -20118,7 +20209,7 @@ mod tests {
             io: StageIo::Cs(ComputeIo {
                 // The layout's user SGPRs (at least two), 512 bytes of LDS.
                 rsrc2: 1 << 15 | sgprs.max(2) << 1,
-                threads: [1, 1, 1],
+                threads: [lanes, 1, 1],
             }),
             code,
         };
@@ -20139,7 +20230,7 @@ mod tests {
             atomic_locks: false,
             bias_as_gradients: false,
             narrow_waves: false,
-            wave32_host: false,
+            wave32_host,
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
@@ -22408,6 +22499,59 @@ mod tests {
         assert_eq!(lowered(&w, 64, true, false).wave_size, None);
         assert_eq!(lowered(&w, 64, false, false).wave_size, Some(64));
         assert_eq!(lowered(&w, 32, true, false).wave_size, None);
+    }
+
+    #[test]
+    fn fast_path_and_title_lds_fences_keep_uav_scope() {
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            V_LSHLREV_V1_2_V0,
+        ];
+        words.extend(DS_WRITE_V1_V0);
+        words.extend(DS_READ_V2_V1_4);
+        words.extend([
+            0xE070_0000, 0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF8A_0000, // s_barrier
+            S_ENDPGM,
+        ]);
+        let buffer = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        for lanes in [64, 128] {
+            let lowered = lower_wave_on_host(
+                &words, vec![root(RootType::Table, 4, 1)], vec![buffer], true, lanes, true,
+            ).unwrap();
+            assert_eq!(lowered.split_barriers, 1);
+            assert_eq!(lowered.barriers, 2);
+            assert_eq!(lowered.uav_fences, 2);
+        }
+    }
+
+    #[test]
+    fn only_the_split_lds_retry_uses_lds_only_schedule_fences() {
+        let mut body = vec![V_LSHLREV_V1_2_V0];
+        body.extend(DS_WRITE_V1_V0);
+        body.extend(DS_READ_V2_V1_4);
+        body.push(0xBF8A_0000); // s_barrier
+        super::super::console_tests::with_body_parts(&body, 128, 512, |parts| {
+            let st = structure::structure_console(parts.p).unwrap();
+            let mut converted = parts.clone();
+            converted.st = &st;
+            let ordinary = super::lower_program(&converted, false, super::Flow::Console, None).unwrap();
+            let retry = super::lower_program(&converted, false, super::Flow::SplitLdsRetry, None).unwrap();
+            assert!(ordinary.synchronized && retry.synchronized);
+            assert_eq!(ordinary.barriers, retry.barriers);
+            assert!(ordinary.uav_fences > 1);
+            assert_eq!(retry.uav_fences, 1, "the explicit title barrier still fences UAVs");
+        }).unwrap();
     }
 
     #[test]

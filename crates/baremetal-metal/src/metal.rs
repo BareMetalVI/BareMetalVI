@@ -436,6 +436,15 @@ impl Buffer {
 }
 
 /// `MTLResidencySet` exists (macOS 15 and later).
+/// Whether the system GPU runs 64-bit image atomics (an `InterlockedMax` on an R32G32_UINT
+/// view): Apple8 GPUs (M2) and later. Apple7 (M1) lacks them, and pipelines that use them fail
+/// at creation (#117). shortcut: the family is the test, as Apple's feature tables give it; Metal
+/// has no query for the atomics themselves.
+pub fn image_atomics_64() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| MTLCreateSystemDefaultDevice().is_some_and(|d| d.supportsFamily(MTLGPUFamily::Apple8)))
+}
+
 fn sets_supported(dev: &Dev) -> bool {
     dev.respondsToSelector(objc2::sel!(newResidencySetWithDescriptor:error:))
 }
@@ -631,7 +640,9 @@ pub(crate) fn load_library(dev: &Dev, lib: &[u8]) -> Result<Retained<ProtocolObj
         let url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()));
         let l = dev.newLibraryWithURL_error(&url);
         let _ = std::fs::remove_file(&file);
-        l.map_err(|e| e.localizedDescription().to_string())
+        let library = l.map_err(|e| e.localizedDescription().to_string())?;
+        crate::memory_trace::record(crate::memory_trace::Activity::Library);
+        Ok(library)
     }
 }
 
@@ -828,10 +839,12 @@ impl Compiler {
         let f = l.newFunctionWithName(&name).ok_or("no function")?;
         let d = MTLComputePipelineDescriptor::new();
         d.setComputeFunction(Some(&f));
-        match &self.archive {
+        let pso = match &self.archive {
             Some(a) => a.compute(&self.dev, &d, &crash_key),
             None => crate::archive::compile_compute(&self.dev, &d, &crash_key, None),
-        }
+        }?;
+        crate::memory_trace::record(crate::memory_trace::Activity::Compute);
+        Ok(pso)
     }
 }
 

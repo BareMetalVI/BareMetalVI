@@ -185,6 +185,8 @@ fn round_switches_are_independent_and_part_of_the_options_cache_key() {
                     "unrelated switch: {flags}, {round}"
                 );
             } else {
+                // The producer (round 2) also writes LDS after the other half reads it in
+                // divergent code, so without its round it is refused for that first (#254).
                 assert!(
                     matches!(
                         result,
@@ -192,8 +194,13 @@ fn round_switches_are_independent_and_part_of_the_options_cache_key() {
                             what: super::lower::DIVERGENT_EXCHANGE,
                             ..
                         })
-                    ),
-                    "{flags}, {round}"
+                    ) || round == 2
+                        && matches!(
+                            result,
+                            Err(crate::ShaderError::Unsupported { what: super::lower::SPLIT_LDS, .. })
+                        ),
+                    "{flags}, {round}: {:?}",
+                    result.as_ref().err()
                 );
             }
         }
