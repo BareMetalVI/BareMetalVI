@@ -1485,7 +1485,7 @@ static FUNCTIONS: Table<24> = {
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
-    Table::new(f)
+    Table::new("pipeline", f)
 };
 
 #[cfg(windows)]
@@ -1673,6 +1673,16 @@ mod changed_descriptor_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The slow-translation line names a container by the hash the pipeline lines print.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn slow_translations_are_named_by_the_shader_hash() {
+        let container = b"a console container";
+        let (hash, stage) = crate::shader_cache::translation_names(container, &Err("refused at 0x10".into()));
+        assert_eq!(hash, super::Shader::new("pixel", container).hash);
+        assert_eq!(stage, "refused");
+    }
+
     #[cfg(any(target_os = "macos", all(windows, feature = "diagnostics")))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
@@ -2104,5 +2114,90 @@ mod pieces_tests {
         assert_eq!(s.at.load(std::sync::atomic::Ordering::Relaxed), 0, "not in title memory");
         s.native().expect("translates");
         s.translate_targets(0b10).expect("translated for an integer mrt1");
+    }
+
+    /// On the native host's path (the container made from the title's pieces, translated with
+    /// the host's options: two host waves of 32 lanes, title memory zero-copy), a whole-wave
+    /// section value without a shape is refused naming the first step the simulation does not
+    /// model; that text is what the refusal log line shows. The group is two 64-lane waves, which
+    /// takes the fast path (lockstep takes it only in the paired form, off by default); a 32-lane
+    /// wave runs in lockstep since #57.
+    #[test]
+    fn the_host_refuses_a_whole_wave_section_naming_its_step() {
+        // A raw UAV of the table at user data 4 (`s4`).
+        let mut uav = [0u8; 32];
+        uav[0] = 0x41;
+        uav[4..6].copy_from_slice(&[3, 3]);
+        uav[16] = 1;
+        uav[20..23].copy_from_slice(&[4, 4, 0]);
+        let program = |step: &[u32]| {
+            let mut code = vec![
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+                0x7E02_0280, // v_mov_b32 v1, 0
+                0xBE82_25C1, // s_or_saveexec_b64 s[2:3], -1
+            ];
+            code.extend_from_slice(step);
+            code.extend([
+                0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+                0xE070_0000,
+                0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+                0xBF81_0000, // s_endpgm
+            ]);
+            test_compute_container_of(&code, &[uav], 5, 128, true)
+        };
+        let prefix = "a whole-wave section step the simulation does not follow: ";
+        for (step, why) in [
+            (&[0x0802_0100][..], "a VALU operation it does not model"), // v_sub_f32 v1, v0, v0
+            // v_mov_b32_dpp v1, v0 row_shr:1: each lane its neighbour's value.
+            (&[0x7E02_02FA, 0xFF01_1100], "a value that is no reduction or prefix"),
+        ] {
+            // Without lockstep's paired retry, which is on by default since #376 and translates
+            // these programs: this checks the refusal of the paths before it.
+            let o = baremetal_shader::emit::Options { paired_waves: false, ..crate::native::shaders::options() };
+            let Err(err) = baremetal_shader::emit::translate_with(&program(step), o) else { panic!("refused") };
+            let err = err.to_string();
+            assert!(err.ends_with(&format!("{prefix}{why} is not supported")), "{err}");
+        }
+    }
+
+    /// Four (pointer, size) pairs of a console compute description's record, as the title lays
+    /// them out: registers, hash, code, metadata.
+    #[test]
+    fn a_record_becomes_an_fspx_part_in_a_container() {
+        let pieces: [Vec<u8>; 4] = [vec![1; 0x1c], vec![2; 0x14], vec![3; 0x40], vec![4; 0x60]];
+        let mut record = Vec::new();
+        for p in &pieces {
+            record.extend((p.as_ptr() as u64).to_le_bytes());
+            record.extend((p.len() as u64).to_le_bytes());
+        }
+        let root = [5u8; 0x24];
+        // SAFETY: four pairs over live vectors.
+        let container =
+            unsafe { compute_container(Some(&root), record.as_ptr()) }.expect("a container");
+        let parsed = baremetal_shader::Container::parse(&container).unwrap();
+        let part = parsed.part(baremetal_shader::FourCC::ACCC).expect("an ACCC part").data;
+        let word = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap()) as usize;
+        assert_eq!(&part[..4], b"FSPX");
+        assert_eq!((word(4), word(8), word(12)), (1, 5, part.len()));
+        let rts0 = baremetal_shader::native::FSPX_ROOT_SIGNATURE;
+        let all = pieces.iter().map(Vec::as_slice).chain([&root[..]]);
+        for (i, (kind, piece)) in [0u32, 1, 6, 7, rts0].into_iter().zip(all).enumerate() {
+            let at = 0x10 + 16 * i;
+            assert_eq!(word(at), kind as usize);
+            let (offset, size) = (word(at + 4), word(at + 8));
+            assert_eq!(&part[offset..offset + size], piece);
+        }
+        // Without a root signature, the four pieces alone.
+        // SAFETY: as above.
+        let bare = unsafe { compute_container(None, record.as_ptr()) }.expect("a container");
+        let parsed = baremetal_shader::Container::parse(&bare).unwrap();
+        let part = parsed.part(baremetal_shader::FourCC::ACCC).expect("an ACCC part").data;
+        assert_eq!(u32::from_le_bytes(part[8..12].try_into().unwrap()), 4);
+        // A missing piece is no container.
+        record[16..24].copy_from_slice(&0u64.to_le_bytes());
+        // SAFETY: as above.
+        assert!(unsafe { compute_container(Some(&root), record.as_ptr()) }.is_none());
     }
 }

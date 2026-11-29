@@ -9,8 +9,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A pull request's own runs supersede each other: a review run for a commit nobody will merge
+  # tells nobody anything, so the group is per ref and the newest run cancels the older.
+  # A push is not the same thing: its verdict is on a commit that is already on the branch, so
+  # cancelling it leaves the branch's state unknown (#259: 41 of 59 push runs on dev were
+  # cancelled, and 3 failures stayed red for up to half an hour because the runs that would have
+  # shown them were replaced). Push runs therefore get a group of their own per commit and queue
+  # on the runner instead of replacing each other.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always

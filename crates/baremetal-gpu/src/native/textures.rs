@@ -53,14 +53,15 @@ pub(super) mod switch {
     /// made without gives the texture all its levels ([`super::Title::full_levels`]). Run T1
     /// (2026-11-27): faces with eyes and hair, the best picture so far.
     pub const COPY_FULL: u32 = 2;
-    /// Switches on unless their variable is `0`.
-    const DEFAULT_ON: u32 = COPY_FULL;
-    /// `BAREMETAL_BAKE_SOURCES=1`: before a draw that takes its textures from the heap at indices
-    /// in its constants, those textures are made, shown and read again (`bake.rs`).
+    /// `BAREMETAL_BAKE_SOURCES` (on unless `0`): before a submission's draws that take textures
+    /// from the heap at indices in their constants or material buffers, those textures are made,
+    /// shown and read (`bake.rs`, #230).
     pub const BAKE_SOURCES: u32 = 4;
-    /// `BAREMETAL_REMIRROR=1`: a texture made again is shown again by every entry that showed it
-    /// ([`super::Title::realize`]).
+    /// `BAREMETAL_REMIRROR` (on unless `0`): a texture made again is shown again by every entry
+    /// that showed it ([`super::Title::realize`], #230).
     pub const REMIRROR: u32 = 8;
+    /// Switches on unless their variable is `0`.
+    const DEFAULT_ON: u32 = COPY_FULL | BAKE_SOURCES | REMIRROR;
     /// `BAREMETAL_BARRIER_OWNERSHIP=1`: enhanced texture barriers from `UNDEFINED` or with
     /// `DISCARD` mark the texture GPU-owned so `Watch` and `unloaded` do not upload stale title memory.
     pub const BARRIER_OWNERSHIP: u32 = 16;
@@ -1195,7 +1196,8 @@ pub struct Tracked<B: ResourceBackend> {
     /// texture, so all-zero fine mips of streamed textures skip detile and `upload_texture`.
     uploaded_mips: u32,
     /// Submission serial (`Title::sync_serial`) through which its memory is probed at submission
-    /// rather than left to the scanner (0: cold), and the hash of its samples when it was last
+    /// rather than left to the scanner (0: cold; `u64::MAX`: until its first write,
+    /// [`awaits_first_write`]), and the hash of its samples when it was last
     /// read whole (a probe that reads others reports a write).
     hot_until: u64,
     probe: Option<crate::native::content_hash::Hash>,
@@ -1254,6 +1256,22 @@ impl<B: ResourceBackend> Tracked<B> {
     fn kept_from_memory(&self) -> bool {
         self.barrier_owned || (self.gpu_written && (self.uploads > 0 || self.info.render_target()))
     }
+}
+
+/// Whether a texture (not a render target) whose first upload was not blank is probed until its
+/// first write, as a blank one is. A movie's planes can be made over old bytes (memory the title
+/// uses again), long before the movie decodes into them; left to the scanner, the host shows those
+/// bytes until its round gets there (seconds, with `BAREMETAL_TEXTURE_SCAN_MBPS`).
+///
+/// Guess: one mip of one or two bytes a texel (so no blocks) that shaders do not write tells
+/// planes from what a world streams, which is too much to probe. shortcuts: one that is never
+/// written is probed for as long as it lives (docs/native-host-2.md, "Movie planes made over old
+/// bytes", has the runs and what it cost); and over 2 KiB a probe reads only samples (whole reads
+/// start at the second upload), so a small first write that misses them, as a glyph cache's can,
+/// still waits for the scanner.
+fn awaits_first_write(info: &TextureInfo) -> bool {
+    let desc = &info.layout.desc;
+    desc.mips == 1 && desc.element_bytes <= 2 && info.flags & UNORDERED_ACCESS == 0
 }
 
 /// The other format of an sRGB pair.
@@ -2519,7 +2537,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if t.hot_until == 0 {
             self.hot_keys.push(owner);
         }
-        t.hot_until = self.sync_serial.wrapping_add(u64::from(HOT)).max(1);
+        // Not shortened: one that awaits its first write stays hot until it.
+        t.hot_until = t.hot_until.max(self.sync_serial.wrapping_add(u64::from(HOT)).max(1));
         if changed {
             PLACED_AGAIN[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.unloaded.insert(owner);
@@ -3154,6 +3173,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         hot_keys.push(key);
                     }
                     t.hot_until = sync_serial.wrapping_add(u64::from(HOT));
+                } else if !r.blank && awaits_first_write(&t.info) {
+                    // Its first upload: hot until it is written, which starts the window above.
+                    if t.hot_until == 0 {
+                        hot_keys.push(key);
+                    }
+                    t.hot_until = u64::MAX;
                 }
                 t.blank = r.blank;
             }
@@ -5134,6 +5159,9 @@ mod offlock_probe_tests {
     }
 
     fn fixture(memory: &[u8], count: usize) -> Title<Recording> {
+        // shortcut: resets the process-wide watch, so these tests must not run in parallel
+        // (`.cargo/config.toml` runs tests serially, #92); give them their own `Watched` to lift it.
+        watch(|w| *w = Watch::default());
         let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
         for key in 0..count { t.textures.insert(key, tracked(memory, key)); }
         t.hot_keys = (0..count).collect();
@@ -5159,6 +5187,34 @@ mod offlock_probe_tests {
         let unchanged = ProbeSample::Hot(streamed.probe.unwrap());
         assert!(apply_probe(&mut streamed, 2, Some(end), unchanged, &mut dirty, &mut whole, &mut spare));
         assert_eq!(streamed.hot_until, 0);
+    }
+
+    /// With `BAREMETAL_PLACED_AGAIN=1`, a texture placed again before its first write is still
+    /// probed until that write; a cold one gets the usual window.
+    #[test]
+    fn a_texture_placed_again_before_its_first_write_is_probed_until_it() {
+        let memory = [0x42; 256];
+        let mut t = fixture(&memory, 2);
+        t.reread_placed = true;
+        t.sync_serial = 7;
+        (t.textures.get_mut(&0).unwrap().hot_until, t.textures.get_mut(&0).unwrap().uploads) = (u64::MAX, 1);
+        t.textures.get_mut(&1).unwrap().hot_until = 0;
+        t.hot_keys = vec![0];
+        t.placed_again(0);
+        t.placed_again(1);
+        assert_eq!(t.textures[&0].hot_until, u64::MAX, "until its first write");
+        assert_eq!(t.textures[&1].hot_until, 7 + u64::from(HOT));
+        assert_eq!(t.hot_keys, [0, 1], "each is in the list once");
+    }
+
+    /// #148: `probe_jobs` takes the process-wide `WATCH.dirty` set, which an earlier test's
+    /// scanner marks (or its own writes) can leave holding keys the next fixture reuses.
+    #[test]
+    fn a_dirty_mark_left_by_an_earlier_test_does_not_reach_the_next_fixture() {
+        watch(|w| w.dirty.extend([0, 3]));
+        let memory = [0x42; 256];
+        let (initial, _) = fixture(&memory, 4).probe_jobs();
+        assert!(initial.is_empty());
     }
 
     #[test]
