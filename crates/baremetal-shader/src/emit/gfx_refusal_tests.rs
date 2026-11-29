@@ -3589,6 +3589,20 @@ fn a_32_lane_program_runs_in_lockstep_with_a_barrier_every_wave_reaches_once() {
     emit_cs(&both, false, 32, false).unwrap();
     let err = emit_cs(&both, false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
+
+    // An early-exit block that writes LDS or memory before `s_endpgm` is not `free`: Metal does
+    // not order an exiting simdgroup's writes against waves released from the barrier (#145).
+    for (label, exit_write, lds) in [
+        ("ds_write_b32 on early exit", &[0xD834_0000u32, 0x0000_0001][..], true),
+        ("global_store_dword on early exit", &[0xDC70_8000u32, 0x0002_0001][..], false),
+    ] {
+        let mut with_write = body.clone();
+        let end = with_write.len() - 1;
+        with_write.splice(end..end, exit_write.iter().copied());
+        emit_cs(&with_write, false, 32, lds).unwrap();
+        let err = emit_cs(&with_write, false, 64, lds).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{label}: {err:?}");
+    }
 }
 
 /// Every lane writes LDS word 0 and the group reads it back after a barrier: a first lane read
@@ -3626,7 +3640,7 @@ fn a_flag_word_past_a_per_thread_array_is_read_alike_by_the_group() {
         panic!("{e}");
     }
     let err = emit_cs(&program(0), false, 64, true).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(err.contains("barrier"), "{err:?}");
+    assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
 }
 
 /// A barrier behind a branch on a user SGPR, with another after the join: every wave of the
@@ -3653,22 +3667,41 @@ fn a_barrier_behind_a_branch_the_whole_group_takes_alike_runs_in_lockstep() {
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
 }
 
-/// A scalar loop counted up to a user SGPR, then a barrier behind a branch on a user SGPR and
-/// one after the join, and further on a branch on a first lane read of a VGPR with no barrier
-/// behind it (the tiled lighting's light loop, `7675b795738af176`, issue #1). The loop's counter
-/// is a join of different values, but every wave leaves the loop at the same pass, so the waves
-/// reach the barrier alike: the branch that splits them comes later and decides no edge into
-/// the loop. With the bound a first lane read of a VGPR, each wave counts to its own: refused.
+/// A scalar loop counted up to a user SGPR or a constant-buffer `s_buffer_load_dword`, then a
+/// barrier behind a branch on a user SGPR and one after the join, and further on a branch on a
+/// first lane read of a VGPR with no barrier behind it (the tiled lighting's light loop,
+/// `7675b795738af176`, issues #1 and #145). The loop's counter is a join of different values,
+/// but every wave leaves the loop at the same pass, so the waves reach the barrier alike: the
+/// branch that splits them comes later and decides no edge into the loop. With the bound a first
+/// lane read of a VGPR, each wave counts to its own: refused.
 #[test]
 fn a_barrier_after_a_scalar_loop_to_a_uniform_bound_runs_in_lockstep() {
-    let program = |own_bound: bool| {
+    let program = |own_bound: bool, cbv_bound: bool| {
         let mut w = SPILLED_JOIN_32.to_vec();
         let end = w.len() - 1;
-        let mut tail = vec![
+        let mut tail = Vec::new();
+        if cbv_bound {
+            tail.extend([
+                0xBE90_0400, // s_mov_b64 s[16:17], s[0:1]
+                0xBE92_03C1, // s_mov_b32 s18, -1
+                0xBE93_03FF,
+                0x3001_4FAC, // s_mov_b32 s19, 0x30014fac
+                0xF420_0388,
+                0xFA00_0000, // s_buffer_load_dword s14, s[16:19], 0
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            ]);
+        }
+        tail.extend([
             0x7E18_0500, // v_readfirstlane_b32 s12, v0
             0xBE8D_0380, // s_mov_b32 s13, 0
             0x808D_810D, // LOOP: s_add_u32 s13, s13, 1
-            if own_bound { 0xBF09_0C0D } else { 0xBF09_040D }, // s_cmp_ge_u32 s13, s12 / s4
+            if own_bound {
+                0xBF09_0C0D // s_cmp_ge_u32 s13, s12
+            } else if cbv_bound {
+                0xBF09_0E0D // s_cmp_ge_u32 s13, s14
+            } else {
+                0xBF09_040D // s_cmp_ge_u32 s13, s4
+            },
             0xBF84_FFFD, // s_cbranch_scc0 LOOP
             0xBF06_8004, // s_cmp_eq_u32 s4, 0
             0xBF85_0001, // s_cbranch_scc1 +1
@@ -3677,15 +3710,59 @@ fn a_barrier_after_a_scalar_loop_to_a_uniform_bound_runs_in_lockstep() {
             0xBF06_800C, // s_cmp_eq_u32 s12, 0
             0xBF85_0001, // s_cbranch_scc1 +1
             0xBF80_0000, // s_nop 0
-        ];
-        w.splice(end..end, tail.drain(..));
+        ]);
+        w.splice(end..end, tail);
         w
     };
-    if let Err(e) = emit_cs(&program(false), false, 64, false) {
+    if let Err(e) = emit_cs(&program(false, false), false, 64, false) {
         panic!("{e}");
     }
-    let err = emit_cs(&program(true), false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    let err = emit_cs(&program(true, false), false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
+
+    // Bound loaded via `s_buffer_load_dword` from a root CBV at `s[0:1]` (`7675b795738af176`'s
+    // constant-buffer light count; rests on `group_split`'s uniform-SMEM-load guess, #145).
+    let cbv_words = program(false, true);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            root_const(2, 3),
+        ],
+        used: vec![crate::native::UsedResource {
+            kind: crate::native::ResourceType::Cbv,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [64, 1, 1] }),
+        code: bytes_of(&cbv_words),
+    };
+    let p = ir::build(&native.code, false, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0; 16]);
+    empty.extend([1, 0, 0, 0]);
+    empty.extend(32u32.to_le_bytes());
+    empty.extend(0u32.to_le_bytes());
+    let c = Container::parse(&empty).unwrap();
+    super::emit_with(&c, &native, &p, &st, &io, &res, Options { wave32_host: true, ..Options::default() })
+        .expect("s_buffer_load_dword loop bound runs in lockstep");
 }
 
 #[test]
