@@ -20634,6 +20634,59 @@ mod tests {
         }
     }
 
+    /// One `s_load_dwordx16` holding an image (dwords 0 to 7) and a constant buffer (dwords 8 to
+    /// 11) that only `s_buffer_load_dword` reads, which the resource pass records as a resource
+    /// used at that scalar load: the image's size field read as data lowers, and the scalar
+    /// load's descriptor operand does not count as reading the CBV as data. Reading a CBV dword
+    /// as data still reports the CBV refusal.
+    #[test]
+    fn image_size_field_beside_cbv_in_one_load_lowers() {
+        let program = |read_sgpr: u32| {
+            vec![
+                0xBE84_0300, // s_mov_b32 s4, s0
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF410_0302,
+                0xFA00_0000, // s_load_dwordx16 s[12:27], s[4:5], 0x0
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x7E00_0280, // v_mov_b32 v0, 0
+                0x7E02_0280, // v_mov_b32 v1, 0
+                0xF000_1F08,
+                0x0003_0200, // image_load v[2:5], v[0:1], s[12:19] dmask:0xf dim:2D unorm
+                0xF420_070A,
+                0xFA00_0000, // s_buffer_load_dword s28, s[20:23], 0x0
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x801D_1C00 | read_sgpr, // s_add_u32 s29, s<read_sgpr>, s28
+                0x7E0C_021D, // v_mov_b32 v6, s29
+                0xD834_0000,
+                0x0000_0600, // ds_write_b32 v0, v6
+                0xD834_0000,
+                0x0000_0200, // ds_write_b32 v0, v2
+                S_ENDPGM,
+            ]
+        };
+        let entry = |kind, at, dwords, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data: 0,
+            slot,
+        };
+        let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)];
+        let used = || vec![entry(ResourceType::Srv, 0, 8, 0), entry(ResourceType::Cbv, 8, 4, 0)];
+        // s14: the image's dword 2 (width's high bits and height).
+        lower_with(&program(14), layout(), used()).unwrap();
+        // s20: the CBV's dword 0.
+        let why = refusal(lower_with(&program(20), layout(), used()));
+        assert!(
+            why.as_deref()
+                .is_some_and(|w| w.contains("a constant buffer's descriptor read as data")),
+            "{why:?}"
+        );
+    }
+
     /// A narrower data-only `s_load_dwordx4` that borrows `uses` from a wider `s_load_dwordx8` at
     /// the same dynamic base skips descriptors at `first >= count` instead of emitting an unused
     /// heap handle and `getDimensions` for descriptors the narrower load never read (#164).
