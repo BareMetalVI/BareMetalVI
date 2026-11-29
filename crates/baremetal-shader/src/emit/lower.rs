@@ -18743,8 +18743,10 @@ impl<'a> Lower<'a> {
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         let live = self.live_edges();
-        // The edges live without following kept values: as `live` was before #5.
-        let direct = if !live.is_empty() && (self.direct_phis.len() < self.read_phis.len() || !self.kept_reads.is_empty()) {
+        // The edges live without following kept values: as `live` was before #5. Always walked:
+        // `live` can reach a kept phi through a join's argument alone (a guarded write read only
+        // by a later join), which neither `read_phis` nor `kept_reads` shows.
+        let direct = if !live.is_empty() {
             self.live_edges_from(&self.direct_phis, false)
         } else {
             live.clone()
