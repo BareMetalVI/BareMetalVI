@@ -2632,7 +2632,7 @@ pub(crate) fn infer_roots(
                 ) else {
                     continue;
                 };
-                if t.high_half(hi, None) {
+                if t.high_half(hi, None) || t.undeclared_carry(lo, hi) {
                     if let Some(n) = t.undeclared_entry_sgpr(lo) {
                         let e = heap_roles.entry(n).or_default();
                         e.0 |= res;
@@ -2834,6 +2834,23 @@ impl Tracer<'_> {
 
     /// If `t` is an additive expression containing exactly one undeclared entry SGPR (`< 106`,
     /// not in `layout`) and no declared address base or PC, returns that SGPR's code.
+    /// `hi` is the carry ([`Self::scc_carry`]) of `lo = s_add_u32 <entry SGPR>, <offset>` for an
+    /// entry SGPR no root parameter declares: the 32-bit heap address a waterfall loop adds the
+    /// first lane's byte offset to (`s_add_u32 lo, heap, off` then `s_add_u32 hi, 0, src_scc`),
+    /// as the title's mesh programs load per-lane descriptors (#11).
+    fn undeclared_carry(&self, lo: Term, hi: Term) -> bool {
+        let Term::Value(lo_v) = lo else { return false };
+        let Some((_, terms)) = self.sop2(lo_v, &["s_add_u32"]) else {
+            return false;
+        };
+        terms.into_iter().any(|x| {
+            matches!(x, Term::Value(v)
+                if matches!(self.inputs[v.0 as usize], Some(Reg::S(n)) if n < 106)
+                    && self.param_value(v).is_none()
+                    && self.scc_carry(lo, hi, v))
+        })
+    }
+
     fn undeclared_entry_sgpr(&self, t: Term) -> Option<u8> {
         let mut found: Option<u8> = None;
         let mut stack = vec![t];
