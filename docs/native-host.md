@@ -109,6 +109,8 @@ Counts are call sites (a call site can be a test). The macOS column is what the 
 
 Why the Wine path is slow here: one 64 KiB view per page (`MapViewOfFile3`) makes every `VirtualProtect` cost a wineserver round trip. The platform page pool avoids it, since one pool is one VM object and a protect over a range of mappings is one call (tested in `one_protect_call_covers_many_mappings_of_a_pool`).
 
+Host pages (malloc, stacks, Metal) are never unmapped or mapped over: [native-host-2.md](native-host-2.md#host-pages-are-never-unmapped-or-mapped-over).
+
 ### Threads and synchronisation
 
 | Win32 | Where | macOS |
