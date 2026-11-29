@@ -24,7 +24,10 @@ extern "system" fn create_device(
     }
     // The native GPU reaches title memory through the physical-page pools.
     #[cfg(target_os = "macos")]
-    baremetal_gpu::resource::use_graphics_memory(super::xmem::graphics_alloc, super::xmem::graphics_free);
+    {
+        baremetal_gpu::resource::use_graphics_memory(super::xmem::graphics_alloc, super::xmem::graphics_free);
+        baremetal_gpu::resource::use_graphics_blocks(super::xmem_blocks::block_alloc, super::xmem_blocks::block_free);
+    }
     #[cfg(windows)]
     baremetal_gpu::on_failure(host_gpu_failed);
     let hr = device::create(adapter, parameters, iid, out);
@@ -66,24 +69,24 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             HleExport {
                 name: "D3D12ConfigureVirtualMemoryX",
-                address: device::configure_virtual_memory as *const () as usize,
+                address: crate::fn_addr!(device::configure_virtual_memory),
             },
             HleExport {
                 name: "D3D12XboxCreateDevice",
-                address: create_device as *const () as usize,
+                address: crate::fn_addr!(create_device),
             },
             HleExport {
                 name: "D3D12SerializeRootSignature",
-                address: baremetal_gpu::root::serialize as *const () as usize,
+                address: crate::fn_addr!(baremetal_gpu::root::serialize),
             },
             HleExport {
                 name: "D3D12SerializeVersionedRootSignature",
-                address: baremetal_gpu::root::serialize_versioned as *const () as usize,
+                address: crate::fn_addr!(baremetal_gpu::root::serialize_versioned),
             },
             // The AMD upscaler's (Series S).
             HleExport {
                 name: "D3D12CreateRootSignatureDeserializer",
-                address: baremetal_gpu::root::create_deserializer as *const () as usize,
+                address: crate::fn_addr!(baremetal_gpu::root::create_deserializer),
             },
             // A data import: the title reads the id at this address.
             HleExport {

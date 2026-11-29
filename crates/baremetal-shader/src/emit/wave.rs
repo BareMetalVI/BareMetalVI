@@ -873,7 +873,7 @@ fn simulate(insts: &[Inst], end: usize, wave: u32, saved: Value) -> Section {
 /// opcode 59). A wave32 prefix sum selects its upper sixteen lanes with `s_bfm_b32 exec_lo, 16,
 /// 16`; a wave64 one the upper row of each half with `s_bitreplicate_b64_b32 exec, 0xff00ff00`,
 /// then the upper half with `s_bfm_b64 exec, 32, 32`.
-fn exec_constant(inst: &Inst) -> Option<u64> {
+pub(super) fn exec_constant(inst: &Inst) -> Option<u64> {
     let name = inst.name();
     if name.starts_with("s_mov_b") {
         return constant(inst);

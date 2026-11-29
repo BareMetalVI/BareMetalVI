@@ -16,6 +16,14 @@ use std::time::{Duration, Instant};
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 
+/// Maximum size of the shared `MTLBinaryArchive` file before [`Archive::open_in`] starts a fresh
+/// one. Because `metal/` outlives translator builds (#19), every translator change whose DXIL
+/// differs adds pipelines while `MTLBinaryArchive` has no entry eviction; left unbounded, start-up
+/// loads and the 5 s background serialisations grow forever. One world run is ~30-80 MiB, so 512
+/// MiB holds several distinct translator iterations before resetting (converted Metal libraries in
+/// `metal/` stay warm across a reset).
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
 pub(crate) struct Archive {
     archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
     list: Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>,
@@ -45,8 +53,26 @@ impl Archive {
     }
 
     fn open_in(dev: &Dev, dir: &std::path::Path) -> Option<Arc<Archive>> {
+        Self::open_in_capped(dev, dir, MAX_ARCHIVE_BYTES)
+    }
+
+    fn open_in_capped(dev: &Dev, dir: &std::path::Path, max_bytes: u64) -> Option<Arc<Archive>> {
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
         let path = dir.join(format!("pipelines-{}.metalarchive", &gpu[..8]));
+        let load_existing = match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > max_bytes => {
+                eprintln!(
+                    "metal: pipeline archive {} ({} MiB) exceeds {} MiB cap; starting a fresh archive",
+                    path.display(),
+                    meta.len() >> 20,
+                    max_bytes >> 20,
+                );
+                let _ = std::fs::remove_file(&path);
+                false
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        };
         let make = |load: bool| {
             let d = MTLBinaryArchiveDescriptor::new();
             if load {
@@ -54,7 +80,7 @@ impl Archive {
             }
             dev.newBinaryArchiveWithDescriptor_error(&d)
         };
-        let archive = match path.exists().then(|| make(true)) {
+        let archive = match load_existing.then(|| make(true)) {
             Some(Ok(a)) => a,
             _ => {
                 let _ = std::fs::remove_file(&path);
@@ -242,6 +268,85 @@ pub(crate) struct Sendable<T>(pub(crate) T);
 // SAFETY: as above; only the compile thread uses them once moved.
 unsafe impl<T> Send for Sendable<T> {}
 
+/// Tracks cumulative core-time spent waiting on out-of-process `MTLCompilerService` pipeline
+/// compiles, including compiles currently in flight across a sampling boundary, so the host CPU
+/// monitor (`baremetal_gpu::native::cpu_watch`) does not mistake our own XPC shader compiles for
+/// unrelated CPU load.
+#[derive(Default)]
+struct CompileClock {
+    in_flight: usize,
+    since: Option<Instant>,
+    elapsed_ns: u64,
+}
+
+impl CompileClock {
+    fn advance(&mut self, now: Instant) {
+        if let Some(prev) = self.since.replace(now)
+            && self.in_flight > 0
+        {
+            let dt = now.saturating_duration_since(prev).as_nanos() as u64;
+            self.elapsed_ns = self
+                .elapsed_ns
+                .saturating_add(dt.saturating_mul(self.in_flight as u64));
+        }
+    }
+
+    fn enter(&mut self, now: Instant) {
+        self.advance(now);
+        self.in_flight += 1;
+    }
+
+    fn leave(&mut self, now: Instant) {
+        self.advance(now);
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    fn total(&mut self, now: Instant) -> Duration {
+        self.advance(now);
+        Duration::from_nanos(self.elapsed_ns)
+    }
+}
+
+static COMPILE_CLOCK: std::sync::Mutex<CompileClock> = std::sync::Mutex::new(CompileClock {
+    in_flight: 0,
+    since: None,
+    elapsed_ns: 0,
+});
+
+/// Counts a compile thread's wall time while inside a Metal pipeline compile call: in-process CPU
+/// inside that call is also in `getrusage(RUSAGE_SELF)`, and a compile that never returns past
+/// [`COMPILE_DEADLINE`] keeps counting as one busy core, both erring toward making `cpu_watch`
+/// quieter rather than false-warning.
+struct CompileSpan;
+
+impl CompileSpan {
+    fn enter() -> Self {
+        COMPILE_CLOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enter(Instant::now());
+        Self
+    }
+}
+
+impl Drop for CompileSpan {
+    fn drop(&mut self) {
+        COMPILE_CLOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .leave(Instant::now());
+    }
+}
+
+/// Cumulative core-time spent in Metal XPC pipeline compiles by this process, including any
+/// compiles still in flight at the moment of the call.
+pub fn compile_cpu_time() -> Duration {
+    COMPILE_CLOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .total(Instant::now())
+}
+
 fn compile_with_deadline<P: 'static>(
     what: &str,
     crash_key: &str,
@@ -258,7 +363,10 @@ fn compile_within<P: 'static>(
     kept: Option<Kept>,
     compile: impl FnOnce() -> Result<P, String> + Send + 'static,
 ) -> Result<P, String> {
-    let job = move || Sendable(compile());
+    let job = move || {
+        let _compiling = CompileSpan::enter();
+        Sendable(compile())
+    };
     let late_key = crash_key.to_owned();
     let started = Instant::now();
     let made = with_deadline(deadline, job, move |r| {
@@ -420,6 +528,24 @@ mod tests {
     }
 
     #[test]
+    fn compile_clock_integrates_overlapping_and_in_flight_compiles() {
+        let t0 = Instant::now();
+        let mut clock = CompileClock::default();
+        assert_eq!(clock.total(t0), Duration::ZERO);
+
+        clock.enter(t0);
+        clock.enter(t0 + Duration::from_secs(1));
+        // Sampled while both compiles are still running: 1s * 1 + 2s * 2 = 5s.
+        assert_eq!(clock.total(t0 + Duration::from_secs(3)), Duration::from_secs(5));
+
+        clock.leave(t0 + Duration::from_secs(4));
+        clock.leave(t0 + Duration::from_secs(6));
+        // Total: (4 - 0) + (6 - 1) = 9s, and idle time afterwards adds nothing.
+        assert_eq!(clock.total(t0 + Duration::from_secs(6)), Duration::from_secs(9));
+        assert_eq!(clock.total(t0 + Duration::from_secs(10)), Duration::from_secs(9));
+    }
+
+    #[test]
     fn recognizes_reported_metal_compiler_failures() {
         assert!(is_compiler_crash("Compiler encountered an internal error"));
         assert!(is_compiler_crash("Compilation failed: Compiler encountered an internal error."));
@@ -499,6 +625,37 @@ mod tests {
         m.dev
             .newComputePipelineStateWithDescriptor_options_reflection_error(&d, MTLPipelineOption::FailOnBinaryArchiveMiss, None)
             .expect("the pipeline kept late is in the reopened archive");
+    }
+
+    #[test]
+    fn an_archive_over_the_size_cap_starts_fresh() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let first = Archive::open_in_capped(&dev, dir.path(), u64::MAX).unwrap();
+        first.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        first.save();
+        let path = first.path.clone();
+        drop(first);
+
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size > 1);
+
+        // At the cap (`len <= max_bytes`), the cached pipeline stays.
+        let kept = Archive::open_in_capped(&dev, dir.path(), size).unwrap();
+        assert!(kept.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some());
+        drop(kept);
+
+        // Past the cap (`len > max_bytes`), `open_in` removes the file and opens an empty archive
+        // that still compiles, stores and saves new pipelines cleanly.
+        let reset = Archive::open_in_capped(&dev, dir.path(), size - 1).unwrap();
+        assert!(!path.exists());
+        assert!(reset.archived_mesh(&dev, &mesh_descriptor(&dev)).is_none());
+        reset.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        reset.save();
+        drop(reset);
+
+        let reopened = Archive::open_in_capped(&dev, dir.path(), u64::MAX).unwrap();
+        assert!(reopened.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some());
     }
 
     #[test]

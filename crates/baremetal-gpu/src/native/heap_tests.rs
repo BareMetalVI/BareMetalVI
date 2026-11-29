@@ -3457,3 +3457,69 @@ fn formatted_and_dword_stores_through_structured_and_typed_buffer_views() {
     let bad: Vec<_> = report.iter().filter(|r| !r.contains(" 128/128 ")).collect();
     assert!(bad.is_empty(), "{report:#?}");
 }
+
+/// `BAREMETAL_TRACE_IC`'s snapshot (`ic_trace::copy_view`): a typed view is copied on the GPU, in
+/// list order after a dispatch that writes it, into a row of an `R32Uint` texture of the host's
+/// own, and read back from its first element; a row no copy reaches keeps the fill. The dispatch
+/// adds 5 to element 1 of the view (`CS_TYPED_ATOMIC_ADD`): the copy shows the value after it.
+#[test]
+fn the_irradiance_cache_trace_copies_a_view_after_the_dispatch_that_writes_it() {
+    use crate::native::host::EntryView;
+    use crate::native::ic_trace::{ROW_WORDS, UNWRITTEN, copy_view, view_words};
+    use super::addr_tests::{Fixture, VA_A, halves};
+    let mut uav0 = [0u8; 32];
+    uav0[0] = 0x41;
+    uav0[4..6].copy_from_slice(&[3, 3]);
+    uav0[16] = 1;
+    uav0[20..23].copy_from_slice(&[4, 4, 0]);
+    let mut uav1 = uav0;
+    uav1[8] = 8;
+    let cs = shaders::translate(&crate::pipeline::test_compute_container(CS_TYPED_ATOMIC_ADD, &[uav0, uav1], 7)).unwrap();
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let records = vec![0u32; 8 * 4];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    // Entry 1: a raw view of 1,024 dwords at VA_A + 0x1000.
+    let mut raw_out = [0u32; 16];
+    (raw_out[1], raw_out[4], raw_out[8]) = (1, 1024, 1);
+    [raw_out[10], raw_out[11]] = halves(VA_A + 0x1000);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &raw_out, start + 32);
+    assert!(t.host.mirror(start + 32).unwrap());
+    // Entry 0: R32_UINT, first element 4 (byte 16), 8 elements.
+    let mut view = [0u32; 16];
+    (view[0], view[1], view[2], view[4]) = (42, 1, 4, 8);
+    [view[10], view[11]] = halves(VA_A);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, start);
+    assert!(t.host.mirror(start).unwrap());
+    f.put(0x2_0000, &[7u32, 10, 100, 1000, 11, 12, 13, 14, 15, 16, 17, 18]);
+
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "atomic") else { panic!("{:?}", t.shaders) };
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&heap), None);
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_table(0, &heap, 0);
+    l.dispatch(1, 1, 1).unwrap();
+    let entry = t.host.entry_view(l.compute_args(), 0, 0).expect("entry 0 is a buffer view");
+    assert!(matches!(entry, EntryView::Buffer { addr, size: 32, element: 4, format: Some(Format::R32Uint) } if addr == VA_A + 16), "{entry:?}");
+    let mut desc = TextureDesc::d2(Format::R32Uint, ROW_WORDS, 2);
+    desc.mips = 1;
+    let tex = t.host.texture(&desc).unwrap();
+    let fill: Vec<u8> = std::iter::repeat_n(UNWRITTEN.to_le_bytes(), ROW_WORDS * 2).flatten().collect();
+    t.host.backend.upload_texture(&tex, 0, 0, &fill, ROW_WORDS * 4, fill.len());
+    let region = copy_view(&mut l, &tex, 1, "counters", entry).expect("a region");
+    super::run(&t.host, &[&l]);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let mut raw = vec![0u8; ROW_WORDS * 4 * 2];
+    let n = raw.len();
+    t.host.backend.read_texture(&tex, 0, 0, &mut raw, ROW_WORDS * 4, n);
+    let (words, landed) = view_words(&raw, 1, &region);
+    assert!(landed);
+    assert_eq!(&words[..8], [11, 17, 13, 14, 15, 16, 17, 18]);
+    assert_eq!(f.get(0x2_1000, 2), [12, 17], "the old value and the one loaded after the add");
+    let unreached = crate::native::ic_trace::Region { skip: 0, len: 64, ..region.clone() };
+    assert!(!view_words(&raw, 0, &unreached).1, "row 0 keeps the fill");
+    drop(records);
+}
