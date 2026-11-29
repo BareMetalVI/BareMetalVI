@@ -138,6 +138,9 @@ pub(crate) struct Lowered {
     /// The wave reduction calls, with their constant arguments.
     #[cfg(test)]
     pub wave_active_calls: Vec<(String, Vec<Option<i64>>)>,
+    /// The raw buffer loads, with their constant arguments.
+    #[cfg(test)]
+    pub raw_loads: Vec<(String, Vec<Option<i64>>)>,
     /// Live f32 multiplies, including the inclusive and cross-wave prefix steps.
     #[cfg(test)]
     pub float_multiplies: usize,
@@ -1666,6 +1669,13 @@ impl<'a> Lower<'a> {
             }
             if a.param == CODE {
                 (None, off)
+            } else if self.x.native.layout.get(a.param).is_some_and(|p| p.root == RootType::ResourceHeap) {
+                // The view addresses' load reads whole dwords at the byte offset rounded down.
+                if sub.is_none() && a.offset % 4 != 0 {
+                    return Err("a per-lane dword read of the resource heap not 4-byte aligned");
+                }
+                self.heap_words_held(inst, &a, bytes, (b, i))?;
+                (Some(self.s.view_addresses_handle()), off)
             } else {
                 let src = Source::Built {
                     address: a,
@@ -1742,6 +1752,137 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// Whether a global load of `bytes` at `a` (the load at `site`), in the resource heap's own
+    /// bytes (a descriptor read as numbers in each lane, `GetDimensions` of a heap-indexed
+    /// buffer), reads only dwords the view addresses hold at the same byte offset (32 bytes a heap
+    /// index, as the heap): a buffer's address low (dword 0), record count (dword 2) and type word
+    /// (dword 3), as [`Self::view_addresses`] reads a scalar load of fewer than eight dwords.
+    /// Dword 1 (the table holds a texture's as width bits only, #407) and dwords 4-7 stay refused.
+    /// The address registers, and the copies and additions resource tracking followed in them
+    /// down to the dynamic term, must be written in every lane the load runs in: lanes a
+    /// narrower EXEC skipped keep an older address, which the traced offset does not give.
+    fn heap_words_held(&self, inst: &Inst, a: &Address, bytes: u32, site: Site) -> Result<(), Why> {
+        let lanes = self.lanes_of(site);
+        let Fields::Flat { addr: Some(Operand::Vector { reg, .. }), saddr, .. } = inst.fields else {
+            return Err("a global address not in VGPRs");
+        };
+        let regs = if matches!(saddr, Some(Operand::Scalar { code, .. }) if code != NULL) { 1 } else { 2 };
+        if !(0..regs).all(|k| inst.read(Reg::V(reg + k)).is_some_and(|v| self.lanes_written(v, a.dynamic, lanes, 8))) {
+            return Err("a per-lane read of the resource heap at an address written in fewer lanes than the load");
+        }
+        match a.dynamic {
+            None if (a.offset as i32) < 0 => return Err("a per-lane read before the resource heap"),
+            Some(d) if self.low_zeros(d, 6, self.lanes_of(site)) < 5 => {
+                return Err("a per-lane read of the resource heap at an offset not in whole descriptors");
+            }
+            _ => {}
+        }
+        // Byte by byte, modulo 2^32 as the address adds: a read across 2^32 (a negative offset)
+        // checks every dword it touches.
+        for word in (0..bytes).map(|k| a.offset.wrapping_add(k) / 4 % 8) {
+            match word {
+                0 | 2 | 3 => {}
+                1 => return Err("a per-lane read of a heap descriptor's dword 1 (a buffer's swizzle or a texture's width, #407)"),
+                _ => return Err("a view address field the table gives as 0: a dword past a buffer's descriptor"),
+            }
+        }
+        Ok(())
+    }
+
+    /// The lanes, beyond reaching it, where the vector instruction at `site` writes, as
+    /// [`Self::guard`] takes them; `None` for every lane (and for scalar instructions).
+    fn lanes_of(&self, (b, i): Site) -> Option<Bool> {
+        if matches!(self.x.p.blocks[b].insts[i].fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) {
+            return None;
+        }
+        if self.console_cf {
+            self.x.st.execs[b].get(i).copied().flatten().filter(|&e| e != Bool::TRUE)
+        } else {
+            self.x.st.guards[b][i]
+        }
+    }
+
+    /// Whether the definition at `site` writes every lane of `lanes` (`None`: all).
+    fn writes_lanes(&self, site: Site, lanes: Option<Bool>) -> bool {
+        match (self.lanes_of(site), lanes) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(d), Some(l)) => d == l || !self.x.st.bools.meet(&[(l, true), (d, false)]),
+        }
+    }
+
+    /// Whether every definition from VGPR value `v` down to `stop` writes every lane of `lanes`:
+    /// through each VALU definition's source VGPRs and each phi's arguments, `depth` steps deep
+    /// (deeper is not proved). Other definitions and inputs end the walk.
+    fn lanes_written(&self, v: Value, stop: Option<Value>, lanes: Option<Bool>, depth: u8) -> bool {
+        if Some(v) == stop {
+            return true;
+        }
+        let Some(site) = self.def_site(v) else {
+            let phi = self.def_block.get(&v).and_then(|&b| self.x.p.blocks[b].phis.iter().find(|ph| ph.value == v));
+            return phi.is_none_or(|ph| depth > 0 && ph.args.iter().all(|&x| self.lanes_written(x, stop, lanes, depth - 1)));
+        };
+        let inst = &self.x.p.blocks[site.0].insts[site.1];
+        // The source VGPRs only: `reads` also holds the destination's old value, which only
+        // lanes the definition skips keep.
+        let sources = match &inst.fields {
+            Fields::Valu(x) => &x.src[..],
+            _ => &[],
+        };
+        depth > 0
+            && self.writes_lanes(site, lanes)
+            && sources.iter().all(|&o| match o {
+                Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
+                    inst.read(Reg::V(reg + k)).is_some_and(|x| self.lanes_written(x, stop, lanes, depth - 1))
+                }),
+                _ => true,
+            })
+    }
+
+    /// Low bits of 32-bit `v` known to be 0 (moves, constant shifts, masks, products and sums
+    /// of such values), followed `depth` definitions deep, in every lane of `lanes` (`None`: all).
+    /// A definition writing fewer lanes leaves the others their old value, so it proves nothing.
+    fn low_zeros(&self, v: Value, depth: u8, lanes: Option<Bool>) -> u32 {
+        let Some(site) = self.def_site(v).filter(|_| depth > 0) else {
+            return 0;
+        };
+        if !self.writes_lanes(site, lanes) {
+            return 0;
+        }
+        let inst = &self.x.p.blocks[site.0].insts[site.1];
+        let src: &[Operand] = match &inst.fields {
+            Fields::Sop { src, .. } => src,
+            Fields::Valu(x)
+                if x.sdwa.is_none() && x.dpp.is_none() && x.neg == 0 && x.abs == 0 && x.omod == 0 && !x.clamp =>
+            {
+                &x.src
+            }
+            _ => return 0,
+        };
+        let z = |k: usize| match src.get(k) {
+            Some(&Operand::Vector { reg, dwords: 1 }) => {
+                inst.read(Reg::V(reg)).map_or(0, |x| self.low_zeros(x, depth - 1, lanes))
+            }
+            Some(&o @ Operand::Scalar { .. }) => {
+                sgpr_operand(inst, o).map_or(0, |x| self.low_zeros(x, depth - 1, lanes))
+            }
+            Some(o) => Self::const_u32(o).map_or(0, u32::trailing_zeros),
+            None => 0,
+        };
+        let shift = |k: usize| src.get(k).and_then(Self::const_u32).map(|s| s & 31);
+        let zeros = match (inst.name(), src.len()) {
+            ("v_mov_b32" | "s_mov_b32", 1) => z(0),
+            ("v_lshlrev_b32", 2) => shift(0).map_or(0, |s| z(1) + s),
+            ("s_lshl_b32", 2) => shift(1).map_or(0, |s| z(0) + s),
+            ("v_lshl_add_u32", 3) => shift(1).map_or(0, |s| (z(0) + s).min(z(2))),
+            ("v_and_b32" | "s_and_b32", 2) => z(0).max(z(1)),
+            ("v_mul_lo_u32" | "v_mul_u32_u24" | "s_mul_i32", 2) => z(0) + z(1),
+            ("v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32" | "s_add_u32" | "s_add_i32", 2) => z(0).min(z(1)),
+            _ => 0,
+        };
+        zeros.min(32)
     }
 
     /// The 64-bit address a `global_*` instruction accesses in each lane:
@@ -2450,6 +2591,8 @@ impl<'a> Lower<'a> {
             wave_read_lane_calls: self.s.m.written_call_args("dx.op.waveReadLaneAt"),
             #[cfg(test)]
             wave_active_calls: self.s.m.written_call_args("dx.op.waveActiveOp"),
+            #[cfg(test)]
+            raw_loads: self.s.m.written_call_args("dx.op.rawBufferLoad"),
             #[cfg(test)]
             float_multiplies: self.s.m.written_bin_ops(self.s.t.f32, Bin::Mul),
             #[cfg(test)]
@@ -18324,6 +18467,11 @@ impl<'a> Lower<'a> {
 
     /// The instruction writing `v`.
     fn def_inst(&self, v: Value) -> Option<&'a Inst> {
+        self.def_site(v).map(|(b, i)| &self.x.p.blocks[b].insts[i])
+    }
+
+    /// Where the instruction writing `v` is.
+    fn def_site(&self, v: Value) -> Option<Site> {
         let b = *self.def_block.get(&v)?;
         // Through an index: a block of thousands of instructions was walked for every value.
         let defs = self.defs.get_or_init(|| {
@@ -18337,7 +18485,7 @@ impl<'a> Lower<'a> {
             }
             defs
         });
-        defs.get(&v).filter(|d| d.0 == b).map(|&(b, i)| &self.x.p.blocks[b].insts[i])
+        defs.get(&v).filter(|d| d.0 == b).copied()
     }
 
     /// The constant `v` holds, `env` giving phi values: moves of constants.
