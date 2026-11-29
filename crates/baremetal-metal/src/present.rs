@@ -120,6 +120,8 @@ pub struct Surface {
     /// The texture of the last drawable presented, readable when the layer is not frame-buffer
     /// only (the tests read their pixels from it).
     last: RefCell<Option<Retained<ProtocolObject<dyn MTLTexture>>>>,
+    /// The MetalFX spatial scaler of each picture and drawable seen (`BAREMETAL_UPSCALER=8`).
+    metalfx: crate::metalfx::Spatial,
     /// Frames presented.
     frames: std::cell::Cell<u64>,
     /// `BAREMETAL_COUNT_GREEN` state: pixel probes of frames the GPU has not finished, and pacing.
@@ -364,6 +366,7 @@ impl PresentBackend for Metal {
             library,
             pipelines: RefCell::default(),
             last: RefCell::default(),
+            metalfx: Default::default(),
             frames: Default::default(),
             green: Default::default(),
         })
@@ -422,33 +425,44 @@ impl PresentBackend for Metal {
             // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
             // swap chain holds display values).
             let src = first.view_without_srgb(self);
-            let pass = MTLRenderPassDescriptor::new();
-            // SAFETY: colour attachment 0 always exists.
-            let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-            a.setTexture(Some(&target));
-            a.setLoadAction(MTLLoadAction::DontCare);
-            a.setStoreAction(MTLStoreAction::Store);
-            // The pipelines are made before the encoder: one that fails returns with no encoder
-            // open (#477). The guard ends the encoder on any other way out.
-            let states = (0..sources.len())
-                .map(|i| pipeline(self, surface, target.pixelFormat(), i > 0))
-                .collect::<Result<Vec<_>, _>>()?;
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
-            let e = Encoding::new(
-                cb.renderCommandEncoderWithDescriptor(&pass)
-                    .ok_or("no render encoder")?,
-            );
-            for (i, (source, state)) in sources.iter().zip(&states).enumerate() {
-                let view = if i == 0 { src.clone() } else { source.view_without_srgb(self) };
-                e.setRenderPipelineState(state);
-                // SAFETY: slot 0 of the fragment stage takes the source texture.
-                unsafe { e.setFragmentTexture_atIndex(Some(&view), 0) };
-                // SAFETY: three vertices, no buffers.
-                unsafe {
-                    e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3)
-                };
+            // `BAREMETAL_UPSCALER=8`: Apple's MetalFX spatial scaler writes the drawable from the
+            // title's picture (metalfx.rs, #283), and the pass below blends the planes after it
+            // over what it wrote. Without it (or off a Mac without the framework) the pass draws
+            // the picture itself, as with 6.
+            let upscaled =
+                crate::metalfx::spatial() && surface.metalfx.upscale(self, &src, &target, &cb);
+            let planes: &[&Texture] = if upscaled { &sources[1..] } else { sources };
+            if !planes.is_empty() {
+                let pass = MTLRenderPassDescriptor::new();
+                // SAFETY: colour attachment 0 always exists.
+                let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+                a.setTexture(Some(&target));
+                // The scaler has written the target; the pass keeps it and blends over it.
+                a.setLoadAction(if upscaled { MTLLoadAction::Load } else { MTLLoadAction::DontCare });
+                a.setStoreAction(MTLStoreAction::Store);
+                // The pipelines are made before the encoder: one that fails returns with no
+                // encoder open (#477). The guard ends the encoder on any other way out.
+                let states = (0..planes.len())
+                    .map(|i| pipeline(self, surface, target.pixelFormat(), upscaled || i > 0))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let e = Encoding::new(
+                    cb.renderCommandEncoderWithDescriptor(&pass)
+                        .ok_or("no render encoder")?,
+                );
+                for (i, (source, state)) in planes.iter().zip(&states).enumerate() {
+                    let view =
+                        if !upscaled && i == 0 { src.clone() } else { source.view_without_srgb(self) };
+                    e.setRenderPipelineState(state);
+                    // SAFETY: slot 0 of the fragment stage takes the source texture.
+                    unsafe { e.setFragmentTexture_atIndex(Some(&view), 0) };
+                    // SAFETY: three vertices, no buffers.
+                    unsafe {
+                        e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3)
+                    };
+                }
+                e.end();
             }
-            e.end();
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
             let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable);
             if FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {

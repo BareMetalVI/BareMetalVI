@@ -34,7 +34,11 @@
 //!   but it is left out here: at 0.5 on Series S FidelityFX's jitter phase
 //!   count came back 0 and the title divided by it (+0x28f03e8).
 //! - **Upscaler.** `BAREMETAL_UPSCALER=<kind>` makes the picker return
-//!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
+//!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX, 8 MetalFX
+//!   spatial — the host's present pass then upscales the picture with Apple's
+//!   MetalFX (crates/baremetal-metal/src/metalfx.rs), not the title's pass.
+//!   What the title's own pass makes of kind 8 is a guess this run measures
+//!   in the game; the host's upscale is the present pass's, either way.
 // Ported from avatarmanz/baremetal-7900XTX (crates/baremetal-loader/src/resolution.rs,
 // commit e151e71 and its follow-up for the back buffer pool check), GPL-3.0-or-later.
 
@@ -96,20 +100,24 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
         .filter(|s| (0.5..=1.0).contains(s))
 }
 
-/// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
+/// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own), 7 (FidelityFX) or 8 (MetalFX
+/// spatial: the host's present pass, `baremetal-metal`'s `metalfx`).
 pub fn asked_upscaler() -> Option<u32> {
     let spec = baremetal_core::switches::UPSCALER.var().ok()?;
-    let kind = spec
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|k| matches!(k, 6 | 7));
+    let kind = parse_upscaler(&spec);
     if kind.is_none() {
         eprintln!(
-            "baremetal: BAREMETAL_UPSCALER={spec}: expected 6 (the title's own) or 7 (FidelityFX)"
+            "baremetal: BAREMETAL_UPSCALER={spec}: expected 6 (the title's own), 7 (FidelityFX) or 8 (MetalFX spatial)"
         );
     }
     kind
+}
+
+pub fn parse_upscaler(spec: &str) -> Option<u32> {
+    spec.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|k| matches!(k, 6..=8))
 }
 
 /// A place to change: its offset in the image and the bytes there
@@ -451,6 +459,11 @@ mod tests {
         assert_eq!(parse_render_scale("1"), Some(1.0));
         assert_eq!(parse_render_scale("0.4"), None);
         assert_eq!(parse_render_scale("1.5"), None);
+        assert_eq!(parse_upscaler("6"), Some(6));
+        assert_eq!(parse_upscaler("7"), Some(7));
+        assert_eq!(parse_upscaler(" 8 "), Some(8));
+        assert_eq!(parse_upscaler("5"), None);
+        assert_eq!(parse_upscaler("FidelityFX"), None);
     }
 
     /// The calls and loads in the bytes compared are the ones the
@@ -511,6 +524,7 @@ mod tests {
         assert_eq!(own[6..], 0.5f32.to_le_bytes());
         assert_eq!(OWN_SCALE.bytes[6..], (2.0f32 / 3.0).to_le_bytes());
         assert_eq!(picker_code(7), [0xb8, 7, 0, 0, 0, 0xc3]);
+        assert_eq!(picker_code(8), [0xb8, 8, 0, 0, 0, 0xc3]);
         assert_eq!(
             pool_check_code(),
             [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]
