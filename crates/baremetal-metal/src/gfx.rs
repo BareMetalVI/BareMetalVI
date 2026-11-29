@@ -2663,23 +2663,24 @@ fn color_attachments(arr: &MTLRenderPipelineColorAttachmentDescriptorArray, d: &
 impl Metal {
     /// Debugging: level 0 of a depth texture's depth plane as the GPU has it now (32-bit floats,
     /// or 16-bit normalised values), read through a command buffer of its own that this waits
-    /// for. False if it was not read. A depth texture gives no bytes to `read_texture`.
-    pub fn debug_read_depth(&self, t: &Texture, out: &mut [u8]) -> bool {
+    /// for. The bytes a texel takes, or `None` if it was not read. A depth texture gives no bytes
+    /// to `read_texture`.
+    pub fn debug_read_depth(&self, t: &Texture, out: &mut [u8]) -> Option<usize> {
         let (texel, options) = match t.tex.pixelFormat() {
             MTLPixelFormat::Depth32Float_Stencil8 => (4, MTLBlitOption::DepthFromDepthStencil),
             MTLPixelFormat::Depth32Float => (4, MTLBlitOption::None),
             MTLPixelFormat::Depth16Unorm => (2, MTLBlitOption::None),
-            _ => return false,
+            _ => return None,
         };
         let (w, h) = (t.tex.width(), t.tex.height());
         let len = w * h * texel;
         if len == 0 || out.len() < len {
-            return false;
+            return None;
         }
-        let Some(buf) = self.dev.newBufferWithLength_options(len.next_multiple_of(4096), MTLResourceOptions::StorageModeShared) else { return false };
-        let Some(queue) = self.dev.newCommandQueue() else { return false };
-        let Some(cb) = queue.commandBuffer() else { return false };
-        let Some(e) = cb.blitCommandEncoder() else { return false };
+        let buf = self.dev.newBufferWithLength_options(len.next_multiple_of(4096), MTLResourceOptions::StorageModeShared)?;
+        let queue = self.dev.newCommandQueue()?;
+        let cb = queue.commandBuffer()?;
+        let e = cb.blitCommandEncoder()?;
         // SAFETY: the region is level 0 of the texture, and its rows fit the buffer.
         unsafe {
             e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
@@ -2699,11 +2700,11 @@ impl Metal {
         cb.commit();
         cb.waitUntilCompleted();
         if cb.status() != MTLCommandBufferStatus::Completed {
-            return false;
+            return None;
         }
         // SAFETY: the buffer holds `len` bytes the GPU has finished writing.
         out[..len].copy_from_slice(unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), len) });
-        true
+        Some(texel)
     }
 }
 
