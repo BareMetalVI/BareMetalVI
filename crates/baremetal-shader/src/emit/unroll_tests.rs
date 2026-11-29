@@ -91,6 +91,37 @@ fn a_counted_loop_with_a_barrier_is_copied_once_a_trip() {
     assert_eq!(one.len(), w.len() * 4);
 }
 
+/// [`counted`] with `start` in place of its first word and `step` in place of its `s_add_i32`.
+fn stepped(start: u32, step: u32, limit_word: u32) -> Vec<u32> {
+    let mut w = counted(0x80, limit_word);
+    w[0] = start;
+    w[14] = step;
+    w
+}
+
+#[test]
+fn a_loop_halving_its_counter_is_copied_once_a_trip() {
+    // From 512 by `s_lshr_b32` until 0: 10 trips (more than 8, the limit before #288).
+    let lshr = stepped(0xB021_0200, 0x9021_8121, 0xBF06_8021);
+    // From 48 by `s_ashr_i32` while not below 6: 4 trips.
+    let ashr = stepped(0xBEA1_03B0, 0x9121_8121, 0xBF04_8621);
+    for (w, trips) in [(lshr, 10), (ashr, 4)] {
+        let got = barrier_loops(&bytes(&w), true, 16).expect("unrolled");
+        let mut want = w[..3].to_vec();
+        for _ in 0..trips {
+            want.extend(&w[3..17]);
+            *want.last_mut().unwrap() = S_NOP;
+        }
+        want.push(S_ENDPGM);
+        assert_eq!(got, bytes(&want), "{trips} trips");
+    }
+    // An arithmetic shift of a negative counter keeps its sign: -16 >> 1 is below 6 at once (one
+    // trip), where a logical shift would make it huge.
+    let negative = stepped(0xBEA1_03D0, 0x9121_8121, 0xBF04_8621); // s_mov_b32 s33, -16
+    let one = barrier_loops(&bytes(&negative), true, 16).expect("unrolled");
+    assert_eq!(one.len(), negative.len() * 4);
+}
+
 #[test]
 fn a_loop_whose_trips_are_not_constant_is_kept() {
     // s33 starts at the user SGPR s4 (`s_mov_b32 s33, s4`): each group may differ.
