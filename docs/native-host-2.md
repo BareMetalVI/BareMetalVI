@@ -920,6 +920,13 @@ Notes:
   The last three were found in review of the first version, which took the first two as
   uniform (made under the read's own EXEC; the accumulator's own read not counted) and did not
   cover one host wave.
+* **Helper lanes (#147).** A pixel program under a narrowed EXEC takes the EXEC route too. A
+  helper lane inside the read's guard now takes its own value there, as on the plain path
+  (`helper_reads_own`): the host's ballot leaves helper lanes out, so with only helpers left in
+  EXEC no lane matched and a waterfall loop ran to its limit. A helper outside the guard keeps
+  the first lane's value, as the console's wave-wide SGPR has it. Test:
+  `emit::tests::a_helper_lane_reads_its_own_value_under_a_narrowed_first_lane_read`. No program
+  in the 21,579-shader world corpus reaches this path today.
 
 ### A guarded write that keeps a value with no DXIL form
 

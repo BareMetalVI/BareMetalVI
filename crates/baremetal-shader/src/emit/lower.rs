@@ -104,6 +104,11 @@ pub(crate) struct Lowered {
     /// Heap handles written.
     #[cfg(test)]
     pub heap_handles: u32,
+    /// Calls of `dx.op.isHelperLane` ([`Lower::helper_reads_own`], #147): the DXIL bitcode is
+    /// bit-packed (unabbreviated VBR6 records), so a function's name does not appear as a
+    /// literal byte string in it; this counts the calls structurally instead.
+    #[cfg(test)]
+    pub helper_lane_calls: usize,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
@@ -507,6 +512,9 @@ struct Lower<'a> {
     /// Whether the instruction being lowered runs under an EXEC narrower than the lanes that
     /// reach it (the structure's guard), set even where its result is scalar and unguarded.
     narrowed_exec: bool,
+    /// A pixel program's first lane read under a guard: the lanes inside it, where a helper lane
+    /// takes its own value ([`Self::helper_reads_own`]).
+    first_lane_inside: Option<V>,
     /// Set while a guarded write reads the old value it keeps, which is no read of that value's
     /// own kept values.
     keeping: bool,
@@ -1431,6 +1439,7 @@ impl<'a> Lower<'a> {
             whole_writes: Set::default(),
             reading_exec: None,
             narrowed_exec: false,
+            first_lane_inside: None,
             keeping: false,
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
@@ -2412,6 +2421,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             heap_handles: self.s.m.written_calls("dx.op.createHandleFromHeap") as u32,
+            #[cfg(test)]
+            helper_lane_calls: self.s.m.written_calls("dx.op.isHelperLane.i1"),
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
@@ -3757,7 +3768,8 @@ impl<'a> Lower<'a> {
             }
         };
         match &inst.fields {
-            // A VALU result's bit is 0 in lanes outside EXEC.
+            // guess: a compare's bit or a carry-out is 0 in lanes outside EXEC (native-host-2.md,
+            // "A lane mask read after a loop its lanes leave apart").
             Fields::Valu(_) => Zero,
             Fields::Sop { src, .. } => {
                 let name = inst.name();
@@ -6401,7 +6413,11 @@ impl<'a> Lower<'a> {
         let mut outside: Vec<(Bool, bool)> = Vec::new();
         let reader = self.reading_exec;
         if let Some(e) = reader {
+            // Only a write whose EXEC is known: a DPP write keeps `(None, None)` on purpose.
+            // Defensive: `exec_reader` always knows the reader's EXEC, so none matches it today
+            // (#147).
             if let Some(k) = self.kept.get(&v)
+                && k.exec.0.is_some()
                 && e == k.exec
             {
                 return Ok(());
@@ -6819,7 +6835,11 @@ impl<'a> Lower<'a> {
     /// each, then DEVICE_HUNG. With its own value a helper lane matches in
     /// the first pass and leaves; what a helper lane computes only feeds
     /// derivatives, and its stores are dropped.
-    fn helper_reads_own(&mut self, own: V, first: V) -> V {
+    ///
+    /// `inside`: the lanes in the read's EXEC, when a guard narrows it. Only a helper lane there
+    /// needs its own value to leave such a loop; one outside keeps the first lane's, as the
+    /// console's wave-wide SGPR has it.
+    fn helper_reads_own(&mut self, own: V, first: V, inside: Option<V>) -> V {
         if !self.s.pixel {
             return first;
         }
@@ -6827,7 +6847,11 @@ impl<'a> Lower<'a> {
         let helper = self
             .s
             .op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
-        self.s.m.select(c, helper, own, first)
+        let take = match inside {
+            Some(g) => self.s.m.bin(c, Bin::And, helper, g),
+            None => helper,
+        };
+        self.s.m.select(c, take, own, first)
     }
 
     /// `x` of lane `src` where `src` shares this lane's 32 (DPP rows, quads
@@ -11067,6 +11091,11 @@ impl<'a> Lower<'a> {
             }
             return r;
         }
+        // A pixel program's first lane read under a guard: the lanes inside it (#147).
+        self.first_lane_inside = match self.x.st.guards[b][i] {
+            Some(g) if self.s.pixel && name == "v_readfirstlane_b32" => self.boolean(g, self.cur).ok(),
+            _ => None,
+        };
         // A scalar result (`v_readlane`, `v_readfirstlane`) is written
         // whatever EXEC holds.
         let mut guard = match v.dst {
@@ -12318,6 +12347,10 @@ impl<'a> Lower<'a> {
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
                 if let Some(r) = self.split_first_lane(inst, a, self.narrowed_exec)? {
+                    // A pixel program under a narrowed EXEC gets here too: a helper lane inside
+                    // the guard takes its own value, as on the path below (#147).
+                    let inside = self.first_lane_inside.take();
+                    let r = self.helper_reads_own(a, r, inside);
                     return int(self, r);
                 }
                 self.s.flags |= flags::WAVE_OPS;
@@ -12329,7 +12362,7 @@ impl<'a> Lower<'a> {
                     118,
                     &[a],
                 );
-                let r = self.helper_reads_own(a, r);
+                let r = self.helper_reads_own(a, r, None);
                 int(self, r)
             }
             "v_permlane16_b32" | "v_permlanex16_b32" => {

@@ -2232,6 +2232,93 @@ mod tests {
         assert!(e.to_string().contains("a conditional export"), "{e}");
     }
 
+    /// `v_readfirstlane_b32` of a non-uniform VGPR (`v0`, the pixel's position X) under a
+    /// narrowed EXEC with no branch around it (a `v_cmpx` guard): `Lower::split_first_lane`
+    /// takes it (`self.narrowed_exec`), so a helper lane must take its own value instead of
+    /// EXEC's first lane's, which a helper never is on the host (`Lower::helper_reads_own`,
+    /// #147). Before the fix only the other `v_readfirstlane_b32` arm (the waterfall-loop one)
+    /// called it; this one returned the host wave's first thread's value unchanged, which can
+    /// be a helper lane's own in a narrowed region.
+    #[test]
+    fn a_helper_lane_reads_its_own_value_under_a_narrowed_first_lane_read() {
+        let words = [
+            0x7C22_0080u32, // v_cmpx_lt_f32 exec, 0, v0 (narrows EXEC, no branch)
+            0x7E02_0500,    // v_readfirstlane_b32 s1, v0
+            0x7E08_0201,    // v_mov_b32 v4, s1
+            0xF800_180F,
+            0x0404_0404, // exp mrt0, v4, v4, v4, v4 done vm
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = super::NativeProgram {
+            stage: super::HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: crate::native::StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 1 << 8, // v0 = Position.x
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let target = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let l = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![position],
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+            mesh_fit: Default::default(),
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: false,
+            zero_copy_memory: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            bvh_no_hit: false,
+            view_marks: false,
+        })
+        .expect("lower");
+        // `dx.op.isHelperLane` does not appear as a literal byte string in the DXIL bitcode
+        // (unabbreviated records pack each character's bits without byte alignment), so the
+        // call is counted structurally instead of searched for in `l.dxil`.
+        assert_eq!(l.helper_lane_calls, 1, "a helper lane must read its own value, not EXEC's first lane's");
+    }
+
     /// The compiler reuses the j register (`v_mov` under a kill's EXEC) and
     /// interpolates in the other lanes: those still hold j, which
     /// structurisation's lane conditions prove. Interpolating in the lanes
