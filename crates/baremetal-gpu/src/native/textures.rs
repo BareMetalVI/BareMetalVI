@@ -3901,7 +3901,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Whether [`Self::keep_named`] has anything to do: over budget, a texture given up, or the
     /// trace due, or covered entries that may be cleared. Checked before the lists' snapshots.
     pub(super) fn names_wanted(&self) -> bool {
-        let over = self.budget.limit > 0 && self.budget.live > self.budget.limit;
+        let over = self.budget.limit > 0
+            && self.budget.live > self.budget.limit
+            && self.budget.serial >= self.budget.next_check;
         over || self.host.any_evicted() || self.budget.trace_due()
             || (self.covered_clear && !self.covered.is_empty())
     }
@@ -3975,7 +3977,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let evictable: u64 = candidates.iter().map(|c| c.1).sum();
         if check {
-            for key in choose_evictions(candidates, over) {
+            let low_water = self.budget.limit * 9 / 10;
+            let target_free = self.budget.live.saturating_sub(low_water).max(over);
+            for key in choose_evictions(candidates, target_free) {
                 let t = self.textures.get(&key).expect("a candidate");
                 let bytes = t.info.size as u64;
                 let info = t.info.clone();
@@ -3986,9 +3990,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 BUDGET_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 BUDGET_TRACE[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
             }
-            if self.budget.live > self.budget.limit {
-                self.budget.next_check = serial + RECHECK;
-            }
+            self.budget.next_check = serial + RECHECK;
         }
         if trace {
             self.budget.logged = Some(std::time::Instant::now());
