@@ -401,3 +401,188 @@ fn a_paired_append_is_one_atomic_per_console_wave() {
         }
     }
 }
+
+#[test]
+fn multi_wave_divergent_lds_is_refused_on_the_fast_path_and_runs_in_paired_lockstep() {
+    let body = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x3A06_02FF,
+        0x0000_0080, // v_xor_b32 v3, 0x80, v1
+        0x2C0C_0086, // v_lshrrev_b32 v6, 6, v0
+        0x3608_0081, // v_and_b32 v4, 1, v0
+        0x4A08_0D04, // v_add_nc_u32 v4, v4, v6
+        0x7E0A_0300, // v_mov_b32 v5, v0
+        0xD834_0000,
+        0x0000_0501, // ds_write_b32 v1, v5
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0x7D8A_0880, // loop: v_cmp_ne_u32 vcc, 0, v4
+        0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+        0xBF88_0008, // s_cbranch_execz +8
+        0xD8D8_0000,
+        0x0200_0003, // ds_read_b32 v2, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A0A_0505, // v_add_nc_u32 v5, v5, v2
+        0xD834_0000,
+        0x0000_0501, // ds_write_b32 v1, v5
+        0x4A08_08C1, // v_add_nc_u32 v4, -1, v4
+        0xBF82_FFF5, // s_branch loop
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x7E04_0305, // v_mov_b32 v2, v5
+    ];
+    let fast_only = super::Options {
+        wave32_host: true,
+        no_if_convert: true,
+        no_sync_loops: true,
+        no_comm_waves: true,
+        ..Default::default()
+    };
+    let err = lower_body_options(&body, 128, 512, fast_only)
+        .err()
+        .expect("unsynced multi-wave intra-wave LDS must be refused on the fast path");
+    assert!(
+        err.to_string().contains("LDS shared in a wave the host splits, in divergent code"),
+        "{err}"
+    );
+
+    let trips = |i: usize| (i & 1) + (i >> 6);
+    let (mut acc, mut lds): (Vec<u32>, Vec<u32>) = ((0..128).collect(), (0..128).collect());
+    for trip in 0..2 {
+        let on: Vec<usize> = (0..128).filter(|&i| trips(i) > trip).collect();
+        let read: Vec<u32> = on.iter().map(|&i| lds[i ^ 32]).collect();
+        for (&i, r) in on.iter().zip(read) {
+            acc[i] += r;
+            lds[i] = acc[i];
+        }
+    }
+
+    let paired = lower_body_options(
+        &body,
+        128,
+        512,
+        super::Options { wave32_host: true, paired_waves: true, ..Default::default() },
+    )
+    .unwrap();
+    for reverse in [false, true] {
+        let got = paired.values.as_ref().unwrap().run_paired(64, reverse);
+        assert_eq!(got.output, acc, "paired reverse={reverse}");
+    }
+
+    let scheduled = lower_body_options(
+        &body,
+        128,
+        512,
+        super::Options { wave32_host: true, ..Default::default() },
+    )
+    .unwrap();
+    assert!(scheduled.synchronized);
+    for reverse in [false, true] {
+        let got = scheduled.values.as_ref().unwrap().run(128, &[], reverse);
+        assert_eq!(got.output, acc, "scheduled reverse={reverse}");
+    }
+}
+
+#[test]
+fn paired_lds_fences_a_join_read_after_an_else_read_and_clears_after_s_barrier() {
+    // Lane 0 of each wave writes 77 in the `then` arm while the other lanes read LDS in the
+    // `else` arm (`lds_last == Some(false)` in RPO order), then all lanes read wave-base slot 0
+    // at the join. Without resetting `lds_last` at block entries, `reverse = true` lets threads
+    // 1..31 read slot 0 at the join before thread 0 writes 77.
+    let body = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x360C_00BF, // v_and_b32 v6, 63, v0 (lane in wave)
+        0x2C0E_0086, // v_lshrrev_b32 v7, 6, v0 (wave id)
+        0x340E_0E88, // v_lshlrev_b32 v7, 8, v7 (wave base byte offset: 64 * 4 * w)
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xD834_0000,
+        0x0000_0501, // ds_write_b32 v1, v5
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000,
+        0x0400_0001, // ds_read_b32 v4, v1 (immediately after s_barrier)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7D84_0C80, // v_cmp_eq_u32 vcc, 0, v6
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0004, // s_cbranch_execz else (+4)
+        0x7E0A_02FF,
+        77, // v_mov_b32 v5, 77
+        0xD834_0000,
+        0x0000_0507, // ds_write_b32 v7, v5
+        0x8AFE_7E0C, // else: s_andn2_b64 exec, s[12:13], exec
+        0xBF88_0003, // s_cbranch_execz join (+3)
+        0xD8D8_0000,
+        0x0400_0001, // ds_read_b32 v4, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBEFE_040C, // join: s_mov_b64 exec, s[12:13]
+        0xD8D8_0000,
+        0x0200_0007, // ds_read_b32 v2, v7
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    let paired = lower_body_options(
+        &body,
+        128,
+        512,
+        super::Options { wave32_host: true, paired_waves: true, ..Default::default() },
+    )
+    .unwrap();
+    for reverse in [false, true] {
+        let got = paired.values.as_ref().unwrap().run_paired(64, reverse);
+        assert_eq!(got.barriers, 9, "no extra lds_fence immediately after s_barrier");
+        assert_eq!(got.output, vec![77; 128], "reverse={reverse}");
+    }
+}
+
+#[test]
+fn commutative_non_returning_lds_atomics_between_barriers_keep_the_fast_path() {
+    // Multi-wave loop clearing LDS, syncing with `s_barrier`, accumulating via multiple
+    // non-returning `ds_add_u32` ops under a divergent branch, syncing with `s_barrier`, and
+    // reading the sum. Non-returning `ds_add_u32`s commute across host halves without extra fences.
+    let body = [
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0xBE8E_0382, // s_mov_b32 s14, 2
+        0xD834_0000,
+        0x0000_0101, // loop: ds_write_b32 v1, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x3608_0081, // v_and_b32 v4, 1, v0
+        0x7D84_0880, // v_cmp_eq_u32 vcc, 0, v4
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0004, // s_cbranch_execz +4
+        0xD800_0000,
+        0x0000_0501, // ds_add_u32 v1, v5
+        0xD800_0000,
+        0x0000_0501, // ds_add_u32 v1, v5
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000,
+        0x0200_0001, // ds_read_b32 v2, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x800E_C10E, // s_add_u32 s14, s14, -1
+        0xBF07_800E, // s_cmp_lg_u32 s14, 0
+        0xBF85_FFEA, // s_cbranch_scc1 loop
+    ];
+    let fast_only = super::Options {
+        wave32_host: true,
+        no_if_convert: true,
+        no_sync_loops: true,
+        no_comm_waves: true,
+        ..Default::default()
+    };
+    let l = lower_body_options(&body, 128, 512, fast_only).unwrap();
+    assert!(!l.synchronized);
+    assert_eq!(l.split_barriers, 0);
+    assert_eq!(l.barriers, 3, "only the three title s_barriers");
+
+    // Mixing a non-commuting `ds_max_u32` in the same divergent phase must still be refused.
+    let mut mixed = body;
+    mixed[13] = 0xD81E_0000; // ds_max_u32 v1, v5
+    let err = lower_body_options(&mixed, 128, 512, fast_only)
+        .err()
+        .expect("mixed non-commuting atomics in divergent code must be refused");
+    assert!(
+        err.to_string().contains("LDS shared in a wave the host splits, in divergent code"),
+        "{err}"
+    );
+}

@@ -194,6 +194,8 @@ pub(super) fn ineligible(x: &Parts) -> Option<String> {
                             | "global_atomic_add"
                             | "buffer_atomic_umin"
                             | "global_atomic_umin"
+                            | "buffer_atomic_umax"
+                            | "global_atomic_umax"
                             | "buffer_atomic_cmpswap"
                             | "global_atomic_cmpswap"
                     ) =>
