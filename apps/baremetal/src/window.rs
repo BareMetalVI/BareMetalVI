@@ -40,6 +40,39 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 pub const WIDTH: usize = 1920;
 pub const HEIGHT: usize = 1080;
 
+/// A window that does not fit the screen is clamped by the system into a size that is not 16:9,
+/// so the picture letterboxes on a laptop display. The size to open at is the preferred one
+/// scaled down to the visible frame, aspect kept by the height being derived from the width.
+fn fitted(preferred: (f64, f64), visible: (f64, f64)) -> (f64, f64) {
+    let (w, h) = preferred;
+    let (mut avail_w, avail_h) = visible;
+    if avail_w <= 0.0 || avail_h <= 0.0 {
+        return (w, h);
+    }
+    // Room for the title bar and a margin around the window.
+    avail_w = (avail_w - 48.0).max(640.0);
+    let avail_h = (avail_h - 48.0).max(360.0);
+    let scale = (avail_w / w).min(avail_h / h).min(1.0);
+    let w = (w * scale).round().max(320.0);
+    (w, (w * 9.0 / 16.0).round())
+}
+
+/// The content size to open at: [`WIDTH`]x[`HEIGHT`] scaled down to the main screen's visible
+/// frame, keeping the 16:9 aspect. Falls back to the preferred size when no screen is known.
+fn open_size() -> NSSize {
+    let preferred = (WIDTH as f64, HEIGHT as f64);
+    let (screen, visible) = unsafe {
+        let Some(screen): Option<Retained<AnyObject>> = msg_send![class!(NSScreen), mainScreen]
+        else {
+            return NSSize::new(preferred.0, preferred.1);
+        };
+        let visible: NSRect = msg_send![&*screen, visibleFrame];
+        (screen, visible)
+    };
+    let (w, h) = fitted(preferred, (visible.size.width, visible.size.height));
+    NSSize::new(w, h)
+}
+
 /// Shows a window over `layer` (a `CAMetalLayer`) and runs `title` on a thread of its own until
 /// it returns, or the window is closed (then the process exits). Call on the main thread.
 pub fn run<T: Send + 'static>(
@@ -115,7 +148,7 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
 
         let rect = NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(WIDTH as f64, HEIGHT as f64),
+            open_size(),
         );
         // titled | closable | miniaturizable | resizable; buffered.
         let window: Retained<AnyObject> = msg_send![
@@ -893,5 +926,21 @@ mod tests {
             }
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_open_size_fits_the_screen_and_keeps_16_9() {
+        // A 14-inch laptop display: the preferred 1920x1080 is scaled down, aspect kept.
+        let (w, h) = fitted((1920.0, 1080.0), (1512.0, 982.0));
+        assert_eq!((w * 9.0 / 16.0).round(), h, "{w}x{h} is not 16:9");
+        assert!(w <= 1512.0 - 48.0, "{w} is wider than the screen");
+        assert!(h <= 982.0 - 48.0, "{w}x{h} is taller than the screen");
+        // A screen the preferred size already fits: unchanged.
+        assert_eq!(fitted((1920.0, 1080.0), (3008.0, 1668.0)), (1920.0, 1080.0));
+        // Exactly the preferred size in screen points: scaled a little, still 16:9.
+        let (w, h) = fitted((1920.0, 1080.0), (1920.0, 1080.0));
+        assert_eq!((w * 9.0 / 16.0).round(), h, "{w}x{h} is not 16:9");
+        // No screen to ask: the preferred size.
+        assert_eq!(fitted((1920.0, 1080.0), (0.0, 0.0)), (1920.0, 1080.0));
     }
 }
