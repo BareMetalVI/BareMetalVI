@@ -4611,3 +4611,142 @@ fn code_table_buffer_rejects_swizzled_add_tid_non_buffer_and_stores() {
         );
     }
 }
+
+/// Data passed through a lane mask's register by swaps of three `s_xor_b32`, as the console
+/// compiler shuffles SGPRs: a mask (`s21`) and dword 7 of an eight-dword load of a buffer's
+/// descriptor (`s19`, a dword outside the descriptor: no host value) trade registers, then data
+/// (`s20`) and another mask (`s22`), then `s22` and `s19`, so `s19` ends with the data, read as
+/// data. The swaps' last XORs are copies, but the structure took any XOR with a mask for a mask,
+/// so the copy of the data in `s22`, and its copy in `s19`, were lane masks whose number was
+/// worked out through the XORs, the descriptor dword among them: refused, naming that dword
+/// (three world lighting programs, there through a join, as "a descriptor read only as data").
+/// The fast path still refuses it (the per-lane form keeps such copies masks): without the
+/// 32-lane host option, lockstep's condition, it stays refused. The value: the wave64 paired form
+/// below, which the test executor runs.
+#[test]
+fn data_swapped_through_a_mask_register_comes_back_as_data() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xF40C_0302,
+        0xFA00_0020, // s_load_dwordx8 s[12:19], s[4:5], 0x20 (the buffer is s[12:15])
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 offen
+        0xD4C4_0015,
+        0x0002_0090, // v_cmp_gt_u32 s21, 16, v0
+        0xD4C4_0016,
+        0x0002_0088, // v_cmp_gt_u32 s22, 8, v0
+        0x7E28_0500, // v_readfirstlane_b32 s20, v0 (the data)
+        0x7D88_0094, // v_cmp_gt_u32 vcc_lo, 20, v0
+        0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+        0x8913_1513, // s_xor_b32 s19, s19, s21
+        0x8915_1513, // s_xor_b32 s21, s19, s21 (s21: the load's dword 7)
+        0x8913_1513, // s_xor_b32 s19, s19, s21 (s19: the first mask)
+        0x8916_1416, // s_xor_b32 s22, s22, s20
+        0x8914_1416, // s_xor_b32 s20, s22, s20 (s20: the second mask)
+        0x8916_1416, // s_xor_b32 s22, s22, s20 (s22: the data)
+        0x8916_1316, // s_xor_b32 s22, s22, s19
+        0x8913_1316, // s_xor_b32 s19, s22, s19 (s19: the data)
+        0x8916_1316, // s_xor_b32 s22, s22, s19 (s22: the first mask)
+        0x7E04_0213, // v_mov_b32 v2, s19
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    // A raw UAV at table dword 0, the buffer read at dword 8.
+    let resources = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0)];
+    let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+    let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    // Without the native host's 32-lane option a refused 32-lane program does not run in lockstep.
+    let fast = translate_with(&container, Options::default()).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(fast.contains("a dword outside the descriptor"), "{fast:?}");
+    let made = translate_with(&container, Options { wave32_host: true, ..Options::default() });
+    assert!(made.is_ok(), "{:?}", made.err());
+}
+
+/// [`data_swapped_through_a_mask_register_comes_back_as_data`] in a wave64 program, swapped by
+/// `s_xor_b64` (dwords 6 and 7 of an eight-dword load of the output buffer's descriptor through two
+/// masks' registers), run in lockstep's paired form by the test executor: every lane stores the
+/// data, 1000 plus the first lane's thread id (`v5`, read by `v_readfirstlane_b32`) plus the 5 of
+/// its high dword: 1005 in the first console wave, 1069 in the second. Before,
+/// refused for the descriptor dword the copies' numbers were worked out through.
+#[test]
+fn data_swapped_through_mask_registers_holds_the_data_in_paired_lockstep() {
+    let body = [
+        0xF40C_0301,
+        0xFA00_0000, // s_load_dwordx8 s[12:19], s[2:3], 0 (s[18:19] outside the descriptor)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xD4C4_0016,
+        0x0002_0090, // v_cmp_gt_u32 s[22:23], 16, v0
+        0xD4C4_0018,
+        0x0002_0088, // v_cmp_gt_u32 s[24:25], 8, v0
+        0x4A0A_00FF,
+        0x0000_03E8, // v_add_nc_u32 v5, 1000, v0
+        0x7E28_0505, // v_readfirstlane_b32 s20, v5
+        0xBE95_0385, // s_mov_b32 s21, 5 (s[20:21]: the data)
+        0x3608_00BF, // v_and_b32 v4, 63, v0 (the lane in its console wave)
+        0x7D88_0894, // v_cmp_gt_u32 vcc, 20, v4
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        0x8992_1612, // s_xor_b64 s[18:19], s[18:19], s[22:23]
+        0x8996_1612, // s_xor_b64 s[22:23], s[18:19], s[22:23]
+        0x8992_1612, // s_xor_b64 s[18:19], s[18:19], s[22:23] (s[18:19]: the first mask)
+        0x8998_1418, // s_xor_b64 s[24:25], s[24:25], s[20:21]
+        0x8994_1418, // s_xor_b64 s[20:21], s[24:25], s[20:21]
+        0x8998_1418, // s_xor_b64 s[24:25], s[24:25], s[20:21] (s[24:25]: the data)
+        0x8998_1218, // s_xor_b64 s[24:25], s[24:25], s[18:19]
+        0x8992_1218, // s_xor_b64 s[18:19], s[24:25], s[18:19] (s[18:19]: the data)
+        0x8998_1218, // s_xor_b64 s[24:25], s[24:25], s[18:19]
+        0x7E04_0212, // v_mov_b32 v2, s18
+        0x4A04_0413, // v_add_nc_u32 v2, s19, v2
+    ];
+    let options = Options { wave32_host: true, paired_waves: true, ..Default::default() };
+    let l = super::console_tests::lower_body_options(&body, 128, 0, options).unwrap();
+    for reverse in [false, true] {
+        let got = l.values.as_ref().unwrap().run_paired(64, reverse);
+        // Each console wave's first lane: thread 0, then thread 64; lanes 20 and up store nothing.
+        for (id, &x) in got.output.iter().enumerate() {
+            let want = if id % 64 < 20 { 1005 + id as u32 / 64 * 64 } else { 0xcccc_cccc };
+            assert_eq!(x, want, "thread {id}, reverse {reverse}");
+        }
+    }
+}
+
+/// [`structure`]'s `a_swap_copy_of_a_loop_join_stays_a_mask_in_lockstep` in a wave64 program run
+/// in lockstep's paired form: `s[12:13]`, a swap's copy of `s[10:11]` joined at the loop header
+/// (0 before the loop, the compare of the lanes below 16 round the back edge), is that compare
+/// after the loop's four trips, and EXEC from it keeps the lanes below 16 of each console wave.
+/// The value only: it is the same with the copy taken for data (lockstep gives a join the number
+/// its edge brought, here the compare's ballot), so this passes without `loop_judged` too.
+#[test]
+fn a_swap_copy_of_a_loop_join_is_the_mask_the_back_edge_brings_in_paired_lockstep() {
+    let body = [
+        0xBE8A_0480, // s_mov_b64 s[10:11], 0
+        0xBE8E_0380, // s_mov_b32 s14, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x3608_00BF, // v_and_b32 v4, 63, v0 (the lane in its console wave)
+        0xD4C4_000C,
+        0x0002_0890, // LOOP: v_cmp_gt_u32 s[12:13], 16, v4
+        0x898A_0C0A, // s_xor_b64 s[10:11], s[10:11], s[12:13]
+        0x898C_0C0A, // s_xor_b64 s[12:13], s[10:11], s[12:13] (s[12:13]: the join of s[10:11])
+        0x898A_0C0A, // s_xor_b64 s[10:11], s[10:11], s[12:13] (s[10:11]: the compare)
+        0x800E_810E, // s_add_u32 s14, s14, 1
+        0xBF0A_840E, // s_cmp_lt_u32 s14, 4
+        0xBF85_FFF8, // s_cbranch_scc1 LOOP
+        0xBE90_240C, // s_and_saveexec_b64 s[16:17], s[12:13]
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+    ];
+    let options = Options { wave32_host: true, paired_waves: true, ..Default::default() };
+    let l = super::console_tests::lower_body_options(&body, 128, 0, options).unwrap();
+    for reverse in [false, true] {
+        let got = l.values.as_ref().unwrap().run_paired(64, reverse);
+        for (id, &x) in got.output.iter().enumerate() {
+            assert_eq!(x, u32::from(id % 64 < 16), "thread {id}, reverse {reverse}");
+        }
+    }
+}
