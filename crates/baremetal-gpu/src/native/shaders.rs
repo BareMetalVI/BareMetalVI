@@ -38,6 +38,13 @@ fn builder_requested(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| v == "1")
 }
 
+/// Lockstep's paired form is on unless `BAREMETAL_PAIRED_WAVES` is `0` (surrounding spaces
+/// ignored). It only retries a compute program the fast path refuses (`lockstep::fits`), so it
+/// cannot change the output of a program that translates without it.
+fn paired_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|v| v.to_str().is_some_and(|v| v.trim() == "0"))
+}
+
 /// The translation settings of the native host.
 pub fn options() -> Options {
     Options {
@@ -47,9 +54,10 @@ pub fn options() -> Options {
         no_if_convert: std::env::var_os("BAREMETAL_NO_IF_CONVERT").is_some_and(|v| v == "1"),
         no_sync_loops: std::env::var_os("BAREMETAL_NO_SYNC_LOOPS").is_some_and(|v| v == "1"),
         no_comm_waves: std::env::var_os("BAREMETAL_NO_COMM_WAVES").is_some_and(|v| v == "1"),
-        // BAREMETAL_PAIRED_WAVES=1: lockstep in the paired form for compute groups of several
-        // console waves (#376; off by default). Part of the options, so of the shader cache key.
-        paired_waves: std::env::var("BAREMETAL_PAIRED_WAVES").is_ok_and(|v| v.trim() == "1"),
+        // Lockstep in the paired form for compute groups of several console waves (#376), on by
+        // default since #2; BAREMETAL_PAIRED_WAVES=0 turns it off. Part of the options, so of the
+        // shader cache key.
+        paired_waves: paired_requested(std::env::var_os("BAREMETAL_PAIRED_WAVES").as_deref()),
         ..Options::default()
     }
 }
@@ -651,6 +659,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 mod builder_tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn paired_waves_are_on_unless_the_switch_is_zero() {
+        assert!(paired_requested(None));
+        for value in ["1", "", "true", " 1"] {
+            assert!(paired_requested(Some(OsStr::new(value))), "{value:?}");
+        }
+        for value in ["0", " 0", "0 "] {
+            assert!(!paired_requested(Some(OsStr::new(value))), "{value:?}");
+        }
+    }
 
     #[test]
     fn builder_switch_requires_exact_opt_in() {

@@ -504,8 +504,8 @@ pub struct Options {
     /// Lockstep (`lockstep.rs`) also for compute groups of several console waves, in the paired
     /// form: each host thread runs two console lanes (n and n + 32), so a console wave is one host
     /// wave and the group's barriers fall as on the console, with no wait between host waves
-    /// (#376; after TaynanGT/Vice-Tay 5e588e8). Off by default; the native host sets it from
-    /// `BAREMETAL_PAIRED_WAVES=1`.
+    /// (#376; after TaynanGT/Vice-Tay 5e588e8). Off in `Options::default()`; the native host turns
+    /// it on unless `BAREMETAL_PAIRED_WAVES=0`.
     pub paired_waves: bool,
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through
