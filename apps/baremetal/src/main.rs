@@ -172,10 +172,11 @@ enum Console {
     SeriesS,
 }
 
-/// Registers [`save_pipelines_before_exit`] with libc's `atexit`: every way this process ends
-/// normally goes through `exit` (the title's `ExitProcess`, `TerminateProcess` and CRT `exit`, the
-/// signal and fatal-fault stops, `main` returning), while the title's archive sits in a static
-/// that is never dropped (#217).
+/// Registers [`save_pipelines_before_exit`] with libc's `atexit`, for the ways this process ends
+/// through `exit`: the title's `ExitProcess`, `TerminateProcess` and CRT `exit`, and `main`
+/// returning. The title's archive sits in a static that is never dropped (#217). The signal stop
+/// and the fatal-fault stop call it themselves: a fault ends in `abort()`, which runs no `atexit`
+/// handler.
 #[cfg(target_os = "macos")]
 fn save_pipelines_at_exit() {
     unsafe extern "C" {
@@ -190,9 +191,16 @@ fn save_pipelines_at_exit() {
 
 /// Adds and writes what the pipeline archives still have queued, waiting at most 8 s (5 s of adds,
 /// then the write) on a thread of its own, so an exit cannot hang on it (#217). Pipelines still
-/// queued after that are lost and compiled again next run.
+/// queued after that are lost and compiled again next run. Once per process, whichever exit path
+/// gets there first.
 #[cfg(target_os = "macos")]
 fn save_pipelines_before_exit() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(save_pipelines_now);
+}
+
+#[cfg(target_os = "macos")]
+fn save_pipelines_now() {
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("save-pipelines".into()).spawn(move || {
         let _ = tx.send(baremetal_gpu::save_pipeline_archives(std::time::Duration::from_secs(5)));
@@ -238,6 +246,8 @@ fn stop_gpu_on_signals() {
             Some(Ok((in_flight, left))) => tracing::warn!(in_flight, left, "stopped the GPU's work"),
             _ => tracing::warn!("the GPU's work did not stop within 6 s; exiting without it"),
         }
+        // The fault ends in `abort()`, which runs no `atexit` handler: save here (#217 review).
+        save_pipelines_before_exit();
     });
     let spawned = std::thread::Builder::new().name("stop-on-signal".into()).spawn(move || {
         let mut sig = 0;
@@ -254,6 +264,8 @@ fn stop_gpu_on_signals() {
         let (in_flight, left) =
             baremetal_gpu::stop_gpu(std::time::Duration::from_secs(3), std::time::Duration::from_secs(20));
         tracing::warn!(in_flight, left, "stopped the GPU's work; exiting");
+        // Before `exit`, so before C++ statics are torn down; the `atexit` call then does nothing.
+        save_pipelines_before_exit();
         baremetal_gpu::native::silent::flush();
         std::process::exit(128 + sig);
     });

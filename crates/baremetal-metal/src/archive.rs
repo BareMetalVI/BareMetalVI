@@ -41,8 +41,9 @@ const BACKLOG_PAUSE: Duration = Duration::from_millis(50);
 static OPEN: Mutex<Vec<std::sync::Weak<Archive>>> = Mutex::new(Vec::new());
 
 /// Adds what every open archive still has queued, for at most about `budget` each, and writes
-/// them: for the exit paths (a signal, a fatal fault, the title's exit), since the title's
-/// archive is in a static that is never dropped, so [`Drop`] never saves it (#217).
+/// them: for the exit paths, since the title's archive is in a static that is never dropped, so
+/// [`Drop`] never saves it (#217). `apps/baremetal` calls it from an `atexit` hook and, because a
+/// fatal fault ends in `abort()`, from its fault and signal stops too.
 pub fn save_pipeline_archives(budget: Duration) -> usize {
     let open: Vec<_> = OPEN.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect();
     open.iter().map(|a| a.save_within(budget)).sum()
@@ -1123,6 +1124,8 @@ mod tests {
         let a = Archive::open_in(&dev, dir.path()).unwrap();
         assert_eq!(a.loaded.count(), 0);
         let asked = std::cell::Cell::new(false);
+        // Held on this thread while `lookup` runs on it too: that works only because `lookup`
+        // takes `changing` with `try_read`; with `read` this test would deadlock.
         let adding = a.changing.write().unwrap();
         let got = a.lookup(|_| asked.set(true), || Some(()));
         drop(adding);
