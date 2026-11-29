@@ -38,12 +38,26 @@ fn take_activity(counters: &[AtomicU64; 4]) -> [u64; 4] {
     counters.each_ref().map(|counter| counter.swap(0, Relaxed))
 }
 
+fn host_pages() -> Option<(libc::mach_port_t, u64)> {
+    unsafe extern "C" {
+        fn host_page_size(host: libc::mach_port_t, size: *mut libc::vm_size_t) -> libc::kern_return_t;
+    }
+    // Keep one send right for the process. Mach VM counters use the host page size,
+    // which is 16 KiB on Apple Silicon even when a Rosetta process sees 4 KiB.
+    static PAGES: OnceLock<Option<(libc::mach_port_t, u64)>> = OnceLock::new();
+    *PAGES.get_or_init(|| {
+        // SAFETY: mach_host_self takes no arguments and returns the caller's host port.
+        #[allow(deprecated, reason = "use the system Mach host port without adding a dependency")]
+        let host = unsafe { libc::mach_host_self() };
+        let mut bytes: libc::vm_size_t = 0;
+        // SAFETY: host is the port returned above and bytes is a writable Mach VM size.
+        let result = unsafe { host_page_size(host, &mut bytes) };
+        (result == libc::KERN_SUCCESS && bytes != 0).then_some((host, bytes as u64))
+    })
+}
+
 fn wired_mib() -> Option<u64> {
-    // Keep just one send right for the process, rather than acquiring one at every sample.
-    static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
-    // SAFETY: mach_host_self takes no arguments and returns the caller's host port.
-    #[allow(deprecated, reason = "use the system Mach host port without adding a dependency")]
-    let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
+    let (host, page_bytes) = host_pages()?;
     let mut info = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
     let mut count = libc::HOST_VM_INFO64_COUNT;
     // SAFETY: info has space for count Mach integers and count is writable.
@@ -53,7 +67,7 @@ fn wired_mib() -> Option<u64> {
     }
     // SAFETY: a successful full-sized read filled the structure.
     let info = unsafe { info.assume_init() };
-    Some((u64::from(info.wire_count) * crate::mem::page_size() as u64) >> 20)
+    Some((u64::from(info.wire_count) * page_bytes) >> 20)
 }
 
 #[test]
