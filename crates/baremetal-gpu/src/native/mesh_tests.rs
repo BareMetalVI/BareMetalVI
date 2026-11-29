@@ -894,6 +894,87 @@ fn a_pixel_program_writes_exact_bits_to_an_r32uint_target() {
     assert_eq!(&h[..8], &[0x00, 0x3c, 0x00, 0x38, 0x00, 0x38, 0x00, 0x3c]);
 }
 
+/// A pixel program with compressed exports (`exp mrt<n> ... compr`) targeting both a float target
+/// (`Rgba16Float`), a 4-channel `Rgba16Uint` target and a 1-channel `R16Uint` target (packed with
+/// `v_cvt_pk_u16_u32`, as world pixel programs `cba42e6f40917fe3` and `134f45123d4ef042` do): the
+/// integer targets unpack 16-bit unsigned halves (preserving bit 15, e.g. `0x8123`, `0x8055`)
+/// while the float target keeps FP16 conversion.
+#[test]
+fn a_pixel_program_writes_compressed_16bit_halves_to_integer_targets() {
+    const PS: &[u32] = &[
+        0x7E00_02FF, 0x3800_3C00, // v_mov_b32 v0, 0x38003c00 (1.0f16, 0.5f16)
+        0x7E02_02FF, 0x3C00_3800, // v_mov_b32 v1, 0x3c003800 (0.5f16, 1.0f16)
+        0x7E04_02FF, 0xABCD_8123, // v_mov_b32 v2, 0xabcd8123
+        0x7E06_02FF, 0x0042_FFFF, // v_mov_b32 v3, 0x0042ffff
+        0x7E08_02FF, 0x0000_8055, // v_mov_b32 v4, 0x00008055
+        0xD76A_0005, 0x0201_0104, // v_cvt_pk_u16_u32 v5, v4, 0
+        0xF800_140F, 0x0000_0100, // exp mrt0 v0, v0, v1, v1 compr vm
+        0xF800_141F, 0x0000_0302, // exp mrt1 v2, v2, v3, v3 compr vm
+        0xF800_1C23, 0x0000_0005, // exp mrt2 v5, v5, off, off done compr vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let formats = [Format::Rgba16Float, Format::Rgba16Uint, Format::R16Uint];
+    let integer = shaders::integer_targets(&formats);
+    assert_eq!(integer, 0b110);
+    let bytes: Vec<_> = PS.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut meta = [0; 0x10];
+    meta[12] = 0x40;
+    let c = baremetal_shader::emit::graphics::container(HwStage::Ps, &bytes, &meta).unwrap();
+    let ms = translate(HwStage::Vs, TRIANGLE);
+    let Some(mut t) = title() else { return };
+    let state = Graphics::guess_base().for_draw(formats.to_vec(), None, vec![], &[], false);
+    let ps = shaders::translate_targets(&c, integer).unwrap();
+    let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "compr-int") else {
+        panic!("{:?}", t.shaders);
+    };
+    let target = |f| {
+        let mut desc = TextureDesc::d2(f, 8, 8);
+        desc.render_target = true;
+        t.host.texture(&desc).unwrap()
+    };
+    let (color, u4, u1) = (
+        target(Format::Rgba16Float),
+        target(Format::Rgba16Uint),
+        target(Format::R16Uint),
+    );
+    let mut list = NativeList::default();
+    list.set_render_targets(&[color.clone(), u4.clone(), u1.clone()], None);
+    list.clear_render_target(&color, [0.0; 4]);
+    list.clear_render_target(&u4, [0.0; 4]);
+    list.clear_render_target(&u1, [0.0; 4]);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(binding);
+    list.dispatch_mesh(1, 1, 1).unwrap();
+    super::run(&t.host, &[&list]);
+
+    let mut h = [0u8; 8 * 8 * 8];
+    t.host.backend.read_texture(&color, 0, 0, &mut h, 8 * 8, 0);
+    assert_eq!(&h[..8], &[0x00, 0x3c, 0x00, 0x38, 0x00, 0x38, 0x00, 0x3c]);
+
+    let mut p4 = [0u8; 8 * 8 * 8];
+    t.host.backend.read_texture(&u4, 0, 0, &mut p4, 8 * 8, 0);
+    let px4: Vec<[u16; 4]> = p4
+        .chunks_exact(8)
+        .map(|c| {
+            [
+                u16::from_le_bytes([c[0], c[1]]),
+                u16::from_le_bytes([c[2], c[3]]),
+                u16::from_le_bytes([c[4], c[5]]),
+                u16::from_le_bytes([c[6], c[7]]),
+            ]
+        })
+        .collect();
+    assert!(px4.iter().all(|&p| p == [0x8123, 0xABCD, 0xFFFF, 0x0042]), "{px4:x?}");
+
+    let mut p1 = [0u8; 8 * 8 * 2];
+    t.host.backend.read_texture(&u1, 0, 0, &mut p1, 8 * 2, 0);
+    let px1: Vec<u16> = p1
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    assert!(px1.iter().all(|&p| p == 0x8055), "{px1:x?}");
+}
+
 /// The bits of input VGPR `v` an R32Uint target gets, per texel of an 8x8 target, from a pixel
 /// program whose register image gives input enables `ena`.
 fn exported_input(ena: u32, v: u32) -> Option<Vec<u32>> {
