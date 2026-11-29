@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+    # ready_for_review: a draft gets its first run when it is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main, dev]
 
@@ -24,6 +26,10 @@ env:
 
 jobs:
   macos-scripts:
+    # Drafts don't run CI: one runner serves every pull request, and most open ones are drafts
+    # pushed to many times (29/11: 36 of 40 open, jobs waiting 36 min on median for 3 min of work).
+    # Run `tools/macos/verify.sh full` locally while it is a draft; mark it ready for the CI run.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: [self-hosted, macOS, ARM64]
     steps:
       - uses: actions/checkout@v5
@@ -53,6 +59,7 @@ jobs:
         run: /bin/bash tools/corpus/compare.sh --self-test
 
   check:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 60
     steps:
