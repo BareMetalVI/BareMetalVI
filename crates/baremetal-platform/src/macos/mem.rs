@@ -68,6 +68,83 @@ unsafe extern "C" {
         object: *mut MachPort,
     ) -> KernReturn;
     fn mach_port_deallocate(task: MachPort, name: MachPort) -> KernReturn;
+    fn mach_vm_region_recurse(
+        task: MachPort,
+        addr: *mut u64,
+        size: *mut u64,
+        depth: *mut u32,
+        info: *mut SubmapShortInfo64,
+        count: *mut u32,
+    ) -> KernReturn;
+}
+
+/// `vm_region_submap_short_info_64` (packed to 4, as the header has it).
+#[repr(C, packed(4))]
+#[derive(Default)]
+struct SubmapShortInfo64 {
+    protection: i32,
+    max_protection: i32,
+    inheritance: u32,
+    offset: u64,
+    user_tag: u32,
+    ref_count: u32,
+    shadow_depth: u16,
+    external_pager: u8,
+    share_mode: u8,
+    is_submap: i32,
+    behavior: i32,
+    object_id: u32,
+    user_wired_count: u16,
+}
+
+const SUBMAP_SHORT_INFO_COUNT_64: u32 = (size_of::<SubmapShortInfo64>() / 4) as u32;
+
+/// The first region in `[addr, addr + len)` that this module did not map: one with a VM tag
+/// (malloc, thread stacks, Metal, Rosetta, libraries all tag theirs; `mach_vm_allocate` and
+/// `mach_vm_map` here leave it 0), as `(base, len, tag)`.
+fn foreign(addr: usize, len: usize) -> Option<(usize, usize, u32)> {
+    let end = addr.saturating_add(len) as u64;
+    let mut at = addr as u64;
+    while at < end {
+        let (mut base, mut size, mut depth) = (at, 0u64, 0u32);
+        let mut info = SubmapShortInfo64::default();
+        let mut count = SUBMAP_SHORT_INFO_COUNT_64;
+        // SAFETY: out-pointers to locals of the sizes the flavour documents.
+        let kr = unsafe {
+            mach_vm_region_recurse(task(), &mut base, &mut size, &mut depth, &mut info, &mut count)
+        };
+        if kr != KERN_SUCCESS || base >= end {
+            return None;
+        }
+        let (tag, submap) = (info.user_tag, info.is_submap);
+        if tag != 0 || submap != 0 {
+            return Some((base as usize, size as usize, tag));
+        }
+        at = base + size.max(1);
+    }
+    None
+}
+
+/// Refuses an unmap or overwrite of `[addr, addr + len)` that would reach memory the host did
+/// not map here (#109: a host hash table's malloc pages vanished under a title-range call). Says
+/// who asked, with a backtrace for the first few, on stderr (the run log).
+fn refuse_foreign(call: &str, addr: usize, len: usize) -> io::Result<()> {
+    let Some((base, size, tag)) = foreign(addr, len) else {
+        return Ok(());
+    };
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let at = format!(
+        "mem: refused {call} of {addr:#x}+{len:#x}: {base:#x}+{size:#x} (VM tag {tag}) is not memory this host mapped"
+    );
+    if n < 8 {
+        let trace = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = trace.lines().filter(|l| l.contains("baremetal")).take(24).collect();
+        eprintln!("{at}; from {}", frames.join(" | "));
+    } else if n.is_power_of_two() {
+        eprintln!("{at} ({n} refused so far)");
+    }
+    Err(io::Error::other(at))
 }
 
 fn task() -> MachPort {
@@ -201,6 +278,7 @@ pub unsafe fn protect(addr: *mut u8, len: usize, prot: Protect) -> io::Result<Pr
 /// # Safety
 /// The range must lie in a reservation of the caller.
 pub unsafe fn decommit(addr: *mut u8, len: usize) -> io::Result<()> {
+    refuse_foreign("a decommit", addr as usize, len)?;
     let mut at = addr as u64;
     // SAFETY: replaces the caller's own pages with fresh no-access ones.
     check("mach_vm_allocate", unsafe {
@@ -223,6 +301,7 @@ pub unsafe fn decommit(addr: *mut u8, len: usize) -> io::Result<()> {
 /// # Safety
 /// The range must be the caller's, and not used afterwards.
 pub unsafe fn release(addr: *mut u8, len: usize) -> io::Result<()> {
+    refuse_foreign("a release", addr as usize, len)?;
     // SAFETY: forwarded from the caller.
     check("mach_vm_deallocate", unsafe {
         mach_vm_deallocate(task(), addr as u64, len as u64)
@@ -527,6 +606,7 @@ impl PagePool {
             Ok(addr as *mut u8)
         };
         if let Some(at) = at {
+            refuse_foreign("a mapping over", at, len)?;
             return try_map(at as u64, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, 0);
         }
         // A mapping of our own goes above 4 GiB, which the kernel does not
@@ -640,6 +720,39 @@ mod tests {
             *log.0.borrow(),
             [CleanupCall::Unmap(base, len), CleanupCall::Release(42)]
         );
+    }
+
+    /// A large `Vec` is malloc's (tagged pages): releasing, decommitting or mapping a pool over
+    /// it is refused and its bytes stay; our own reservation still goes.
+    #[test]
+    fn host_heap_pages_are_never_unmapped_or_mapped_over() {
+        let len = 8 << 20;
+        let mut heap = vec![0x5au8; len];
+        let page = page_size();
+        let at = (heap.as_mut_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let n = 4 * KERNEL_PAGE;
+        assert!(foreign(at, n).is_some(), "malloc pages carry a VM tag");
+        // SAFETY: refused before anything is changed.
+        unsafe {
+            assert!(release(at as *mut u8, n).is_err());
+            assert!(decommit(at as *mut u8, n).is_err());
+        }
+        let pool = PagePool::new(n).unwrap();
+        // SAFETY: as above.
+        assert!(unsafe { pool.map_over(0, n, at, Protect::READ_WRITE) }.is_err());
+        assert!(heap.iter().all(|&b| b == 0x5a), "the heap's bytes stay");
+        heap[len - 1] = 1;
+
+        // SAFETY: a reservation of our own, released whole.
+        let mine = unsafe { reserve(None, 4 * page) }.unwrap();
+        assert_eq!(foreign(mine as usize, 4 * page), None, "our own pages are untagged");
+        // SAFETY: as above.
+        unsafe {
+            pool.map_over(0, KERNEL_PAGE.min(4 * page), mine as usize, Protect::READ_WRITE).unwrap();
+            decommit(mine, 4 * page).unwrap();
+            release(mine, 4 * page).unwrap();
+        }
+        assert!(query(mine as usize).is_none_or(|r| r.base != mine as usize));
     }
 
     #[test]

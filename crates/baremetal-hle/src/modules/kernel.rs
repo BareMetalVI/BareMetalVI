@@ -190,7 +190,7 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
 /// Natively our functions run with the host's GS, so title code calls them
 /// through a bridge stub; elsewhere the address itself.
 fn title_callable(address: usize) -> *mut c_void {
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[cfg(target_os = "macos")]
     let address = crate::host_posix::fake_dll::bridged(address).unwrap_or(0);
     address as *mut c_void
 }
@@ -612,7 +612,7 @@ mod host {
     /// The system DLLs we serve (kernel32, the API sets, ucrt, ...) have no
     /// image here: they get a fake module handle, see `host_posix::fake_dll`.
     fn system_dll(name: &str) -> *mut c_void {
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        #[cfg(target_os = "macos")]
         if let Some(handle) = crate::host_posix::fake_dll::handle(name) {
             return handle;
         }
@@ -647,16 +647,16 @@ mod host {
 
     /// `C:\Windows\System32\<name>` for a fake module handle.
     fn system_path(_module: *mut c_void) -> Option<Vec<u16>> {
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        #[cfg(target_os = "macos")]
         return crate::host_posix::fake_dll::path(_module);
-        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        #[cfg(not(target_os = "macos"))]
         None
     }
 
     pub(super) fn format_title_path(path: &std::path::Path) -> String {
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        #[cfg(target_os = "macos")]
         return crate::host_posix::files::win32_path(path);
-        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        #[cfg(not(target_os = "macos"))]
         path.to_string_lossy().replace('/', "\\")
     }
 
@@ -684,7 +684,7 @@ mod host {
     }
 
     pub(super) fn set_last_error(_code: u32) {
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        #[cfg(target_os = "macos")]
         crate::host_posix::SetLastError(_code);
     }
 
@@ -719,7 +719,6 @@ mod host {
                     }
                 };
             }
-            #[cfg(target_arch = "x86_64")]
             if let Some(found) = crate::host_posix::fake_dll::proc_address(_module, symbol) {
                 return found;
             }
@@ -729,14 +728,14 @@ mod host {
     }
 
     pub(super) fn free_library(_module: *mut c_void) -> i32 {
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        #[cfg(target_os = "macos")]
         return i32::from(crate::host_posix::fake_dll::is_fake(_module));
-        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        #[cfg(not(target_os = "macos"))]
         0
     }
 
     pub(super) fn disable_thread_library_calls(_module: *mut c_void) -> i32 {
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        #[cfg(target_os = "macos")]
         {
             const ERROR_INVALID_HANDLE: u32 = 6;
             const ERROR_RING2_STACK_IN_USE: u32 = 207;
@@ -753,12 +752,12 @@ mod host {
                 }
             }
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        #[cfg(not(target_os = "macos"))]
         0
     }
 
     pub(super) fn exit(code: i32) -> ! {
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        #[cfg(target_os = "macos")]
         crate::host_posix::ucrt::run_exit_handlers();
         std::process::exit(code)
     }
@@ -1093,15 +1092,45 @@ mod tests {
         assert!(GetProcAddress(0xDEAD as *mut c_void, c"Anything".as_ptr().cast()).is_null());
         assert_eq!(crate::host_posix::GetLastError(), ERROR_MOD_NOT_FOUND);
 
-        // 3. `dbghelp.dll!MiniDumpWriteDump` resolves without warning and sets ERROR_NOT_SUPPORTED (50).
+        // 3. `dbghelp.dll!MiniDumpWriteDump` resolves without warning and writes a minidump to the
+        //    title's file (#10); an invalid handle fails with ERROR_INVALID_HANDLE (6).
         let dbghelp = LoadLibraryW(w("dbghelp.dll").as_ptr());
         assert!(!dbghelp.is_null());
         let minidump = GetProcAddress(dbghelp, c"MiniDumpWriteDump".as_ptr().cast());
         assert!(!minidump.is_null());
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const CREATE_ALWAYS: u32 = 2;
+        let file = crate::host_posix::files::CreateFileW(
+            w(r"W:\crash.dmp").as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            CREATE_ALWAYS,
+            0,
+            std::ptr::null_mut(),
+        );
+        assert_ne!(file as isize, -1);
+        // MINIDUMP_EXCEPTION_INFORMATION (pack 4) -> EXCEPTION_POINTERS -> a record and a context.
+        let mut record = [0u8; 152];
+        record[..4].copy_from_slice(&0xC000_0005u32.to_le_bytes());
+        let context = [0x5Au8; 1232];
+        let pointers = [record.as_ptr() as u64, context.as_ptr() as u64];
+        let mut info = [0u8; 16];
+        info[..4].copy_from_slice(&7u32.to_le_bytes());
+        info[4..12].copy_from_slice(&(pointers.as_ptr() as u64).to_le_bytes());
+        // SAFETY: MiniDumpWriteDump's seven arguments; the pointers outlive the call.
+        let ret = unsafe { bridge::call_win64(minidump as usize, &[0, 0, file as u64, 0, info.as_ptr() as u64, 0, 0]) };
+        assert_eq!(ret as u32, 1);
+        assert_eq!(crate::host_posix::CloseHandle(file), 1);
+        let dump = std::fs::read(pkg.join("crash.dmp")).unwrap();
+        assert_eq!(&dump[..4], b"MDMP");
+        assert_eq!(u32::from_le_bytes(dump[8..12].try_into().unwrap()), 2, "system information and exception streams");
+        assert!(dump.windows(1232).any(|c| c == context), "the thread's context is in the dump");
         crate::host_posix::SetLastError(0);
-        let ret = unsafe { bridge::call_win64(minidump as usize, &[0, 0, 0, 0, 0, 0, 0]) };
+        // SAFETY: as above, with no file.
+        let ret = unsafe { bridge::call_win64(minidump as usize, &[0, 0, 0xDEAD, 0, 0, 0, 0]) };
         assert_eq!(ret as u32, 0);
-        assert_eq!(crate::host_posix::GetLastError(), 50);
+        assert_eq!(crate::host_posix::GetLastError(), 6);
 
         // 4. `DisableThreadLibraryCalls` accepts fake DLLs and TLS-free images, rejects invalid handles.
         assert_eq!(DisableThreadLibraryCalls(dbghelp), 1);

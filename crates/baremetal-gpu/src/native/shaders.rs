@@ -85,6 +85,36 @@ pub fn kept() -> Vec<std::path::PathBuf> {
     crate::prewarm::kept_dir().map(|dir| crate::prewarm::kept(&dir)).unwrap_or_default()
 }
 
+/// Notes that a run linked `mesh` to `pixel` (`crate::prewarm::keep_pair`), for later warm-ups.
+#[cfg(target_os = "macos")]
+pub(crate) fn keep_pair(mesh: &[u8], pixel: Option<&[u8]>) {
+    if let Some(dir) = crate::prewarm::pairs_dir() {
+        let short = |c: &[u8]| blake3::hash(c).to_hex()[..16].to_string();
+        crate::prewarm::keep_pair(&dir, &short(mesh), pixel.map(short).as_deref());
+    }
+}
+
+/// The mesh+pixel pairs earlier runs linked ([`keep_pair`]): the files of their kept containers
+/// ([`kept`]), the pixel one `None` for a mesh program drawn without one.
+#[cfg(target_os = "macos")]
+pub fn linked_pairs() -> Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    let (Some(pairs), Some(kept)) = (crate::prewarm::pairs_dir(), crate::prewarm::kept_dir()) else {
+        return Vec::new();
+    };
+    crate::prewarm::pairs(&pairs)
+        .into_iter()
+        .map(|(mesh, pixel)| (kept.join(mesh), pixel.map(|p| kept.join(p))))
+        .collect()
+}
+
+/// Links the containers `mesh` and `pixel` into the linked shader cache, as a run's draw would
+/// (`Shader::native_linked`). Returns whether the cache held them already, and whether the link
+/// was made (a refusal is cached too, and is `false`).
+#[cfg(target_os = "macos")]
+pub fn link(mesh: &[u8], pixel: Option<&[u8]>) -> (bool, bool) {
+    crate::pipeline::link_into_cache(mesh, pixel)
+}
+
 /// The container in one of [`kept`]'s files; `None` if it is damaged.
 #[cfg(target_os = "macos")]
 pub fn read_kept(file: &std::path::Path) -> Option<Vec<u8>> {
