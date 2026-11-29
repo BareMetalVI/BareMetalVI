@@ -122,7 +122,7 @@ extern "system" fn size(this: This) -> usize {
     unsafe { &*this.cast::<Blob>() }.bytes.len()
 }
 
-static BLOB_FUNCTIONS: Table<8> = Table::new([
+static BLOB_FUNCTIONS: Table<8> = Table::new("blob", [
     query as *const (),
     object::add_ref as *const (),
     release as *const (),
@@ -309,7 +309,7 @@ extern "system" fn description(this: This) -> *const Desc {
     &unsafe { &*this.cast::<Deserializer>() }.desc
 }
 
-static DESERIALIZER_FUNCTIONS: Table<4> = Table::new([
+static DESERIALIZER_FUNCTIONS: Table<4> = Table::new("deserializer", [
     deserializer_query as *const (),
     object::add_ref as *const (),
     deserializer_release as *const (),

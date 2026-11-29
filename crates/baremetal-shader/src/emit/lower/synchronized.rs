@@ -125,7 +125,7 @@ impl Lower<'_> {
         self.s.m.terminate(self.cur, Term::Br(wait));
         self.cur = wait;
         let on = self.s.m.phi(wait, self.s.t.i1);
-        self.group_barrier();
+        self.group_barrier(self.writes_uavs);
         self.s.m.terminate(wait, Term::Br(next));
         self.schedule_regions.push((wait, wait, Some(on)));
         self.cur = next;
