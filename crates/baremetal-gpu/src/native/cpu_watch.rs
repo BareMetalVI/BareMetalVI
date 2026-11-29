@@ -64,13 +64,6 @@ fn disabled_by_env(val: Option<&OsStr>) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn startup_load_is_high(load_1m: f64, logical_cores: usize) -> bool {
-    logical_cores > 0
-        && load_1m.is_finite()
-        && load_1m >= (logical_cores as f64 * MIN_HOST_BUSY_FRACTION).max(MIN_OTHER_CORES)
-}
-
-#[cfg(any(target_os = "macos", test))]
 fn evaluate_window(w: WindowInput) -> Option<BusyReport> {
     if w.logical_cores == 0 || w.host_total_ticks == 0 || w.wall < Duration::from_secs(1) {
         return None;
@@ -125,15 +118,6 @@ pub fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let logical_cores = baremetal_platform::cpu::logical_cores();
-        if let Some(load_1m) = baremetal_platform::cpu::load_average_1m()
-            && startup_load_is_high(load_1m, logical_cores)
-        {
-            tracing::warn!(
-                load_1m = format_args!("{load_1m:.1}"),
-                logical_cores,
-                "host CPU load average is already high before title start; other work on this Mac may slow loading and frame rate (BAREMETAL_NO_CPU_WARN=1 silences)"
-            );
-        }
         let _ = std::thread::Builder::new()
             .name("cpu-load-watch".into())
             .spawn(move || watch_loop(logical_cores));
@@ -201,16 +185,6 @@ mod tests {
         assert!(!disabled_by_env(Some(OsStr::new("0"))));
         assert!(disabled_by_env(Some(OsStr::new("1"))));
         assert!(disabled_by_env(Some(OsStr::new("true"))));
-    }
-
-    #[test]
-    fn startup_load_threshold_scales_with_logical_cores() {
-        assert!(!startup_load_is_high(8.9, 18));
-        assert!(startup_load_is_high(9.0, 18));
-        assert!(!startup_load_is_high(1.9, 2));
-        assert!(startup_load_is_high(2.0, 2));
-        assert!(!startup_load_is_high(f64::NAN, 18));
-        assert!(!startup_load_is_high(10.0, 0));
     }
 
     #[test]

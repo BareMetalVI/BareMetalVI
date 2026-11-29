@@ -16,9 +16,9 @@ use std::time::{Duration, SystemTime};
 const MAGIC: &[u8; 4] = b"VML1";
 
 /// Converted library files kept when [`prune`] runs: a world run caches ~2,730 libraries and a
-/// full two-set warm-up of 40,644 kept containers converts 25,246 distinct libraries (#19, #86),
-/// so 65,536 keeps a full warm-up plus draw-variant translations across recent translator changes
-/// while bounding abandoned outputs.
+/// full two-set warm-up of 40,644 kept containers converts 25,246 distinct libraries (#19, #86;
+/// ~58 KB a library, so ~1.4 GB for a full warm-up and at most ~3.7 GB at the cap), keeping a full
+/// warm-up plus draw-variant translations across recent translator changes while bounding disk use.
 const KEEP_LIBRARIES: usize = 65_536;
 
 /// Entries modified within this window are never deleted by [`prune`], and [`read`] restamps an
@@ -34,6 +34,11 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 /// exist yet, seeds it once from the newest non-empty `<translator>/metal` build folder so a cache
 /// created before `metal/` was shared across builds stays warm on upgrade.
 pub fn use_dir(dir: PathBuf) {
+    if dir.file_name().is_some_and(|n| n == "metal")
+        && let Some(parent) = dir.parent()
+    {
+        prune_stale_seed_dirs(parent, SystemTime::now());
+    }
     seed_shared_dir(&dir);
     match std::fs::create_dir_all(&dir) {
         Ok(()) => {
@@ -204,6 +209,11 @@ pub fn prune(dir: &Path) {
 }
 
 fn prune_at(dir: &Path, keep: usize, now: SystemTime) {
+    if dir.file_name().is_some_and(|n| n == "metal")
+        && let Some(parent) = dir.parent()
+    {
+        prune_stale_seed_dirs(parent, now);
+    }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut libs: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
@@ -233,6 +243,57 @@ fn prune_at(dir: &Path, keep: usize, now: SystemTime) {
             continue;
         }
         let _ = std::fs::remove_file(&p);
+    }
+}
+
+/// Removes leftover `metal.seed-<pid>-<n>.tmp` staging folders left behind by an interrupted
+/// start-up seed (when the seeding `<pid>` is gone or the folder is older than [`IN_USE`]) without
+/// disturbing any live concurrent start-up's staging folder.
+fn prune_stale_seed_dirs(parent: &Path, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(rest) = s.strip_prefix("metal.seed-").and_then(|r| r.strip_suffix(".tmp")) else {
+            continue;
+        };
+        let path = entry.path();
+        let modified = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let expired = now.duration_since(modified).is_ok_and(|age| age >= IN_USE);
+        if expired || seed_owner_exited(rest) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn seed_owner_exited(seed_stem: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Some((pid_str, _)) = seed_stem.split_once('-') else {
+            return false;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            return false;
+        };
+        if pid == std::process::id() {
+            return false;
+        }
+        let Ok(pid) = i32::try_from(pid).ok().filter(|&p| p > 0).ok_or(()) else {
+            return false;
+        };
+        // SAFETY: signal 0 performs existence/permission checks without signalling `pid`.
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = seed_stem;
+        false
     }
 }
 
@@ -468,5 +529,25 @@ mod tests {
         stamp(&later, t(40));
         seed_shared_dir(&shared);
         assert_eq!(read(&shared, &k_later), None);
+
+        // Live-PID staging folders stay until `IN_USE`, while crashed-PID or aged staging folders
+        // are swept at start-up / prune.
+        let live_tmp = parent.path().join(format!("metal.seed-{}-99.tmp", std::process::id()));
+        std::fs::create_dir_all(&live_tmp).unwrap();
+        std::fs::write(live_tmp.join("partial"), b"x").unwrap();
+        let now = SystemTime::now();
+        prune_at(&shared, KEEP_LIBRARIES, now + Duration::from_secs(60));
+        assert!(live_tmp.exists(), "live concurrent staging folder must stay");
+        prune_at(&shared, KEEP_LIBRARIES, now + IN_USE + Duration::from_secs(60));
+        assert!(!live_tmp.exists(), "aged staging folder must be swept");
+
+        #[cfg(target_os = "macos")]
+        {
+            let dead_tmp = parent.path().join("metal.seed-2147483646-0.tmp");
+            std::fs::create_dir_all(&dead_tmp).unwrap();
+            std::fs::write(dead_tmp.join("partial"), b"x").unwrap();
+            prune_stale_seed_dirs(parent.path(), SystemTime::now());
+            assert!(!dead_tmp.exists(), "dead-PID staging folder must be swept immediately");
+        }
     }
 }

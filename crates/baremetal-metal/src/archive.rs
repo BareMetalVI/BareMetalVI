@@ -313,6 +313,10 @@ static COMPILE_CLOCK: std::sync::Mutex<CompileClock> = std::sync::Mutex::new(Com
     elapsed_ns: 0,
 });
 
+/// Counts a compile thread's wall time while inside a Metal pipeline compile call: in-process CPU
+/// inside that call is also in `getrusage(RUSAGE_SELF)`, and a compile that never returns past
+/// [`COMPILE_DEADLINE`] keeps counting as one busy core, both erring toward making `cpu_watch`
+/// quieter rather than false-warning.
 struct CompileSpan;
 
 impl CompileSpan {
