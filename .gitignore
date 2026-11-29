@@ -78,6 +78,9 @@
 Thumbs.db
 .DS_Store
 
+# Single-dispatch captures (BAREMETAL_CAPTURE_DISPATCH): game memory
+dispatch-capture*/
+
 # Private notes, kept out of the repository
 HANDOFF.md
 /runs/

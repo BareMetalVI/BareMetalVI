@@ -135,6 +135,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "baremetal-backend",
+ "baremetal-core",
  "baremetal-formats",
  "baremetal-metal",
  "baremetal-pipeline",

@@ -1907,3 +1907,21 @@ The alpha prepasses' `InterlockedMax` on R32G32_UINT views becomes a 64-bit imag
 - **When:** `baremetal_metal::metal::image_atomics_64()` is false, that is, the GPU is not in the Apple8 family. shortcut: the family stands in for the feature, as Apple's feature tables give it; Metal has no query for the atomics themselves. `BAREMETAL_ATOMIC_LOCKS=0` or `1` overrides it. The option is part of the shader cache key.
 - **Binding:** such a shader's `view_marks` is its lock words, because the native host translates without write marks. `Binding::atomic_locks` adds `u1` of the memory space (`VIEW_WRITES`) as the last root parameter, after the view addresses. The host binds one zeroed buffer of `VIEW_WRITES_BYTES` (`NativeHost::lock_words`), shared by every such shader. Each lock is freed before its shader ends, so the words are 0 again between uses.
 - **Refusal:** "needs write marks" now applies only when the locks are off.
+
+## Capturing one dispatch and replaying it offline
+
+Ported from bulbulogludemir's [VIctory-Metal fork](https://github.com/bulbulogludemir/VIctory-Metal), with his permission: his capture-and-replay method. One compute dispatch is written to disk from a run, then run again on Metal in a test, through the translator and the host, and its output compared with what the game's GPU wrote. A wrong translation or binding can then be bisected in seconds, without the game (`crates/baremetal-gpu/src/native/dispatch_capture.rs`).
+
+- `BAREMETAL_CAPTURE_DISPATCH=<16-digit shader hash>[:<nth>]` captures the `<nth>` direct dispatch (from 1, default 1) of a pipeline with that compute shader. Off when unset; while set, the fast recording path is off.
+- `BAREMETAL_CAPTURE_DIR=<folder>`: where captures go, checked to be outside the repository. Default: `<cache>/dispatch-captures` (`~/.cache/baremetal/cache/dispatch-captures` unless `BAREMETAL_CACHE_DIR` says otherwise). Not the run folder: `runs/` is inside the repository.
+
+A capture is a folder `dispatch-capture-<hash>-<nth>`: `shader.bin` (the container), `dispatch.txt` (group counts, root constants, root view addresses, each table's views; numbers in hex) and `region-<addr>-before.bin` / `-after.bin`, the title memory the root views (up to 16 MiB) and the tables' buffer views (up to their size or 16 MiB) name, copied on the GPU in queue order right before and right after the dispatch. It is written two presents after the dispatch. It is game data: never commit or share it (`.gitignore` has `dispatch-capture*/`).
+
+To replay:
+
+1. Find the shader's hash (in the log, for example from `BAREMETAL_TRACE_ROOT_MEMORY` or the refusal lines) and run with `BAREMETAL_CAPTURE_DISPATCH=<hash>`; the log names the folder (`capture written`).
+2. `BAREMETAL_REPLAY_DISPATCH=<capture folder> cargo test -p baremetal-gpu --lib replay_captured_dispatch -- --ignored --nocapture` (native arm64, no `--target`).
+3. Each region prints how many bytes the replay wrote and how many differ from the game's `after`, with the first; the replay's bytes go to `region-<addr>-replay.bin` beside them. The test fails if any differ.
+4. To bisect a translator change, replay the same capture in the trees before and after it.
+
+Not captured, so not replayed: textures, memory the program reaches through pointers it loads itself, views it takes from the heap by index, views of resource objects (only views of placed memory, constant buffers and samplers), indirect dispatches and dispatches of thread counts. A region differs on replay when the program depends on one of those.

@@ -402,6 +402,19 @@ pub fn run(
     // fixed drives are the package as `G:` and temporary files `T:`.
     let cfg = baremetal_core::Config::load()?;
     baremetal_gpu::shader_cache::use_native_cache(cfg.cache_subdir("native-shaders")?);
+    if std::env::var_os("BAREMETAL_CAPTURE_DISPATCH").is_some_and(|v| !v.is_empty()) {
+        // Captures hold game memory: outside the repository (the run folder is inside it).
+        let dir = match std::env::var_os("BAREMETAL_CAPTURE_DIR").filter(|v| !v.is_empty()) {
+            Some(d) => {
+                let d = std::path::PathBuf::from(d);
+                baremetal_core::ensure_outside_repo(&d)?;
+                d
+            }
+            None => cfg.cache_subdir("dispatch-captures")?,
+        };
+        tracing::info!(dir = %dir.display(), "BAREMETAL_CAPTURE_DISPATCH: captures go here");
+        baremetal_gpu::native::dispatch_capture::use_dir(dir);
+    }
     let manifest = match dll::find_file(title_dir, "MicrosoftGame.config") {
         Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
         None => {

@@ -580,6 +580,7 @@ pub(super) fn fast_recording_allowed() -> bool {
         && present_every().is_none()
         && !env_set!("BAREMETAL_TRACE_RECTS")
         && !env_set!("BAREMETAL_DEBUG_FILL_INPUT")
+        && super::dispatch_capture::target().is_none()
 }
 
 // --- queues and fences ---
@@ -1652,6 +1653,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     pass_present(resource);
     let shown = with_title(|t| {
         super::ic_trace::present(t);
+        super::dispatch_capture::present(t);
         super::rec_trace::present(t);
         let _ = t.ensure_queue(queue as usize);
         let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
@@ -3217,8 +3219,13 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 }
                 debug_fill_input(t, l);
                 l.list.set_compute_pipeline(&pso);
-                if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), ![x, y, z].contains(&0), |l| l.list.dispatch(x, y, z)) {
+                let entries = pso.binding.as_ref().map(|b| b.table_entries.as_slice());
+                let captured = super::dispatch_capture::before(t, l, [x, y, z], entries);
+                if let Err(e) = flow_snap_compute(t, l, entries, ![x, y, z].contains(&0), |l| l.list.dispatch(x, y, z)) {
                     tracing::warn!(error = %e, "dispatch");
+                }
+                if let Some(c) = captured {
+                    super::dispatch_capture::after(l, c);
                 }
                 super::ic_trace::after(t, l, &pso);
             }
@@ -4699,7 +4706,7 @@ fn trace_draw_arguments(l: &MetalList, args: [i64; 5]) {
 
 /// The largest length up to `most` (to 4 KiB) for which `covered(len)` holds, `covered` holding
 /// for every length below one it holds for; 0 when it does not hold for 1 byte.
-fn root_mapped(covered: impl Fn(u64) -> bool, most: u64) -> u64 {
+pub(super) fn root_mapped(covered: impl Fn(u64) -> bool, most: u64) -> u64 {
     if !covered(1) {
         return 0;
     }

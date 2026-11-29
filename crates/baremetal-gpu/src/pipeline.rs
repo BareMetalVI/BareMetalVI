@@ -437,7 +437,7 @@ impl Shader {
 
     /// The container: kept (vertex and pixel shaders), or read again from where the title held
     /// it (a compute shader's is let go once translated).
-    fn container_again(&self) -> Result<Vec<u8>, String> {
+    pub(crate) fn container_again(&self) -> Result<Vec<u8>, String> {
         let kept = self.container.lock().unwrap_or_else(|e| e.into_inner());
         if !kept.is_empty() {
             return Ok(kept.clone());
@@ -1169,7 +1169,7 @@ pub(crate) extern "system" fn create_compute_pieces(
 /// # Safety
 /// `record` points at four (pointer, size) pairs.
 #[cfg(target_os = "macos")]
-unsafe fn compute_container(root: Option<&[u8]>, record: *const u8) -> Option<Vec<u8>> {
+pub(crate) unsafe fn compute_container(root: Option<&[u8]>, record: *const u8) -> Option<Vec<u8>> {
     const KINDS: [u32; 4] = [0, 1, 6, 7];
     let mut pieces: Vec<(u32, &[u8])> = Vec::with_capacity(KINDS.len() + 1);
     for (i, kind) in KINDS.into_iter().enumerate() {

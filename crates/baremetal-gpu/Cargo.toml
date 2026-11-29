@@ -18,6 +18,7 @@ baremetal-pipeline.workspace = true
 baremetal-shader = { workspace = true, features = ["host"] }
 
 [dev-dependencies]
+baremetal-core.workspace = true
 tempfile.workspace = true
 
 [features]
