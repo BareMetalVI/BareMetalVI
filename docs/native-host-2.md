@@ -1677,6 +1677,19 @@ edge proven dead or unread got `i32 0` and now gets the true value, a read edge 
 same value built elsewhere. A review traced each path: no live read changes value. Test:
 `gfx_refusal_tests::a_pair_swap_of_a_mask_and_data_gives_the_data_back_as_a_number`.
 
+**The data's read is a read (29 November).** That case read the value the swap gives back straight from
+`Lower::vals`, round `Lower::get`, so a join read only there was never put in `read_phis`. `fill_phis` fills an
+unread join's edges with what they hold, and an edge with no DXIL form with 0: a join of data and a descriptor dword
+with no host value, swapped through a mask's register (the first XOR is a mask to the structure, so it does not read
+the data), came out as 0 on that path, silently. It now reads through `Lower::i32_of`: the join is read and refused,
+naming the dword ("a dword outside the descriptor"), as any read join with such an edge is. Test:
+`gfx_refusal_tests::a_swap_giving_back_a_join_reads_the_join` (translated on the fast path without the fix; now
+refused on the fast path and in lockstep; with a number written over the dword first, the join of two numbers
+translates and, run in lockstep's paired form, every lane stores the path's 7). Sweeps against `dev`, `gh12` (333)
+and `refused-world` (55), with `BAREMETAL_CONSOLE_COMPUTE=1 BAREMETAL_PAIRED_WAVES=1`: nothing changes (151 and 17
+compute programs translated, no regression, no output changed), so no program of either corpus reached that path
+with an unread join.
+
 ## One scalar load of two descriptors read as data (#1)
 
 The console compiler loads two adjacent image descriptors of a table with one `s_load_dwordx16`, then reads the second one's size bits as data (its dword 1, the load's dword 9). `Lower::load_use` mapped a load to the first descriptor that used it, so only dwords 0 to 7 got host values. Dword 9 was refused as "a descriptor's address or format read as data: a dword outside the descriptor". The table now holds, for each first dword of a load, the first descriptor the program uses there. `descriptor_data` rebuilds the fields of each (`Lower::descriptor_words`) at that descriptor's own dwords. A dword no descriptor covers is still refused as before.
