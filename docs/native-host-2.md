@@ -1758,6 +1758,15 @@ Direct draws and dispatches have the same caps, applied when they are recorded: 
 
 Type 105 is the console's `DISPATCH_L2` (the GDK reference also names it `DISPATCH_SINGLE`; #40, this was a guess until checked there). Its record is `DISPATCH`'s three group counts, and its argument description carries one more word, the dispatch flags (`D3D12XBOX_DISPATCH_FLAGS`, as `DispatchX` takes). The title passes 0; its stride, 12, fits the record. With the flag `USE_THREAD_DIMENSIONS` (0x20) the counts would be threads: the host does not decode such a signature (`signature::command`), so its executions are dropped and logged once per signature ("indirect execution dropped") instead of run as up to 64 times as many lanes. The other flags (wave32, cache and ordering hints) leave the record as it is.
 
+## HDR coverage in the pass trace (#67)
+
+With `BAREMETAL_TRACE_PASSES`, `PASSTEX` reports two RGB coverage counts for DXGI formats 2, 10,
+24 and 26. `finite_nonzero_texels` counts texels with all RGB channels finite and at least one
+nonzero. `nonfinite_texels` counts texels with any NaN or infinity in RGB. Both counts cover the
+whole readback, including every dumped slice. This separates useful RGB coverage from invalid
+values when comparing lighting inputs. The existing `nonzero` ratio counts any nonzero raw byte,
+including alpha, and `notfinite` counts individual RGB channels.
+
 ## Opening the pass trace on a key, and whether a table entry's mirror is current
 
 `BAREMETAL_TRACE_PASSES_KEY=1` (with `BAREMETAL_TRACE_PASSES=<dir>,<skip>,<presents>`, off unless set)
