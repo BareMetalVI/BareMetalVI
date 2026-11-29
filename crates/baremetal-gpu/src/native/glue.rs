@@ -2215,6 +2215,38 @@ fn slice_hashes_tell_changed_layers_apart() {
     assert_eq!(h[0].len(), 8);
 }
 
+/// `BAREMETAL_TRACE_PASSES_KEY=1`: F9 in the game window was pressed since the last present.
+static PASS_KEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The window's key (F9 in the game window, `BAREMETAL_TRACE_PASSES_KEY=1`): the next present
+/// opens a pass-trace window, if none is open.
+pub fn pass_key() {
+    PASS_KEY.store(true, Ordering::Relaxed);
+}
+
+/// Whether this present opens a pass-trace window. `left` is the window's presents to go
+/// (`i64::MIN` before the first window, below 0 once one has closed). Without the key, the one
+/// window opens after `skip` world presents; with it, each press opens one when none is open.
+fn window_opens(key_mode: bool, pressed: bool, world: u64, skip: u64, left: i64) -> bool {
+    if key_mode {
+        pressed && left < 0
+    } else {
+        left == i64::MIN && world >= skip
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_key_opens_a_pass_window_only_when_none_is_open() {
+    assert!(window_opens(false, false, 120, 120, i64::MIN));
+    assert!(!window_opens(false, false, 119, 120, i64::MIN));
+    assert!(!window_opens(false, false, 500, 120, -1), "one window without the key");
+    assert!(!window_opens(true, false, 500, 0, i64::MIN), "the key ignores the world count");
+    assert!(window_opens(true, true, 0, 120, i64::MIN));
+    assert!(window_opens(true, true, 0, 0, -1), "again after a window closes");
+    assert!(!window_opens(true, true, 0, 0, 2), "not while one is open");
+}
+
 /// At each present: switch the window on and off, and while on write every texture the window's
 /// work named: its range, how much is non-zero and not finite, and (colour formats) an image.
 fn pass_present(resource: This) {
@@ -2238,12 +2270,13 @@ fn pass_present(resource: This) {
     if rec - LASTREC.swap(rec, Ordering::Relaxed) >= 500 {
         WORLD.fetch_add(1, Ordering::Relaxed);
     }
-    if left == i64::MIN {
-        if WORLD.load(Ordering::Relaxed) >= skip {
-            LEFT.store(presents, Ordering::Relaxed);
-            super::PASS_ON.store(true, Ordering::Relaxed);
-            eprintln!("PASSWINDOW start present={num} t={now}");
-        }
+    static KEY_MODE: OnceLock<bool> = OnceLock::new();
+    let key_mode = *KEY_MODE.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES_KEY").is_ok_and(|v| v.trim() == "1"));
+    let pressed = key_mode && PASS_KEY.swap(false, Ordering::Relaxed);
+    if window_opens(key_mode, pressed, WORLD.load(Ordering::Relaxed), skip, left) {
+        LEFT.store(presents, Ordering::Relaxed);
+        super::PASS_ON.store(true, Ordering::Relaxed);
+        eprintln!("PASSWINDOW start present={num} t={now}{}", if pressed { " key" } else { "" });
         return;
     }
     if left < 0 {

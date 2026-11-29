@@ -1644,3 +1644,25 @@ Still dropped, logged once per signature ("indirect execution dropped"), except 
 Direct draws and dispatches have the same caps, applied when they are recorded: see [Caps on direct draws and dispatches](#caps-on-direct-draws-and-dispatches-20).
 
 Type 105 is the console's `DISPATCH_L2` (the GDK reference also names it `DISPATCH_SINGLE`; #40, this was a guess until checked there). Its record is `DISPATCH`'s three group counts, and its argument description carries one more word, the dispatch flags (`D3D12XBOX_DISPATCH_FLAGS`, as `DispatchX` takes). The title passes 0; its stride, 12, fits the record. With the flag `USE_THREAD_DIMENSIONS` (0x20) the counts would be threads: the host does not decode such a signature (`signature::command`), so its executions are dropped and logged once per signature ("indirect execution dropped") instead of run as up to 64 times as many lanes. The other flags (wave32, cache and ordering hints) leave the record as it is.
+
+## Opening the pass trace on a key, and whether a table entry's mirror is current
+
+`BAREMETAL_TRACE_PASSES_KEY=1` (with `BAREMETAL_TRACE_PASSES=<dir>,<skip>,<presents>`, off unless set)
+opens the pass trace's window when F9 is pressed in the game window, instead of after `<skip>`
+world presents: the next present starts a window of `<presents>` presents (`PASSWINDOW start
+present=<n> t=<s> key`), and each press while no window is open starts another. F9 then does
+not reach the title. It is for frames a script cannot reach: a person plays to the moment (an
+on-screen prompt, say) and presses F9. Keep `<presents>` small (3): the window's last present
+dumps every texture its work named, the interface layer and the textures the interface draws
+read included. Test: `glue::a_key_opens_a_pass_window_only_when_none_is_open`.
+
+Each table entry the trace lists that is a view (shader-resource, unordered or placed) now ends
+in `:mir=none` when the host has never mirrored that entry and `:mir=stale` when it mirrored a
+different record from the one title memory holds now, and in nothing when they agree. The
+GPU reads the host's mirror, and the title copies descriptor records with plain stores that no
+call reports, so a stale mirror means the GPU draws with a view the title has replaced. On a
+`PASS` line (when the work is recorded) a mismatch is expected: entries are mirrored when the
+work is submitted. A `PASSSUB` line is written after submission mirrors the tables, and it lists
+an entry again whenever its text changed, so `:mir=` there means the mirror is still not current
+when the GPU runs the work. Test: `host::a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record`.
+Work that fetches views by heap index, not through a table, is not covered.

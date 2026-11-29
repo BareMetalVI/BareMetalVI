@@ -1814,7 +1814,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The record the entry at `handle` was last mirrored from, if it was.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn mirrored_record(&self, handle: u64) -> Option<[u8; 12]> {
         let (heap, index) = self.heap_at(handle)?;
         heap.mirrored.borrow().get(&index).map(|stamp| stamp.record)
@@ -3556,7 +3556,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 reads.push(format!("{slot}.past-heap={past}@{at}/{}", h.count));
             }
             for k in 0..n.min(h.count.saturating_sub(*at)) as u64 {
-                match crate::descriptor::view(h.start + (*at as u64 + k) * Self::step(HeapKind::Resource)) {
+                let handle = h.start + (*at as u64 + k) * Self::step(HeapKind::Resource);
+                let (r0, w0) = (reads.len(), writes.len());
+                match crate::descriptor::view(handle) {
                     Some(View::Shader(r, desc)) => match texture_info_of(r) {
                         Some(i) => { keys.push(r); reads.push(format!("{slot}.{k}={}{}", d(r, Some(i)), desc.as_ref().map(clamp).unwrap_or_default())); }
                         // Named too, so a table entry the host cannot draw from shows in the trace.
@@ -3604,6 +3606,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     Some(_) => {}
                     None => none += 1,
+                }
+                // Whether the host's mirror of the entry (what the GPU reads) was made from the
+                // record title memory holds now (#43: the title copies records with plain stores).
+                if let Some(m) = mirror_note(self.mirrored_record(handle), record_now(handle)) {
+                    if let Some(e) = reads.get_mut(r0..).and_then(|e| e.first_mut()) { e.push_str(m) }
+                    else if let Some(e) = writes.get_mut(w0..).and_then(|e| e.first_mut()) { e.push_str(m) }
                 }
             }
         }
@@ -4828,6 +4836,35 @@ fn an_entry_rewritten_after_recording_is_listed_at_submit() {
     assert_eq!(changed_entries(note, now.iter()), [&now[1]]);
     // A prefix of an entry is not that entry.
     assert_eq!(changed_entries(r#"rd=["1.3=0x2"]"#, ["1.3=0x".to_owned()].iter()).len(), 1);
+}
+
+/// The pass trace's note on a table entry's mirror: `:mir=none` when the host never mirrored it,
+/// `:mir=stale` when it mirrored another record than title memory holds now, nothing when they
+/// agree or title memory cannot be read.
+#[cfg(any(test, target_os = "macos"))]
+fn mirror_note(mirrored: Option<[u8; 12]>, now: Option<[u8; 12]>) -> Option<&'static str> {
+    match (mirrored, now?) {
+        (None, _) => Some(":mir=none"),
+        (Some(m), n) if m != n => Some(":mir=stale"),
+        _ => None,
+    }
+}
+
+/// The 12-byte view record title memory holds at `handle` now, if it can be read.
+#[cfg(target_os = "macos")]
+fn record_now(handle: u64) -> Option<[u8; 12]> {
+    let mut r = [0u8; 12];
+    super::safe_read(handle as *const u8, &mut r).then_some(r)
+}
+
+#[cfg(test)]
+#[test]
+fn a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record() {
+    let (a, b) = ([1u8; 12], [2u8; 12]);
+    assert_eq!(mirror_note(None, Some(a)), Some(":mir=none"));
+    assert_eq!(mirror_note(Some(a), Some(b)), Some(":mir=stale"));
+    assert_eq!(mirror_note(Some(a), Some(a)), None);
+    assert_eq!(mirror_note(Some(a), None), None);
 }
 
 #[cfg(any(test, target_os = "macos"))]
