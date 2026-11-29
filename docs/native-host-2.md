@@ -1339,3 +1339,23 @@ frame, `c42a31951201f9a0` out of the twelve longest passes, no GPU error. Tests:
 ## Host pages are never unmapped or mapped over
 
 The title and the host share one address space, and macOS's malloc puts large blocks wherever the kernel finds room, among the title's reservations and pool bases. A run once crashed in a translator hash table on a shader-prewarm thread: its malloc block at `0x1d3f71ee0` sat in a 4 MiB hole that belonged to no region, so something had deallocated those pages. The audit found no path that plainly does this, because every release looks up its own bookkeeping first (`REGIONS`, `RESERVATIONS`, the view table). So `baremetal-platform`'s `release`, `decommit` (and through it `unmap_over`) and `PagePool::map` at a fixed address now check the range first with `mach_vm_region_recurse`. They refuse it if any region in it carries a VM tag or is a submap. Malloc, thread stacks, Metal, Rosetta and libraries tag their memory. What this module maps with `mach_vm_allocate` and `mach_vm_map` has tag 0. A refusal fails the call and prints `mem: refused <call> of <range>: <region> (VM tag N) ...` on stderr, with the `baremetal` frames of the caller for the first eight. That line names the path if it happens again. Tested in `host_heap_pages_are_never_unmapped_or_mapped_over`. Cost: one region lookup per region in the range. That is one or a few per view map, more for a release of a reservation covered by many views.
+
+## A swap of a lane mask and data by three `s_xor_b64` (#23, #54)
+
+32-lane world lighting programs swap two SGPR pairs by three `s_xor_b64` where one dword of a pair is a lane mask
+and the other data. The swap's last XOR was taken as a copy (`Lower::xor_copies`) only when no dword was a mask;
+with the mask in the low dword the instruction was lowered as a mask write and the data dword came out with no
+number, refused as "a lane mask read as data" where it was read. Now each dword of that XOR is what it gives back:
+the data's dword its number (exact: `(a ^ b) ^ a = b`, `crate::structure::xored_back` requires the same SSA value),
+the mask's dword the structure's mask, which already follows the swap. SCC is the console's, the whole 64-bit
+result's: some lane of the mask, or the data dword non-zero. With the mask in the high dword nothing changes.
+
+In the lit world (28 November, `BAREMETAL_CONSOLE_COMPUTE=1 BAREMETAL_PAIRED_WAVES=1 BAREMETAL_STALE_JOINS=1`), the
+world bound 35 refused compute programs, 21 of them for this; all 21 translate with the change. On a 333-program
+corpus of world compute programs (sweep with those switches): on `dev`, 102 to 143 translated, no regression, 21 more
+now refused further on for a descriptor or constant buffer descriptor read as data (the stale-join shape of #91); on
+the stale-joins branch #91, 204 to 299. 27 programs that translated before (on `dev`) translate to other bytes. Programs that translated before change DXIL bytes where they had the data dword without a number,
+tolerated only where nothing live reads it: a non-effect instruction that read it gave no code and now does, a phi
+edge proven dead or unread got `i32 0` and now gets the true value, a read edge went through `copied_number`, the
+same value built elsewhere. A review traced each path: no live read changes value. Test:
+`gfx_refusal_tests::a_pair_swap_of_a_mask_and_data_gives_the_data_back_as_a_number`.

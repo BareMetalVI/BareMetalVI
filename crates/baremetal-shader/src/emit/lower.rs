@@ -7407,24 +7407,53 @@ impl<'a> Lower<'a> {
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
         // The last XOR of a swap by three (the console compiler's swap of two SGPRs, a mask's
-        // and data's say) is a copy of the data: what it XORs back out.
+        // and data's say) is a copy of the data: what it XORs back out. A 32-lane program swaps
+        // two pairs with `s_xor_b64` where one dword is a mask and the other data: the mask's
+        // dword is a copy of that mask (the structure's, served from it), the data's is its data.
+        // (Only where the low dword is the mask: with the mask high, the data's XORs are worked
+        // out below on the mask's number, the same value.)
         if let Some(copies) = self.xor_copies(inst)
-            && copies.iter().all(|&(_, a)| !self.is_mask(Some(a)))
-            && let Ok(vals) =
-                copies.iter().map(|&(_, a)| self.i32_data(a)).collect::<Result<Vec<_>, _>>()
+            && let Ok(vals) = copies
+                .iter()
+                .map(|&(w, a)| match self.is_mask(Some(a)) {
+                    true if self.is_mask(Some(w)) => Ok(None),
+                    true => Err("not data"),
+                    false => self.i32_data(a).map(Some),
+                })
+                .collect::<Result<Vec<_>, _>>()
+            && vals.iter().any(Option::is_some)
+            && (vals.iter().all(Option::is_some) || self.is_mask(lo))
         {
             let mut any = None;
-            for (&(w, _), x) in copies.iter().zip(vals) {
+            for (&(w, _), x) in copies.iter().zip(&vals) {
+                let Some(x) = *x else {
+                    self.vals.insert(w, Val::Missing(LANE_MASK));
+                    continue;
+                };
                 self.vals.insert(w, Val::I32(x));
                 any = Some(match any {
                     None => x,
                     Some(y) => self.s.m.bin(self.cur, Bin::Or, y, x),
                 });
             }
-            if let (Some(scc), Some(any)) = (scc, any) {
-                let z = self.s.m.i32(0);
-                let b = self.s.m.cmp(self.cur, pred::NE, any, z);
-                self.vals.insert(scc, Val::Bit(b));
+            match (scc, any) {
+                (Some(scc), Some(any)) if vals.iter().all(Option::is_some) => {
+                    let z = self.s.m.i32(0);
+                    let b = self.s.m.cmp(self.cur, pred::NE, any, z);
+                    self.vals.insert(scc, Val::Bit(b));
+                }
+                // With the mask in the low dword (a 32-lane mask): some lane of the mask, or the
+                // data dword non-zero (the console's SCC is the whole 64-bit result's).
+                (Some(scc), _) => {
+                    if let Some(lo) = lo
+                        && self.mask_data != MaskData::None
+                    {
+                        let data = copies.iter().zip(&vals).find(|(_, x)| x.is_some()).map(|(&(w, _), _)| w);
+                        self.mask_scc.insert(scc, (lo, data));
+                    }
+                    self.vals.insert(scc, Val::Missing(LANE_MASK));
+                }
+                _ => {}
             }
             return Ok(());
         }
