@@ -46,5 +46,84 @@ native_binary() {
     echo "Cargo metadata did not provide an absolute target directory." >&2
     return 1
   fi
-  printf '%s/x86_64-apple-darwin/release/victory\n' "$target_dir"
+  printf '%s/x86_64-apple-darwin/release/baremetal\n' "$target_dir"
+}
+
+# Wraps the built host executable in a minimal .app bundle beside it so macOS
+# sees an Info.plist with LSApplicationCategoryType=public.app-category.games
+# and LSSupportsGameMode=true, allowing Game Mode to engage in full screen (#29).
+# Prints the bundled executable path.
+stage_native_bundle() {
+  local bin="$1"
+  local bundle="$(dirname "$bin")/baremetal.app"
+  local contents="$bundle/Contents"
+  local macos="$contents/MacOS"
+  local app_bin="$macos/baremetal"
+  local plist="$contents/Info.plist"
+  local stamp="${bundle}.sha256"
+  local src_hash
+  src_hash=$(/usr/bin/shasum -a 256 "$bin" | /usr/bin/awk '{print $1}') || return 1
+  local changed=0
+  mkdir -p "$macos" || return 1
+  cat > "$plist.tmp" <<'PLIST' || return 1
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>baremetal</string>
+  <key>CFBundleExecutable</key>
+  <string>baremetal</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.baremetal.native</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>baremetal</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.games</string>
+  <key>LSSupportsGameMode</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+  if [[ ! -f "$plist" ]] || ! cmp -s "$plist.tmp" "$plist"; then
+    mv -f "$plist.tmp" "$plist" || return 1
+    changed=1
+  else
+    rm -f "$plist.tmp"
+  fi
+  # Track the source binary with a SHA-256 stamp rather than `cmp -s "$bin" "$app_bin"`,
+  # because `codesign --force` rewrites Mach-O signatures inside `$app_bin`.
+  if [[ ! -x "$app_bin" || ! -f "$stamp" || "$(cat "$stamp" 2>/dev/null)" != "$src_hash" ]]; then
+    # Remove before copying so Apple Silicon never sees an in-place Mach-O
+    # overwrite against a cached vnode code signature.
+    rm -f "$app_bin"
+    cp "$bin" "$app_bin" || return 1
+    chmod +x "$app_bin" || return 1
+    changed=1
+  fi
+  if (( changed )); then
+    rm -f "$contents/.source-sha256"
+    local sign_ok=1
+    if [[ -x /usr/bin/codesign ]]; then
+      /usr/bin/codesign --force --sign - "$bundle" >/dev/null 2>&1 || sign_ok=0
+    fi
+    if (( sign_ok )); then
+      printf '%s\n' "$src_hash" > "$stamp" || return 1
+    else
+      rm -f "$stamp"
+    fi
+  fi
+  printf '%s\n' "$app_bin"
 }

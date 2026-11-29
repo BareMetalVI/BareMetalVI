@@ -18,11 +18,11 @@ typedef void *ptr;
 
 #define IMPORT __declspec(dllimport)
 
-/* xgameruntime.dll: console API, answered by victory-hle's registry. */
+/* xgameruntime.dll: console API, answered by baremetal-hle's registry. */
 IMPORT int XGameRuntimeInitialize(void);
 IMPORT int QueryApiImpl(const u8 *provider, const u8 *iid, ptr *out);
 
-/* kernel32.dll: the host's own on Windows, victory-hle's POSIX versions here. */
+/* kernel32.dll: the host's own on Windows, baremetal-hle's POSIX versions here. */
 IMPORT u32 GetLastError(void);
 IMPORT void SetLastError(u32);
 IMPORT u32 GetCurrentThreadId(void);
@@ -78,7 +78,7 @@ IMPORT ptr FindFirstFileW(const u16 *, ptr);
 IMPORT int FindNextFileW(ptr, ptr);
 IMPORT int FindClose(ptr);
 
-/* victory-probe-host.dll: provided by the test itself. */
+/* baremetal-probe-host.dll: provided by the test itself. */
 IMPORT u64 ProbeSum8(u64, u64, u64, u64, u64, u64, u64, u64);
 IMPORT double ProbeScale(double, int);
 IMPORT u64 ProbeCall(u64 (*callback)(u64, u64), u64 a, u64 b);
@@ -806,7 +806,7 @@ static void wcopy(u16 *to, const u16 *from, const char *tail)
 
 static u8 find_data[592] __attribute__((aligned(8)));
 
-/* `dir` is a wide path of a folder holding hello.txt ("hello, victory\n"). */
+/* `dir` is a wide path of a folder holding hello.txt ("hello, baremetal\n"). */
 u32 probe_files(const u16 *dir)
 {
     u32 ok = 0;
@@ -859,7 +859,7 @@ u32 probe_files(const u16 *dir)
 
 /* ---- a DLL the title ships ------------------------------------------- */
 
-/* victory-probe-dll.dll (probe_dll.c): mapped from the title's folder by
+/* baremetal-probe-dll.dll (probe_dll.c): mapped from the title's folder by
  * the loader, not provided by the host. */
 IMPORT u32 DllProbeState(void);
 IMPORT u32 DllProbeAdd(u32, u32);
@@ -964,7 +964,7 @@ u32 probe_dll(ptr unused)
         ok |= D_CATCH_BELOW;
 
     /* The title finds the DLL by name, as the Windows loader would. */
-    ptr module = GetModuleHandleA("victory-probe-dll.dll");
+    ptr module = GetModuleHandleA("baremetal-probe-dll.dll");
     ptr add = module ? GetProcAddress(module, "DllProbeAdd") : 0;
     if (add && add == (ptr)DllProbeAdd && ((u32(*)(u32, u32))add)(1, 2) == 3)
         ok |= D_PROC;
@@ -978,7 +978,7 @@ u32 probe_forwarders(ptr unused)
 {
     (void)unused;
     u32 ok = 0;
-    ptr module = GetModuleHandleA("victory-probe-dll.dll");
+    ptr module = GetModuleHandleA("baremetal-probe-dll.dll");
     SetError(41);
     if (GetLastError() == 41)
         ok |= 1;
@@ -1056,7 +1056,7 @@ u32 probe_modules(ptr unused)
             ok |= M_TICK_CALL;
     }
     SetLastError(0);
-    if (k32 && !GetProcAddress(k32, "NoSuchVictoryFunction") && GetLastError() == 127)
+    if (k32 && !GetProcAddress(k32, "NoSuchBaremetalFunction") && GetLastError() == 127)
         ok |= M_MISSING;
     u16 name[64];
     u32 n = k32 ? GetModuleFileNameW(k32, name, 64) : 0;
@@ -1137,7 +1137,7 @@ u32 probe_vtable(ptr unused)
 
 /* ---- the Universal C runtime ------------------------------------------- */
 
-/* ucrtbase.dll and api-ms-win-crt-math-l1-1-0.dll: victory-hle's host_posix::ucrt. */
+/* ucrtbase.dll and api-ms-win-crt-math-l1-1-0.dll: baremetal-hle's host_posix::ucrt. */
 IMPORT u64 strlen(const char *);
 IMPORT int strcmp(const char *, const char *);
 IMPORT int _stricmp(const char *, const char *);
