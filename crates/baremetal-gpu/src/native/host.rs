@@ -3645,8 +3645,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(e) => Some(e),
                     None => writes.get_mut(w0..).and_then(|e| e.first_mut()),
                 };
-                if let Some(e) = entry.filter(|e| !e.contains("=null")) {
-                    if let Some(m) = mirror_note(self.mirrored_record(handle), record_now(handle)) { e.push_str(m) }
+                if let Some(e) = entry.filter(|e| !e.contains("=null"))
+                    && let Some(m) = mirror_note(self.mirrored_record(handle), record_now(handle))
+                {
+                    e.push_str(m)
                 }
             }
         }
