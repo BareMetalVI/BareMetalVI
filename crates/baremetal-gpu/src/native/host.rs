@@ -3901,7 +3901,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     (None, None, None)
                 }
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
-                Cmd::Copy { .. } | Cmd::Fill { .. } => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
             // write (a draw's depth state is not looked at: at worst one copy more).
@@ -4165,7 +4165,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Cmd::CopyTextureToBuffer { dst, len, .. } => {
                 p.blit.push(self.resolve_or_alias(*dst, *len as u64)?);
             }
-            Cmd::CopyTexture { .. } | Cmd::Clear { .. } => {}
+            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier => {}
         }
         Ok(p)
     }
@@ -4239,6 +4239,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Whether a pass ends before the kept command of that index, and the commands dropped since
         // the last kept one.
         let mut cut: Vec<bool> = Vec::new();
+        let mut cmd_barriers: Vec<bool> = Vec::new();
+        let mut pending_barrier = false;
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);
@@ -4258,11 +4260,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
-        for (li, ci, c) in lists
-            .iter()
-            .enumerate()
-            .flat_map(|(li, l)| l.cmds.iter().enumerate().map(move |(ci, c)| (li, ci, c)))
-        {
+        for (li, l) in lists.iter().enumerate() {
+            if li > 0 {
+                pending_barrier = true;
+            }
+            for (ci, c) in l.cmds.iter().enumerate() {
+            if matches!(c, Cmd::Barrier) {
+                pending_barrier = true;
+                continue;
+            }
             #[cfg(target_os = "macos")]
             frame_time::count(Metric::Cmds, 1);
             // A draw or clear left with no target (the title's targets have formats the host does
@@ -4306,6 +4312,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         self.note_written(root, pso.binding.as_ref());
                     }
                     cut.push(dropped.drain(..).any(|d| !same(d, c)));
+                    cmd_barriers.push(std::mem::take(&mut pending_barrier));
                     // The other records of an `ExecuteIndirect`: the same preparation, each with
                     // its own record (and count index), as if recorded one by one.
                     let more = self.more_records(c, &p);
@@ -4315,6 +4322,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         match q {
                             Ok(q) => {
                                 cut.push(false);
+                                cmd_barriers.push(false);
                                 cmds.push(c);
                                 preps.push(q);
                             }
@@ -4362,6 +4370,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::CopyBufferToTexture { .. } => "buffer to texture",
                             Cmd::CopyTextureToBuffer { .. } => "texture to buffer",
                             Cmd::Clear { .. } => "clear",
+                            Cmd::Barrier => "barrier",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
                         let key = format!("{kind}: {e}");
@@ -4387,6 +4396,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     lost_fill(c, &e);
                     dropped.push(c);
                 }
+            }
             }
         }
 
@@ -4419,6 +4429,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     j = i + 1;
                     Group::Clear(i)
                 }
+                Cmd::Barrier => unreachable!(),
             });
             i = j;
         }
@@ -4475,6 +4486,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             threads_per_group: pso.threads,
                             indirect: preps[k].indirect.as_ref().map(|(b, p)| (&**b, *p)),
                             count: preps[k].count.as_ref().map(|(b, p, i)| (&**b, *p, *i)),
+                            barrier_before: cmd_barriers[k],
                         }
                     })
                     .collect(),
@@ -4608,6 +4620,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             clear_stencil: *s,
                         }),
                         draws: vec![],
+                        barrier_before: cmd_barriers[*k],
                     }),
                     _ => unreachable!(),
                 },
@@ -4677,6 +4690,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 }
                             })
                             .collect(),
+                        barrier_before: cmd_barriers[*a],
                     })
                 }
             });

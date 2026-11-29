@@ -535,6 +535,10 @@ impl FastState<Metal> {
             pair.1.map(|s| heaps[s as usize].get(t).clone()),
         )
     }
+
+    pub(super) fn has_cmd_at(&self, seg: usize, pos: usize) -> bool {
+        self.cmds.last().is_some_and(|&(s, p, _)| s == seg && p == pos)
+    }
 }
 
 impl FastCmd<Metal> {
@@ -1721,6 +1725,80 @@ mod tests {
 
         // Drain any remaining retired `Rc`s under `TITLE`.
         glue::with_title(|_| {});
+        crate::list::free_for_native_test(list);
+    }
+
+    #[test]
+    fn warm_fast_path_dispatches_preserve_intervening_barriers() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let dxil_path =
+            format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
+        let dxil = std::fs::read(&dxil_path).expect("read affine.dxil");
+        let pso_obj = crate::pipeline::test_compute(b"list_local barrier compute");
+        let pso_key = pso_obj as usize;
+        glue::install_compute_pipeline(pso_key, &dxil, [64, 1, 1])
+            .expect("install compute pipeline on macOS");
+
+        let list = crate::list::new_for_native_test();
+        let list_addr = list as usize;
+
+        // Recording while `TITLE` is held guarantees `D1`, `D2`, and `D3` take `list_local`'s
+        // warm fast path (`l.fast.cmds`), while `glue::barrier` appends to `l.list.cmds`.
+        run_while_title_held(move || {
+            let l = list_addr as This;
+            glue::set_pipeline(l, pso_key as This);
+            glue::dispatch(l, 1, 1, 1);
+            glue::barrier(l);
+            glue::barrier(l); // back-to-back with no intervening command: deduped
+            glue::dispatch(l, 2, 1, 1);
+            glue::barrier(l); // separated from the previous barrier by D2 in `l.fast.cmds`
+            glue::dispatch(l, 3, 1, 1);
+        });
+
+        let (fast_len, built_seq) = glue::with_title(|t| {
+            glue::with_plain_list_inner(list, |l| {
+                let fast_len = l.fast.cmds.len();
+                let segs = build_segments(t, l);
+                assert_eq!(segs.len(), 1);
+                let seq: Vec<&'static str> = segs[0]
+                    .0
+                    .cmds
+                    .iter()
+                    .map(|c| match c {
+                        Cmd::Dispatch { groups: [1, 1, 1], .. } => "d1",
+                        Cmd::Dispatch { groups: [2, 1, 1], .. } => "d2",
+                        Cmd::Dispatch { groups: [3, 1, 1], .. } => "d3",
+                        Cmd::Barrier => "barrier",
+                        _ => "other",
+                    })
+                    .collect();
+                (fast_len, seq)
+            })
+        })
+        .flatten()
+        .expect("inspected fast list");
+        assert_eq!(fast_len, 3, "all three dispatches queued on the warm fast path");
+        assert_eq!(built_seq, vec!["d1", "barrier", "d2", "barrier", "d3"]);
+
+        let materialized_seq = glue::with_list(list, |_, l| {
+            l.list
+                .cmds
+                .iter()
+                .map(|c| match c {
+                    Cmd::Dispatch { groups: [1, 1, 1], .. } => "d1",
+                    Cmd::Dispatch { groups: [2, 1, 1], .. } => "d2",
+                    Cmd::Dispatch { groups: [3, 1, 1], .. } => "d3",
+                    Cmd::Barrier => "barrier",
+                    _ => "other",
+                })
+                .collect::<Vec<_>>()
+        })
+        .expect("materialized list");
+        assert_eq!(materialized_seq, vec!["d1", "barrier", "d2", "barrier", "d3"]);
+
+        glue::pipeline_released(pso_key as This);
         crate::list::free_for_native_test(list);
     }
 }
