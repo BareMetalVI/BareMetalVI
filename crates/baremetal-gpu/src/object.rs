@@ -61,17 +61,20 @@ impl Object {
 
 pub(crate) type This = *const Object;
 
-/// A method table, with its length just before the first slot, where
-/// [`expose`] finds it from an object.
+/// A method table, with its interface's name and its length just before the
+/// first slot, where [`expose`] finds them from an object.
 #[repr(C)]
 pub(crate) struct Table<const N: usize> {
+    /// What the bridge calls the interface (`list`, `queue`): the
+    /// `BAREMETAL_PROFILE` and traced-call lines print `list!0x230`.
+    area: &'static str,
     len: usize,
     pub f: [*const (); N],
 }
 
 impl<const N: usize> Table<N> {
-    pub(crate) const fn new(f: [*const (); N]) -> Self {
-        Table { len: N, f }
+    pub(crate) const fn new(area: &'static str, f: [*const (); N]) -> Self {
+        Table { area, len: N, f }
     }
 }
 // SAFETY: function addresses only.
@@ -166,16 +169,26 @@ pub(crate) fn is_table(word: usize, table: *const *const ()) -> bool {
 /// An object leaves for the title: its table becomes one the title can call. Idempotent.
 fn expose(object: This) {
     let Some(bridge) = BRIDGE.get() else { return };
-    // SAFETY: `object` is one of ours; its first word points at a `Table` (length just before)
-    // unless it was bridged already.
+    // SAFETY: `object` is one of ours; its first word points at the slots of a `Table` unless it
+    // was bridged already.
     unsafe {
         let functions = (*object).functions;
         if (bridge.is_bridged)(functions) {
             return;
         }
-        let len = *functions.cast::<usize>().sub(1);
-        (bridge.expose)(object.cast(), len, "d3d12");
+        let (len, area) = table_header(functions);
+        (bridge.expose)(object.cast(), len, area);
     }
+}
+
+/// The length and interface name of the [`Table`] whose slots start at `functions`.
+///
+/// # Safety
+/// `functions` is a `Table`'s `f`.
+pub(crate) unsafe fn table_header(functions: *const *const ()) -> (usize, &'static str) {
+    // SAFETY: the caller's table; every `Table`'s header is laid out as `Table<0>`'s.
+    let table = unsafe { &*functions.byte_sub(std::mem::offset_of!(Table<0>, f)).cast::<Table<0>>() };
+    (table.len, table.area)
 }
 
 /// `IUnknown`, which every COM object answers for.
@@ -493,6 +506,20 @@ pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
 mod tests {
     use super::*;
 
+    /// The bridge reads each table's length and interface name from its header, whatever its
+    /// size, so traced calls and `BAREMETAL_PROFILE` keys say `device!0x230`, not `d3d12!0x230`.
+    #[test]
+    fn tables_name_their_interface() {
+        static SMALL: Table<7> = Table::new("small", [std::ptr::null(); 7]);
+        static LARGE: Table<160> = Table::new("large", [std::ptr::null(); 160]);
+        // SAFETY: the slots of `Table`s, the device's among them.
+        unsafe {
+            assert_eq!(table_header(SMALL.f.as_ptr()), (7, "small"));
+            assert_eq!(table_header(LARGE.f.as_ptr()), (160, "large"));
+            assert_eq!(table_header((*crate::device::device()).functions), (160, "device"));
+        }
+    }
+
     const TAG: Iid = [1; 16];
     const OTHER_TAG: Iid = [2; 16];
 
@@ -504,7 +531,7 @@ mod tests {
         static TABLE: Table<7> = {
             let mut functions = d3d12_object(missing_table::<DEVICE, 7>());
             functions[2] = release_test_object as *const ();
-            Table::new(functions)
+            Table::new("test", functions)
         };
         let mut this = std::ptr::null();
         assert_eq!(
@@ -620,7 +647,7 @@ mod tests {
             }
         }
 
-        static TABLE: Table<0> = Table::new([]);
+        static TABLE: Table<0> = Table::new("test", []);
         let this: This = Box::into_raw(Box::new(OwnedObject(Object::new(&TABLE)))).cast();
         assert_eq!(add_ref(this), 1);
         for id in [[u8::MIN; 16], TAG, [u8::MAX; 16]] {

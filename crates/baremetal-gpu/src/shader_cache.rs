@@ -189,9 +189,17 @@ pub fn native_shader(
     let (made, hit) = cached(cache, &native_key(settings), container, translate);
     let ms = started.elapsed().as_millis();
     if ms >= 20 {
-        tracing::info!(ms, hit, size = container.len(), "native shader translation");
+        let (hash, stage) = translation_names(container, &made);
+        tracing::info!(ms, hit, size = container.len(), hash = %hash, stage = %stage, "native shader translation");
     }
     made
+}
+
+/// What the slow-translation line names a translation by: the container's short hash (as the
+/// pipeline lines print it, `Shader::hash`) and the stage it was translated as, or `refused`.
+pub(crate) fn translation_names(container: &[u8], made: &Result<HostShader, String>) -> (String, String) {
+    let stage = made.as_ref().map_or_else(|_| "refused".to_string(), |s| format!("{:?}", s.stage));
+    (blake3::hash(container).to_hex()[..16].to_string(), stage)
 }
 
 /// The native host's build key for translations made with `settings`: [`build`] and the settings.
@@ -698,6 +706,16 @@ mod tests {
             heap_writes: true,
             view_marks: true,
         }
+    }
+
+    #[test]
+    fn slow_translations_name_their_hash_and_stage() {
+        let container = b"a console container".as_slice();
+        let (hash, stage) = translation_names(container, &Ok(shader()));
+        assert_eq!(stage, "Ps");
+        assert!(hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{hash}");
+        let (again, refused) = translation_names(container, &Err("code at 0x10: a thing".into()));
+        assert_eq!((again, refused.as_str()), (hash, "refused"));
     }
 
     #[test]

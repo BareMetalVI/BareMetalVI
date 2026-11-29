@@ -872,7 +872,9 @@ pub extern "system" fn IsProcessorFeaturePresent(feature: u32) -> i32 {
     // SSE and later, RDTSC, NX, cmpxchg16b, XSAVE, RDRAND: the console's CPU has them.
     // AVX and AVX2 (39, 40) only on the arm64 path, whose recompiled code lifts them; under
     // Rosetta the answer stays as it was before that port (#166).
-    // guess: the console's own answer includes AVX and AVX2 (its Zen 2 has them).
+    // The GDK reference says the Series X|S CPU supports AVX2, BMI and FMA, and not AVX-512.
+    // guess: the console's own `IsProcessorFeaturePresent` also answers yes for AVX and AVX2;
+    // the reference gives the instruction sets, not that function's answers.
     // Not `__fastfail` (23): a failure then goes through `abort`, which we log.
     i32::from(
         matches!(feature, 6 | 8 | 10 | 12 | 13 | 14 | 17 | 28 | 36 | 37 | 38)
