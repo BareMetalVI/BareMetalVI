@@ -403,8 +403,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         self.libraries.compute.insert(key, Pipe::Compute(Rc::new(ComputePso { pso, threads, binding: Some(binding) })));
                         false
                     }
-                    Err(_) => {
+                    Err(e) => {
                         failed += 1;
+                        // Read at each failure: they are few (`failed=` of the warm-up line).
+                        if std::env::var_os("BAREMETAL_TRACE_WARM_FAILS").is_some_and(|v| v == "1") {
+                            tracing::warn!("warm: compute pipeline {name} failed before the title: {e}");
+                        }
                         false
                     }
                 }
