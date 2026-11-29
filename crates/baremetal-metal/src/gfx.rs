@@ -2324,16 +2324,20 @@ impl GraphicsBackend for Metal {
             _ => None,
         };
         let mut first = 0;
+        let mut wave_has_render = false;
         for (n, pass) in work.passes.iter().enumerate() {
+            // D3D12 keeps draws to the same render target in order without a barrier, so
+            // consecutive render passes never share an unchained wave under FENCE_ON_BARRIER=1.
             let barrier_before = match pass {
                 Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before),
-                Pass::Render(rp) => rp.barrier_before,
+                Pass::Render(rp) => rp.barrier_before || wave_has_render,
                 Pass::Blit(_) | Pass::ClearColorRects { .. } => true,
             };
             if let Some(o) = order
                 && barrier_before
             {
                 o.barrier();
+                wave_has_render = false;
             }
             let encoded = match pass {
                 Pass::Compute(dispatches) => {
@@ -2354,6 +2358,12 @@ impl GraphicsBackend for Metal {
                     self.encode_color_clear_rects(&cb, target, *color, rects, set_on_queue, order, &mut attached_heaps)
                 }
             };
+            if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
+                wave_has_render = true;
+            }
+            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. }) {
+                wave_has_render = false;
+            }
             if let Err(e) = encoded {
                 // A pass that cannot be encoded (a render target with no attachments, a piece
                 // whose root arguments were never set) is dropped; the passes after it still run,
@@ -2391,6 +2401,7 @@ impl GraphicsBackend for Metal {
                         if let Some(o) = order {
                             o.reset_piece();
                         }
+                        wave_has_render = false;
                         cb
                     }
                     Err(e) => {

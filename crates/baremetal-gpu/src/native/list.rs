@@ -1678,9 +1678,12 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn barrier(&mut self) {
-        if !matches!(self.cmds.last(), Some(Cmd::Barrier)) {
-            self.cmds.push(Cmd::Barrier);
-        }
+        self.cmds.push(Cmd::Barrier);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn ends_with_barrier(&self) -> bool {
+        matches!(self.cmds.last(), Some(Cmd::Barrier))
     }
 
     #[cfg(all(test, target_os = "macos"))]

@@ -1516,8 +1516,11 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 }
 
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
-/// bottom of the pipe `(flags, control, address, size)`. On Metal, compute
-/// dispatches in one pass run concurrently unless a barrier separates them.
+/// bottom of the pipe `(flags, control, address, size)`.
+/// Guess (`docs/native-host-2.md`): console list slots `0x418` and `0x420`
+/// order prior GPU work before subsequent dispatches, so on Metal (where
+/// compute dispatches in a pass run concurrently up to a barrier) they record
+/// a barrier.
 extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
     #[cfg(target_os = "macos")]
     crate::native::glue::barrier(this);

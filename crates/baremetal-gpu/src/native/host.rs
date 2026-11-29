@@ -4208,11 +4208,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
-        for (li, ci, c) in lists
-            .iter()
-            .enumerate()
-            .flat_map(|(li, l)| l.cmds.iter().enumerate().map(move |(ci, c)| (li, ci, c)))
-        {
+        for (li, l) in lists.iter().enumerate() {
+            if li > 0 {
+                pending_barrier = true;
+            }
+            for (ci, c) in l.cmds.iter().enumerate() {
             if matches!(c, Cmd::Barrier) {
                 pending_barrier = true;
                 continue;
@@ -4344,6 +4344,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     lost_fill(c, &e);
                     dropped.push(c);
                 }
+            }
             }
         }
 

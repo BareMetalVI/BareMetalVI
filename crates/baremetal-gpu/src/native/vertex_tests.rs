@@ -310,11 +310,23 @@ fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_re
     list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1))], None);
     list.draw_instanced(3, 1, 0, 0).unwrap();
 
-    host.execute(&(), &[&list], &[], &[]).unwrap();
+    // A second command list in the same `ExecuteCommandLists` submission gets a barrier at its
+    // list boundary even when neither list ends nor starts with an explicit `Cmd::Barrier`.
+    let mut list2 = NativeList::default();
+    list2.set_compute_pipeline(&pso);
+    list2.dispatch(1, 1, 1).unwrap();
+    let mut list3 = NativeList::default();
+    list3.set_compute_pipeline(&pso);
+    list3.dispatch(2, 1, 1).unwrap();
+
+    host.execute(&(), &[&list, &list2, &list3], &[], &[]).unwrap();
     assert_eq!(
         *host.backend.compute_barriers.borrow(),
-        vec![vec![false, false, true, false, false]],
-        "only the first record after a barrier has barrier_before=true"
+        vec![
+            vec![false, false, true, false, false],
+            vec![true, true],
+        ],
+        "only the first record after a barrier or list boundary has barrier_before=true"
     );
     assert_eq!(
         *host.backend.render_barriers.borrow(),

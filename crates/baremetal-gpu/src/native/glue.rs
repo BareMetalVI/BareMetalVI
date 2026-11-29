@@ -1752,7 +1752,11 @@ pub(crate) fn set_pipeline(this: This, pipeline: This) {
 }
 
 pub(crate) fn barrier(this: This) {
-    with_plain_list(this, |l| l.list.barrier());
+    with_plain_list(this, |l| {
+        if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || !l.list.ends_with_barrier() {
+            l.list.barrier();
+        }
+    });
 }
 
 /// The host pipeline of title pipeline `key` for a draw into `targets`, made at first use. A
