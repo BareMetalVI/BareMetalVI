@@ -197,6 +197,20 @@ impl TextureInfo {
         self.flags & (RENDER_TARGET | DEPTH_STENCIL) != 0
     }
 
+    /// Guess (#229): a single-mip 2D `A8_UNORM` (DXGI 65) texture of `MIN_ALPHA_ATLAS..=PROBE_WHOLE`
+    /// bytes (`512x512` up to `2048x2048`) is a UI glyph or coverage atlas written in place a few
+    /// glyphs at a time, whereas smaller single-mip `A8_UNORM` textures are static UI icon masks
+    /// (26 load at boot totaling < 0.6 MiB).
+    fn is_alpha_atlas(&self) -> bool {
+        self.dimension == Dimension::Tex2d
+            && self.depth_or_layers == 1
+            && self.format == 65
+            && self.layout.mips.len() <= 1
+            && (MIN_ALPHA_ATLAS..=PROBE_WHOLE).contains(&self.size)
+            && !self.render_target()
+            && self.flags & UNORDERED_ACCESS == 0
+    }
+
     /// A placed R9G9B9E5 view `placed` can show this R32_UINT object's host texture: the same
     /// memory and the same texels (extent, layers, samples). Levels and tile mode may differ; see
     /// [`Title::alias_placed`].
@@ -1233,19 +1247,37 @@ pub struct Tracked<B: ResourceBackend> {
 }
 
 impl<B: ResourceBackend> Tracked<B> {
-    /// At the end of its hot window: whether it stays hot ([`GLYPH_CACHE_REWRITES`]), renewed to
-    /// `serial + HOT`. It is then read whole only now and then (`sampled_sees_writes`, backing
-    /// off to `WHOLE_EVERY << WHOLE_BACKOFF_MAX` probes), not at every probe: a few MiB every few
-    /// hundred probes. A new glyph found that way is uploaded (`sync_apply`), which makes it read
-    /// whole at every probe again for one window.
-    fn stay_hot(&mut self, serial: u64) -> bool {
-        let keep = self.partial_rewrites >= GLYPH_CACHE_REWRITES
+    /// Whether this texture is a glyph cache (#229): a single-mip 2D non-target non-UAV texture of
+    /// at most `PROBE_WHOLE` bytes not kept from memory, and either rewritten in place
+    /// (`partial_rewrites >= GLYPH_CACHE_REWRITES`) or an uploaded `A8_UNORM` atlas
+    /// ([`TextureInfo::is_alpha_atlas`]). Probed whole ahead of the round-robin cursor at each
+    /// submission so new glyphs reach the host before the draw that samples them, even when world
+    /// streaming fills `hot_keys` past `PROBE_BUDGET`.
+    fn is_glyph_cache(&self) -> bool {
+        self.uploads > 0
+            && self.info.dimension == Dimension::Tex2d
+            && self.info.depth_or_layers == 1
+            && self.info.layout.mips.len() <= 1
             && self.info.size <= PROBE_WHOLE
             && !self.info.render_target()
-            && !self.kept_from_memory();
+            && self.info.flags & UNORDERED_ACCESS == 0
+            && !self.kept_from_memory()
+            && (self.partial_rewrites >= GLYPH_CACHE_REWRITES
+                || (!self.blank && self.info.is_alpha_atlas()))
+    }
+
+    /// Whether a blank texture is a single-mip `A8_UNORM` atlas waiting for its first glyph (#229:
+    /// a first glyph packed near the top misses `probe_nonzero`'s middle sample).
+    fn is_blank_glyph_cache(&self) -> bool {
+        self.blank && !self.kept_from_memory() && self.info.is_alpha_atlas()
+    }
+
+    /// At the end of its hot window: whether it stays hot ([`Self::is_glyph_cache`]), renewed to
+    /// `serial + HOT`.
+    fn stay_hot(&mut self, serial: u64) -> bool {
+        let keep = self.is_glyph_cache();
         if keep {
             self.hot_until = serial.wrapping_add(u64::from(HOT)).max(1);
-            self.sampled_sees_writes = true;
         }
         keep
     }
@@ -1288,14 +1320,22 @@ fn srgb_twin(f: Format) -> Option<Format> {
 
 /// Submissions a texture whose memory changed stays hot without a further change.
 pub(super) const HOT: u32 = 600;
-/// Partial rewrites (`Tracked::partial_rewrites`) from which a texture of at most `PROBE_WHOLE`
-/// bytes stays hot for good: a glyph cache. Its next glyphs can come minutes later (a control-hint
-/// box four minutes into the world, #229), after `HOT` had sent it to the scanner, whose round
-/// takes many seconds in the world.
+/// Partial rewrites (`Tracked::partial_rewrites`) from which a single-mip 2D texture of at most
+/// `PROBE_WHOLE` bytes stays hot for good: a glyph cache. Its next glyphs can come minutes later
+/// (a control-hint box four minutes into the world, #229), after `HOT` had sent it to the scanner,
+/// whose round takes many seconds in the world.
 ///
-/// Guess (not yet checked in a run): two partial rewrites tell a glyph cache from a streamed
-/// texture, which is written whole after its blank upload (its samples see that write).
+/// Guess: two partial rewrites tell a glyph cache from a streamed texture, which has a mip chain
+/// or is written whole after its blank upload (its samples see that write).
 pub(super) const GLYPH_CACHE_REWRITES: u8 = 2;
+/// Minimum byte size for a single-mip `A8_UNORM` texture to count as an alpha glyph atlas by
+/// shape (`512x512` = 256 KiB, a guess): smaller single-mip `A8_UNORM` textures are static UI
+/// masks (#229).
+const MIN_ALPHA_ATLAS: usize = 256 << 10;
+/// Maximum glyph caches and total bytes probed whole ahead of the round-robin cursor in one
+/// submission (#229, a guess: up to four 4 MiB atlases or sixteen smaller ones).
+const MAX_GLYPH_PROBES: usize = 16;
+const GLYPH_PROBE_BUDGET: usize = 16 << 20;
 /// Time one submission spends probing hot textures, and again blank ones. Boot movies and UI
 /// glyph caches have a few hot textures and a few hundred blank ones (the movie's planes among
 /// them, blank until the title decodes into them), all of which a submission must reach: a count
@@ -1505,6 +1545,30 @@ fn probe_read(
     }
 }
 
+/// Whether any byte of the `size` bytes at `at` is non-zero (#229, path 3: a blank glyph atlas's
+/// first glyph packed near the top misses `probe_nonzero`'s middle sample).
+fn probe_nonzero_whole(
+    memory: Option<&PoolTable>,
+    at: usize,
+    size: usize,
+    known_partial: bool,
+    scratch: &mut Vec<u8>,
+) -> bool {
+    const CHUNK: usize = 1 << 20;
+    let cap = size.min(CHUNK);
+    if scratch.len() < cap {
+        scratch.resize(cap, 0);
+    }
+    for off in (0..size).step_by(CHUNK) {
+        let n = CHUNK.min(size - off);
+        read_bytes(memory, at + off, &mut scratch[..n], known_partial);
+        if !is_all_zero(&scratch[..n]) {
+            return true;
+        }
+    }
+    false
+}
+
 /// For the trace: hot textures a probe read whole, and their bytes.
 static WHOLE_PROBES: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 /// For the trace: placements that took the place of another at their address, and those of them
@@ -1532,6 +1596,54 @@ fn probe_round<B: ResourceBackend>(
         *cursor = 0;
         return;
     }
+    // Bytes of the textures to be read whole, and of those among them read so only now and then.
+    let mut whole = 0;
+    let mut spare = 0;
+    let mut probed = 0;
+    let mut priority = [0usize; MAX_GLYPH_PROBES];
+    let mut priority_len = 0usize;
+    let mut priority_bytes = 0usize;
+    let mut priority_removed = Vec::new();
+    for &key in keys.iter() {
+        if priority_len >= MAX_GLYPH_PROBES || priority_bytes >= GLYPH_PROBE_BUDGET {
+            break;
+        }
+        let Some(t) = textures.get_mut(&key) else { continue };
+        let is_priority = if let Some(sync_serial) = hot_serial {
+            !t.kept_from_memory()
+                && t.hot_until != 0
+                && (t.hot_until >= sync_serial || t.stay_hot(sync_serial))
+                && t.is_glyph_cache()
+        } else {
+            t.is_blank_glyph_cache()
+        };
+        if !is_priority || (priority_bytes > 0 && priority_bytes + t.info.size > GLYPH_PROBE_BUDGET) {
+            continue;
+        }
+        priority[priority_len] = key;
+        priority_len += 1;
+        priority_bytes += t.info.size;
+        probed += 1;
+        let at = t.info.memory as usize;
+        let sample = if hot_serial.is_some() {
+            WHOLE_PROBES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            WHOLE_PROBES[1].fetch_add(t.info.size as u64, std::sync::atomic::Ordering::Relaxed);
+            ProbeSample::Whole(probe_hash(Some(memory), at, t.info.size, Some(&t.info.layout), true, t.partial, scratch))
+        } else {
+            ProbeSample::Blank(probe_nonzero_whole(Some(memory), at, t.info.size, t.partial, scratch))
+        };
+        if apply_probe(t, key, hot_serial, sample, dirty, &mut whole, &mut spare) {
+            priority_removed.push(key);
+        }
+    }
+    if !priority_removed.is_empty() {
+        *cursor = keys[..(*cursor).min(keys.len())].iter().filter(|k| !priority_removed.contains(k)).count();
+        keys.retain(|k| !priority_removed.contains(k));
+        if keys.is_empty() {
+            *cursor = 0;
+            return;
+        }
+    }
     // Partition invariant:
     // - Before wrap (`wrapped == false`, `start <= idx <= keys.len()`):
     //   `keys[0..start]` is unvisited, `keys[start..idx]` was visited and kept, and
@@ -1553,10 +1665,6 @@ fn probe_round<B: ResourceBackend>(
     let mut start = *cursor % keys.len();
     let mut idx = start;
     let mut wrapped = false;
-    let mut probed = 0;
-    // Bytes of the textures to be read whole, and of those among them read so only now and then.
-    let mut whole = 0;
-    let mut spare = 0;
     loop {
         if !wrapped && idx >= keys.len() {
             idx = 0;
@@ -1569,6 +1677,10 @@ fn probe_round<B: ResourceBackend>(
             break;
         }
         let key = keys[idx];
+        if priority[..priority_len].contains(&key) {
+            idx += 1;
+            continue;
+        }
         let Some(t) = textures.get_mut(&key) else {
             remove(keys, idx, &mut start, wrapped);
             continue;
@@ -1599,7 +1711,11 @@ fn probe_round<B: ResourceBackend>(
 }
 
 #[derive(Clone, Copy)]
-enum ProbeSample { Hot(crate::native::content_hash::Hash), Blank(bool) }
+enum ProbeSample {
+    Hot(crate::native::content_hash::Hash),
+    Whole(crate::native::content_hash::Hash),
+    Blank(bool),
+}
 
 // Shared by the locked reference path and off-lock snapshots: scheduling/backoff is unchanged.
 fn apply_probe<B: ResourceBackend>(
@@ -1607,6 +1723,15 @@ fn apply_probe<B: ResourceBackend>(
     dirty: &mut std::collections::HashSet<usize>, whole: &mut usize, spare: &mut usize,
 ) -> bool {
     if let Some(sync_serial) = hot_serial {
+        if let ProbeSample::Whole(hash) = sample {
+            if t.last != Some(hash) {
+                t.skipped = 0;
+                dirty.insert(key);
+            } else if t.hot_until <= sync_serial && !t.stay_hot(sync_serial) {
+                t.hot_until = 0;
+            }
+            return t.hot_until == 0;
+        }
         let ProbeSample::Hot(sampled) = sample else { return false };
         // Its samples at the last upload (`sync_apply` moves them on).
         let before = t.probe;
@@ -3015,19 +3140,53 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.blank_keys.retain(|key| self.textures.get(key).is_some_and(|t| t.blank && !t.kept_from_memory()));
         let budget = self.round_probe_budget(frame, PROBE_BUDGET);
         let cap = if budget.is_zero() { MIN_SYNC_HOT } else { PROBE_JOBS };
-        let snapshot = |keys: &[usize], cursor: usize| {
-            keys.iter().cycle().skip(if keys.is_empty() { 0 } else { cursor % keys.len() })
-                .take(keys.len().min(cap)).filter_map(|key| {
-                    let t = self.textures.get(key)?;
-                    Some(ProbeJob {
-                        key: *key, serial: t.serial, last: t.last, uploads: t.uploads,
-                        at: t.info.memory as usize, size: t.info.size, layout: t.info.layout.clone(), partial: t.partial,
-                    })
-                }).collect()
+        let snapshot = |keys: &[usize], cursor: usize, hot: bool| {
+            let mut out = Vec::new();
+            let mut priority = [0usize; MAX_GLYPH_PROBES];
+            let mut priority_len = 0usize;
+            let mut priority_bytes = 0usize;
+            for &key in keys {
+                if priority_len >= MAX_GLYPH_PROBES.min(cap) || priority_bytes >= GLYPH_PROBE_BUDGET {
+                    break;
+                }
+                let Some(t) = self.textures.get(&key) else { continue };
+                let is_priority = if hot { t.is_glyph_cache() } else { t.is_blank_glyph_cache() };
+                if !is_priority || (priority_bytes > 0 && priority_bytes + t.info.size > GLYPH_PROBE_BUDGET) {
+                    continue;
+                }
+                priority[priority_len] = key;
+                priority_len += 1;
+                priority_bytes += t.info.size;
+                out.push(ProbeJob {
+                    key, serial: t.serial, last: t.last, uploads: t.uploads,
+                    at: t.info.memory as usize, size: t.info.size, layout: t.info.layout.clone(),
+                    partial: t.partial, priority: true,
+                });
+            }
+            out.extend(
+                keys.iter()
+                    .cycle()
+                    .skip(if keys.is_empty() { 0 } else { cursor % keys.len() })
+                    .take(keys.len())
+                    .filter(|key| !priority[..priority_len].contains(key))
+                    .take(cap.saturating_sub(out.len()))
+                    .filter_map(|key| {
+                        let t = self.textures.get(key)?;
+                        Some(ProbeJob {
+                            key: *key, serial: t.serial, last: t.last, uploads: t.uploads,
+                            at: t.info.memory as usize, size: t.info.size, layout: t.info.layout.clone(),
+                            partial: t.partial, priority: false,
+                        })
+                    }),
+            );
+            out
         };
         let jobs = ProbeJobs {
             memory: self.host.memory(), serial, frame, budget,
-            rounds: [snapshot(&self.hot_keys, self.hot_cursor), snapshot(&self.blank_keys, self.blank_cursor)],
+            rounds: [
+                snapshot(&self.hot_keys, self.hot_cursor, true),
+                snapshot(&self.blank_keys, self.blank_cursor, false),
+            ],
         };
         (initial, jobs)
     }
@@ -3043,7 +3202,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let (mut whole, mut spare) = (0, 0);
             for (visited, (job, sample)) in entries.into_iter().enumerate() {
                 if visited >= MIN_SYNC_HOT && whole >= WHOLE_BUDGET { break; }
-                last = Some(job.key);
+                if !job.priority {
+                    last = Some(job.key);
+                }
                 let Some(t) = self.textures.get_mut(&job.key).filter(|t| job.current(t)) else {
                     #[cfg(target_os = "macos")]
                     baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeStale, 1);
@@ -3056,7 +3217,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let (keys, cursor) = if round == 0 { (&mut self.hot_keys, &mut self.hot_cursor) }
                 else { (&mut self.blank_keys, &mut self.blank_cursor) };
             let resume = last.and_then(|last| keys.iter().position(|k| *k == last)).map(|i| i + 1);
-            if let Some(resume) = resume { *cursor = keys[..resume].iter().filter(|k| !remove.contains(k)).count(); }
+            if let Some(resume) = resume {
+                *cursor = keys[..resume].iter().filter(|k| !remove.contains(k)).count();
+            } else if !remove.is_empty() {
+                *cursor = keys[..(*cursor).min(keys.len())].iter().filter(|k| !remove.contains(k)).count();
+            }
             keys.retain(|k| !remove.contains(k));
             if keys.is_empty() { *cursor = 0; } else { *cursor %= keys.len(); }
         }
@@ -3164,8 +3329,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if !t.info.render_target() {
                 if r.blank && !t.blank {
                     blank_keys.push(key);
-                } else if !r.blank && t.uploads > 0 {
-                    // Written again after its first upload: hot for the next `HOT` submissions.
+                } else if !r.blank && (t.uploads > 0 || t.info.is_alpha_atlas()) {
+                    // Written again after its first upload (or a single-mip A8 atlas already
+                    // holding its first glyphs): hot for the next `HOT` submissions.
                     if sampled.is_some() && !t.sampled_sees_writes {
                         t.partial_rewrites = t.partial_rewrites.saturating_add(1);
                     }
@@ -3259,6 +3425,7 @@ struct ProbeJob {
     size: usize,
     layout: Layout,
     partial: bool,
+    priority: bool,
 }
 #[cfg(target_os = "macos")]
 impl ProbeJob {
@@ -3312,9 +3479,16 @@ pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
         let until = started + jobs.budget;
         for job in entries {
             if rounds[round].len() >= MIN_SYNC_HOT && std::time::Instant::now() >= until { break; }
-            let sample = if round == 0 {
-                ProbeSample::Hot(probe_hash(Some(&jobs.memory), job.at, job.size, Some(&job.layout), false, job.partial, &mut scratch))
-            } else { ProbeSample::Blank(probe_nonzero(job.at, job.size, &job.layout, &mut scratch)) };
+            let sample = match (round, job.priority) {
+                (0, true) => {
+                    WHOLE_PROBES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    WHOLE_PROBES[1].fetch_add(job.size as u64, std::sync::atomic::Ordering::Relaxed);
+                    ProbeSample::Whole(probe_hash(Some(&jobs.memory), job.at, job.size, Some(&job.layout), true, job.partial, &mut scratch))
+                }
+                (0, false) => ProbeSample::Hot(probe_hash(Some(&jobs.memory), job.at, job.size, Some(&job.layout), false, job.partial, &mut scratch)),
+                (_, true) => ProbeSample::Blank(probe_nonzero_whole(Some(&jobs.memory), job.at, job.size, job.partial, &mut scratch)),
+                (_, false) => ProbeSample::Blank(probe_nonzero(job.at, job.size, &job.layout, &mut scratch)),
+            };
             rounds[round].push((job, sample));
         }
         elapsed[round] = started.elapsed();
@@ -5168,8 +5342,9 @@ mod offlock_probe_tests {
         t
     }
 
-    /// #229: at the end of its hot window a glyph cache (partial rewrites) stays hot, to be read
-    /// whole now and then; a texture written whole still cools and is left to the scanner.
+    /// #229: at the end of its hot window a glyph cache stays hot and its unchanged whole probe
+    /// schedules no upload job, whereas a changed whole probe marks it dirty at once and a texture
+    /// written whole cools and is left to the scanner.
     #[test]
     fn a_glyph_cache_stays_hot_after_its_window() {
         let memory = [0x42; 256];
@@ -5177,16 +5352,32 @@ mod offlock_probe_tests {
         let mut glyphs = tracked(&memory, 1);
         glyphs.partial_rewrites = GLYPH_CACHE_REWRITES;
         let end = glyphs.hot_until;
-        let unchanged = ProbeSample::Hot(glyphs.probe.unwrap());
+        let unchanged = ProbeSample::Whole(glyphs.last.unwrap());
         assert!(!apply_probe(&mut glyphs, 1, Some(end), unchanged, &mut dirty, &mut whole, &mut spare));
         assert_eq!(glyphs.hot_until, end + u64::from(HOT));
-        assert!(glyphs.sampled_sees_writes, "then read whole only now and then, not at every probe");
+        assert!(dirty.is_empty(), "unchanged whole probe schedules no upload job");
+
+        let changed = ProbeSample::Whole(crate::native::content_hash::hash(&[0x99; 256]));
+        assert!(!apply_probe(&mut glyphs, 1, Some(end), changed, &mut dirty, &mut whole, &mut spare));
+        assert!(dirty.contains(&1), "changed whole probe marks the glyph cache dirty at once");
 
         let mut streamed = tracked(&memory, 2);
         streamed.partial_rewrites = GLYPH_CACHE_REWRITES - 1;
         let unchanged = ProbeSample::Hot(streamed.probe.unwrap());
         assert!(apply_probe(&mut streamed, 2, Some(end), unchanged, &mut dirty, &mut whole, &mut spare));
         assert_eq!(streamed.hot_until, 0);
+
+        // A mip-streamed texture (`mips > 1`) whose streamed mips happened to miss the sampled
+        // windows twice must still cool rather than stay hot forever as a glyph cache.
+        let mut mipmapped = tracked(&memory, 3);
+        mipmapped.info.layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width: 4, height: 4, depth: 1, mips: 2,
+            element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
+        }).unwrap();
+        mipmapped.partial_rewrites = GLYPH_CACHE_REWRITES;
+        let unchanged = ProbeSample::Hot(mipmapped.probe.unwrap());
+        assert!(apply_probe(&mut mipmapped, 3, Some(end), unchanged, &mut dirty, &mut whole, &mut spare));
+        assert_eq!(mipmapped.hot_until, 0);
     }
 
     /// With `BAREMETAL_PLACED_AGAIN=1`, a texture placed again before its first write is still
