@@ -7,7 +7,13 @@ use std::time::Duration;
 
 unsafe extern "C" {
     fn pthread_threadid_np(thread: usize, id: *mut u64) -> i32;
+    fn pthread_self() -> usize;
+    fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+    fn pthread_get_qos_class_np(thread: usize, qos: *mut u32, relative_priority: *mut i32) -> i32;
 }
+
+/// `QOS_CLASS_USER_INTERACTIVE` in `<sys/qos.h>`.
+pub const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
 
 /// A thread started by [`spawn`].
 #[derive(Debug)]
@@ -58,4 +64,59 @@ pub fn current_id() -> u32 {
 
 pub fn sleep(time: Duration) {
     std::thread::sleep(time);
+}
+
+/// Schedules the calling thread at `QOS_CLASS_USER_INTERACTIVE` so macOS treats
+/// frame-driving title threads as interactive work (#29).
+pub fn set_user_interactive() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // SAFETY: documented libSystem call for the calling thread only.
+    let rc = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    if rc != 0 && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "baremetal: pthread_set_qos_class_self_np({QOS_CLASS_USER_INTERACTIVE:#x}) returned {rc}"
+        );
+    }
+}
+
+/// The calling thread's macOS QoS class (`<sys/qos.h>`).
+pub fn current_qos_class() -> u32 {
+    let (mut qos, mut rel) = (0u32, 0i32);
+    // SAFETY: `pthread_self()` names the calling thread; local out-pointers.
+    unsafe {
+        pthread_get_qos_class_np(pthread_self(), &mut qos, &mut rel);
+    }
+    qos
+}
+
+/// Applies `mode` to a frame-driving thread (`title-main` or the presenting thread).
+pub fn apply_frame_thread_qos_for(mode: super::TitleQos) {
+    if matches!(mode, super::TitleQos::Frame | super::TitleQos::All) {
+        set_user_interactive();
+    }
+}
+
+/// Promotes the calling frame-driving thread (`title-main` or the presenting thread) once
+/// according to `BAREMETAL_TITLE_QOS` (#29).
+pub fn promote_frame_thread() {
+    thread_local! {
+        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    DONE.with(|done| {
+        if !done.replace(true) {
+            apply_frame_thread_qos_for(super::TitleQos::configured());
+        }
+    });
+}
+
+/// Applies `mode` to a general `CreateThread` worker.
+pub fn apply_worker_thread_qos_for(mode: super::TitleQos) {
+    if mode == super::TitleQos::All {
+        set_user_interactive();
+    }
+}
+
+/// Promotes the calling `CreateThread` worker when `BAREMETAL_TITLE_QOS=all` (#29).
+pub fn promote_worker_thread() {
+    apply_worker_thread_qos_for(super::TitleQos::configured());
 }

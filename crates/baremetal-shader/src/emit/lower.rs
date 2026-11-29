@@ -267,7 +267,13 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
                 // candidate reports the precise failed uniformity/phase proof.
                 return if predicate::scheduled(parts.p) { result } else { result.or(Err(original)) };
             }
-            result => return result,
+            result => {
+                if trace && matches!(result, Err(ShaderError::Unsupported { what: DIVERGENT_EXCHANGE, .. })) {
+                    let why = predicate::ineligible(parts).unwrap_or_else(|| "switched off".into());
+                    eprintln!("console if-conversion: not tried: {why}");
+                }
+                return result;
+            }
         }
     }
     let st = crate::structure::structure_console(parts.p)?;

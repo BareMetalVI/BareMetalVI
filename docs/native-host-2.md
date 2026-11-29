@@ -68,6 +68,13 @@ On by default when `baremetal run --execute` starts (`baremetal_gpu::native::cpu
 - **During prewarm and gameplay:** a background `cpu-load-watch` thread samples every 10 s (first check after 3 s). Checking total host CPU alone would misfire whenever `baremetal` itself saturates cores in `warm::before_title`, `shader-prewarm`, title threads or out-of-process `MTLCompilerService` XPC compiles. Each window subtracts our own `getrusage(RUSAGE_SELF)` user+system time (`baremetal_platform::cpu::process_cpu_time`) and our in-flight Metal XPC compile core-time (`baremetal_metal::compile_cpu_time`) from Mach `HOST_CPU_LOAD_INFO` busy cores (`baremetal_platform::cpu::host_ticks`, wrapping 32-bit kernel tick counters per state). When total host busy is at least 50 % of logical cores and `other_cores` is at least 25 % of logical cores (minimum 2.0), it logs `host CPU is busy with other work; loading and frame rate will be slower` with `frame`, `other_cores`, `self_cores`, `metal_compile_cores`, `host_busy_pct`, `logical_cores` and `load_1m`, rate-limited to once per 60 s.
 - Tests: `baremetal_platform::cpu::tests`, `baremetal_metal::archive::tests::compile_clock_integrates_overlapping_and_in_flight_compiles`, `baremetal_gpu::native::cpu_watch::tests`.
 
+## Game Mode bundle, HUD commit and opt-in title QoS (#29)
+
+- **Game Mode bundle (`tools/macos/native-binary.sh`, `run-native.sh`, `native-setup.sh`, `apps/baremetal/src/window.rs`):** stages the built `baremetal` executable inside `baremetal.app` (`LSApplicationCategoryType = public.app-category.games`, `LSSupportsGameMode = true`, `NSHighResolutionCapable = true`), tracking the source binary via `baremetal.app.sha256` beside the bundle (kept outside `Contents/` so strict bundle signing stays clean across rebuilds, and written only once `codesign --force --sign -` succeeds so unchanged Mach-O builds are not re-copied or re-signed and failed signings retry), and sets `NSWindowCollectionBehaviorFullScreenPrimary` (`1 << 7`) on the window. `run-native.sh` execs `Contents/MacOS/baremetal` directly to preserve `baremetal.log` redirection and signal handling; full-screen Game Mode engagement can be checked via the menu bar icon or `log stream --predicate 'subsystem == "com.apple.gamepolicy"'`. On the first launch from a newly staged bundle identity, Metal may recompile pipelines once despite a warm `pipelines-<gpu>.metalarchive` before subsequent launches hit the archive again.
+- **Opt-in title QoS (`BAREMETAL_TITLE_QOS`):** off by default (`0`, `off`, or unset), leaving title threads at default QoS (promoting `title-main` slowed or stalled world loading on an M5 Pro); `=frame` promotes `title-main` (`run_entry_with`) and `queue::present` to `QOS_CLASS_USER_INTERACTIVE` via `pthread_set_qos_class_self_np` (logging a non-zero return once to stderr/`baremetal.log`), and `=all` (`=1`) promotes `CreateThread` workers too.
+- **HUD commit (`apps/baremetal/build.rs`, `build_git.rs`, `window.rs`):** watches the worktree `HEAD`, `logs/HEAD`, and shared `commondir` branch ref / `packed-refs` so `BAREMETAL_GIT_COMMIT` in `baremetal  |  <Series S|Series X> (<commit>)  |  <fps>  |  <avg>  |  <worst>` updates across commits.
+- Tests: `tools/macos/tests/target-directory.sh` (`game_mode_bundle`), `window::tests::staged_bundle_exposes_game_mode_info_dictionary_to_nsbundle`, `window::tests::title_shows_console_commit_fps_and_frame_times`, `build_git_tests`, `conformance::title_qos_modes_parse_and_scope_promotion`, `run::tests::run_entry_and_spawn_title_thread_apply_each_qos_mode`.
+
 ## Ray-tracing structure builder defaults off
 
 The native host suppresses the title's BVH builder unless `BAREMETAL_BVH_BUILDER=1`.
@@ -387,6 +394,26 @@ dwords N to N", 28 "a value the translation could not make", 2 others). Of the w
 run's 677 dropped compute dispatches a frame (20261127-235056), the 85 programs now translated
 made 181.
 
+## A split submission still pays its fence signals
+
+Issue #10 asked to confirm that a refused submission still commits and signals. On the default path (one command buffer a submission) it does:
+
+- A pass `submit_passes` cannot encode is dropped.
+- The command buffer still commits, and its fence signals and order event are encoded after the passes that ran. Test: `tests/render.rs` `a_refused_pass_keeps_its_fence_signal_and_the_passes_after_it`.
+- Title fences are safe in any case. `ID3D12CommandQueue::Signal` goes alone in a submission with no passes, and `Title::pump` keeps it for retry on any error.
+- Empty draws, and draws with no render targets, are skipped, not refused. The host drops a draw with no colour or depth target unless its pipeline can run without attachments, and the backend drops a draw with zero counts (`empty_draw`).
+
+Two holes were left on the split path (`VICTORY_PASSES_PER_BUFFER`; off by default, and `run-native.sh` does not set it):
+
+- **The next piece cannot start.** If `next_piece` gets no command buffer, the passes from there on are lost. Their fills were paid after the last committed piece, but the fence signals and the queue's order event were not: those are encoded only by the last piece, which never existed. Every later command buffer of the queue then waits for the order value until `recover_lost` pays it 30 s later, and a fence's waiters wait until the title's watchdog. Now they are attached to the last committed piece's `Owed` with the fills, and paid from its completion handler after them (`Owed::attach_refund`, `pay_refund`): fills first, a release fence, then the events raised, never lowered. That is the console's order. Fills and events share one lock, so a payer never raises an event before the fills attached with it are written. A last committed piece that the GPU never reports on, or that was left at a stop, has no completion handler. Its recovery (`Owed::recover`, from `recover_lost` or the stop) now pays the refund too, and counts the piece as done, so a later attach pays at once. Before, refunded fills were not paid on that path either.
+- **No piece event.** The piece event was made after the queue's order value was raised. If it could not be made, the submission returned as never committed with that value lost (the same 30 s wait). It is now made before anything else, so the failure touches no queue or fence state.
+
+`Fence::encode_signal` failing on the committed path is retry-safe as it was: only a rewound or repeated fence needs a new event, its epoch is pushed only once the event exists, and the title queues its lone Signal again. Host policy, like the recoveries above: the console has no refused submissions. Tests (`victory-metal` `owed_tests`; both fail without the change):
+
+- `a_piece_that_cannot_start_still_raises_the_fence_and_order_event`
+- `a_split_submission_without_its_piece_event_leaves_the_queue_order_untouched`
+- `recovery_pays_the_refund_of_pieces_that_never_started`
+
 ## The native loader
 
 ### Mapping (`native::image`, any macOS host)
@@ -439,6 +466,14 @@ Host to title (`call_win64(fn, &[u64])`): four register arguments, the rest on t
 `native::bind_imports` takes an `ImportResolver` (the same trait the Wine path uses, so `baremetal_hle::HleResolver` works unchanged), writes a stub address into each IAT slot (title exports are bound directly), and reports counts. `HostPolicy` on macOS resolves allowed DLLs (`kernel32`, `kernelbase`, `api-ms-win-core-*`) to `baremetal-hle::host_posix`, which is the first slice of "the host's own Win32, reimplemented on POSIX": `GetLastError`, `SetLastError`, ids, time (`QueryPerformanceCounter`, `GetTickCount(64)`, `Sleep`), `VirtualAlloc/Free/Protect`, `TlsAlloc/Free/GetValue/SetValue`, events, semaphores, `WaitForSingleObject`, `CloseHandle` and `CreateThread` (title threads), over a handle table. Everything else lands in the unimplemented-import stub, named. This module is x86-64 only for now because it reads the TEB; once the recompiler defines its thread context it moves behind a `current_teb()` that both hosts provide.
 
 The HLE functions are `extern "system"`, which is System V on macOS (x86-64 and arm64 alike), so no change to the 100+ existing HLE modules is needed to bridge them. The ones that compile on macOS today (the portable modules: `kernel`, `xgameruntime`, `gameinput`, `d3d12x`, `audio`, `dsp`, `xg`, `rpcrt4`) are in the registry; `files`, `xmem`, `lifecycle`, `net`, `media`, `dstorage`, `apu`, `xsystem` and `fidelityfx` are `cfg(windows)` and are the porting backlog.
+
+### Load-time patching of Rosetta cache-line loops (#110)
+
+On by default (`BAREMETAL_PATCH_ROSETTA_LOOPS=0` opts out so `seh::signal` handles every loop trap as before, skipping a whole `clwb`/`clflushopt` flush loop in one signal and zeroing the whole `clzero` clearing loop; `dump.rs` logs both `EMULATED` and `CACHE_HINTS_SKIPPED`). While an image is still `READ_WRITE` at the start of `NativeImage::finalize` (`baremetal_loader::rosetta_loops`), whole executable sections (`IMAGE_SCN_MEM_EXECUTE`, covering leaf helpers with no `.pdata` entry) are scanned:
+
+- **13–14-byte `clwb [p]` / `clflushopt [p]; add p, 0x40; cmp p, limit; jbe/jb` flush loops** (8 sites in the main image) have their 4- or 5-byte hint instruction replaced in place with a multi-byte `nop`, leaving the loop's own `add`, `cmp` and `jb`/`jbe` intact.
+- **12-byte `clzero; add rax, 0x40; cmp rax, <limit>; jb` clearing loops** (6 sites in the main image) have only their leading 7 bytes (`clzero; add rax, 0x40`) replaced with `jmp rel32; 66 90` to per-site stubs mapped within ±2 GiB of the image (protected `READ_EXECUTE` before any jump is written into the image, and released in `NativeImage::unmap`), leaving `cmp rax, <limit>; jb` at `site + 7..12` intact for rotated `while` loops entering at `cmp`. Assumptions: no caller branches into `site + 3..7`, and the stub pool has no `.pdata` unwind entries, so a fault inside a stub stops `walk_frames` there (never reaching an enclosing `__try`) and the unaligned stub path temporarily pushes one scratch register.
+- Tests: `rosetta_loops::tests`, `native::image::tests::finalize_patches_clzero_and_cache_hint_loops_and_runs_without_sigill`.
 
 ## Lockstep: refused one-wave compute on a 32-lane host
 
@@ -598,6 +633,73 @@ resource limits, dispatch cost and rendered shadows remain unverified.
 Each of the three fallbacks has its own switch, read by the native host (`native::shaders::options`, part of the options and so of the shader cache key): `BAREMETAL_NO_IF_CONVERT=1` (acyclic if-conversion), `BAREMETAL_NO_SYNC_LOOPS=1` (synchronized loops) and `BAREMETAL_NO_COMM_WAVES=1` (the communicating schedule, round 3). The `sweep` example takes `--no-if-convert`, `--no-sync-loops` and `--no-comm-waves`.
 
 **Checked on the GPU and in game (28 November, M5 Pro 48 GB, `dev` d6584fa1, #1).** The 21 Metal value tests of these paths pass on the device, none skipped (`split_wave_tests::communicating_multi_wave` 9, `synchronized_multi_wave` 8, `predicated_multi_wave` 4). The light-list programs of the prologue's first shot translate through them: `0c028454b58543f0` (16x16, four console waves), `eae3498e6553afa8` and `b8f3f7979d6bbc50` (1024 threads, sixteen waves) through the communicating schedule (refused at 0x6e8, 0xf8c and 0xf9c with `--no-comm-waves`), and `191ecaed66eea3b1` (16x16) through if-conversion (refused at 0x3f8c with `--no-if-convert`); `BAREMETAL_PAIRED_WAVES=1` gives the same outputs. In a windowed 300 s run with the README's lit-world switches and `BAREMETAL_TRACE_PASSES` over two world frames of that shot, Metal accepted their pipelines and all four ran (no pass dropped in the window: 18,082 ran). `0c028454b58543f0`'s two targets hold data: the R32F 853x480 target is 91.9 % non-zero and the R16U 426x240 one 94.0 % (both 0 % on `lit-world/base-3`, where the four were refused). The light-list buffer's five writers ran and its 29 readers a frame too (18 of them were refused there). The tile masks at 27x15, 54x30 and 7x4 are non-zero, apart from three textures whose writers ran (not followed). The deferred light target (R16G16B16A16F 853x480, written by the draws that read the light lists) lights the room: outside the window its mean (as dumped) is 23.3 with 0.1 % black texels, against 10.9 and 24.8 % on `lit-world/base-3`, and the character is lit by the window instead of black (99.2 % black there). That comparison is between two branches, not these programs alone. With `BAREMETAL_NO_COMM_WAVES=1` on `dev` (two runs) the presented frame at 285 s of the same shot loses the window's light on the character's hair and shoulders; the brightness of the rest of the room varies between runs of the same switches as much as between the switches (interior mean 20.7 with the schedule, 22.3 and 22.4 without), so no difference there is claimed. Dispatch cost was not measured.
+
+### The two wave votes used as branches on the default path (#2, 28 November)
+
+The screen-lighting computes' two vote shapes (`s_bcnt1_i32_b64 sN, vcc` then `s_cbranch_scc0`; `s_and_b64 vcc, exec, sM` then `s_cbranch_vccz`) are refused on the fast path with "a cross-lane operation between host waves in divergent code". With the host's default forms (`BAREMETAL_PAIRED_WAVES` off), if-conversion above takes both. Value tests on Metal (`baremetal-gpu`, `split_wave_tests`, M5 Max), with the forms set explicitly so the environment cannot change them (`default_forms`):
+
+* `the_vote_shapes_are_refused_on_the_fast_path_and_translated_by_default`: both shapes and the two variants below, in groups of 128 and 256 threads: refused with the forms off, translated with them on.
+* Each shape in groups of two and four console waves, where the waves vote differently: a whole wave in the vote, one with lanes 0..35 (its halves count 32 and 4; both see 36), and waves with no lane, which skip.
+* `the_vote_shapes_with_an_empty_lower_half_take_the_whole_waves_branch_on_the_default_path`: one wave's lanes all in its upper host half, voting 4 lanes, so its lower half alone counts 0. Inside the branch it reads lane 3 (lower half, EXEC off). A per-half vote would skip the read in the lower half. The upper half stores the whole wave's count plus lane 3's value.
+* `the_vote_shapes_on_the_default_path_run_at_world_scale`: all four programs at 1 to 4,096 groups of 128 and 256 threads. Every count is right and finishes in about 8 ms a dispatch. The spinning barrier of #438 hung at 128 groups.
+
+The paired-form tests of the same shapes are unchanged (they now share the bodies).
+
+**Corpus** (a prologue run to the first world frame, 3,243 shaders, `--example sweep -j 4`, Series X).
+
+| Forms | Translated | Refused | Timeouts |
+|---|---|---|---|
+| If-conversion, synchronized loops and communicating waves off | 3,072 | 165 | 6 |
+| Default | 3,080 | 155 | 8 |
+| Default, with the `ds_append` change | 3,081 | 155 | 7 |
+| `BAREMETAL_PAIRED_WAVES=1` | 3,085 | 150 | 8 |
+
+The timeouts are at 120 s. Two shaders (`216c04a7`, `eac03f28`) are a timeout in one sweep and a refusal in another: with `--timeout 900`, both refuse for a lane-mask join after about 108 s, so this is timing.
+
+* With the forms off, 19 programs are refused with that message. By instruction count: 4 have 7,000 to 8,500, 6 have 2,600 to 3,700, 9 have under 900. Only those 4 are in the size range of the issue's 16 large programs (4,000 to 29,000 instructions), which came from other runs; this corpus does not hold all 16.
+* With the forms on:
+  * 8 translate (9 with the `ds_append` change, below): `00fc302d`, `08b62ac5`, `46130467`, `67a13ba4`, `ab95b63f`, `e265a835`, `e2a55bc9`, `facae4e1`. Two of the four largest are among them.
+  * 4 reach "a title barrier not proved exactly once on every group path" (`607fa9c7`, `7675b795`, `898d9c1a`, `95d5d072`). These are cyclic title barriers, as in the round 3 report. The paired form refuses them too ("an s_barrier the console waves of a lockstep group may reach unevenly").
+  * 5 move to refusals that belong to other open issues:
+    * "a register joining a lane mask and data, read as data": `eee76bf6`, `22bac47e`;
+    * descriptor fields read as numbers: `cea489b7`, `fa229615`, `7a9921fa`.
+
+    The paired form translates all 5. Two of them are the other two of the four largest.
+  * 2 kept the message, at a divergent `ds_append`: `3eb987c4`, `785aac59`. With the schedule taking it (below), `3eb987c4` translates, and `785aac59` is now tried by the schedule and refused there at 0x0 with "a register joining a lane mask and data, read as data". The paired form refuses it at the append.
+* Default against paired (before the `ds_append` change): 5 more translated and no changed outputs. The paired form also translates `3eb987c4`.
+* Neither switch makes a shader that translated with the forms off refuse or change its output.
+
+**Why if-conversion was not tried.** `BAREMETAL_TRACE_CONSOLE_FLOW` now also says why (`predicate::ineligible`, `console if-conversion: not tried: <why>`). The reason is the first rule that fails: group size, a waterfall, the keep-lanes retry going first, an indirect branch, or the first instruction outside the proof and its offset.
+
+**A divergent `ds_append` in the schedule.** Both programs above first go to the keep-lanes retry, which keeps the refusal. In the communicating schedule they stopped at a `ds_append` that some console waves skip. The schedule now takes `ds_append` and `ds_consume` (`predicate.rs`), also inside a loop (`785aac59` has its append in one, `3eb987c4` has no loop). The 64-lane form (`wide_append`) already takes a guard: the ballot counts only guarded lanes, the console wave's first guarded lane does the atomic once, and lanes outside it keep their register. It also meets both halves at exchanges, so it cannot run inside a guarded block (the generic LDS path there refused it as "a synchronized loop exchange inside an instruction guard"). It runs outside one, with the guard being wave reach and EXEC. Its order against the other LDS accesses is the LDS phase fences' (`lds_phase_barriers` fences before it as an atomic, and the next access fences itself). Its exchanges add barriers but never remove one.
+
+* Values on Metal: `a_ds_append_some_console_waves_skip_counts_each_wave_once_on_the_default_path`. Append and consume, wave 0 skipping, wave 1 with lanes only in its upper half and later waves whole, in groups of 112 (a last wave of 48 lanes), 128, 256, 512 and 1,024 threads. Each wave gets one old value in all its lanes, and the waves' counts step the counter from its start without a gap, in whatever order they added. Lanes outside keep their value. It runs at 1 to 4,096 groups, about 5 ms a dispatch. Without the change the default path refuses it.
+* In a loop: `a_ds_append_in_a_loop_of_different_trips_per_wave_counts_each_pass_once_on_the_default_path`. Each console wave loops as many times as its index (wave 0 not at all), by EXEC, and appends with its whole wave each pass. Each pass's old value marks one bit, `1 << (old / 64)`. In groups of 128, 256 and 384 threads, wave w holds w bits, no two waves share one, and together they are every pass. Lanes of one wave that loop different numbers of times are not tested. Limited to programs without a loop, the default path refuses it with this issue's message.
+* Corpus: one more translated (`3eb987c4`), no regression and no changed output. `785aac59` has a new reason (above). Limited to programs without a loop, `785aac59` goes back to this issue's message, so its append is in a loop. `216c04a7` and `eac03f28` swap timeout and refusal again (timing, above). No shader in the corpus is refused with this issue's message on the default path now.
+
+**In game** (three headless runs on `dev` code, Series X).
+
+* The world loads at about 125 to 155 s. Enter is pressed every 3 s up to 300 s, or in the third run only up to 139 s.
+* 5 of the 8 programs if-conversion translates bind at the first world frame in every run: `08b62ac5`, `46130467`, `ab95b63f`, `e2a55bc9`, `facae4e1`. The other 3 are not bound in these runs.
+* `785aac59` is refused in game with this message. It is in the vote family: its refusal is at 0x288, and the `ds_append` that keeps it out of the fallback is at 0x8b4.
+* There were no GPU errors.
+* By that frame or a few after it, at least 32,768 pipelines had been put off in each run (the count is logged at powers of two) once its compile budget was spent (`pipe`, "pipelines put off for their translations"). Under `BAREMETAL_TRACE_TARGETS`, each of the bound programs has one "draws dropped" line across the frames that follow.
+* The title stops presenting within about 20 frames of the first world frame in every run. That includes the run whose presses ended before the world loaded, so the presses are not the cause.
+* A pass trace from the first world present (`BAREMETAL_TRACE_PASSES=<dir>,0,24`) recorded 26 submissions, all draws and clears, before presents stopped.
+
+A fourth run with the `ds_append` change (Enter every 3 s up to 300 s, 360 s) bound the same 5 programs, refused `785aac59` for the lane-mask join rather than this message, refused nothing with this message, and had no GPU errors. `3eb987c4` is not used in that stretch of the game.
+
+Not established: whether those programs run on any later dispatch, and whether the light targets become non-zero. That waits for a world that keeps presenting.
+
+**After merging `dev` (28 November, the same 3,243 shaders, `--no-cache`).** `dev` 3,097 translated and 146 refused; this branch 3,098 and 145, with no timeouts in either. The only differences are `3eb987c4` (now translated) and `785aac59` (a new reason): no regression and no changed output. With the three forms off, the same 19 programs are refused with this issue's message. With the default forms:
+
+* 12 translate: the 8 above, `3eb987c4`, and `cea489b7`, `fa229615`, `7a9921fa` (which `dev`'s descriptor work now takes).
+* 3 are refused with "a register joining a lane mask and data, read as data": `22bac47e`, `eee76bf6`, `785aac59`. `eee76bf6` and `785aac59` are refused in game.
+* 4 are refused with "a title barrier not proved exactly once on every group path": `607fa9c7`, `7675b795`, `898d9c1a`, `95d5d072`. `898d9c1a` is refused in game. The barrier-loop unrolling (`emit/unroll.rs`) takes none of them. In `607fa9c7` and `95d5d072`, the barrier loop's trip count is not a constant (or is over 8). `7675b795` and `898d9c1a` have no loop that ends in a back `s_cbranch_scc0`/`scc1`, which is the only loop the unrolling looks at.
+
+No shader of this corpus is refused with this issue's message on the default path. The corpus does not hold all of the issue's 16 large programs, nor #1's four light-list programs (`0c028454`, `eae3498e`, `b8f3f797`, `191ecaed`). No open issue names either remaining message.
+
+Two headless runs of the merged branch with the README's lit-world switches (`--console series-x`, 480 s and 600 s, `BAREMETAL_TRACE_PASSES`) never reached the world. Frames stalled behind Metal compiles after dev's prewarm (16,384 shaders before the title). After the second run, the machine's load average was 25 to 32 from other builds. Both the switches and the prewarm differ from the earlier runs, so the cause is not established. None of the 19 programs was registered, and neither run had a GPU error. The light-target check is still not done. A run on an idle machine (or windowed, as #1's check was) is the next step.
 
 ## Sweeping a shader corpus
 
@@ -1131,3 +1233,30 @@ What it showed on the path with console compute pipelines (`BAREMETAL_CONSOLE_CO
 ## Switches
 
 - `BAREMETAL_MIRROR_DEFER=1`: on macOS, the mirrors of descriptor copies into view and sampler heaps made while another thread holds the host lock are queued and made by the next holder, first, instead of waiting; a view's creation is never queued. Off by default; see [Host-lock second pass](host-lock-second-pass.md).
+
+## A command list's upload memory is graphics memory (#54, #23)
+
+Command list method 0x4a0 (`list::allocate_upload`) hands the title memory the CPU writes and the GPU reads at
+the same address. The title's ray-tracing structure builder puts its geometry descriptions there (32 bytes a
+geometry: vertex and index buffer addresses, stride, format), and its update pass, compute `5062bc7a48e842f8`,
+reads them through a root view. On macOS that memory was a `Vec` of the host heap: at `0x7f…`, above 2^40 and in
+no pool, where the native host's GPU reads zeros (a root view's view pair falls back to the null view, with no
+count or log). So every update pass computed from zeros: it left each structure's primitive count at 3 and its
+box empty, nothing rebuilt it (0 rebuilds in a run where 32 structures were followed pass by pass), and the
+builder's later programs (3df629ff, 5552dac6, f6e47efa, b0fc38d3) wrote over neighbouring structures from those
+counts. The copy program `c42a31951201f9a0` then read a node's child pointer as its count and ran every lane to
+the loop limit: 81 % of the GPU's time with `BAREMETAL_BVH_BUILDER=1`, and the title's access violations on
+pointers overwritten with floats came only in that mode (3 of 25 runs, none of 48 without it).
+
+Upload memory now comes from small graphics blocks (`hle::modules::xmem_blocks`, registered with
+`resource::use_graphics_blocks`): size classes over 64 MiB chunks of `xmem::graphics_alloc`, below 2^40 and
+pool-backed; blocks over 1 MiB get graphics memory of their own; free lists are kept outside the blocks. A list's
+reset or release gives its blocks to the command allocator it recorded with, and that allocator's reset or
+release frees them, as D3D12 frees a list's memory (the title resets an allocator only once the GPU has run what
+was recorded with it). Freed at the list's own reset, a block was reused while held work still read it, and a
+late write into it broke the free list (a host segmentation fault in the first world frame). Without graphics
+blocks (no runtime registered them, or graphics memory ran out) upload memory is a host-heap `Vec` as before.
+
+Measured on an M5 Pro, Series S, builder on, nothing skipped: world frame 614 ms to 266 ms, GPU 530 ms to 119 ms a
+frame, `c42a31951201f9a0` out of the twelve longest passes, no GPU error. Tests:
+`list::tests::upload_memory_is_a_graphics_block_and_is_zeroed`, `xmem_blocks::tests`.
