@@ -156,13 +156,19 @@ impl Lower<'_> {
     /// lanes at once; everything else is lowered for the lane being lowered and then for the other,
     /// so each lane does what its console lane does. An LDS access gets a group-shared memory fence
     /// first after a write, so what one lane wrote is seen by the other lanes' later accesses (all
-    /// of a console wave's lanes are one host wave, which runs them in order).
+    /// of a console wave's lanes are one host wave, which runs them in order). Every IR block exit
+    /// in lockstep's paired form is proved uniform across that 32-thread host wave (`divergent`,
+    /// `split_branch`), and `lds_fence` (`@air.simdgroup.barrier`) sits before `self.inst`'s
+    /// per-lane `EXEC` guard, so all 32 threads of the host SIMD-group reach it together.
     pub(super) fn paired_inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         if matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) {
             self.inst(b, i)?;
             self.mirror(inst);
+            if inst.name() == "s_barrier" {
+                self.lds_last = None;
+            }
             return Ok(());
         }
         let name = inst.name();
@@ -192,26 +198,31 @@ impl Lower<'_> {
     /// `ds_append` and `ds_consume` in the paired form: one atomic add (subtract) of the count of
     /// the valid lanes of the console wave, both lanes of every host thread, by the first host
     /// thread with a valid lane; its pre-op value goes to every valid lane, as on the console
-    /// (`Lower::ds_by_m0`). The console wave is this host wave, so nothing is exchanged.
+    /// (`Lower::ds_by_m0`), and the others keep theirs. The console wave is this host wave, so
+    /// nothing is exchanged.
     fn paired_append(&mut self, b: usize, i: usize) -> Result<(), Why> {
         use crate::emit::bitcode::Rmw;
         let inst: &Inst = &self.x.p.blocks[b].insts[i];
-        let Fields::Ds { dst: Some(Operand::Vector { reg, .. }), offset0, offset1, .. } = &inst.fields else {
-            return Err("an append result");
-        };
-        let (reg, offset) = (*reg, u32::from(*offset0) | u32::from(*offset1) << 8);
+        // What `inst` sets for the instructions it lowers: a DS instruction reads lane masks as
+        // data only where masks are the console's.
+        self.here = i;
+        self.mask_ok = self.mask_data == MaskData::Console;
+        let Fields::Ds { dst, offset0, offset1, gds, .. } = &inst.fields else { unreachable!() };
+        if *gds {
+            return Err("GDS");
+        }
+        let Some(Operand::Vector { reg, .. }) = *dst else { return Err("an append result") };
+        let offset = u32::from(*offset0) | u32::from(*offset1) << 8;
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
-        let m0 = inst.read(Reg::S(crate::ir::M0)).ok_or("M0")?;
-        let m0 = self.i32_of(m0)?;
+        let m0 = self.i32_of(inst.read(Reg::S(crate::ir::M0)).ok_or("M0")?)?;
         let [g_lo, g_hi] = self.both(|l| l.guard(b, i))?;
         let c = self.cur;
         let i32t = self.s.t.i32;
-        let on_lo = g_lo.unwrap_or_else(|| self.s.m.bool(true));
-        let on_hi = g_hi.unwrap_or_else(|| self.s.m.bool(true));
-        let (x, _) = self.host_ballot(c, on_lo);
-        let (y, _) = self.host_ballot(c, on_hi);
+        let on = self.s.m.bool(true);
+        let (x, _) = self.host_ballot(c, g_lo.unwrap_or(on));
+        let (y, _) = self.host_ballot(c, g_hi.unwrap_or(on));
         let nx = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[x]);
         let ny = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[y]);
         let n = self.s.m.bin(c, Bin::Add, nx, ny);
@@ -235,17 +246,9 @@ impl Lower<'_> {
         let old = self.end_guarded(g, &[(old, zero)])[0];
         let r = self.read_lane(old, lead);
         self.s.flags |= flags::WAVE_OPS;
+        // The guarded write keeps the lanes outside each lane's guard, and records what they keep.
         self.both(|l| {
-            let guard = if l.upper { g_hi } else { g_lo };
-            let outside = match inst.read(Reg::V(reg)) {
-                Some(v) => l.i32_of(v).unwrap_or(l.s.m.i32(0)),
-                None => l.s.m.i32(0),
-            };
-            let x = match guard {
-                Some(g) => l.s.m.select(l.cur, g, r, outside),
-                None => r,
-            };
-            l.write(inst, Reg::V(reg), x, None);
+            l.write(inst, Reg::V(reg), r, if l.upper { g_hi } else { g_lo });
             Ok(())
         })?;
         Ok(())

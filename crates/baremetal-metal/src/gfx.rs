@@ -1429,15 +1429,13 @@ impl Metal {
     fn bind_root_render(
         &self,
         e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-        root: &RootArgs,
-        fragment: Option<&RootArgs>,
-        object: Option<&RootArgs>,
-        heaps: &Heaps<'_, Metal>,
-        pipeline: &RenderPipeline,
+        d: &Draw<'_, Metal>,
+        bound_heaps: &mut [Option<(usize, u8)>; 2],
     ) {
+        let (root, heaps, pipeline) = (&d.root, &d.heaps, d.pipeline);
         let mesh = pipeline.mesh.as_ref();
-        let fragment = fragment.unwrap_or(root);
-        let object = object.unwrap_or(root);
+        let fragment = d.fragment_root.as_ref().unwrap_or(root);
+        let object = d.object_root.as_ref().unwrap_or(root);
         let (vs, ps, os) = (pipeline.vs_static.as_ref(), pipeline.ps_static.as_ref(), pipeline.object_static.as_ref());
         let (root, fragment, object) = (
             StaticSamplers::args(vs, &root.0),
@@ -1471,11 +1469,18 @@ impl Metal {
                 e.useResource_usage_stages(t, MTLResourceUsage::Read, stage);
             }
         }
-        for (h, slot) in [
+        // The stages a heap went to: vertex, mesh, or mesh and object.
+        let stages = mesh.map_or(0, |m| 1 + u8::from(m.object));
+        for ((h, slot), bound) in [
             (heaps.resource, HEAP_SLOT[0]),
             (heaps.sampler, HEAP_SLOT[1]),
-        ] {
-            if let Some(h) = h {
+        ]
+        .into_iter()
+        .zip(bound_heaps)
+        {
+            if let Some(h) = h
+                && set_if_changed(bound, (Retained::as_ptr(&h.buf) as *const u8 as usize, stages))
+            {
                 // SAFETY: a live buffer at an in-range slot.
                 unsafe {
                     if let Some(m) = mesh {
@@ -1848,6 +1853,13 @@ impl ResourceBackend for Metal {
         let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
         if d.unordered_access {
             usage |= MTLTextureUsage::ShaderWrite;
+            // Atomics on a texture need Metal's `ShaderAtomic` usage. Without it, an atomic on a
+            // 3D R32_UINT texture took effect at depth slice 0 whatever slice it named, while a
+            // store reached the slice (#54, `heap_tests::a_targetless_draw_ors_into_a_3d_unordered_view`).
+            // R32_UINT is the format the title's 32-bit image atomics use here.
+            if matches!(d.format, Format::R32Uint) {
+                usage |= MTLTextureUsage::ShaderAtomic;
+            }
         }
         if d.render_target {
             usage |= MTLTextureUsage::RenderTarget;
@@ -2202,7 +2214,7 @@ impl GraphicsBackend for Metal {
         wait: std::time::Duration,
     ) -> Result<Option<RenderPipeline>, String> {
         let key = render_key(d);
-        let made = crate::metal::within(&self.compiling_render, key, wait, || {
+        let made = crate::metal::within(&self.compiling_render, key, wait, d.mesh.is_some(), || {
             let (compiler, owned) = (self.compiler()?, OwnedDesc::of(d));
             Ok(move || compiler.render(&owned.desc()))
         })?;
@@ -2321,7 +2333,11 @@ impl GraphicsBackend for Metal {
         // BAREMETAL_PASS_TIMING: the passes' samples (not for a submission split into pieces).
         *self.samples.borrow_mut() = match (&self.pass_timing, &pieces) {
             (Some(t), None) => t.samples(&self.dev, work.passes.len()),
-            _ => None,
+            (Some(t), Some(_)) => {
+                t.unsampled();
+                None
+            }
+            (None, _) => None,
         };
         let mut first = 0;
         let mut wave_has_render = false;
@@ -2535,10 +2551,11 @@ impl GraphicsBackend for Metal {
                     done.kernelEndTime(),
                 );
             }
-            if done.error().is_none()
-                && let Some((sink, samples)) = &timed
-            {
-                sink.add(samples, done.GPUEndTime() - done.GPUStartTime());
+            if let Some((sink, samples)) = &timed {
+                match done.error() {
+                    None => sink.add(samples, done.GPUEndTime() - done.GPUStartTime()),
+                    Some(_) => sink.unsampled(),
+                }
             }
             trace_done(serial, done);
             landed(serial, queue_id, done.error().is_some());
@@ -2663,23 +2680,25 @@ fn color_attachments(arr: &MTLRenderPipelineColorAttachmentDescriptorArray, d: &
 impl Metal {
     /// Debugging: level 0 of a depth texture's depth plane as the GPU has it now (32-bit floats,
     /// or 16-bit normalised values), read through a command buffer of its own that this waits
-    /// for. False if it was not read. A depth texture gives no bytes to `read_texture`.
-    pub fn debug_read_depth(&self, t: &Texture, out: &mut [u8]) -> bool {
+    /// for. The bytes a texel takes, or `None` if it was not read. A depth texture gives no bytes
+    /// to `read_texture`.
+    pub fn debug_read_depth(&self, t: &Texture, out: &mut [u8]) -> Option<usize> {
         let (texel, options) = match t.tex.pixelFormat() {
             MTLPixelFormat::Depth32Float_Stencil8 => (4, MTLBlitOption::DepthFromDepthStencil),
             MTLPixelFormat::Depth32Float => (4, MTLBlitOption::None),
             MTLPixelFormat::Depth16Unorm => (2, MTLBlitOption::None),
-            _ => return false,
+            _ => return None,
         };
         let (w, h) = (t.tex.width(), t.tex.height());
         let len = w * h * texel;
         if len == 0 || out.len() < len {
-            return false;
+            return None;
         }
-        let Some(buf) = self.dev.newBufferWithLength_options(len.next_multiple_of(4096), MTLResourceOptions::StorageModeShared) else { return false };
-        let Some(queue) = self.dev.newCommandQueue() else { return false };
-        let Some(cb) = queue.commandBuffer() else { return false };
-        let Some(e) = cb.blitCommandEncoder() else { return false };
+        let buf = self.dev.newBufferWithLength_options(len.next_multiple_of(4096), MTLResourceOptions::StorageModeShared)?;
+        let queue = self.dev.newCommandQueue()?;
+        crate::metal::queue_made();
+        let cb = queue.commandBuffer()?;
+        let e = cb.blitCommandEncoder()?;
         // SAFETY: the region is level 0 of the texture, and its rows fit the buffer.
         unsafe {
             e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
@@ -2699,11 +2718,11 @@ impl Metal {
         cb.commit();
         cb.waitUntilCompleted();
         if cb.status() != MTLCommandBufferStatus::Completed {
-            return false;
+            return None;
         }
         // SAFETY: the buffer holds `len` bytes the GPU has finished writing.
         out[..len].copy_from_slice(unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), len) });
-        true
+        Some(texel)
     }
 }
 
@@ -4657,6 +4676,7 @@ impl Metal {
         let mut bound_pso: Option<usize> = None;
         let mut bound_heaps: [Option<usize>; 2] = [None, None];
         let mut bound_static: Option<usize> = None;
+        let mut last_heaps = None;
         for (idx, &(d, barrier_before)) in active.iter().enumerate() {
             let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
             let gated = if batch_gates {
@@ -4719,8 +4739,10 @@ impl Metal {
                 e.setComputePipelineState(&d.pipeline.0);
                 bound_pso = Some(pso_key);
             }
-            for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
-                self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
+            if set_if_changed(&mut last_heaps, heap_key(&d.heaps)) {
+                for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
+                    self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
+                }
             }
             self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut bound_heaps, &mut bound_static);
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
@@ -5064,8 +5086,7 @@ impl Metal {
             }
             let (tw, th) = rt_size;
             if let Some([l, t, r, b]) = d.state.scissor {
-                let (l, t) = (l.clamp(0, tw as i32) as usize, t.clamp(0, tw as i32) as usize);
-                let (r, b) = (r.clamp(0, tw as i32) as usize, b.clamp(0, tw as i32) as usize);
+                let [l, t, r, b] = clamped_scissor([l, t, r, b], rt_size);
                 if r <= l || b <= t {
                     return None;
                 }
@@ -5087,8 +5108,9 @@ impl Metal {
                 }
             },
         );
-        let mut depth_set = false;
         let mut default_depth = None;
+        // What this encoder was last given: Metal keeps it across draws and pipeline changes.
+        let mut sent = SentRender::default();
         for (k, d) in rp.draws.iter().enumerate() {
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh.is_some(), d.call) {
@@ -5110,8 +5132,10 @@ impl Metal {
                 ONCE.call_once(|| eprintln!("metal: a draw whose pipeline and pass disagree about having targets is dropped"));
                 continue;
             }
-            for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
-                self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
+            if set_if_changed(&mut sent.heaps, heap_key(&d.heaps)) {
+                for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
+                    self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
+                }
             }
             if d.topology == Topology::Rectangles && !matches!(d.call, DrawCall::Arrays { .. }) {
                 e.endEncoding();
@@ -5120,44 +5144,65 @@ impl Metal {
             let Some(cull) = d.pipeline.cull else {
                 continue;
             };
-            e.setRenderPipelineState(&d.pipeline.pso);
-            e.setCullMode(cull);
+            if set_if_changed(&mut sent.pso, Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize) {
+                e.setRenderPipelineState(&d.pipeline.pso);
+            }
+            if set_if_changed(&mut sent.cull, cull) {
+                e.setCullMode(cull);
+            }
             let r = &d.pipeline.raster;
-            e.setFrontFacingWinding(if r.front_ccw {
+            let winding = if r.front_ccw {
                 MTLWinding::CounterClockwise
             } else {
                 MTLWinding::Clockwise
-            });
-            e.setTriangleFillMode(if r.wireframe {
+            };
+            if set_if_changed(&mut sent.winding, winding) {
+                e.setFrontFacingWinding(winding);
+            }
+            let fill = if r.wireframe {
                 MTLTriangleFillMode::Lines
             } else {
                 MTLTriangleFillMode::Fill
-            });
-            e.setDepthClipMode(if r.depth_clip {
+            };
+            if set_if_changed(&mut sent.fill, fill) {
+                e.setTriangleFillMode(fill);
+            }
+            let clip = if r.depth_clip {
                 MTLDepthClipMode::Clip
             } else {
                 MTLDepthClipMode::Clamp
-            });
-            e.setDepthBias_slopeScale_clamp(r.depth_bias.0, r.depth_bias.1, r.depth_bias.2);
+            };
+            if set_if_changed(&mut sent.clip, clip) {
+                e.setDepthClipMode(clip);
+            }
+            let (bias, slope, clamp) = r.depth_bias;
+            if set_if_changed(&mut sent.bias, [bias.to_bits(), slope.to_bits(), clamp.to_bits()]) {
+                e.setDepthBias_slopeScale_clamp(bias, slope, clamp);
+            }
             // Metal validation forbids passing nil to `setDepthStencilState:`: bind a default
             // state object when returning from a depth/stencil pipeline to one without.
-            if let Some(depth) = d.pipeline.depth.as_deref() {
-                e.setDepthStencilState(Some(depth));
-                depth_set = true;
-            } else if depth_set {
-                let depth = default_depth.get_or_insert_with(|| {
+            let depth = match d.pipeline.depth.as_deref() {
+                Some(depth) => Some(depth),
+                None if sent.depth.is_some() => Some(&**default_depth.get_or_insert_with(|| {
                     self.dev
                         .newDepthStencilStateWithDescriptor(&MTLDepthStencilDescriptor::new())
                         .expect("default depth state")
-                });
+                })),
+                None => None,
+            };
+            if let Some(depth) = depth
+                && set_if_changed(&mut sent.depth, std::ptr::from_ref(depth) as *const u8 as usize)
+            {
                 e.setDepthStencilState(Some(depth));
-                depth_set = false;
             }
-            if d.pipeline.stencil {
+            if d.pipeline.stencil && set_if_changed(&mut sent.stencil_ref, d.state.stencil_ref) {
                 e.setStencilReferenceValue(d.state.stencil_ref);
             }
-            let [r, g, b, a] = d.state.blend_factor;
-            e.setBlendColorRed_green_blue_alpha(r, g, b, a);
+            let blend = d.state.blend_factor;
+            if set_if_changed(&mut sent.blend, blend.map(f32::to_bits)) {
+                let [r, g, b, a] = blend;
+                e.setBlendColorRed_green_blue_alpha(r, g, b, a);
+            }
             // The target's size bounds the scissor (Metal refuses a rectangle outside it).
             let (tw, th) = rt_size;
             let viewport = match d.state.viewport {
@@ -5179,11 +5224,12 @@ impl Metal {
                     zfar: 1.0,
                 },
             };
-            e.setViewport(viewport);
+            if set_if_changed(&mut sent.viewport, viewport) {
+                e.setViewport(viewport);
+            }
             let scissor = match d.state.scissor {
                 Some([l, t, r, b]) => {
-                    let (l, t) = (l.clamp(0, tw as i32) as usize, t.clamp(0, th as i32) as usize);
-                    let (r, b) = (r.clamp(0, tw as i32) as usize, b.clamp(0, th as i32) as usize);
+                    let [l, t, r, b] = clamped_scissor([l, t, r, b], (tw, th));
                     MTLScissorRect {
                         x: l,
                         y: t,
@@ -5202,8 +5248,10 @@ impl Metal {
                 // Nothing of the target is inside the rectangle: nothing is drawn.
                 continue;
             }
-            e.setScissorRect(scissor);
-            self.bind_root_render(&e, &d.root, d.fragment_root.as_ref(), d.object_root.as_ref(), &d.heaps, d.pipeline);
+            if set_if_changed(&mut sent.scissor, scissor) {
+                e.setScissorRect(scissor);
+            }
+            self.bind_root_render(&e, d, &mut sent.bound_heaps);
             let producer = producer_stages(d.pipeline.mesh.as_ref());
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 e.useResource_usage_stages(
@@ -5230,6 +5278,7 @@ impl Metal {
                 for pass in std::iter::once(None).chain(m.more.iter().map(Some)) {
                     if let Some(state) = pass {
                         e.setRenderPipelineState(state);
+                        sent.pso = None;
                     }
                     match indirect {
                         // SAFETY: the caller resolved the complete 12-byte record in this live buffer.
@@ -5446,6 +5495,14 @@ fn size3(t: [u32; 3]) -> MTLSize {
     MTLSize { width: t[0] as usize, height: t[1] as usize, depth: t[2] as usize }
 }
 
+/// A scissor's edges `[left, top, right, bottom]` clamped to a `(width, height)` target:
+/// columns to its width, rows to its height. The residency pass (`active_draw`) and the draw
+/// loop both use it, so a draw the loop issues always has its heaps made resident (#225).
+fn clamped_scissor([l, t, r, b]: [i32; 4], (tw, th): (usize, usize)) -> [usize; 4] {
+    let (w, h) = (tw as i32, th as i32);
+    [l.clamp(0, w) as usize, t.clamp(0, h) as usize, r.clamp(0, w) as usize, b.clamp(0, h) as usize]
+}
+
 /// Whether a direct draw has a zero vertex, index, instance or mesh-group count.
 fn empty_draw(call: &DrawCall) -> bool {
     match *call {
@@ -5579,6 +5636,40 @@ impl crate::metal::Compiler {
     }
 }
 
+/// Whether `v` differs from what an encoder last got, recording it: the encoder keeps its state,
+/// so the same value is not sent again.
+fn set_if_changed<T: PartialEq + Copy>(last: &mut Option<T>, v: T) -> bool {
+    if *last == Some(v) {
+        return false;
+    }
+    *last = Some(v);
+    true
+}
+
+/// Which heaps a draw or dispatch reads, as addresses (0: none).
+fn heap_key(h: &Heaps<'_, Metal>) -> [usize; 2] {
+    [h.resource, h.sampler].map(|h| h.map_or(0, |h| std::ptr::from_ref(h) as usize))
+}
+
+/// The state one render encoder was last given ([`set_if_changed`]); a new encoder starts empty.
+#[derive(Default)]
+struct SentRender {
+    heaps: Option<[usize; 2]>,
+    pso: Option<usize>,
+    cull: Option<MTLCullMode>,
+    winding: Option<MTLWinding>,
+    fill: Option<MTLTriangleFillMode>,
+    clip: Option<MTLDepthClipMode>,
+    bias: Option<[u32; 3]>,
+    depth: Option<usize>,
+    stencil_ref: Option<u32>,
+    blend: Option<[u32; 4]>,
+    viewport: Option<MTLViewport>,
+    scissor: Option<MTLScissorRect>,
+    /// Per heap slot: the buffer and the stages it went to (`bind_root_render`).
+    bound_heaps: [Option<(usize, u8)>; 2],
+}
+
 fn set_draw_bytes(e: &ProtocolObject<dyn MTLRenderCommandEncoder>, dp: &[u32; 5], index_type: u16) {
     // SAFETY: setVertexBytes copies the bytes before returning.
     unsafe {
@@ -5613,6 +5704,21 @@ fn is_depth(f: MTLPixelFormat) -> bool {
         MTLPixelFormat::Depth32Float_Stencil8,
     ]
     .contains(&f)
+}
+
+#[cfg(test)]
+mod scissor_tests {
+    use super::clamped_scissor;
+
+    #[test]
+    fn a_scissor_on_a_tall_target_keeps_rows_below_its_width() {
+        // Rows 5..7 of a 4x8 target: clamped to the width (4), both edges would be 4 and the
+        // residency pass would skip a draw the loop still issues (#225).
+        assert_eq!(clamped_scissor([0, 5, 4, 7], (4, 8)), [0, 5, 4, 7]);
+        // Edges past the target clamp to its own sides.
+        assert_eq!(clamped_scissor([-3, -1, 9, 20], (4, 8)), [0, 0, 4, 8]);
+        assert_eq!(clamped_scissor([1, 2, 30, 3], (16, 4)), [1, 2, 16, 3]);
+    }
 }
 
 #[cfg(test)]
@@ -5822,7 +5928,14 @@ mod render_target_tests {
     use objc2_foundation::NSString;
 
     fn draw_green_triangles(metal: &Metal, target: &Texture, clear: Option<[f32; 4]>, viewports: &[Option<Viewport>]) {
-        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let pipeline = green_pipeline(metal, false, None);
+        let draws: Vec<_> = viewports.iter().map(|&viewport| (&pipeline, DrawState { viewport, ..Default::default() })).collect();
+        draw_triangles(metal, target, None, clear, &draws);
+    }
+
+    /// One green triangle over the whole viewport. With `depth_target` it is made for a
+    /// `Depth32Float` attachment, and `compare` gives it a depth state of that comparison.
+    fn green_pipeline(metal: &Metal, depth_target: bool, compare: Option<MTLCompareFunction>) -> RenderPipeline {
         let library = metal.dev.newLibraryWithSource_options_error(&NSString::from_str(r#"
             #include <metal_stdlib>
             using namespace metal;
@@ -5839,9 +5952,17 @@ mod render_target_tests {
         // SAFETY: the descriptor has a color attachment at index 0.
         unsafe { pipeline_desc.colorAttachments().objectAtIndexedSubscript(0) }
             .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
-        let pipeline = RenderPipeline {
+        if depth_target {
+            pipeline_desc.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+        }
+        let depth = compare.map(|c| {
+            let d = MTLDepthStencilDescriptor::new();
+            d.setDepthCompareFunction(c);
+            metal.dev.newDepthStencilStateWithDescriptor(&d).unwrap()
+        });
+        RenderPipeline {
             pso: metal.dev.newRenderPipelineStateWithDescriptor_error(&pipeline_desc).unwrap(),
-            depth: None,
+            depth,
             cull: Some(MTLCullMode::None),
             raster: Raster::default(),
             stencil: false,
@@ -5850,16 +5971,22 @@ mod render_target_tests {
             object_static: None,
             vs_static: None,
             ps_static: None,
-        };
+        }
+    }
+
+    /// Draws one pass of `draws` (each a full-viewport triangle) into `target`, and `depth`
+    /// cleared to 1.
+    fn draw_triangles(metal: &Metal, target: &Texture, depth: Option<&Texture>, clear: Option<[f32; 4]>, draws: &[(&RenderPipeline, DrawState)]) {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let queue = metal.create_queue().unwrap();
         let fence = metal.create_fence(0).unwrap();
         let passes = [Pass::Render(RenderPass {
             color: vec![ColorTarget { texture: target, clear }],
-            depth: None,
-            draws: viewports.iter().map(|&viewport| Draw {
-                pipeline: &pipeline,
+            depth: depth.map(|texture| DepthTarget { texture, clear: Some(1.0), clear_stencil: None }),
+            draws: draws.iter().map(|&(pipeline, state)| Draw {
+                pipeline,
                 topology: Topology::Triangles,
-                state: DrawState { viewport, ..Default::default() },
+                state,
                 root: RootArgs::default(),
                 fragment_root: None,
                 object_root: None,
@@ -5945,6 +6072,47 @@ mod render_target_tests {
         metal.read_texture(&target, 0, 0, &mut pixels, 16 * 4, 0);
         assert_eq!(pixels.as_chunks::<4>().0[8 * 16 + 12], [0, 255, 0, 255],
                    "the second draw must reach (12, 8) outside the first viewport");
+    }
+
+    #[test]
+    fn set_if_changed_sends_only_new_values() {
+        let mut last = None;
+        assert!(set_if_changed(&mut last, 3));
+        assert!(!set_if_changed(&mut last, 3));
+        assert!(set_if_changed(&mut last, 4));
+        assert_eq!(last, Some(4));
+    }
+
+    #[test]
+    fn each_draw_keeps_its_own_state_when_repeated_state_is_not_resent() {
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        desc.render_target = true;
+        let target = metal.create_texture(&desc).unwrap();
+        let mut desc = TextureDesc::d2(Format::D32Float, 16, 16);
+        desc.render_target = true;
+        let depth = metal.create_texture(&desc).unwrap();
+        let plain = green_pipeline(&metal, true, None);
+        let never = green_pipeline(&metal, true, Some(MTLCompareFunction::Never));
+        let half = |x| Some(Viewport { x, y: 0.0, width: 8.0, height: 16.0, min_depth: 0.0, max_depth: 1.0 });
+        let top_left = DrawState { viewport: half(0.0), scissor: Some([0, 0, 16, 8]), ..Default::default() };
+        let bottom_right = DrawState { viewport: half(8.0), scissor: Some([0, 8, 16, 16]), ..Default::default() };
+        draw_triangles(&metal, &target, Some(&depth), Some([0.0; 4]), &[
+            (&plain, top_left),
+            // Another pipeline and depth state, the whole target: nothing passes `Never`.
+            (&never, DrawState::default()),
+            // Back to the default depth state, with another viewport and scissor; then the same.
+            (&plain, bottom_right),
+            (&plain, bottom_right),
+        ]);
+
+        let mut pixels = [0; 16 * 16 * 4];
+        metal.read_texture(&target, 0, 0, &mut pixels, 16 * 4, 0);
+        let px = pixels.as_chunks::<4>().0;
+        for (x, y, green) in [(4, 4, true), (12, 4, false), (4, 12, false), (12, 12, true)] {
+            let want = if green { [0, 255, 0, 255] } else { [0; 4] };
+            assert_eq!(px[y * 16 + x], want, "pixel ({x}, {y})");
+        }
     }
 }
 

@@ -57,6 +57,11 @@ pub enum Atom {
     /// EXEC write it does not follow): the lane's bit of the register pair
     /// this value is a dword of.
     Opaque(Value),
+    /// Wave64: an opaque mask read as a pair whose high dword is not the one [`pair_high`] finds
+    /// for its low dword. `Opaque` stands for a low dword and lowers with that high dword, so
+    /// this one lowers as a refusal wherever it is used (selects, EXEC, masks built from it;
+    /// #236).
+    Split(Value),
     /// A constant mask other than all lanes or none.
     Constant(u64),
 }
@@ -543,6 +548,72 @@ fn structure_as(program: &Program, helpers: bool, console: bool, lockstep: bool)
 
 /// A lane mask by the values of its low and high dword (both the low one in
 /// wave32).
+/// The high dword of the wave64 pair whose low dword is `lo`, as an opaque mask's lowering
+/// takes it (`Lower::boolean`) and as [`Atom::Split`] is told from [`Atom::Opaque`] (#236): the
+/// next register of the input, phi or instruction that gives `lo`; the `s_addc_u32` or
+/// `s_subb_u32` reading the SCC of the `s_add_u32` or `s_sub_u32` that wrote `lo`; else the
+/// high dword every 2-dword scalar operand reading `lo` reads with it (`None` if they differ).
+pub(crate) fn pair_high(p: &Program, lo: Value) -> Option<Value> {
+    let pick = |reg: Reg| match reg {
+        Reg::S(c) => Some(Reg::S(c + 1)),
+        _ => None,
+    };
+    if let Some(&(reg, _)) = p.inputs.iter().find(|i| i.1 == lo) {
+        let h = pick(reg)?;
+        return p.inputs.iter().find(|i| i.0 == h).map(|i| i.1);
+    }
+    for b in &p.blocks {
+        if let Some(phi) = b.phis.iter().find(|q| q.value == lo) {
+            let h = pick(phi.reg)?;
+            return b.phis.iter().find(|q| q.reg == h).map(|q| q.value);
+        }
+    }
+    let (block, inst) = p.blocks.iter().find_map(|b| {
+        b.insts.iter().find(|i| i.writes.iter().any(|w| w.1 == lo)).map(|i| (b, i))
+    })?;
+    let &(reg, _) = inst.writes.iter().find(|w| w.1 == lo)?;
+    let hreg = pick(reg)?;
+    if let Some(hi) = inst.write(hreg) {
+        return Some(hi);
+    }
+    // Split 64-bit add/sub pair: `s_sub_u32` + `s_subb_u32` (or `s_add_u32`
+    // + `s_addc_u32`) sharing SCC into adjacent SGPRs.
+    if let Some(scc) = inst.write(Reg::Scc)
+        && matches!(inst.name(), "s_sub_u32" | "s_add_u32")
+        && let Some(hi) = block.insts.iter().find_map(|u| {
+            (matches!(u.name(), "s_subb_u32" | "s_addc_u32") && u.read(Reg::Scc) == Some(scc))
+                .then(|| u.write(hreg))
+                .flatten()
+        })
+    {
+        return Some(hi);
+    }
+    // Fallback: a 2-dword scalar operand reading `lo` alongside `reg + 1`.
+    let mut found = None;
+    for block in &p.blocks {
+        for u in &block.insts {
+            let ops: &[Operand] = match &u.fields {
+                Fields::Sop { src, .. } => src,
+                Fields::Valu(v) => &v.src,
+                _ => continue,
+            };
+            for op in ops {
+                if let Operand::Scalar { code, dwords: 2 } = *op
+                    && u.read(Reg::S(code)) == Some(lo)
+                    && let Some(h) = u.read(Reg::S(code + 1))
+                {
+                    match found {
+                        None => found = Some(h),
+                        Some(prev) if prev == h => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
 type Key = (Value, Value);
 type Execs = Vec<Vec<Option<Bool>>>;
 type Discards = Map<(usize, usize), Bool>;
@@ -1046,9 +1117,25 @@ impl<'a> Lanes<'a> {
         if self.b.overflow {
             return Err(TOO_LARGE);
         }
+        // Wave64: two pairs can share a low dword (`s_mov_b32 s11, ..` between two reads of
+        // s[10:11]). `masks` and `other` are by low dword, so a dword whose pairs hold different
+        // masks is left out of both and its uses refuse (`paired_masks` keeps the pairs).
+        let mut by_low = Map::default();
+        let mut ambiguous = Set::default();
+        for (&(lo, _), &m) in self.masks.iter().chain(&self.other) {
+            if *by_low.entry(lo).or_insert(m) != m {
+                ambiguous.insert(lo);
+            }
+        }
+        let by_low = |map: &Map<Key, Bool>| -> Map<Value, Bool> {
+            map.iter()
+                .filter(|((lo, _), _)| !ambiguous.contains(lo))
+                .map(|(&(lo, _), &m)| (lo, m))
+                .collect()
+        };
         Ok(Structured {
-            masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
-            other: self.other.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            masks: by_low(&self.masks),
+            other: by_low(&self.other),
             highs: self
                 .masks
                 .keys()
@@ -1103,7 +1190,7 @@ impl<'a> Lanes<'a> {
         self.b
             .support(b)
             .iter()
-            .any(|a| matches!(a, Atom::Opaque(_)))
+            .any(|a| matches!(a, Atom::Opaque(_) | Atom::Split(_)))
     }
 
     fn half_const(op: &Operand) -> Option<u32> {
@@ -1589,8 +1676,11 @@ impl<'a> Lanes<'a> {
                     let (m, d) = self.mask(src);
                     (m, d || exec_w)
                 } else {
+                    // A wave64 pair whose high dword is not the low dword's own (#236).
+                    let split = p.wave64 && k.0 != k.1 && pair_high(p, k.0) != Some(k.1);
                     let born = self.born(k.0);
-                    (self.b.atom(Atom::Opaque(k.0), born), exec_w)
+                    let atom = if split { Atom::Split(k.0) } else { Atom::Opaque(k.0) };
+                    (self.b.atom(atom, born), exec_w)
                 }
             }
         };
@@ -2607,7 +2697,7 @@ mod tests {
                 s.bools
                     .support(b)
                     .iter()
-                    .any(|a| matches!(a, Atom::Opaque(_)))
+                    .any(|a| matches!(a, Atom::Opaque(_) | Atom::Split(_)))
             })
     }
 

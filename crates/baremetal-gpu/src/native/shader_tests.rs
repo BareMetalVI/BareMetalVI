@@ -53,9 +53,48 @@ fn host_shader(stage: HwStage, dxil: Vec<u8>) -> HostShader {
 fn the_host_translates_for_32_lane_waves() {
     let o = shaders::options();
     assert!(o.wave32_host);
-    // Everything else is what D3D12 gets by default, except the workarounds `wave32_host` implies.
-    assert!(!o.view_marks && !o.atomic_locks && !o.bias_as_gradients);
+    // Everything else is what D3D12 gets by default, except the workarounds `wave32_host` implies,
+    // and locks for 64-bit image atomics on a GPU without them (#117).
+    assert!(!o.view_marks && !o.bias_as_gradients);
+    if std::env::var_os("BAREMETAL_ATOMIC_LOCKS").is_none() {
+        assert_eq!(o.atomic_locks, !baremetal_metal::metal::image_atomics_64());
+    }
     assert!(shaders::translate(b"not a container").is_err());
+}
+
+/// 64-bit image atomics take locks where the GPU has no such atomics (Apple7, #117), unless
+/// `BAREMETAL_ATOMIC_LOCKS` says otherwise.
+#[test]
+fn image_atomics_take_locks_on_a_gpu_without_them() {
+    assert!(shaders::locks_wanted(None, false));
+    assert!(!shaders::locks_wanted(None, true));
+    assert!(shaders::locks_wanted(Some("1"), true));
+    assert!(shaders::locks_wanted(Some(" 1 "), true));
+    assert!(!shaders::locks_wanted(Some("0"), false));
+    // Any other value leaves it to the GPU.
+    assert!(shaders::locks_wanted(Some("yes"), false));
+    assert!(!shaders::locks_wanted(Some("yes"), true));
+}
+
+/// A shader whose 64-bit image atomics take lock words (`view_marks` on the native host, which
+/// translates without write marks) gets their buffer as its last root parameter: `u1` of the
+/// memory space, after the view addresses (#117). Without it, the converter's layout has no slot
+/// for the buffer and the pipeline was refused ("needs write marks").
+#[test]
+fn a_shader_with_lock_words_binds_them_after_its_view_addresses() {
+    use baremetal_backend::backend::RootParam;
+    use baremetal_shader::emit::{MEMORY_SPACE, VIEW_WRITES};
+    let mut s = host_shader(HwStage::Ps, read("tests/affine.dxil"));
+    s.view_addresses = true;
+    let plain = crate::native::list::Binding::of(&s);
+    assert!(!plain.atomic_locks);
+    s.view_marks = true;
+    let b = crate::native::list::Binding::of(&s);
+    assert!(b.atomic_locks);
+    let params = b.layout().expect("a layout").params;
+    assert_eq!(params.len(), plain.layout().expect("a layout").params.len() + 1);
+    assert_eq!(params.last(), Some(&RootParam::Uav { register: VIEW_WRITES, space: MEMORY_SPACE }));
+    assert_eq!(params[params.len() - 2], RootParam::Srv { register: 1, space: MEMORY_SPACE });
 }
 
 #[test]

@@ -1629,10 +1629,13 @@ impl Upload {
                 return Some(Upload { block: Vec::new(), graphics: Some((at, free)) });
             }
         }
-        Some(Upload {
-            block: vec![0; len],
-            graphics: None,
-        })
+        let block = vec![0; len];
+        if crate::native::silent::on() {
+            // On the host heap the GPU reads this memory as zeros (#138).
+            let at = block.as_ptr() as u64;
+            crate::native::silent::note("upload", "list 0x4a0", 0, at, crate::native::silent::class(at, false));
+        }
+        Some(Upload { block, graphics: None })
     }
 
     fn start(&self) -> *mut u8 {

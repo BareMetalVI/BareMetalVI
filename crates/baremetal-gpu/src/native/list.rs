@@ -170,7 +170,7 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// `Some` for a view one pool run holds or a wrap of the title's own pages, `None` for the
     /// null view a gap left. The host mirrors such an entry again when that changes
     /// (`NativeHost::follow_title_pages`).
-    pub title_views: std::cell::RefCell<Entries<TitleView>>,
+    pub title_views: std::cell::RefCell<TitleViews>,
     /// Unmaterialized `texture_buffer` entry bits set by `NativeHost::mirror` and promoted lazily
     /// at draw or dispatch when a bound shader uses DXIL `TypedBuffer` operations.
     pub typed_pending: std::cell::RefCell<PendingTyped>,
@@ -198,6 +198,131 @@ pub enum Records {
 /// A heap buffer view over title memory: its address, length and the signature of the mappings
 /// under it when written (see [`NativeHeap::title_views`]).
 pub type TitleView = (u64, u64, Option<u64>);
+
+/// [`NativeHeap::title_views`]: the entries, read as [`Entries`], and an index of them by address,
+/// so `NativeHost::follow_title_pages` finds the views over the ranges the pool table changed
+/// without walking all of them (up to ~800,000 in a world run). The mirror path writes these
+/// entries for nearly every remirror, so a write only notes the entry when its range changed
+/// (`moved`), and nothing on a remove: the index is brought up to date by the next look
+/// ([`Self::near`]), which also drops the indices it finds stale. An ordered index kept by every
+/// write cost ~35 times a bare [`Entries`] write and made each remirror slower (PR #220).
+pub struct TitleViews {
+    entries: Entries<TitleView>,
+    /// Entries written with another range since the last look, indexed by it.
+    moved: Vec<usize>,
+    /// The views shorter than [`Self::SMALL`] by MiB of address. An index there may be stale
+    /// (its entry removed or moved since) or repeated: a look checks each against `entries`.
+    small: std::collections::BTreeMap<u64, Vec<usize>>,
+    /// The other entries (a few dozen: the copies of the 174 MiB view, null addresses), visited
+    /// at every look; stale or repeated ones as in `small`.
+    large: Vec<usize>,
+    /// The indices in `small` and `large`: past twice the entries, the next look rebuilds them.
+    held: usize,
+    /// `moved` outgrew the entries (writes without a look): the next look rebuilds the index.
+    rebuild: bool,
+}
+
+impl TitleViews {
+    const SMALL: u64 = 1 << 20;
+    /// The host page a view's wrap is rounded out to (`NativeHost::alias_range`).
+    const PAGE: u64 = 1 << 14;
+    /// Slack over the entry count before `moved` or `held` count as too long.
+    const SLACK: usize = 4096;
+
+    pub fn new(count: usize, dense: bool) -> Self {
+        Self {
+            entries: Entries::new(count, dense),
+            moved: Vec::new(),
+            small: Default::default(),
+            large: Vec::new(),
+            held: 0,
+            rebuild: false,
+        }
+    }
+
+    /// Whether `(addr, len)` is kept in `small`: short, and with a wrap range that cannot overflow.
+    fn is_small(addr: u64, len: u64) -> bool {
+        addr != 0 && len != 0 && len < Self::SMALL && addr < u64::MAX - 2 * Self::SMALL
+    }
+
+    pub fn insert(&mut self, index: usize, view: TitleView) -> Option<TitleView> {
+        let old = self.entries.insert(index, view);
+        // A new signature over the same range (most writes) leaves the index as it is.
+        if !self.rebuild && old.is_none_or(|o| (o.0, o.1) != (view.0, view.1)) {
+            self.moved.push(index);
+            if self.moved.len() > self.entries.len() + Self::SLACK {
+                self.moved.clear();
+                self.rebuild = true;
+            }
+        }
+        old
+    }
+
+    /// The index keeps the entry until a look finds it stale.
+    pub fn remove(&mut self, index: &usize) -> Option<TitleView> { self.entries.remove(index) }
+
+    /// Indexes `index` under its view's address (`small`) or with the long ones (`large`).
+    fn place(&mut self, index: usize, (addr, len, _): TitleView) {
+        match Self::is_small(addr, len) {
+            true => self.small.entry(addr >> 20).or_default().push(index),
+            false => self.large.push(index),
+        }
+        self.held += 1;
+    }
+
+    /// The entries, in index order and once each, whose view may touch one of `changes` (sorted
+    /// title ranges `(start, end)`): every large one, and the small ones whose wrap range (rounded
+    /// out to host pages) can reach a change. The caller tests each exactly.
+    pub fn near(&mut self, changes: &[(usize, usize)]) -> Vec<usize> {
+        let mut moved = std::mem::take(&mut self.moved);
+        if !self.rebuild {
+            moved.sort_unstable();
+            moved.dedup();
+            for &index in &moved {
+                if let Some(&view) = self.entries.get(&index) { self.place(index, view); }
+            }
+        }
+        moved.clear();
+        self.moved = moved;
+        if self.rebuild || self.held > 2 * self.entries.len() + Self::SLACK {
+            self.small.clear();
+            self.large.clear();
+            (self.held, self.rebuild) = (0, false);
+            let all: Vec<(usize, TitleView)> = self.entries.iter().map(|(i, &v)| (i, v)).collect();
+            all.into_iter().for_each(|(i, v)| self.place(i, v));
+        }
+        let entries = &self.entries;
+        let before = self.large.len();
+        self.large.retain(|i| entries.get(i).is_some_and(|&(a, l, _)| !Self::is_small(a, l)));
+        let mut found = self.large.clone();
+        let mut dropped = before - self.large.len();
+        for &(a, b) in changes {
+            // A small view ends before `addr + SMALL + PAGE` and its wrap starts after `addr - PAGE`.
+            let lo = (a as u64).saturating_sub(Self::SMALL + Self::PAGE);
+            let hi = (b as u64).saturating_add(Self::PAGE);
+            for (&mib, list) in self.small.range_mut(lo >> 20..=hi >> 20) {
+                let before = list.len();
+                list.retain(|&i| match entries.get(&i) {
+                    Some(&(addr, len, _)) if Self::is_small(addr, len) && addr >> 20 == mib => {
+                        if (lo..hi).contains(&addr) { found.push(i); }
+                        true
+                    }
+                    _ => false,
+                });
+                dropped += before - list.len();
+            }
+        }
+        self.held -= dropped;
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
+
+impl std::ops::Deref for TitleViews {
+    type Target = Entries<TitleView>;
+    fn deref(&self) -> &Entries<TitleView> { &self.entries }
+}
 
 /// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
 /// may be stale: an entry counts only while `of` still names the texture).
@@ -303,6 +428,9 @@ pub struct Binding {
     /// The shader reads views' title addresses or texture sizes from their descriptors: the
     /// heap's view addresses (`t1` of the memory space) follow the page table, if any.
     pub view_addresses: bool,
+    /// The shader's 64-bit image atomics take lock words (`emit`, "Atomic locks"): a zeroed
+    /// buffer of `VIEW_WRITES_BYTES` (`u1` of the memory space) follows the view addresses.
+    pub atomic_locks: bool,
     /// The pixel stage's own arguments, when the pipeline has a pixel shader that reads any
     /// (a stage has an argument block of its own; this one is the vertex stage's).
     pub ps: Option<Rc<Binding>>,
@@ -391,6 +519,8 @@ impl Binding {
                 .collect(),
             memory: shader.memory,
             view_addresses: shader.view_addresses,
+            // The host translates without write marks: `view_marks` is the lock words.
+            atomic_locks: shader.view_marks,
             ps: None,
             root_views: shader.user_data.iter().any(|u| {
                 u.root == baremetal_shader::RootType::Descriptor
@@ -452,6 +582,12 @@ impl Binding {
         if self.view_addresses {
             params.push(RootParam::Srv {
                 register: 1,
+                space: MEMORY_SPACE,
+            });
+        }
+        if self.atomic_locks {
+            params.push(RootParam::Uav {
+                register: baremetal_shader::emit::VIEW_WRITES,
                 space: MEMORY_SPACE,
             });
         }
@@ -1629,6 +1765,12 @@ impl<B: GraphicsBackend> NativeList<B> {
         &self.state.compute_root
     }
 
+    /// The bound compute pipeline's shader binding (for traces).
+    #[cfg(target_os = "macos")]
+    pub(super) fn compute_binding(&self) -> Option<&Binding> {
+        self.state.compute.as_ref().and_then(|p| p.binding.as_ref())
+    }
+
     /// Replacing scalar root state is local to this list, except when it would drop a table's
     /// shared Rc. Inspecting the discriminant does not touch that Rc's reference count.
     #[cfg(target_os = "macos")]
@@ -2429,5 +2571,141 @@ mod cap_tests {
         note_capped(Capped::Mesh, &"first");
         assert!(!note_capped(Capped::Mesh, &"second"));
         assert!(!note_capped(Capped::Mesh, &"third"));
+    }
+}
+
+#[cfg(test)]
+mod title_view_tests {
+    use super::TitleViews;
+
+    /// The address index follows inserts, removes and moves: a range query finds the live views
+    /// near it and every large one, never an entry removed or moved away.
+    #[test]
+    fn the_address_index_finds_only_live_views_near_a_change() {
+        for dense in [true, false] {
+            let mut v = TitleViews::new(16, dense);
+            v.insert(0, (0x10_0000, 256, None));
+            v.insert(1, (0x40_0000, 256, Some(1)));
+            v.insert(2, (0x80_0000, 64 << 20, Some(2)));
+            v.insert(3, (0, 0, None));
+            assert_eq!(v.near(&[(0x10_0000, 0x10_4000)]), [0, 2, 3]);
+            // A new signature over the same range, then a move far away.
+            v.insert(1, (0x40_0000, 256, Some(9)));
+            assert_eq!(v.near(&[(0x40_0000, 0x40_4000)]), [1, 2, 3]);
+            v.insert(1, (0x900_0000, 256, Some(1)));
+            assert_eq!(v.near(&[(0x40_0000, 0x40_4000)]), [2, 3], "dense {dense}: the old address stayed indexed");
+            assert_eq!(v.near(&[(0x900_0000, 0x900_4000)]), [1, 2, 3]);
+            v.remove(&0);
+            v.remove(&2);
+            v.remove(&2);
+            assert_eq!(v.near(&[(0x10_0000, 0x10_4000)]), [3], "dense {dense}: a removed view stayed indexed");
+            // A view starting in the page a change ends in, or ending just past its start.
+            v.insert(4, (0x20_3f00, 0x200, None));
+            v.insert(5, (0x1f_0000, 0x1_0001, None));
+            assert_eq!(v.near(&[(0x20_0000, 0x20_0100)]), [3, 4, 5]);
+            assert_eq!((v.len(), v.get(&1).copied()), (4, Some((0x900_0000, 256, Some(1)))));
+        }
+    }
+
+    /// Writes between looks reach the index at the next look, also when there were too many to
+    /// note one by one (the index is rebuilt), and stale indices do not pile up: a removed entry
+    /// written again over the same range is found, and the index holds a bounded count.
+    #[test]
+    fn writes_between_looks_are_indexed_by_the_next_look() {
+        let page = |a: usize| [(a, a + 0x4000)];
+        for dense in [true, false] {
+            let mut v = TitleViews::new(64, dense);
+            v.insert(0, (0x10_0000, 256, None));
+            v.insert(1, (0x40_0000, 256, None));
+            assert_eq!(v.near(&page(0x10_0000)), [0]);
+            // Removed, then written again over the same range before the next look.
+            v.remove(&0);
+            v.insert(0, (0x10_0000, 256, Some(3)));
+            assert_eq!(v.near(&page(0x10_0000)), [0], "dense {dense}: a view written again was lost");
+            // More moves than `moved` keeps, between two looks.
+            for k in 0..2 * TitleViews::SLACK as u64 {
+                v.insert(1, (0x100_0000 + (k << 20), 256, None));
+            }
+            assert!(v.rebuild && v.moved.is_empty());
+            let last = 0x100_0000 + ((2 * TitleViews::SLACK as u64 - 1) << 20);
+            assert_eq!(v.near(&page(last as usize)), [1], "dense {dense}: the rebuilt index lost a move");
+            assert_eq!(v.near(&page(0x40_0000)), [] as [usize; 0]);
+            // Moves with a look between each: the stale indices are dropped or rebuilt away.
+            for k in 0..4 * TitleViews::SLACK as u64 {
+                v.insert(1, (0x100_0000 + ((k % 64) << 20), 256, None));
+                v.near(&page(0x100_0000 + (((k as usize + 7) % 64) << 20)));
+            }
+            assert!(v.held <= 2 * v.len() + TitleViews::SLACK, "dense {dense}: {} indices held", v.held);
+            assert_eq!(v.near(&page(0x100_0000 + (63 << 20))), [1]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod title_view_cost {
+    use super::{Entries, TitleView, TitleViews};
+    use std::time::Instant;
+
+    /// What the mirror path pays per `title_views` write (`TitleViews::insert` and `remove`)
+    /// against a bare `Entries` (`title_views` before the address index), on a heap of 1 Mi
+    /// entries holding ~800,000 followed views, where most writes move a view to another address
+    /// (the worst case: a new signature over the same range costs nothing more). Also the same
+    /// writes with a look (`near`, a few changed pages) every 1,000 writes. Timing only:
+    /// `cargo test --release -p baremetal-gpu title_view_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn title_view_writes_cost_about_what_entries_writes_do() {
+        const COUNT: usize = 1 << 20;
+        const OPS: usize = 4_000_000;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut write = || {
+            let r = next();
+            let addr = 0x7_0000_0000 + (((r >> 24) % (16 << 30)) & !255);
+            let len = if r % 20_000 == 0 { 32 << 20 } else { 256 + (r >> 8) % (64 << 10) };
+            // One write in eight is a remove (the entry became a texture, or not followed).
+            ((r % COUNT as u64) as usize, (r >> 3) % 8 != 0, (addr, len & !3, Some(r)))
+        };
+        let fill: Vec<_> = (0..COUNT).map(|i| (i, true, write().2)).filter(|&(i, ..)| i % 5 != 0).collect();
+        let ops: Vec<(usize, bool, TitleView)> = (0..OPS).map(|_| write()).collect();
+        let changes: Vec<Vec<(usize, usize)>> = (0..OPS / 1000)
+            .map(|_| {
+                let a = (0x7_0000_0000 + ((next() % (16 << 30)) & !0xffff)) as usize;
+                vec![(a, a + 0x1_0000)]
+            })
+            .collect();
+        let mut entries = Entries::new(COUNT, true);
+        let mut views = TitleViews::new(COUNT, true);
+        for &(i, _, v) in &fill {
+            entries.insert(i, v);
+            views.insert(i, v);
+        }
+        let ns = |t: Instant| t.elapsed().as_nanos() as f64 / OPS as f64;
+        let t = Instant::now();
+        for &(i, add, v) in &ops {
+            if add { entries.insert(i, v); } else { entries.remove(&i); }
+        }
+        let bare = ns(t);
+        let t = Instant::now();
+        for &(i, add, v) in &ops {
+            if add { views.insert(i, v); } else { views.remove(&i); }
+        }
+        let indexed = ns(t);
+        let (mut found, t) = (0, Instant::now());
+        for (k, &(i, add, v)) in ops.iter().enumerate() {
+            if add { views.insert(i, v); } else { views.remove(&i); }
+            if k % 1000 == 999 { found += views.near(&changes[k / 1000]).len(); }
+        }
+        let looked = ns(t);
+        println!(
+            "per write: Entries {bare:.1} ns, TitleViews {indexed:.1} ns, TitleViews with a look every 1,000 writes {looked:.1} ns ({} views held, {found} found)",
+            views.len()
+        );
+        assert_eq!(entries.len(), views.len());
     }
 }

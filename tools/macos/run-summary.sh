@@ -61,7 +61,7 @@ function tomsec(v,   n) {
     if (match(line, /size=[0-9]+/)) desc = desc " " substr(line, RSTART, RLENGTH)
     trdesc[ntr] = desc
   }
-  if (line ~ /native draws so far/) {
+  if (line ~ /native draws so far/ && line ~ / mesh_refused_no_pipeline=[0-9]+/) {
     if (match(line, /mesh_refused_no_pipeline=[0-9]+/)) mr_np = substr(line, RSTART + 25, RLENGTH - 25) + 0
     if (match(line, /mesh_refused_over_limit=[0-9]+/)) mr_ol = substr(line, RSTART + 24, RLENGTH - 24) + 0
     if (match(line, /mesh_refused_conversion=[0-9]+/)) mr_cv = substr(line, RSTART + 24, RLENGTH - 24) + 0
@@ -99,6 +99,27 @@ function tomsec(v,   n) {
     x = line
     if (ts != "") { sub(/^[^ ]+ +[A-Z]+ +/, "", x) }
     unm_last = x
+  }
+  # BAREMETAL_TRACE_SILENT=1: per two seconds, "silent: <kind> <program> slot=N class=C n=N [uses=N] first=A"
+  # and one "silent: null n=N keys=K" line; summed over the run by key.
+  if (line ~ /silent: null n=[0-9]+/) { match(line, /n=[0-9]+/); sil_null += substr(line, RSTART + 2, RLENGTH - 2) }
+  else if (line ~ /silent: [a-z-]+ .* slot=[0-9]+ class=[a-z-]+ n=[0-9]+/) {
+    x = line; sub(/.*silent: /, "", x)
+    k = x; sub(/ n=[0-9]+.*/, "", k)
+    match(x, / n=[0-9]+/); sn = substr(x, RSTART + 3, RLENGTH - 3) + 0
+    su = 0; if (match(x, / uses=[0-9]+/)) su = substr(x, RSTART + 6, RLENGTH - 6) + 0
+    if (k ~ / class=null$/) sil_null += sn # logs from before the null line ranked these
+    else {
+      if (!(k in siln)) silk[++nsil] = k
+      siln[k] += sn; silu[k] += su; sil_tot += sn
+    }
+  }
+  # cpu_watch: other processes kept the host CPU busy (at most one line a minute).
+  if (line ~ /host CPU is busy/) {
+    ncpu++
+    oc = "?"; if (match(line, /other_cores=[0-9.]+/)) oc = substr(line, RSTART + 12, RLENGTH - 12)
+    hb = "?"; if (match(line, /host_busy_pct=[0-9]+/)) hb = substr(line, RSTART + 14, RLENGTH - 14)
+    if (ncpu <= 8) cpul[ncpu] = sprintf("t=+%.1fs frame~%d other_cores=%s host_busy_pct=%s", t - t0, curframe, oc, hb)
   }
   if (line ~ /title shader refused/) {
     sh = ""; rs = line
@@ -190,13 +211,15 @@ function metrics(   i, k, w, nw, v, r, u, kd, d, end) { # the --compare rows, on
   emit("row", "prewarm DXIL MB", pre_mb + 0)
   emit("row", "slow translations", ntr + 0)
   emit("row", "slow translation s", sprintf("%.1f", trtot / 1000))
-  emit("row", "mesh refused (no pipeline)", mr_np + 0)
+  if (mr_seen) emit("row", "mesh refused (no pipeline)", mr_np + 0)
   if (nsub) {
     emit("row", "submit timing: submissions", nsub)
     emit("row", "submit timing: total ms", sprintf("%.1f", sub_tot))
     emit("row", "submit timing: slowest ms", sprintf("%.1f", sub_max))
   }
   if (nunm) emit("row", "unmapped levels lines", nunm)
+  emit("row", "host CPU busy lines", ncpu + 0)
+  if (nsil || sil_null) { emit("row", "silent zeros (not null)", sil_tot + 0); emit("row", "silent zeros null", sil_null + 0) }
   u = 0; for (r in refc) { u += refc[r]; emit("cause", r, refc[r]) }
   emit("row", "refused lines", nref + 0)
   emit("row", "refused (unique reason+shader)", u)
@@ -285,6 +308,27 @@ END {
     s = ""; for (kd in gk) s = s " " kd "=" gk[kd]; print " " s
     for (i = 1; i <= ngpu && i <= 12; i++) print "  " gl[i]
     if (ngpu > 12) printf "  ... %d more\n", ngpu - 12
+  }
+  print ""
+
+  if (nsil || sil_null) {
+    printf "-- silent zeros (BAREMETAL_TRACE_SILENT): %d silent, %d keys; null (address 0, often on purpose): %d\n", sil_tot, nsil, sil_null
+    for (i = 1; i <= nsil; i++) sc[i] = siln[silk[i]]
+    k = top(sc, nsil, 12, ix)
+    for (i = 1; i <= k; i++) {
+      s = silk[ix[i]]; u = silu[s]
+      if (u) printf "  %8d  %s  (%.0f%% of %d uses in its windows)\n", sc[ix[i]], s, 100 * sc[ix[i]] / u, u
+      else printf "  %8d  %s\n", sc[ix[i]], s
+    }
+    print ""
+  }
+
+  print "-- host CPU (cpu_watch)"
+  if (!ncpu) print "  no \"host CPU is busy\" line"
+  else {
+    printf "  busy with other work: %d lines (a run measured for speed should have none after its start)\n", ncpu
+    for (i = 1; i <= ncpu && i <= 8; i++) print "  " cpul[i]
+    if (ncpu > 8) printf "  ... %d more\n", ncpu - 8
   }
   print ""
 
@@ -404,6 +448,11 @@ metal: command buffer failed: NSError { code: 2, "Caused GPU Hang Error (0000000
 @ESC@[2m2026-01-01T00:00:05.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::textures: unmapped levels: 12.0MB in 3 levels of 2 textures (f28=10.0MB f45=2.0MB)
 @ESC@[2m2026-01-01T00:00:05.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_loader::native::dump: spin: thread 42 in the object lookup (title image+0x10..0x20) for 5 samples of 1000 ms, 5.3 s into the run (1 so far): thread 42: in title code, title image+ [10]
 @ESC@[2m2026-01-01T00:00:05.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::glue: pending queue work or incomplete fence: ["queue 0x1: 2 held, head for 2.0s, waits []"]
+@ESC@[2m2026-01-01T00:00:05.400000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::silent: silent: root-view compute aa slot=2 class=unmapped n=3 uses=12 first=0x1000
+@ESC@[2m2026-01-01T00:00:05.500000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::silent: silent: null n=9 keys=2 (address 0, often set on purpose)
+@ESC@[2m2026-01-01T00:00:07.400000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::silent: silent: root-view compute aa slot=2 class=unmapped n=1 uses=4 first=0x1000
+@ESC@[2m2026-01-01T00:00:07.500000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::silent: silent: table-view compute bb slot=1 class=entry n=2 first=0x2000
+@ESC@[2m2026-01-01T00:00:08.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::cpu_watch: host CPU is busy with other work; loading and frame rate will be slower frame=128 other_cores=12.2 self_cores=2.1 metal_compile_cores=0.3 host_busy_pct=81 logical_cores=18 load_1m=7.4
 baremetal: unhandled exception 0xc0000005 at image+0x1234 [0]
 baremetal: fatal signal 11 (code 1) at address 0x7ff8deadbeef
 LOG
@@ -427,6 +476,11 @@ LOG
   chk 'baremetal: fatal signal 11 (code 1) at address 0x7ff8deadbeef'
   chk 'submit timing (BAREMETAL_SUBMIT_TIMING): 2 submissions, total 4.8 ms (prep 4.0 ms, encode+commit 0.8 ms), slowest 3.0 ms'
   chk 'unmapped mip levels (BAREMETAL_TRACE_UNMAPPED_LEVELS): 1 lines, last: baremetal_gpu::native::textures: unmapped levels: 12.0MB in 3 levels of 2 textures'
+  chk 'silent zeros (BAREMETAL_TRACE_SILENT): 6 silent, 2 keys; null (address 0, often on purpose): 9'
+  chk '       4  root-view compute aa slot=2 class=unmapped  (25% of 16 uses in its windows)'
+  chk '       2  table-view compute bb slot=1 class=entry$'
+  chk 'busy with other work: 1 lines'
+  chk 't=+8.0s frame~128 other_cores=12.2 host_busy_pct=81'
   [ "$ok" = 1 ] && echo "self-test ok" || { printf '%s\n' "$out"; exit 1; }
 }
 
