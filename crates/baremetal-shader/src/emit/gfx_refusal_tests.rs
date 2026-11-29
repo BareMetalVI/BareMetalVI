@@ -997,6 +997,68 @@ fn a_join_of_data_with_a_stale_descriptor_dword_translates_with_stale_joins() {
     assert!(made.is_ok(), "{:?}", made.err());
 }
 
+/// `BAREMETAL_STALE_JOINS` at a spill join: a lane one path fills with a descriptor dword that has
+/// no host value (dword 7 of an eight-dword load of buffer A) and the other with a constant
+/// translates with the switch (two variables sharing the lane). Where the other path fills it
+/// with such a dword too (dword 7 of buffer B), no edge brings a value and it stays refused.
+#[test]
+fn a_spill_join_of_two_stale_descriptor_dwords_stays_refused_with_stale_joins() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let program = |other: u32| {
+        [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xF40C_0302,
+            0xFA00_0020, // s_load_dwordx8 s[12:19], s[4:5], 0x20 (buffer A is s[12:15])
+            0xF40C_0502,
+            0xFA00_0040, // s_load_dwordx8 s[20:27], s[4:5], 0x40 (buffer B is s[20:23])
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE030_1000,
+            0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 offen
+            0xE030_1000,
+            0x8005_0300, // buffer_load_dword v3, v0, s[20:23], 0 offen
+            0xBF06_800C, // s_cmp_eq_u32 s12, 0
+            0xBF85_0003, // s_cbranch_scc1 else
+            0xD761_0004,
+            0x0001_0013, // v_writelane_b32 v4, s19, 0
+            0xBF82_0002, // s_branch join
+            0xD761_0004, // else:
+            other,       // v_writelane_b32 v4, <other>, 0
+            0xD760_001C, // join:
+            0x0001_0104, // v_readlane_b32 s28, v4, 0
+            0x7E04_021C, // v_mov_b32 v2, s28
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+            0x4A02_0701, // v_add_nc_u32 v1, v1, v3
+            0xE070_0000,
+            0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    let resources =
+        [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0), fspx_resource(0, 3, 16, 1, 4, 0)];
+    let translate = |other: u32, on: bool| {
+        let part = fspx(&bytes_of(&program(other)), 5 << 1, [32, 1, 1], true, &resources);
+        let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+        lower::STALE_JOINS.set(Some(on));
+        let made = translate_with(&container, Options::default());
+        lower::STALE_JOINS.set(None);
+        made
+    };
+    const SEVEN: u32 = 0x0001_0087; // the constant 7
+    const B7: u32 = 0x0001_001B; // s27, buffer B's dword 7
+    assert!(translate(SEVEN, false).is_err());
+    let made = translate(SEVEN, true);
+    assert!(made.is_ok(), "{:?}", made.err());
+    let err = translate(B7, true).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
+        "{err:?}"
+    );
+}
+
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a
 /// buffer's address, stride, record count and type word and an image's size fields and give every
 /// other field as 0: a program that can see a bit of those is refused naming the field, and one

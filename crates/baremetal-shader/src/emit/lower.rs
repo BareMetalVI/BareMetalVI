@@ -471,9 +471,20 @@ thread_local! {
     pub(crate) static STALE_JOINS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether `why` says a value is a descriptor dword the host has no number for.
+/// Whether `why` says a value is a descriptor dword the host has no number for (the refusals of
+/// `Lower::descriptor_data` and of a descriptor read only as data). Not a descriptor the
+/// resources could not follow ("a descriptor chosen by control flow", "a descriptor load"...):
+/// that is a resource, not a dword some path left in a reused register.
 fn no_host_value(why: Why) -> bool {
-    ["a descriptor", "a constant buffer's descriptor", "an image dimension", "a scalar-loaded buffer"].iter().any(|p| why.starts_with(p))
+    [
+        "a descriptor read only as data",
+        "a descriptor's address or format read as data",
+        "a constant buffer's descriptor read as data",
+        "a scalar-loaded buffer",
+        "an image dimension (MSAA)",
+    ]
+    .iter()
+    .any(|p| why.starts_with(p))
 }
 
 struct Lower<'a> {
@@ -3286,17 +3297,22 @@ impl<'a> Lower<'a> {
                     return Ok(self.s.m.i32(0));
                 }
                 seen.push(v);
+                let mut xs = Vec::new();
                 for &a in &p.blocks[b].phis[i].args {
-                    self.spill_slot(a, lane, seen, false)?;
+                    let x = self.spill_slot(a, lane, seen, false);
+                    xs.push(if stale_joins() { x } else { Ok(x?) });
                 }
+                self.stale_spills(xs, None)?;
                 return Ok(self.s.m.i32(0));
             }
             if self.predication.is_some() {
-                let mut incoming = Vec::new();
-                for (&q, &a) in p.blocks[b].preds.iter().zip(&p.blocks[b].phis[i].args) {
-                    let x = self.spill_slot(a, lane, seen, true)?;
-                    incoming.push((x, q));
+                let mut xs = Vec::new();
+                for &a in &p.blocks[b].phis[i].args {
+                    let x = self.spill_slot(a, lane, seen, true);
+                    xs.push(if stale_joins() { x } else { Ok(x?) });
                 }
+                let xs = self.stale_spills(xs, None)?;
+                let incoming: Vec<_> = xs.into_iter().zip(p.blocks[b].preds.iter().copied()).collect();
                 let x = self.predicate_select(b, &incoming)?;
                 self.spill_phis.insert((v, lane), x);
                 return Ok(x);
@@ -3338,9 +3354,9 @@ impl<'a> Lower<'a> {
                         x
                     }
                     _ if mask => Ok(self.s.m.i32(0)),
-                    // [`stale_joins`]: a way that spilled a descriptor dword with no host value
-                    // to the lane used it for another variable.
-                    Some(&Val::Missing(why)) if stale_joins() && no_host_value(why) => Ok(self.s.m.i32(0)),
+                    // [`stale_joins`]: a descriptor dword with no host value spilled to the lane;
+                    // the join above decides (`Self::stale_spills`).
+                    Some(&Val::Missing(why)) if stale_joins() && no_host_value(why) => Err(why),
                     None if !make => Ok(self.s.m.i32(0)),
                     _ => Err(NOT),
                 };
@@ -3350,6 +3366,20 @@ impl<'a> Lower<'a> {
             _ => return Err(NOT),
         };
         Ok(self.s.m.i32(c))
+    }
+
+    /// [`stale_joins`]: what each edge of a spill join brings to the lane, where an edge spilled a
+    /// descriptor dword with no host value: 0 there when another edge brings a value other than
+    /// the join itself (`join`), which is what makes it two variables sharing the lane. Edges
+    /// that all bring such dwords stay refused.
+    fn stale_spills(&mut self, xs: Vec<Result<V, Why>>, join: Option<V>) -> Result<Vec<V>, Why> {
+        let real = xs.iter().any(|x| matches!(x, Ok(v) if Some(*v) != join));
+        xs.into_iter()
+            .map(|x| match x {
+                Err(why) if real && no_host_value(why) => Ok(self.s.m.i32(0)),
+                x => x,
+            })
+            .collect()
     }
 
     /// The DXIL form of an IR value.
@@ -18934,6 +18964,9 @@ impl<'a> Lower<'a> {
             _ => return Err(unsupported(offset, "a lane-mask join whose high dword joins elsewhere")),
         };
         let (mut los, mut his) = (Vec::new(), Vec::new());
+        // [`stale_joins`]: an edge that brings a descriptor dword with no host value brings 0, as
+        // long as another edge brings a number other than the join itself.
+        let (mut stale_why, mut real) = (None, false);
         for (n, &q) in p.blocks[b].preds.iter().enumerate() {
             let Some(qb) = self.tail[q] else { continue };
             let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
@@ -18941,9 +18974,12 @@ impl<'a> Lower<'a> {
             let lo = self.i32_of(phi.args[n]);
             let hi = high.map(|h| self.i32_of(h.args[n]));
             self.mask_ok = was;
-            // [`stale_joins`]: an edge that brings a descriptor dword with no host value.
-            let stale = |r: Result<V, Why>, this: &mut Self| match r {
-                Err(why) if stale_joins() && no_host_value(why) => Ok(this.s.m.i32(0)),
+            real |= matches!(lo, Ok(v) if v != x);
+            let mut stale = |r: Result<V, Why>, this: &mut Self| match r {
+                Err(why) if stale_joins() && no_host_value(why) => {
+                    stale_why = Some(why);
+                    Ok(this.s.m.i32(0))
+                }
                 r => r,
             };
             let lo = stale(lo, self);
@@ -18952,6 +18988,11 @@ impl<'a> Lower<'a> {
             if let Some(hi) = hi {
                 his.push((hi.map_err(|w| unsupported(offset, w))?, qb));
             }
+        }
+        if let Some(why) = stale_why
+            && !real
+        {
+            return Err(unsupported(offset, why));
         }
         self.s.m.set_phi(x, los);
         if high.is_some() {
@@ -19085,7 +19126,9 @@ impl<'a> Lower<'a> {
                         if read
                             && stale_joins()
                             && no_host_value(why)
-                            && phi.args.iter().any(|a| matches!(self.vals.get(a), Some(Val::I32(_)))) =>
+                            && phi.args.iter().any(|a| {
+                                *a != phi.value && matches!(self.vals.get(a), Some(Val::I32(_)))
+                            }) =>
                     {
                         self.s.m.i32(0)
                     }
@@ -19130,17 +19173,17 @@ impl<'a> Lower<'a> {
                 self.fill_number(n)?;
             }
             while let Some((x, b, i, lane)) = self.pending_spills.pop() {
-                let mut incoming = Vec::new();
+                let (mut ys, mut qbs) = (Vec::new(), Vec::new());
                 for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                     let Some(qb) = self.tail[q] else { continue };
                     let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                     let a = p.blocks[b].phis[i].args[n];
-                    let y = self
-                        .spill_slot(a, lane, &mut Vec::new(), true)
-                        .map_err(|w| unsupported(p.blocks[b].offset, w))?;
-                    incoming.push((y, qb));
+                    let y = self.spill_slot(a, lane, &mut Vec::new(), true);
+                    ys.push(if stale_joins() { y } else { Ok(y.map_err(|w| unsupported(p.blocks[b].offset, w))?) });
+                    qbs.push(qb);
                 }
-                self.s.m.set_phi(x, incoming);
+                let ys = self.stale_spills(ys, Some(x)).map_err(|w| unsupported(p.blocks[b].offset, w))?;
+                self.s.m.set_phi(x, ys.into_iter().zip(qbs).collect());
             }
             let Some((v, b, i)) = self.pending_masks.pop() else {
                 if self.pending_numbers.is_empty()
@@ -19326,10 +19369,17 @@ impl<'a> Lower<'a> {
                         let word = self.i32_of(arg);
                         let hi = high.map(|h| self.i32_of(h.args[n])).transpose();
                         self.mask_ok = was;
-                        // [`stale_joins`]: the register is not a mask along this edge.
+                        // [`stale_joins`]: the register is not a mask along this edge, where another
+                        // edge brings a mask or data (not the join itself).
                         if let Err(why) = word
                             && stale_joins()
                             && no_host_value(why)
+                            && phi.args.iter().enumerate().any(|(m, a)| {
+                                m != n
+                                    && *a != phi.value
+                                    && (self.x.st.masks.contains_key(a)
+                                        || matches!(self.vals.get(a), Some(Val::I32(_))))
+                            })
                         {
                             self.s.m.bool(false)
                         } else {
