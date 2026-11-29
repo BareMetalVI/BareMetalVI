@@ -2599,10 +2599,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if h.kind != HeapKind::Resource {
                 continue;
             }
-            let records: Vec<[u32; 3]> = Self::table_records(h, Self::table_span(h, slot, *at, binding))
-                .iter()
-                .map(|r| std::array::from_fn(|k| u32::from_le_bytes(r[4 * k..][..4].try_into().expect("4 bytes"))))
-                .collect();
+            let span = Self::table_span(h, slot, *at, binding);
+            let words = |r: [u8; 12]| -> [u32; 3] {
+                std::array::from_fn(|k| u32::from_le_bytes(r[4 * k..][..4].try_into().expect("4 bytes")))
+            };
+            // Plain loads where the heap's memory is known readable, as `remirror_tables` does:
+            // no system call a table and dispatch.
+            let records: Vec<[u32; 3]> = if self.records_readable(h) {
+                let step = Self::step(h.kind);
+                // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
+                span.map(|index| words(unsafe { record_loaded(h.start + index as u64 * step) })).collect()
+            } else {
+                #[cfg(target_os = "macos")]
+                let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
+                Self::table_records(h, span).into_iter().map(words).collect()
+            };
             for view in crate::descriptor::views_of(&records).into_iter().flatten() {
                 match view {
                     crate::descriptor::View::Unordered(r, ..) => written.push(r),
