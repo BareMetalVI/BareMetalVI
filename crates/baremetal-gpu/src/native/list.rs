@@ -1519,11 +1519,16 @@ pub enum Cmd<B: GraphicsBackend> {
     /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title.
     Barrier,
     /// The layouts the title's barriers give textures from here on: each texture's key, and
-    /// whether its new layout (or state) allows unordered access. Only level 0 of slice 0
-    /// (what a depth twin holds) is followed. Encodes nothing and orders nothing: the depth
-    /// twin planner reads it (`NativeHost::twin_copies_before`).
-    Layouts(Vec<(usize, bool)>),
+    /// what its new layout (or state) allows ([`LAYOUT_READS`], [`LAYOUT_WRITES`]). Only level
+    /// 0 of slice 0 (what a depth twin holds) is followed. Encodes nothing and orders nothing:
+    /// the depth twin planner reads it (`NativeHost::twin_copies_before`).
+    Layouts(Vec<(usize, u8)>),
 }
+
+/// A texture layout (or state) that allows shader resource reads ([`Cmd::Layouts`]).
+pub const LAYOUT_READS: u8 = 1;
+/// A texture layout (or state) that allows unordered access ([`Cmd::Layouts`]).
+pub const LAYOUT_WRITES: u8 = 2;
 
 impl<B: GraphicsBackend> Clone for Cmd<B> {
     fn clone(&self) -> Self {
@@ -1920,7 +1925,7 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// Texture layouts a barrier gives (`Cmd::Layouts`), joined to the previous ones if `join`
     /// and nothing was recorded in between.
-    pub fn layouts(&mut self, layouts: &[(usize, bool)], join: bool) {
+    pub fn layouts(&mut self, layouts: &[(usize, u8)], join: bool) {
         if layouts.is_empty() {
             return;
         }

@@ -8,7 +8,7 @@
 //! for them and the read gave the stale 0.25.
 
 use super::addr_tests::{CANARY, Fixture, VA_A, halves, title};
-use crate::native::list::NativeList;
+use crate::native::list::{LAYOUT_READS, LAYOUT_WRITES, NativeList};
 use crate::native::shaders;
 use crate::native::state::Graphics;
 use crate::native::title::{Pipe, Title};
@@ -227,9 +227,10 @@ const CS_WRITE_COMPUTED: &[u32] = &[
 
 /// The compute program of [`CS_WRITE_COMPUTED`], its table at heap entry 2 (a raw UAV whose
 /// dword 1 names entry 0, the twin plane's unordered view) and the depth texture cleared to 0.5
-/// and then given `layout` by a barrier, with the depth texture copied to pool offset 0x2_1000
-/// after the dispatch: what that copy read, and the twin copies and copies back it took.
-fn write_through_a_computed_index(uav_layout: bool) -> Option<(Vec<u32>, u64, u64)> {
+/// and then given a layout that allows `layout` by a barrier, with the depth texture copied to
+/// pool offset 0x2_1000 after the dispatch: what that copy read, and the twin copies and copies
+/// back it took.
+fn write_through_a_computed_index(layout: u8) -> Option<(Vec<u32>, u64, u64)> {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
     uav[4..6].copy_from_slice(&[3, 3]);
@@ -256,8 +257,8 @@ fn write_through_a_computed_index(uav_layout: bool) -> Option<(Vec<u32>, u64, u6
     let mut l = NativeList::default();
     l.clear_depth(&d.depth, 0.5);
     // The title's barrier before the dispatch: the depth texture to `UNORDERED_ACCESS`, or to a
-    // depth layout.
-    l.layouts(&[(d.object as usize, uav_layout)], true);
+    // shader resource layout.
+    l.layouts(&[(d.object as usize, layout)], true);
     l.barrier();
     l.set_heaps(Some(&d.heap), None);
     l.set_compute_pipeline(&pso);
@@ -282,7 +283,7 @@ fn write_through_a_computed_index(uav_layout: bool) -> Option<(Vec<u32>, u64, u6
 /// the twin stayed even with the depth texture and the read gave the cleared 0.5.
 #[test]
 fn a_computed_heap_index_write_of_a_twin_reaches_the_depth_texture() {
-    let Some((got, copies, back)) = write_through_a_computed_index(true) else { return };
+    let Some((got, copies, back)) = write_through_a_computed_index(LAYOUT_WRITES) else { return };
     let mut want = vec![0.5f32.to_bits(); W * W];
     want[0] = 0.75f32.to_bits();
     assert_eq!(got, want, "texel (0, 0) as written through the twin, the rest as cleared");
@@ -290,13 +291,13 @@ fn a_computed_heap_index_write_of_a_twin_reaches_the_depth_texture() {
     assert_eq!(back, 1, "the copy back follows the computed write");
 }
 
-/// The same with the depth texture in a depth layout: no view of it can be written then, so the
-/// computed-index write is not taken for one of this twin, and nothing is copied back. (The
-/// program does write the plane here, which a title cannot: the read shows that the host
-/// trusted the layout.)
+/// The same with the depth texture in a shader resource layout: no view of it can be written
+/// then, so the computed-index write is not taken for one of this twin, and nothing is copied
+/// back. (The program does write the plane here, which a title cannot: the read shows that the
+/// host trusted the layout.)
 #[test]
-fn a_computed_heap_index_write_leaves_a_twin_in_a_depth_layout_alone() {
-    let Some((got, copies, back)) = write_through_a_computed_index(false) else { return };
+fn a_computed_heap_index_write_leaves_a_twin_in_a_read_layout_alone() {
+    let Some((got, copies, back)) = write_through_a_computed_index(LAYOUT_READS) else { return };
     assert_eq!(got, vec![0.5f32.to_bits(); W * W]);
     assert_eq!(copies, 1, "depth to twin before the dispatch (it may read the plane), none back");
     assert_eq!(back, 0);

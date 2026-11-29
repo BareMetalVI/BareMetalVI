@@ -691,11 +691,14 @@ const UAV_BARRIER: Barrier = Barrier {
 };
 
 /// The textures that `barriers`' transitions (kind 0; a split one's second half) move, at level
-/// 0 of slice 0 (subresource 0 or all), each with whether its state after allows unordered
-/// access: `COMMON` (0) or one with `UNORDERED_ACCESS` (0x8). A transition's `second` holds the
-/// subresource and the state before, `last` the state after.
+/// 0 of slice 0 (subresource 0 or all), each with what its state after allows
+/// (`native::list::LAYOUT_READS`, `LAYOUT_WRITES`): `COMMON` (0) both, `UNORDERED_ACCESS` (0x8)
+/// unordered access, and the shader resource states (0x40, 0x80, and `GENERIC_READ`, which has
+/// them) reads. A transition's `second` holds the subresource and the state before, `last` the
+/// state after.
 #[cfg(target_os = "macos")]
-fn transition_layouts(barriers: &[Barrier]) -> Vec<(usize, bool)> {
+fn transition_layouts(barriers: &[Barrier]) -> Vec<(usize, u8)> {
+    use crate::native::list::{LAYOUT_READS, LAYOUT_WRITES};
     const BEGIN_ONLY: u32 = 1;
     barriers
         .iter()
@@ -703,7 +706,12 @@ fn transition_layouts(barriers: &[Barrier]) -> Vec<(usize, bool)> {
         .filter(|b| matches!(b.second as u32, 0 | u32::MAX))
         .map(|b| {
             let after = b.last as u32;
-            (b.first as usize, after == 0 || after & 0x8 != 0)
+            let access = if after == 0 {
+                LAYOUT_READS | LAYOUT_WRITES
+            } else {
+                (if after & 0xC0 != 0 { LAYOUT_READS } else { 0 }) | (if after & 0x8 != 0 { LAYOUT_WRITES } else { 0 })
+            };
+            (b.first as usize, access)
         })
         .collect()
 }
@@ -2378,13 +2386,21 @@ fn texture_barrier_reaches_level_0(range: &[u32; 6]) -> bool {
     }
 }
 
-/// Whether an enhanced barrier layout (`D3D12_BARRIER_LAYOUT`) allows unordered access:
-/// `UNORDERED_ACCESS` (3) and its direct (20) and compute (26) queue forms, and, to be safe,
-/// the common layouts (0, 18, 24), which allow it on a queue's own work. Any other layout is
-/// for render target, depth, shader resource, copy or video use only.
+/// What an enhanced barrier layout (`D3D12_BARRIER_LAYOUT`) allows (`native::list::LAYOUT_READS`,
+/// `LAYOUT_WRITES`). Shader resource reads: `GENERIC_READ` (1), `DEPTH_STENCIL_READ` (5),
+/// `SHADER_RESOURCE` (6) and their direct (19, 21) and compute (25, 27) queue forms. Unordered
+/// access: `UNORDERED_ACCESS` (3) and its direct (20) and compute (26) queue forms. To be safe,
+/// the common layouts (0, 18, 24) count for both. Any other layout is for render target, depth
+/// writes, copies or video only.
 #[cfg(target_os = "macos")]
-fn layout_allows_unordered_access(layout: u32) -> bool {
-    matches!(layout, 0 | 3 | 18 | 20 | 24 | 26 | u32::MAX)
+fn layout_access(layout: u32) -> u8 {
+    use crate::native::list::{LAYOUT_READS, LAYOUT_WRITES};
+    match layout {
+        0 | 18 | 24 | u32::MAX => LAYOUT_READS | LAYOUT_WRITES,
+        1 | 5 | 6 | 19 | 21 | 25 | 27 => LAYOUT_READS,
+        3 | 20 | 26 => LAYOUT_WRITES,
+        _ => 0,
+    }
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
@@ -2402,7 +2418,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         const FLAG_DISCARD: u32 = 0x1;
         let ownership = crate::native::textures::barrier_ownership();
         let mut orders = false;
-        let mut layouts: Vec<(usize, bool)> = Vec::new();
+        let mut layouts: Vec<(usize, u8)> = Vec::new();
         // SAFETY: the title passes `count` 16-byte barrier groups.
         let groups = unsafe { std::slice::from_raw_parts(_groups.cast::<BarrierGroup>(), count as usize) };
         for g in groups {
@@ -2424,7 +2440,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                             crate::native::glue::barrier_gpu_owned(tb.resource);
                         }
                         if !tb.resource.is_null() && texture_barrier_reaches_level_0(&tb.subresources) {
-                            layouts.push((tb.resource as usize, layout_allows_unordered_access(tb.layout_after)));
+                            layouts.push((tb.resource as usize, layout_access(tb.layout_after)));
                         }
                     }
                 }
@@ -3039,10 +3055,12 @@ mod tests {
 mod barrier_layout_tests {
     use super::*;
 
+    use crate::native::list::{LAYOUT_READS as R, LAYOUT_WRITES as W};
+
     /// Transitions give their textures' states after at level 0 of slice 0; begin-only halves,
     /// other subresources and other barrier kinds give none.
     #[test]
-    fn transitions_give_whether_the_state_after_allows_unordered_access() {
+    fn transitions_give_what_the_state_after_allows() {
         let t = |first: usize, flags: u32, sub: u32, before: u32, after: u32| Barrier {
             kind: 0,
             flags,
@@ -3053,18 +3071,21 @@ mod barrier_layout_tests {
         let barriers = [
             t(0x100, 0, 0, 0x10, 0x8),          // DEPTH_WRITE to UNORDERED_ACCESS
             t(0x200, 0, u32::MAX, 0x8, 0x20),   // all subresources to DEPTH_READ
+            t(0x210, 0, 0, 0x8, 0x20 | 0x80),   // DEPTH_READ | PIXEL_SHADER_RESOURCE
+            t(0x220, 0, 0, 0x8, 0xAC3),         // GENERIC_READ
             t(0x300, 2, 0, 0x8, 0),             // end of a split one, to COMMON
             t(0x400, 1, 0, 0x10, 0x8),          // begin only: not yet
             t(0x500, 0, 1, 0x10, 0x8),          // level 1
             Barrier { kind: 2, flags: 0, first: 0x600 as This, second: 0, last: 0 }, // UAV barrier
         ];
-        assert_eq!(transition_layouts(&barriers), [(0x100, true), (0x200, false), (0x300, true)]);
+        assert_eq!(transition_layouts(&barriers), [(0x100, W), (0x200, 0), (0x210, R), (0x220, R), (0x300, R | W)]);
     }
 
     #[test]
     fn enhanced_layouts_and_ranges_that_reach_a_depth_twin() {
-        for (layout, uav) in [(0, true), (3, true), (4, false), (5, false), (6, false), (1, false), (20, true), (21, false), (26, true), (8, false)] {
-            assert_eq!(layout_allows_unordered_access(layout), uav, "layout {layout}");
+        let both = R | W;
+        for (layout, access) in [(0, both), (1, R), (2, 0), (3, W), (4, 0), (5, R), (6, R), (7, 0), (8, 0), (18, both), (20, W), (21, R), (26, W), (27, R)] {
+            assert_eq!(layout_access(layout), access, "layout {layout}");
         }
         assert!(texture_barrier_reaches_level_0(&[u32::MAX, 0, 0, 0, 0, 0]), "all subresources");
         assert!(texture_barrier_reaches_level_0(&[0, 0, 0, 0, 0, 0]), "subresource 0");

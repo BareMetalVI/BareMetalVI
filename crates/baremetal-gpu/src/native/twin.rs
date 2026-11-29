@@ -25,8 +25,8 @@
 //!   shader computes, every entry of the heap that shows a twinned texture: the sides those
 //!   entries show are current before it, and a stage that writes a 2D texture through a computed
 //!   index makes every twin with a plane's unordered view in the heap the newer side (it may
-//!   have written any of them; `StageHeapAccess::unbounded_texture_writes`), if its depth
-//!   texture's layout allows unordered access (`Twin::uav_layout`, from the title's barriers,
+//!   have written any of them; `StageHeapAccess::unbounded_texture_writes`). Both only while
+//!   the depth texture's layout allows that access (`Twin::layout`, from the title's barriers,
 //!   `Cmd::Layouts`). The D3D12 host's twin moves nothing for such shaders.
 //!
 //! shortcut: level 0 of slice 0 only (what the title's uses name).
@@ -60,10 +60,12 @@ pub(super) struct Twin<B: GraphicsBackend> {
     /// Whether the twin is newer only because a shader may have written it through a heap index
     /// it computes (`NativeHost::twin_heap_write_copies` counts the copies back that follow).
     pub heap_written: Cell<bool>,
-    /// Whether the depth texture's layout, as the title's last barrier on it gave it, allows
-    /// unordered access (true until a barrier says otherwise): only then can a shader write the
-    /// twin through a heap index it computes (`Cmd::Layouts`).
-    pub uav_layout: Cell<bool>,
+    /// What the depth texture's layout, as the title's last barrier on it gave it, allows
+    /// (`LAYOUT_READS`, `LAYOUT_WRITES`; both until a barrier says otherwise): a shader that
+    /// takes views from the heap at indices it computes can read the texture only in a layout
+    /// that allows reads, and write its twin only in one that allows unordered access
+    /// (`Cmd::Layouts`).
+    pub layout: Cell<u8>,
 }
 
 /// The twin's plane formats for a host depth format, with their texel sizes.
@@ -103,7 +105,7 @@ impl<B: GraphicsBackend> Twin<B> {
             at = (at + w * h * bytes).next_multiple_of(256);
         }
         let (scratch, base) = backend.host_buffer(at.max(256))?;
-        Ok(Twin { depth: depth.clone(), planes, scratch, base, size: [w, h], newer: Cell::new(DEPTH), heap_written: Cell::new(false), uav_layout: Cell::new(true) })
+        Ok(Twin { depth: depth.clone(), planes, scratch, base, size: [w, h], newer: Cell::new(DEPTH), heap_written: Cell::new(false), layout: Cell::new(super::list::LAYOUT_READS | super::list::LAYOUT_WRITES) })
     }
 
     /// Width and height.

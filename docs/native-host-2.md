@@ -2052,24 +2052,30 @@ before. The heap entries that show a depth texture or a twin plane are now count
 - At indices a shader computes: the use of every twinned texture the heap shows, its depth side
   if an entry shows the depth texture and its twin side if one shows a plane. The host cannot
   tell which entry such a write hits, so a stage that writes through a computed index may have
-  written any twin with a plane's unordered view in the heap. Such a twin becomes the newer
-  side, and its depth texture is copied back before its next depth use, when both of these hold:
-  - The stage has a 2D, 2D-array or cube texture write handle
-    (`StageHeapAccess::unbounded_texture_writes`; an unannotated handle counts). A buffer, 1D or
-    3D handle cannot show a plane, since a view's dimension must match the handle's (the image
-    instruction's `dim` gives the translated handle's kind).
-  - The depth texture's layout allows unordered access (`Twin::uav_layout`). The title's
-    barriers say so: an enhanced texture barrier's layout after (`UNORDERED_ACCESS`, its direct
-    and compute queue forms, and the common layouts), or a transition's state after (`COMMON` or
-    one with `UNORDERED_ACCESS`), at level 0 of slice 0. The list keeps them in order as
-    `Cmd::Layouts`, which encodes nothing. A twin is taken to allow it until a barrier says
-    otherwise. In a depth, shader resource or copy layout no view of the texture can be written.
+  written any twin with a plane's unordered view in the heap: such a twin becomes the newer
+  side, and its depth texture is copied back before its next depth use. Only a 2D, 2D-array or
+  cube texture write handle counts (`StageHeapAccess::unbounded_texture_writes`; an unannotated
+  handle counts too). A buffer, 1D or 3D handle cannot show a plane, since a view's dimension
+  must match the handle's (the image instruction's `dim` gives the translated handle's kind).
+- Each of these computed-index uses counts only while the depth texture's layout allows it
+  (`Twin::layout`): reads through a shader resource view in a layout that allows reads, and
+  unordered access in one that allows it. A view of a texture in another layout cannot be used,
+  on D3D12 as on the console. The title's barriers give the layouts: an enhanced texture
+  barrier's layout after, or a transition's state after, at level 0 of slice 0. The common
+  layouts count for both. The list keeps them in order as `Cmd::Layouts`, which encodes
+  nothing. A twin allows both until a barrier says otherwise.
 
 The twins a heap shows are listed once per submission. A shader that reads no twin still waits
-for the copy. Measured on the setup screens:
-- Every stage with an unordered heap handle, buffers included (run leo4-C, 28-nov): about
-  36,000 copies a frame, where dev made none.
-- Texture handles only (run leo4-D, 29-nov): about 1,400 a frame, with 108 twins.
+for the copy. Copies a frame, measured:
+- Every stage with an unordered heap handle, buffers included (run leo4-C, 28-nov, setup
+  screens): about 36,000, where dev made none.
+- Texture write handles only (leo4-D, 29-nov, setup screens, 108 twins): about 1,400.
+- With the write side gated on the layout too (leo4-E, the dev5 route to the cell, 900 s): about
+  340 on average and 580 late in the run, against 2.8 for dev 30f06d17 on the same route
+  (leo4-Edev); fps the same (4.1 and 4.0 overall). A diagnostic run showed 102 of the 108 twins
+  in a layout without unordered access at the cell: the copies went back and forth on the few
+  left in an unordered access layout, between a stage that may write them and one that may read
+  their depth. Gating the reads too ends that.
 
 Counters in the "native draws so far" line: `twin_heap_copies` counts the copies before a
 command for its heap uses, and `twin_heap_write_copies` the copies back into a depth texture
@@ -2087,8 +2093,8 @@ view at entry 1):
   unordered access layout, a compute program stores 0.75 through entry 0, at an index it takes
   from memory, and the depth texture is then copied to memory: texel (0, 0) is 0.75; before, 0.5
   (the write stayed in the twin).
-- `a_computed_heap_index_write_leaves_a_twin_in_a_depth_layout_alone`: the same after a barrier
-  to a depth layout copies nothing back.
+- `a_computed_heap_index_write_leaves_a_twin_in_a_read_layout_alone`: the same after a barrier
+  to a shader resource layout copies nothing back.
 - `list::barrier_layout_tests`: which barrier layouts, states and subresource ranges count.
 - `a_computed_heap_index_buffer_write_leaves_the_twins_alone`: the same store through a buffer
   descriptor taken at a computed index copies nothing back.

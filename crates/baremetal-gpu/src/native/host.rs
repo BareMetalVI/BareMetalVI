@@ -8,7 +8,7 @@
 use super::addr::{self, Mapping, Pages, Pairs};
 use super::descriptors::{Decoded, Res, decode, typed_buffer};
 use super::list::{
-    Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, StageHeapAccess, StageHeapElem, Targets, TitleView,
+    Binding, Cmd, ComputePso, LAYOUT_READS, LAYOUT_WRITES, NativeHeap, NativeList, Root, StageHeapAccess, StageHeapElem, Targets, TitleView,
 };
 use super::memory::PoolTable;
 use std::cell::{Cell, RefCell};
@@ -4102,7 +4102,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// `layouts[k]` are the texture layouts the title's barriers give before command `k`, and
     /// `after` those after the last one (`Cmd::Layouts`): whether a twin can be written through
     /// a heap index a shader computes.
-    fn twin_copies_before(&self, cmds: &[&Cmd<B>], layouts: &[Vec<(usize, bool)>], after: &[(usize, bool)], cut: &mut [bool]) -> Vec<Vec<(Rc<Twin<B>>, bool)>> {
+    fn twin_copies_before(&self, cmds: &[&Cmd<B>], layouts: &[Vec<(usize, u8)>], after: &[(usize, u8)], cut: &mut [bool]) -> Vec<Vec<(Rc<Twin<B>>, bool)>> {
         #[cfg(target_os = "macos")]
         let _twin = Timer::new(Metric::Twin);
         let twins = self.twins.borrow();
@@ -4113,10 +4113,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pre: Vec<Vec<(Rc<Twin<B>>, bool)>> = vec![Vec::new(); cmds.len()];
         // The twins each heap shows, once per heap that a shader indexing it itself binds.
         let mut shown: Vec<(*const NativeHeap<B>, TwinsShown<B>)> = Vec::new();
-        let set_layouts = |changes: &[(usize, bool)]| {
-            for (key, uav) in changes {
+        let set_layouts = |changes: &[(usize, u8)]| {
+            for (key, access) in changes {
                 if let Some(Some(t)) = twins.get(key) {
-                    t.uav_layout.set(*uav);
+                    t.layout.set(*access);
                 }
             }
         };
@@ -4234,21 +4234,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // A write through a computed index may hit any entry: every twin with a plane's
                     // unordered view in the heap may be written, and becomes the newer side when the
                     // stage has a 2D texture write handle the host cannot place (a buffer, 1D or 3D
-                    // handle cannot show a plane: `StageHeapAccess::unbounded_texture_writes`) and
-                    // the depth texture's layout allows unordered access (`Twin::uav_layout`, from
-                    // the title's barriers): in any other layout a write through a view of it is
-                    // not allowed, on D3D12 as on the console. Its depth texture is then copied
-                    // back before its next depth use.
+                    // handle cannot show a plane: `StageHeapAccess::unbounded_texture_writes`). Its
+                    // depth texture is then copied back before its next depth use.
+                    // Each use only while the depth texture's layout allows it (`Twin::layout`,
+                    // from the title's barriers): reads through a shader resource view in one that
+                    // allows reads, unordered access in one that allows it. A view of a texture in
+                    // another layout cannot be used, on D3D12 as on the console. Without this, a
+                    // twin left in an unordered access layout went back and forth between a stage
+                    // that may write it and one that may read its depth.
                     let writes = stage.unbounded_texture_writes;
                     for (t, [depth_read, twin_read, twin_write]) in shown {
                         if target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)) {
                             continue;
                         }
-                        if *depth_read {
+                        let layout = t.layout.get();
+                        let (reads, unordered) = (layout & LAYOUT_READS != 0, layout & LAYOUT_WRITES != 0);
+                        // A depth-format view, or a colour view of the depth texture (the plane).
+                        if *depth_read && reads {
                             need(t, twin::DEPTH, false);
                         }
-                        if *twin_read || *twin_write {
-                            let written = *twin_write && writes && t.uav_layout.get();
+                        if (*twin_read && reads) || (*twin_write && unordered) {
+                            let written = *twin_write && unordered && writes;
                             need(t, twin::TWIN, written);
                             if written {
                                 t.heap_written.set(true);
@@ -4580,8 +4586,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pending_barrier = false;
         // The texture layouts the title's barriers give before each kept command (`Cmd::Layouts`),
         // and those after the last one.
-        let mut cmd_layouts: Vec<Vec<(usize, bool)>> = Vec::new();
-        let mut pending_layouts: Vec<(usize, bool)> = Vec::new();
+        let mut cmd_layouts: Vec<Vec<(usize, u8)>> = Vec::new();
+        let mut pending_layouts: Vec<(usize, u8)> = Vec::new();
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);

@@ -2162,9 +2162,9 @@ pub(crate) fn set_pipeline(this: This, pipeline: This) {
     with_plain_list(this, |l| l.pipeline = pipeline as usize);
 }
 
-/// The texture layouts a barrier gives (`Cmd::Layouts`): each title texture, and whether its new
-/// layout allows unordered access.
-pub(crate) fn layouts(this: This, layouts: &[(usize, bool)]) {
+/// The texture layouts a barrier gives (`Cmd::Layouts`): each title texture, and what its new
+/// layout allows.
+pub(crate) fn layouts(this: This, layouts: &[(usize, u8)]) {
     if layouts.is_empty() {
         return;
     }
