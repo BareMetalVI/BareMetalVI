@@ -2048,3 +2048,13 @@ The counts come from a local, uncommitted print of `written_calls("dx.op.barrier
 ## Delayed guest clock scaling: `BAREMETAL_CLOCK_SLOW_AFTER` (#13)
 
 `BAREMETAL_CLOCK_SLOW=<rate>` (`docs/native-host.md`) scales the guest QPC and projected UTC clock from launch, which also stretches boot and menu waits. `BAREMETAL_CLOCK_SLOW_AFTER=<seconds>` (off by default) keeps real guest time for that many wall seconds first and applies `BAREMETAL_CLOCK_SLOW` afterwards (`crates/baremetal-gpu/src/clock.rs`), so a run can reach the world at normal speed before slowing guest time to separate low-frame-rate temporal effects from rendering bugs. Test: `clock::the_slow_clock_starts_after_its_delay`.
+
+## 16 GB texture budget, pool-alias deduplication, and unmapped mip trimming (#305)
+
+Extending "A byte budget on host texture copies" (`docs/native-host.md`):
+
+- **Host-byte accounting (`host_bytes`):** copies are counted by actual Metal allocation size (`backend.texture_bytes`, falling back to `host_texture_bytes`) rather than raw title layout size, so dropped and trimmed mips are reflected accurately.
+- **Physical pool-alias deduplication (`at_pool`):** `Title::identical_copy` also matches live copies at the same contiguous physical `(pool_id, pool_offset)` via `PoolTable::pool_ranges`, sharing one host texture across virtual aliases.
+- **Unmapped leading mip trimming (`unmapped_leading_mips` / `upgrade_trimmed_textures`):** sampled-only 2D/2DArray textures whose leading fine mips have no mapped pool pages (`PoolTable::any_mapped`) omit those levels on creation and recreate/re-mirror automatically once `PoolTable::generation` advances and those pages are mapped.
+- **Cold-heap eviction (`COLD_HEAP_IDLE = 128`):** when unshown evictions do not bring `budget.live` down to the 90% low-water mark (`limit * 9 / 10`), `Title::keep_to_budget` also evicts memory-only textures still referenced by descriptor heap entries once their `last_named_epoch` has retired on all per-queue GPU epoch fences (`Title::retire_gpu_epochs`), `!heap_read_lately`, and at least 128 submissions have elapsed since last use.
+- **Tests:** `pool_ranges_and_any_mapped_handle_coalescing_and_gaps` (`memory.rs`), `unmapped_leading_mips_trims_and_upgrades_when_mapped`, `identical_copy_deduplicates_across_virtual_aliases_of_same_pool_chunk`, and `keep_to_budget_evicts_cold_heap_textures_after_retired_epoch` (`textures.rs`).
