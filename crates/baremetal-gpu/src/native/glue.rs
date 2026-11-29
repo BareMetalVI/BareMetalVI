@@ -1084,6 +1084,25 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                 tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, first = format!("{first:02x?}"), differ = differ as f64 / (w * h).max(1) as f64, distinct, "single-channel target dumped");
                 continue;
             }
+            // Two-channel half floats (DXGI 34, motion vectors among them): the texels as they
+            // are, with each channel's mean and largest magnitude logged.
+            if info.format == 34 {
+                let Some(tex) = t.texture_of(*key) else { continue };
+                let mut raw = vec![0u8; w * h * 4];
+                baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * 4, w * h * 4);
+                let (mut sum, mut max) = ([0f64; 2], [0f32; 2]);
+                for (i, p) in raw.chunks_exact(2).enumerate() {
+                    let v = half(p[0], p[1]).abs();
+                    if v.is_finite() {
+                        sum[i % 2] += f64::from(v);
+                        max[i % 2] = max[i % 2].max(v);
+                    }
+                }
+                write_dump(&dir, &format!("t{n}_{now}_{:x}_rg{}.bin", info.memory as usize, info.format), &raw);
+                let mean = sum.map(|s| s / (w * h).max(1) as f64);
+                tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, mean_abs = ?mean, max_abs = ?max, "two-channel target dumped");
+                continue;
+            }
             if !matches!(info.format, 28 | 87 | 91 | 29) {
                 tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, draws = ?stats.get(key), "target not dumped (format not read back)");
                 continue;

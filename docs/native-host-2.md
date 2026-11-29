@@ -1730,3 +1730,5 @@ the null count), and `host CPU (cpu_watch)`, the `host CPU is busy` lines with t
 `host_busy_pct`. A run measured for speed should have none after its start. `--compare` gets the rows `host CPU
 busy lines` and, when the switch was on, `silent zeros (not null)` and `silent zeros null`. `--self-test` covers
 them.
+
+- **Motion vectors in target dumps** (`#14`): `BAREMETAL_DUMP_TARGETS` writes two-channel half-float targets (DXGI 34, R16G16_FLOAT, such as the G-buffer pass's motion vectors) raw as `t<n>_<second>_<address>_rg34.bin` (width x height pairs of little-endian halves, x then y), and logs each channel's mean and largest magnitude (`two-channel target dumped`). Measured on a still shot (29 November, x86, the switches of the lit picture): the motion target was 0 on 60% of the screen and about 0.8 px a frame, mostly sideways, on objects that turn slightly. That matches the current and previous world matrices the title passes those draws, and each previous matrix equals the frame before's current one. So the horizontal smears of #14 are not wrong motion vectors, and the G-buffer shows no horizontal bias; the bias first appears in the temporal upscale.
