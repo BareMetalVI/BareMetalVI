@@ -543,6 +543,29 @@ fn structure_as(program: &Program, helpers: bool, console: bool, lockstep: bool)
 
 /// A lane mask by the values of its low and high dword (both the low one in
 /// wave32).
+/// The high dword written with low dword `lo` of a wave64 pair: by the instruction `def` that
+/// wrote `lo` (`None` if it wrote no next register), or the input or phi of the next register;
+/// as `lower`'s `pair_high` finds it (#236).
+fn written_high(p: &Program, def: Option<&Inst>, lo: Value) -> Option<Value> {
+    let next = |reg: Reg| match reg {
+        Reg::S(c) => Some(Reg::S(c + 1)),
+        _ => None,
+    };
+    if let Some(inst) = def {
+        let &(reg, _) = inst.writes.iter().find(|w| w.1 == lo)?;
+        return inst.write(next(reg)?);
+    }
+    if let Some(&(reg, _)) = p.inputs.iter().find(|i| i.1 == lo) {
+        let h = next(reg)?;
+        return p.inputs.iter().find(|i| i.0 == h).map(|i| i.1);
+    }
+    p.blocks.iter().find_map(|b| {
+        let phi = b.phis.iter().find(|q| q.value == lo)?;
+        let h = next(phi.reg)?;
+        b.phis.iter().find(|q| q.reg == h).map(|q| q.value)
+    })
+}
+
 type Key = (Value, Value);
 type Execs = Vec<Vec<Option<Bool>>>;
 type Discards = Map<(usize, usize), Bool>;
@@ -596,6 +619,12 @@ struct Lanes<'a> {
     masks: Map<Key, Bool>,
     /// Other values read as masks: constants, uniform selects, opaque ones.
     other: Map<Key, Bool>,
+    /// Wave64: low dwords of opaque masks read with another high dword than the one written
+    /// with them (`s_mov_b32 s11, ..` after `s_load_dwordx2 s[10:11]`). `Atom::Opaque` stands for
+    /// a low dword and its lowering takes the high dword written with it (`pair_high`), not the
+    /// one read, so their uses refuse (#236). A low dword written alone (`s_bitset1_b32 s2`)
+    /// has no such high dword and is not one.
+    split_opaque: Set<Value>,
     /// For branches: SCC of a mask operation ("some lane is set") as the
     /// lane's own bit.
     scc_lane: Map<Value, Bool>,
@@ -677,6 +706,7 @@ impl<'a> Lanes<'a> {
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
+            split_opaque: Set::default(),
             scc_lane: Map::default(),
             joins: Vec::new(),
             first: vec![Bool::FALSE; blocks.len()],
@@ -1050,7 +1080,8 @@ impl<'a> Lanes<'a> {
         // s[10:11]). `masks` and `other` are by low dword, so a dword whose pairs hold different
         // masks is left out of both and its uses refuse (`paired_masks` keeps the pairs).
         let mut by_low = Map::default();
-        let mut ambiguous = Set::default();
+        // An opaque mask whose dwords were not written together is left out too (#236).
+        let mut ambiguous: Set<Value> = self.split_opaque.iter().copied().collect();
         for (&(lo, _), &m) in self.masks.iter().chain(&self.other) {
             if *by_low.entry(lo).or_insert(m) != m {
                 ambiguous.insert(lo);
@@ -1605,6 +1636,9 @@ impl<'a> Lanes<'a> {
                     let (m, d) = self.mask(src);
                     (m, d || exec_w)
                 } else {
+                    if p.wave64 && written_high(p, def(lo), k.0).is_some_and(|h| h != k.1) {
+                        self.split_opaque.insert(k.0);
+                    }
                     let born = self.born(k.0);
                     (self.b.atom(Atom::Opaque(k.0), born), exec_w)
                 }

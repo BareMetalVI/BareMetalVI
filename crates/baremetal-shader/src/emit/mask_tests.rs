@@ -1062,3 +1062,26 @@ fn a_wave32_program_reads_vcc_hi_before_writing_it_as_zero() {
         }
     }
 }
+
+/// Wave64: an opaque mask read as a pair whose high dword was written apart from its low one
+/// (`s_mov_b32 s11, 0` after `s_getpc_b64 s[10:11]`, as after a `s_load_dwordx2`) is refused. `Atom::Opaque` stands for
+/// the low dword and its lowering takes the high dword written with it, so console lanes 32-63
+/// took the loaded bits where the console takes 0 (#236). The same select of the loaded pair
+/// itself still translates.
+#[test]
+fn an_opaque_mask_with_a_high_dword_written_apart_is_refused() {
+    // One instruction writes both dwords, as a load would; the pass can't see into it.
+    const LOAD: [u32; 1] = [0xBE8A_1F00]; // s_getpc_b64 s[10:11]
+    const SELECT: [u32; 2] = [
+        0xD501_0001, // v_cndmask_b32_e64 v1, 0, 1, s[10:11]
+        0x0029_0280,
+    ];
+    const MOV_HIGH: u32 = 0xBE8B_0380; // s_mov_b32 s11, 0
+    let whole: Vec<u32> = [&LOAD[..], &SELECT].concat();
+    let split: Vec<u32> = [&LOAD[..], &[MOV_HIGH], &SELECT].concat();
+    for wave32_host in [true, false] {
+        lowered(&whole, 64, wave32_host).unwrap_or_else(|e| panic!("the loaded pair: {e:?}"));
+        let r = lowered(&split, 64, wave32_host);
+        assert!(r.is_err(), "wave32_host {wave32_host}: a split pair translated");
+    }
+}
