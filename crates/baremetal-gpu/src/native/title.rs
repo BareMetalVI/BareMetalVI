@@ -298,6 +298,11 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Keys of textures whose last upload was blank, probed after `hot_keys` until written.
     pub(super) blank_keys: Vec<usize>,
     pub(super) blank_cursor: usize,
+    /// Keys of UI glyph/alpha atlases (`Tracked::is_glyph_cache` or `is_blank_glyph_cache`),
+    /// probed whole at most once per frame (#229).
+    pub(super) glyph_keys: Vec<usize>,
+    pub(super) glyph_cursor: usize,
+    pub(super) glyph_probe_frame: u64,
     /// Reusable scratch buffer for hot-texture probes (avoids per-submission allocations).
     pub(super) probe_buf: Vec<u8>,
     /// Where `Present` shows frames, if the app gave a layer.
@@ -452,6 +457,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
             blank_keys: Vec::new(),
             blank_cursor: 0,
+            glyph_keys: Vec::new(),
+            glyph_cursor: 0,
+            glyph_probe_frame: u64::MAX,
             probe_buf: Vec::new(),
             surface: None,
             pending: HashMap::new(),

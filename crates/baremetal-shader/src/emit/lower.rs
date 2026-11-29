@@ -4583,7 +4583,7 @@ impl<'a> Lower<'a> {
                     return true;
                 };
                 let o = &self.s.outputs[id];
-                if o.comp != 9 {
+                if !matches!(o.comp, 4 | 5 | 9) {
                     return false;
                 }
                 for ch in 0..4u8 {
@@ -17434,8 +17434,12 @@ impl<'a> Lower<'a> {
         }
         if let (true, Target::Color(n)) = (e.compressed, e.target) {
             let id = outputs.iter().position(|o| o.kind == 16 && o.row == Some(u32::from(n)));
-            // The halves below are made floats; an integer target's halves are not.
-            if id.is_some_and(|id| outputs[id].comp != 9) {
+            // Compressed colour exports pack two 16-bit values per VGPR. Output `comp` is the
+            // DXIL ComponentType: 9 = F32 (FP16 halves), 5 = U32 (uint16 halves), 4 = I32
+            // (sint16 halves). Today `Format::is_integer` / `Options::integer_targets` only emit
+            // `comp == 5` (unsigned); `comp == 4` is handled for completeness if Sint targets are
+            // mapped later.
+            if id.is_some_and(|id| !matches!(outputs[id].comp, 4 | 5 | 9)) {
                 return Err("a compressed export to an integer target");
             }
             for ch in 0..4u8 {
@@ -17657,18 +17661,39 @@ impl<'a> Lower<'a> {
                 },
                 None => self.i32_of(value)?,
             };
+            let el_comp = elements(self, primitive)[id].comp;
             if let Some(high) = half {
-                // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;
-                if high {
+                if el_comp == 9 {
+                    // An f16 half, declared a 32-bit float on the host.
+                    if high {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    }
+                    let f32t = self.s.t.f32;
+                    let f = self
+                        .s
+                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    x = self.as_int(f);
+                } else if el_comp == 4 {
+                    // Signed 16-bit integer halves for DXIL ComponentType I32 (comp 4),
+                    // sign-extended to i32 (unreachable today until Sint formats map to comp 4).
                     let k16 = self.s.m.i32(16);
-                    x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    if !high {
+                        x = self.s.m.bin(c, Bin::Shl, x, k16);
+                    }
+                    x = self.s.m.bin(c, Bin::AShr, x, k16);
+                } else {
+                    // Unsigned 16-bit integer halves for DXIL ComponentType U32 (comp 5),
+                    // zero-extended to u32.
+                    if high {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    } else {
+                        let mask = self.s.m.i32(0xFFFF);
+                        x = self.s.m.bin(c, Bin::And, x, mask);
+                    }
                 }
-                let f32t = self.s.t.f32;
-                let f = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                x = self.as_int(f);
             }
             let el = &mut elements(self, primitive)[id];
             let el_kind = el.kind;
@@ -18931,7 +18956,18 @@ impl<'a> Lower<'a> {
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 let read = live.contains(&(phi.value, n));
-                let x = match (self.vals.get(&arg).copied(), bit) {
+                // A root parameter is loaded on its first use, in the entry block (`user_at`). A
+                // join can be that first use (#272): an input that one arm copies away and back
+                // reaches the join unread on the other, so it is loaded here.
+                let val = match self.vals.get(&arg).copied() {
+                    None if let Some(&(param, dword)) = self.params.get(&arg) => {
+                        let val = self.user(param, dword);
+                        self.vals.insert(arg, val);
+                        Some(val)
+                    }
+                    val => val,
+                };
+                let x = match (val, bit) {
                     // A guarded write whose lanes outside the guard keep a value with no DXIL
                     // form, read past the join (#5): they read 0.
                     #[cfg(test)]
