@@ -914,9 +914,8 @@ became 0. Lanes outside the guard then read 0 where they should read what they h
 
 The result of a guarded write now remembers what it kept and the writer's EXEC (`Lower::kept`).
 Reading it reads the kept value in the lanes outside every guard on the chain
-(`Lower::read_kept`): their phis become read, and a kept value with no form refuses with its own
-reason. `live_edges` also follows a result that reaches a phi, and `fill_phis` refuses such an
-edge. The rule applies only where some lane outside the guards reads:
+(`Lower::read_kept`): their phis become read. `live_edges` also follows a result that reaches a
+phi. The rule applies only where some lane outside the guards reads:
 
 * an instruction that reads a VGPR only in EXEC's lanes (`exec_reader`: VALU without DPP, lane
   reads, first lane reads or permutes; memory accesses; exports) reads past a write only in its
@@ -929,12 +928,46 @@ edge. The rule applies only where some lane outside the guards reads:
 * a DPP write's guard is EXEC and its row and bank masks, so it is recorded as unknown: no read
   is taken to see only lanes it wrote.
 
-Tests: `lower::tests::a_guarded_writes_kept_value_read_outside_the_guard_is_read` (refused
-outside; translated under the same EXEC and under complementary guards, read directly or stored
-through a join; refused through the join with one guard), and on Metal
-`split_wave_tests::a_guarded_write_keeping_a_value_with_no_form_read_outside_it_is_refused`
-(translated with 0 on `dev`) and `a_guarded_write_keeps_a_join_in_the_lanes_outside_it` (7 and 5
-kept through a join, not 0).
+Guess (`Lower::write_placed`, `Lower::fill_phis`): a kept value that itself has no DXIL form (a
+timestamp, a mask the translation cannot express, the first half of an interpolation) reads 0 in
+the lanes outside the guard, as every kept value did before. So does an edge of a join that only
+a kept value makes read (one `live_edges` reaches only through `kept_chain`; `fill_phis` walks
+the edges again from the phis code reads itself, `Lower::direct_phis`) and whose value has no
+form. A join code reads itself still refuses such an edge. The first version of this refused the
+program instead. On a 40,644-container cache of the title, against `dev` 2f20884d, going back to
+0 translates 1,474 programs it refused: 1,234 pixel programs keeping "the first half of an
+interpolation", 201 keeping a lane mask not written by a scalar ALU instruction, 22 a descriptor
+read only as data, 7 a mask from a program input, 4 a lane mask read as data, 2 a VGPR of
+spilled SGPRs, and 4 compute programs, 3 of which the lighting runs dispatch
+(`d1ebbffa7c533040` 892 times in one run). In the pixel programs the lanes reading such a value are helper lanes
+(`s_wqm_b64 exec`) keeping a `v_interp_p1*` partial, which only a `v_interp_p2*` means to read.
+No case was seen where the kept value matters. 419 programs that translated already change
+output: each went through the refusal's machinery (235 gave up on a join and lowered it again
+with no value in any lane; in 184 an instruction that read the kept value was left with none).
+Against `dev` c24d095a, before the refusal, 4 programs are still refused. They are compute
+programs in graphics containers whose first lane reads cross the two host waves of a console
+wave, which the same change made exact (see "First lane reads of a split console wave"). The
+scheduled exchange then meets an `s_barrier` it cannot place.
+
+On top of #135's per-lane kept reads (`dev` 7bd46dcc), the same rule needed a port. #135's tests
+assert where a kept value with no form is read, which refused there. They now count those reads
+(`KEPT_ZEROS`, test builds only). The quick sample (2,687 shaders) and the 1,930 shaders the
+first version or this rule touch (its newly translated and changed sets, and those `dev` refuses
+for an interpolation half) were swept against `dev`. In the sample, 42 more translate, 0 regress,
+40 change output and 3 are refused for another reason. In the larger set, 401 more translate
+(`dev` had already taken 1,073 of the first version's, by other paths), 0 regress, 362 change
+output and 11 are refused for another reason. Nothing the first version translated is refused.
+Of the 362, 338 are among the 419 above. The other 24 were refused before the first version, and
+`dev` now translates them through the refusal's retry, which this rule skips.
+
+Tests: `lower::tests::a_guarded_writes_kept_value_with_no_form_reads_0_outside_the_guard`
+(translated outside the guard, under the same EXEC and under complementary guards, read directly
+or stored through a join), and on Metal
+`split_wave_tests::a_guarded_write_keeping_a_value_with_no_form_reads_0_outside_it` (0 in the
+lanes keeping a timestamp, 7 in the others) and
+`a_guarded_write_keeps_a_join_in_the_lanes_outside_it` (7 and 5 kept through a join, not 0);
+`export_tests::a_join_read_only_through_a_kept_value_brings_0_for_an_interpolation_half` (the
+join is not given up on).
 
 #### Which lanes read a kept value (#135)
 

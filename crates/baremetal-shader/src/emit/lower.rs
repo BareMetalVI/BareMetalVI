@@ -199,6 +199,9 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 thread_local! {
     /// Lowering passes of this thread's last [`lower_graphics`].
     pub(super) static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Reads of a kept value with no DXIL form in this thread's last lowering, which read 0
+    /// ([`Lower::write_placed`]).
+    pub(super) static KEPT_ZEROS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, all(windows, feature = "host")))]
@@ -293,6 +296,8 @@ fn lower_program(parts: &Parts, guessed: bool, console_cf: bool, keep: Option<&K
     let mut bad = HashMap::new();
     #[cfg(test)]
     PASSES.set(0);
+    #[cfg(test)]
+    KEPT_ZEROS.set(0);
     // Compute programs hold masks the structurisation cannot see into
     // (built from scalars, shifted) only with the console's lanes: asked
     // for when the first try finds one used. So do first lane reads of a
@@ -491,7 +496,10 @@ struct Lower<'a> {
     /// its guard keep, and the writing instruction's EXEC dwords. Reading the result reads the
     /// old value in those lanes ([`Lower::read_kept`]).
     kept: Map<Value, Kept>,
-    /// A guarded write whose kept old value has no DXIL form: why.
+    /// The phis of `read_phis` code reads itself, not only through a guarded write that keeps
+    /// them ([`Lower::read_kept`]).
+    direct_phis: HashSet<Value>,
+    /// A guarded write whose kept old value has no DXIL form: why (it reads 0 there).
     kept_missing: Map<Value, Why>,
     /// The guard [`Lower::guard`] made last outside console flow, and the structuriser's
     /// per-lane condition it is (`Structured::guards`): a guarded write under it is skipped by
@@ -1427,6 +1435,7 @@ impl<'a> Lower<'a> {
             kept_reads: BTreeSet::new(),
             last_guard: None,
             kept: Map::default(),
+            direct_phis: HashSet::new(),
             kept_missing: Map::default(),
             whole_writes: Set::default(),
             reading_exec: None,
@@ -3169,9 +3178,12 @@ impl<'a> Lower<'a> {
     fn get(&mut self, v: Value) -> Result<Val, Why> {
         if self.phi_at.contains_key(&v) {
             self.read_phis.insert(v);
+            if !self.keeping {
+                self.direct_phis.insert(v);
+            }
         }
         if !self.keeping && self.kept.contains_key(&v) {
-            self.read_kept(v)?;
+            self.read_kept(v);
         }
         let found = self.vals.get(&v).copied();
         // Most values have a DXIL form, which is the answer whatever they
@@ -6358,9 +6370,10 @@ impl<'a> Lower<'a> {
                 self.keeping = was;
                 let old = match old {
                     Some(Ok(o)) => o,
-                    // The validator refuses reads of undef. What lanes keep
-                    // has no DXIL form: a read of the result refuses
-                    // (`read_kept`), so this zero is never read.
+                    // Guess (docs/native-host-2.md, "A guarded write that keeps a value with
+                    // no DXIL form"): what the lanes outside the guard keep has no DXIL form
+                    // (the validator refuses undef), so they read 0, as before #5 did for every
+                    // kept value. Refusing cost about 1,450 of the title's programs.
                     Some(Err(why)) => {
                         self.kept_missing.insert(new, why);
                         self.s.m.i32(0)
@@ -6389,12 +6402,12 @@ impl<'a> Lower<'a> {
 
     /// A read of `v`, a guarded write's result, by the instruction being lowered: the lanes
     /// outside the write's guard read the old value it kept, and through it whatever that kept
-    /// in turn. The phis on that chain are read, and one with no DXIL form refuses (#5): its
-    /// lanes would read 0. The chain is followed only as far as some lane that reads goes:
+    /// in turn. The phis on that chain are read; a kept value with no DXIL form reads 0
+    /// ([`Lower::write_placed`]). The chain is followed only as far as some lane that reads goes:
     /// an instruction that reads a VGPR in EXEC's lanes alone ([`exec_reader`]) reads past a
     /// write only in its lanes outside every guard up to there (two writes under complementary
     /// guards, an if/else made straight, keep nothing for it).
-    fn read_kept(&mut self, v: Value) -> Result<(), Why> {
+    fn read_kept(&mut self, v: Value) {
         let st = self.x.st;
         let bit = |x: Option<Value>| x.and_then(|x| st.masks.get(&x).copied());
         // The reading lanes, then the lanes outside each guard on the way.
@@ -6404,7 +6417,7 @@ impl<'a> Lower<'a> {
             if let Some(k) = self.kept.get(&v)
                 && e == k.exec
             {
-                return Ok(());
+                return;
             }
             if let Some(r) = bit(e.0) {
                 outside.push((r, true));
@@ -6427,10 +6440,11 @@ impl<'a> Lower<'a> {
             let old = k.old;
             outside.extend(k.outside(st));
             if reader.is_some() && !st.bools.meet(&outside) {
-                return Ok(());
+                return;
             }
-            if let Some(&why) = self.kept_missing.get(&cur) {
-                return Err(why);
+            #[cfg(test)]
+            if self.kept_missing.contains_key(&cur) {
+                KEPT_ZEROS.set(KEPT_ZEROS.get() + 1);
             }
             if self.phi_at.contains_key(&old) {
                 // Read in these lanes only: an edge of the phi none of them takes (a branch
@@ -6445,7 +6459,6 @@ impl<'a> Lower<'a> {
             }
             cur = old;
         }
-        Ok(())
     }
 
     /// The phi the chain of guarded writes from `v` keeps, with what holds in the lanes that
@@ -18403,16 +18416,21 @@ impl<'a> Lower<'a> {
     /// so keeping only the last few stays sound, and so does walking a phi
     /// knowing nothing once it has been walked with `MAX_PATHS` sets.
     fn live_edges(&self) -> Set<(Value, usize)> {
+        self.live_edges_from(&self.read_phis, true)
+    }
+
+    /// [`Self::live_edges`] from the phis `start`, through guarded writes' kept values if `kept`.
+    fn live_edges_from(&self, start: &HashSet<Value>, kept: bool) -> Set<(Value, usize)> {
         const MAX_KNOWN: usize = 4;
         // A branchy pixel shader of the title reached thousands of sets per
         // phi, each compared with all before it, and never finished.
         const MAX_PATHS: usize = 64;
         let (p, st) = (self.x.p, &self.x.st);
         let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
-            self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
+            start.iter().map(|&v| (v, Vec::new())).collect();
         // Kept phis read in some lanes only (`read_kept`); the facts are kept last-first like
         // the walk's own.
-        for (v, known) in &self.kept_reads {
+        for (v, known) in self.kept_reads.iter().filter(|_| kept) {
             if st.bools.meet(known) {
                 let mut k = known.clone();
                 k.drain(..k.len().saturating_sub(MAX_KNOWN));
@@ -18463,7 +18481,7 @@ impl<'a> Lower<'a> {
                 let arg = p.blocks[b].phis[i].args[n];
                 if self.phi_at.contains_key(&arg) {
                     work.push((arg, k));
-                } else {
+                } else if kept {
                     // A guarded write's result: its lanes outside every guard on the chain
                     // bring the phi it kept (#5), and only those lanes read that phi's edges.
                     if let (Some((kept, outside)), _) = self.kept_chain(arg) {
@@ -18680,6 +18698,12 @@ impl<'a> Lower<'a> {
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         let live = self.live_edges();
+        // The edges live without following kept values: as `live` was before #5.
+        let direct = if !live.is_empty() && (self.direct_phis.len() < self.read_phis.len() || !self.kept_reads.is_empty()) {
+            self.live_edges_from(&self.direct_phis, false)
+        } else {
+            live.clone()
+        };
         let mut retry = Vec::new();
         'phi: for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
@@ -18709,15 +18733,16 @@ impl<'a> Lower<'a> {
                 let read = live.contains(&(phi.value, n));
                 let x = match (self.vals.get(&arg).copied(), bit) {
                     // A guarded write whose lanes outside the guard keep a value with no DXIL
-                    // form, read past the join (#5).
-                    (Some(Val::I32(_)), false)
+                    // form, read past the join (#5): they read 0.
+                    #[cfg(test)]
+                    (Some(Val::I32(x)), false)
                         if read
-                            && let Some(why) = self.kept_chain(arg).1
+                            && self.kept_chain(arg).1.is_some()
                             && !self.never_taken(q, b)
                             && !self.dead_on_edge(b, n, phi.reg) =>
                     {
-                        retry.push((phi.value, why));
-                        continue 'phi;
+                        KEPT_ZEROS.set(KEPT_ZEROS.get() + 1);
+                        x
                     }
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     // No lane from this edge reads it, or no lane comes
@@ -18778,6 +18803,14 @@ impl<'a> Lower<'a> {
                             && let Ok(x) = self.value_half(arg, high) =>
                     {
                         x
+                    }
+                    // Guess (docs/native-host-2.md, "A guarded write that keeps a value with no
+                    // DXIL form"): read only by lanes outside a guarded write that kept this
+                    // join, a value with no form is 0 there, as the write's own kept value is.
+                    (Some(Val::Missing(_)), false) if read && !direct.contains(&(phi.value, n)) => {
+                        #[cfg(test)]
+                        KEPT_ZEROS.set(KEPT_ZEROS.get() + 1);
+                        self.s.m.i32(0)
                     }
                     (Some(Val::Missing(why)), _) if read => {
                         retry.push((phi.value, why));
@@ -21192,12 +21225,12 @@ mod tests {
     }
 
     #[test]
-    fn a_guarded_writes_kept_value_read_outside_the_guard_is_read() {
+    fn a_guarded_writes_kept_value_with_no_form_reads_0_outside_the_guard() {
         // v1 holds the timestamp where s0 == 0 (no DXIL form) and 0 elsewhere. Lane 0 then
         // writes 2 to it under `v_cmpx`; the other lanes keep it. Read after EXEC is restored,
-        // the other lanes of s0 == 0 read the timestamp: refused (#5; they read 0, the shortcut
-        // of a7fc47af). Read under the write's own EXEC (copied to v2 there), only lane 0 reads
-        // it: translated.
+        // the other lanes of s0 == 0 read 0 for the timestamp (a guess: #5 refused this, which
+        // cost about 1,450 of the title's programs). Read under the write's own EXEC (copied to
+        // v2 there), only lane 0 reads it. Both translate.
         let refusal = |code: &[u32]| match lowers(code, 1 << 7) {
             Ok(()) => None,
             Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
@@ -21222,8 +21255,7 @@ mod tests {
                 S_ENDPGM,
             ]
         };
-        let outside = refusal(&program(0xBF80_0000, 0x7D84_0280)); // s_nop 0; v1
-        assert!(outside.is_some(), "a kept timestamp read outside the guard translated");
+        assert_eq!(refusal(&program(0xBF80_0000, 0x7D84_0280)), None); // s_nop 0; v1
         // v_mov_b32 v2, v1; v2
         assert_eq!(refusal(&program(0x7E04_0301, 0x7D84_0480)), None);
         // Two writes under complementary guards (an if/else made straight): every lane that
@@ -21245,10 +21277,10 @@ mod tests {
             S_ENDPGM,
         ];
         assert_eq!(refusal(&both), None);
-        // Only the first of them: the lanes from 16 up read the timestamp.
+        // Only the first of them: the lanes from 16 up read 0 for the timestamp.
         let mut one = both;
         one[8] = 0xBF80_0000; // s_nop 0
-        assert!(refusal(&one).is_some(), "a kept timestamp read outside the guard translated");
+        assert_eq!(refusal(&one), None);
         // The same writes reaching the read through a join (a uniform branch around another
         // write): the edge brings what every lane wrote, no timestamp.
         let joined = [
@@ -21273,12 +21305,14 @@ mod tests {
         assert_eq!(refusal(&joined), None);
         let mut joined_one = joined;
         joined_one[8] = 0xBF80_0000; // s_nop 0
-        assert!(refusal(&joined_one).is_some(), "a kept timestamp joined and read translated");
+        assert_eq!(refusal(&joined_one), None);
     }
 
-    /// A program's refusal, if any ([`lowers`] with the group id in s0).
+    /// A program's refusal, if any ([`lowers`] with the group id in s0), or "a kept value with
+    /// no form" where a lane reads 0 for one (#135's reads; #5 refused them, a guess now reads 0).
     fn kept_refusal(code: &[u32]) -> Option<&'static str> {
         match lowers(code, 1 << 7) {
+            Ok(()) if super::KEPT_ZEROS.get() > 0 => Some("a kept value with no form"),
             Ok(()) => None,
             Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
             Err(error) => panic!("{error}"),
