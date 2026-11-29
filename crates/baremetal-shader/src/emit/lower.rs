@@ -8821,7 +8821,6 @@ impl<'a> Lower<'a> {
                 // format (docs/native-host-2.md).
                 const DST_SEL: u32 = 4 | 5 << 3 | 6 << 6 | 7 << 9;
                 let raw = if props.0 & 0xFFF == 11 { 3 << 28 } else { 0 };
-                let mut v = vec![(2, field(self, 0))];
                 // Only where read as a number (or joined): every buffer descriptor load reaches
                 // here, and a constant made for the others would change their code for nothing.
                 let as_data = |l: &Self, x: Value| {
@@ -8833,6 +8832,14 @@ impl<'a> Lower<'a> {
                             })
                     })
                 };
+                let d2 = (u32::from(first) + 2 < count)
+                    .then(|| inst.write(Reg::S(code + first + 2)))
+                    .flatten();
+                let mut records = field(self, 0);
+                if props.0 & 0xFFF == 10 && self.x.zero_copy_memory && d2.is_some_and(|x| as_data(self, x)) {
+                    records = self.typed_records(site, first, records);
+                }
+                let mut v = vec![(2, records)];
                 let d3 = (u32::from(first) + 3 < count)
                     .then(|| inst.write(Reg::S(code + first + 3)))
                     .flatten();
@@ -9098,6 +9105,37 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(latch, Term::CondBr(more, head, done));
         self.cur = done;
         (olo, ohi)
+    }
+
+    /// A typed buffer view's `NUM_RECORDS` (dword 2 of the descriptor at dword `first` of load
+    /// `site`) on the native Metal host, where `size`, the host view's `getDimensions`, can be
+    /// too large (#203). A typed view that starts inside a 16-byte unit is a texture buffer that
+    /// starts at the unit, with the elements skipped in the entry's metadata, which the converter
+    /// adds to each typed index but not to the size. DXIL can't read that metadata, so the size
+    /// comes from the view addresses instead: dword 2 there is the view's own element count
+    /// (`descriptors::buffer_words`). Where the table holds 0 (a null view, an entry the host did
+    /// not describe) or the descriptor is not at the start of a heap record, it stays `size`.
+    fn typed_records(&mut self, site: Site, first: u8, size: V) -> V {
+        let Some(a) = self.scalar.get(&site).copied() else {
+            return size;
+        };
+        // Dword 2 of the table's record only if the descriptor starts the record (as
+        // `Self::view_addresses` reads a load's dwords: a dynamic offset counts whole records).
+        if (a.offset / 4 + u32::from(first)) % 8 != 0 {
+            return size;
+        }
+        let Ok(index) = self.heap_index(site, first, false) else {
+            return size;
+        };
+        let views = self.s.view_addresses_handle();
+        let c = self.cur;
+        let (five, eight) = (self.s.m.i32(5), self.s.m.i32(8));
+        let at = self.s.m.bin(c, Bin::Shl, index, five);
+        let at = self.s.m.bin(c, Bin::Add, at, eight);
+        let records = self.raw_dword(views, at);
+        let zero = self.s.m.i32(0);
+        let held = self.s.m.cmp(c, pred::NE, records, zero);
+        self.s.m.select(c, held, records, size)
     }
 
     /// The dword at byte `at` of raw buffer `h`.

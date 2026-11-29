@@ -1252,10 +1252,10 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
         want[first as usize + 1] = uint_in[0];
         assert_eq!(f.get(0x2_0000, 8), want, "view at +{} bytes: element 1 stored", first * 4);
         let out = f.get(0x2_1000, 5);
-        // Limit: the size (`num_records`, the converter's GetDimensions) is the texture buffer's
-        // width, which holds the skipped elements too, so it is 16 + `first`. The fix (subtract
-        // the entry's element offset, metadata bits 32-39) belongs in the translator.
-        assert_eq!((out[0], out[4]), (uint_in[0], 16 + first), "view at +{} bytes: readback and dimensions", first * 4);
+        // The size (`num_records`) is the view's 16 elements, not the texture buffer's width,
+        // which holds the skipped ones too (16 + `first`): the translator reads a typed view's
+        // record count from the view addresses on this host (#203).
+        assert_eq!((out[0], out[4]), (uint_in[0], 16), "view at +{} bytes: readback and dimensions", first * 4);
     }
 
     // Format-converting typed UAVs: `R8G8B8A8_UNORM` (28) and `R16G16B16A16_FLOAT` (10).
