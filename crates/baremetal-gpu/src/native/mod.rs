@@ -53,6 +53,7 @@ pub use memory::set_pool_release_hook;
 #[cfg(target_os = "macos")]
 pub mod offline;
 pub mod shaders;
+pub mod silent;
 pub mod state;
 pub mod textures;
 pub mod title;
