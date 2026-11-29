@@ -711,8 +711,16 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                     t.gpu_written(key);
                 }
             }
-            if t.names_wanted() {
-                named = t.keep_named(segments(t).iter().map(|(l, _)| l));
+            let want_names = t.names_wanted();
+            let bake_sources = super::textures::switch::on(super::textures::switch::BAKE_SOURCES);
+            if want_names || bake_sources {
+                let segs = segments(t);
+                if want_names {
+                    named = t.keep_named(segs.iter().map(|(l, _)| l));
+                }
+                if bake_sources {
+                    t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+                }
             }
             if let Some(w) = worker {
                 let mut jobs = Vec::new();
@@ -4962,28 +4970,9 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) 
         trace_drop(l);
         return None;
     };
-    let heap_reads = binding.as_ref().is_some_and(|b| b.heap || b.ps.as_ref().is_some_and(|p| p.heap));
     l.list.set_graphics_pipeline(&pso, topology);
     l.list.set_graphics_binding(binding);
-    if heap_reads && super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
-        heap_draw_sources(t, l);
-    }
     Some(strip)
-}
-
-/// `BAREMETAL_BAKE_SOURCES=1`: a draw whose shaders take views from the resource heap at indices
-/// they compute (a decoration bake picks its sources by indices in its constants): the textures
-/// its root constants and constant buffers name by index are on the host and shown before the
-/// draw is recorded (`textures/bake.rs`).
-fn heap_draw_sources(t: &mut MetalTitle, l: &MetalList) {
-    let Some(heap) = l.list.resource_heap().cloned() else { return };
-    let since = std::time::Instant::now();
-    let (root, binding) = l.list.graphics_args();
-    // Through the kernel: a pool's pages need not all be mapped readable.
-    let indices = super::textures::bake::candidates(root, heap.count, |at, out| super::safe_read(at as *const u8, out));
-    let name = binding.map_or_else(|| Rc::from(""), |b| b.name.clone());
-    t.heap_draw_sources(&heap, &indices, &name);
-    super::textures::bake::BAKE_NS.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {

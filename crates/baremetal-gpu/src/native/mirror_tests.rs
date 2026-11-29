@@ -2477,3 +2477,66 @@ fn the_trace_counts_each_attempt_once_with_its_cause_and_its_outcome() {
     assert_eq!((r.why.why[Why::Mapping as usize], r.why.made), (1, 1));
     assert_eq!(c.repeats[1].tables, 0);
 }
+
+#[test]
+fn register_texture_keeps_gone_entries_until_remirror_shown_rewrites_them() {
+    let h = NativeHost::new(Recording::default());
+    let records = [0u32; 64];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+    let key = start as usize ^ 0x55aa;
+    let first = Rc::new(11);
+    let second = Rc::new(22);
+    h.register_texture(key, &first);
+    crate::descriptor::record(start + 7 * 32, crate::descriptor::View::Shader(key, None));
+    assert!(h.mirror(start + 7 * 32).unwrap());
+    assert_eq!(heap.heap.borrow()[&7], (11, u32::MAX));
+
+    // Evicting clears slot 7 and moves it to `gone`; slot 7 is never inside a bound table.
+    h.evict_texture(key);
+    assert_eq!(heap.heap.borrow()[&7], (0, 0));
+    assert_eq!(heap.shows_at(7), None);
+
+    // Re-registering drops old stamps while preserving `gone` for `remirror_shown` (#230).
+    h.register_texture(key, &second);
+    assert_eq!(h.remirror_shown(key), 1);
+    assert_eq!(heap.shows_at(7), Some(key));
+    assert_eq!(heap.heap.borrow()[&7], (22, u32::MAX));
+    crate::descriptor::forget(key);
+}
+
+#[test]
+fn execute_remirrors_bindless_depth_srv_after_first_twin() {
+    use crate::descriptor::View;
+    let h = NativeHost::new(Recording::default());
+    let q = h.backend.create_queue().unwrap();
+    let records = [0u32; 64];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+    let key = start as usize ^ 0x77cc;
+    let desc = TextureDesc::d2(Format::D32Float, 8, 8);
+    let depth = h.texture(&desc).unwrap();
+    h.register_texture(key, &depth);
+    h.register_depth(key, &depth, &desc);
+
+    // Bindless slot 5 mirrors a colour SRV before any UAV creates a writable twin.
+    crate::descriptor::record(start + 5 * 32, View::Shader(key, Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])));
+    assert!(h.mirror(start + 5 * 32).unwrap());
+    assert_eq!(heap.heap.borrow()[&5], (*depth, u32::MAX));
+    assert_eq!(heap.depth_srvs.borrow().get(&5), Some(&key));
+    assert!(!heap.twin_srvs.borrow().contains_key(&5));
+
+    // Slot 0 mirrors the first UAV, creating the twin.
+    crate::descriptor::record(start, View::Unordered(key, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])));
+    assert!(h.mirror(start).unwrap());
+    let twin_id = heap.heap.borrow()[&0].0;
+    assert_ne!(twin_id, *depth);
+
+    // Execute with no bound tables: `flush_twin_remirror` still updates bindless slot 5 (#230).
+    let empty = NativeList::default();
+    h.execute(&q, &[&empty], &[], &[]).unwrap();
+    assert_eq!(heap.heap.borrow()[&5].0, twin_id);
+    assert_eq!(heap.twin_srvs.borrow().get(&5), Some(&key));
+    assert!(!heap.depth_srvs.borrow().contains_key(&5));
+    crate::descriptor::forget(key);
+}

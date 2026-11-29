@@ -244,7 +244,6 @@ enum PublishedPipe {
         is_mesh: bool,
         mesh_split: bool,
         rect_strip: bool,
-        heap_reads: bool,
     },
     Guess,
     MeshRefused(MeshRefusal),
@@ -271,15 +270,12 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
         },
         Pipe::Render(pso, binding) => {
             let rect_strip = binding.as_ref().is_some_and(|b| b.rect_strip);
-            let heap_reads =
-                binding.as_ref().is_some_and(|b| b.heap || b.ps.as_ref().is_some_and(|ps| ps.heap));
             PublishedPipe::Render {
                 is_mesh: pso.mesh_threads().is_some(),
                 mesh_split: pso.mesh_passes() > 1,
                 pso: TitleOwned::new(t, pso.clone(), retire_render),
                 binding: binding.as_ref().map(|b| TitleOwned::new(t, b.clone(), retire_binding)),
                 rect_strip,
-                heap_reads,
             }
         }
         Pipe::Guess(_) => PublishedPipe::Guess,
@@ -1028,9 +1024,9 @@ fn resolve_fast_graphics(l: &MetalList, one: bool) -> FastGraphics {
     let Some((hit, guessed)) = lookup_graphics(l.pipeline, &l.targets, &l.strides, rect, one) else {
         return FastGraphics::Miss;
     };
-    let (pso, binding, is_mesh, rect_strip, heap_reads) = match hit {
-        PublishedPipe::Render { pso, binding, is_mesh, rect_strip, heap_reads, .. } => {
-            (pso, binding, is_mesh, rect_strip, heap_reads)
+    let (pso, binding, is_mesh, rect_strip) = match hit {
+        PublishedPipe::Render { pso, binding, is_mesh, rect_strip, .. } => {
+            (pso, binding, is_mesh, rect_strip)
         }
         PublishedPipe::Skipped => {
             glue::warn_once("a draw of a guessed pipeline without a vertex stage (a mesh pipeline)");
@@ -1053,9 +1049,6 @@ fn resolve_fast_graphics(l: &MetalList, one: bool) -> FastGraphics {
     if is_mesh {
         glue::dropped("a draw of a mesh pipeline");
         return FastGraphics::Dropped;
-    }
-    if heap_reads && super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
-        return FastGraphics::Miss;
     }
     let strip = if guessed { rect } else { rect && rect_strip };
     let topology = if strip {

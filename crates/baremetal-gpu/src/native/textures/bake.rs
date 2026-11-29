@@ -1,44 +1,50 @@
-//! Textures a draw takes from the resource heap at indices in its constants (`BAREMETAL_BAKE_SOURCES=1`,
-//! docs/outfit-notes.md). The title's decoration bakes (`PS_BakeDecorations_*`,
-//! `PS_DecorationBlend_*`) draw once into a corner of a large target, picking each source texture
-//! by a heap index in a constant word, through no table. The host cannot tell which entries such a
-//! shader reads ([`crate::native::list::Binding::heap`]), so nothing makes sure they show a texture:
-//! a placed copy given up as covered, or a texture given up under the budget, leaves its entries
-//! null, and a draw that reads one bakes black into a texture the title keeps for the rest of the
-//! run (a face, a garment).
+//! Textures a draw takes from the resource heap at indices in its constants or material buffers
+//! (`BAREMETAL_BAKE_SOURCES`, on unless `0`; `docs/outfit-notes.md`, `docs/native-host-2.md`,
+//! #230). Both the decoration bakes (`PS_BakeDecorations_*`, `PS_DecorationBlend_*`) and world
+//! G-buffer / ped material passes (`111c1918f26146c4`, `a30d2697f0a0f0b7`, character skin/cloth)
+//! load texture views from the shader-visible resource heap at 32-bit indices stored in root
+//! constants, root constant buffers, bound-table constant buffers (`t1.*`, `t2.*`), or small
+//! bound-table parameter SRV buffers (`sbuf1.1`, `sbuf1.3`), outside any bound descriptor table
+//! range. Because `remirror_tables` and `keep_named` only visit bound table spans, such bindless
+//! entries can otherwise be cleared to null by `BAREMETAL_COVERED_CLEAR`, left unmirrored after a
+//! raw CPU byte copy into the descriptor heap, or left pointing at a stale resource version.
 //!
-//! Guess (marked, not console behaviour): every root-constant word and every word of the first
-//! [`CBV_BYTES`] of each root constant buffer is a candidate heap index. Words that name a texture
-//! record in the bound resource heap are made sure of before the draw is recorded: a texture
-//! missing on the host (covered, evicted, never made) is made again and its entry written again;
-//! its contents are uploaded at the submission that runs the draw, before the GPU does. Such
-//! textures count as read ([`Title::heap_read`]) for [`super::HEAP_READ_KEEP`] submissions: neither
-//! covered-clear nor the budget gives them up meanwhile. A word that only looks like an index
-//! makes one texture more resident than needed; an index the shader computes otherwise (from a
-//! buffer, a texture) is not seen.
+//! Guess (marked, not console behaviour): before each submission syncs its textures
+//! ([`Title::keep_heap_draw_sources`]), every 32-bit word of a heap-reading draw's root constants,
+//! the first [`CBV_BYTES`] of its `View::Cbv` root constant buffers and bound-table constant
+//! buffers, and any read-only `StageHeapElem::Table` SRV parameter buffer up to [`CBV_BYTES`]
+//! bytes is treated as a candidate heap index. Words naming a texture record in the draw's
+//! bound resource heap are checked once per submission: a missing or stale entry (covered,
+//! evicted, never mirrored, or out-of-date record/resource stamp) has its texture realized and its
+//! heap slot mirrored, and any unloaded sampled texture is queued in `Title::unloaded` so the
+//! submission uploads its texels before encoding the draw. Named textures count as read
+//! ([`Title::heap_read`]) for [`super::HEAP_READ_KEEP`] submissions so neither covered-clear nor
+//! the texture budget gives them up meanwhile.
 
+use crate::descriptor::View;
 use crate::native::host::DescriptorBackend;
-use crate::native::list::{NativeHeap, Root};
+use crate::native::list::{Binding, Cmd, NativeHeap, NativeList, Root, StageHeapElem};
+use crate::native::memory::PoolTable;
 use crate::native::title::Title;
+use baremetal_backend::resources::{GraphicsBackend, HeapKind, PresentBackend};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use baremetal_backend::resources::{GraphicsBackend, PresentBackend};
 
-/// Bytes of a root constant buffer read for candidate indices.
+/// Maximum bytes of a constant buffer or small parameter SRV buffer scanned for candidate indices.
 const CBV_BYTES: usize = 4096;
 
-/// Counters: heap-indexed draws looked at, texture entries their words named, of those null at
-/// the draw (no host texture: covered, evicted or not yet made), not yet uploaded at the draw (made
-/// now or earlier but no upload yet: the submission uploads them first), made again, and still
-/// null after the attempt.
+/// Counters: heap-indexed draws looked at, texture entries their words named, of those null or
+/// stale at the submission, not yet uploaded before the submission sync, made/mirrored again, and
+/// still null after the attempt.
 pub(crate) static BAKE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-/// Nanoseconds spent in [`Title::heap_draw_sources`] (and the reads of its constants, counted by
-/// the caller).
+/// Nanoseconds spent scanning and reviving heap-indexed draw sources.
 pub(crate) static BAKE_NS: AtomicU64 = AtomicU64::new(0);
 
-/// What [`Title::heap_draw_sources`] found for one draw.
+/// What [`Title::heap_draw_sources`] found for one batch of candidate indices.
 #[derive(Default, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Sources {
     pub textures: usize,
     pub null: usize,
@@ -47,10 +53,68 @@ pub(crate) struct Sources {
     pub still_null: usize,
 }
 
+/// Whether `b` belongs to a draw whose vertex/mesh or fragment stage indexes the resource heap
+/// dynamically (`ps_heap_access.unbounded` remains populated even when `b.ps` was filtered to
+/// `None` because the fragment shader has zero user-data dwords and no root views).
+fn is_heap_draw(b: &Binding) -> bool {
+    b.heap
+        || b.ps.as_ref().is_some_and(|p| p.heap)
+        || b.ps_heap_access.as_ref().is_some_and(|a| a.unbounded)
+}
+
+fn is_root_cbv(b: &Binding, slot: usize) -> bool {
+    let Ok(s) = u8::try_from(slot) else { return false };
+    b.views.iter().any(|&(vs, vk)| vs == s && vk == crate::native::list::View::Cbv)
+        || b.ps.as_ref().is_some_and(|p| {
+            p.views.iter().any(|&(vs, vk)| vs == s && vk == crate::native::list::View::Cbv)
+        })
+}
+
+fn is_bounded_table_sbuf(b: &Binding, slot: usize, offset: usize) -> bool {
+    let matches_elem = |el: &StageHeapElem| {
+        matches!(
+            el,
+            StageHeapElem::Table { slot: s, offset: o, writes: false }
+                if usize::from(*s) == slot && *o as usize == offset
+        )
+    };
+    b.heap_access.bounded.iter().any(matches_elem)
+        || b.ps_heap_access.as_ref().is_some_and(|a| a.bounded.iter().any(matches_elem))
+}
+
+fn table_span_end<B: GraphicsBackend>(b: &Binding, slot: usize, at: usize, th: &NativeHeap<B>) -> usize {
+    let max_e = b
+        .table_entries
+        .iter()
+        .chain(b.ps.iter().flat_map(|p| p.table_entries.iter()))
+        .filter(|&&(s, _)| usize::from(s) == slot)
+        .map(|&(_, n)| n)
+        .max()
+        .unwrap_or(16)
+        .max(16);
+    (at + max_e).min(th.count)
+}
+
+fn read_title_bytes(memory: &PoolTable, addr: u64, out: &mut [u8]) -> bool {
+    if out.is_empty() || addr == 0 {
+        return false;
+    }
+    let ptr = match memory.resolve(addr, out.len() as u64) {
+        Some((_, p)) => p,
+        None => addr as *const u8,
+    };
+    crate::native::safe_read(ptr, out)
+}
+
 /// The candidate heap indices in the words a draw's root parameters give it (sorted, once each):
 /// below `count`, the heap's size. `read` fills a buffer from title memory at an address (false:
 /// not readable).
-pub(crate) fn candidates<B: GraphicsBackend>(root: &[Option<Root<B>>], count: usize, read: impl Fn(u64, &mut [u8]) -> bool) -> Vec<usize> {
+#[cfg(test)]
+pub(crate) fn candidates<B: GraphicsBackend>(
+    root: &[Option<Root<B>>],
+    count: usize,
+    read: impl Fn(u64, &mut [u8]) -> bool,
+) -> Vec<usize> {
     let mut out = Vec::new();
     let mut take = |w: u32| {
         if (w as usize) < count {
@@ -82,17 +146,157 @@ pub(crate) fn candidates<B: GraphicsBackend>(root: &[Option<Root<B>>], count: us
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
-    /// Before a draw whose shaders take views from `heap` at indices they compute
-    /// ([`candidates`] of its root parameters): each texture an index names is on the host and
-    /// shown by its entry, counted as read now. Counted in [`BAKE`]; a null or not yet uploaded
-    /// source is logged (`pipeline` names the draw's shaders).
-    pub(crate) fn heap_draw_sources(&mut self, heap: &Rc<NativeHeap<B>>, indices: &[usize], pipeline: &str) -> Sources {
+    /// Submission-sync pass (`BAREMETAL_BAKE_SOURCES`, on unless `0`): scans `lists` and any
+    /// already-held segments for heap-reading draws, deduplicating constant/parameter buffer reads
+    /// and candidate heap indices across the submission so every referenced bindless texture is
+    /// resident, mirrored and queued for upload before `probe_jobs` / `sync_dirty` runs (#230).
+    pub(crate) fn keep_heap_draw_sources<'a>(&mut self, lists: impl Iterator<Item = &'a NativeList<B>>)
+    where
+        B: 'a,
+    {
+        if !super::switch::on(super::switch::BAKE_SOURCES) {
+            return;
+        }
+        let held: Vec<Rc<NativeList<B>>> = self.held.segments().cloned().collect();
+        let mut all: Vec<&NativeList<B>> = lists.collect();
+        all.extend(held.iter().map(|l| &**l));
+        let has_any = all.iter().flat_map(|l| &l.cmds).any(|c| {
+            matches!(c, Cmd::Draw { binding: Some(b), heaps: (Some(_), _), .. } if is_heap_draw(b))
+        });
+        if !has_any {
+            return;
+        }
+
+        let since = std::time::Instant::now();
+        let memory = self.host.memory();
+        let mut buf = Vec::new();
+        let mut seen_buffers: HashSet<(u64, u64, usize)> = HashSet::new();
+        let mut seen_indices: HashSet<(u64, usize)> = HashSet::new();
+        let mut by_heap: HashMap<u64, (Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64)> = HashMap::new();
+
+        for cmd in all.iter().flat_map(|l| &l.cmds) {
+            let Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), .. } = cmd else {
+                continue;
+            };
+            if !is_heap_draw(b) {
+                continue;
+            }
+            let entry = by_heap
+                .entry(heap.start)
+                .or_insert_with(|| (heap.clone(), Vec::new(), b.name.clone(), 0));
+            entry.3 += 1;
+            let count = heap.count;
+            let heap_start = heap.start;
+            let mut scan_bytes = |indices: &mut Vec<usize>,
+                                  seen_indices: &mut HashSet<(u64, usize)>,
+                                  addr: u64,
+                                  max_len: usize,
+                                  fallback_256: bool| {
+                if addr == 0 || max_len == 0 || !seen_buffers.insert((heap_start, addr, max_len)) {
+                    return;
+                }
+                buf.resize(max_len, 0);
+                let n = if read_title_bytes(&memory, addr, &mut buf[..max_len]) {
+                    max_len
+                } else if fallback_256 && max_len > 256 && read_title_bytes(&memory, addr, &mut buf[..256]) {
+                    256
+                } else {
+                    0
+                };
+                for c in buf[..n].as_chunks::<4>().0 {
+                    let idx = u32::from_le_bytes(*c) as usize;
+                    if idx < count && seen_indices.insert((heap_start, idx)) {
+                        indices.push(idx);
+                    }
+                }
+            };
+
+            for (slot, r) in root.iter().enumerate() {
+                let Some(r) = r else { continue };
+                match r {
+                    Root::Constants(c) => {
+                        for &w in c {
+                            let idx = w as usize;
+                            if idx < count && seen_indices.insert((heap_start, idx)) {
+                                entry.1.push(idx);
+                            }
+                        }
+                    }
+                    Root::View(a) if *a != 0 && is_root_cbv(b, slot) => {
+                        scan_bytes(&mut entry.1, &mut seen_indices, *a, CBV_BYTES, true);
+                    }
+                    Root::Table(th, at) if th.kind == HeapKind::Resource => {
+                        let end = table_span_end(b, slot, *at, th);
+                        for e in *at..end {
+                            let k = e - *at;
+                            let (rec, _) = self.host.entry_mirror_status(th, e, None);
+                            if let Some(View::Constant(cb_addr, cb_size)) =
+                                crate::descriptor::view_record(rec)
+                                && cb_addr != 0
+                                && cb_size != 0
+                            {
+                                scan_bytes(
+                                    &mut entry.1,
+                                    &mut seen_indices,
+                                    cb_addr,
+                                    (cb_size as usize).min(CBV_BYTES),
+                                    false,
+                                );
+                            } else if is_bounded_table_sbuf(b, slot, k)
+                                && let Some((sb_addr, sb_size)) = self.host.entry_buffer(th, e)
+                                && (sb_size as usize) <= CBV_BYTES
+                            {
+                                scan_bytes(
+                                    &mut entry.1,
+                                    &mut seen_indices,
+                                    sb_addr,
+                                    sb_size as usize,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for (_, (heap, mut indices, pipeline, draws)) in by_heap {
+            indices.sort_unstable();
+            self.ensure_heap_draw_sources(&heap, &indices, &pipeline, draws);
+        }
+        BAKE_NS.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// Ensures each texture named by `indices` in `heap` is on the host, mirrored at its current
+    /// record and resource version, and marked heap-read. Counted in [`BAKE`].
+    #[cfg(test)]
+    pub(crate) fn heap_draw_sources(
+        &mut self,
+        heap: &Rc<NativeHeap<B>>,
+        indices: &[usize],
+        pipeline: &str,
+    ) -> Sources {
+        self.ensure_heap_draw_sources(heap, indices, pipeline, 1)
+    }
+
+    fn ensure_heap_draw_sources(
+        &mut self,
+        heap: &Rc<NativeHeap<B>>,
+        indices: &[usize],
+        pipeline: &str,
+        draws: u64,
+    ) -> Sources {
         let mut found = Sources::default();
-        BAKE[0].fetch_add(1, Relaxed);
+        let before = BAKE[0].fetch_add(draws.max(1), Relaxed);
+        let after = before + draws.max(1);
         for &index in indices {
             let Some((key, placed)) = self.host.entry_texture(heap, index) else { continue };
             found.textures += 1;
-            let shown = heap.shows_at(index) == Some(key) && self.host.texture_at(key).is_some();
+            let (_, mir) = self.host.entry_mirror_status(heap, index, Some(key));
+            let shown = heap.shows_at(index) == Some(key)
+                && self.host.texture_at(key).is_some()
+                && mir == "mir=ok";
             if !shown {
                 found.null += 1;
                 let covered = self.host.is_covered(key);
@@ -103,33 +307,68 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 found.still_null += usize::from(!now);
                 let n = BAKE[2].fetch_add(1, Relaxed);
                 if n < 64 || n.is_power_of_two() {
-                    tracing::warn!(pipeline, index, key = format!("{key:#x}"), placed = placed.is_some(), covered, evicted, shown_now = now, null_sources = n + 1, "a heap-indexed draw names a texture its entry did not show: made again before the draw");
+                    tracing::warn!(
+                        pipeline,
+                        index,
+                        key = format!("{key:#x}"),
+                        placed = placed.is_some(),
+                        covered,
+                        evicted,
+                        mir,
+                        shown_now = now,
+                        null_sources = n + 1,
+                        "a heap-indexed draw names a texture its entry did not show: made again before the draw"
+                    );
                 }
             }
             let owner = self.owner_of(key);
             let owner = self.sharing_object(owner).unwrap_or(owner);
-            self.heap_read.insert(owner, self.sync_serial);
-            self.heap_read.insert(key, self.sync_serial);
-            let serial = self.budget.serial;
+            let stamp = self.sync_serial.saturating_add(1);
+            self.heap_read.insert(owner, stamp);
+            self.heap_read.insert(key, stamp);
+            let serial = self.budget.serial.saturating_add(1);
+            let mut queue_upload = false;
             if let Some(t) = self.textures.get_mut(&owner) {
                 t.used = serial;
-                if t.uploads == 0 && !t.info.render_target() && !t.gpu_written {
+                let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
+                if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth {
+                    queue_upload = true;
                     found.not_uploaded += 1;
                     let n = BAKE[3].fetch_add(1, Relaxed);
                     if n < 64 || n.is_power_of_two() {
-                        tracing::warn!(pipeline, index, key = format!("{key:#x}"), not_uploaded = n + 1, "a heap-indexed draw names a texture not uploaded yet: its submission uploads it before the draw runs");
+                        tracing::warn!(
+                            pipeline,
+                            index,
+                            key = format!("{key:#x}"),
+                            not_uploaded = n + 1,
+                            "a heap-indexed draw names a texture not uploaded yet: its submission uploads it before the draw runs"
+                        );
                     }
                 }
+            }
+            if queue_upload {
+                self.unloaded.insert(owner);
             }
         }
         BAKE[1].fetch_add(found.textures as u64, Relaxed);
         BAKE[4].fetch_add(found.made as u64, Relaxed);
         BAKE[5].fetch_add(found.still_null as u64, Relaxed);
-        let draws = BAKE[0].load(Relaxed);
-        if draws.is_power_of_two() && draws >= 64 {
+        // Log when `BAKE[0]` crosses a power-of-two threshold >= 64.
+        let crossed = after >= 64
+            && (before < 64 || before.leading_zeros() != after.leading_zeros());
+        if crossed {
             let [d, t, n, u, m, s] = std::array::from_fn::<u64, 6, _>(|i| BAKE[i].load(Relaxed));
             let ms = BAKE_NS.load(Relaxed) / 1_000_000;
-            tracing::info!(draws = d, textures = t, null = n, not_uploaded = u, made_again = m, still_null = s, ms, "heap-indexed draws and the textures their constants name (BAREMETAL_BAKE_SOURCES)");
+            tracing::info!(
+                draws = d,
+                textures = t,
+                null = n,
+                not_uploaded = u,
+                made_again = m,
+                still_null = s,
+                ms,
+                "heap-indexed draws and the textures their constants name (BAREMETAL_BAKE_SOURCES)"
+            );
         }
         found
     }
@@ -145,8 +384,18 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
         match placed {
             Some((address, res)) if !self.host.knows(key) || self.host.texture_at(key).is_none() => {
-                let Some(info) = crate::resource::placed_info(address, &res) else { return };
-                let Some((pool, _)) = self.host.memory().resolve(address, 1) else { return };
+                let Some(info) = crate::resource::placed_info(address, &res) else {
+                    if self.pending.contains_key(&key) {
+                        self.realize(key);
+                    }
+                    return;
+                };
+                let Some((pool, _)) = self.host.memory().resolve(address, 1) else {
+                    if self.pending.contains_key(&key) {
+                        self.realize(key);
+                    }
+                    return;
+                };
                 // Released with its pool like any placement, unless another owns the address now
                 // (then it goes as a covered copy once no heap-indexed draw names it).
                 let owner = *self.placed.entry(address).or_insert((key, pool.id));
@@ -167,4 +416,305 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
         }
     }
+
+    /// `BAREMETAL_TRACE_HEAP_DRAWS=<hash>[,<hash>...][,+all]` (diagnostics, off by default):
+    /// inspects the heap indices a draw's root constants, root constant buffers, bound-table
+    /// constant buffers and small parameter SRV buffers name right after `NativeHost::execute`
+    /// mirrors and encodes the submission (#230).
+    pub(crate) fn trace_heap_draws(&self, executed: &[Vec<Rc<NativeList<B>>>]) {
+        let Some((hashes, scan_all)) = heap_draw_trace_spec() else { return };
+        let frame = crate::frame::current();
+        let memory = self.host.memory();
+        let mut frame_counts = [0u64; 8];
+        let mut buf = Vec::new();
+        for lists in executed {
+            for list in lists {
+                for cmd in &list.cmds {
+                    let Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), .. } = cmd else {
+                        continue;
+                    };
+                    let named = hashes.iter().any(|h| b.name.contains(h.as_str()));
+                    let heap_reads = is_heap_draw(b);
+                    let log_named = named && should_log_named_draw(&b.name, frame);
+                    let log_scan = *scan_all && heap_reads && frame.is_multiple_of(15);
+                    if !log_named && !log_scan {
+                        continue;
+                    }
+                    let mut cbvs = Vec::new();
+                    let mut words: Vec<(String, usize, bool)> = Vec::new();
+                    let push_cbv_word = |words: &mut Vec<(String, usize, bool)>,
+                                         prefix: &str,
+                                         off: usize,
+                                         w: u32,
+                                         is_mat: bool| {
+                        if w > 0 && (w as usize) < heap.count {
+                            words.push((format!("{prefix}+{off:x}"), w as usize, is_mat));
+                        }
+                    };
+                    for (slot, r) in root.iter().enumerate() {
+                        let Some(r) = r else { continue };
+                        match r {
+                            Root::Constants(c) => {
+                                for (i, &w) in c.iter().enumerate() {
+                                    push_cbv_word(&mut words, &format!("rc{slot}"), i * 4, w, false);
+                                }
+                            }
+                            Root::View(a) if *a != 0 && is_root_cbv(b, slot) => {
+                                buf.resize(CBV_BYTES, 0);
+                                let n = if read_title_bytes(&memory, *a, &mut buf) {
+                                    CBV_BYTES
+                                } else if read_title_bytes(&memory, *a, &mut buf[..256]) {
+                                    256
+                                } else {
+                                    0
+                                };
+                                if log_named {
+                                    cbvs.push(format!("rv{slot}@{a:#x}+{n}"));
+                                }
+                                for (i, c) in buf[..n].as_chunks::<4>().0.iter().enumerate() {
+                                    let w = u32::from_le_bytes(*c);
+                                    push_cbv_word(&mut words, &format!("rv{slot}"), i * 4, w, false);
+                                }
+                            }
+                            Root::Table(th, at) if th.kind == HeapKind::Resource => {
+                                let end = table_span_end(b, slot, *at, th);
+                                for e in *at..end {
+                                    let k = e - *at;
+                                    if log_named && Rc::ptr_eq(th, heap) && self.host.entry_texture(heap, e).is_some() {
+                                        words.push((format!("tbl{slot}.{k}"), e, false));
+                                    }
+                                    let (rec, _) = self.host.entry_mirror_status(th, e, None);
+                                    if let Some(View::Constant(cb_addr, cb_size)) =
+                                        crate::descriptor::view_record(rec)
+                                        && cb_addr != 0
+                                        && cb_size != 0
+                                    {
+                                        let len = (cb_size as usize).min(CBV_BYTES);
+                                        buf.resize(len, 0);
+                                        let ok = read_title_bytes(&memory, cb_addr, &mut buf[..len]);
+                                        if log_named {
+                                            cbvs.push(format!("t{slot}.{k}@{cb_addr:#x}+{cb_size}(rd={ok})"));
+                                        }
+                                        if ok {
+                                            let is_mat = cb_size == 480 || (slot == 1 && k == 10);
+                                            for (i, c) in buf[..len].as_chunks::<4>().0.iter().enumerate() {
+                                                let w = u32::from_le_bytes(*c);
+                                                push_cbv_word(
+                                                    &mut words,
+                                                    &format!("t{slot}.{k}"),
+                                                    i * 4,
+                                                    w,
+                                                    is_mat,
+                                                );
+                                            }
+                                        }
+                                    } else if is_bounded_table_sbuf(b, slot, k)
+                                        && let Some((sb_addr, sb_size)) = self.host.entry_buffer(th, e)
+                                        && (sb_size as usize) <= CBV_BYTES
+                                    {
+                                        let len = sb_size as usize;
+                                        buf.resize(len, 0);
+                                        let ok = read_title_bytes(&memory, sb_addr, &mut buf[..len]);
+                                        if log_named {
+                                            cbvs.push(format!("sbuf{slot}.{k}@{sb_addr:#x}+{sb_size}(rd={ok})"));
+                                        }
+                                        if ok {
+                                            for (i, c) in buf[..len].as_chunks::<4>().0.iter().enumerate() {
+                                                let w = u32::from_le_bytes(*c);
+                                                push_cbv_word(&mut words, &format!("sbuf{slot}.{k}"), i * 4, w, true);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut tex_items = Vec::new();
+                    let mut non_tex_mat = Vec::new();
+                    let mut seen_idx = HashSet::new();
+                    for (src, idx, is_mat) in words {
+                        if let Some((key, placed)) = self.host.entry_texture(heap, idx) {
+                            if !seen_idx.insert(idx) && !log_named {
+                                continue;
+                            }
+                            let (_, mir) = self.host.entry_mirror_status(heap, idx, Some(key));
+                            let shown_at = heap.shows_at(idx);
+                            let shown_ok = shown_at == Some(key) && self.host.texture_at(key).is_some();
+                            let cov = self.host.is_covered(key);
+                            let ev = self.host.is_evicted(key);
+                            let owner = self.owner_of(key);
+                            let owner = self.sharing_object(owner).unwrap_or(owner);
+                            let tr = self.textures.get(&owner);
+                            let up = tr.map_or(0, |t| t.uploads);
+                            let unl = self.unloaded.contains(&owner);
+                            let gpu_wr = tr.is_some_and(|t| {
+                                t.gpu_written
+                                    || t.info.render_target()
+                                    || t.info.desc().is_some_and(|d| d.format.is_depth())
+                            });
+                            let mem_gpu_wr = placed.is_some_and(|(pa, _)| {
+                                self.at_memory.get(&(pa as usize)).is_some_and(|ks| {
+                                    ks.iter().any(|&ok| {
+                                        ok != owner
+                                            && self.textures.get(&ok).is_some_and(|ot| {
+                                                ot.gpu_written || ot.info.render_target()
+                                            })
+                                    })
+                                })
+                            });
+                            let bad = !shown_ok || mir != "mir=ok" || (up == 0 && !gpu_wr) || mem_gpu_wr;
+                            if log_scan {
+                                frame_counts[0] += 1;
+                                frame_counts[1] += u64::from(bad);
+                                frame_counts[2] += u64::from(!shown_ok && !cov && !ev && mir == "mir=none");
+                                frame_counts[3] += u64::from(
+                                    mir == "mir=rec_stale" || mir == "mir=ver_stale" || mir == "mir=pending",
+                                );
+                                frame_counts[4] += u64::from(cov);
+                                frame_counts[5] += u64::from(ev);
+                                frame_counts[6] += u64::from(up == 0 && !gpu_wr);
+                                frame_counts[7] += u64::from(mem_gpu_wr);
+                                SCAN_TOTAL[0].fetch_add(1, Relaxed);
+                                if bad {
+                                    let b_n = SCAN_TOTAL[1].fetch_add(1, Relaxed);
+                                    if b_n < 96 || b_n.is_power_of_two() {
+                                        tracing::info!(
+                                            frame,
+                                            pipeline = %b.name,
+                                            %src,
+                                            idx,
+                                            key = format!("{key:#x}"),
+                                            placed = placed.is_some(),
+                                            shown = ?shown_at.map(|k| format!("{k:#x}")),
+                                            shown_ok,
+                                            mir,
+                                            cov,
+                                            ev,
+                                            up,
+                                            unl,
+                                            gpu_wr,
+                                            mem_gpu_wr,
+                                            bad_n = b_n + 1,
+                                            "heap draw scan: bad texture entry"
+                                        );
+                                    }
+                                }
+                            }
+                            if log_named {
+                                let desc = tr.map_or_else(
+                                    || "untracked".to_owned(),
+                                    |t| {
+                                        format!(
+                                            "f{} {}x{}m{}",
+                                            t.info.format,
+                                            t.info.width,
+                                            t.info.height,
+                                            t.info.layout.desc.mips
+                                        )
+                                    },
+                                );
+                                tex_items.push(format!(
+                                    "{src}->{idx}(k={key:#x},pl={},sh={shown_ok},{mir},cov={cov},ev={ev},up={up},unl={unl},gw={gpu_wr},mgw={mem_gpu_wr},{desc})",
+                                    placed.is_some()
+                                ));
+                            }
+                        } else if log_named && is_mat {
+                            let (rec, _) = self.host.entry_mirror_status(heap, idx, None);
+                            let kind = if rec == [0; 12] {
+                                "zero"
+                            } else if &rec[..4] == b"vVIE" {
+                                match crate::descriptor::view_record(rec) {
+                                    None => "stale_vvie",
+                                    Some(View::Shader(0, _)) => "null_srv",
+                                    Some(View::Constant(..)) => "cbv",
+                                    Some(_) => "buf_or_uav",
+                                }
+                            } else {
+                                "raw"
+                            };
+                            if kind != "cbv" && kind != "buf_or_uav" && non_tex_mat.len() < 16 {
+                                non_tex_mat.push(format!("{src}->{idx}:{kind}"));
+                            }
+                        }
+                    }
+                    if log_named {
+                        tracing::info!(
+                            frame,
+                            pipeline = %b.name,
+                            vs_heap = b.heap,
+                            ps_unbounded = ?b.ps_heap_access.as_ref().map(|a| a.unbounded),
+                            ps_bounded = ?b.ps_heap_access.as_ref().map(|a| &a.bounded),
+                            tbl_entries = ?b.table_entries,
+                            ps_tbl_entries = ?b.ps.as_ref().map(|p| &p.table_entries),
+                            ?cbvs,
+                            tex_count = tex_items.len(),
+                            ?tex_items,
+                            ?non_tex_mat,
+                            "heap draw trace (#230)"
+                        );
+                    }
+                }
+            }
+        }
+        if frame_counts[0] > 0 {
+            tracing::info!(
+                frame,
+                tex_refs = frame_counts[0],
+                bad = frame_counts[1],
+                unmirrored = frame_counts[2],
+                mir_stale = frame_counts[3],
+                covered = frame_counts[4],
+                evicted = frame_counts[5],
+                not_uploaded = frame_counts[6],
+                mem_gpu_wr = frame_counts[7],
+                "heap draw scan summary (#230)"
+            );
+        }
+    }
+}
+
+static SCAN_TOTAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn tracing_heap_draws() -> bool {
+    heap_draw_trace_spec().is_some()
+}
+
+fn heap_draw_trace_spec() -> Option<&'static (Vec<String>, bool)> {
+    static SPEC: std::sync::OnceLock<Option<(Vec<String>, bool)>> = std::sync::OnceLock::new();
+    SPEC.get_or_init(|| {
+        let raw = std::env::var("BAREMETAL_TRACE_HEAP_DRAWS").ok()?;
+        let mut scan_all = false;
+        let mut hashes = Vec::new();
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if part == "+all" || part == "all" || part == "1" {
+                scan_all = true;
+            } else {
+                hashes.push(part.to_ascii_lowercase());
+            }
+        }
+        (!hashes.is_empty() || scan_all).then_some((hashes, scan_all))
+    })
+    .as_ref()
+}
+
+fn should_log_named_draw(name: &str, frame: u64) -> bool {
+    static STATE: std::sync::Mutex<Option<HashMap<String, (Vec<u64>, u32)>>> =
+        std::sync::Mutex::new(None);
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_default();
+    let entry = map.entry(name.to_owned()).or_insert_with(|| (Vec::new(), 0));
+    if entry.0.last().copied() != Some(frame) {
+        if entry.0.len() < 4 || frame.is_multiple_of(10) {
+            entry.0.push(frame);
+            entry.1 = 1;
+            return true;
+        }
+        return false;
+    }
+    if entry.1 < 24 {
+        entry.1 += 1;
+        return true;
+    }
+    false
 }
