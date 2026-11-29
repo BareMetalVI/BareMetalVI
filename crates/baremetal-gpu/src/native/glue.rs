@@ -2199,20 +2199,13 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
     // past the title's watchdog. Once the frame has spent its budget, a pipeline whose shaders are
     // not translated yet is put off: its work is dropped this time (not cached, so a later draw
     // makes it), and its shaders go to the front of the prewarm pool.
-    let frame = crate::frame::current();
     let left = frame_left();
     // The first lookup already admitted this pipeline's preparation under the frame's budget.
     if !resuming_mesh && left.is_zero()
         && let Some((stages, _)) = crate::pipeline::native_stages(key as This)
         && stages.iter().any(|(_, s)| !s.native_ready())
     {
-        for (_, s) in stages.iter().filter(|(_, s)| !s.native_ready()) {
-            crate::pipeline::prewarm_next(s);
-        }
-        let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_power_of_two() {
-            tracing::info!(frame, put_off = n, "pipelines put off for their translations so far");
-        }
+        defer_translations(stages.iter().map(|(_, shader)| shader));
         return Pipe::Refused(why::PUT_OFF_TRANSLATION);
     }
     // A pipeline Metal is still compiling when the budget ends is put off the same way.
@@ -2233,6 +2226,16 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
         t.pipelines.insert(key, made.clone());
     }
     made
+}
+
+fn defer_translations<'a>(shaders: impl IntoIterator<Item = &'a Arc<crate::pipeline::Shader>>) {
+    for shader in shaders.into_iter().filter(|shader| !shader.native_ready()) {
+        crate::pipeline::prewarm_next(shader);
+    }
+    let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(frame = crate::frame::current(), put_off = n, "pipelines put off for their translations so far");
+    }
 }
 
 /// What the current frame has left of its budget for new pipelines (zero: spent).
@@ -2618,17 +2621,13 @@ fn pass_present(resource: This) {
             match info.format {
                 2 | 10 | 24 | 26 => {
                     let rgb: Vec<[f32; 3]> = raw.chunks_exact(bpp).map(|p| decode_hdr(info.format, p)).collect();
-                    let (mut max, mut min, mut sum, mut bad, mut neg) = (f32::MIN, f32::MAX, 0f64, 0usize, 0usize);
-                    for v in rgb.iter().flatten() {
-                        if !v.is_finite() { bad += 1; continue; }
-                        max = max.max(*v); min = min.min(*v); sum += f64::from(*v); neg += usize::from(*v < 0.0);
-                    }
-                    // format 10: count infinities and NaNs by their bits (decode_hdr folds inf).
-                    let mut nan16 = 0usize;
-                    if info.format == 10 {
-                        nan16 = raw.chunks_exact(2).filter(|p| u16::from_le_bytes([p[0], p[1]]) & 0x7c00 == 0x7c00).count();
-                    }
-                    extra = format!(" max={max} min={min} mean={} notfinite={bad} infnan16={nan16} negative={neg}", sum / (rgb.len() * 3).max(1) as f64);
+                    // Keep the existing raw half-component count, including alpha.
+                    let infnan16 = if info.format == 10 {
+                        raw.chunks_exact(2).filter(|p| u16::from_le_bytes([p[0], p[1]]) & 0x7c00 == 0x7c00).count()
+                    } else {
+                        0
+                    };
+                    extra = pass_hdr_stats(&rgb, infnan16);
                     // A few texels of 32-bit floats (exposure and histogram results): every channel, alpha too.
                     if info.format == 2 && w * h <= 16 {
                         let v: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
@@ -2649,6 +2648,52 @@ fn pass_present(resource: This) {
             eprintln!("PASSTEX present={num} key={key:#x} fmt={} {w}x{h} at={:#x} nonzero={nonzero:.4}{slices}{extra} file={name}", info.format, info.memory as usize);
         }
     });
+}
+
+/// Report finite RGB coverage independently of the legacy raw-byte and channel counts.
+fn pass_hdr_stats(rgb: &[[f32; 3]], infnan16: usize) -> String {
+    let (mut max, mut min, mut sum) = (f32::MIN, f32::MAX, 0f64);
+    let (mut bad, mut negative) = (0, 0);
+    let (mut finite_nonzero_texels, mut nonfinite_texels) = (0, 0);
+    for texel in rgb {
+        let mut nonzero = false;
+        let mut finite = true;
+        for &channel in texel {
+            if !channel.is_finite() {
+                bad += 1;
+                finite = false;
+                continue;
+            }
+            max = max.max(channel);
+            min = min.min(channel);
+            sum += f64::from(channel);
+            negative += usize::from(channel < 0.0);
+            nonzero |= channel != 0.0;
+        }
+        finite_nonzero_texels += usize::from(finite && nonzero);
+        nonfinite_texels += usize::from(!finite);
+    }
+    let mean = sum / (rgb.len() * 3).max(1) as f64;
+    format!(
+        " max={max} min={min} mean={mean} notfinite={bad} infnan16={infnan16} negative={negative} finite_nonzero_texels={finite_nonzero_texels} nonfinite_texels={nonfinite_texels}"
+    )
+}
+
+#[test]
+fn pass_hdr_coverage_excludes_nonfinite_texels_and_ignores_alpha() {
+    // R11G11B10: all zero, finite red, invalid red and green, and finite red with invalid blue.
+    let packed = [0u32, 0x3c0, 0x7c1 | (0x7c0 << 11), 0x3c0 | (0x3e0 << 22)];
+    let rgb = packed.map(|bits| decode_hdr(26, &bits.to_le_bytes()));
+    let stats = pass_hdr_stats(&rgb, 0);
+    assert!(stats.contains(" notfinite=3 "));
+    assert!(stats.ends_with(" finite_nonzero_texels=1 nonfinite_texels=2"));
+
+    // RGBA16F: alpha alone (even infinity) and signed zero do not contribute to RGB coverage.
+    let halves = [0u64, 0x7c00_0000_0000_8000, 0x0000_0000_0000_b800];
+    let rgb = halves.map(|bits| decode_hdr(10, &bits.to_le_bytes()));
+    let stats = pass_hdr_stats(&rgb, 1);
+    assert!(stats.contains(" notfinite=0 infnan16=1 negative=1 "));
+    assert!(stats.ends_with(" finite_nonzero_texels=1 nonfinite_texels=0"));
 }
 
 /// For a single 2D texture `PASSTEX` decodes no image of (block-compressed ones): the share of
@@ -3193,19 +3238,137 @@ pub(crate) fn install_test_render_pipeline(
     });
 }
 
+#[derive(Clone, Copy)]
+enum ComputeDispatch {
+    Groups,
+    Threads,
+}
+
+impl ComputeDispatch {
+    fn shader_ready(self, shader: &crate::pipeline::Shader) -> bool {
+        match self {
+            Self::Groups => shader.native_ready(),
+            Self::Threads => shader.threads_ready(),
+        }
+    }
+
+    fn translate(self, shader: &crate::pipeline::Shader) {
+        let start = std::time::Instant::now();
+        match self {
+            Self::Groups => { let _ = shader.native(); }
+            Self::Threads => { let _ = shader.native_threads_shader(); }
+        }
+        let ms = start.elapsed().as_millis();
+        if ms >= 1000 {
+            tracing::info!(shader = %shader.hash, ms, "compute shader prepared outside the title lock");
+        }
+    }
+}
+
+/// Prepares a cold compute shader with neither lock held, then checks the list again before
+/// recording. Both ordinary and indirect dispatches use this path so neither can wait on the
+/// other's in-flight translation under TITLE. Pipeline creation and recording still hold TITLE.
+fn with_compute_dispatch(
+    this: This,
+    count: u32,
+    how: &str,
+    kind: ComputeDispatch,
+    translate: impl Fn(ComputeDispatch, &crate::pipeline::Shader),
+    record: impl FnOnce(&mut MetalTitle, &mut MetalList, Pipe<Metal>, Option<std::time::Instant>),
+) {
+    let mut record = Some(record);
+    while let Some(Some(shader)) = with_list(this, |t, l| {
+        if skip_builder_dispatches(l.pipeline, count) {
+            if count != 0 {
+                flow_snap_compute_missed(l, "dropped (builder policy)");
+            }
+            return None;
+        }
+        if has_skipped_pipelines() && skipped_dispatch(t, l, how) {
+            return None;
+        }
+        let lookup_started = (how == "indirect" && lock_traced()).then(std::time::Instant::now);
+        let cached = match kind {
+            ComputeDispatch::Groups => t.pipelines.get(&l.pipeline),
+            ComputeDispatch::Threads => t.thread_pipes.get(&l.pipeline),
+        };
+        let pso = if let Some(pso) = cached {
+            pso.clone()
+        } else if let Some(shader) = crate::pipeline::compute_shader(l.pipeline as This)
+            .filter(|shader| shader.stage == "compute" && !kind.shader_ready(shader))
+        {
+            // The BVH builder must run each stage, including when the frame is out of budget.
+            if crate::pipeline::is_builder(l.pipeline as This) || !frame_left().is_zero() {
+                return Some(shader);
+            }
+            match kind {
+                ComputeDispatch::Groups => defer_translations([&shader]),
+                ComputeDispatch::Threads => {
+                    put_off(format!("{} threads", shader.hash), move || {
+                        let _ = shader.native_threads_shader();
+                    });
+                }
+            }
+            Pipe::Refused(why::PUT_OFF_TRANSLATION)
+        } else {
+            match kind {
+                ComputeDispatch::Groups => pipe(t, l.pipeline, &TargetFormats::default(), false, false),
+                ComputeDispatch::Threads => thread_pipe(t, l.pipeline),
+            }
+        };
+        record.take().unwrap()(t, l, pso, lookup_started);
+        None
+    }) {
+        translate(kind, &shader);
+    }
+}
+
+#[test]
+fn indirect_compute_translation_releases_title_and_list_locks() {
+    use std::cell::Cell;
+
+    let pipeline = crate::pipeline::test_compute(b"off-lock indirect test: refused synthetic shader");
+    let list = crate::list::test_list(false, pipeline);
+    let shader = crate::pipeline::compute_shader(pipeline).unwrap();
+    assert!(!shader.native_ready());
+
+    {
+        let _title = lock();
+        *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
+    }
+    let translated = Cell::new(0);
+    let recorded = Cell::new(0);
+    with_compute_dispatch(list, 1, "indirect", ComputeDispatch::Groups, |kind, shader| {
+        assert!(TITLE.try_lock().is_ok(), "translation must release TITLE");
+        assert!(crate::list::native(list).try_lock().is_ok(), "translation must release the list");
+        translated.set(translated.get() + 1);
+        kind.translate(shader);
+    }, |_, l, pso, _| {
+        assert_eq!(l.pipeline, pipeline as usize);
+        assert!(matches!(pso, Pipe::Refused(why::TRANSLATION)));
+        recorded.set(recorded.get() + 1);
+    });
+    assert_eq!(translated.get(), 1);
+    assert_eq!(recorded.get(), 1);
+    assert!(shader.native_ready());
+
+    with_compute_dispatch(list, 1, "indirect", ComputeDispatch::Groups, |_, _| {
+        panic!("a refused shader must not be translated again");
+    }, |_, _, pso, _| assert!(matches!(pso, Pipe::Refused(why::TRANSLATION))));
+
+    for object in [list, pipeline] {
+        let release: extern "system" fn(This) -> u32 = crate::object::slot(object, 0x10);
+        release(object);
+    }
+}
+
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
     if super::list_local::try_dispatch(this, x, y, z) {
         return;
     }
-    with_list(this, |t, l| {
-        if skip_builder_dispatches(l.pipeline, 1) {
-            flow_snap_compute_missed(l, "dropped (builder policy)");
-            return;
-        }
-        if has_skipped_pipelines() && skipped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]")) {
-            return;
-        }
-        match pipe(t, l.pipeline, &TargetFormats::default(), false, false) {
+    let how = format!("groups [{x}, {y}, {z}]");
+    with_compute_dispatch(this, 1, &how, ComputeDispatch::Groups, ComputeDispatch::translate, |t, l, pso, _| {
+        match pso {
             Pipe::Compute(pso) => {
                 trace_record_dispatch(t, l, "ran");
                 trace_compute_root(t, l, [x, y, z]);
@@ -3213,7 +3376,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                     pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1);
                 }
                 if flow_capturing() {
-                    trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &format!("groups [{x}, {y}, {z}]"), None);
+                    trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &how, None);
                 }
                 debug_fill_input(t, l);
                 l.list.set_compute_pipeline(&pso);
@@ -3224,7 +3387,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
             }
             p => {
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
-                dropped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]"), None, &p);
+                dropped_dispatch(t, l, &how, None, &p);
             }
         }
     });
@@ -4395,21 +4558,15 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
     if super::list_local::try_dispatch_threads(this, threads) {
         return;
     }
-    with_list(this, |t, l| {
-        if skip_builder_dispatches(l.pipeline, 1) {
-            flow_snap_compute_missed(l, "dropped (builder policy)");
-            return;
-        }
-        if has_skipped_pipelines() && skipped_dispatch(t, l, &format!("threads {threads:?}")) {
-            return;
-        }
-        match thread_pipe(t, l.pipeline) {
+    let how = format!("threads {threads:?}");
+    with_compute_dispatch(this, 1, &how, ComputeDispatch::Threads, ComputeDispatch::translate, |t, l, pso, _| {
+        match pso {
             Pipe::Compute(pso) => {
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", true, 1);
                 }
                 if flow_capturing() {
-                    trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &format!("threads {threads:?}"), None);
+                    trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &how, None);
                 }
                 l.list.set_compute_pipeline(&pso);
                 if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), !threads.contains(&0), |l| l.list.dispatch_threads(threads)) {
@@ -4979,21 +5136,15 @@ pub(crate) fn execute_indirect(
             if super::list_local::try_indirect_dispatch(this, stride, max, records, count) {
                 return true;
             }
-            with_list(this, |t, l| {
-                let start = std::time::Instant::now();
-                if skip_builder_dispatches(l.pipeline, max) {
-                    if max > 0 {
-                        flow_snap_compute_missed(l, "dropped (builder policy)");
-                    }
-                    return;
-                }
-                if skipped_dispatch(t, l, "indirect") {
-                    return;
-                }
-                match pipe(t, l.pipeline, &TargetFormats::default(), false, false) {
+            with_compute_dispatch(this, max, "indirect", ComputeDispatch::Groups, ComputeDispatch::translate, |t, l, pso, lookup_started| {
+                match pso {
                     Pipe::Compute(pso) => {
-                        let found = std::time::Instant::now();
-                        let _timed = Defer(|| note_indirect(max, start, found));
+                        let timing = lookup_started.map(|start| (start, std::time::Instant::now()));
+                        let _timed = Defer(|| {
+                            if let Some((start, found)) = timing {
+                                note_indirect(max, start, found);
+                            }
+                        });
                         trace_record_dispatch(t, l, "ran");
                         if pass_on() {
                             pass_note(t, l, "indirect dispatch", "ran", true, max);

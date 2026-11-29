@@ -20,17 +20,85 @@ use std::time::{Duration, Instant, SystemTime};
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 
-/// Most archive files [`Archive::open_in`] loads, newest first; the rest are deleted. Each run with
-/// a miss writes a file, so many short runs left many small files, and every lookup searches all of
-/// them.
+/// Most small archive files (under [`BIG_ARCHIVE_BYTES`]) [`Archive::open_in`] loads, newest
+/// written first; the rest are deleted. Each run with a miss writes a file, so many short runs left
+/// many small files, and every lookup searches all of them. Big files don't count (#207).
 const MAX_ARCHIVE_FILES: usize = 64;
 
-/// Most bytes of pipeline archives [`Archive::open_in`] loads, the files used most recently first;
-/// the rest are deleted. Because `metal/` outlives translator builds (#19), every translator change
-/// whose DXIL differs adds pipelines while `MTLBinaryArchive` has no entry eviction. A world run
-/// adds ~30-80 MiB and a full offline warm about 800 MiB, so 2 GiB keeps a warm and many runs
-/// beside it (converted Metal libraries in `metal/` stay warm past it).
+/// Most bytes of pipeline archives [`Archive::open_in`] loads; the rest are deleted. Because
+/// `metal/` outlives translator builds (#19), every translator change whose DXIL differs adds
+/// pipelines while `MTLBinaryArchive` has no entry eviction. A world run adds ~30-80 MiB and a full
+/// offline warm about 800 MiB. Big files take the budget first (newest written first), then small
+/// files fill what is left, so newer run files never push out a warm that fits (#207).
 const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// An archive file at least this big is a warm (an offline `translate --cache`, about 800 MiB),
+/// kept ahead of run files by both caps. Files are never stamped on load (#193), so write age is
+/// all the caps can see: without this, a warm every run hits was the oldest file and went first
+/// (#207). Guess: 256 MiB, well above a world run's own file (~30-80 MiB), so run files always
+/// compete as small ones. At 64 MiB, 16 newer world-run files of ~78 MiB counted as big, took the
+/// budget newest first and pushed the warm out (review of #237).
+const BIG_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Why [`keep_archives`] drops a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dropped {
+    Bytes,
+    Count,
+}
+
+/// Which of `files` (newest written first, with their lengths) the caps keep: big files
+/// ([`BIG_ARCHIVE_BYTES`]) take the byte budget first, newest first; then small files, newest
+/// first, while bytes are left and fewer than `max_files` small ones are kept. Returns, in the
+/// input order, `None` for a file kept or why it is dropped. shortcut: the plan comes before
+/// loading, so a file Metal then refuses (another GPU or OS) still took its share of the bytes
+/// and may have pushed out one that would have fitted; it is deleted, so the next run plans
+/// without it.
+fn keep_archives(files: &[u64], max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
+    let mut out = vec![None; files.len()];
+    let mut total = 0u64;
+    for (i, &len) in files.iter().enumerate().filter(|&(_, &l)| l >= BIG_ARCHIVE_BYTES) {
+        match total.checked_add(len).filter(|&t| t <= max_bytes) {
+            Some(t) => total = t,
+            None => out[i] = Some(Dropped::Bytes),
+        }
+    }
+    let mut small = 0usize;
+    for (i, &len) in files.iter().enumerate().filter(|&(_, &l)| l < BIG_ARCHIVE_BYTES) {
+        if small >= max_files {
+            out[i] = Some(Dropped::Count);
+        } else if let Some(t) = total.checked_add(len).filter(|&t| t <= max_bytes) {
+            total = t;
+            small += 1;
+        } else {
+            out[i] = Some(Dropped::Bytes);
+        }
+    }
+    out
+}
+
+/// The writer's pause after a round that left pipelines queued, instead of [`SAVE_EVERY`]: a cold
+/// run queues pipelines faster than one round a [`SAVE_EVERY`] adds them, and the queue grew
+/// (#217). Long enough for lookups to take the archive between rounds.
+const BACKLOG_PAUSE: Duration = Duration::from_millis(50);
+
+/// Every archive this process opened, for [`save_pipeline_archives`] at exit.
+static OPEN: Mutex<Vec<std::sync::Weak<Archive>>> = Mutex::new(Vec::new());
+
+/// Adds what every open archive still has queued, for at most about `budget` each, and writes
+/// them: for the exit paths, since the title's archive is in a static that is never dropped, so
+/// [`Drop`] never saves it (#217). `apps/baremetal` calls it from an `atexit` hook and, because a
+/// fatal fault ends in `abort()`, from its fault and signal stops too.
+pub fn save_pipeline_archives(budget: Duration) -> usize {
+    let open: Vec<_> = OPEN.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect();
+    open.iter().map(|a| a.save_within(budget)).sum()
+}
+
+/// `BAREMETAL_TRACE_ARCHIVE=1`: one line per writer round, with what was added and what is left.
+fn trace_archive() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_ARCHIVE").is_some_and(|v| v == "1"))
+}
 
 /// A pipeline queued for the archive: adds it, saying whether Metal took it.
 type Add = Box<dyn FnOnce(&ProtocolObject<dyn MTLBinaryArchive>) -> bool + Send>;
@@ -85,32 +153,29 @@ impl Archive {
         let prefix = format!("pipelines-{}", &gpu[..8]);
         let now = SystemTime::now();
         let mut loaded = Vec::new();
-        let mut total = 0u64;
-        for (file, len) in archive_files(dir, &prefix, now) {
-            let fits_bytes = total.saturating_add(len) <= max_bytes;
-            let fits_count = loaded.len() < max_files;
-            let fits = fits_bytes && fits_count;
-            let archive = fits.then(|| {
+        let files = archive_files(dir, &prefix, now);
+        let lens: Vec<u64> = files.iter().map(|&(_, len)| len).collect();
+        for ((file, len), dropped) in files.into_iter().zip(keep_archives(&lens, max_bytes, max_files)) {
+            let archive = dropped.is_none().then(|| {
                 let d = MTLBinaryArchiveDescriptor::new();
                 d.setUrl(Some(&url(&file)));
                 dev.newBinaryArchiveWithDescriptor_error(&d).ok()
             });
             if let Some(Some(a)) = archive {
-                total += len;
                 // Not touched: every file that fits is loaded each run, so a stamp would tie them
                 // all and the cap would then keep an arbitrary set rather than the newest.
                 loaded.push(a);
             } else {
-                if !fits_bytes {
+                if dropped == Some(Dropped::Bytes) {
                     eprintln!(
                         "metal: deleting pipeline archive {} ({} MiB): newer archives pass {} MiB",
                         file.display(),
                         len >> 20,
                         max_bytes >> 20,
                     );
-                } else if !fits_count {
+                } else if dropped == Some(Dropped::Count) {
                     eprintln!(
-                        "metal: deleting pipeline archive {} ({} MiB): keeping the {} newest archives",
+                        "metal: deleting pipeline archive {} ({} MiB): keeping the {} newest small archives",
                         file.display(),
                         len >> 20,
                         max_files,
@@ -130,11 +195,19 @@ impl Archive {
         let loaded = NSArray::from_retained_slice(&loaded);
         let archive = Arc::new(Archive { archive, list, loaded, path, pending: Mutex::default(), changing: RwLock::new(()) });
         let weak = Arc::downgrade(&archive);
+        {
+            // Archives dropped since (tests open many) leave dead entries: drop them here.
+            let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+            open.retain(|w| w.strong_count() > 0);
+            open.push(weak.clone());
+        }
         let _ = std::thread::Builder::new().name("pipeline-archive".into()).spawn(move || {
+            let mut left = 0;
             loop {
-                std::thread::sleep(SAVE_EVERY);
+                // A round that left pipelines queued goes again at once, nearly (#217).
+                std::thread::sleep(if left > 0 { BACKLOG_PAUSE } else { SAVE_EVERY });
                 let Some(a) = weak.upgrade() else { return };
-                a.save_within(SAVE_EVERY);
+                left = a.save_within(SAVE_EVERY);
             }
         });
         Some(archive)
@@ -148,6 +221,12 @@ impl Archive {
             Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => None,
         };
+        // No files loaded and the run's own archive being added to: nothing to search, so the miss
+        // is known. Apple doesn't say what `FailOnBinaryArchiveMiss` does with an empty list; if
+        // it compiled, the caller would take the result for a hit and never queue it (#217).
+        if reading.is_none() && self.loaded.count() == 0 {
+            return None;
+        }
         archives(if reading.is_some() { &self.list } else { &self.loaded });
         make()
     }
@@ -261,21 +340,23 @@ impl Archive {
 
     /// Adds the queued pipelines for at most about `budget` (the rest stay queued, so a burst of
     /// new pipelines does not put the write off without bound), then writes the archive back (to a
-    /// temporary name, then renamed) if Metal took any.
-    fn save_within(&self, budget: Duration) {
+    /// temporary name, then renamed) if Metal took any. Returns how many are still queued.
+    fn save_within(&self, budget: Duration) -> usize {
         // One writer at a time: the temporary name is the process's, and only the writer adds.
         static WRITING: Mutex<()> = Mutex::new(());
         let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         let mut queued = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner())).into_iter();
         if queued.len() == 0 {
-            return;
+            return 0;
         }
         let adding = Instant::now();
         let mut added = false;
+        let mut took = 0usize;
         let changing = self.changing.write().unwrap_or_else(|e| e.into_inner());
         for (what, add) in queued.by_ref() {
             let started = Instant::now();
             added |= add(&self.archive);
+            took += 1;
             note(started, what);
             if adding.elapsed() >= budget {
                 break;
@@ -286,9 +367,13 @@ impl Archive {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let later = std::mem::take(&mut *pending);
         pending.extend(queued.chain(later));
+        let left = pending.len();
         drop(pending);
+        if trace_archive() {
+            eprintln!("metal: pipeline archive round: added {took} in {} ms, {left} still queued", adding.elapsed().as_millis());
+        }
         if !added {
-            return;
+            return left;
         }
         let started = Instant::now();
         let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
@@ -298,6 +383,7 @@ impl Archive {
         }
         drop(scratch);
         note(started, "pipeline archive written");
+        left
     }
 
 }
@@ -684,6 +770,49 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    /// A big warm written first, then 64 small run files after it: the warm stays while the total
+    /// is under the byte cap; the count cap drops only small files, and the byte cap drops small
+    /// files (oldest first) before a big one (#207). On dev before the fix the warm was the oldest
+    /// file and went first under both caps.
+    #[test]
+    fn a_warm_archive_outlives_newer_small_run_files() {
+        const MIB: u64 = 1 << 20;
+        // Newest written first: 64 small run files, then the warm (oldest).
+        let mut files = vec![2 * MIB; 64];
+        files.push(800 * MIB);
+        let kept = keep_archives(&files, 2048 * MIB, 64);
+        assert_eq!(kept[64], None, "the warm stays under the count cap");
+        assert!(kept[..64].iter().all(Option::is_none));
+        // One more small file: the count cap drops the oldest small one, not the warm.
+        files.insert(0, 2 * MIB);
+        let kept = keep_archives(&files, 2048 * MIB, 64);
+        assert_eq!(kept[65], None, "the warm stays");
+        assert_eq!(kept[64], Some(Dropped::Count), "the oldest small file goes");
+        assert_eq!(kept.iter().filter(|k| k.is_some()).count(), 1);
+        // Bytes: 1.2 GiB of newer small files on top of the 800 MiB warm, under a 1.5 GiB cap. The
+        // small ones that don't fit go (oldest first) and the warm stays.
+        let mut files = vec![40 * MIB; 30];
+        files.push(800 * MIB);
+        let kept = keep_archives(&files, 1536 * MIB, 64);
+        assert_eq!(kept[30], None, "the warm stays under the byte cap");
+        let small_kept = kept[..30].iter().filter(|k| k.is_none()).count();
+        assert_eq!(small_kept, 18, "18 x 40 MiB fit beside the warm in 1.5 GiB");
+        assert!(kept[..18].iter().all(Option::is_none), "the newest small files are the ones kept");
+        assert!(kept[18..30].iter().all(|k| *k == Some(Dropped::Bytes)));
+        // World runs write ~30-80 MiB: 17 newer files of 78 MiB (1.29 GiB) beside an 800 MiB warm
+        // under 2 GiB. They are small files, so the byte cap drops them (oldest first) before the
+        // warm. With a 64 MiB threshold they counted as big and the warm went (review of #237).
+        let mut files = vec![78 * MIB; 17];
+        files.push(800 * MIB);
+        let kept = keep_archives(&files, 2048 * MIB, 64);
+        assert_eq!(kept[17], None, "the warm stays beside 17 world-run files");
+        assert!(kept[..16].iter().all(Option::is_none), "16 x 78 MiB (1,248 MiB) fit beside it");
+        assert_eq!(kept[16], Some(Dropped::Bytes), "the oldest world-run file goes");
+        // Two warms over the cap: the older warm goes.
+        let kept = keep_archives(&[900 * MIB, 900 * MIB, MIB], 1024 * MIB, 64);
+        assert_eq!(kept, vec![None, Some(Dropped::Bytes), None]);
+    }
+
     #[test]
     fn a_result_past_its_deadline_goes_to_the_late_handler() {
         let (tx, rx) = mpsc::channel();
@@ -1062,13 +1191,38 @@ mod tests {
             )
         };
         a.pending.lock().unwrap().extend([slow(1), slow(2), slow(3)]);
-        a.save_within(Duration::from_millis(50));
+        assert_eq!(a.save_within(Duration::from_millis(50)), 1, "one left: the writer goes again at once (#217)");
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 2]);
         a.pending.lock().unwrap().push(slow(4));
-        a.save();
+        assert_eq!(a.save_within(Duration::MAX), 0);
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [3, 4]);
         // Nothing Metal took, nothing written.
         assert!(!a.path.exists());
+        // At exit, what an open archive still has queued is added (#217).
+        a.pending.lock().unwrap().push(slow(5));
+        assert_eq!(save_pipeline_archives(Duration::MAX), 0);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [5]);
+    }
+
+    /// With no files loaded (a first run, a wiped cache) and the writer adding to the run's own
+    /// archive, a lookup has nothing to search: it is a miss without asking Metal, which Apple
+    /// doesn't say how it treats an empty list under `FailOnBinaryArchiveMiss` (#217).
+    #[test]
+    fn a_lookup_with_nothing_to_search_is_a_miss_without_metal() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        assert_eq!(a.loaded.count(), 0);
+        let asked = std::cell::Cell::new(false);
+        // Held on this thread while `lookup` runs on it too: that works only because `lookup`
+        // takes `changing` with `try_read`; with `read` this test would deadlock.
+        let adding = a.changing.write().unwrap();
+        let got = a.lookup(|_| asked.set(true), || Some(()));
+        drop(adding);
+        assert!(got.is_none() && !asked.get(), "a miss, and Metal not asked");
+        // Not being added to: the run's own archive is searched as before.
+        assert_eq!(a.lookup(|l| asked.set(l.count() == 1), || Some(())), Some(()));
+        assert!(asked.get());
     }
 
     #[test]
