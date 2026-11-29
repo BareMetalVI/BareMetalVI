@@ -1629,6 +1629,12 @@ impl<B: GraphicsBackend> NativeList<B> {
         &self.state.compute_root
     }
 
+    /// The bound compute pipeline's shader binding (for traces).
+    #[cfg(target_os = "macos")]
+    pub(super) fn compute_binding(&self) -> Option<&Binding> {
+        self.state.compute.as_ref().and_then(|p| p.binding.as_ref())
+    }
+
     /// Replacing scalar root state is local to this list, except when it would drop a table's
     /// shared Rc. Inspecting the discriminant does not touch that Rc's reference count.
     #[cfg(target_os = "macos")]
