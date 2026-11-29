@@ -112,6 +112,56 @@ fn a_buffer_descriptors_record_count_and_type_word_read_as_numbers_translate() {
     assert!(shader.view_addresses, "they are read from the host's view addresses");
 }
 
+/// A typed buffer's record count (dword 2 read as a number) on the native Metal host comes from
+/// the view addresses: the host view's size counts the elements a typed view at an unaligned
+/// offset skips (#203; on Metal, `heap_tests::formatted_buffer_stores_and_loads_through_
+/// structured_and_typed_uavs`). Nothing else binds the table for it: a raw buffer's size is
+/// already right, and a typed load whose size is never read keeps its code. The view is the
+/// second half of an eight-dword load and the results go to LDS, so no buffer descriptor's
+/// dword 0 (which a buffer instruction's own read takes from the table) binds it instead.
+#[test]
+fn a_typed_buffers_record_count_on_the_metal_host_comes_from_the_view_addresses() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let program = |load: u32, size: bool| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0202,
+            0xFA00_0010, // s_load_dwordx8 s[8:15], s[4:5], 0x10 (the view: s[12:15], record 1)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            load,
+            0x8003_0100, // ... v1, v0, s[12:15], 0 idxen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+        ];
+        if size {
+            code.extend([
+                0x7E04_020E, // v_mov_b32 v2, s14 (record count)
+                0xD834_0004,
+                0x0000_0200, // ds_write_b32 v0, v2 offset:4
+            ]);
+        }
+        code.push(0xBF81_0000); // s_endpgm
+        let table = [fspx_resource(3, 3, 8, 0, 4, 0)];
+        // Five user SGPRs, one LDS block.
+        let rsrc2 = 5 << 1 | 1 << 15;
+        crate::dxbc::build(&[(FourCC::ACCC, &fspx(&bytes_of(&code), rsrc2, [1, 1, 1], true, &table))])
+    };
+    const FORMAT_X: u32 = 0xE000_2000; // buffer_load_format_x
+    const DWORD: u32 = 0xE030_2000; // buffer_load_dword
+    let tables = |load, size, options| {
+        translate_with(&program(load, size), options)
+            .unwrap_or_else(|e| panic!("{load:#x} {size}: {e}"))
+            .view_addresses
+    };
+    let metal = Options { wave32_host: true, zero_copy_memory: true, ..Options::default() };
+    assert!(tables(FORMAT_X, true, metal), "a typed view's size, on the Metal host");
+    assert!(!tables(FORMAT_X, true, Options::default()), "D3D12: the host view's size");
+    assert!(!tables(FORMAT_X, false, metal), "a typed load alone");
+    assert!(!tables(DWORD, true, metal), "a raw view's size");
+}
+
 #[test]
 fn guessed_pixel_computed_buffer_loads_use_title_memory() {
     let mut meta = [0u8; 0x30];

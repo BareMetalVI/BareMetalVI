@@ -823,6 +823,15 @@ a cold cache.
 * **Heap comparison samplers, LOD clamps and `D3D12_SAMPLER_DESC`.** `SamplerDesc` and `dynamic_sampler_descriptor` carry `compare` (`MTLSamplerDescriptor` defaults to `Never`), `lod_min`, `lod_max` (clamping `lod_max = lod_min` when `mip == 0`), and `Address::MirrorOnce` (`MirrorClampToEdge`), and `descriptors::decode` decodes 13-dword `View::Sampler` (`sampler::d3d12_fields`) alongside 27-word `View::ConsoleSampler`.
 * **Checked on the GPU and in game (28 November, M5 Pro 48 GB, #16).** `native::tests::cube_tests` runs end-to-end GFX10 -> MSC -> Metal shaders sampling all six faces of a `TextureCube` with a `D3D12_SAMPLER_DESC`, sampling a mip-1 `Texture3D` view and a mip-1 `Texture1D` view, and evaluating `image_sample_c_lz` shadow comparisons with both `ConsoleSampler` and `D3D12_SAMPLER_DESC`. `gfx::heap_usage_tests::texture_views_reinterpret_cube_and_array_dimensions_and_refuse_invalid_shapes` and `descriptor::tests::image_words_encode_uav_mip_slice_from_word_two` cover view validation and UAV mip words. In game (Series S, headless), a 70 s world-entry run (`BAREMETAL_CONSOLE_PIPELINES=0`, 1,434 frames, 1,865 first binds) had 0 refused shaders and 0 GPU errors, and fresh-profile runs (`BAREMETAL_DATA_DIR`) on both `BAREMETAL_CONSOLE_PIPELINES=1` and `BAREMETAL_CONSOLE_PIPELINES=0` draw the full Brightness calibration box and publisher logo (`vertex f272259e344bd8d9` / `pixel 87141c47c3443436`) with bit-for-bit identical 1920x1080 targets covering all four quadrants and both diagonal triangles.
 
+## GPU tests run one at a time (#20)
+
+With libtest's default thread count (one per core), `cargo test -p baremetal-gpu` on a 16 GB M1 Pro hung the GPU within about a second: the kernel log showed the test binary at "a high water mark of 80 gpu command queues" after 0.5 s, WindowServer then blocked in the GPU driver for 120 s, and the kernel panicked. Run one test per process, serially, the whole crate passed (659 tests on 28 November) with the GPU healthy, so the hang needs tests in parallel.
+
+- `.cargo/config.toml` sets `RUST_TEST_THREADS=1` as a default (`force = false`): a plain `cargo test` runs each test binary's tests one after another. `RUST_TEST_THREADS` in the environment, or `-- --test-threads=N`, still overrides it. CI runs `tools/macos/verify.sh full` on the self-hosted Mac (#165), so it gets the same default: `suite-shader` (`baremetal-shader` and `baremetal-hle`) is serial too, since `baremetal-hle`'s tests have segfaulted in parallel (#148). For other non-GPU crates on a Mac a higher count is fine; for `baremetal-gpu` and `baremetal-metal`, keep 1.
+- `baremetal_metal::metal::queues_made()` counts the command queues the process made (`create_queue` and the texture read-back's one-off queue). From 64 on, each power of two logs a warning `Metal command queues made in this process`: a game run makes a handful, so the warning means something is making queues per call or tests run in parallel. Test: `metal::tests::command_queues_are_counted`.
+
+Not done: sharing one device and queue across the GPU tests (the other option #20 names). Serial runs already pass, and many tests make their own `Metal` (`Metal::new()` in about ten places), so it would be a larger change for no current failure.
+
 **A cube's descriptor read as data (29 November).** A program that loads a cube's image
 descriptor and reads dwords of it as numbers (the size fields, before it samples the cube) was
 refused as "an image dimension (cube or MSAA)": `Lower::descriptor_data` rebuilt those dwords only
@@ -1691,6 +1700,31 @@ Direct draws and dispatches have the same caps, applied when they are recorded: 
 
 Type 105 is the console's `DISPATCH_L2` (the GDK reference also names it `DISPATCH_SINGLE`; #40, this was a guess until checked there). Its record is `DISPATCH`'s three group counts, and its argument description carries one more word, the dispatch flags (`D3D12XBOX_DISPATCH_FLAGS`, as `DispatchX` takes). The title passes 0; its stride, 12, fits the record. With the flag `USE_THREAD_DIMENSIONS` (0x20) the counts would be threads: the host does not decode such a signature (`signature::command`), so its executions are dropped and logged once per signature ("indirect execution dropped") instead of run as up to 64 times as many lanes. The other flags (wave32, cache and ordering hints) leave the record as it is.
 
+## Opening the pass trace on a key, and whether a table entry's mirror is current
+
+`BAREMETAL_TRACE_PASSES_KEY=1` (with `BAREMETAL_TRACE_PASSES=<dir>,<skip>,<presents>`, off unless set)
+opens the pass trace's window when F9 is pressed in the game window, instead of after `<skip>`
+world presents: the next present starts a window of `<presents>` presents (`PASSWINDOW start
+present=<n> t=<s> key`), and each press while no window is open starts another (a held key's repeats do not). F9 then does
+not reach the title. It is for frames a script cannot reach: a person plays to the moment (an
+on-screen prompt, say) and presses F9. Keep `<presents>` small (3): the window's last present
+dumps every texture its work named, the interface layer and the textures the interface draws
+read included. Test: `glue::a_key_opens_a_pass_window_only_when_none_is_open`.
+
+Each table entry the trace lists that is a view (shader-resource, unordered or placed) now ends
+in `:mir=none` when the host has never mirrored that entry and `:mir=stale` when it mirrored a
+different record from the one title memory holds now, and in nothing when the records agree. Only
+the 12-byte record is compared: a mirror the host also renews when the view's pool memory moves
+(its stamp, `mirror_current`) is not checked for that, so no note means the record matches, not
+that the mirror is current in every respect. The
+GPU reads the host's mirror, and the title copies descriptor records with plain stores that no
+call reports, so a stale mirror means the GPU draws with a view the title has replaced. On a
+`PASS` line (when the work is recorded) a mismatch is expected: entries are mirrored when the
+work is submitted. A `PASSSUB` line is written after submission mirrors the tables. It lists
+an entry whose view changed since recording, and every entry still marked `:mir=`: a mirror that
+is not current when the GPU runs the work (an entry only mirrored in between is not listed). Test: `host::a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record`.
+Null views get no note: they read zeros whatever the mirror holds (in the first hand-driven run they were three quarters of the notes at submission). Nor do entries past those a submission mirrors (`table_span`: as far as the shader's table ranges reach, at least 16): the shader does not read them, so before this they showed as never mirrored on every `PASSSUB` line. Test: `host::a_mirror_note_covers_only_the_entries_a_submission_mirrors`. Work that fetches views by heap index, not through a table, is not covered.
+
 ## Silent zeros: `BAREMETAL_TRACE_SILENT` (#23, #54)
 
 A translated shader reads zeros, without an error, from memory no pool maps. Two places hand it such memory and drop
@@ -1748,3 +1782,53 @@ the null count), and `host CPU (cpu_watch)`, the `host CPU is busy` lines with t
 `host_busy_pct`. A run measured for speed should have none after its start. `--compare` gets the rows `host CPU
 busy lines` and, when the switch was on, `silent zeros (not null)` and `silent zeros null`. `--self-test` covers
 them.
+
+- **Motion vectors in target dumps** (`#14`): `BAREMETAL_DUMP_TARGETS` writes two-channel half-float targets (DXGI 34, R16G16_FLOAT, such as the G-buffer pass's motion vectors) raw as `t<n>_<second>_<address>_rg34.bin` (width x height pairs of little-endian halves, x then y), and logs each channel's mean and largest magnitude (`two-channel target dumped`). Measured on a still shot (29 November, x86, the switches of the lit picture): the motion target was 0 on 60% of the screen and about 0.8 px a frame, mostly sideways, on objects that turn slightly. That matches the current and previous world matrices the title passes those draws, and each previous matrix equals the frame before's current one. So the horizontal smears of #14 are not wrong motion vectors, and the G-buffer shows no horizontal bias; the bias first appears in the temporal upscale.
+
+
+## Encoder state is sent only when it changes (#23)
+
+A Metal encoder keeps what it is given (pipeline, cull, winding, fill, depth clip, depth bias, depth and
+stencil state, stencil reference, blend colour, viewport, scissor, the buffer at each slot) across draws and
+pipeline changes, until it ends. `encode_render` sent about eleven of those messages and two or three heap
+bindings a stage for every draw, and within a pass they nearly always repeat the draw before: in the world
+runs `enc_render` is 7 to 10 ms a frame (2 to 2.8 us a draw) and `enc_compute` 5 to 7 ms (1.6 to 2.1 us a
+dispatch). Each value is now kept in `SentRender` beside the encoder and sent only when it differs
+(`set_if_changed`); a new encoder starts empty, so nothing carries over from another pass. The heaps'
+residency sets (`use_heap_cb`, timed as `heap_sets`) are attached only when a draw's or dispatch's heaps
+differ from the one before: the command buffer already holds the set, and the heap is not written while
+the pass is encoded. `bind_root_render` binds a heap at its slot only when the buffer, or the stages it
+goes to (vertex, mesh, mesh and object), changed; the compute side already did this for pipelines and heap
+bindings. A split mesh program's further pipelines (`MeshDispatch::more`) forget the pipeline sent, and the
+gates run in an encoder of their own, before the render encoder. Root arguments, draw arguments and
+`useResource` calls are still sent every draw. Expected: about 1 us a draw and 0.5 us a dispatch, 3 to 6 ms
+of a world frame under the host lock; not yet measured in the game.
+`render_target_tests::each_draw_keeps_its_own_state_when_repeated_state_is_not_resent` draws four times in
+one pass (another viewport, scissor and depth state, then the same again) and checks each draw got its own.
+
+
+
+## The textures a dispatch may write, read with plain loads (#23)
+
+`NativeHost::note_written` reads the records of every resource table a prepared dispatch binds, to note the
+textures it holds unordered access views of. It read them with `table_records`: one `safe_read`, a
+`mach_vm_read_overwrite` system call, a table and dispatch, under Rosetta, under the `TITLE` lock, and outside
+the frame-time counters (`safe_reads` stayed at 0 for it). It now reads them with plain volatile loads when
+`records_readable` holds for the heap, the guarantee `remirror_tables` already loads under (memory the heap
+object owns, or title memory the kernel reported readable over the heap's whole range in this preparation
+scope). Otherwise it keeps `table_records`, now counted in `safe_reads`/`safe_read`. In the world runs
+`record_loads` equals `table_scan`, so the plain loads serve nearly every table. Expected: 2 to 5 ms a world
+frame (a dispatch's preparation costs about 1.7 µs more than a draw's, about 3,800 dispatches a world frame;
+the system call is most of that). `BAREMETAL_RECORD_LOADS=0` puts these reads back in the kernel with the
+others. Test: `host::mirror_tests::written_views_are_the_same_with_plain_loads_and_kernel_reads` (an unordered
+view, a placed unordered view of several mips and a read-only view: the same keys with plain loads, with loads
+off, and on a released heap).
+
+## Mesh programs: a waterfall over descriptors at an address passed in root constants (open, #11)
+
+Two G-buffer mesh programs (`6727d4b9c8c84c2f` with pixel `c1e97a61dd4cb575`, 37 draws a frame, and `7ac1c2d16849a749` with `df4fb703db09ab4a`, 26 a frame, in the prison-cell start) are refused as "a descriptor outside the heaps". They load per-instance records (80 bytes) through a waterfall loop: the first lane's byte offset (`(v & 0xfffff) << 5`) is added to s22, with the address's high dword the carry (`s_add_u32 lo, s22, off`, `s_add_u32 hi, 0, src_scc`). The loop loads four dwords there and makes them a raw view (clears the stride, scales the record count by it). s22 is user data 14, which no metadata record names (b500's root constants are one SGPR at 13), so the tracer takes the load as one from title memory (`MEMORY`) and lowering refuses it (`Lower::heap_index`). Two readings were tried and both are wrong, so the programs stay refused:
+
+- *s22 is the resource heap* (inferring it from that carry the way `resource::infer_roots` infers heaps from a high dword of 0): the programs translated and their draws ran, but left no pixel in the G-buffer in a `BAREMETAL_DEBUG_PS=id` run, even with `BAREMETAL_DEBUG_DEPTH_ALWAYS` on them. The mesh programs with the same parameters that index the heap (`35d5616385a0a8f8`, `8bb976169533cb2f`, `6eedbc0771df10ab`) have it at user data 15.
+- *s22 is b500's second dword, an address of an entry of the bound resource heap* (heap index = address less the heap's first entry, over 32, the host passing that first entry): the values the title sets say no. Logged at the draws (2026-11-29, Series X): the bound resource heap starts at title address `0x493a0000` with 1,245,184 entries (to `0x4b9a0000`). The title's b500 holds two dwords, e.g. `[0x38a50b87, 0x0331c870]` or `[0x38a500ae, 0x03d24d50]`, and at some draws only one (`[0x38a9568a]`). `0x0331c870` and `0x03d24d50` lie far below the heap and are 16-byte, not 32-byte, aligned.
+
+So s22 most likely addresses descriptors (buffer V#s) the title keeps in memory of its own, outside any shader-visible heap. Translating that needs to know what is in title memory there (the host writes the title's descriptor memory on `Create*View`) and to read the descriptor's address and size from it (as `Source::BuiltMemory` does for descriptors built around a computed address, which mesh programs do not take: `resource::track_graphics`). Note also that most of the frame's mesh records are 0 when executions are recorded (`BAREMETAL_TRACE_RECORD_WRITERS=1`: 3,568 of 3,702), and three compute programs holding the record buffers are dropped as "a title barrier not proved exactly once on every group path" (`4e2edbd69fe414f1`, `898d9c1a5605ad81`, `f44473ebe75e0047`; #73), so these draws may have no groups in this scene until #73 lands either way.
