@@ -1,0 +1,17 @@
+# The boat: a save-loaded, movement-dependent scene start (the hull and the
+# water respond only while the camera moves, like #14's prison polygons).
+# The save-import method is in docs/native-host-2.md, "Scripted scene
+# presets"; the hold times are starting points from the verified pipeline,
+# tuned per capture.
+wait_frames:1100
+wait:3000
+# Move out, capturing under way.
+f9
+w:8000
+f9
+wait:1000
+# A slow turn and back, for the water's other side.
+a:2000
+w:8000
+f9
+wait:2000

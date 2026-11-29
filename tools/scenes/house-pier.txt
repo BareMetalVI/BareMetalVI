@@ -1,0 +1,17 @@
+# The house scene, the pier: a save-loaded scene start past the prison (the
+# save-import method is in docs/native-host-2.md, "Scripted scene presets").
+# `wait_frames` gates on the title actually presenting, loading screens
+# included, so the same gate serves a save load as a cold start.
+wait_frames:1100
+# Let the scene settle after the load, then capture and walk the pier.
+wait:3000
+f9
+w:5000
+f9
+wait:1000
+# Turn along the pier and capture the other way.
+a:3000
+f9
+w:5000
+f9
+wait:2000

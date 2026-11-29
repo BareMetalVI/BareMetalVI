@@ -1666,6 +1666,29 @@ In the opening interior room, `77e145c1726c0912` (`8x8x1` threads, Wave32, two w
 - `BAREMETAL_COMPUTE_BATCH_GATES=0`: gate indirect compute dispatches one by one (`encode_gate`) instead of batching each barrier-free wave's records into a single `[64, 1, 1]` `encode_gates_into` dispatch. Batched wave gating is on by default (#129).
 - `BAREMETAL_FENCE_ON_BARRIER=1`: replace the single per-command-buffer `MTLFence` chain in `submit_passes` with two-wave fence lists so consecutive `Compute` and `Render` passes with no title barrier between them can overlap on the GPU (`Blit` and `ClearColorRects` still fence on both sides, and consecutive `Render` passes still fence to preserve D3D12 render-target draw order). Off by default (#129).
 
+## Scripted scene presets (#282, #14)
+
+`BAREMETAL_SCRIPT_INPUT` (#282, PR #294) replays a key script through the window's own event path, gated on presented frames; `tools/scenes/` holds a preset per documented scene start, so an A/B of a movement-dependent bug is one command instead of a person at the keyboard walking and pressing F9 (#14). The grammar (`parse_script`, `apps/baremetal/src/window.rs`; `tools/macos/tests/scene-scripts.sh` checks every preset against it, in CI):
+
+- `w:5000` holds a key down for 5000 ms and releases it; `f9` taps a key (down and up).
+- `wait:1000` presses nothing for 1000 ms of wall-clock.
+- `wait_frames:1100` presses nothing until the title has presented 1100 frames (the `PresentX` count, polled every 100 ms) — the step a script begins with: the first frames take as long as the shader warm-up takes, and a wall-clock wait fires into it before the title exists.
+
+A run is the script plus the pass trace it should produce (`F9` opens the trace window only with the key switch):
+
+```bash
+BAREMETAL_SCRIPT_INPUT=tools/scenes/prison-walk.txt \
+BAREMETAL_TRACE_PASSES=<dir>,<skip>,<presents> BAREMETAL_TRACE_PASSES_KEY=1 \
+tools/macos/run-native.sh <game folder> --headless --seconds 180
+```
+
+`prison-walk.txt` needs no save (the walk starts from the title's intro). `house-pier.txt` and `boat.txt` start from a save, imported into a fresh data directory so the setup flow and the other slots do not compete:
+
+1. `BAREMETAL_DATA_DIR=<empty dir>` names the fresh data directory for the run.
+2. Run once: the title creates the XGameSave skeleton under `<data>/7952987A/saves/` (`runtime::Title::saves`, `xgamesave.rs`) — the user's folder (`0009000000000001`, `xuser::XUID`), the service configuration's folder in it, and the provider's containers, a slot being `SARC0001~<hash>/` with its committed content in `v1/` (a `manifest` and the blob files `0`, `1`, …).
+3. Copy the exported slot's files into `SARC0001~<hash>/v1/` and move the competing slots aside (renaming them out of the way, as a container delete does), so the title loads the imported slot; add `BAREMETAL_DATA_DIR` to the run command above.
+4. No save or other game data is ever committed or attached: this is the method, the paths and steps only; the save files stay outside the repository.
+
 ## A command list's upload memory is graphics memory (#54, #23)
 
 Command list method 0x4a0 (`list::allocate_upload`) hands the title memory the CPU writes and the GPU reads at

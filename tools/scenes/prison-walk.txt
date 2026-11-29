@@ -1,0 +1,20 @@
+# The prison walk (#14): the cell-block polygons draw only while the camera
+# moves through them, so the pass trace has to be taken mid-walk, with nobody
+# at the keyboard. Loads no save: the walk starts from the title's own intro.
+#
+# Gate on presented frames, never on wall-clock: a wall-clock wait fires into
+# shader warm-up, before the title exists, and the keys go nowhere (#294's
+# first two runs). 1100 frames is the verified gate of #294's run 3.
+wait_frames:1100
+# Walk into the prison, capturing the pass trace as the camera moves.
+# F9 opens the pass-trace window when BAREMETAL_TRACE_PASSES_KEY=1; each tap
+# below landed a capture in the verified run (four, spaced like the holds).
+f9
+w:4000
+f9
+w:4000
+f9
+w:4000
+f9
+# Let the last capture finish before the run ends.
+wait:2000
