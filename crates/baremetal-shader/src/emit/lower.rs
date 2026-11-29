@@ -123,6 +123,8 @@ pub(crate) struct Lowered {
     /// those for narrow waves).
     #[cfg(test)]
     pub barriers: usize,
+    #[cfg(test)]
+    pub uav_fences: usize,
     /// Whether the DXIL holds the group-shared array host waves exchange in.
     #[cfg(test)]
     pub exchanges: bool,
@@ -2605,6 +2607,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             barriers: self.s.m.written_calls("dx.op.barrier"),
             #[cfg(test)]
+            uav_fences: self.s.m.uav_fence_count(),
+            #[cfg(test)]
             exchanges: self.s.xchg_used(),
             #[cfg(test)]
             texture_calls: [
@@ -2731,7 +2735,8 @@ impl<'a> Lower<'a> {
                         .op(at, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
                 }
                 if self.split_barriers.contains(&(b, i)) {
-                    self.group_barrier();
+                    // These barriers order accesses to LDS across host waves.
+                    self.group_barrier(false);
                     if self.order_fences.contains(&(b, i)) {
                         self.s.m.mark_order_fence(self.cur);
                     }
@@ -2759,7 +2764,7 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
-                self.group_barrier();
+                self.group_barrier(false);
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
@@ -7112,7 +7117,7 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
-        if self.console_cf && self.halves && !self.synchronized { self.group_barrier(); }
+        if self.console_cf && self.halves && !self.synchronized { self.group_barrier(self.writes_uavs); }
         if matches!(name, "ds_append" | "ds_consume" | "ds_read_addtid_b32" | "ds_write_addtid_b32")
         {
             return self.ds_by_m0(inst, guard, offset, dst_reg);
@@ -7438,11 +7443,10 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Thread-group sync with a shared-memory fence, and a UAV fence when
-    /// the program writes UAVs (the waits before an s_barrier make those
-    /// writes visible on the console).
-    fn group_barrier(&mut self) {
-        let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+    /// Synchronize the group and fence LDS. Console waits before an s_barrier
+    /// also make UAV writes visible, so those barriers can request a UAV fence.
+    fn group_barrier(&mut self, fence_uavs: bool) {
+        let mode = if fence_uavs { 1 | 2 | 8 } else { 1 | 8 };
         let mode = self.s.m.i32(mode);
         let void = self.s.t.void;
         self.s
@@ -7474,7 +7478,7 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
-                self.group_barrier();
+                self.group_barrier(self.writes_uavs);
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -19933,6 +19937,17 @@ mod tests {
         used: Vec<UsedResource>,
         wave64: bool,
     ) -> Result<Lowered, crate::ShaderError> {
+        lower_wave_on_host(words, layout, used, wave64, 1, false)
+    }
+
+    fn lower_wave_on_host(
+        words: &[u32],
+        layout: Vec<RootParam>,
+        used: Vec<UsedResource>,
+        wave64: bool,
+        lanes: u32,
+        wave32_host: bool,
+    ) -> Result<Lowered, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
         let native = NativeProgram {
@@ -19944,7 +19959,7 @@ mod tests {
             io: StageIo::Cs(ComputeIo {
                 // The layout's user SGPRs (at least two), 512 bytes of LDS.
                 rsrc2: 1 << 15 | sgprs.max(2) << 1,
-                threads: [1, 1, 1],
+                threads: [lanes, 1, 1],
             }),
             code,
         };
@@ -19965,7 +19980,7 @@ mod tests {
             atomic_locks: false,
             bias_as_gradients: false,
             narrow_waves: false,
-            wave32_host: false,
+            wave32_host,
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
@@ -22234,6 +22249,36 @@ mod tests {
         assert_eq!(lowered(&w, 64, true, false).wave_size, None);
         assert_eq!(lowered(&w, 64, false, false).wave_size, Some(64));
         assert_eq!(lowered(&w, 32, true, false).wave_size, None);
+    }
+
+    #[test]
+    fn split_lds_fences_do_not_flush_uav_writes() {
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            V_LSHLREV_V1_2_V0,
+        ];
+        words.extend(DS_WRITE_V1_V0);
+        words.extend(DS_READ_V2_V1_4);
+        words.extend([
+            0xE070_0000, 0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF8A_0000, // s_barrier
+            S_ENDPGM,
+        ]);
+        let buffer = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let lowered = lower_wave_on_host(&words, vec![root(RootType::Table, 4, 1)], vec![buffer], true, 128, true).unwrap();
+        assert_eq!(lowered.split_barriers, 1);
+        assert_eq!(lowered.barriers, 2);
+        assert_eq!(lowered.uav_fences, 1);
     }
 
     #[test]
