@@ -138,6 +138,9 @@ pub(crate) struct Lowered {
     /// The wave reduction calls, with their constant arguments.
     #[cfg(test)]
     pub wave_active_calls: Vec<(String, Vec<Option<i64>>)>,
+    /// The raw buffer loads, with their constant arguments.
+    #[cfg(test)]
+    pub raw_loads: Vec<(String, Vec<Option<i64>>)>,
     /// Live f32 multiplies, including the inclusive and cross-wave prefix steps.
     #[cfg(test)]
     pub float_multiplies: usize,
@@ -1667,7 +1670,7 @@ impl<'a> Lower<'a> {
             if a.param == CODE {
                 (None, off)
             } else if self.x.native.layout.get(a.param).is_some_and(|p| p.root == RootType::ResourceHeap) {
-                self.heap_words_held(&a, bytes)?;
+                self.heap_words_held(&a, bytes, (b, i))?;
                 (Some(self.s.view_addresses_handle()), off)
             } else {
                 let src = Source::Built {
@@ -1747,18 +1750,23 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Whether a global load of `bytes` at `a`, in the resource heap's own bytes (a descriptor
-    /// read as numbers in each lane, `GetDimensions` of a heap-indexed buffer), reads only dwords
-    /// the view addresses hold at the same byte offset (32 bytes a heap index, as the heap): a
-    /// buffer's address low (dword 0), record count (dword 2) and type word (dword 3), as
-    /// [`Self::view_addresses`] reads a scalar load of fewer than eight dwords. Dword 1 (the table
-    /// holds a texture's as width bits only, #407) and dwords 4-7 stay refused.
-    fn heap_words_held(&self, a: &Address, bytes: u32) -> Result<(), Why> {
-        if a.dynamic.is_some_and(|d| self.low_zeros(d, 6) < 5) {
-            return Err("a per-lane read of the resource heap at an offset not in whole descriptors");
+    /// Whether a global load of `bytes` at `a` (the load at `site`), in the resource heap's own
+    /// bytes (a descriptor read as numbers in each lane, `GetDimensions` of a heap-indexed
+    /// buffer), reads only dwords the view addresses hold at the same byte offset (32 bytes a heap
+    /// index, as the heap): a buffer's address low (dword 0), record count (dword 2) and type word
+    /// (dword 3), as [`Self::view_addresses`] reads a scalar load of fewer than eight dwords.
+    /// Dword 1 (the table holds a texture's as width bits only, #407) and dwords 4-7 stay refused.
+    fn heap_words_held(&self, a: &Address, bytes: u32, site: Site) -> Result<(), Why> {
+        match a.dynamic {
+            None if (a.offset as i32) < 0 => return Err("a per-lane read before the resource heap"),
+            Some(d) if self.low_zeros(d, 6, self.lanes_of(site)) < 5 => {
+                return Err("a per-lane read of the resource heap at an offset not in whole descriptors");
+            }
+            _ => {}
         }
-        let last = a.offset.wrapping_add(bytes - 1);
-        for word in (a.offset / 4..=last / 4).map(|w| w % 8) {
+        // Byte by byte, modulo 2^32 as the address adds: a read across 2^32 (a negative offset)
+        // checks every dword it touches.
+        for word in (0..bytes).map(|k| a.offset.wrapping_add(k) / 4 % 8) {
             match word {
                 0 | 2 | 3 => {}
                 1 => return Err("a per-lane read of a heap descriptor's dword 1 (a buffer's swizzle or a texture's width, #407)"),
@@ -1768,12 +1776,35 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// The lanes, beyond reaching it, where the vector instruction at `site` writes, as
+    /// [`Self::guard`] takes them; `None` for every lane (and for scalar instructions).
+    fn lanes_of(&self, (b, i): Site) -> Option<Bool> {
+        if matches!(self.x.p.blocks[b].insts[i].fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) {
+            return None;
+        }
+        if self.console_cf {
+            self.x.st.execs[b].get(i).copied().flatten().filter(|&e| e != Bool::TRUE)
+        } else {
+            self.x.st.guards[b][i]
+        }
+    }
+
     /// Low bits of 32-bit `v` known to be 0 (moves, constant shifts, masks, products and sums
-    /// of such values), followed `depth` definitions deep.
-    fn low_zeros(&self, v: Value, depth: u8) -> u32 {
-        let Some(inst) = self.def_inst(v).filter(|_| depth > 0) else {
+    /// of such values), followed `depth` definitions deep, in every lane of `lanes` (`None`: all).
+    /// A definition writing fewer lanes leaves the others their old value, so it proves nothing.
+    fn low_zeros(&self, v: Value, depth: u8, lanes: Option<Bool>) -> u32 {
+        let Some(site) = self.def_site(v).filter(|_| depth > 0) else {
             return 0;
         };
+        let covered = match (self.lanes_of(site), lanes) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(d), Some(l)) => d == l || !self.x.st.bools.meet(&[(l, true), (d, false)]),
+        };
+        if !covered {
+            return 0;
+        }
+        let inst = &self.x.p.blocks[site.0].insts[site.1];
         let src: &[Operand] = match &inst.fields {
             Fields::Sop { src, .. } => src,
             Fields::Valu(x)
@@ -1785,9 +1816,11 @@ impl<'a> Lower<'a> {
         };
         let z = |k: usize| match src.get(k) {
             Some(&Operand::Vector { reg, dwords: 1 }) => {
-                inst.read(Reg::V(reg)).map_or(0, |x| self.low_zeros(x, depth - 1))
+                inst.read(Reg::V(reg)).map_or(0, |x| self.low_zeros(x, depth - 1, lanes))
             }
-            Some(&o @ Operand::Scalar { .. }) => sgpr_operand(inst, o).map_or(0, |x| self.low_zeros(x, depth - 1)),
+            Some(&o @ Operand::Scalar { .. }) => {
+                sgpr_operand(inst, o).map_or(0, |x| self.low_zeros(x, depth - 1, lanes))
+            }
             Some(o) => Self::const_u32(o).map_or(0, u32::trailing_zeros),
             None => 0,
         };
@@ -2511,6 +2544,8 @@ impl<'a> Lower<'a> {
             wave_read_lane_calls: self.s.m.written_call_args("dx.op.waveReadLaneAt"),
             #[cfg(test)]
             wave_active_calls: self.s.m.written_call_args("dx.op.waveActiveOp"),
+            #[cfg(test)]
+            raw_loads: self.s.m.written_call_args("dx.op.rawBufferLoad"),
             #[cfg(test)]
             float_multiplies: self.s.m.written_bin_ops(self.s.t.f32, Bin::Mul),
             #[cfg(test)]
@@ -18385,6 +18420,11 @@ impl<'a> Lower<'a> {
 
     /// The instruction writing `v`.
     fn def_inst(&self, v: Value) -> Option<&'a Inst> {
+        self.def_site(v).map(|(b, i)| &self.x.p.blocks[b].insts[i])
+    }
+
+    /// Where the instruction writing `v` is.
+    fn def_site(&self, v: Value) -> Option<Site> {
         let b = *self.def_block.get(&v)?;
         // Through an index: a block of thousands of instructions was walked for every value.
         let defs = self.defs.get_or_init(|| {
@@ -18398,7 +18438,7 @@ impl<'a> Lower<'a> {
             }
             defs
         });
-        defs.get(&v).filter(|d| d.0 == b).map(|&(b, i)| &self.x.p.blocks[b].insts[i])
+        defs.get(&v).filter(|d| d.0 == b).copied()
     }
 
     /// The constant `v` holds, `env` giving phi values: moves of constants.

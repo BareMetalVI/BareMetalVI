@@ -1316,25 +1316,47 @@ fn descriptor_words_at_an_index_translate() {
 /// each lane's index times 32, as the console compiler reads a heap-indexed buffer's record count
 /// for `GetDimensions`) reads the host's view addresses at the same byte offset. It used to
 /// refuse as "a root UAV or typed root view". Dwords the table does not hold as the console's
-/// (dword 1, dwords 4-7), or an offset not known to be whole descriptors, stay refused.
+/// (dword 1, dwords 4-7, also across 2^32 from a negative offset), an offset not known to be whole
+/// descriptors (a shift some lanes skip under a narrower EXEC) and a read before the heap stay refused.
 #[test]
 fn a_per_lane_read_of_the_resource_heaps_bytes_takes_the_view_addresses() {
-    let program = |shift: u32, offset: u32| {
-        bytes_of(&[
+    const DWORD: u32 = 0xDC30_8000; // global_load_dword v3, v[1:2], off offset:<low 12 bits>
+    const DWORDX2: u32 = 0xDC34_8000; // global_load_dwordx2 v[3:4], v[1:2], off offset:<low 12 bits>
+    let program = |body: &[u32], load: u32, offset: i32, tail: &[u32]| {
+        let mut ops = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202,
             0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the result UAV)
-            0x3402_0080 | shift, // v_lshlrev_b32 v1, shift, v0
-            0x7E04_0280, // v_mov_b32 v2, 0
-            0x4A02_0206, // v_add_nc_u32 v1, s6, v1 (the heap base, address high 0)
-            0xDC30_8000 | offset,
-            0x037D_0001, // global_load_dword v3, v[1:2], off offset:<offset>
+            0x7E04_0280, // v_mov_b32 v2, 0 (the address high)
+        ];
+        ops.extend(body);
+        ops.extend([
+            load | (offset as u32 & 0xFFF),
+            0x037D_0001,
             0xBF8C_0000, // s_waitcnt 0
             0xE070_0000,
             0x8002_0300, // buffer_store_dword v3, off, s[8:11], 0
-            0xBF81_0000, // s_endpgm
-        ])
+        ]);
+        ops.extend(tail);
+        ops.push(0xBF81_0000); // s_endpgm
+        bytes_of(&ops)
     };
+    let indexed = |shift: u32| {
+        [
+            0x3402_0080 | shift, // v_lshlrev_b32 v1, shift, v0
+            0x4A02_0206,         // v_add_nc_u32 v1, s6, v1 (the heap base)
+        ]
+    };
+    const BASE: [u32; 1] = [0x7E02_0206]; // v_mov_b32 v1, s6 (the heap base, no index)
+    // v1 = v0, then v1 = v0 << 5 only where v0 < 4: the other lanes keep v0.
+    const NARROWED: [u32; 5] = [
+        0x7E02_0300, // v_mov_b32 v1, v0
+        0x7D88_0084, // v_cmp_gt_u32 vcc_lo, 4, v0
+        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+        0x3402_0085, // v_lshlrev_b32 v1, 5, v0
+        0x4A02_0206, // v_add_nc_u32 v1, s6, v1
+    ];
+    const RESTORE: u32 = 0x887E_0C7E; // s_or_b32 exec_lo, exec_lo, s12
     let lowered = |code: Vec<u8>| {
         let table = RootParam {
             root: RootType::Table,
@@ -1348,7 +1370,7 @@ fn a_per_lane_read_of_the_resource_heaps_bytes_takes_the_view_addresses() {
         let native = NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
-            vgprs: 4,
+            vgprs: 5,
             layout: vec![table, heap],
             used: vec![UsedResource {
                 kind: ResourceType::Uav,
@@ -1375,14 +1397,28 @@ fn a_per_lane_read_of_the_resource_heaps_bytes_takes_the_view_addresses() {
             rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
         })
     };
-    let l = lowered(program(5, 8)).expect("a record count read per lane from the heap translates");
+    let l = lowered(program(&indexed(5), DWORD, 8, &[])).expect("a record count read per lane from the heap translates");
     assert!(l.view_addresses, "it reads the host's view addresses");
-    for (shift, offset, why) in [
-        (5, 4, "dword 1"),
-        (5, 16, "a dword past a buffer's descriptor"),
-        (2, 8, "not in whole descriptors"),
+    // At the heap base alone, the view addresses' load takes the console's byte offset as it is.
+    let l = lowered(program(&BASE, DWORD, 8, &[])).expect("the first descriptor's record count translates");
+    let offsets: Vec<_> = l.raw_loads.iter().map(|(_, args)| args.get(2).copied().flatten()).collect();
+    assert_eq!(offsets, [Some(8)], "{:?}", l.raw_loads);
+    // The previous descriptor's record count, at a negative offset.
+    lowered(program(&indexed(5), DWORD, -24, &[])).expect("dword 2 at a negative offset translates");
+    // Under the same EXEC as the shift, every lane the load runs in was shifted.
+    lowered(program(&NARROWED, DWORD, 8, &[RESTORE])).expect("a load under the shift's own EXEC translates");
+    // EXEC restored before the load: the lanes the shift skipped load at the base plus v0.
+    let widened = [&NARROWED[..], &[RESTORE]].concat();
+    for (body, load, offset, tail, why) in [
+        (&indexed(5)[..], DWORD, 4, &[][..], "dword 1"),
+        (&indexed(5), DWORD, 16, &[], "a dword past a buffer's descriptor"),
+        // Dwords 7 and 0: the last byte wraps past 2^32.
+        (&indexed(5), DWORDX2, -4, &[], "a dword past a buffer's descriptor"),
+        (&indexed(2), DWORD, 8, &[], "not in whole descriptors"),
+        (&widened, DWORD, 8, &[], "not in whole descriptors"),
+        (&BASE, DWORD, -24, &[], "before the resource heap"),
     ] {
-        let e = lowered(program(shift, offset)).err().unwrap_or_else(|| panic!("{why}: lowered"));
+        let e = lowered(program(body, load, offset, tail)).err().unwrap_or_else(|| panic!("{why}: lowered"));
         assert!(format!("{e:?}").contains(why), "{why}: {e:?}");
     }
 }
