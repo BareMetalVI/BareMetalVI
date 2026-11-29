@@ -1046,9 +1046,25 @@ impl<'a> Lanes<'a> {
         if self.b.overflow {
             return Err(TOO_LARGE);
         }
+        // Wave64: two pairs can share a low dword (`s_mov_b32 s11, ..` between two reads of
+        // s[10:11]). `masks` and `other` are by low dword, so a dword whose pairs hold different
+        // masks is left out of both and its uses refuse (`paired_masks` keeps the pairs).
+        let mut by_low = Map::default();
+        let mut ambiguous = Set::default();
+        for (&(lo, _), &m) in self.masks.iter().chain(&self.other) {
+            if *by_low.entry(lo).or_insert(m) != m {
+                ambiguous.insert(lo);
+            }
+        }
+        let by_low = |map: &Map<Key, Bool>| -> Map<Value, Bool> {
+            map.iter()
+                .filter(|((lo, _), _)| !ambiguous.contains(lo))
+                .map(|(&(lo, _), &m)| (lo, m))
+                .collect()
+        };
         Ok(Structured {
-            masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
-            other: self.other.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            masks: by_low(&self.masks),
+            other: by_low(&self.other),
             highs: self
                 .masks
                 .keys()

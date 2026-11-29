@@ -4142,6 +4142,66 @@ fn a_swap_giving_back_a_join_reads_the_join() {
     }
 }
 
+/// A 32-lane program counts lanes by constant lane sets, as the world's compute programs rank
+/// equal keys: a select on a compare ANDed with a constant (`s18`: lanes 1-15), then a carry-in
+/// from a constant (`s10`: lanes 2-31). The carry-in's constant is held with the masks made
+/// without EXEC (`Structured::other`), which only selects looked in: "a carry-in from an untracked
+/// mask". Neither mask is a branch guard, so console lanes came only on a second pass, after "a
+/// constant lane mask" reached an effect; in the world's programs the result reaches the store
+/// only through an else section's guarded write, which keeps a value with no DXIL form as 0, so
+/// nothing was refused and the lanes that ran the ranking stored with 0. Console lanes are now
+/// taken on the first pass.
+const CONSTANT_LANE_SET_SELECT_AND_CARRY: &[u32] = &[
+    0xD4C4_0011,
+    0x0002_0090, // v_cmp_gt_u32 s17, 16, v0
+    0x8712_C211, // s_and_b32 s18, s17, -2
+    0xD501_0001,
+    0x0049_0280, // v_cndmask_b32 v1, 0, 1, s18
+    0xBE8A_03C4, // s_mov_b32 s10, -4
+    0xD528_0A02,
+    0x002A_0280, // v_add_co_ci_u32 v2, s10, 0, v1, s10
+    0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+    0xDC70_8000,
+    0x0002_0203, // global_store_dword v3, v2, s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_select_and_a_carry_in_on_constant_lane_sets_take_each_lanes_bit() {
+    if let Err(e) = emit_cs(CONSTANT_LANE_SET_SELECT_AND_CARRY, false, 32, false) {
+        panic!("{e}");
+    }
+    assert_eq!(lower::PASSES.get(), 1, "console lanes taken on the first pass");
+}
+
+/// A 64-lane program reads the pair s[10:11] as a mask twice, with the same low dword (lanes 2-31)
+/// and two high dwords: 0, then all lanes. The masks are held by low dword for the lowering, so
+/// both selects took the same one and lanes 32-63 of one of them were wrong; such a dword is now
+/// left out and its selects refused.
+const PAIRS_SHARING_A_LOW_DWORD: &[u32] = &[
+    0xBE8A_03C4, // s_mov_b32 s10, -4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xD501_0001,
+    0x0029_0280, // v_cndmask_b32 v1, 0, 1, s[10:11]
+    0xBE8B_03C1, // s_mov_b32 s11, -1
+    0xD501_0002,
+    0x0029_0280, // v_cndmask_b32 v2, 0, 1, s[10:11]
+    0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+    0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+    0xDC70_8000,
+    0x0002_0103, // global_store_dword v3, v1, s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn two_wave64_masks_sharing_a_low_dword_are_not_taken_for_each_other() {
+    let err = emit_cs(PAIRS_SHARING_A_LOW_DWORD, true, 64, false)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("untracked mask"), "{err}");
+}
+
 /// [`LOCKSTEP_READLANE`] with EXEC set, in the branch, to `s_bitreplicate_b64_b32` of a constant
 /// (bit `i` to bits `2i` and `2i + 1`: 0xff00ff00 is the upper sixteen lanes of each half, as the
 /// world's 64-lane prefix sums select them) before a store. In lockstep the store's guard is that
