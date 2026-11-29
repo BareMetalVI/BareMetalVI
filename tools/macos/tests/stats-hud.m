@@ -16,10 +16,13 @@ int main(void) {
         content.wantsLayer = YES;
         NSView *hud = (__bridge NSView *)bm_stats_attach(window);
         NSButton *corner = hud.subviews.firstObject;
-        NSArray *expected = @[@"— FPS", @"4,7 FPS", @"0,0 FPS"];
+        NSArray *expected = @[@"— FPS", @"4.7 FPS", @"0.0 FPS"];
         for (NSUInteger i = 0; i < 3; ++i) {
             bm_stats_update((__bridge void *)hud, i == 0 ? -1 : i == 1 ? 4.73 : 0);
             NSAttributedString *frames = [hud valueForKey:@"frames"];
+            assert([corner.accessibilityLabel isEqualToString:i == 1 ? @"Expand statistics" : @"Collapse statistics"]);
+            NSAttributedString *ram = [hud valueForKey:@"ram"];
+            assert([ram.string hasSuffix:@" GB"]);
             assert([frames.string isEqualToString:expected[i]]);
             bm_stats_update((__bridge void *)hud, i == 0 ? -1 : i == 1 ? 4.74 : 0);
             assert(frames == [hud valueForKey:@"frames"]);

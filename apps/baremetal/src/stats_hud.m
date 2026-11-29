@@ -22,7 +22,7 @@ static NSString *architecture(void) {
 #if defined(__arm64__)
     return @"arm64";
 #else
-    return @"x86_64 natif";
+    return @"Native x86_64";
 #endif
 }
 
@@ -56,8 +56,7 @@ static NSAttributedString *label(NSString *text, CGFloat size, NSColor *color, B
 
 static NSString *number(double value, int precision) {
     if (!isfinite(value)) return @"—";
-    NSString *text = [NSString stringWithFormat:@"%.*f", precision, value];
-    return [text stringByReplacingOccurrencesOfString:@"." withString:@","];
+    return [NSString stringWithFormat:@"%.*f", precision, value];
 }
 
 @interface BMCornerButton : NSButton
@@ -109,7 +108,7 @@ static NSString *number(double value, int precision) {
         hardware("machdep.cpu.brand_string"), hardware("hw.model"),
         (long)os.majorVersion, (long)os.minorVersion, (long)os.patchVersion];
     _machine = label(machine, 13, NSColor.whiteColor, NO);
-    _runtime = label([@"Hôte natif · " stringByAppendingString:architecture()], 13, rgb(0xf0e7f2,1), NO);
+    _runtime = label([@"Native host · " stringByAppendingString:architecture()], 13, rgb(0xf0e7f2,1), NO);
     _accent = [[NSGradient alloc] initWithColors:@[rgb(0x77ffe2,1),rgb(0xffa3ae,1),rgb(0xffcc9a,1)]];
     _total = process.physicalMemory / 1e9;
     _previousTime = process.systemUptime;
@@ -125,8 +124,8 @@ static NSString *number(double value, int precision) {
     _corner.target = self;
     _corner.action = @selector(toggle:);
     [self addSubview:_corner];
-    _cpuLabel = label(@"CPU du jeu", 13, rgb(0xffe0db, 1), NO);
-    _ramLabel = label(@"RAM du jeu", 13, rgb(0xffe0db, 1), NO);
+    _cpuLabel = label(@"Game CPU", 13, rgb(0xffe0db, 1), NO);
+    _ramLabel = label(@"Game RAM", 13, rgb(0xffe0db, 1), NO);
     [self refresh];
     return self;
 }
@@ -168,11 +167,11 @@ static NSString *number(double value, int precision) {
     double fraction = _used / _total;
     NSColor *cpuColor = rgb(_load >= 90 ? 0xff9c9c : _load >= 75 ? 0xffd295 : 0xaad8ff, 1);
     NSColor *ramColor = rgb(fraction >= .9 ? 0xffacd1 : fraction >= .75 ? 0xffe6a3 : 0xeac2ff, 1);
-    _cpu = label([number(_load, 0) stringByAppendingString:@" %"], _compact ? 22 : 13, cpuColor, YES);
+    _cpu = label([number(_load, 0) stringByAppendingString:@"%"], _compact ? 22 : 13, cpuColor, YES);
     NSString *ram = _compact ? number(_used, 1) :
         [NSString stringWithFormat:@"%@ / %@", number(_used, 1), number(_total, 1)];
-    _ram = label([ram stringByAppendingString:@" Go"], _compact ? 22 : 13, ramColor, YES);
-    [_corner setAccessibilityLabel:_compact ? @"Afficher les statistiques" : @"Réduire les statistiques"];
+    _ram = label([ram stringByAppendingString:@" GB"], _compact ? 22 : 13, ramColor, YES);
+    [_corner setAccessibilityLabel:_compact ? @"Expand statistics" : @"Collapse statistics"];
     [self invalidateIntrinsicContentSize];
     self.needsDisplay = YES;
 }
