@@ -292,6 +292,36 @@ fn pool_may_go(mark: Option<u64>, done: impl FnOnce(u64) -> bool) -> bool {
     mark.is_none_or(done)
 }
 
+/// Logs a buffer view over title memory that stays the null view for a gap: each distinct range
+/// the first time (at most 256), and a large one (16 MiB or more, e.g. the G-buffer culling
+/// programs' instance view, #258) again at every power-of-two count of its gaps, so gaps that
+/// open while the title streams (#14) are not hidden behind one small view's repeats.
+fn note_gap(addr: u64, len: u64) {
+    static SEEN: std::sync::Mutex<Option<HashMap<(u64, u64), u64>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = gap_to_log(seen.get_or_insert_with(HashMap::new), addr, len) {
+        tracing::info!(addr = format!("{addr:#x}"), len, times = n, frame = crate::frame::current(), "a buffer view over title memory with a gap stays the null view");
+    }
+}
+
+/// [`note_gap`]'s choice: counts the gap of `[addr, addr + len)` in `seen` (at most
+/// [`GAP_RANGES`] distinct ranges) and returns its count when it is to be logged.
+fn gap_to_log(seen: &mut HashMap<(u64, u64), u64>, addr: u64, len: u64) -> Option<u64> {
+    let distinct = seen.len();
+    let n = match seen.get_mut(&(addr, len)) {
+        Some(n) => {
+            *n += 1;
+            *n
+        }
+        None if distinct < GAP_RANGES => *seen.entry((addr, len)).or_insert(1),
+        None => return None,
+    };
+    (n == 1 || (len >= 16 << 20 && n.is_power_of_two())).then_some(n)
+}
+
+/// How many distinct gapped ranges [`note_gap`] keeps count of.
+const GAP_RANGES: usize = 256;
+
 /// A replaced span buffer ([`NativeHost::retired_spans`]): the submission count when it was
 /// replaced, the backend's work mark then, and the buffer.
 type RetiredSpan<Buf> = (u64, Option<u64>, Rc<Buf>);
@@ -1327,10 +1357,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let Some(sig) = self.alias_signature(base, end - base) else {
             // A real gap: the title maps nothing at part of the view. It stays the null view.
-            static GAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if GAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
-                tracing::info!(addr = format!("{addr:#x}"), len, "a buffer view over title memory with a gap stays the null view");
-            }
+            note_gap(addr, len);
             return None;
         };
         {
@@ -5086,6 +5113,25 @@ fn a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record() 
     assert_eq!(mirror_note(Some(a), Some(b)), Some(":mir=stale"));
     assert_eq!(mirror_note(Some(a), Some(a)), None);
     assert_eq!(mirror_note(Some(a), None), None);
+}
+
+#[test]
+fn each_gapped_range_is_logged_once_and_a_large_one_at_powers_of_two() {
+    let mut seen = HashMap::new();
+    // A small view repeating is logged its first time only, so it cannot hide other ranges.
+    assert_eq!(gap_to_log(&mut seen, 0x1000, 62144), Some(1));
+    assert!((0..100).all(|_| gap_to_log(&mut seen, 0x1000, 62144).is_none()));
+    assert_eq!(gap_to_log(&mut seen, 0x9000, 464), Some(1));
+    // A large view (the culling programs' instance view) again at 2, 4, 8...
+    let large = 182 << 20;
+    let logged: Vec<u64> = (0..9).filter_map(|_| gap_to_log(&mut seen, 0x5a94_0000, large)).collect();
+    assert_eq!(logged, [1, 2, 4, 8]);
+    // Past the distinct-range bound, new ranges are neither kept nor logged.
+    for i in 0..GAP_RANGES as u64 {
+        gap_to_log(&mut seen, 0x10_0000_0000 + i * 0x1_0000, 64);
+    }
+    assert_eq!(seen.len(), GAP_RANGES);
+    assert_eq!(gap_to_log(&mut seen, 0x20_0000_0000, 64), None);
 }
 
 /// The pass trace's name for a shader-resource view the host has no texture for: a buffer the host

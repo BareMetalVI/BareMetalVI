@@ -2556,7 +2556,7 @@ alive in heap entries and work in flight: in the 80 s after the world loaded, th
 wrapped 5 times with the same signature, the 50 MiB one 10 times and a 24 MiB one 17 times (the
 log stops at 32), and that run ended in GPU timeouts and an out-of-memory error. A view with a real gap (part of its range not
 mapped) stays the null view, logged at info level (`a buffer view over title memory with a gap
-stays the null view`, first 64). Test: `tests::a_buffer_view_across_title_pages_out_of_pool_order_reads_the_title_mapping`.
+stays the null view`: once per range, up to 256 ranges; one of 16 MiB or more again at powers of two; #14). Tests: `host::each_gapped_range_is_logged_once_and_a_large_one_at_powers_of_two`, `tests::a_buffer_view_across_title_pages_out_of_pool_order_reads_the_title_mapping`.
 Two title pages, mapped for real at a title address from pool pages 2 then 1, hold 64 words across
 the page boundary. A compute shader reads them through a heap view: it now gets them, and was
 refused the view before.
