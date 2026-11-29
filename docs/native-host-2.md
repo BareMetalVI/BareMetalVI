@@ -2018,3 +2018,7 @@ Swept on the kept corpus (21,598 containers, against `dev` 84d5eba0): 0 newly tr
 - **62 changed outputs take another form:** the fast path now refuses them with `SPLIT_LDS`, and they translate in a retry form that orders their LDS: 34 in the keep-lanes retry (`ir::keep_lanes_to_end`), 18 in the console schedule and 10 in the console flow. 59 have more barriers than before. 3 have fewer (the console schedule replaces scratch release barriers with its existing rendezvous).
 
 The counts come from a local, uncommitted print of `written_calls("dx.op.barrier")` and the split-barrier set in both trees, with `BAREMETAL_TRACE_CONSOLE_FLOW=1` for the form.
+
+## Delayed guest clock scaling: `BAREMETAL_CLOCK_SLOW_AFTER` (#13)
+
+`BAREMETAL_CLOCK_SLOW=<rate>` (`docs/native-host.md`) scales the guest QPC and projected UTC clock from launch, which also stretches boot and menu waits. `BAREMETAL_CLOCK_SLOW_AFTER=<seconds>` (off by default) keeps real guest time for that many wall seconds first and applies `BAREMETAL_CLOCK_SLOW` afterwards (`crates/baremetal-gpu/src/clock.rs`), so a run can reach the world at normal speed before slowing guest time to separate low-frame-rate temporal effects from rendering bugs. Test: `clock::the_slow_clock_starts_after_its_delay`.
