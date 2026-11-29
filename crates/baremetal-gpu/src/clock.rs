@@ -1,5 +1,6 @@
 //! The guest clock shared by the GPU and HLE.
-//! On the native host, `BAREMETAL_CLOCK_SLOW=0.25` advances guest time at quarter speed.
+//! On the native host, `BAREMETAL_CLOCK_SLOW=0.25` advances guest time at quarter speed;
+//! `BAREMETAL_CLOCK_SLOW_AFTER=<seconds>` keeps real speed until that many seconds have passed.
 
 use std::sync::LazyLock;
 #[cfg(not(windows))]
@@ -13,6 +14,8 @@ struct Clock {
     start: Instant,
     utc_at_start: Duration,
     rate: f64,
+    /// Nanoseconds of real speed before `rate` applies.
+    after: u128,
 }
 
 #[cfg(not(windows))]
@@ -26,6 +29,11 @@ static CLOCK: LazyLock<Clock> = LazyLock::new(|| Clock {
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|rate| rate.is_finite() && *rate > 0.0)
         .unwrap_or(1.0),
+    after: std::env::var("BAREMETAL_CLOCK_SLOW_AFTER")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map_or(0, |s| (s * 1e9) as u128),
 });
 
 /// Capture the origin before starting the native title.
@@ -45,9 +53,24 @@ pub fn counter() -> u64 {
     if CLOCK.rate == 1.0 {
         elapsed.min(i64::MAX as u128) as u64
     } else {
-        // shortcut: debug scaling rounds to f64 precision, use fixed-point scaling if long runs need nanosecond precision.
-        (elapsed as f64 * CLOCK.rate) as i64 as u64
+        scaled(elapsed, CLOCK.after, CLOCK.rate)
     }
+}
+
+/// Guest nanoseconds after `elapsed` real ones: real speed for the first `after`, then `rate`.
+/// shortcut: debug scaling rounds to f64 precision, use fixed-point scaling if long runs need nanosecond precision.
+#[cfg(not(windows))]
+fn scaled(elapsed: u128, after: u128, rate: f64) -> u64 {
+    let fast = elapsed.min(after);
+    (fast as f64 + (elapsed - fast) as f64 * rate) as i64 as u64
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn the_slow_clock_starts_after_its_delay() {
+    assert_eq!(scaled(5_000, 10_000, 0.1), 5_000);
+    assert_eq!(scaled(20_000, 10_000, 0.1), 11_000);
+    assert_eq!(scaled(20_000, 0, 0.5), 10_000);
 }
 
 /// Native UTC, projected from the same origin as QPC.
