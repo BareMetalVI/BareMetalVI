@@ -13,6 +13,7 @@
 
 pub mod abi;
 mod host;
+mod minidump;
 #[cfg(target_os = "macos")]
 mod host_posix;
 pub mod modules;

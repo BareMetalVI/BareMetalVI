@@ -427,8 +427,8 @@ pub fn current_import() -> Option<String> {
     let rt = RT.get()?;
     // SAFETY: returns a NUL-terminated name owned by the runtime, or null.
     let p = unsafe { (rt.cur_import)() };
-    // SAFETY: as above.
     (!p.is_null()).then(|| {
+        // SAFETY: `p` is a non-null, NUL-terminated name owned by the runtime.
         unsafe { std::ffi::CStr::from_ptr(p) }
             .to_string_lossy()
             .into_owned()

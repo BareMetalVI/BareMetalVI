@@ -26,6 +26,10 @@ pub mod dump;
 mod run;
 #[cfg(target_arch = "aarch64")]
 pub mod guest;
+#[cfg(target_arch = "x86_64")]
+pub mod pool_watch;
+#[cfg(target_arch = "x86_64")]
+pub mod lookup_exit;
 pub mod teb;
 pub mod threadctl;
 

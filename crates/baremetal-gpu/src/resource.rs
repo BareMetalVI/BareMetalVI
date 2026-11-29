@@ -662,6 +662,21 @@ pub fn use_graphics_memory(alloc: GraphicsAlloc, free: GraphicsFree) {
     let _ = GRAPHICS_MEMORY.set((alloc, free));
 }
 
+static GRAPHICS_BLOCKS: std::sync::OnceLock<(GraphicsAlloc, GraphicsFree)> = std::sync::OnceLock::new();
+
+/// Where small blocks the GPU reads at their CPU address come from (a list's upload memory,
+/// `list::allocate_upload`): the runtime's graphics memory, a few bytes at a time, not zeroed.
+/// Without it they are in the host's heap, above 2^40 and outside every pool, where the native
+/// host's GPU reads zeros.
+pub fn use_graphics_blocks(alloc: GraphicsAlloc, free: GraphicsFree) {
+    let _ = GRAPHICS_BLOCKS.set((alloc, free));
+}
+
+#[cfg(not(windows))]
+pub(crate) fn graphics_blocks() -> Option<(GraphicsAlloc, GraphicsFree)> {
+    GRAPHICS_BLOCKS.get().copied()
+}
+
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 pub type FreeRoutine = extern "system" fn(*mut c_void, u64);
 static ALLOCATOR: std::sync::OnceLock<(AllocRoutine, FreeRoutine)> = std::sync::OnceLock::new();

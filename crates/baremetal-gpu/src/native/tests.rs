@@ -16,6 +16,8 @@ use baremetal_metal::metal::Metal;
 
 #[path = "addr_tests.rs"]
 mod addr_tests;
+#[path = "bvh_tests.rs"]
+mod bvh_tests;
 #[path = "cube_tests.rs"]
 mod cube_tests;
 #[path = "half_load_tests.rs"]
@@ -537,12 +539,13 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
     l.dispatch(1, 1, 1).unwrap();
     walks();
     run(&h, &[&l]);
-    // Two ranges compared (the copies', the output's), and the remapped wrap validated. The
-    // output's entry, mirrored again for the table (the pool table changed), takes its mapping's
-    // signature without a walk where its 16 KiB pages are all in that mapping; they are not where
-    // the title pages here are not aligned to 16 KiB (4 KiB host pages: x86-64 under Rosetta).
+    // The copies' range compared (the output's is not: no mapping under it changed,
+    // `PoolTable::changed_since`), and the remapped wrap validated. The output's entry, mirrored
+    // again for the table (the pool table changed), takes its mapping's signature without a walk
+    // where its 16 KiB pages are all in that mapping; they are not where the title pages here are
+    // not aligned to 16 KiB (4 KiB host pages: x86-64 under Rosetta).
     let reaches_out = !title.va.is_multiple_of(16384);
-    assert_eq!(walks(), 3 + u64::from(reaches_out));
+    assert_eq!(walks(), 2 + u64::from(reaches_out));
     let expect: Vec<u32> = (0..64u32).map(|i| if i < 32 { i * 3 + 1 } else { (i + 68) * 3 + 1 }).collect();
     assert_eq!(title.read::<u32>(dst, 64), expect);
     drop(slots);
@@ -1036,7 +1039,7 @@ fn clear_and_draw_into_render_target() {
             streams: &[VertexStream {
                 slot: 0,
                 stride: 32,
-                per_instance: false,
+                per_instance: false, constant: false,
             }],
             color: &[Format::Rgba8Unorm],
             depth: None,
@@ -1114,7 +1117,7 @@ fn a_draw_tests_against_the_depth_compute_wrote_through_an_unordered_view() {
             vs_layout: None,
             ps_layout: None,
             attributes: &attrs,
-            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false }],
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
             color: &[Format::Rgba8Unorm],
             depth: Some(Format::D32Float),
             depth_test: Some((false, Compare::LessEqual)),
@@ -1203,7 +1206,7 @@ fn depth_plane_srvs_and_render_sampled_twins_read_compute_and_depth_writes() {
             vs_layout: None,
             ps_layout: None,
             attributes: &attrs,
-            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false }],
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
             color: &[Format::Rgba8Unorm],
             depth: None,
             depth_test: None,
@@ -1342,7 +1345,7 @@ fn a_draw_with_no_render_target_is_dropped_alone() {
             streams: &[VertexStream {
                 slot: 0,
                 stride: 32,
-                per_instance: false,
+                per_instance: false, constant: false,
             }],
             color: &[Format::Rgba8Unorm],
             depth: None,
@@ -1641,7 +1644,7 @@ fn triangle_pipeline(h: &Host) -> Rc<<Metal as GraphicsBackend>::RenderPipeline>
         streams: &[VertexStream {
             slot: 0,
             stride: 32,
-            per_instance: false,
+            per_instance: false, constant: false,
         }],
         color: &[Format::Rgba8Unorm],
         depth: None,
@@ -1963,7 +1966,7 @@ fn zero_count_commands_are_not_recorded_and_still_check_pipeline() {
             streams: &[VertexStream {
                 slot: 0,
                 stride: 32,
-                per_instance: false,
+                per_instance: false, constant: false,
             }],
             color: &[Format::Rgba8Unorm],
             depth: None,
@@ -2052,7 +2055,7 @@ fn descending_pool_page_vertex_index_and_blit_spans_render_and_follow_remaps() {
             streams: &[VertexStream {
                 slot: 0,
                 stride: 32,
-                per_instance: false,
+                per_instance: false, constant: false,
             }],
             color: &[Format::Rgba8Unorm],
             depth: None,

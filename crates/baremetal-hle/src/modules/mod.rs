@@ -41,6 +41,8 @@ pub mod xgamesave;
 pub mod xgameui;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod xmem;
+#[cfg(target_os = "macos")]
+pub mod xmem_blocks;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod xmem_physical;
 #[cfg(target_os = "macos")]

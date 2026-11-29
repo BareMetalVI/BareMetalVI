@@ -59,6 +59,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("crates/baremetal-metal/tests/fixtures/mesh_part_ms.dxil", "compiled from mesh_part_ms.hlsl"),
     ("crates/baremetal-metal/tests/fixtures/mesh_part_right_ms.dxil", "compiled from mesh_part_ms.hlsl with RIGHT"),
     ("crates/baremetal-metal/tests/fixtures/uint_fill.dxil", "compiled from uint_fill.hlsl"),
+    ("crates/baremetal-metal/tests/fixtures/water_minmax_fill.dxil", "compiled from water_minmax_fill.hlsl"),
     // shortcut: one source file over the size limit, until it is split into modules.
     ("crates/baremetal-shader/src/emit/lower.rs", "hand-written translator source, over the size limit"),
     ("tools/swizzle/gen_xor_tables.py", "script that generates the swizzle tables"),

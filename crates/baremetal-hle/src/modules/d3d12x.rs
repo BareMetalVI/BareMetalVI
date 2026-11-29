@@ -24,7 +24,10 @@ extern "system" fn create_device(
     }
     // The native GPU reaches title memory through the physical-page pools.
     #[cfg(target_os = "macos")]
-    baremetal_gpu::resource::use_graphics_memory(super::xmem::graphics_alloc, super::xmem::graphics_free);
+    {
+        baremetal_gpu::resource::use_graphics_memory(super::xmem::graphics_alloc, super::xmem::graphics_free);
+        baremetal_gpu::resource::use_graphics_blocks(super::xmem_blocks::block_alloc, super::xmem_blocks::block_free);
+    }
     #[cfg(windows)]
     baremetal_gpu::on_failure(host_gpu_failed);
     let hr = device::create(adapter, parameters, iid, out);

@@ -735,8 +735,19 @@ fn emit_kept(
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, ShaderError> {
     let r = match emit_fast(c, native, p, st, io, res, options, keep, fit) {
-        Err(ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
-            lockstep::retry(c, native, p, io, res, options)
+        Err(ShaderError::Unsupported { what, .. }) if lockstep::fits(native, st, &options) => {
+            let r = lockstep::retry(c, native, p, io, res, options);
+            if r.is_err() && what == lower::SCALAR_LANE_JOIN {
+                // shortcut: lanes that skipped an arm keep their own edge's scalar there, which
+                // is not the console's; until lockstep takes these programs it is what they had.
+                lower::PER_LANE_SCALAR_JOINS.set(true);
+                let fast = emit_fast(c, native, p, st, io, res, options, keep, fit);
+                lower::PER_LANE_SCALAR_JOINS.set(false);
+                // Still refused: lockstep's reason, as before.
+                fast.or(r)
+            } else {
+                r
+            }
         }
         r => r,
     };
@@ -1228,7 +1239,7 @@ mod tests {
     #[test]
     fn thread_count_translation_preserves_compute_refusals() {
         for wave32 in [true, false] {
-            let c = branching_compute(wave32, &[0x7E00_020B]); // v_mov_b32 v0, s11 (UAV dword 3)
+            let c = branching_compute(wave32, &[0x9486_FF00, 0x0008_0008, 0x7E00_0206]); // s_bfe_u64 s[6:7], s[0:1], 0x80008; v_mov_b32 v0, s6
             for thread_counts in [false, true] {
                 let options = Options {
                     thread_counts,
@@ -1239,7 +1250,7 @@ mod tests {
                     matches!(
                         expected,
                         ShaderError::Unsupported {
-                            what: "a descriptor's address or format read as data: a buffer's dword 3 (format and type)",
+                            what: "s_bfe_u64",
                             ..
                         }
                     ),
