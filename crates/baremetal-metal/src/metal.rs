@@ -647,6 +647,67 @@ fn compile_later(job: Job) {
     JOBS.1.notify_one();
 }
 
+/// Completion notification for a new render compile. Its result stays in the Metal cache.
+pub struct RenderCompileWait {
+    ready: std::sync::mpsc::Receiver<()>,
+    started: std::time::Instant,
+    budget: std::time::Duration,
+}
+
+impl RenderCompileWait {
+    pub fn wait(self) {
+        let _ = self.ready.recv_timeout(self.budget.saturating_sub(self.started.elapsed()));
+    }
+}
+
+enum RenderWaitScope {
+    Inline,
+    Capture,
+    Waiting(RenderCompileWait),
+}
+
+thread_local! {
+    static RENDER_WAIT: std::cell::RefCell<RenderWaitScope> = const { std::cell::RefCell::new(RenderWaitScope::Inline) };
+}
+
+/// Captures the wait for a new mesh pipeline instead of waiting during pipeline lookup.
+pub fn defer_render_compile<R>(lookup: impl FnOnce() -> R) -> (R, Option<RenderCompileWait>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RENDER_WAIT.replace(RenderWaitScope::Inline);
+        }
+    }
+    assert!(RENDER_WAIT.with_borrow(|state| matches!(state, RenderWaitScope::Inline)));
+    RENDER_WAIT.replace(RenderWaitScope::Capture);
+    let _reset = Reset;
+    let result = lookup();
+    let wait = match RENDER_WAIT.replace(RenderWaitScope::Inline) {
+        RenderWaitScope::Waiting(wait) => Some(wait),
+        _ => None,
+    };
+    (result, wait)
+}
+
+/// A transient lookup result whose compile wait will be collected by the recording caller.
+pub fn render_compile_wait_pending() -> bool {
+    RENDER_WAIT.with_borrow(|state| matches!(state, RenderWaitScope::Waiting(_)))
+}
+
+fn capture_render_wait(budget: std::time::Duration) -> Option<std::sync::mpsc::Sender<()>> {
+    if budget.is_zero() {
+        return None;
+    }
+    RENDER_WAIT.with_borrow_mut(|state| {
+        if !matches!(state, RenderWaitScope::Capture) {
+            return None;
+        }
+        let (signal, ready) = std::sync::mpsc::channel();
+        *state = RenderWaitScope::Waiting(RenderCompileWait { ready, started: std::time::Instant::now(), budget });
+        Some(signal)
+    })
+}
+
 /// What the job `start` gives makes, on a `pipeline-compile` thread, if it comes within `wait`.
 /// `None` while it is still being made: the same `key` later picks it up, without waiting again
 /// (its draws come many times a frame, and frames after the first would stall on it in turn).
@@ -654,6 +715,7 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
     compiling: &Compiling<T>,
     key: [u8; 32],
     wait: std::time::Duration,
+    mesh: bool,
     start: impl FnOnce() -> Result<J, String>,
 ) -> Result<Option<T>, String> {
     use std::sync::mpsc::RecvTimeoutError;
@@ -663,9 +725,16 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
         None => {
             let job = start()?;
             let (tx, rx) = std::sync::mpsc::channel();
+            let signal = if mesh { capture_render_wait(wait) } else { None };
+            let deferred = signal.is_some();
             compile_later(Box::new(move || {
                 let _ = tx.send(crate::archive::Sendable(job()));
+                drop(signal);
             }));
+            if deferred {
+                compiling.borrow_mut().insert(key, rx);
+                return Ok(None);
+            }
             (rx, wait)
         }
     };
@@ -677,6 +746,37 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
         }
         Err(RecvTimeoutError::Disconnected) => Err("the pipeline's compile thread ended without a result".into()),
     }
+}
+
+#[test]
+fn a_new_mesh_compile_can_be_waited_on_outside_the_lookup() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let compiling = Compiling::<u8>::default();
+    let key = [1; 32];
+    let budget = Duration::from_secs(3);
+    let (release_worker, worker) = mpsc::channel();
+    let (first, wait) = defer_render_compile(|| {
+        within(&compiling, key, budget, true, || Ok(move || {
+            worker.recv_timeout(budget).expect("lookup should return before the worker finishes");
+            7
+        }))
+    });
+    assert_eq!(first.unwrap(), None);
+    assert!(!render_compile_wait_pending(), "capture is scoped to lookup");
+    let wait = wait.expect("the new compile exposes a wait");
+
+    let never_start = || -> Result<fn() -> u8, String> { panic!("already queued") };
+    let (running, another_wait) = defer_render_compile(|| {
+        within(&compiling, key, budget, true, never_start)
+    });
+    assert_eq!(running.unwrap(), None);
+    assert!(another_wait.is_none(), "polling a previous compile does not wait again");
+
+    release_worker.send(()).unwrap();
+    wait.wait();
+    assert_eq!(within(&compiling, key, Duration::ZERO, true, never_start).unwrap(), Some(7));
 }
 
 fn compile_key(dxil: &[u8], layout: Option<&RootLayout>) -> [u8; 32] {
@@ -914,7 +1014,7 @@ impl ComputeBackend for Metal {
         layout: Option<&RootLayout>,
         wait: std::time::Duration,
     ) -> Result<Option<Pipeline>, String> {
-        let made = within(&self.compiling, compile_key(dxil, layout), wait, || {
+        let made = within(&self.compiling, compile_key(dxil, layout), wait, false, || {
             let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
             Ok(move || compiler.compute(&dxil, layout.as_ref()))
         })?;

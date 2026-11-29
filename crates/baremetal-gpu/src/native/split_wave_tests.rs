@@ -3680,6 +3680,42 @@ fn a_guarded_write_keeping_a_value_with_no_form_reads_0_outside_it() {
     assert_eq!(got[16..], [0; 16]);
 }
 
+/// The same guarded write read only through a second, uniform join (`P2 = phi(W, 4)`, `s4` 0 so
+/// the 4 is skipped) before the store: the kept value is reached only through the join's
+/// argument, not by a read of the write. Lanes 1-15 still store the 7 they kept, 16 and up 0
+/// (#153's review: they stored 0, the join was given up in every lane).
+#[test]
+fn a_guarded_write_kept_through_a_second_join_keeps_its_lanes_values() {
+    let w = vec![
+        0xF490_0200,
+        0x0000_0000, // s_memtime s[8:9]
+        0x7E02_0208, // v_mov_b32 v1, s8
+        0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+        0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+        0xBF88_0001, // s_cbranch_execz 1
+        0x7E02_0287, // v_mov_b32 v1, 7 (P1 = phi(timestamp, 7))
+        0x887E_067E, // s_or_b32 exec_lo, exec_lo, s6
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0x7E02_0282, // v_mov_b32 v1, 2 (W keeps P1 in lanes 1-31)
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0
+        0xBF85_0001, // s_cbranch_scc1 1
+        0x7E02_0284, // v_mov_b32 v1, 4 (P2 = phi(W, 4))
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xDC70_8000,
+        0x0002_0103, // global_store_dword v3, v1, s[2:3]
+        S_ENDPGM,
+    ];
+    assert_eq!(refusal32(&w), None);
+    let got = run32(&w, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[0], 2);
+    assert_eq!(got[1..16], [7; 15]);
+    assert_eq!(got[16..], [0; 16]);
+}
+
 /// A loop lane `l` leaves after `max(1, l & 7)` passes (#5). In it `s8` gathers the lanes that
 /// left (`s_or` of VCC each pass) and `s9` is `~EXEC`, both rewritten each pass; `read` takes
 /// one of them after the loop, which every lane reaches. The console holds what the wave's last

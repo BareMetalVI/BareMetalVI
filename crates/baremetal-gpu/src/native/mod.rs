@@ -49,8 +49,10 @@ impl PassWindow {
         self.armed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(crate) fn opened(&self) -> bool {
-        self.left.load(std::sync::atomic::Ordering::Relaxed) != i64::MIN
+    /// The open window's presents to go: `i64::MIN` before the first window, below 0 once one
+    /// has closed.
+    pub(crate) fn left(&self) -> i64 {
+        self.left.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn open(&self, presents: i64) {
@@ -93,12 +95,12 @@ fn an_armed_pass_window_opens_at_the_named_shaders_work_only() {
     assert!(w.arm());
     assert!(!w.arm());
     assert!(w.work(2, || None).is_none());
-    assert!(w.armed() && !w.opened());
+    assert!(w.armed() && w.left() == i64::MIN);
     assert_eq!(w.work(2, || Some("a".into())).as_deref(), Some("a"));
-    assert!(w.opened() && !w.armed());
+    assert!(w.left() == 2 && !w.armed());
     assert!(w.work(2, || panic!("asked after opening")).is_none());
     assert_eq!([w.present(), w.present(), w.present(), w.present()], [Some(2), Some(1), Some(0), None]);
-    assert!(w.opened());
+    assert_eq!(w.left(), -1, "closed: a key may open another");
 }
 
 #[cfg(target_os = "macos")]
@@ -139,7 +141,7 @@ pub type Host = host::NativeHost<baremetal_metal::metal::Metal>;
 
 #[cfg(target_os = "macos")]
 pub use glue::{
-    create_layer, frame_stats, frames_presented, last_frame, pool_observer, pools, prepare_compute, set_event_hook,
+    create_layer, frame_stats, frames_presented, last_frame, pass_key, pool_observer, pools, prepare_compute, set_event_hook,
     set_layer, shader_stats,
 };
 
