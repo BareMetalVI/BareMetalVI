@@ -2577,21 +2577,30 @@ mod tests {
                 std::alloc::dealloc(start, std::alloc::Layout::from_size_align(len + 16, 16).unwrap());
             }
         }
+        // Whether `at` was pushed to `list` after its first `mark` entries. The allocator hands
+        // a freed block straight back, so an address can be there already from earlier.
+        fn since(list: &Mutex<Vec<usize>>, mark: usize, at: usize) -> bool {
+            list.lock().unwrap()[mark..].contains(&at)
+        }
+        let len = |list: &Mutex<Vec<usize>>| list.lock().unwrap().len();
         crate::resource::use_graphics_blocks(alloc, free);
+        let handed = len(&HANDED);
         let upload = Upload::new(100).unwrap();
         let at = upload.start();
-        assert!(HANDED.lock().unwrap().contains(&(at as usize)), "not a graphics block: {at:p}");
+        assert!(since(&HANDED, handed, at as usize), "not a graphics block: {at:p}");
         // SAFETY: 100 bytes of the upload.
         assert!(unsafe { std::slice::from_raw_parts(at, 100) }.iter().all(|&b| b == 0));
+        let freed = len(&FREED);
         drop(upload);
-        assert!(FREED.lock().unwrap().contains(&(at as usize)));
+        assert!(since(&FREED, freed, at as usize), "given back with the upload");
         // A list's reset gives it to the allocator it recorded with, whose reset frees it.
         let kept = Upload::new(64).unwrap();
         let at = kept.start() as usize;
+        let freed = len(&FREED);
         give_to_allocator(0x1234_5000, vec![kept]);
-        assert!(!FREED.lock().unwrap().contains(&at), "freed at the list's reset");
+        assert!(!since(&FREED, freed, at), "freed at the list's reset");
         allocator_frees(0x1234_5000);
-        assert!(FREED.lock().unwrap().contains(&at), "kept past the allocator's reset");
+        assert!(since(&FREED, freed, at), "kept past the allocator's reset");
     }
 
     #[test]
