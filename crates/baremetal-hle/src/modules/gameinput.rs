@@ -449,7 +449,6 @@ impl Hub {
         let (pads, keys) = {
             let mut source = lock(&self.source);
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            self.state().slow.dead_zones(&mut pads);
             #[cfg(any(test, feature = "diagnostics"))]
             {
                 let scripted = source.scripted_keys();
@@ -508,17 +507,18 @@ impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
-        pads: [Option<PadState>; PADS],
+        mut pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
     ) -> Vec<Event> {
         let now = now();
+        self.slow.dead_zones(&mut pads);
         let mut events = std::mem::take(&mut self.pending);
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             let pad = self.slow.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| stand_in_pad(&keys));
+        let fallback = (!any_pad).then(|| stand_in_pad(&keys, &self.slow));
         let fallback = self.slow.latch(FALLBACK, fallback, now);
         self.update(devices, FALLBACK, fallback.map(Value::Pad), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -777,14 +777,16 @@ pub fn release_live_pad() {
 
 /// Stand-in pad state: on macOS, merges any live physical `GCController` pad
 /// with the keyboard and `BAREMETAL_KEYS`; on Windows, keyboard fallback only.
-fn stand_in_pad(keys: &[KeyState]) -> PadState {
+/// The controller's sticks go through the dead zone first (`BAREMETAL_STICK_DEADZONE`).
+fn stand_in_pad(keys: &[KeyState], slow: &slow::Slow) -> PadState {
     let kb = fallback(keys);
     #[cfg(not(windows))]
     {
-        merge_pad(*lock(&LIVE_PAD), kb)
+        merge_pad(slow.dead_zone_pad(*lock(&LIVE_PAD)), kb)
     }
     #[cfg(windows)]
     {
+        let _ = slow;
         kb
     }
 }
@@ -2159,6 +2161,29 @@ mod tests {
         };
         assert_eq!(pad_from_snapshot(both).buttons, VIEW | A);
         assert_eq!(pad_from_snapshot(ControllerSnapshot::default()).buttons, 0);
+    }
+
+    #[cfg(not(windows))]
+    /// `BAREMETAL_STICK_DEADZONE` reaches the macOS controller, the one host pad this port has.
+    #[test]
+    fn live_controller_stick_inside_the_dead_zone_reads_centred() {
+        let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        release_live_keys();
+        release_live_pad();
+        let hub = Hub::new(host());
+        hub.state().slow = slow::dead_zone_for_tests(0.25);
+        set_live_pad(ControllerSnapshot {
+            left_x: 0.2,
+            right_y: -1.0,
+            ..Default::default()
+        });
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let p = pad(r);
+        release(r);
+        release_live_pad();
+        assert_eq!((p.left_x, p.left_y), (0.0, 0.0));
+        assert_eq!(p.right_y, -1.0);
     }
 
     #[cfg(not(windows))]

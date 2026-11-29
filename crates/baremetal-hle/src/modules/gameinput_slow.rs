@@ -151,13 +151,19 @@ impl Slow {
 
     /// Host pads' sticks through the dead zone.
     pub(super) fn dead_zones(&self, pads: &mut [Option<PadState>; PADS]) {
-        if self.dead_zone <= 0.0 {
-            return;
-        }
         for pad in pads.iter_mut().flatten() {
+            *pad = self.dead_zone_pad(*pad);
+        }
+    }
+
+    /// One pad's sticks through the dead zone (the macOS controller before it is merged with
+    /// the keyboard's stand-in sticks, so drift at rest does not offset them).
+    pub(super) fn dead_zone_pad(&self, mut pad: PadState) -> PadState {
+        if self.dead_zone > 0.0 {
             (pad.left_x, pad.left_y) = dead_zone(pad.left_x, pad.left_y, self.dead_zone);
             (pad.right_x, pad.right_y) = dead_zone(pad.right_x, pad.right_y, self.dead_zone);
         }
+        pad
     }
 
     /// Device `index`'s gamepad state as its next reading shows it.
@@ -187,6 +193,14 @@ impl Slow {
         {
             latch.hand_out(now);
         }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+pub(super) fn dead_zone_for_tests(zone: f32) -> Slow {
+    Slow {
+        dead_zone: zone,
+        ..Slow::default()
     }
 }
 
