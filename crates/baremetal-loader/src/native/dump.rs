@@ -200,11 +200,19 @@ fn resident(at: usize, len: usize) -> bool {
     unsafe extern "C" {
         fn mincore(addr: *const std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
     }
-    let mut pages = vec![0u8; len.div_ceil(0x1000)];
-    // SAFETY: `pages` has one byte per page of the range.
-    unsafe {
-        mincore(at as *const _, len, pages.as_mut_ptr()) == 0 && pages.iter().any(|&b| b & 1 != 0)
-    }
+    let page = baremetal_platform::mem::page_size();
+    let (first, count) = page_span(at, len, page);
+    let mut pages = vec![0u8; count];
+    // SAFETY: `pages` has one byte per page the range touches, which is what `mincore` writes.
+    let ok = unsafe { mincore(first as *const _, count * page, pages.as_mut_ptr()) } == 0;
+    ok && pages.iter().any(|&b| b & 1 != 0)
+}
+
+/// The first page of `[at, at + len)` and how many pages it touches. `mincore` writes a byte for
+/// each, from the page that holds `at`, so an unaligned range touches one more than `len` fills.
+fn page_span(at: usize, len: usize, page: usize) -> (usize, usize) {
+    let first = at & !(page - 1);
+    (first, (at + len - first).div_ceil(page))
 }
 
 /// Reads `out.len()` qwords from `at`, if the kernel can.
@@ -1094,6 +1102,16 @@ mod tests {
         // Not for an object in another slot, nor for another generation.
         assert!(descriptors_in(&words, 0x9000, h, &[0x20000], &read32).is_empty());
         assert!(descriptors_in(&words, 0x9000, Handle { generation: 5, ..h }, &[object], &read32).is_empty());
+    }
+
+    /// A range counts every page it touches, from the one holding its start (#167): before, an
+    /// unaligned range got a byte too few, and `mincore` wrote past the buffer.
+    #[test]
+    fn a_range_counts_every_page_it_touches() {
+        assert_eq!(page_span(0x4000, 0x2000, 0x1000), (0x4000, 2));
+        assert_eq!(page_span(0x4008, 0x2000, 0x1000), (0x4000, 3));
+        assert_eq!(page_span(0x4ff8, 16, 0x1000), (0x4000, 2));
+        assert_eq!(page_span(0x4008, 16, 0x4000), (0x4000, 1));
     }
 
     #[test]

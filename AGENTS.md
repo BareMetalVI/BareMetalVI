@@ -29,7 +29,7 @@ export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
 cargo build --release --target x86_64-apple-darwin -p baremetal
 ```
 
-Before opening a PR, run what CI runs (CI is Windows, so lint for a Windows target):
+Before opening a PR, run what CI runs (CI runs `tools/macos/verify.sh full` on a self-hosted Mac, and lints for a Windows target):
 
 ```bash
 cargo test -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask
