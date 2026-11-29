@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dev]
 
 permissions:
   contents: read
@@ -21,6 +21,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
+      # The pinned toolchain's bin first, or a Homebrew rustc shadows it.
+      - run: echo "$(rustup run 1.98.1 rustc --print sysroot)/bin" >> "$GITHUB_PATH"
       - name: Cargo target-directory script regressions (Bash 3.2)
         run: /bin/bash tools/macos/tests/target-directory.sh
       - name: Default console model by RAM (Bash 3.2)
@@ -60,4 +62,8 @@ jobs:
           echo "$(rustup run 1.98.1 rustc --print sysroot)/bin" >> "$GITHUB_PATH"
       # Test suites, asset policy and Clippy for the Windows target.
       - name: Verify
-        run: tools/macos/verify.sh full
+        run: nice tools/macos/verify.sh full
+      - name: xtask tests
+        run: nice cargo test -p xtask --locked
+      - name: Clippy, diagnostics build
+        run: nice cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-gnullvm -- -D warnings
