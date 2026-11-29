@@ -1206,6 +1206,15 @@ impl<'a> Lanes<'a> {
                                 return Some(c);
                             }
                         }
+                        // Two constants' halves packed (a lighting program's `s_pack_ll_b32_b16
+                        // exec_lo, 1, 1`, issue #1): `ll` the low halves, `lh` a's low and c's
+                        // high, `hl` a's high and c's low, `hh` the high halves.
+                        ("s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hl_b32_b16" | "s_pack_hh_b32_b16", [a, c]) => {
+                            let (a, c) = (Self::half_const(a)?, Self::half_const(c)?);
+                            let half = |x: u32, high: bool| if high { x >> 16 } else { x & 0xFFFF };
+                            let kind = &inst.name()[7..9];
+                            return Some(half(a, kind.starts_with('h')) | half(c, kind.ends_with('h')) << 16);
+                        }
                         ("s_movk_i32", _) => {
                             if let Some(x) = imm {
                                 return Some(i32::from(*x as i16) as u32);

@@ -15,7 +15,7 @@
 use super::host::NativeHost;
 use super::list::{Binding, ComputePso, NativeList};
 use super::memory::PoolTable;
-use crate::hold::{Held, Item, ValueWait, World};
+use crate::hold::{Held, HoldKind, Item, ValueWait, World};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -49,7 +49,7 @@ impl From<Wait> for ValueWait {
 /// A title list: the recording [`NativeList`] plus the segments cut off it at waits recorded after
 /// commands, each with the waits at its start.
 pub struct TitleList<B: GraphicsBackend> {
-    done: Vec<(NativeList<B>, Vec<Wait>)>,
+    pub(super) done: Vec<(NativeList<B>, Vec<Wait>)>,
     /// The list the calls record into, and the waits at its start.
     pub list: NativeList<B>,
     waits: Vec<Wait>,
@@ -69,6 +69,9 @@ pub struct TitleList<B: GraphicsBackend> {
     /// its draw, and the title resources bound as targets (for the target trace).
     pub strides: Vec<u32>,
     pub target_keys: Vec<usize>,
+    /// List-local root tables, heaps, and cached draw/dispatch commands recorded without `TITLE`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fast: super::list_local::FastState<B>,
 }
 
 /// The formats of a draw's bound colour and depth targets.
@@ -91,6 +94,8 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             targets_ready: true,
             strides: Vec::new(),
             target_keys: Vec::new(),
+            #[cfg(target_os = "macos")]
+            fast: super::list_local::FastState::default(),
         }
     }
 }
@@ -104,7 +109,11 @@ impl<B: GraphicsBackend> TitleList<B> {
     /// A wait recorded at the current position: at the start of the segment if it has no commands
     /// yet, else the segment ends here and the wait starts the next one (state carries over).
     pub fn wait(&mut self, w: Wait) {
-        if !self.list.is_empty() {
+        #[cfg(target_os = "macos")]
+        let has_fast = self.fast.segment_has_cmds(self.done.len());
+        #[cfg(not(target_os = "macos"))]
+        let has_fast = false;
+        if !self.list.is_empty() || has_fast {
             let segment = self.list.cut();
             self.done
                 .push((segment, std::mem::replace(&mut self.waits, vec![w])));
@@ -112,6 +121,11 @@ impl<B: GraphicsBackend> TitleList<B> {
         } else {
             self.waits.push(w);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn waits_slice(&self) -> &[Wait] {
+        &self.waits
     }
 
     /// The segments a submission runs, in order (copies: the title may reset and re-record).
@@ -139,6 +153,8 @@ pub struct Stats {
     pub refused: u64,
     /// Segments that waited for a memory value before they ran.
     pub waited: u64,
+    /// Held waits broken after `BAREMETAL_HOLD_LIMIT` ([`Title::hold_limit`]).
+    pub broken: u64,
     /// Title textures detiled (again) because their memory changed.
     pub detiles: u64,
     /// Textures whose layout the host cannot detile (counted once per content).
@@ -191,6 +207,7 @@ pub mod why {
     pub const NO_THREADS: &str = "a compute shader without a thread group size";
     pub const NO_COMPUTE: &str = "a compute pipeline without a compute shader";
     pub const NO_VERTEX: &str = "a graphics pipeline without a vertex shader";
+    pub const BUILDER_HELD: &str = "a BVH builder pipeline was not made, so every dispatch of the builder is dropped";
 
     /// Whether `why` is a put-off pipeline (made later), not a refused one.
     pub fn is_put_off(why: &str) -> bool {
@@ -212,6 +229,8 @@ impl<B: GraphicsBackend> Clone for Pipe<B> {
     }
 }
 
+pub type GuessKey = (Vec<u32>, bool);
+
 /// The shaders of a guessed pipeline and the host pipelines made from them so far.
 pub struct Guessed<B: GraphicsBackend> {
     pub vs: Arc<baremetal_shader::emit::HostShader>,
@@ -222,8 +241,8 @@ pub struct Guessed<B: GraphicsBackend> {
     /// The vertex shader's container, translated again for rectangle lists at the first such draw.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) vs_source: Arc<crate::pipeline::Shader>,
-    /// By the formats and strides they were made for.
-    pub made: std::cell::RefCell<HashMap<String, Pipe<B>>>,
+    /// By the strides and rectangle-strip flag they were made for.
+    pub made: std::cell::RefCell<HashMap<GuessKey, Pipe<B>>>,
 }
 
 /// An operation that must keep its place between list submissions in the held FIFO.
@@ -337,9 +356,54 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     next_action: usize,
     /// The highest value each fence was told to reach, and when that changed (diagnostics).
     requested: HashMap<usize, (u64, std::time::Instant)>,
-    /// Unique wait tokens retain fence instances independently of title address reuse.
-    waiting: HashMap<usize, Rc<B::Fence>>,
+    /// Unique wait tokens retain fence instances independently of title address reuse, with the
+    /// title fence key they were made for (diagnostics).
+    waiting: HashMap<usize, (usize, Rc<B::Fence>)>,
+    /// How long a queue head may stay held before its wait is broken (`BAREMETAL_HOLD_LIMIT`,
+    /// seconds; unset or `0`, the default, never breaks). See [`Self::pump`].
+    pub(super) hold_limit: Option<std::time::Duration>,
     pub stats: Stats,
+}
+
+/// How long a signal or present must have been held for `BAREMETAL_TRACE_HOLD` to log it.
+const TRACE_ACTION_HOLD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `BAREMETAL_HOLD_LIMIT` read as a limit: none when unset, `0` or not a number. Off by default:
+/// in a world load (M5 Max, 2026-11-28) waits that went on by themselves were held for up to
+/// 29.6 s, and a 20 s limit broke one of them, after which the run drew no frame again.
+fn parse_hold_limit(value: Option<&str>) -> Option<std::time::Duration> {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        None | Some(0) => None,
+        Some(n) => Some(std::time::Duration::from_secs(n)),
+    }
+}
+
+/// What holds a queue head, for the log: a value wait's address, comparison, reference, mask and
+/// current value; a fence wait's title fence, value and how far the GPU got.
+fn hold_text(kind: &HoldKind, read: &dyn Fn(u64, u8) -> Option<u64>, fence: &dyn Fn(usize) -> Option<(usize, u64)>) -> String {
+    match kind {
+        HoldKind::Value(waits) => {
+            let waits: Vec<String> = waits
+                .iter()
+                .map(|w| {
+                    format!(
+                        "{:#x} cmp {} ref {:#x} mask {:#x} now {:?}",
+                        w.address,
+                        w.comparison,
+                        w.reference,
+                        w.mask,
+                        read(w.address, w.bytes)
+                    )
+                })
+                .collect();
+            format!("value wait {waits:?}")
+        }
+        HoldKind::Fence { token, value } => match fence(*token) {
+            Some((key, done)) => format!("fence {key:#x} wait for {value}, GPU at {done}"),
+            None => format!("fence wait for {value} (fence gone)"),
+        },
+        HoldKind::Action { .. } => "a signal or present not queued yet".to_string(),
+    }
 }
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
@@ -391,6 +455,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             fences: HashMap::new(),
             requested: HashMap::new(),
             waiting: HashMap::new(),
+            hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
             held: Held::new(),
             actions: HashMap::new(),
             next_action: 0,
@@ -519,7 +584,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.held.holds_work(queue) || self.host.backend.completed(&f) < value {
             let token = self.next_action;
             self.next_action += 1;
-            self.waiting.insert(token, f);
+            self.waiting.insert(token, (fence, f));
             self.held.push(queue, Item::FenceWait(token, value));
         }
         self.pump();
@@ -544,6 +609,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             queues,
             waiting,
             held,
+            hold_limit,
             actions,
             stats,
             back,
@@ -552,10 +618,35 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         } = self;
         let memory = host.memory();
         let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
+        let fence_of = |token: usize, waiting: &HashMap<usize, (usize, Rc<B::Fence>)>| {
+            waiting.get(&token).map(|(key, f)| (*key, host.backend.completed(f)))
+        };
+        // A last resort, set by hand, against a wait nothing will satisfy (a GPU that stopped
+        // reporting, a value write that was lost): the title's watchdog ends the run some 25 s
+        // after its fences stop moving (#10), so a head held past `hold_limit` goes on as if its
+        // wait held. Off unless `BAREMETAL_HOLD_LIMIT` is set: slow waits that go on by themselves
+        // can be held nearly as long ([`parse_hold_limit`]).
+        // shortcut: host policy, not console behaviour (a console wait is never broken); logged as
+        // an error each time, so a run that needs it shows it.
+        if let Some(limit) = *hold_limit {
+            for b in held.break_held_longer_than(limit) {
+                stats.broken += 1;
+                tracing::error!(
+                    "a held wait was broken after {:.1?} (last resort, BAREMETAL_HOLD_LIMIT): queue {:#x}, {} held, {}",
+                    b.held_for,
+                    b.queue,
+                    b.items,
+                    hold_text(&b.kind, &read, &|t| fence_of(t, waiting))
+                );
+                if let HoldKind::Fence { token, .. } = b.kind {
+                    waiting.remove(&token);
+                }
+            }
+        }
         let fence = |f: usize| {
             waiting
                 .get(&f)
-                .map_or(0, |fence| host.backend.completed(fence))
+                .map_or(0, |(_, fence)| host.backend.completed(fence))
         };
         let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
             stats.pieces += 1;
@@ -602,6 +693,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             signal: &mut signal,
         });
         stats.waited += done.waited.len() as u64;
+        if env_set!("BAREMETAL_TRACE_HOLD") {
+            // Value and fence waits each time; a signal or present only once it has been held a
+            // second: a present waits for a drawable most frames, and those lines would bury the
+            // rest (a headless run of 3,200 frames had 3,202 of them against 31 value waits).
+            for (queue, kind) in done.held.iter().filter(|(_, k)| !matches!(k, HoldKind::Action { .. })) {
+                let what = hold_text(kind, &read, &|t| fence_of(t, waiting));
+                tracing::info!("hold: queue {queue:#x} held on {what}");
+            }
+            for (queue, kind, held_for) in &done.released {
+                if matches!(kind, HoldKind::Action { .. }) && *held_for < TRACE_ACTION_HOLD {
+                    continue;
+                }
+                let what = hold_text(kind, &read, &|t| fence_of(t, waiting));
+                tracing::info!("hold: queue {queue:#x} released after {held_for:.1?} ({what})");
+            }
+        }
         for token in done.retired_waits {
             waiting.remove(&token);
         }
@@ -627,26 +734,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .collect();
         let memory = self.host.memory();
         let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
+        let fence = |token: usize| self.waiting.get(&token).map(|(key, f)| (*key, self.host.backend.completed(f)));
         out.extend(self
             .held
-            .blocked(&read)
+            .holds(&read)
             .into_iter()
-            .filter(|(.., since, _)| *since >= limit)
-            .map(|(q, items, since, unmet)| {
-                let waits: Vec<String> = unmet
-                    .iter()
-                    .map(|w| {
-                        format!(
-                            "{:#x} cmp {} ref {:#x} mask {:#x} now {:?}",
-                            w.address,
-                            w.comparison,
-                            w.reference,
-                            w.mask,
-                            read(w.address, w.bytes)
-                        )
-                    })
-                    .collect();
-                format!("queue {q:#x}: {items} held, head for {since:.1?}, waits {waits:?}")
+            .filter(|h| h.held_for >= limit)
+            .map(|h| {
+                format!(
+                    "queue {:#x}: {} held, head for {:.1?}, {}",
+                    h.queue,
+                    h.items,
+                    h.held_for,
+                    hold_text(&h.kind, &read, &fence)
+                )
             }));
         out
     }
@@ -808,5 +909,34 @@ mod timer_cpu_tests {
         assert!(t.timer_needed());
         t.forget_fence(3);
         assert!(!t.timer_needed());
+    }
+
+    /// A queue wait for a fence nothing signals holds its queue until `hold_limit`, then goes
+    /// on (#10), counted; with no limit it stays held.
+    #[test]
+    fn a_wait_nothing_satisfies_is_broken_after_the_limit() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.hold_limit = None;
+        t.wait_queue(1, 2, 0, 5);
+        for _ in 0..3 {
+            t.pump();
+        }
+        assert!(t.holds(), "no limit: held for good");
+        assert_eq!(t.stats.broken, 0);
+        let line = &t.stuck(std::time::Duration::ZERO)[0];
+        assert!(line.starts_with("queue 0x1: 1 held, head for ") && line.ends_with(", fence 0x2 wait for 5, GPU at 0"), "{line}");
+        t.hold_limit = Some(std::time::Duration::ZERO);
+        t.pump();
+        assert!(!t.holds(), "the wait was broken");
+        assert_eq!(t.stats.broken, 1);
+        assert!(t.waiting.is_empty(), "the broken wait's fence is let go");
+    }
+
+    #[test]
+    fn the_hold_limit_is_off_unless_set() {
+        assert_eq!(parse_hold_limit(None), None);
+        assert_eq!(parse_hold_limit(Some("0")), None);
+        assert_eq!(parse_hold_limit(Some("soon")), None);
+        assert_eq!(parse_hold_limit(Some(" 45 ")), Some(std::time::Duration::from_secs(45)));
     }
 }

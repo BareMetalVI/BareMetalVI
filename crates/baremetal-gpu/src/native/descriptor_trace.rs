@@ -2,10 +2,12 @@
 //! stores, which no device call reports. `NativeHost::remirror_tables` compares the records of
 //! each bound table with those it last mirrored at every draw and dispatch; this counts, per heap,
 //! the records it checked and those it found changed, and per submission the most changed. The
-//! frame log prints the counts since its last line. Off, the cost is one read of the switch per
-//! table remirror and per submission.
+//! frame log prints the counts since its last line. It also counts the tables checked again in a
+//! submission that already checked them, root slot 0 apart from the others, and how many of those
+//! had changed records since (#15): records a submission's earlier draws read and its later draws
+//! find changed. Off, the cost is one read of the switch per table remirror and per submission.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 /// Whether the trace is on (any value of the variable).
@@ -29,6 +31,14 @@ pub(crate) struct Heap {
     pub changed: u64,
 }
 
+/// Tables a submission checked again (#15): how many, how many had changed records, and those records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Repeat {
+    pub tables: u64,
+    pub changed_tables: u64,
+    pub records: u64,
+}
+
 /// Remirror counts since the last summary.
 #[derive(Debug, Default)]
 pub(crate) struct Counts {
@@ -38,6 +48,10 @@ pub(crate) struct Counts {
     /// Changed in the submission under way, and the most in one submission.
     current: u64,
     pub most: u64,
+    /// Root slot 0, then every other slot.
+    pub repeats: [Repeat; 2],
+    /// The tables (heap, first, end) checked in the submission under way.
+    seen: HashSet<(u64, usize, usize)>,
 }
 
 impl Counts {
@@ -49,8 +63,21 @@ impl Counts {
         self.current += changed;
     }
 
+    /// Table `at..end` of heap `heap`, bound at root slot `slot`, was checked: again, if this
+    /// submission checked it before, with `changed` records found changed.
+    pub(crate) fn table(&mut self, heap: u64, slot: usize, at: usize, end: usize, changed: u64) {
+        if self.seen.insert((heap, at, end)) {
+            return;
+        }
+        let r = &mut self.repeats[usize::from(slot != 0)];
+        r.tables += 1;
+        r.changed_tables += u64::from(changed != 0);
+        r.records += changed;
+    }
+
     /// A submission ended.
     pub(crate) fn submitted(&mut self) {
+        self.seen.clear();
         self.submissions += 1;
         self.most = self.most.max(self.current);
         self.current = 0;
@@ -67,31 +94,33 @@ impl Counts {
             .iter()
             .map(|(at, h)| format!("{at:#x} {} of {}", h.changed, h.checked))
             .collect();
+        let again = |r: &Repeat| format!("{} tables, {} with changes, {} records", r.tables, r.changed_tables, r.records);
         format!(
             "{changed} records changed of {checked} checked over {frames} frames ({} a frame), \
-             {} submissions, most in one {}; by heap (changed of checked): {}",
+             {} submissions, most in one {}; checked again in the same submission: slot 0 {}, \
+             other slots {}; by heap (changed of checked): {}",
             changed / frames.max(1),
             self.submissions,
             self.most,
+            again(&self.repeats[0]),
+            again(&self.repeats[1]),
             by_heap.join(", ")
         )
     }
 }
 
 fn counts() -> std::sync::MutexGuard<'static, Counts> {
-    static COUNTS: Mutex<Counts> = Mutex::new(Counts {
-        heaps: BTreeMap::new(),
-        submissions: 0,
-        current: 0,
-        most: 0,
-    });
+    static COUNTS: std::sync::LazyLock<Mutex<Counts>> = std::sync::LazyLock::new(Mutex::default);
     COUNTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A table remirror of heap `heap` checked `checked` records and found `changed` changed.
-pub(crate) fn record(heap: u64, checked: u64, changed: u64) {
+/// A table remirror of heap `heap` (entries `at..end`, root slot `slot`) checked `checked` records
+/// and found `changed` changed; a table skipped as clean checked none.
+pub(crate) fn record(heap: u64, slot: usize, (at, end): (usize, usize), checked: u64, changed: u64) {
     if on() {
-        counts().add(heap, checked, changed);
+        let mut c = counts();
+        c.add(heap, checked, changed);
+        c.table(heap, slot, at, end, changed);
     }
 }
 
@@ -176,12 +205,30 @@ mod tests {
         assert_eq!(
             c.summary(4),
             "12 records changed of 56 checked over 4 frames (3 a frame), 3 submissions, most in \
-             one 9; by heap (changed of checked): 0x2000 8 of 24, 0x1000 4 of 32"
+             one 9; checked again in the same submission: slot 0 0 tables, 0 with changes, 0 \
+             records, other slots 0 tables, 0 with changes, 0 records; by heap (changed of \
+             checked): 0x2000 8 of 24, 0x1000 4 of 32"
         );
         assert!(
             Counts::default()
                 .summary(0)
                 .starts_with("0 records changed of 0 checked")
         );
+    }
+
+    #[test]
+    fn tables_checked_again_in_a_submission_count_by_slot() {
+        let mut c = Counts::default();
+        c.table(0x1000, 0, 8, 24, 0);
+        c.table(0x1000, 0, 8, 24, 3);
+        c.table(0x1000, 0, 8, 24, 0);
+        c.table(0x1000, 2, 0, 4, 1);
+        c.table(0x1000, 2, 0, 4, 2);
+        assert_eq!(c.repeats[0], Repeat { tables: 2, changed_tables: 1, records: 3 });
+        assert_eq!(c.repeats[1], Repeat { tables: 1, changed_tables: 1, records: 2 });
+        // A new submission checks each table a first time again.
+        c.submitted();
+        c.table(0x1000, 0, 8, 24, 5);
+        assert_eq!(c.repeats[0].tables, 2);
     }
 }

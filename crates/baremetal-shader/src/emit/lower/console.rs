@@ -18,6 +18,7 @@ pub(super) fn retry_reason(why: &str) -> bool {
             | "LDS shared in a wave the host splits, in divergent code"
             | "a lane-mask join of an untracked mask"
             | "a lane mask holding lanes elsewhere read as data"
+            | "a lane mask read after a loop its lanes leave at different passes"
             | "a whole-wave section step the simulation does not follow"
             | "an opaque lane mask"
             | "a constant lane mask"

@@ -62,7 +62,8 @@ launch() {
   fixture "$target"
   run_script run-native.sh --console series-x "$@" "$input"
   [[ "$rc" == "${CHILD_STATUS:-0}" ]] || fail "child status: $rc"
-  printf '%s\n' "$target/x86_64-apple-darwin/release/baremetal" run --execute --console series-x "$@" --unimplemented zero "$input" > "$root/expected"
+  /usr/bin/plutil -lint "$target/x86_64-apple-darwin/release/baremetal.app/Contents/Info.plist" >/dev/null || fail "invalid Info.plist"
+  printf '%s\n' "$target/x86_64-apple-darwin/release/baremetal.app/Contents/MacOS/baremetal" run --execute --console series-x "$@" --unimplemented zero "$input" > "$root/expected"
   cmp "$RECORD" "$root/expected" || fail "wrong executable or arguments"
 }
 
@@ -263,6 +264,56 @@ test_launch_without_cargo() {
   contains 'Cargo is not on your PATH'
   contains 'https://rustup.rs'
 }
+test_game_mode_bundle() {
+  launch "$default"
+  local plist="$default/x86_64-apple-darwin/release/baremetal.app/Contents/Info.plist"
+  [[ $(/usr/bin/plutil -extract LSApplicationCategoryType raw -o - "$plist") == "public.app-category.games" ]] || fail "wrong category"
+  [[ $(/usr/bin/plutil -extract LSSupportsGameMode raw -o - "$plist") == "true" ]] || fail "Game Mode not enabled"
+  [[ $(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$plist") == "baremetal" ]] || fail "wrong bundle executable"
+  [[ $(/usr/bin/plutil -extract CFBundleName raw -o - "$plist") == "baremetal" ]] || fail "wrong bundle name"
+  # Rebuilding baremetal refreshes the staged bundle copy on the next run.
+  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'UPDATED'
+#!/bin/bash
+printf 'updated:%s\n' "$0" > "$RECORD"
+exit 0
+UPDATED
+  chmod +x "$default/x86_64-apple-darwin/release/baremetal"
+  run_script run-native.sh --console series-s "$input"
+  [[ "$rc" == 0 ]] || fail "re-run failed: $rc"
+  [[ $(cat "$RECORD") == "updated:$default/x86_64-apple-darwin/release/baremetal.app/Contents/MacOS/baremetal" ]] || fail "bundle copy was not refreshed"
+
+  # On a real Mach-O binary, ad-hoc codesign rewrites Contents/MacOS/baremetal so `cmp -s`
+  # differs; the SHA-256 stamp (kept outside Contents/ so strict bundle verification stays
+  # clean across rebuilds) must avoid re-signing unchanged builds and retry if signing fails.
+  local macho_dir="$root/macho-check"
+  mkdir -p "$macho_dir"
+  cp /usr/bin/true "$macho_dir/baremetal"
+  local staged1 staged2 inode1 inode2
+  staged1=$(source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal") || fail "macho stage 1 failed"
+  if [[ -x /usr/bin/codesign ]]; then
+    if cmp -s "$macho_dir/baremetal" "$staged1"; then
+      fail "expected codesign to rewrite the ad-hoc signature of Mach-O bundle binary"
+    fi
+    /usr/bin/codesign --verify --deep --strict "$macho_dir/baremetal.app" || fail "strict codesign verify failed after stage 1"
+  fi
+  inode1=$(stat -f '%i' "$staged1")
+  staged2=$(source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal") || fail "macho stage 2 failed"
+  inode2=$(stat -f '%i' "$staged2")
+  [[ "$inode1" == "$inode2" ]] || fail "unchanged Mach-O binary was deleted and re-signed ($inode1 != $inode2)"
+  if [[ -x /usr/bin/codesign ]]; then
+    cp /usr/bin/false "$macho_dir/baremetal"
+    (source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal" >/dev/null) || fail "macho rebuild stage failed"
+    /usr/bin/codesign --verify --deep --strict "$macho_dir/baremetal.app" || fail "strict codesign verify failed after rebuild"
+    touch "$macho_dir/baremetal.app/Contents/unsealed"
+    cp /usr/bin/true "$macho_dir/baremetal"
+    (source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal" >/dev/null) || fail "stage with failed codesign exited non-zero"
+    [[ ! -f "$macho_dir/baremetal.app.sha256" ]] || fail "stamp should not be written when codesign fails"
+    rm -f "$macho_dir/baremetal.app/Contents/unsealed"
+    (source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal" >/dev/null) || fail "retry stage after failed codesign failed"
+    [[ -f "$macho_dir/baremetal.app.sha256" ]] || fail "stamp should be written after retry succeeds"
+    /usr/bin/codesign --verify --deep --strict "$macho_dir/baremetal.app" || fail "strict codesign verify failed after retry"
+  fi
+}
 
 # Optional names allow the central regression to be checked against old scripts.
 if [[ $# == 0 ]]; then
@@ -270,7 +321,7 @@ if [[ $# == 0 ]]; then
     build_environment relative_environment project missing not_executable invalid_config \
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
-    launch_rustup_in_cargo_home launch_without_cargo
+    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")
