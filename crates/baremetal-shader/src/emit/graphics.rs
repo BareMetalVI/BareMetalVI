@@ -269,6 +269,27 @@ fn infer_with(
             layout[i].sgprs = u32::from(next - start);
         }
     }
+    // Guess (#11): root constants that are a mesh program's last user data also take the SGPRs
+    // right after them that the program reads on entry, as far as it reads them. The title's
+    // G-buffer mesh programs that load their instance data in a waterfall read b500's second
+    // dword (user data 14, s22) as a descriptor address and infer no heap after it; the mesh
+    // programs with the same parameters that do index the heap read b500 as those two dwords too
+    // (the guess above), with the heap at 15. Not vertex programs: their vertex buffer table, a
+    // pair placed below, can follow the constants.
+    if stage == HwStage::Ms
+        && let Some(last) = layout.iter_mut().max_by_key(|r| r.user_data)
+        && last.root == RootType::Constants
+    {
+        let live = |u: u32| {
+            let s = u32::from(stage.user_sgpr(0)) + u;
+            s < 32 && p.inputs.iter().any(|i| i.0 == Reg::S(s as u8))
+        };
+        let mut end = u32::from(last.user_data) + last.sgprs;
+        while live(end) {
+            end += 1;
+        }
+        last.sgprs = end - u32::from(last.user_data);
+    }
     // Root constants that are a pixel program's last user data take the SGPRs after them (the
     // metadata names only their first), as compute's reach its user SGPR count
     // (`constants_to_the_end`): up to the user SGPR count of the register image when the
@@ -1844,6 +1865,48 @@ mod tests {
         assert!(p.layout.iter().any(|r| r.root == RootType::ResourceHeap && r.user_data == 2), "{:?}", p.layout);
         assert!(p.layout.iter().any(|r| r.root == RootType::Constants && r.user_data == 0 && r.sgprs == 2), "{:?}", p.layout);
         mesh(&code).unwrap();
+    }
+
+    /// The title's G-buffer mesh programs (`6727d4b9c8c84c2f`, `7ac1c2d16849a749`) load their
+    /// instance data through a waterfall loop over a per-lane index, at an address their b500
+    /// root constants pass in their second dword: `s_add_u32 lo, s<b500 + 1>, off`, the high dword
+    /// the carry (`s_add_u32 hi, 0, src_scc`). The constants take that SGPR, and the descriptor is
+    /// the heap entry at that address less the heap's start (the host's `HEAP_START` dword). They
+    /// were refused as "a descriptor outside the heaps" (#11).
+    #[test]
+    fn a_waterfall_at_a_descriptor_address_in_root_constants_reads_the_heap() {
+        let code = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBE8E_047E, // s_mov_b64 s[14:15], exec
+            0xBE90_047E, // s_mov_b64 s[16:17], exec
+            0x3402_0085, // v_lshlrev_b32 v1, 5, v0
+            0x7E04_0501, // L: v_readfirstlane_b32 s2, v1
+            0x7DA4_0202, // v_cmpx_eq_u32 s2, v1
+            0x8004_0209, // s_add_u32 s4, s9, s2
+            0x8005_FD80, // s_add_u32 s5, 0, src_scc
+            0xF408_0502, 0xFA00_0000, // s_load_dwordx4 s[20:23], s[4:5], 0x0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE030_2000, 0x8005_0200, // buffer_load_dword v2, v0, s[20:23], 0 idxen
+            0xBE8E_3A0E, // s_andn2_wrexec_b64 s[14:15], s[14:15]
+            0xBF85_FFF5, // s_cbranch_scc1 L
+            0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xF800_08CF, 0x0202_0202, // exp pos0 v2, v2, v2, v2 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let meta = meta_with(&[rec(2, 0, 0, 0)]);
+        let (p, _) = infer(HwStage::Vs, &words(&code), &meta).unwrap();
+        // b500 at user data 0 (s8) takes s9, which the program reads on entry; no heap is inferred.
+        assert!(p.layout.iter().any(|r| r.root == RootType::Constants && r.user_data == 0 && r.sgprs == 2), "{:?}", p.layout);
+        assert!(!p.layout.iter().any(|r| r.root == RootType::ResourceHeap), "{:?}", p.layout);
+        let shader = mesh(&code).unwrap_or_else(|e| panic!("{e}"));
+        assert!(shader.heap, "the descriptor is a heap entry");
+        let start: Vec<_> = shader.user_data.iter().filter(|u| u.slot == super::super::HEAP_START).collect();
+        assert_eq!(start.len(), 1, "{:?}", shader.user_data);
+        assert!(shader.user_data.iter().any(|u| u.slot == 0 && u.dword == 1), "b500's second dword: {:?}", shader.user_data);
     }
 
     /// The title's upscale pixel program reads its b500 root constants as four dwords, s9 to s12,
