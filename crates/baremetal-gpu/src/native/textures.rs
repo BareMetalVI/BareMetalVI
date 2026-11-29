@@ -3758,6 +3758,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.memory_logged = Some(std::time::Instant::now());
         tracing::info!("memory by kind: textures: {}", self.memory_breakdown());
         tracing::info!("memory by kind: buffers: {}", self.host.buffer_breakdown());
+        #[cfg(target_os = "macos")]
+        baremetal_metal::memory_trace::report();
     }
 
     fn memory_breakdown(&self) -> String {
