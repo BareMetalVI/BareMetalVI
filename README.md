@@ -17,11 +17,11 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 
 ## Where we are
 
-**Status on 29 November 2026: the opening scene of the story is on screen on Metal, and interiors now get the title's own ray-traced bounced light (with the draft PRs below). It is not playable yet: it runs at 2 to 6 frames per second and the picture still has faults.**
+**Status on 29 November 2026: the opening scene of the story is on screen on Metal, and interiors now get the title's own ray-traced bounced light (with #252 and #255 on `dev`, and the builder PRs below). It is not playable yet: it runs at 2 to 6 frames per second and the picture still has faults.**
 
 The title boots, plays its opening movie, shows its start screen and every setup screen at full speed with sound and controller input, loads the story and runs into the first scene with dialogue playing. The first interior is lit and its walls are drawn. Outdoors (sun, sky, water, foliage) looks close to right.
 
-**Indoor lighting, 29 November.** Rooms were near black because the title's ray-traced bounced light never arrived: the probe tracer read the ray-tracing structure's address as 0, so every ray missed. Draft #252 fixes that. Together with #213 (most of the shaders refused as "descriptor read as data" now translate, about 142 refused down to 22) and #244 (the BVH builder no longer crashes the world load), lamps now light rooms and characters, with natural falloff into the corners. These are not on `dev` yet; to try them, see #250. The lead for #252 and #244 came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him. A constant stand-in light (#246, `BAREMETAL_AMBIENT=1`) is there for testing without the builder.
+**Indoor lighting, 29 November.** Rooms were near black because the title's ray-traced bounced light never arrived: the probe tracer read the ray-tracing structure's address as 0, so every ray missed. #252 fixes that (on `dev`), and Tarraga's #255 fills the empty local-light grid (on `dev`). Together with #213 (most of the shaders refused as "descriptor read as data" now translate, about 142 refused down to 22) and #244 (the BVH builder no longer crashes the world load), lamps now light rooms and characters, with natural falloff into the corners. #213 and #244 are not on `dev` yet; to try them, see #250. The lead for #252 and #244 came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him. A constant stand-in light (#246, `BAREMETAL_AMBIENT=1`) is there for testing without the builder.
 
 ### Progress
 
@@ -36,7 +36,7 @@ These numbers are our own estimates, not measurements. The shader figure is coun
 | Shader translation | `█████████░` | 93% | About 1,500 of 21,600 shaders are still refused; a few translate wrongly |
 | Loading into the story | `███████░░░` | 70% | The world takes about 4 minutes to appear; after a translator change, about 70 s of shader preparation (with a progress bar) before the title starts |
 | Picture correctness in the world | `██████░░░░` | 65% | Rooms and characters now read well indoors; broken geometry in one prologue scene (#14), white wall patches, grey skin, some draws dropped |
-| Lighting | `███████░░░` | 70% | Ray-traced bounced light indoors works with drafts #252, #213 and #244 (builder on), not yet on `dev`; blocky light squares and warm spots remain |
+| Lighting | `███████░░░` | 70% | Ray-traced bounced light indoors works with #252 and #255 (on `dev`) plus drafts #213 and #244 (builder on); blocky light squares and warm spots remain |
 | Stability in the world | `██████░░░░` | 55% | 10-minute runs with the BVH builder on no longer crash (draft #244); GPU time-outs and a crash at the first mission's preload remain |
 | Frame rate in the world | `█░░░░░░░░░` | 10% | 2 to 6 fps against a 30 fps target (parked: picture first) |
 | Running without Rosetta (arm64 recompile) | `██░░░░░░░░` | 20% | On `dev` since #160: ran 10 minutes without a crash on its pre-merge branch, no faster than Rosetta; not yet run on `dev`; follow-ups in #166 |
@@ -49,7 +49,7 @@ These numbers are our own estimates, not measurements. The shader figure is coun
 - The console's Direct3D 12 command stream is executed on Metal by our own GPU host.
 - The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
 - Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
-- The first story scene: outdoors lit correctly, interior lit (with real bounced light using the drafts above), walls and furniture drawn.
+- The first story scene: outdoors lit correctly, interior lit (with real bounced light using the PRs above), walls and furniture drawn.
 
 ### What is broken
 

@@ -712,7 +712,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 }
             }
             if t.names_wanted() {
-                named = t.keep_named(segments(t).iter().map(|(l, _)| l));
+                let segs = segments(t);
+                named = t.keep_named(segs.iter().map(|(l, _)| l));
+                t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+            } else {
+                super::list_local::keep_heap_draw_sources_for_lists(t, lists);
             }
             if let Some(w) = worker {
                 let mut jobs = Vec::new();
@@ -3090,12 +3094,29 @@ pub fn shader_stats() -> Option<super::shaders::ShaderStats> {
     with_title(|t| t.shaders.clone())
 }
 
+/// Outcome and cache hit/miss deltas of [`prepare_compute`] (#19).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreparedCompute {
+    pub made: usize,
+    pub failed: usize,
+    pub conversions_hit: u64,
+    pub conversions_miss: u64,
+    pub archive_hit: u64,
+    pub archive_miss: u64,
+}
+
 /// Makes the compute pipelines of `shaders` (the name a dispatch gives one, its translation) before
 /// the title runs, into the library its dispatches look in, so its first frames compile none of
 /// them (`baremetal`'s prewarm before the title). The compiles run side by side on the
 /// `pipeline-compile` threads; the title lock is taken a round at a time. `done` counts the ones
-/// finished. Returns how many were made and how many failed (the title's own use refuses those).
-pub fn prepare_compute(shaders: &[(String, baremetal_shader::emit::HostShader)], done: &std::sync::atomic::AtomicUsize) -> (usize, usize) {
+/// finished. Returns how many were made, how many failed (the title's own use refuses those), and
+/// how many Metal conversion and pipeline-archive lookups hit or missed during this pass.
+pub fn prepare_compute(
+    shaders: &[(String, baremetal_shader::emit::HostShader)],
+    done: &std::sync::atomic::AtomicUsize,
+) -> PreparedCompute {
+    let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
+    let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
     let (mut left, mut made, mut failed): (Vec<_>, _, _) = (shaders.iter().collect(), 0, 0);
     while !left.is_empty() {
         let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break };
@@ -3105,7 +3126,16 @@ pub fn prepare_compute(shaders: &[(String, baremetal_shader::emit::HostShader)],
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
-    (made, failed)
+    let (conv_h1, conv_m1) = baremetal_metal::disk::counts();
+    let (arch_h1, arch_m1) = baremetal_metal::archive_counts();
+    PreparedCompute {
+        made,
+        failed,
+        conversions_hit: conv_h1.saturating_sub(conv_h0),
+        conversions_miss: conv_m1.saturating_sub(conv_m0),
+        archive_hit: arch_h1.saturating_sub(arch_h0),
+        archive_miss: arch_m1.saturating_sub(arch_m0),
+    }
 }
 
 /// Makes title pipeline `key` the compute pipeline of a pre-translated DXIL container with the
@@ -4962,28 +4992,9 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) 
         trace_drop(l);
         return None;
     };
-    let heap_reads = binding.as_ref().is_some_and(|b| b.heap || b.ps.as_ref().is_some_and(|p| p.heap));
     l.list.set_graphics_pipeline(&pso, topology);
     l.list.set_graphics_binding(binding);
-    if heap_reads && super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
-        heap_draw_sources(t, l);
-    }
     Some(strip)
-}
-
-/// `BAREMETAL_BAKE_SOURCES=1`: a draw whose shaders take views from the resource heap at indices
-/// they compute (a decoration bake picks its sources by indices in its constants): the textures
-/// its root constants and constant buffers name by index are on the host and shown before the
-/// draw is recorded (`textures/bake.rs`).
-fn heap_draw_sources(t: &mut MetalTitle, l: &MetalList) {
-    let Some(heap) = l.list.resource_heap().cloned() else { return };
-    let since = std::time::Instant::now();
-    let (root, binding) = l.list.graphics_args();
-    // Through the kernel: a pool's pages need not all be mapped readable.
-    let indices = super::textures::bake::candidates(root, heap.count, |at, out| super::safe_read(at as *const u8, out));
-    let name = binding.map_or_else(|| Rc::from(""), |b| b.name.clone());
-    t.heap_draw_sources(&heap, &indices, &name);
-    super::textures::bake::BAKE_NS.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {

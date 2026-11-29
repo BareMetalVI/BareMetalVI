@@ -586,3 +586,45 @@ fn commutative_non_returning_lds_atomics_between_barriers_keep_the_fast_path() {
         "{err}"
     );
 }
+
+/// A one-wave wave64 group on the fast path runs as two 32-lane host waves, so an LDS write after
+/// a read or another write of the other half's slot needs a barrier between them (write after
+/// read, write after write; #254). Two reads need none.
+#[test]
+fn split_wave_lds_writes_after_reads_and_writes_get_a_barrier() {
+    const SETUP: [u32; 4] = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0: lane i's slot
+        0x3A06_02FF,
+        0x0000_0080, // v_xor_b32 v3, 0x80, v1: lane i ^ 32's slot (the other half)
+        0x7E0A_0300, // v_mov_b32 v5, v0
+    ];
+    const READ_OTHER: [u32; 3] = [
+        0xD8D8_0000,
+        0x0200_0003, // ds_read_b32 v2, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    const WRITE_OWN: [u32; 2] = [
+        0xD834_0000,
+        0x0000_0501, // ds_write_b32 v1, v5
+    ];
+    const WRITE_OTHER: [u32; 2] = [
+        0xD834_0000,
+        0x0000_0503, // ds_write_b32 v3, v5
+    ];
+    let fast_only = super::Options {
+        wave32_host: true,
+        no_if_convert: true,
+        no_sync_loops: true,
+        no_comm_waves: true,
+        ..Default::default()
+    };
+    let war: Vec<u32> = [&SETUP[..], &READ_OTHER, &WRITE_OWN].concat();
+    let waw: Vec<u32> = [&SETUP[..], &WRITE_OWN, &WRITE_OTHER].concat();
+    let rar: Vec<u32> = [&SETUP[..], &READ_OTHER, &READ_OTHER].concat();
+    for (what, body, barriers) in [("write after read", &war, 1), ("write after write", &waw, 1), ("two reads", &rar, 0)] {
+        let l = lower_body_options(body, 64, 512, fast_only).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(l.split_barriers, barriers, "{what}");
+    }
+    // Behind a lane branch the same pairs take lockstep's form, which fences every LDS write on
+    // both sides (`lockstep::lds_barriers`), so they were already safe there.
+}

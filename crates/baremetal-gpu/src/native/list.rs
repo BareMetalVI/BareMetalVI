@@ -386,7 +386,9 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         listed.iter().for_each(|i| {
             of.remove(i);
         });
-        if !listed.is_empty() {
+        if listed.is_empty() {
+            gone.remove(&resource);
+        } else {
             gone.insert(resource, listed.clone());
         }
         listed
@@ -401,6 +403,13 @@ impl<B: GraphicsBackend> NativeHeap<B> {
     pub fn entries_of(&self, resource: usize) -> Vec<usize> {
         let Shown { of, entries, .. } = &*self.images.borrow();
         entries.get(&resource).map(|e| e.iter().copied().filter(|i| of.get(i) == Some(&resource)).collect()).unwrap_or_default()
+    }
+
+    /// The entries [`Self::take_entries`] took when the texture last at `resource` was released,
+    /// without removing them yet (`register_texture` drops their stamps first; `remirror_shown`
+    /// takes and re-mirrors them once the texture's depth and mip metadata are set).
+    pub fn gone_of(&self, resource: usize) -> Vec<usize> {
+        self.images.borrow().gone.get(&resource).cloned().unwrap_or_default()
     }
 
     /// The entries [`Self::take_entries`] took when the texture last at `resource` was released,

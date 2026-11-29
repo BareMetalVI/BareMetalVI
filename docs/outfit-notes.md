@@ -60,19 +60,25 @@ are the `Mip0` variants: the copies write level 0.
   the object (`Title::alias_copy_list`); the view is not filled from title memory after its first
   upload. Logged: "a placed view shares the texture the GPU writes at its memory", "a placed
   block-compressed view over plain texels the GPU writes".
-* `BAREMETAL_BAKE_SOURCES`: before a draw whose shaders take views from the heap at indices they
-  compute (`HostShader::heap`), every word of its root constants and of the first 4 KiB of each
-  root constant buffer that is an index of a texture record in the bound heap is made sure of:
-  a texture missing on the host (covered, evicted, never made) is made again and its entry
-  written again, before the draw is recorded; its contents are uploaded at the submission that
-  runs the draw, before the GPU does (`textures/bake.rs`). Such textures are kept from
-  covered-clear and the budget for 64 submissions after a draw named them (`Title::heap_read`).
-  Guess: that a constant word below the heap's size is an index; a word that only looks like one
-  keeps one texture more, an index computed otherwise is not seen. Logged loudly: "a heap-indexed
-  draw names a texture its entry did not show" (with the pipeline's shader hashes, index, key,
-  covered / evicted), "... not uploaded yet", and a summary at power-of-two draw counts with the
-  time spent (`ms`).
-* `BAREMETAL_REMIRROR`: a texture made again is shown again by every entry that showed it.
+* `BAREMETAL_BAKE_SOURCES` (on unless `0`, #230): before a submission syncs its textures
+  (`Title::keep_heap_draw_sources`), every 32-bit word of a heap-reading draw's root constants,
+  the first 4 KiB of its `View::Cbv` root constant buffers and bound-table constant buffers, and
+  any read-only `StageHeapElem::Table` fragment parameter SRV buffer up to 512 bytes (`sbuf1.1`,
+  `sbuf1.3`) is checked once per submission against the bound resource heap. A texture missing on
+  the host (covered, evicted, never made) or whose heap slot is unmirrored or stale (`mir !=
+  "mir=ok"`) is realized and mirrored again, and any unloaded sampled texture is queued into
+  `Title::unloaded` so the submission uploads it before the draw runs (`textures/bake.rs`). Running
+  at submission sync rather than draw recording keeps `list_local` recording lock-free and catches
+  placements covered between recording and `ExecuteCommandLists`. Named textures stay exempt from
+  covered-clear and the budget for 64 submissions (`Title::heap_read`). Guess: that a 32-bit word
+  below the heap's size in those buffers is an index; a word that only looks like one keeps one
+  texture more, an index computed otherwise is not seen. Logged: "a heap-indexed draw names a
+  texture its entry did not show" (with pipeline hashes, index, key, covered / evicted, mirror
+  status), "... not uploaded yet", and a summary at power-of-two draw counts with the time spent
+  (`ms`).
+* `BAREMETAL_REMIRROR` (on unless `0`, #230): a texture made again is shown again by every entry
+  that showed it (`NativeHost::register_texture` keeps `NativeHeap::gone_of` entries intact until
+  `remirror_shown` runs after depth and mip metadata are set).
 
 `BAREMETAL_TRACE_TARGETS=1` also logs the first 256 copies between plain texels and compressed
 blocks: both textures (size, levels), title and host levels (`None`: skipped), the destination's
@@ -96,4 +102,7 @@ memory and whether a placed view there shares its host texture.
 `texture_tests::an_encoder_copy_into_a_level_left_off_gives_the_texture_every_level`,
 `a_placed_compressed_view_over_plain_texels_the_gpu_writes_gets_them_copied`,
 `a_placed_srgb_view_over_a_gpu_written_compressed_object_shares_its_texture`,
-`a_heap_indexed_draw_gets_back_a_covered_texture_its_constants_name`.
+`a_heap_indexed_draw_gets_back_a_covered_texture_its_constants_name`,
+`submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbufs`,
+`mirror_tests::register_texture_keeps_gone_entries_until_remirror_shown_rewrites_them`,
+`mirror_tests::execute_remirrors_bindless_depth_srv_after_first_twin`.

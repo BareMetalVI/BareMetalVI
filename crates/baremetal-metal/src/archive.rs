@@ -12,7 +12,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::*;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -84,6 +84,14 @@ const BACKLOG_PAUSE: Duration = Duration::from_millis(50);
 
 /// Every archive this process opened, for [`save_pipeline_archives`] at exit.
 static OPEN: Mutex<Vec<std::sync::Weak<Archive>>> = Mutex::new(Vec::new());
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Pipeline archive lookups since the start that found their entry, and those that missed: the
+/// `from the archive` log line shows only lookups of 20 ms or more, which a hit rarely takes (#19).
+pub fn archive_counts() -> (u64, u64) {
+    (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
 
 /// Adds what every open archive still has queued, for at most about `budget` each, and writes
 /// them: for the exit paths, since the title's archive is in a static that is never dropped, so
@@ -225,10 +233,13 @@ impl Archive {
         // is known. Apple doesn't say what `FailOnBinaryArchiveMiss` does with an empty list; if
         // it compiled, the caller would take the result for a hit and never queue it (#217).
         if reading.is_none() && self.loaded.count() == 0 {
+            MISSES.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         archives(if reading.is_some() { &self.list } else { &self.loaded });
-        make()
+        let found = make();
+        (if found.is_some() { &HITS } else { &MISSES }).fetch_add(1, Ordering::Relaxed);
+        found
     }
 
     /// Queues the pipeline of `d` for the next write; `add` puts it in the archive.
@@ -1216,13 +1227,17 @@ mod tests {
         let asked = std::cell::Cell::new(false);
         // Held on this thread while `lookup` runs on it too: that works only because `lookup`
         // takes `changing` with `try_read`; with `read` this test would deadlock.
+        let (_, misses0) = archive_counts();
         let adding = a.changing.write().unwrap();
         let got = a.lookup(|_| asked.set(true), || Some(()));
         drop(adding);
         assert!(got.is_none() && !asked.get(), "a miss, and Metal not asked");
+        let (hits1, misses1) = archive_counts();
+        assert!(misses1 > misses0, "miss counted");
         // Not being added to: the run's own archive is searched as before.
         assert_eq!(a.lookup(|l| asked.set(l.count() == 1), || Some(())), Some(()));
         assert!(asked.get());
+        assert!(archive_counts().0 > hits1, "hit counted");
     }
 
     #[test]
