@@ -543,6 +543,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// and whatever may run goes to the GPU.
     pub fn submit(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
         let named = self.keep_named(segments.iter().map(|(l, _)| l));
+        #[cfg(target_os = "macos")]
+        self.keep_heap_draw_sources(segments.iter().map(|(l, _)| l));
         self.sync_dirty();
         self.submit_synced(queue, segments);
         self.let_named_go(named);
@@ -648,6 +650,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 .get(&f)
                 .map_or(0, |(_, fence)| host.backend.completed(fence))
         };
+        #[cfg(target_os = "macos")]
+        let trace_heap = super::textures::bake::tracing_heap_draws();
+        #[cfg(target_os = "macos")]
+        let mut executed: Vec<Vec<Rc<NativeList<B>>>> = Vec::new();
         let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
             stats.pieces += 1;
             let Some(q) = queues.get(&queue).cloned() else {
@@ -657,7 +663,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let ours = back.next(host, queue);
             let signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
             match host.execute(&q, &refs, &[], &signals) {
-                Ok(()) => back.submitted(host, textures, ours),
+                Ok(()) => {
+                    back.submitted(host, textures, ours);
+                    #[cfg(target_os = "macos")]
+                    if trace_heap {
+                        executed.push(lists);
+                    }
+                }
                 Err(e) => {
                     host.take_written();
                     stats.refused += 1;
@@ -711,6 +723,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         for token in done.retired_waits {
             waiting.remove(&token);
+        }
+        #[cfg(target_os = "macos")]
+        if !executed.is_empty() {
+            self.trace_heap_draws(&executed);
         }
     }
 

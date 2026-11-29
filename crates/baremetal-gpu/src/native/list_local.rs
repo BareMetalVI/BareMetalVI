@@ -244,7 +244,6 @@ enum PublishedPipe {
         is_mesh: bool,
         mesh_split: bool,
         rect_strip: bool,
-        heap_reads: bool,
     },
     Guess,
     MeshRefused(MeshRefusal),
@@ -271,15 +270,12 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
         },
         Pipe::Render(pso, binding) => {
             let rect_strip = binding.as_ref().is_some_and(|b| b.rect_strip);
-            let heap_reads =
-                binding.as_ref().is_some_and(|b| b.heap || b.ps.as_ref().is_some_and(|ps| ps.heap));
             PublishedPipe::Render {
                 is_mesh: pso.mesh_threads().is_some(),
                 mesh_split: pso.mesh_passes() > 1,
                 pso: TitleOwned::new(t, pso.clone(), retire_render),
                 binding: binding.as_ref().map(|b| TitleOwned::new(t, b.clone(), retire_binding)),
                 rect_strip,
-                heap_reads,
             }
         }
         Pipe::Guess(_) => PublishedPipe::Guess,
@@ -626,6 +622,65 @@ pub(super) fn build_segments(
     cur_snap.merge_cmds(current_ins);
     out.push((cur_snap, l.waits_slice().to_vec()));
     out
+}
+
+/// Scans `lists` and any held segments for heap-reading draws without materialising or cloning
+/// `NativeList` segments when `names_wanted()` is false (#230, #268).
+pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This]) {
+    if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
+        return;
+    }
+    let mut scan = super::textures::bake::HeapDrawScan::new(t.host.memory());
+    let mut root_scratch: Vec<Root<Metal>> = Vec::new();
+    for &raw in lists.iter().filter(|l| !l.is_null()) {
+        let list = crate::list::native(raw);
+        let l = list.lock().unwrap_or_else(|e| e.into_inner());
+        for (seg_list, _) in &l.done {
+            scan.visit_native_list(t, seg_list);
+        }
+        scan.visit_native_list(t, &l.list);
+        for (_, _, fcmd) in &l.fast.cmds {
+            let FastCmd::Draw {
+                binding: Some(b_arc),
+                scalars,
+                tables,
+                heaps: (Some(h_slot), _),
+                ..
+            } = fcmd
+            else {
+                continue;
+            };
+            let b = b_arc.get(t);
+            if !super::textures::bake::is_heap_draw(b) {
+                continue;
+            }
+            let heap = l.fast.heaps[*h_slot as usize].get(t);
+            root_scratch.clear();
+            let len = scalars.len().max(tables.len());
+            let mut slots = Vec::with_capacity(len);
+            for slot in 0..len {
+                if let Some(Some((th_slot, idx))) = tables.get(slot) {
+                    let th = l.fast.heaps[*th_slot as usize].get(t).clone();
+                    slots.push(slot);
+                    root_scratch.push(Root::Table(th, *idx));
+                } else if let Some(Some(r)) = scalars.get(slot) {
+                    slots.push(slot);
+                    root_scratch.push(r.clone());
+                }
+            }
+            scan.visit_draw(
+                t,
+                b,
+                heap,
+                slots.into_iter().zip(root_scratch.iter()),
+            );
+        }
+    }
+    let held: Vec<Rc<super::list::NativeList<Metal>>> = t.held.segments().cloned().collect();
+    for seg in &held {
+        scan.visit_native_list(t, seg);
+    }
+    t.finish_heap_draw_scan(scan);
 }
 
 /// Records the current render targets into `l.fast` under `TITLE` (`OMSetRenderTargets`).
@@ -1028,9 +1083,9 @@ fn resolve_fast_graphics(l: &MetalList, one: bool) -> FastGraphics {
     let Some((hit, guessed)) = lookup_graphics(l.pipeline, &l.targets, &l.strides, rect, one) else {
         return FastGraphics::Miss;
     };
-    let (pso, binding, is_mesh, rect_strip, heap_reads) = match hit {
-        PublishedPipe::Render { pso, binding, is_mesh, rect_strip, heap_reads, .. } => {
-            (pso, binding, is_mesh, rect_strip, heap_reads)
+    let (pso, binding, is_mesh, rect_strip) = match hit {
+        PublishedPipe::Render { pso, binding, is_mesh, rect_strip, .. } => {
+            (pso, binding, is_mesh, rect_strip)
         }
         PublishedPipe::Skipped => {
             glue::warn_once("a draw of a guessed pipeline without a vertex stage (a mesh pipeline)");
@@ -1053,9 +1108,6 @@ fn resolve_fast_graphics(l: &MetalList, one: bool) -> FastGraphics {
     if is_mesh {
         glue::dropped("a draw of a mesh pipeline");
         return FastGraphics::Dropped;
-    }
-    if heap_reads && super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
-        return FastGraphics::Miss;
     }
     let strip = if guessed { rect } else { rect && rect_strip };
     let topology = if strip {

@@ -64,8 +64,8 @@ pub type Host = host::NativeHost<baremetal_metal::metal::Metal>;
 
 #[cfg(target_os = "macos")]
 pub use glue::{
-    create_layer, frame_stats, frames_presented, last_frame, pass_key, pool_observer, pools, prepare_compute, set_event_hook,
-    set_layer, shader_stats,
+    PreparedCompute, create_layer, frame_stats, frames_presented, last_frame, pass_key,
+    pool_observer, pools, prepare_compute, set_event_hook, set_layer, shader_stats,
 };
 
 /// Reads `out.len()` bytes at `at` from this process, false if they cannot be read (unmapped
