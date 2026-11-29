@@ -2345,6 +2345,9 @@ fn pass_mips(t: &mut MetalTitle, key: usize, info: &super::textures::TextureInfo
         return String::new();
     }
     let Some(tex) = t.texture_of(key) else { return " no host texture".into() };
+    if let Some(depth) = pass_depth(t, &tex, l.mips[0].width as usize * l.mips[0].height as usize) {
+        return format!(" at={:#x}{depth}", info.memory as usize);
+    }
     let share = |bytes: &[u8]| bytes.chunks_exact(n).filter(|e| e.iter().any(|&b| b != 0)).count() as f64 / (bytes.len() / n).max(1) as f64;
     let (mut host, mut title) = (Vec::new(), Vec::new());
     for (mip, m) in l.mips.iter().enumerate() {
@@ -2358,6 +2361,28 @@ fn pass_mips(t: &mut MetalTitle, key: usize, info: &super::textures::TextureInfo
         }
     }
     format!(" at={:#x} mips_nonzero=[{}] title_mips_nonzero=[{}]", info.memory as usize, host.join(","), title.join(","))
+}
+
+/// A depth texture's level 0 for `PASSTEX`: the share of texels that are not 0 and the lowest
+/// and highest depth. `read_texture` gives a combined depth and stencil texture no bytes, so the
+/// trace read every such target as all zero; this reads the depth plane through a blit
+/// (`debug_read_depth`).
+/// `None` for a texture that is not depth.
+fn pass_depth(t: &MetalTitle, tex: &<Metal as baremetal_backend::resources::ResourceBackend>::Texture, texels: usize) -> Option<String> {
+    let mut raw = vec![0u8; texels * 4];
+    let texel = t.host.backend.debug_read_depth(tex, &mut raw)?;
+    Some(depth_stats(&raw[..texels * texel], texel))
+}
+
+/// [`pass_depth`]'s line from the depth plane's bytes (32-bit floats, or 16-bit normalised).
+fn depth_stats(raw: &[u8], texel: usize) -> String {
+    let v: Vec<f32> = raw
+        .chunks_exact(texel)
+        .map(|b| if texel == 4 { f32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { f32::from(u16::from_le_bytes([b[0], b[1]])) / 65535.0 })
+        .collect();
+    let nonzero = v.iter().filter(|&&d| d != 0.0).count() as f64 / v.len().max(1) as f64;
+    let (min, max) = v.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &d| (lo.min(d), hi.max(d)));
+    format!(" depth_nonzero={nonzero:.3} depth_min={min} depth_max={max}")
 }
 
 /// Work dropped because its pipeline has no host pipeline.
@@ -3502,7 +3527,7 @@ fn flow_late_draw_textures(after: u32) {
                     continue;
                 }
                 let (mut d, mut p) = (vec![0u8; w * h * 4], vec![0u8; w * h * 4]);
-                if !t.host.backend.debug_read_depth(&depth, &mut d) {
+                if t.host.backend.debug_read_depth(&depth, &mut d) != Some(4) {
                     continue;
                 }
                 baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &plane, 0, 0, &mut p, w * 4, w * h * 4);
@@ -5471,4 +5496,14 @@ mod flow_tests {
         assert_eq!(top_values([6u64, 0, 6, 30, 6, 0, 7].into_iter()), "6x3 0x2 7x1 1ex1");
         assert_eq!(top_values(std::iter::empty()), "");
     }
+}
+
+/// The pass trace's depth line counts texels by their depth, 32-bit or 16-bit.
+#[cfg(test)]
+#[test]
+fn a_depth_plane_is_counted_by_its_depth() {
+    let f32s: Vec<u8> = [0.0f32, 0.25, 0.5, 0.0].iter().flat_map(|d| d.to_le_bytes()).collect();
+    assert_eq!(depth_stats(&f32s, 4), " depth_nonzero=0.500 depth_min=0 depth_max=0.5");
+    let u16s: Vec<u8> = [0u16, 65535].iter().flat_map(|d| d.to_le_bytes()).collect();
+    assert_eq!(depth_stats(&u16s, 2), " depth_nonzero=0.500 depth_min=0 depth_max=1");
 }
