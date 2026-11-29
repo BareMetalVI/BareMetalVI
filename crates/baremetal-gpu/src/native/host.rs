@@ -2105,6 +2105,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Undecodable records and image or sampler views the host cannot make still leave the entry
     /// as it was: a buffer in a texture or sampler entry is not something to hand the GPU.
     pub fn mirror(&self, handle: u64) -> Result<bool, String> {
+        self.mirror_expected(handle, None)
+    }
+
+    /// [`Self::mirror`], skipping the slot if `expected` is `Some` and the slot's current 12-byte
+    /// record no longer matches it (a deferred write superseded before drain).
+    pub(crate) fn mirror_expected(&self, handle: u64, expected: Option<[u8; 12]>) -> Result<bool, String> {
         #[cfg(target_os = "macos")]
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
@@ -2118,6 +2124,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let _read = self.trace_mirrors.then(|| Timer::counted(Metric::SafeRead, Metric::SafeReads));
             record_at(handle)
         };
+        if expected.is_some_and(|want| !same_record(&record, &want)) {
+            return Ok(false);
+        }
         let memory = self.memory.generation();
         let epoch = self.resources_epoch.get();
         if self.mirror_current(&heap, index, record, memory, epoch) {
@@ -2137,6 +2146,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         self.mirror_record(&heap, index, record, memory, epoch)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn slot_matches(&self, handle: u64, want: [u8; 12]) -> bool {
+        let record = if let Some((heap, _)) = self.heap_at(handle)
+            && self.records_readable(&heap)
+        {
+            // SAFETY: the heap's whole range is readable, and `handle` is inside it.
+            unsafe { record_loaded(handle) }
+        } else {
+            record_at(handle)
+        };
+        same_record(&record, &want)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn begin_mirror_scope(&self) {
+        self.prep_scope.set(self.prep_scope.get() + 1);
     }
 
     /// What the host noted of entry `index` beyond its backend entry, which a new record there
