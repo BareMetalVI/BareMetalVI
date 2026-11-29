@@ -1495,6 +1495,65 @@ fn an_indirect_dispatch_reads_a_record_written_earlier_on_the_gpu() {
     assert!(out[N / 2..].iter().all(|v| *v == 0), "only the record's groups ran");
 }
 
+/// `BAREMETAL_CLAMP_AFTER_WRITER=1` (#227's class: a late write into reused title pool memory
+/// leaves implausible words where an `ExecuteIndirect` record should be): once the writer of the
+/// records has completed (the first run waits for the GPU), one pass over the records the next
+/// submission reads — however many draws they expand to — zeroes the implausible ones where they
+/// lie in title memory, so they cost empty draws, and leaves a good record untouched. The
+/// backend's gate reads the zeroed records as it always did; it never writes title memory, so
+/// what the records hold after the run is the clamp's work alone.
+#[test]
+fn implausible_records_are_clamped_once_after_their_writer_landed() {
+    let Some(h) = host() else { return };
+    let _forced = super::host::clamp_switch::force();
+    let pool = Pool::new(&h, 4);
+    let (src, dst, records, staged) = (0, 16384, 32768, 33024);
+    pool.write(src, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(dst, &[0u32; N]);
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    // Eight dispatch records 16 bytes apart: seven implausible (the leftover words a refused
+    // writer leaves in reused title memory: 510 x 1,182,027,346 x 1,314,076,063 groups, the run
+    // log of #7), one good beside them.
+    let stride = 16usize;
+    let good = 3;
+    let mut staged_words = vec![0u32; 8 * stride / 4];
+    for (i, w) in staged_words.chunks_mut(stride / 4).enumerate() {
+        w[..3].copy_from_slice(if i == good { &[4, 1, 1] } else { &[510, 1_182_027_346, 1_314_076_063] });
+    }
+    pool.write(staged, &staged_words);
+
+    // The writer: a GPU copy in a submission of its own, as a culling pass would be. The run
+    // waits for the GPU, so its writes have landed before the consumer is encoded.
+    let mut writer = NativeList::default();
+    writer.copy_buffer_region(pool.va(records), pool.va(staged), 8 * stride);
+    run(&h, &[&writer]);
+
+    // The consumer: one batched `ExecuteIndirect` of the eight records, eight draws.
+    let mut l = NativeList::default();
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_constants(0, &[5, 7]);
+    l.set_compute_root_view(1, pool.va(src));
+    l.set_compute_root_view(2, pool.va(dst));
+    l.indirect_records(pool.va(records), stride as u32, 8, None, |l, r, _| l.dispatch_indirect(r))
+        .unwrap();
+    run(&h, &[&l]);
+
+    assert_eq!(h.clamp_passes(), 1, "one pass over the submission's records, not one a draw");
+    assert_eq!(h.clamped_records(), 7);
+    let after = pool.read::<u32>(records, 8 * stride / 4);
+    for (i, w) in after.chunks(stride / 4).enumerate() {
+        if i == good {
+            assert_eq!(&w[..3], &[4, 1, 1], "the good record passes through untouched");
+        } else {
+            assert_eq!(&w[..3], &[0, 0, 0], "record {i} became an empty draw");
+        }
+    }
+    // Only the good record's four groups ran: the seven broken ones dispatched nothing.
+    let out = pool.read::<u32>(dst, N);
+    assert!(out[..4 * 64].iter().enumerate().all(|(i, v)| *v == i as u32 * 5 + 7), "{:?}", &out[..8]);
+    assert!(out[4 * 64..].iter().all(|v| *v == 0), "the clamped records dispatched nothing");
+}
+
 /// A command that names title memory outside every mapped pool is not encoded (no GPU fault) and
 /// is dropped by itself: the value writes, and the dispatch, recorded around it still run.
 #[test]

@@ -202,6 +202,12 @@ pub struct NativeHost<B: DescriptorBackend> {
     failed: std::cell::Cell<u64>,
     /// Passes handed to the backend.
     passes: std::cell::Cell<u64>,
+    /// `ExecuteIndirect` records the post-writer clamp zeroed (`BAREMETAL_CLAMP_AFTER_WRITER=1`,
+    /// [`clamp_records`]): so many broken records became empty draws.
+    clamped_records: std::cell::Cell<u64>,
+    /// Submissions whose `ExecuteIndirect` records the post-writer clamp passed over once (the
+    /// clamp is one pass a submission, never one a draw).
+    clamp_passes: std::cell::Cell<u64>,
     /// Buffer heap entries promoted lazily to `texture_buffer` views so far.
     typed_views: std::cell::Cell<u64>,
     /// With texture copy-back on: the keys dispatches had bound for unordered access, not yet
@@ -441,6 +447,25 @@ fn push_stage_heap_ranges<B: GraphicsBackend>(
     }
 }
 
+/// The shape of the `ExecuteIndirect` argument record `cmd` reads ([`clamp_records`]): `None`
+/// when it reads none (a direct draw or dispatch, an indirect command whose record dropped).
+fn record_kind<B: GraphicsBackend>(cmd: &Cmd<B>) -> Option<RecordKind> {
+    match cmd {
+        Cmd::Dispatch { indirect: Some(_), .. } => Some(RecordKind::Groups),
+        Cmd::Draw { call, index, indirect: Some(_), .. } => Some(match call {
+            DrawCall::Arrays { .. } => RecordKind::Draw,
+            DrawCall::Indexed { wide, .. } => RecordKind::Indexed {
+                index: index.map(|(_, bytes, _)| (if *wide { 4 } else { 2 }, bytes)),
+            },
+            DrawCall::Mesh { groups: [0, 1, 1] } => RecordKind::MeshX,
+            DrawCall::Mesh { .. } => RecordKind::Groups,
+            DrawCall::Rects => RecordKind::Rects,
+            DrawCall::InstancedRect => RecordKind::InstancedRect,
+        }),
+        _ => None,
+    }
+}
+
 /// The bytes of an `ExecuteIndirect` argument record of `cmd`'s kind.
 fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
     match cmd {
@@ -448,6 +473,170 @@ fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
         Cmd::Draw { call: DrawCall::Arrays { .. } | DrawCall::Rects, .. } => 16,
         _ => 12,
     }
+}
+
+/// `BAREMETAL_CLAMP_AFTER_WRITER=1` (default off, #227): the post-writer clamp of a submission's
+/// `ExecuteIndirect` records ([`clamp_records`], [`NativeHost::execute`]). Read once from the
+/// environment; a test turns it on for its own thread ([`force`]).
+pub(super) mod clamp_switch {
+    /// Whether the clamp is on.
+    pub fn on() -> bool {
+        static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ENV.get_or_init(|| crate::switch::on("BAREMETAL_CLAMP_AFTER_WRITER"));
+        #[cfg(test)]
+        if FORCED.with(std::cell::Cell::get) {
+            return true;
+        }
+        on
+    }
+
+    #[cfg(test)]
+    thread_local! { static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+    /// Restores a thread's forced switch when it goes ([`force`]).
+    #[cfg(all(test, target_os = "macos"))]
+    pub struct Guard;
+
+    #[cfg(all(test, target_os = "macos"))]
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FORCED.with(|f| f.set(false));
+        }
+    }
+
+    /// Turns the clamp on for this thread until the guard goes.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn force() -> Guard {
+        FORCED.with(|f| f.set(true));
+        Guard
+    }
+}
+
+/// The most groups a dispatch or mesh-dispatch record may ask for in all before the clamp empties
+/// it: 2^22, the backend gate's limit (`baremetal-metal/src/gfx.rs`, `GATE`), not a console rule.
+const GROUPS_MOST: u64 = 1 << 22;
+/// The most instances a draw record may ask for: the gate's limit.
+const INSTANCES_MOST: u32 = 1 << 20;
+/// The most vertices or indices a draw record may ask for in all: the gate's limit.
+const VERTICES_MOST: u64 = 1 << 26;
+/// The most vertex triples a rectangle-list record may name: the gate's kind-1 limit.
+const RECT_TRIPLES_MOST: u32 = 3 << 20;
+
+/// The shape of one `ExecuteIndirect` argument record a submission reads, for the post-writer
+/// clamp (`BAREMETAL_CLAMP_AFTER_WRITER=1`): which words are counts, and where the record's
+/// offsets must fall. The shapes are the gate's kinds (`GATE`, `at.w` there).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RecordKind {
+    /// A dispatch's or a mesh dispatch's three group counts (`D3D12_DISPATCH_ARGUMENTS`).
+    Groups,
+    /// A `DispatchMeshX` record: only its first word is a group count; the rest the gate replaces
+    /// with ones (its kind 4).
+    MeshX,
+    /// `D3D12_DRAW_ARGUMENTS`: vertices, instances, first vertex, first instance.
+    Draw,
+    /// `D3D12_DRAW_INDEXED_ARGUMENTS`: indices, instances, first index, base vertex, first
+    /// instance. `index` is the bound index buffer's width and bytes, whose end the record's
+    /// indices may not pass.
+    Indexed {
+        index: Option<(u32, u32)>,
+    },
+    /// A rectangle-list record (`DrawCall::Rects`): the gate's kind 1.
+    Rects,
+    /// An indexed record of one rectangle (`DrawCall::InstancedRect`): the gate's kind 5.
+    InstancedRect,
+}
+
+impl RecordKind {
+    /// The record's bytes ([`indirect_size`]'s answer for a command of this kind).
+    fn bytes(self) -> usize {
+        match self {
+            RecordKind::Groups | RecordKind::MeshX => 12,
+            RecordKind::Draw | RecordKind::Rects => 16,
+            RecordKind::Indexed { .. } | RecordKind::InstancedRect => 20,
+        }
+    }
+}
+
+/// One record the post-writer clamp visits: its title address, resolved at preparation so inside
+/// a mapped pool, and its shape ([`clamp_records`]).
+pub(crate) struct ClampRecord {
+    pub(crate) at: *const u8,
+    pub(crate) kind: RecordKind,
+}
+
+/// Whether the words of a record of `kind` are implausible: not values a working writer leaves,
+/// but the leftovers of reused title memory — stale float bits where a count belongs, or an
+/// offset past the buffers the draw reads (#227's class; the run log of #7 held `[510,
+/// 1182027346, 1314076063]` groups and `[3, 864026624, 0, 0, 0]` instances). The count limits
+/// are the backend gate's; the offset limit is ours, on information the gate does not have: the
+/// bound index buffer, which the draw's indices may not pass on the console either. `words` is
+/// the record zero-padded to its kind's five words.
+fn implausible(kind: RecordKind, words: &[u32; 5]) -> bool {
+    let counts = |vertices: u32, instances: u32| {
+        instances > INSTANCES_MOST || u64::from(vertices) * u64::from(instances) > VERTICES_MOST
+    };
+    match kind {
+        RecordKind::Groups => {
+            let plane = u64::from(words[0]) * u64::from(words[1]);
+            plane > GROUPS_MOST || plane * u64::from(words[2]) > GROUPS_MOST
+        }
+        RecordKind::MeshX => u64::from(words[0]) > GROUPS_MOST,
+        RecordKind::Draw | RecordKind::InstancedRect => counts(words[0], words[1]),
+        RecordKind::Indexed { index } => {
+            if counts(words[0], words[1]) {
+                return true;
+            }
+            index.is_some_and(|(width, bytes)| {
+                (u64::from(words[0]) + u64::from(words[2])) * u64::from(width) > u64::from(bytes)
+            })
+        }
+        RecordKind::Rects => words[0] > RECT_TRIPLES_MOST,
+    }
+}
+
+/// The post-writer clamp (`BAREMETAL_CLAMP_AFTER_WRITER=1`, #227): one pass over the
+/// `ExecuteIndirect` argument records a submission is about to read, called once per submission
+/// (O(records), never per draw) after every submission made before it has completed — the
+/// backend's work mark done, the fence oracle span retirement uses — and before this submission
+/// is handed to the backend. A record whose words are implausible ([`implausible`]) is zeroed
+/// where it lies in title memory, so the draw or dispatch it names costs an empty draw instead
+/// of a GPU hang: the same empty draw the backend's always-on gate gives a record past its
+/// limits, caught before submission, with the bound index buffer the gate cannot know. A record
+/// that holds plausible words is never written, whoever wrote it: one the title wrote on the
+/// CPU passes as it is. While the writer's mark is not done (`landed`: work still in flight
+/// that may write these records) nothing is read or written — a record a late GPU write lands
+/// in stays the gate's to judge, as before. Returns how many records were clamped.
+pub(crate) fn clamp_records(landed: bool, records: &[ClampRecord]) -> usize {
+    if records.is_empty() || !landed {
+        return 0;
+    }
+    let mut clamped = 0usize;
+    for r in records {
+        let mut bytes = [0u8; 20];
+        // SAFETY-free read: the record resolved into a mapped pool, and the writer is done.
+        if !super::safe_read(r.at, &mut bytes[..r.kind.bytes()]) {
+            continue;
+        }
+        let words = [0, 4, 8, 12, 16].map(|i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()));
+        if !implausible(r.kind, &words) {
+            continue;
+        }
+        // SAFETY: the record's `kind.bytes()` resolved inside a mapped pool's title memory
+        // (`Prep::indirect`), the writer's work has completed, and this submission is not yet
+        // handed to the backend, so no GPU work reads or writes the range while it is zeroed.
+        unsafe { std::ptr::write_bytes(r.at as *mut u8, 0, r.kind.bytes()) };
+        clamped += 1;
+        tracing::debug!(record = format_args!("{:#x}", r.at as usize), kind = ?r.kind, ?words,
+            "native host clamped an implausible ExecuteIndirect record to an empty draw");
+    }
+    if clamped > 0 {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!("native host clamped an implausible ExecuteIndirect record to an empty draw (first time; each after at debug level; BAREMETAL_CLAMP_AFTER_WRITER)");
+        });
+    }
+    clamped
 }
 
 enum Group {
@@ -602,6 +791,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             cleared: std::cell::Cell::new(0),
             failed: std::cell::Cell::new(0),
             passes: std::cell::Cell::new(0),
+            clamped_records: std::cell::Cell::new(0),
+            clamp_passes: std::cell::Cell::new(0),
             typed_views: std::cell::Cell::new(0),
             written: Default::default(),
             gpu_written: Default::default(),
@@ -850,6 +1041,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// parameter, not unmapped memory).
     pub fn failed(&self) -> u64 {
         self.failed.get()
+    }
+
+    /// `ExecuteIndirect` records the post-writer clamp zeroed so far
+    /// (`BAREMETAL_CLAMP_AFTER_WRITER=1`): so many broken records became empty draws.
+    pub fn clamped_records(&self) -> u64 {
+        self.clamped_records.get()
+    }
+
+    /// Submissions whose `ExecuteIndirect` records the post-writer clamp passed over once so far
+    /// (`BAREMETAL_CLAMP_AFTER_WRITER=1`): one pass a submission, never one a draw.
+    pub fn clamp_passes(&self) -> u64 {
+        self.clamp_passes.get()
     }
 
     /// Passes handed to the backend so far (compute, render and blit; a clear is a render pass).
@@ -4617,6 +4820,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // side it uses up to date (`super::twin`), in a pass of their own.
         let pre = self.twin_copies_before(&cmds, &mut cut);
 
+        // The post-writer clamp (`BAREMETAL_CLAMP_AFTER_WRITER=1`, #227's class: a late GPU
+        // write through a stale descriptor lands in `ExecuteIndirect` records of reused title
+        // pool memory, and a broken record hangs the GPU): one pass over the records this
+        // submission reads, O(records) and once however many draws they expand to, run only
+        // after every submission made before this one has completed — the backend's work mark,
+        // the oracle span retirement uses — and before this submission is handed to the
+        // backend, so no GPU work of ours is reordered or races the zeroing. Not done (the GPU
+        // behind, a writer still in flight): nothing is read or written; the backend's gate
+        // judges those records at execution, as before.
+        if clamp_switch::on() {
+            let records: Vec<ClampRecord> = cmds
+                .iter()
+                .zip(preps.iter())
+                .filter_map(|(c, p)| {
+                    Some(ClampRecord { at: p.indirect.as_ref()?.1, kind: record_kind(c)? })
+                })
+                .collect();
+            if !records.is_empty() {
+                let landed = self.backend.work_mark().is_none_or(|m| self.backend.work_done(m));
+                let clamped = clamp_records(landed, &records);
+                if landed {
+                    self.clamp_passes.set(self.clamp_passes.get() + 1);
+                    self.clamped_records.set(self.clamped_records.get() + clamped as u64);
+                }
+            }
+        }
+
         // From here to the backend: the kept commands grouped into passes (`build`).
         #[cfg(target_os = "macos")]
         let build = Timer::new(Metric::Build);
@@ -5204,6 +5434,90 @@ mod tests {
         assert_eq!(h.root_view(&heap, 0x7002_0040), (addr::pair_index(8, 1), 0x4040));
         assert_eq!(h.root_view(&heap, 0x7001_5000), (addr::pair_index(8, 0), 0));
         assert!(h.maps.borrow().is_none());
+    }
+
+    /// The records one pass of the post-writer clamp visits, over `words`: a record of `kind`
+    /// whose first word is at `words[at]`.
+    fn records(words: &mut [u32], kinds: &[(usize, RecordKind)]) -> Vec<ClampRecord> {
+        let base = words.as_ptr();
+        kinds
+            .iter()
+            .map(|&(at, kind)| ClampRecord {
+                // SAFETY: `at` is a word offset inside `words`, the slice is live while the
+                // records are, and only the clamp's zeroing writes through the pointer.
+                at: unsafe { base.add(at) } as *const u8,
+                kind,
+            })
+            .collect()
+    }
+
+    /// A broken record becomes an empty draw (zeroed where it lies) and a good one passes
+    /// through untouched, whoever wrote it: the clamp writes only implausible words
+    /// (`BAREMETAL_CLAMP_AFTER_WRITER=1`, [`clamp_records`]).
+    #[test]
+    fn broken_records_become_empty_draws_and_good_ones_pass() {
+        let mut words = [
+            // A dispatch record past the group limit: the leftover float bits a refused writer
+            // left in reused title memory (the run log of #7: 510 x 1,182,027,346 x
+            // 1,314,076,063 groups, a command buffer that never ended).
+            510u32, 1_182_027_346, 1_314_076_063,
+            // A good dispatch record beside it.
+            64, 1, 1,
+            // An indexed record with a stale instance count (the run log of #7: three vertices,
+            // 864,026,624 instances), a good indexed record, and one whose start index passes the
+            // bound index buffer (u16 indices, 128 bytes: 64 of them).
+            3, 864_026_624, 0, 0, 0,
+            4, 1, 0, 0, 0,
+            4, 1, 100, 0, 0,
+            // A draw record past the instance limit, and a good one.
+            3, (1 << 20) + 1, 0, 0,
+            3, 7, 0, 0,
+            // A rectangle-list record past its triples, and a good one.
+            (3 << 20) + 1, 1, 0, 0,
+            6, 1, 0, 0,
+            // A `DispatchMeshX` record whose count is past the limit, and a good one whose other
+            // words are not counts (the gate replaces them with ones; the clamp leaves them).
+            (1 << 23), 0xdead_beef, 0xfeed_face,
+            64, 0xdead_beef, 0xfeed_face,
+        ];
+        let kinds = [
+            (0, RecordKind::Groups),
+            (3, RecordKind::Groups),
+            (6, RecordKind::Indexed { index: Some((2, 128)) }),
+            (11, RecordKind::Indexed { index: Some((2, 128)) }),
+            (16, RecordKind::Indexed { index: Some((2, 128)) }),
+            (21, RecordKind::Draw),
+            (25, RecordKind::Draw),
+            (29, RecordKind::Rects),
+            (33, RecordKind::Rects),
+            (37, RecordKind::MeshX),
+            (40, RecordKind::MeshX),
+        ];
+        let records = records(&mut words, &kinds);
+        assert_eq!(clamp_records(true, &records), 6, "one clamped a broken record");
+        assert_eq!(&words[0..3], &[0, 0, 0], "the broken dispatch record");
+        assert_eq!(&words[3..6], &[64, 1, 1], "the good dispatch record");
+        assert_eq!(&words[6..11], &[0; 5], "the stale instance count");
+        assert_eq!(&words[11..16], &[4, 1, 0, 0, 0], "the good indexed record");
+        assert_eq!(&words[16..21], &[0; 5], "the start index past the index buffer");
+        assert_eq!(&words[21..25], &[0; 4], "the draw past the instance limit");
+        assert_eq!(&words[25..29], &[3, 7, 0, 0], "the good draw record");
+        assert_eq!(&words[29..33], &[0; 4], "the rectangle list past its triples");
+        assert_eq!(&words[33..37], &[6, 1, 0, 0], "the good rectangle list");
+        assert_eq!(&words[37..40], &[0; 3], "the mesh dispatch past the limit");
+        assert_eq!(&words[40..43], &[64, 0xdead_beef, 0xfeed_face], "the good `DispatchMeshX`");
+    }
+
+    /// While the writer of the records may still be in flight (its work mark not done), the clamp
+    /// reads and writes nothing: a record the writer has not landed in yet stays as it is, for
+    /// the backend's gate to judge at execution, as before the switch.
+    #[test]
+    fn the_clamp_touches_nothing_while_the_writer_is_in_flight() {
+        let mut words = [510u32, 1_182_027_346, 1_314_076_063];
+        let records = records(&mut words, &[(0, RecordKind::Groups)]);
+        assert_eq!(clamp_records(false, &records), 0);
+        assert_eq!(words, [510, 1_182_027_346, 1_314_076_063]);
+        assert_eq!(clamp_records(true, &[]), 0, "a submission without records");
     }
 }
 
