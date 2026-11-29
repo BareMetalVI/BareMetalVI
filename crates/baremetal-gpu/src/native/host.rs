@@ -310,6 +310,8 @@ struct Contract<B: GraphicsBackend> {
     pairs: Pairs,
     /// The memory the null view (pair 0) has, with size 0.
     null: Option<Rc<Pages<B>>>,
+    /// The lock words of 64-bit image atomics under locks ([`NativeHost::lock_words`]).
+    locks: Option<Rc<Pages<B>>>,
     /// A resource heap of the host's own, for shaders that need the pairs and the title bound none.
     heap: Option<Rc<NativeHeap<B>>>,
 }
@@ -319,6 +321,7 @@ impl<B: GraphicsBackend> Default for Contract<B> {
         Contract {
             pairs: Pairs::default(),
             null: None,
+            locks: None,
             heap: None,
         }
     }
@@ -3189,6 +3192,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(c.null.clone().expect("made above"))
     }
 
+    /// The buffer of a shader whose 64-bit image atomics take lock words (`emit`, "Atomic
+    /// locks"): `VIEW_WRITES_BYTES`, zeroed, made at first use and shared by every such shader.
+    /// The translation frees each lock before its shader ends, so the words are all 0 again
+    /// between uses; two shaders running at once only wait for each other on a shared word.
+    pub(super) fn lock_words(&self) -> Result<Rc<Pages<B>>, String> {
+        let mut c = self.contract.borrow_mut();
+        if c.locks.is_none() {
+            let bytes = baremetal_shader::emit::VIEW_WRITES_BYTES as usize;
+            c.locks = Some(Rc::new(Pages::new(&self.backend, bytes)?));
+        }
+        Ok(c.locks.clone().expect("made above"))
+    }
+
+    /// What a shader with lock words is given last ([`Binding::atomic_locks`]): their address.
+    fn lock_word_args(&self, p: &mut Prep<B>) -> Result<(), String> {
+        let locks = self.lock_words()?;
+        let gpu = self.backend.gpu_address(&locks.buf, locks.ptr());
+        p.bufs.push(locks.buf.clone());
+        p.root = std::mem::take(&mut p.root).address(gpu);
+        Ok(())
+    }
+
     /// Writes the view pairs the table names into `heap`'s reserved entries (those it lacks).
     fn write_pairs(&self, heap: &NativeHeap<B>) -> Result<(), String> {
         let null = self.null_view()?;
@@ -4118,6 +4143,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if b.view_addresses {
                         self.view_address_args(heaps.0.as_ref(), &mut p)?;
                     }
+                    if b.atomic_locks {
+                        self.lock_word_args(&mut p)?;
+                    }
                     let bh = p.heap.clone().or_else(|| heaps.0.clone());
                     push_stage_heap_ranges(
                         &b.heap_access,
@@ -4171,6 +4199,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if b.view_addresses {
                             self.view_address_args(heaps.0.as_ref(), &mut p)?;
                         }
+                        if b.atomic_locks {
+                            self.lock_word_args(&mut p)?;
+                        }
                         if let Some(ps) = &b.ps {
                             let vs_args = std::mem::take(&mut p.root);
                             self.translated_args(root, ps, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
@@ -4179,6 +4210,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                             if ps.view_addresses {
                                 self.view_address_args(heaps.0.as_ref(), &mut p)?;
+                            }
+                            if ps.atomic_locks {
+                                self.lock_word_args(&mut p)?;
                             }
                             p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
                         }

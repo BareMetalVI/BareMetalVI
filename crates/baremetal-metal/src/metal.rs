@@ -436,6 +436,15 @@ impl Buffer {
 }
 
 /// `MTLResidencySet` exists (macOS 15 and later).
+/// Whether the system GPU runs 64-bit image atomics (an `InterlockedMax` on an R32G32_UINT
+/// view): Apple8 GPUs (M2) and later. Apple7 (M1) lacks them, and pipelines that use them fail
+/// at creation (#117). shortcut: the family is the test, as Apple's feature tables give it; Metal
+/// has no query for the atomics themselves.
+pub fn image_atomics_64() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| MTLCreateSystemDefaultDevice().is_some_and(|d| d.supportsFamily(MTLGPUFamily::Apple8)))
+}
+
 fn sets_supported(dev: &Dev) -> bool {
     dev.respondsToSelector(objc2::sel!(newResidencySetWithDescriptor:error:))
 }
