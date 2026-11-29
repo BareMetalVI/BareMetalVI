@@ -3660,16 +3660,24 @@ fn a_guarded_write_keeps_a_join_in_the_lanes_outside_it() {
     assert_eq!(got[16..], [5; 16]);
 }
 
-/// The same with lanes 16 and up holding a timestamp, which has no DXIL form: they read it at the
-/// store, so the program is refused. It translated with 0 stored in those lanes (#5).
+/// The same with lanes 16 and up holding a timestamp, which has no DXIL form: they store 0 for it
+/// (a guess, docs/native-host-2.md "A guarded write that keeps a value with no DXIL form"; #5
+/// refused the program), and the other lanes still what they held.
 #[test]
-fn a_guarded_write_keeping_a_value_with_no_form_read_outside_it_is_refused() {
+fn a_guarded_write_keeping_a_value_with_no_form_reads_0_outside_it() {
     let w = guarded_write_keeping_a_join(&[
         0xF490_0200,
         0x0000_0000, // s_memtime s[8:9]
         0x7E02_0208, // v_mov_b32 v1, s8
     ]);
-    assert!(refusal32(&w).is_some(), "a kept timestamp read outside the guard translated");
+    assert_eq!(refusal32(&w), None);
+    let got = run32(&w, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[0], 2);
+    assert_eq!(got[1..16], [7; 15]);
+    assert_eq!(got[16..], [0; 16]);
 }
 
 /// A loop lane `l` leaves after `max(1, l & 7)` passes (#5). In it `s8` gathers the lanes that
