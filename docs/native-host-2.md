@@ -767,7 +767,26 @@ zero changed fingerprints among the prior 19,069 successes. Seven of the old
 divergent-exchange set remain: two retain that literal message, five now report
 `a title barrier not proved exactly once on every group path`.
 
-**A barrier in a loop of a constant trip count (`emit/unroll.rs`).** A compute program refused with that reason (or lockstep's "an s_barrier the console waves of a lockstep group may reach unevenly") is translated once more with such loops unrolled in the console code. The loop must end in a back `s_cbranch_scc0`/`scc1` whose fall-through is the only way out, hold an `s_barrier`, branch only forward inside itself, and exit on a compare of scalars made from constants alone (32-bit moves, adds, subtracts, multiplies and shifts of the loop's counters), worked out trip by trip, at most 8 trips. Then every console wave of the group makes the same trips and reaches the barrier on each, as on the console; the copies, one a trip with each back branch an `s_nop`, put each trip's barrier outside any cycle, where the scheduled form takes it. Programs with `s_getpc_b64`, `s_setpc_b64`, `s_swappc_b64` or `s_call_b64` are left alone (their addresses would move). A refusal of the unrolled program reports the original refusal; nothing that translated before is unrolled. The world-bound case is `b0d5ffa0801b7450` (16x16, four console waves, a counter from 0 to 2 around an elected LDS add and a barrier; writes a 256x256 target and a 1x1 count), dispatched and dropped in the first interior room before. Tests: `unroll_tests` (the copies word for word; a counter from a user SGPR or with 64 trips is kept; the program refused without unrolling), and on Metal `split_wave_tests::a_barrier_loop_of_two_trips_unrolled_sums_its_vote_twice_on_the_gpu` (two console waves, a vote in divergent code summed in LDS over two trips: 2,720 in every lane).
+**A barrier in a loop of a constant trip count (`emit/unroll.rs`).** A compute program refused with that reason (or lockstep's "an s_barrier the console waves of a lockstep group may reach unevenly") is translated once more with such loops unrolled in the console code. The loop must end in a back `s_cbranch_scc0`/`scc1` whose fall-through is the only way out, hold an `s_barrier`, branch only forward inside itself, and exit on a compare of scalars made from constants alone (32-bit moves, adds, subtracts, multiplies and logical and arithmetic shifts of the loop's counters), worked out trip by trip, at most 16 trips. Then every console wave of the group makes the same trips and reaches the barrier on each, as on the console; the copies, one a trip with each back branch an `s_nop`, put each trip's barrier outside any cycle, where the scheduled form takes it. Programs with `s_getpc_b64`, `s_setpc_b64`, `s_swappc_b64` or `s_call_b64` are left alone (their addresses would move). A refusal of the unrolled program reports the original refusal; nothing that translated before is unrolled. The world-bound case is `b0d5ffa0801b7450` (16x16, four console waves, a counter from 0 to 2 around an elected LDS add and a barrier; writes a 256x256 target and a 1x1 count), dispatched and dropped in the first interior room before. Tests: `unroll_tests` (the copies word for word; a counter from a user SGPR or with 64 trips is kept; the program refused without unrolling), and on Metal `split_wave_tests::a_barrier_loop_of_two_trips_unrolled_sums_its_vote_twice_on_the_gpu` (two console waves, a vote in divergent code summed in LDS over two trips: 2,720 in every lane).
+
+**Loops that halve their counter (#288).** Group reductions halve a stride each trip. The unroller
+missed three of their forms, and now takes them:
+- `s_ashr_i32` (a counter from 192 while not below 6: 6 trips): `eval` didn't know the arithmetic
+  shift.
+- More than 8 trips (from 512 by `s_lshr_b32` until 0: 10). The limit is now 16; the 16K-word cap
+  on unrolled code still bounds the result.
+- A program with an IR block copy anywhere (the IR gives a multi-entry loop one entry, and the
+  copies share an offset) had none of its loops unrolled. Now only a loop that holds such a copy
+  is skipped; the copies are made of the code words, not the IR.
+
+On a 40,617-container world corpus (`dev` bac8f6d9), this took the four programs that translated
+before #52 and stayed refused after #215: `67e181d3a101bd72`, `fb9c7f430da14c4c`,
+`b33d65393cc79e79`, `eeed82b877b44b5f`. Nothing else changed: 0 regressions on `dev`'s 1,004
+refused containers, 0 changed outputs on a 1-in-40 sample. Metal makes the pipelines of the first
+two. The other two ask for 33,792 bytes of threadgroup memory, over Metal's 32 KiB, as #183's
+program does. Tests: `unroll_tests::a_loop_halving_its_counter_is_copied_once_a_trip` (10 trips by
+`s_lshr`, 4 by `s_ashr`, a negative counter keeping its sign), and on Metal
+`split_wave_tests::barrier_loops_that_halve_their_counter_are_unrolled_and_sum_their_vote_each_trip_on_the_gpu`.
 
 The [round 2 report](shadow-synchronized-loops.md) records the earlier loop proof.
 The [round 3 report](shadow-lds-atomics.md) gives the phase/atomic proof, per-class
