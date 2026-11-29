@@ -355,6 +355,35 @@ impl Bools {
         self.and(a, nb) == Bool::FALSE
     }
 
+    /// Whether `b` is `given` and a condition over atoms `drop` rejects alone: `b` equals
+    /// `given` and `b` with every atom `drop` accepts existentially quantified. False when the
+    /// diagrams overflow.
+    pub(crate) fn given_and_only(&mut self, b: Bool, given: Bool, drop: &dyn Fn(Atom) -> bool) -> bool {
+        let mut memo = Map::default();
+        let rest = self.exists(b, drop, &mut memo);
+        let back = self.and(given, rest);
+        !self.overflow && back == b
+    }
+
+    /// `b` with every atom `drop` accepts existentially quantified.
+    fn exists(&mut self, b: Bool, drop: &dyn Fn(Atom) -> bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v == TERMINAL {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let lo = self.exists(lo, drop, memo);
+        let hi = self.exists(hi, drop, memo);
+        let r = if drop(self.atoms[v as usize]) { self.or(lo, hi) } else { self.mk(v, lo, hi) };
+        memo.insert(b, r);
+        r
+    }
+
     /// `b` with every atom born at reverse-postorder index `from` or later
     /// existentially quantified: what still holds once those are redefined.
     fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {

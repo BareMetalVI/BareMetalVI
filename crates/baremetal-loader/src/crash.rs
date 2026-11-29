@@ -208,7 +208,7 @@ pub fn report_crashes() {
     }
     LOG_FIRST_CHANCE_BREAKPOINTS.store(
         cfg!(feature = "diagnostics")
-            && std::env::var_os("BAREMETAL_CRASH_BREAKPOINTS").is_some_and(|value| value == "1"),
+            && baremetal_core::env_on("BAREMETAL_CRASH_BREAKPOINTS"),
         Ordering::Relaxed,
     );
     #[cfg(feature = "diagnostics")]
