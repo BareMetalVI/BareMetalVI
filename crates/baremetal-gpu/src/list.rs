@@ -526,6 +526,18 @@ extern "system" fn allocator_reset(this: This) -> HRESULT {
     S_OK
 }
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn new_for_native_test() -> This {
+    let mut out = std::ptr::null();
+    assert_eq!(new_list_as(false, 0, 1usize as This, std::ptr::null(), &LIST_IIDS[0], &mut out), S_OK);
+    out
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn free_for_native_test(this: This) {
+    let _ = list_release(this);
+}
+
 extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }

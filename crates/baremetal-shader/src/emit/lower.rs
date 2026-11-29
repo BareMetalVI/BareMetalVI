@@ -6,7 +6,7 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
@@ -2780,20 +2780,27 @@ impl<'a> Lower<'a> {
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => {
-                // Guess (RADV's reading of TG_SIZE): bits 0-5 the group's
-                // wave count, 6-11 this wave's index in it; the rest 0.
+                // Guess (docs/native-host-2.md, #67): bits 0-5 hold the group's
+                // wave count and bits 6-11 hold this wave's index in the group
+                // (RADV's reading of TG_SIZE); on GFX10 Wave32 compute shaders
+                // compiled for Scarlett (`77e145c1726c0912` and 47 others),
+                // `s_bfe_u32 s, tg_size, 0x00050014` also reads this wave's
+                // 5-bit index in the group from bits 20-24.
                 let f = if self.console_lanes { self.console_flat() } else { self.mesh_thread() };
                 let lanes: u32 = self.s.threads.expect("compute").iter().product();
                 let wave = self.wave();
                 let e = self.s.entry;
-                let (shift, k6, n) = (
+                let (shift, k6, k20, n) = (
                     self.s.m.i32(wave.trailing_zeros()),
                     self.s.m.i32(6),
+                    self.s.m.i32(20),
                     self.s.m.i32(lanes.div_ceil(wave)),
                 );
                 let w = self.s.m.bin(e, Bin::LShr, f, shift);
-                let w = self.s.m.bin(e, Bin::Shl, w, k6);
-                return Val::I32(self.s.m.bin(e, Bin::Or, w, n));
+                let w6 = self.s.m.bin(e, Bin::Shl, w, k6);
+                let w20 = self.s.m.bin(e, Bin::Shl, w, k20);
+                let wn = self.s.m.bin(e, Bin::Or, w6, n);
+                return Val::I32(self.s.m.bin(e, Bin::Or, wn, w20));
             }
             Input::MeshGroup => {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
@@ -17830,16 +17837,30 @@ impl<'a> Lower<'a> {
     /// console compiler's flag after a join (`if (c) { x = load; f = .. }
     /// if (f) use(x)`, with `f` 0 on the other path), where the register
     /// that holds `x` holds a stale value, often a lane mask, on that path.
+    /// A write under a guard (EXEC narrowed with no branch) replaces it where the guard is on:
+    /// a lane under that guard does not find it, and in the write's block nor does the wave
+    /// when the write is to an SGPR (the wave runs the write whichever lanes are on).
     fn dead_on_edge(&self, b: usize, n: usize, reg: Reg) -> bool {
         if self.console_cf { return false; }
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
         let mut tainted = HashSet::new();
-        let mut work = vec![(b, n, HashMap::new(), BTreeSet::from([reg]))];
+        // Where the stale value is, each with the guards of writes since that replaced it
+        // where they were on: it is still there only where all of them were off.
+        type Held = BTreeMap<Reg, Vec<Bool>>;
+        let mut work = vec![(b, n, HashMap::new(), Held::from([(reg, Vec::new())]))];
         // Per block reached and registers holding tainted values on entry:
         // the phi values known there, over the paths so far.
-        let mut at: HashMap<(usize, BTreeSet<Reg>), HashMap<Value, u32>> = HashMap::new();
+        let mut at: HashMap<(usize, Held), HashMap<Value, u32>> = HashMap::new();
+        // Whether a lane under `guard` (on whenever it is reached if `None`) can find it in `r`.
+        let sees = |regs: &Held, r: Reg, guard: Option<Bool>| {
+            regs.get(&r).is_some_and(|offs| {
+                let mut all: Vec<(Bool, bool)> = offs.iter().map(|&g| (g, false)).collect();
+                all.extend(guard.map(|g| (g, true)));
+                all.is_empty() || st.bools.meet(&all)
+            })
+        };
         let mut visits = 0;
         while let Some((b, n, mut env, mut regs)) = work.pop() {
             let block = &p.blocks[b];
@@ -17855,7 +17876,7 @@ impl<'a> Lower<'a> {
                 };
             }
             for phi in &block.phis {
-                if regs.contains(&phi.reg) {
+                if regs.contains_key(&phi.reg) {
                     tainted.insert(phi.value);
                 }
             }
@@ -17876,6 +17897,8 @@ impl<'a> Lower<'a> {
             if visits > 4 * p.blocks.len() + 64 {
                 return false;
             }
+            // SGPRs a guarded write replaced earlier in the block.
+            let mut fresh: HashSet<Reg> = HashSet::new();
             for (i, inst) in block.insts.iter().enumerate() {
                 if regs.is_empty() {
                     break;
@@ -17885,7 +17908,7 @@ impl<'a> Lower<'a> {
                     return false;
                 }
                 // The closing branch is the lane's exit, tested below.
-                if inst.reads.iter().any(|r| regs.contains(&r.0))
+                if inst.reads.iter().any(|r| !fresh.contains(&r.0) && sees(&regs, r.0, guard))
                     && !inst.name().starts_with("s_cbranch")
                 {
                     // Scalar arithmetic and compares into SGPRs only pass the value on.
@@ -17904,12 +17927,29 @@ impl<'a> Lower<'a> {
                         return false;
                     }
                     for &(r, w) in &inst.writes {
-                        regs.insert(r);
+                        fresh.remove(&r);
+                        regs.insert(r, Vec::new());
                         tainted.insert(w);
                     }
-                } else if guard.is_none() {
+                } else {
                     for w in &inst.writes {
-                        regs.remove(&w.0);
+                        match guard {
+                            None => {
+                                regs.remove(&w.0);
+                            }
+                            Some(g) => {
+                                if !matches!(w.0, Reg::V(_)) {
+                                    fresh.insert(w.0);
+                                }
+                                if let Some(offs) = regs.get_mut(&w.0)
+                                    && offs.len() < 8
+                                    && !offs.contains(&g)
+                                {
+                                    offs.push(g);
+                                    offs.sort_unstable();
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -17917,8 +17957,12 @@ impl<'a> Lower<'a> {
                 continue;
             }
             let into = |t: usize| p.blocks[t].preds.iter().position(|&q| q == b);
-            let mut go = |t: usize, env, regs| match into(t) {
+            let mut go = |t: usize, env, mut regs: Held| match into(t) {
                 Some(n) => {
+                    // A guard's values are a trip's: on the next one it tells nothing.
+                    if self.rpo[t] <= self.rpo[b] {
+                        regs.values_mut().for_each(Vec::clear);
+                    }
                     work.push((t, n, env, regs));
                     true
                 }
@@ -20670,6 +20714,60 @@ mod tests {
         };
         let direct = [&words[..2], &words[9..]].concat();
         assert_eq!(refusal(&words), refusal(&direct));
+    }
+
+    #[test]
+    fn an_sgpr_a_guarded_compare_replaced_is_not_read_from_before() {
+        // s18 is dword 6 of an eight-dword load of a buffer's descriptor (no value: outside
+        // it) on one edge into a join, 5 on the other, where s21 is 0 and 1: s18 is read as a
+        // number only if s21. Then a `v_cmpx` leaves a guard, a compare under it replaces s18
+        // (the whole SGPR: a lane left out gets 0), and a select reads it, under the same
+        // guard or with EXEC whole again (the tiled lighting's form, issue #1).
+        let words = |restored: bool, later: bool| {
+            let mut w = vec![
+                0xBE84_0300, // s_mov_b32 s4, s0
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF40C_0302,
+                0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], null
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0xBE95_0380, // s_mov_b32 s21, 0
+                0xBF06_8001, // s_cmp_eq_u32 s1, 0 (s1 a root constant)
+                0xBF85_0002, // s_cbranch_scc1 -> JOIN
+                0xBE92_0385, // s_mov_b32 s18, 5
+                0xBE95_0381, // s_mov_b32 s21, 1
+                0xBF07_8015, // JOIN: s_cmp_lg_u32 s21, 0
+                0xBF84_0001, // s_cbranch_scc0 +1
+                0x7E2E_2212, // v_cvt_f32_ubyte0 v23, s18
+                0xBE94_037E, // s_mov_b32 s20, exec_lo
+                0x7DA8_0001, // v_cmpx_gt_u32 exec_lo, s1, v0
+                0xD484_0012,
+                0x0000_0300, // v_cmp_gt_i32 s18, v0, s1
+            ];
+            if restored {
+                w.push(0xBEFE_0314); // s_mov_b32 exec_lo, s20
+            }
+            if later {
+                w.push(0xBF84_0000); // s_cbranch_scc0 +0: a new block
+            }
+            w.extend([
+                0xD501_0017,
+                0x004A_0117, // v_cndmask_b32 v23, v23, v0, s18
+                0xBEFE_0314, // s_mov_b32 exec_lo, s20
+                0xD834_0000,
+                0x0000_1700, // ds_write_b32 v0, v23
+                S_ENDPGM,
+            ]);
+            w
+        };
+        let lowers = |w: Vec<u32>| {
+            let (layout, used) = two_buffers();
+            lower_with(&w, layout, used).map(|_| ())
+        };
+        lowers(words(false, false)).expect("read under the guard");
+        lowers(words(true, false)).expect("read with EXEC whole, in the compare's block");
+        // shortcut: past the compare's block the wave may have skipped it with no lane on,
+        // so a lane the guard left out is taken to keep the dword (still refused).
+        assert!(lowers(words(true, true)).is_err(), "read with EXEC whole, later");
     }
 
     #[test]
