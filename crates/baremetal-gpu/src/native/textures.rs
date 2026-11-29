@@ -1026,9 +1026,19 @@ impl RoundCount {
     }
 }
 
+/// `BAREMETAL_SCAN_TARGETS=1`: the scanner reads render targets too, as it did before. Off by
+/// default: in a run to the world (#109, #222) it read 21,660 MiB of targets over 265 rounds and
+/// found no change in any of them (the GPU writes targets; the host knows those writes), while
+/// targets were two thirds of what it read.
+fn scan_targets() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_SCAN_TARGETS").is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
 /// One round of the scanner: hashes the memory of each texture `watched` lists, without holding
-/// it, and marks those that changed since they were last read whole.
-fn scan_round(watched: &Watched, buf: &mut [u8]) -> RoundCount {
+/// it, and marks those that changed since they were last read whole. Render targets only with
+/// `targets` ([`scan_targets`]).
+fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
     let mut count = RoundCount::default();
     let list: Vec<(usize, (usize, usize, bool, u64))> = watch_in(watched, |w| {
         let Watch { entries, pools, seen, partial, epoch, .. } = w;
@@ -1040,6 +1050,9 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) -> RoundCount {
     });
     for &(key, entry) in &list {
         let (at, size, target, _) = entry;
+        if target && !targets {
+            continue;
+        }
         // What it is compared with; `None` (skipped) if it was released since the list.
         let known = |w: &Watch| {
             (w.entries.get(&key) == Some(&entry))
@@ -1157,7 +1170,7 @@ fn start_scanner() {
                     );
                     (counted, rounds) = (RoundCount::default(), 0);
                 }
-                counted.add(scan_round(&WATCH, &mut buf));
+                counted.add(scan_round(&WATCH, &mut buf, scan_targets()));
                 rounds += 1;
                 SCAN_ROUND[0].store(started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
                 SCAN_ROUND[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4230,7 +4243,7 @@ mod tests {
     }
 
     fn dirty_this_round(watched: &Watched) -> std::collections::HashSet<usize> {
-        let _ = scan_round(watched, &mut [0; 2]);
+        let _ = scan_round(watched, &mut [0; 2], true);
         watch_in(watched, |w| std::mem::take(&mut w.dirty))
     }
 
@@ -4264,9 +4277,12 @@ mod tests {
             (1, (target.as_ptr() as usize, target.len(), true, 0)),
             (2, (texture.as_ptr() as usize, texture.len(), false, 0)),
         ]);
-        assert_eq!(scan_round(&w, &mut [0; 2]), RoundCount { targets: [1, 4, 0], textures: [1, 2, 1] });
+        assert_eq!(scan_round(&w, &mut [0; 2], true), RoundCount { targets: [1, 4, 0], textures: [1, 2, 1] });
         target[0] = 4;
-        assert_eq!(scan_round(&w, &mut [0; 2]), RoundCount { targets: [1, 4, 1], textures: [1, 2, 0] });
+        assert_eq!(scan_round(&w, &mut [0; 2], true), RoundCount { targets: [1, 4, 1], textures: [1, 2, 0] });
+        // By default (`BAREMETAL_SCAN_TARGETS` off) targets are not read at all.
+        target[0] = 5;
+        assert_eq!(scan_round(&w, &mut [0; 2], false), RoundCount { targets: [0, 0, 0], textures: [1, 2, 0] });
     }
 
     #[test]
