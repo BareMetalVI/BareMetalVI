@@ -9,7 +9,9 @@
 mod build_git;
 mod census;
 mod inspect;
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[cfg(target_os = "macos")]
+mod native_arch;
+#[cfg(target_os = "macos")]
 mod native_run;
 #[cfg(windows)]
 mod prebuild;
@@ -21,7 +23,7 @@ mod translate;
 mod translate_native;
 #[cfg(target_os = "macos")]
 mod warm;
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[cfg(target_os = "macos")]
 mod window;
 
 use std::path::PathBuf;
@@ -191,7 +193,6 @@ fn stop_gpu_on_signals() {
         return;
     }
     // A fatal fault of the title (its watchdog's, say) stops the GPU's work the same way.
-    #[cfg(target_arch = "x86_64")]
     baremetal_loader::native::seh::set_fatal_hook(|| {
         tracing::warn!("stopping on a fatal fault: waking and draining the GPU's queued work first");
         // The fault may come from host code holding a lock the drain needs: drain on another

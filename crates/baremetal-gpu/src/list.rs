@@ -1233,7 +1233,7 @@ extern "system" fn clear_rtv(
 /// The title calls this with the depth in `xmm3`: Windows x64 on every target that can say so
 /// (on the native macOS path the bridge keeps the registers as they are for it).
 #[cfg(target_arch = "x86_64")]
-extern "win64" fn clear_dsv(
+extern "efiapi" fn clear_dsv(
     this: This,
     handle: u64,
     flags: u32,
@@ -1265,6 +1265,12 @@ pub(crate) fn win64_methods() -> Vec<usize> {
     return vec![clear_dsv as *const () as usize];
     #[cfg(not(target_arch = "x86_64"))]
     Vec::new()
+}
+
+/// See [`crate::object::method_sigs`].
+pub(crate) fn method_sigs() -> Vec<(usize, &'static str)> {
+    // `clear_dsv(this, handle, flags, depth, stencil, count, rects)`.
+    vec![(clear_dsv as *const () as usize, "iiifiii>v")]
 }
 
 fn clear_dsv_impl(

@@ -309,8 +309,20 @@ fn linked_settings(options: &baremetal_shader::emit::Options, fit: bool) -> Stri
     format!("{options:?};fit={fit}")
 }
 
+/// [`crate::native::shaders::link`]: whether the linked cache held `(mesh, pixel)` already, and
+/// whether it links (`false` for a refusal, which is cached as well).
 #[cfg(target_os = "macos")]
-type LinkedMap = Mutex<HashMap<LinkKey, Arc<OnceLock<Result<Linked, String>>>>>;
+pub(crate) fn link_into_cache(mesh: &[u8], pixel: Option<&[u8]>) -> (bool, bool) {
+    let options = crate::native::shaders::options();
+    let fit = crate::native::shaders::mesh_fit();
+    let settings = linked_settings(&options, fit);
+    let cached = crate::linked_cache::present(mesh, pixel, &settings);
+    let made = crate::linked_cache::get_or_translate(mesh, pixel, &settings, || link_fitted(mesh, pixel, fit, options));
+    (cached, made.is_ok())
+}
+
+#[cfg(target_os = "macos")]
+type LinkedMap =Mutex<HashMap<LinkKey, Arc<OnceLock<Result<Linked, String>>>>>;
 
 #[cfg(target_os = "macos")]
 fn linked_slots() -> &'static LinkedMap {
@@ -361,6 +373,7 @@ impl Shader {
             if let Some(ps_bytes) = ps.as_deref() {
                 crate::native::shaders::keep(ps_bytes);
             }
+            crate::native::shaders::keep_pair(&mesh, ps.as_deref());
             let fitted = crate::linked_cache::get_or_translate(&mesh, ps.as_deref(), &settings, || {
                 link_fitted(&mesh, ps.as_deref(), fit, options)
             })?;
