@@ -31,6 +31,12 @@ struct Depth {
 
 impl Depth {
     fn new(t: &Title<Metal>) -> Depth {
+        Depth::made_in(t, None)
+    }
+
+    /// [`Depth::new`], with the depth texture made in a layout that allows `created` (as the
+    /// title's creation call gives it) before its twin is made.
+    fn made_in(t: &Title<Metal>, created: Option<u8>) -> Depth {
         let records = vec![0u32; 8 * 4];
         let start = records.as_ptr() as u64;
         let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
@@ -40,6 +46,9 @@ impl Depth {
         assert_eq!(desc.format, Format::D32Float);
         let depth = t.host.texture(&desc).unwrap();
         t.host.register_texture(object as usize, &depth);
+        if let Some(access) = created {
+            t.host.note_created_layout(object as usize, access);
+        }
         crate::descriptor::create_uav(std::ptr::null_mut(), object, std::ptr::null_mut(), &[41u32, 4, 0, 0, 0, 0, 0, 0, 0, 0], start);
         assert!(t.host.mirror(start).unwrap());
         // DXGI 41 (R32_FLOAT), TEXTURE2D, default mapping, level 0, one level.
@@ -133,6 +142,16 @@ fn a_fixed_heap_index_read_of_a_twin_follows_the_depth_texture() {
     assert!(red.iter().all(|&r| r == 128), "{red:?}");
     assert_eq!(t.host.twin_heap_copies() - copies, 1, "one copy, depth to twin, for the heap's own use");
     drop(d);
+}
+
+/// A twin starts in the layout its depth texture was made in, when no barrier has moved it since:
+/// made in a shader resource layout, the computed-index write is not taken for one of the twin.
+#[test]
+fn a_twin_starts_in_its_texture_s_creation_layout() {
+    let Some((got, copies, back)) = write_through_a_computed_index_from(LAYOUT_READS, true) else { return };
+    assert_eq!(got, vec![0.5f32.to_bits(); W * W]);
+    assert_eq!(copies, 1, "depth to twin before the dispatch (it may read the plane), none back");
+    assert_eq!(back, 0);
 }
 
 /// A compute program of the title's shape (a raw UAV in the table at user data 4, the heap's base
@@ -231,6 +250,12 @@ const CS_WRITE_COMPUTED: &[u32] = &[
 /// pool offset 0x2_1000 after the dispatch: what that copy read, and the twin copies and copies
 /// back it took.
 fn write_through_a_computed_index(layout: u8) -> Option<(Vec<u32>, u64, u64)> {
+    write_through_a_computed_index_from(layout, false)
+}
+
+/// [`write_through_a_computed_index`], with the layout given at the texture's creation instead
+/// of by a barrier if `at_creation`.
+fn write_through_a_computed_index_from(layout: u8, at_creation: bool) -> Option<(Vec<u32>, u64, u64)> {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
     uav[4..6].copy_from_slice(&[3, 3]);
@@ -241,7 +266,7 @@ fn write_through_a_computed_index(layout: u8) -> Option<(Vec<u32>, u64, u64)> {
     assert!(cs.heap);
     let mut t = title()?;
     let f = Fixture::new(&t);
-    let d = Depth::new(&t);
+    let d = Depth::made_in(&t, at_creation.then_some(layout));
     let mut resource = [0u32; 14];
     resource[0] = 1;
     let mut view = [0u32; 16];
@@ -258,8 +283,10 @@ fn write_through_a_computed_index(layout: u8) -> Option<(Vec<u32>, u64, u64)> {
     l.clear_depth(&d.depth, 0.5);
     // The title's barrier before the dispatch: the depth texture to `UNORDERED_ACCESS`, or to a
     // shader resource layout.
-    l.layouts(&[(d.object as usize, layout)], true);
-    l.barrier();
+    if !at_creation {
+        l.layouts(&[(d.object as usize, layout)], true);
+        l.barrier();
+    }
     l.set_heaps(Some(&d.heap), None);
     l.set_compute_pipeline(&pso);
     l.set_compute_root_table(0, &d.heap, 2);

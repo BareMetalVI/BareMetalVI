@@ -228,6 +228,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Their writable twins ([`super::twin`]), each made at the first unordered access view of
     /// its texture; `None` where the host could make none.
     twins: RefCell<HashMap<usize, Option<Rc<Twin<B>>>>>,
+    /// What each texture's layout allows as of the commands planned so far (`LAYOUT_READS`,
+    /// `LAYOUT_WRITES`): from its creation and the title's barriers (`Cmd::Layouts`), in the
+    /// order they run. A twin made later starts from its texture's (`Twin::layout`).
+    texture_layouts: RefCell<HashMap<usize, u8>>,
     /// Depth keys whose colour SRVs were mirrored before their writable twin existed and must be
     /// re-mirrored once the current mirror or clear lookup releases `resources` (#230).
     twin_remirror: RefCell<Vec<usize>>,
@@ -618,6 +622,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             unordered: Default::default(),
             depths: RefCell::default(),
             twins: RefCell::default(),
+            texture_layouts: RefCell::default(),
             twin_remirror: RefCell::default(),
             twin_copies: std::cell::Cell::new(0),
             twin_heap_copies: std::cell::Cell::new(0),
@@ -635,6 +640,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Copies between a depth texture and its writable twin so far ([`super::twin`]).
     pub fn twin_copies(&self) -> u64 {
         self.twin_copies.get()
+    }
+
+    /// Texture `key` was made in a layout (or state) that allows `access` (`LAYOUT_READS`,
+    /// `LAYOUT_WRITES`): where a twin made for it starts if no barrier has moved it since.
+    pub fn note_created_layout(&self, key: usize, access: u8) {
+        self.texture_layouts.borrow_mut().insert(key, access);
     }
 
     /// Of [`Self::twin_copies`], those for views shaders take from the heap themselves.
@@ -807,6 +818,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let made = match Twin::new(&self.backend, depth, &desc) {
                 Ok(t) => {
                     tracing::info!(format = ?desc.format, width = desc.width, height = desc.height, planes = t.planes.len(), mips = desc.mips, layers = desc.depth_or_layers, "a writable twin for a depth texture");
+                    // The layout its texture is in now (both uses if none is known).
+                    if let Some(&access) = self.texture_layouts.borrow().get(&resource) {
+                        t.layout.set(access);
+                    }
                     Rc::new(t)
                 }
                 Err(e) => {
@@ -2042,6 +2057,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Eviction can revive an unchanged record; final release waits for a replacement.
     fn release_resource_inner(&self, key: usize, remirror: bool) {
+        if !remirror {
+            self.texture_layouts.borrow_mut().remove(&key);
+        }
         self.forget_cached_resource(key);
         self.forget_marks(key);
         let removed = self.resources.borrow_mut().remove(&key);
@@ -4107,6 +4125,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _twin = Timer::new(Metric::Twin);
         let twins = self.twins.borrow();
         if !twins.values().any(Option::is_some) {
+            let mut known = self.texture_layouts.borrow_mut();
+            for (key, access) in layouts.iter().flatten().chain(after) {
+                known.insert(*key, *access);
+            }
             return Vec::new();
         }
         let of_texture = |t: &Rc<B::Texture>| twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t)).cloned();
@@ -4114,7 +4136,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // The twins each heap shows, once per heap that a shader indexing it itself binds.
         let mut shown: Vec<(*const NativeHeap<B>, TwinsShown<B>)> = Vec::new();
         let set_layouts = |changes: &[(usize, u8)]| {
+            let mut known = self.texture_layouts.borrow_mut();
             for (key, access) in changes {
+                known.insert(*key, *access);
                 if let Some(Some(t)) = twins.get(key) {
                     t.layout.set(*access);
                 }

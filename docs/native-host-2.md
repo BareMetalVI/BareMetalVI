@@ -2060,10 +2060,13 @@ before. The heap entries that show a depth texture or a twin plane are now count
 - Each of these computed-index uses counts only while the depth texture's layout allows it
   (`Twin::layout`): reads through a shader resource view in a layout that allows reads, and
   unordered access in one that allows it. A view of a texture in another layout cannot be used,
-  on D3D12 as on the console. The title's barriers give the layouts: an enhanced texture
-  barrier's layout after, or a transition's state after, at level 0 of slice 0. The common
-  layouts count for both. The list keeps them in order as `Cmd::Layouts`, which encodes
-  nothing. A twin allows both until a barrier says otherwise.
+  on D3D12 as on the console. The title gives the layouts when it makes a texture (its initial
+  layout or state) and in its barriers (an enhanced texture barrier's layout after, or a
+  transition's state after, at level 0 of slice 0). The common layouts count for both, and
+  `UNDEFINED` for neither: a subresource left so has no layout until a later barrier gives it
+  one. The list keeps the barriers' layouts in order as `Cmd::Layouts`, which encodes nothing,
+  and the host keeps each texture's last one (`NativeHost::texture_layouts`), so a twin made
+  later starts from it. A twin whose texture's layout is not known allows both.
 
 The twins a heap shows are listed once per submission. A shader that reads no twin still waits
 for the copy. Copies a frame, measured:
@@ -2095,6 +2098,8 @@ view at entry 1):
   (the write stayed in the twin).
 - `a_computed_heap_index_write_leaves_a_twin_in_a_read_layout_alone`: the same after a barrier
   to a shader resource layout copies nothing back.
+- `a_twin_starts_in_its_texture_s_creation_layout`: the same with the texture made in a shader
+  resource layout and no barrier copies nothing back.
 - `list::barrier_layout_tests`: which barrier layouts, states and subresource ranges count.
 - `a_computed_heap_index_buffer_write_leaves_the_twins_alone`: the same store through a buffer
   descriptor taken at a computed index copies nothing back.

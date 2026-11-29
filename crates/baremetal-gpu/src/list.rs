@@ -698,22 +698,25 @@ const UAV_BARRIER: Barrier = Barrier {
 /// state after.
 #[cfg(target_os = "macos")]
 fn transition_layouts(barriers: &[Barrier]) -> Vec<(usize, u8)> {
-    use crate::native::list::{LAYOUT_READS, LAYOUT_WRITES};
     const BEGIN_ONLY: u32 = 1;
     barriers
         .iter()
         .filter(|b| b.kind == 0 && b.flags & BEGIN_ONLY == 0 && !b.first.is_null())
         .filter(|b| matches!(b.second as u32, 0 | u32::MAX))
-        .map(|b| {
-            let after = b.last as u32;
-            let access = if after == 0 {
-                LAYOUT_READS | LAYOUT_WRITES
-            } else {
-                (if after & 0xC0 != 0 { LAYOUT_READS } else { 0 }) | (if after & 0x8 != 0 { LAYOUT_WRITES } else { 0 })
-            };
-            (b.first as usize, access)
-        })
+        .map(|b| (b.first as usize, state_access(b.last as u32)))
         .collect()
+}
+
+/// What a resource state (`D3D12_RESOURCE_STATES`) allows (`native::list::LAYOUT_READS`,
+/// `LAYOUT_WRITES`): `COMMON` (0) both, to be safe; `UNORDERED_ACCESS` (0x8) unordered access;
+/// the shader resource states (0x40, 0x80, and `GENERIC_READ`, which has them) reads.
+#[cfg(target_os = "macos")]
+pub(crate) fn state_access(state: u32) -> u8 {
+    use crate::native::list::{LAYOUT_READS, LAYOUT_WRITES};
+    if state == 0 {
+        return LAYOUT_READS | LAYOUT_WRITES;
+    }
+    (if state & 0xC0 != 0 { LAYOUT_READS } else { 0 }) | (if state & 0x8 != 0 { LAYOUT_WRITES } else { 0 })
 }
 
 /// Returns the console's barrier "actions" (none).
@@ -2390,13 +2393,14 @@ fn texture_barrier_reaches_level_0(range: &[u32; 6]) -> bool {
 /// `LAYOUT_WRITES`). Shader resource reads: `GENERIC_READ` (1), `DEPTH_STENCIL_READ` (5),
 /// `SHADER_RESOURCE` (6) and their direct (19, 21) and compute (25, 27) queue forms. Unordered
 /// access: `UNORDERED_ACCESS` (3) and its direct (20) and compute (26) queue forms. To be safe,
-/// the common layouts (0, 18, 24) count for both. Any other layout is for render target, depth
-/// writes, copies or video only.
+/// the common layouts (0, 18, 24) count for both. `UNDEFINED` (all ones) allows nothing: a
+/// subresource left so has no layout until a later barrier gives it one. Any other layout is
+/// for render target, depth writes, copies or video only.
 #[cfg(target_os = "macos")]
-fn layout_access(layout: u32) -> u8 {
+pub(crate) fn layout_access(layout: u32) -> u8 {
     use crate::native::list::{LAYOUT_READS, LAYOUT_WRITES};
     match layout {
-        0 | 18 | 24 | u32::MAX => LAYOUT_READS | LAYOUT_WRITES,
+        0 | 18 | 24 => LAYOUT_READS | LAYOUT_WRITES,
         1 | 5 | 6 | 19 | 21 | 25 | 27 => LAYOUT_READS,
         3 | 20 | 26 => LAYOUT_WRITES,
         _ => 0,
@@ -3084,7 +3088,7 @@ mod barrier_layout_tests {
     #[test]
     fn enhanced_layouts_and_ranges_that_reach_a_depth_twin() {
         let both = R | W;
-        for (layout, access) in [(0, both), (1, R), (2, 0), (3, W), (4, 0), (5, R), (6, R), (7, 0), (8, 0), (18, both), (20, W), (21, R), (26, W), (27, R)] {
+        for (layout, access) in [(0, both), (1, R), (2, 0), (3, W), (4, 0), (5, R), (6, R), (7, 0), (8, 0), (18, both), (20, W), (21, R), (26, W), (27, R), (u32::MAX, 0)] {
             assert_eq!(layout_access(layout), access, "layout {layout}");
         }
         assert!(texture_barrier_reaches_level_0(&[u32::MAX, 0, 0, 0, 0, 0]), "all subresources");

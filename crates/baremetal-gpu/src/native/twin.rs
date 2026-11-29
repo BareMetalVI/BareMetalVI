@@ -60,8 +60,8 @@ pub(super) struct Twin<B: GraphicsBackend> {
     /// Whether the twin is newer only because a shader may have written it through a heap index
     /// it computes (`NativeHost::twin_heap_write_copies` counts the copies back that follow).
     pub heap_written: Cell<bool>,
-    /// What the depth texture's layout, as the title's last barrier on it gave it, allows
-    /// (`LAYOUT_READS`, `LAYOUT_WRITES`; both until a barrier says otherwise): a shader that
+    /// What the depth texture's layout, as its creation or the title's last barrier on it gave
+    /// it, allows (`LAYOUT_READS`, `LAYOUT_WRITES`; both if not known): a shader that
     /// takes views from the heap at indices it computes can read the texture only in a layout
     /// that allows reads, and write its twin only in one that allows unordered access
     /// (`Cmd::Layouts`).

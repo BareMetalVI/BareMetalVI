@@ -908,6 +908,15 @@ pub(crate) fn drain_barrier_owned(t: &mut MetalTitle) {
     }
 }
 
+/// Resource `resource` was made in a layout (or state) that allows `access` (`LAYOUT_READS`,
+/// `LAYOUT_WRITES`): where its depth twin, if it gets one, starts.
+pub(crate) fn created_layout(resource: This, access: u8) {
+    if resource.is_null() {
+        return;
+    }
+    with_title_kind(Metric::HoldResource, |t| t.host.note_created_layout(resource as usize, access));
+}
+
 /// A texture made in layout `UNDEFINED` (`create_at_address`): GPU-owned from creation, before
 /// any view realizes it, so it never shares a memory-watched copy (`identical_copy`).
 pub(crate) fn created_gpu_owned(resource: This) {
