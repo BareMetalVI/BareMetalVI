@@ -1269,6 +1269,12 @@ impl<'a> Lanes<'a> {
             ("s_or_b32" | "s_xor_b32", [a, c]) if Self::half_const(c) == Some(0) => scalar(a),
             ("s_or_b32" | "s_xor_b32", [a, c]) if Self::half_const(a) == Some(0) => scalar(c),
             ("s_andn2_b32", [a, c]) if Self::half_const(c) == Some(0) => scalar(a),
+            // The last XOR of a swap by three gives back the dword swapped out (`xored_back`):
+            // a wave64 mask moved half by half, one half by `s_mov_b32`, the other swapped
+            // through another register (`s_xor_b32 vcc_hi, vcc_hi, s65` three times, #12).
+            ("s_xor_b32", _) => {
+                xored_back(inst, 0, |x| self.defs.get(&x).map(|&(b, i)| &self.p.blocks[b].insts[i]))
+            }
             _ => None,
         }
     }

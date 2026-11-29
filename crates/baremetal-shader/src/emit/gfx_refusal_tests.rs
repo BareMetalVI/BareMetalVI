@@ -947,6 +947,35 @@ fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_translates() {
     }
 }
 
+/// The pixel program's swap of a wave64 compare mask's high dword into `vcc_hi` by three
+/// `s_xor_b32`, its low dword moved by `s_mov_b32` (issue #12): VCC is that compare's mask, half
+/// by half (`Lanes::unwrap_half_step` follows the swap's last XOR). It was "an opaque lane
+/// mask". The Metal value test is `baremetal-gpu`'s
+/// `addr_tests::a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn`.
+const MASK_SWAPPED_INTO_VCC: [u32; 15] = [
+    0xBE8A_047E, // s_mov_b64 s[10:11], exec
+    0x7E00_0289, // v_mov_b32_e32 v0, 9
+    0xD4C1_0004, 0x0002_0085, // v_cmp_lt_u32_e64 s[4:5], 5, v0
+    0xBEEB_0380, // s_mov_b32 vcc_hi, 0
+    0x896B_056B, // s_xor_b32 vcc_hi, vcc_hi, s5
+    0x8905_056B, // s_xor_b32 s5, vcc_hi, s5
+    0x896B_056B, // s_xor_b32 vcc_hi, vcc_hi, s5
+    0xBEEA_0304, // s_mov_b32 vcc_lo, s4
+    0x7E04_02F2, // v_mov_b32_e32 v2, 1.0
+    0x0202_0480, // v_cndmask_b32_e32 v1, 0, v2, vcc
+    0x7E06_02F0, // v_mov_b32_e32 v3, 0.5
+    0xF800_180F, 0x0103_0301, // exp mrt0 v1, v3, v3, v1 done vm
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_translates() {
+    for wave32_host in [false, true] {
+        lower_ps(&MASK_SWAPPED_INTO_VCC, true, vec![], vec![], 0, 0, vec![], wave32_host)
+            .unwrap_or_else(|e| panic!("wave32_host={wave32_host}: {e}"));
+    }
+}
+
 /// A buffer descriptor's dwords read as data are served: dword 0 and 1 from the view's address
 /// and stride, dword 3 as the host's nominal format and type word.
 #[test]
