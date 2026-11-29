@@ -2258,11 +2258,9 @@ fn a_wave64_prefix_sum_whose_rows_s_bitreplicate_and_s_bfm_select_runs() {
         GLOBAL_STORE_V2_AT_V1[1],
         S_ENDPGM,
     ];
-    let got = run_io(&words, 0, 64, 0);
-    if got.is_empty() {
-        return;
-    }
-    assert_eq!(got, (0..64u32).map(|i| (i + 1) * (i + 2) / 2).collect::<Vec<_>>());
+    // Reading lane 31 into s9 overwrites the saved EXEC's high dword: the restore then keeps
+    // only lanes 36 and 41 of the upper half on the console, a mask the host cannot follow, so
+    // the translation is refused (translation only: runs without Metal too).
     let into_s9: Vec<u32> = words
         .iter()
         .map(|&w| match w {
@@ -2272,6 +2270,11 @@ fn a_wave64_prefix_sum_whose_rows_s_bitreplicate_and_s_bfm_select_runs() {
         })
         .collect();
     assert!(try_translate_wave(&into_s9, 5, 0, 64, true, shaders::options()).is_err());
+    let got = run_io(&words, 0, 64, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, (0..64u32).map(|i| (i + 1) * (i + 2) / 2).collect::<Vec<_>>());
 }
 
 /// `v_sub_nc_u32` and `v_add_nc_u32` with the clamp bit saturate as unsigned numbers (`usubsat`
