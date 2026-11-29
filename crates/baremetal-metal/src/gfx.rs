@@ -520,7 +520,7 @@ pub struct RenderPipeline {
 /// address the stage's top-level argument buffer holds at `offset`, right after the root
 /// parameters. Nothing wrote that address before: the shader read a sampler through whatever
 /// bytes followed the parameters, which sampled zeros on M1 and M2 (Apple7, Apple8) GPUs and
-/// left the window black at the title's present pass (Native-Baremetal-macOS #26).
+/// left the window black at the title's present pass (BareMetalVI #26).
 pub(crate) struct StaticSamplers {
     table: Retained<ProtocolObject<dyn MTLBuffer>>,
     offset: usize,
