@@ -718,8 +718,11 @@ and raises fence values.
   address; without it nothing orders a copy before the dispatch that reads its result (the one flaky test
   that showed it), so on a queue whose work uses sets (the heaps' own by default, the pool's too with the
   switch) every command buffer waits for the previous one through a queue `MTLEvent` and every encoder
-  for the one before through an `MTLFence`: work on a queue is serial. D3D12 barriers
-  (`ResourceBarrier`) are still not translated; a title's UAV barriers are covered by that serialisation.
+  for the one before through an `MTLFence` (or per-barrier fence waves under `BAREMETAL_FENCE_ON_BARRIER=1`).
+  Within a compute pass, command-list barriers (`ResourceBarrier`, enhanced `Barrier`, and console pipeline
+  `sync`s) mark `Dispatch::barrier_before` so `encode_compute` runs under `MTLDispatchType::Concurrent`
+  (`BAREMETAL_CONCURRENT_COMPUTE`, `BAREMETAL_COMPUTE_BATCH_GATES`) with `memoryBarrierWithScope(Buffers | Textures)`
+  only where the title ordered two waves (#129).
 
 ### What is left
 

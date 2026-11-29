@@ -84,7 +84,7 @@ pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
             tracing::info!(dir = %dir.display(), "native shader cache");
             let _ = NATIVE.set(cache);
             let _ = FIRST_BINDS.set(parent.join(FIRST_BINDS_FILE));
-            let _ = std::fs::write(dir.join(LAST_USED), b"");
+            let _ = std::fs::write(dir.join(LAST_USED), TREE);
             #[cfg(target_os = "macos")]
             baremetal_metal::disk::use_dir(metal.clone());
             // Deleting a build's ~20,000 entries takes a while: not on the start-up path.
@@ -116,8 +116,16 @@ pub fn first_binds_file() -> Option<&'static std::path::Path> {
     FIRST_BINDS.get().map(PathBuf::as_path)
 }
 
-/// Written into a build folder each time a run opens it: its time orders the folders for [`prune`].
+/// Written into a build folder each time a run opens it: its time orders the folders for [`prune`],
+/// and it holds [`TREE`].
 const LAST_USED: &str = "last-used";
+/// The source tree this binary was built from. Several trees share the cache folder. With only
+/// the newest builds kept, a run from one tree deleted another tree's translations an hour after
+/// they were last used, a folder warmed ahead of a queued run (`baremetal translate --cache`)
+/// among them, so that run translated everything again.
+const TREE: &str = env!("CARGO_MANIFEST_DIR");
+/// A tree's newest build folder used within this is kept, whatever the other trees build.
+const TREE_KEPT: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 /// Build folders kept: this build's and the newest others.
 const KEEP_BUILDS: usize = 3;
 
@@ -126,8 +134,8 @@ const KEEP_BUILDS: usize = 3;
 const IN_USE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Deletes the build folders of `parent` (named by 16 hex digits) but the `keep` used last,
-/// `current` always among them, and any stamped within [`IN_USE`]. A folder never stamped counts
-/// by its own time.
+/// `current` always among them, any stamped within [`IN_USE`], and each tree's newest stamped
+/// within [`TREE_KEPT`]. A folder never stamped counts by its own time.
 fn prune(parent: &std::path::Path, current: &std::path::Path, keep: usize) {
     prune_at(parent, current, keep, std::time::SystemTime::now());
 }
@@ -148,8 +156,14 @@ fn prune_at(parent: &std::path::Path, current: &std::path::Path, keep: usize, no
         .collect();
     builds.sort_by_key(|b| std::cmp::Reverse(b.0));
     let mut kept = usize::from(builds.iter().any(|(_, p)| p == current));
+    let mut trees = std::collections::HashSet::new();
     for (used, p) in builds {
-        if p == current || now.duration_since(used).is_ok_and(|age| age < IN_USE) {
+        let tree = std::fs::read_to_string(p.join(LAST_USED)).unwrap_or_default();
+        let newest_of_tree = !tree.is_empty() && trees.insert(tree);
+        if p == current
+            || now.duration_since(used).is_ok_and(|age| age < IN_USE)
+            || (newest_of_tree && now.duration_since(used).is_ok_and(|age| age < TREE_KEPT))
+        {
             continue;
         }
         if kept < keep {
@@ -841,6 +855,30 @@ mod tests {
         let left: Vec<bool> = builds.iter().map(|b| b.exists()).collect();
         assert_eq!(left, [true, false, false, true, true]);
         assert!(dir.path().join("not-a-build").exists() && dir.path().join(FIRST_BINDS_FILE).exists());
+    }
+
+    /// Each tree's newest build stays for a day, whatever other trees build; its older builds and
+    /// unstamped ones go as before.
+    #[test]
+    fn each_trees_newest_build_outlives_other_trees_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = |s: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + s);
+        let builds: Vec<PathBuf> = (0..6).map(|n| dir.path().join(format!("{n:016x}"))).collect();
+        // Oldest first: tree a's old build, tree a's new one, tree b's, three unstamped.
+        for (n, (b, tree)) in builds.iter().zip(["a", "a", "b", "", "", ""]).enumerate() {
+            std::fs::create_dir_all(b.join("translated")).unwrap();
+            std::fs::write(b.join(LAST_USED), tree).unwrap();
+            std::fs::File::options().write(true).open(b.join(LAST_USED)).unwrap().set_modified(t(n as u64)).unwrap();
+        }
+        // Two hours on, the newest unstamped build runs and keeps two others: before this, trees
+        // a and b lost theirs.
+        prune_at(dir.path(), &builds[5], 3, t(5 + 2 * 3600));
+        let left: Vec<bool> = builds.iter().map(|b| b.exists()).collect();
+        assert_eq!(left, [false, true, true, true, true, true]);
+        // A day on, only the build in use and the two used last are left.
+        prune_at(dir.path(), &builds[5], 3, t(5 + 25 * 3600));
+        let left: Vec<bool> = builds.iter().map(|b| b.exists()).collect();
+        assert_eq!(left, [false, false, false, true, true, true]);
     }
 
     /// Changing the translator moves `translated` to a fresh build folder so old `HostShader`
