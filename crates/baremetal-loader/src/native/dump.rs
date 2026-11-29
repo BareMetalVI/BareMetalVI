@@ -673,6 +673,51 @@ fn image_descriptors(handles: &[u32], (base, len): (usize, usize)) -> Vec<usize>
     found
 }
 
+/// Pool descriptors anywhere in readable memory for `handle` whose slot holds one of `objects`
+/// (a pointer the spinner has, inside the slot `base + slot * stride`) and whose generation word
+/// for the slot agrees with the handle. A scan of every resident region: seconds, once.
+fn memory_descriptors(handle: Handle, objects: &[usize]) -> Vec<PoolDesc> {
+    let read32 = |at: usize| read_checked(at & !7).map(|q| (q >> (8 * (at & 7))) as u32);
+    let slot = handle.slot as u64;
+    let mut found = Vec::new();
+    let mut chunk = vec![0u64; 0x2_0000];
+    let mut at = 0x1_0000usize;
+    while let Some(r) = baremetal_platform::mem::next_region(at) {
+        let (start, end) = (r.base.max(at), r.base + r.len);
+        at = end;
+        if r.protect.0 & 1 == 0 || found.len() >= 8 {
+            continue;
+        }
+        let mut p = start;
+        while p + 48 <= end {
+            let n = ((end - p) / 8).min(chunk.len());
+            if n < 6 {
+                break;
+            }
+            if resident(p, n * 8) && read_into(p, &mut chunk[..n]) {
+                let own = chunk.as_ptr() as usize..chunk.as_ptr() as usize + chunk.len() * 8;
+                for i in 0..n - 5 {
+                    let (base, stride, gens) = (chunk[i], chunk[i + 1], chunk[i + 5]);
+                    if !(8..=1 << 20).contains(&stride) || base < 0x1_0000 || gens < 0x1_0000 || gens & 3 != 0 {
+                        continue;
+                    }
+                    let Some(object) = base.checked_add(slot * stride) else { continue };
+                    let holds = objects.iter().any(|&o| (o as u64).wrapping_sub(object) < stride);
+                    let d = PoolDesc { at: p + 8 * i, base: base as usize, stride: stride as usize, generations: gens as usize };
+                    if holds
+                        && !own.contains(&d.at)
+                        && read32(d.generations + 4 * slot as usize).is_some_and(|w| w >> 17 == handle.generation)
+                    {
+                        found.push(d);
+                    }
+                }
+            }
+            p += (n - 5) * 8;
+        }
+    }
+    found
+}
+
 /// The pool probe's lines for a spinner (`BAREMETAL_TRACE_SPIN`): numbers and addresses only.
 fn pool_probe(s: &Snapshot, image: Option<(usize, usize)>) -> (Vec<String>, Vec<usize>) {
     let Some(ctx) = s.ctx else { return (vec!["pool probe: no registers".into()], Vec::new()) };
@@ -701,6 +746,20 @@ fn pool_probe(s: &Snapshot, image: Option<(usize, usize)>) -> (Vec<String>, Vec<
             descs.iter().map(|&d| if (image.0..image.0 + image.1).contains(&d) { d - image.0 } else { d }).collect::<Vec<_>>()
         ));
         values.extend(descs);
+        hits = lookups(&values, &|at| read_checked(at));
+    }
+    if hits.is_empty() {
+        // Nor there: any descriptor in memory whose slot for the handle in rcx holds a pointer
+        // the spinner has.
+        let h = Handle::of(ctx.gpr[1] as u32);
+        let objects: Vec<usize> = values.iter().copied().filter(|&v| v >= 0x1_0000 && v < 0x8000_0000_0000).collect();
+        let found = memory_descriptors(h, &objects);
+        head.push(format!(
+            "pool probe: {} descriptor(s) in memory hold an object the spinner points at for rcx's handle: {:x?}",
+            found.len(),
+            found.iter().map(|d| (d.at, d.base, d.stride, d.generations)).collect::<Vec<_>>()
+        ));
+        values.extend(found.iter().map(|d| d.at));
         hits = lookups(&values, &|at| read_checked(at));
     }
     if hits.is_empty() {
@@ -994,6 +1053,21 @@ mod tests {
         assert_eq!(found.len(), 2);
         // A handle of another generation: nothing agrees.
         assert!(image_descriptors(&[(1 << 22) | (4 << 17) | 3], range).is_empty());
+    }
+
+    #[test]
+    fn the_memory_search_finds_the_descriptor_whose_slot_holds_the_object() {
+        let mut gens = vec![0u32; 16];
+        gens[3] = 6 << 17 | 9;
+        let slots = vec![0u64; 64];
+        let object = slots.as_ptr() as usize + 3 * 0x40 + 0x10; // inside slot 3
+        let desc: Vec<u64> = vec![slots.as_ptr() as u64, 0x40, 0, 0, 0, gens.as_ptr() as u64];
+        let h = Handle { slot: 3, pool: 4, generation: 6 };
+        let found = memory_descriptors(h, &[0x1234, object]);
+        assert!(found.iter().any(|d| d.at == desc.as_ptr() as usize), "{found:x?}");
+        // Not for an object in another slot, nor for another generation.
+        assert!(!memory_descriptors(h, &[slots.as_ptr() as usize]).iter().any(|d| d.at == desc.as_ptr() as usize));
+        assert!(!memory_descriptors(Handle { generation: 5, ..h }, &[object]).iter().any(|d| d.at == desc.as_ptr() as usize));
     }
 
     #[inline(never)]
