@@ -2460,7 +2460,7 @@ impl<'a> Lower<'a> {
             ]
             .concat(),
             #[cfg(test)]
-            values: self.synchronized.then(|| self.s.m.test_program()),
+            values: (self.synchronized || self.paired).then(|| self.s.m.test_program()),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -2678,8 +2678,11 @@ impl<'a> Lower<'a> {
                     // holds what the last wave left, so no program depends
                     // on it: a read the paths only seem to allow (a branch
                     // past the write, taken only with one past the read)
-                    // reads zero, as VGPRs do.
-                    None if n <= 105 && self.x.io.initialized_sgprs.is_some_and(|k| n >= k) => {
+                    // reads zero, as VGPRs do. A wave32 program's VCC is VCC_LO alone,
+                    // and its compiler uses VCC_HI (s107) as one more such register.
+                    None if (n <= 105 || (n == crate::ir::VCC + 1 && !p.wave64))
+                        && self.x.io.initialized_sgprs.is_some_and(|k| n >= k) =>
+                    {
                         Val::I32(self.s.m.i32(0))
                     }
                     // The primitive mask (pixel), which console code only

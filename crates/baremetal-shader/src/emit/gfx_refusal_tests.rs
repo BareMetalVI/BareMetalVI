@@ -1458,6 +1458,13 @@ fn lds_instructions_addressed_by_m0_translate() {
         matches!(err, Some(ShaderError::Unsupported { what: super::lower::DIVERGENT_EXCHANGE, .. })),
         "{err:?}"
     );
+    // Lockstep's paired form runs each console wave in one host wave, two lanes a thread: the
+    // divergent append is one atomic per host wave, of both lanes' valid counts (values:
+    // `console_tests`).
+    let paired = Options { paired_waves: true, ..host32 };
+    for threads in [128, 256] {
+        translate_with(&div_prog(threads), paired).unwrap();
+    }
 }
 
 /// Some of the title's compute programs append to a counter in LDS without setting M0 (the counter

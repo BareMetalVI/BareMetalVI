@@ -195,6 +195,7 @@ fn stop_gpu_on_signals() {
     // A fatal fault of the title (its watchdog's, say) stops the GPU's work the same way.
     baremetal_loader::native::seh::set_fatal_hook(|| {
         tracing::warn!("stopping on a fatal fault: waking and draining the GPU's queued work first");
+        baremetal_gpu::native::silent::flush();
         // The fault may come from host code holding a lock the drain needs: drain on another
         // thread and wait at most 6 s for it (5 s of drain), so the exit cannot hang.
         let (tx, rx) = std::sync::mpsc::channel();
@@ -221,6 +222,7 @@ fn stop_gpu_on_signals() {
         let (in_flight, left) =
             baremetal_gpu::stop_gpu(std::time::Duration::from_secs(3), std::time::Duration::from_secs(20));
         tracing::warn!(in_flight, left, "stopped the GPU's work; exiting");
+        baremetal_gpu::native::silent::flush();
         std::process::exit(128 + sig);
     });
     if spawned.is_err() {
