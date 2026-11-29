@@ -478,9 +478,10 @@ fn run_batch(label: &str, forms: &[Form]) -> (Vec<Mismatch>, Vec<String>) {
                     let mask = if w == 32 { 0xffff_ffffu64 } else { u64::MAX };
                     let (hx, ha) = ((xw[k] >> sh) & mask, (aw[k] >> sh) & mask);
                     let sign = 1u64 << (w - 1);
+                    let qnan = if w == 32 { 0x7fc0_0000u64 } else { 0x7ff8_0000_0000_0000u64 };
                     if nan(hx) && nan(ha) && (hx & sign) == (ha & sign) {
-                        xw[k] = (xw[k] & !(mask << sh)) | ((hx & sign) << 0 | 0x7fc0_0000u64 >> (32 - w).min(31) & mask) << sh;
-                        aw[k] = (aw[k] & !(mask << sh)) | ((ha & sign) << 0 | 0x7fc0_0000u64 >> (32 - w).min(31) & mask) << sh;
+                        xw[k] = (xw[k] & !(mask << sh)) | ((hx & sign) | qnan) << sh;
+                        aw[k] = (aw[k] & !(mask << sh)) | ((ha & sign) | qnan) << sh;
                     }
                 }
             }
