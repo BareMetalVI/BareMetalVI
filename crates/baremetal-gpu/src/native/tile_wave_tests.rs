@@ -612,3 +612,132 @@ fn a_switch_by_narrowing_exec_then_a_guarded_rewrite_gathered_through_lds() {
         [flags << 8 | number, if lane == 0 { word } else { C }, C, C]
     });
 }
+
+/// Wave32 `[8, 8, 1]` compute shader (`2` waves of `32` lanes per group) reading `TG_SIZE` (`s8`,
+/// `Input::GroupInfo`) in the form `77e145c1726c0912` (TAA resolve, `#67`) uses: `s_bfe_u32` of
+/// bits `24:20` (`wave_id`), combined with `v_mbcnt_lo_u32_b32` (`lane_id`) to index `64` LDS
+/// dwords across `s_barrier`. Without `wave_id` in bits `24:20`, wave 1 (`threads 32..63`) aliases
+/// wave 0 in LDS and leaves `LDS[32..63]` zero.
+#[test]
+fn wave32_group_info_bits_20_to_24_keep_two_waves_apart_in_lds() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+
+    // User SGPRs: s[0:4] constants (s4 = groups_x), s5 = table. System SGPRs: s6 = tgid_x,
+    // s7 = tgid_y, s8 = tg_size (`Input::GroupInfo`). Thread VGPRs: v0 = tid_x, v1 = tid_y.
+    const WORDS: &[u32] = &[
+        0xD746_0002, 0x0401_0701, // v_lshl_add_u32 v2, v1, 3, v0 (thread_idx = 8 * v1 + v0)
+        0x930C_0407, // s_mul_i32 s12, s7, s4
+        0x810C_060C, // s_add_i32 s12, s6, s12 (group g)
+        0x8F0D_860C, // s_lshl_b32 s13, s12, 6 (g * 64)
+        0x4A06_040D, // v_add_nc_u32_e32 v3, s13, v2 (global thread = g * 64 + thread_idx)
+        0x340E_0684, // v_lshlrev_b32_e32 v7, 4, v3 (out byte offset = 16 * global thread)
+        0x9389_FF08, 0x0005_0014, // s_bfe_u32 s9, s8, (width=5, off=20) -> wave_id_20_24
+        0x938A_FF08, 0x0005_0006, // s_bfe_u32 s10, s8, (width=5, off=6) -> wave_id_6_10
+        0x938B_FF08, 0x0006_0000, // s_bfe_u32 s11, s8, (width=6, off=0) -> wave_count
+        0xD765_0004, 0x0201_00C1, // v_mbcnt_lo_u32_b32 v4, -1, 0 (lane_id in 0..31)
+        0xD746_0005, 0x0411_0A09, // v_lshl_add_u32 v5, s9, 5, v4 (lds_idx = (s9 << 5) + lane_id)
+        0x340A_0A82, // v_lshlrev_b32_e32 v5, 2, v5 (lds write byte offset)
+        0x4A0C_06FF, 0x0000_03E8, // v_add_nc_u32_e32 v6, 1000, v3 (payload = 1000 + g*64 + thread_idx)
+        0xD834_0000, 0x0000_0605, // ds_write_b32 v5, v6
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        // Each thread reads LDS[thread_idx] and LDS[63 - thread_idx].
+        0x3410_0482, // v_lshlrev_b32_e32 v8, 2, v2
+        0x4C12_04BF, // v_subrev_nc_u32_e32 v9, 63, v2 (63 - thread_idx)
+        0x3412_1282, // v_lshlrev_b32_e32 v9, 2, v9
+        0xD8D8_0000, 0x0A00_0008, // ds_read_b32 v10, v8
+        0xD8D8_0000, 0x0B00_0009, // ds_read_b32 v11, v9
+        0x7E18_0209, // v_mov_b32_e32 v12, s9
+        0xD76F_000C, 0x0431_100A, // v_lshl_or_b32 v12, s10, 8, v12 (s10 << 8 | s9)
+        0xD76F_000C, 0x0431_200B, // v_lshl_or_b32 v12, s11, 16, v12 (s11 << 16 | s10 << 8 | s9)
+        0x7E1A_0280, // v_mov_b32_e32 v13, 0
+        0xBE98_0305, // s_mov_b32 s24, s5
+        0xBE99_0380, // s_mov_b32 s25, 0
+        0xF408_050C, 0xFA00_0000, // s_load_dwordx4 s[20:23], s[24:25], 0x0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE078_1000, 0x8005_0A07, // buffer_store_dwordx4 v[10:13], v7, s[20:23], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+
+    let param = |root, user_data, sgprs, slot| RootParam {
+        root,
+        table_offset_dwords: 0,
+        sgprs,
+        base_register: 0,
+        user_data,
+        slot,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![param(RootType::Constants, 0, 5, 0), param(RootType::Table, 5, 1, 1)],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 5,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 15 | 1 << 11 | 1 << 10 | 1 << 8 | 1 << 7 | 6 << 1,
+            threads: [8, 8, 1],
+        }),
+        code: WORDS.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0; 16]);
+    empty.extend([1, 0, 0, 0]);
+    empty.extend(32u32.to_le_bytes());
+    empty.extend(0u32.to_le_bytes());
+    let c = Container::parse(&empty).expect("container");
+    let cs = emit_with(&c, &native, &p, &st, &io, &res, shaders::options()).expect("emit");
+
+    let dwords = (GROUPS[0] * GROUPS[1]) as usize * 64 * 4;
+    let records = vec![0u32; 8];
+    let slot = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, slot, 1).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let mut view = [0u32; 16];
+    (view[1], view[4], view[8]) = (1, dwords as u32, 1);
+    [view[10], view[11]] = halves(VA_A + 0x4_0000);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, slot);
+    assert!(t.host.mirror(slot).unwrap());
+    f.put(DST, &vec![CANARY; dwords]);
+
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "wave32 group_info") else {
+        panic!("compute_pipe refused: {:?}", t.shaders);
+    };
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_compute_pipeline(&pso);
+    list.set_compute_root_constants(0, &[0, 0, 0, 0, GROUPS[0]]);
+    list.set_compute_root_table(1, &heap, 0);
+    list.dispatch(GROUPS[0], GROUPS[1], 1).unwrap();
+    super::run(&t.host, &[&list]);
+
+    let out = f.get(DST, dwords);
+    for g in 0..(GROUPS[0] * GROUPS[1]) {
+        for tid in 0..64u32 {
+            let at = (g * 64 + tid) as usize * 4;
+            let got = [out[at], out[at + 1], out[at + 2]];
+            let wave = tid / 32;
+            let want = [
+                1000 + g * 64 + tid,
+                1000 + g * 64 + (63 - tid),
+                (2 << 16) | (wave << 8) | wave,
+            ];
+            assert_eq!(got, want, "group {g} thread {tid}");
+        }
+    }
+    drop((records, f));
+}

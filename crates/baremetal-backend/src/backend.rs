@@ -109,6 +109,9 @@ pub struct Dispatch<'a, B: ComputeBackend + ?Sized> {
     /// `ExecuteIndirect` with a count buffer: the count's title address and this record's index.
     /// The record runs only if the index is below the count, which the GPU reads when it runs.
     pub count: Option<(&'a B::Buffer, *const u8, u32)>,
+    /// Whether the title recorded a barrier or pipeline sync since the previous dispatch of this
+    /// pass (false on the first dispatch of a pass and on records 1..n of one `ExecuteIndirect`).
+    pub barrier_before: bool,
 }
 
 /// The descriptor heaps a draw or dispatch binds (`SetDescriptorHeaps`): slot 0 and slot 1.

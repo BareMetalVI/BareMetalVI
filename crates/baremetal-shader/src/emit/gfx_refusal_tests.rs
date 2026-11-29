@@ -1384,8 +1384,8 @@ fn absdiff_translates() {
 }
 
 /// The DS instructions whose LDS address is M0's (and the lane's) translate (values:
-/// `baremetal-gpu` `addr_tests`), except an append or consume where the host splits the console's
-/// wave (wave64 on 32-lane host waves), which needs one atomic for both halves.
+/// `baremetal-gpu` `addr_tests`). An append or consume where the host splits the console's wave
+/// (wave64 on 32-lane host waves) makes one atomic for both halves (values: `split_wave_tests`).
 #[test]
 fn lds_instructions_addressed_by_m0_translate() {
     use crate::native::tests::{fspx, fspx_resource};
@@ -1422,8 +1422,9 @@ fn lds_instructions_addressed_by_m0_translate() {
         translate_with(&program(ds, false, threads), host32).unwrap();
     }
     // Divergent `ds_append` in a 2-wave (128-thread) group where wave 1 skips the branch cannot
-    // meet at a group barrier and stays refused with `DIVERGENT_EXCHANGE`, while the 1-wave
-    // (64-thread) version lowers via lockstep.
+    // meet at a group barrier on the fast path (`DIVERGENT_EXCHANGE`); the communicating
+    // schedule takes it, its exchanges outside the lane guard (values: `baremetal-gpu`
+    // `split_wave_tests`). The 1-wave (64-thread) version lowers via lockstep.
     let div_code = [
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202,
@@ -1448,7 +1449,11 @@ fn lds_instructions_addressed_by_m0_translate() {
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
     translate_with(&div_prog(64), host32).unwrap();
-    let err = translate_with(&div_prog(128), host32).err();
+    for threads in [128, 256] {
+        translate_with(&div_prog(threads), host32).unwrap();
+    }
+    let fast = Options { no_comm_waves: true, ..host32 };
+    let err = translate_with(&div_prog(128), fast).err();
     assert!(
         matches!(err, Some(ShaderError::Unsupported { what: super::lower::DIVERGENT_EXCHANGE, .. })),
         "{err:?}"
@@ -3556,8 +3561,10 @@ fn a_32_lane_wave_translates_in_lockstep_where_the_fast_path_refuses() {
 
 /// [`SPILLED_JOIN_32`] with an `s_barrier` of its own. Each wave of a lockstep group follows its
 /// own program counter, so lockstep takes a barrier every thread reaches once (before the end)
-/// in a group of any size, and refuses one in the outer if's body in a group of several waves,
-/// where a wave that skips the body would leave the host's group barrier short of threads.
+/// in a group of any size. One in the outer if's body is reached by a wave whose lanes enter it
+/// and skipped by one that ends there: the console's barrier does not wait for a wave that ended,
+/// so it is taken too. With a barrier at the end as well, a wave that skips the body would pair
+/// that one with the others' first: refused in a group of several waves.
 #[test]
 fn a_32_lane_program_runs_in_lockstep_with_a_barrier_every_wave_reaches_once() {
     let mut once = SPILLED_JOIN_32.to_vec();
@@ -3572,8 +3579,112 @@ fn a_32_lane_program_runs_in_lockstep_with_a_barrier_every_wave_reaches_once() {
     let mut body = SPILLED_JOIN_32.to_vec();
     body[at] = 0xBF88_0004;
     body.insert(at + 1, 0xBF8A_0000);
-    emit_cs(&body, false, 32, false).unwrap();
-    let err = emit_cs(&body, false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    for threads in [32, 64] {
+        if let Err(e) = emit_cs(&body, false, threads, false) {
+            panic!("{threads}: {e}");
+        }
+    }
+    let mut both = body.clone();
+    both.insert(both.len() - 1, 0xBF8A_0000); // END: s_barrier
+    emit_cs(&both, false, 32, false).unwrap();
+    let err = emit_cs(&both, false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
+}
+
+/// Every lane writes LDS word 0 and the group reads it back after a barrier: a first lane read
+/// the waves' branch to a barrier tests, while in that phase each thread also writes its own
+/// dword at `12 * thread id + off` (the tiled lighting's group flag, issue #1). With `off` 4 the
+/// array starts past word 0, so every wave reads the word alike and lockstep takes the barrier;
+/// with `off` 0 thread 0's write is word 0 itself: refused.
+#[test]
+fn a_flag_word_past_a_per_thread_array_is_read_alike_by_the_group() {
+    let program = |off: u32| {
+        // After [`SPILLED_JOIN_32`] (which the fast path refuses), with EXEC whole again.
+        let mut w = SPILLED_JOIN_32[..SPILLED_JOIN_32.len() - 1].to_vec();
+        w.extend([
+            0xBEFE_03C1, // END: s_mov_b32 exec_lo, -1
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0xD834_0000,
+            0x0000_0003, // ds_write_b32 v3, v0
+            0xBF8A_0000, // s_barrier
+            0xD8D8_0000,
+            0x0200_0003, // ds_read_b32 v2, v3
+            0x1608_008C, // v_mul_u32_u24 v4, 12, v0
+            0xD834_0000 | off,
+            0x0000_0004, // ds_write_b32 v4, v0 offset:off
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E18_0502, // v_readfirstlane_b32 s12, v2
+            0xBF06_800C, // s_cmp_eq_u32 s12, 0
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0xBF8A_0000, // s_barrier
+            0xBF8A_0000, // s_barrier
+            0xBF81_0000, // s_endpgm
+        ]);
+        w
+    };
+    if let Err(e) = emit_cs(&program(4), false, 64, true) {
+        panic!("{e}");
+    }
+    let err = emit_cs(&program(0), false, 64, true).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains("barrier"), "{err:?}");
+}
+
+/// A barrier behind a branch on a user SGPR, with another after the join: every wave of the
+/// group takes the branch the same way, so lockstep takes both barriers in a group of several
+/// waves. Behind a branch on a first lane read of a VGPR, which each wave reads of its own
+/// lanes, a wave that skips the first would pair the second with the others' first: refused.
+#[test]
+fn a_barrier_behind_a_branch_the_whole_group_takes_alike_runs_in_lockstep() {
+    let program = |first_lane: bool| {
+        let mut w = SPILLED_JOIN_32.to_vec();
+        let end = w.len() - 1;
+        let test: &[u32] = if first_lane {
+            &[0x7E18_0500, 0xBF06_800C] // v_readfirstlane_b32 s12, v0; s_cmp_eq_u32 s12, 0
+        } else {
+            &[0xBF06_8004] // s_cmp_eq_u32 s4, 0 (a user SGPR)
+        };
+        let mut tail = test.to_vec();
+        tail.extend([0xBF85_0001, 0xBF8A_0000, 0xBF8A_0000]); // s_cbranch_scc1 +1; s_barrier; s_barrier
+        w.splice(end..end, tail);
+        w
+    };
+    emit_cs(&program(false), false, 64, false).unwrap();
+    let err = emit_cs(&program(true), false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
+}
+
+/// A scalar loop counted up to a user SGPR, then a barrier behind a branch on a user SGPR and
+/// one after the join, and further on a branch on a first lane read of a VGPR with no barrier
+/// behind it (the tiled lighting's light loop, `7675b795738af176`, issue #1). The loop's counter
+/// is a join of different values, but every wave leaves the loop at the same pass, so the waves
+/// reach the barrier alike: the branch that splits them comes later and decides no edge into
+/// the loop. With the bound a first lane read of a VGPR, each wave counts to its own: refused.
+#[test]
+fn a_barrier_after_a_scalar_loop_to_a_uniform_bound_runs_in_lockstep() {
+    let program = |own_bound: bool| {
+        let mut w = SPILLED_JOIN_32.to_vec();
+        let end = w.len() - 1;
+        let mut tail = vec![
+            0x7E18_0500, // v_readfirstlane_b32 s12, v0
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0x808D_810D, // LOOP: s_add_u32 s13, s13, 1
+            if own_bound { 0xBF09_0C0D } else { 0xBF09_040D }, // s_cmp_ge_u32 s13, s12 / s4
+            0xBF84_FFFD, // s_cbranch_scc0 LOOP
+            0xBF06_8004, // s_cmp_eq_u32 s4, 0
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0xBF8A_0000, // s_barrier
+            0xBF8A_0000, // s_barrier
+            0xBF06_800C, // s_cmp_eq_u32 s12, 0
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0xBF80_0000, // s_nop 0
+        ];
+        w.splice(end..end, tail.drain(..));
+        w
+    };
+    if let Err(e) = emit_cs(&program(false), false, 64, false) {
+        panic!("{e}");
+    }
+    let err = emit_cs(&program(true), false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
 }
 
@@ -3689,6 +3800,65 @@ const SWAPPED_COPIES: &[u32] = &[
 #[test]
 fn a_join_of_swapped_copies_of_one_value_is_that_value() {
     if let Err(e) = emit_cs(SWAPPED_COPIES, false, 32, false) {
+        panic!("{e}");
+    }
+}
+
+/// A 32-lane program swaps two SGPR pairs by three `s_xor_b64`, where `s[10:11]` holds a lane mask
+/// in `s10` and data in `s11` (7): after the swap `s20` is the mask, used as one, and `s21` is 7,
+/// read as data. The mask's dword kept the swap's last XOR from being a copy, so `s21` had no
+/// number and was refused as "a lane mask read as data" (world lighting compute programs).
+const SWAPPED_MASK_AND_DATA_PAIR: &[u32] = &[
+    0xD4C4_000A,
+    0x0002_0090, // v_cmp_gt_u32 s10, 16, v0
+    0xBE8B_0387, // s_mov_b32 s11, 7
+    0xBE94_0385, // s_mov_b32 s20, 5
+    0xBE95_0389, // s_mov_b32 s21, 9
+    0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21]
+    0x8994_140A, // s_xor_b64 s[20:21], s[10:11], s[20:21] (s20: the mask, s21: 7)
+    0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21] (s10: 5, s11: 9)
+    0xBE86_3C14, // s_and_saveexec_b32 s6, s20
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0x7E04_0215, // v_mov_b32 v2, s21
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_pair_swap_of_a_mask_and_data_gives_the_data_back_as_a_number() {
+    if let Err(e) = emit_cs(SWAPPED_MASK_AND_DATA_PAIR, false, 32, false) {
+        panic!("{e}");
+    }
+}
+
+/// [`LOCKSTEP_READLANE`] with EXEC set, in the branch, to `s_bitreplicate_b64_b32` of a constant
+/// (bit `i` to bits `2i` and `2i + 1`: 0xff00ff00 is the upper sixteen lanes of each half, as the
+/// world's 64-lane prefix sums select them) before a store. In lockstep the store's guard is that
+/// EXEC's number, the constant on the console's lanes; it was refused as "a lane mask holding
+/// lanes elsewhere read as data: written by a scalar instruction of the other width" (the
+/// instruction's name ends in `_b32`).
+const LOCKSTEP_REPLICATED_EXEC: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0x4A06_00FF,
+    0x0000_03E8, // v_add_nc_u32 v3, 1000, v0
+    0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+    0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+    0xBF88_0007, // s_cbranch_execz 7
+    0xD760_0006,
+    0x0001_4703, // v_readlane_b32 s6, v3, 35
+    0xBEFE_3BFF,
+    0xFF00_FF00, // s_bitreplicate_b64_b32 exec, 0xff00ff00
+    0x7E04_0206, // v_mov_b32 v2, s6
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    0x88FE_047E, // s_or_b64 exec, exec, s[4:5]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_replicated_constant_exec_guards_by_its_constant_in_lockstep() {
+    if let Err(e) = emit_wave64_cs(LOCKSTEP_REPLICATED_EXEC, 64, false) {
         panic!("{e}");
     }
 }

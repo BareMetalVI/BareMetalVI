@@ -753,11 +753,11 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_wutime64),
             HleExport {
                 name: FIOPEN,
-                address: fiopen as *const () as usize,
+                address: crate::fn_addr!(fiopen),
             },
             HleExport {
                 name: FIOPEN_WIDE,
-                address: fiopen_wide as *const () as usize,
+                address: crate::fn_addr!(fiopen_wide),
             },
         ],
     }

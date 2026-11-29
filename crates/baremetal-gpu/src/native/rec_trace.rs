@@ -32,6 +32,10 @@ const UNWRITTEN: u32 = u32::MAX;
 /// Presents a frame is read again while rows are unwritten, before they count as `unread`.
 const TRIES: u32 = 120;
 
+pub(super) fn is_enabled() -> bool {
+    filter().is_some()
+}
+
 /// `None` off; `Some(empty)` every program; else the hashes followed (prefixes of 8+ digits).
 fn filter() -> Option<&'static Vec<String>> {
     static F: OnceLock<Option<Vec<String>>> = OnceLock::new();

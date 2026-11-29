@@ -49,7 +49,7 @@ impl From<Wait> for ValueWait {
 /// A title list: the recording [`NativeList`] plus the segments cut off it at waits recorded after
 /// commands, each with the waits at its start.
 pub struct TitleList<B: GraphicsBackend> {
-    done: Vec<(NativeList<B>, Vec<Wait>)>,
+    pub(super) done: Vec<(NativeList<B>, Vec<Wait>)>,
     /// The list the calls record into, and the waits at its start.
     pub list: NativeList<B>,
     waits: Vec<Wait>,
@@ -69,6 +69,9 @@ pub struct TitleList<B: GraphicsBackend> {
     /// its draw, and the title resources bound as targets (for the target trace).
     pub strides: Vec<u32>,
     pub target_keys: Vec<usize>,
+    /// List-local root tables, heaps, and cached draw/dispatch commands recorded without `TITLE`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fast: super::list_local::FastState<B>,
 }
 
 /// The formats of a draw's bound colour and depth targets.
@@ -91,6 +94,8 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             targets_ready: true,
             strides: Vec::new(),
             target_keys: Vec::new(),
+            #[cfg(target_os = "macos")]
+            fast: super::list_local::FastState::default(),
         }
     }
 }
@@ -104,7 +109,11 @@ impl<B: GraphicsBackend> TitleList<B> {
     /// A wait recorded at the current position: at the start of the segment if it has no commands
     /// yet, else the segment ends here and the wait starts the next one (state carries over).
     pub fn wait(&mut self, w: Wait) {
-        if !self.list.is_empty() {
+        #[cfg(target_os = "macos")]
+        let has_fast = self.fast.segment_has_cmds(self.done.len());
+        #[cfg(not(target_os = "macos"))]
+        let has_fast = false;
+        if !self.list.is_empty() || has_fast {
             let segment = self.list.cut();
             self.done
                 .push((segment, std::mem::replace(&mut self.waits, vec![w])));
@@ -112,6 +121,11 @@ impl<B: GraphicsBackend> TitleList<B> {
         } else {
             self.waits.push(w);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn waits_slice(&self) -> &[Wait] {
+        &self.waits
     }
 
     /// The segments a submission runs, in order (copies: the title may reset and re-record).
@@ -193,6 +207,7 @@ pub mod why {
     pub const NO_THREADS: &str = "a compute shader without a thread group size";
     pub const NO_COMPUTE: &str = "a compute pipeline without a compute shader";
     pub const NO_VERTEX: &str = "a graphics pipeline without a vertex shader";
+    pub const BUILDER_HELD: &str = "a BVH builder pipeline was not made, so every dispatch of the builder is dropped";
 
     /// Whether `why` is a put-off pipeline (made later), not a refused one.
     pub fn is_put_off(why: &str) -> bool {
@@ -214,6 +229,8 @@ impl<B: GraphicsBackend> Clone for Pipe<B> {
     }
 }
 
+pub type GuessKey = (Vec<u32>, bool);
+
 /// The shaders of a guessed pipeline and the host pipelines made from them so far.
 pub struct Guessed<B: GraphicsBackend> {
     pub vs: Arc<baremetal_shader::emit::HostShader>,
@@ -224,8 +241,8 @@ pub struct Guessed<B: GraphicsBackend> {
     /// The vertex shader's container, translated again for rectangle lists at the first such draw.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) vs_source: Arc<crate::pipeline::Shader>,
-    /// By the formats and strides they were made for.
-    pub made: std::cell::RefCell<HashMap<String, Pipe<B>>>,
+    /// By the strides and rectangle-strip flag they were made for.
+    pub made: std::cell::RefCell<HashMap<GuessKey, Pipe<B>>>,
 }
 
 /// An operation that must keep its place between list submissions in the held FIFO.

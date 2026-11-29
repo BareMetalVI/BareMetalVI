@@ -177,6 +177,9 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// Whether the title's records of this heap can be read with plain loads
     /// (`NativeHost::records_readable`).
     pub records: std::cell::Cell<Records>,
+    /// `BAREMETAL_TRACE_DESCRIPTORS` (#15): the entries last attempted from a record that could
+    /// not be read, with what that attempt left them compared with. Here, they go with the heap.
+    pub(crate) unread: super::descriptor_trace::Unread,
 }
 
 /// How the host may read a heap's descriptor records (the title's memory at `NativeHeap::start`).
@@ -1258,6 +1261,14 @@ impl<B: GraphicsBackend> Targets<B> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(super) type DrawStateSnap<B> = (
+    Vec<Option<Root<B>>>,
+    Vec<(usize, u64, u32)>,
+    Option<(u64, u32, bool)>,
+    DrawState,
+);
+
 /// Target and independent depth/stencil clear values (`None` preserves a plane).
 type DepthClear<T> = (Rc<T>, Option<f32>, Option<u8>);
 
@@ -1345,6 +1356,8 @@ pub enum Cmd<B: GraphicsBackend> {
         /// As [`Cmd::Dispatch`]'s: the records of one `ExecuteIndirect`, each its own draw.
         records: (u32, u32),
     },
+    /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title.
+    Barrier,
 }
 
 impl<B: GraphicsBackend> Clone for Cmd<B> {
@@ -1476,6 +1489,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 count: *count,
                 records: *records,
             },
+            Cmd::Barrier => Cmd::Barrier,
         }
     }
 }
@@ -1561,13 +1575,123 @@ impl<B: GraphicsBackend> NativeList<B> {
         !matches!(roots.get(slot), Some(Some(Root::Table(..))))
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_root_table(&mut self, compute: bool, slot: usize) -> Option<Root<B>> {
+        let roots = if compute { &mut self.state.compute_root } else { &mut self.state.graphics_root };
+        let entry = roots.get_mut(slot)?;
+        if matches!(entry, Some(Root::Table(..))) { entry.take() } else { None }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_all_root_tables(&mut self, compute: bool) -> Vec<(usize, Rc<NativeHeap<B>>, usize)> {
+        let roots = if compute { &mut self.state.compute_root } else { &mut self.state.graphics_root };
+        let mut out = Vec::new();
+        for (slot, entry) in roots.iter_mut().enumerate() {
+            if matches!(entry, Some(Root::Table(..)))
+                && let Some(Root::Table(h, idx)) = entry.take()
+            {
+                out.push((slot, h, idx));
+            }
+        }
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_heaps(&mut self) -> Heaps<B> {
+        std::mem::take(&mut self.state.heaps)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn current_targets(&self) -> &Targets<B> {
+        &self.state.targets
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn clone_targets(&self) -> Targets<B> {
+        self.state.targets.clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clone_scalar_roots(roots: &[Option<Root<B>>]) -> Vec<Option<Root<B>>> {
+        roots
+            .iter()
+            .map(|r| match r {
+                None => None,
+                Some(Root::Constants(w)) => Some(Root::Constants(w.clone())),
+                Some(Root::View(a)) => Some(Root::View(*a)),
+                Some(Root::Table(..)) => {
+                    unreachable!("Root::Table must be dematerialized before off-lock snapshot")
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn snapshot_compute_roots(&self) -> Vec<Option<Root<B>>> {
+        Self::clone_scalar_roots(&self.state.compute_root)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn snapshot_draw_state(&self, mesh: bool) -> DrawStateSnap<B> {
+        let vertex = if mesh {
+            Vec::new()
+        } else {
+            self.state.vertex.iter().map(|(&slot, &(addr, size))| (slot, addr, size)).collect()
+        };
+        let index = if mesh { None } else { self.state.index };
+        (Self::clone_scalar_roots(&self.state.graphics_root), vertex, index, self.state.draw)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn cmds_len(&self) -> usize {
+        self.cmds.len()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn merge_cmds(&mut self, mut insertions: Vec<(usize, Cmd<B>)>) {
+        if insertions.is_empty() {
+            return;
+        }
+        if self.cmds.is_empty() {
+            self.cmds = insertions.into_iter().map(|(_, cmd)| cmd).collect();
+            return;
+        }
+        let existing = std::mem::take(&mut self.cmds);
+        let mut merged = Vec::with_capacity(existing.len() + insertions.len());
+        let mut ins = insertions.drain(..).peekable();
+        for (idx, cmd) in existing.into_iter().enumerate() {
+            while ins.peek().is_some_and(|(pos, _)| *pos <= idx) {
+                merged.push(ins.next().expect("peeked").1);
+            }
+            merged.push(cmd);
+        }
+        for (_, cmd) in ins {
+            merged.push(cmd);
+        }
+        self.cmds = merged;
+    }
+
     /// `Reset`: forget everything recorded and set.
     pub fn reset(&mut self) {
         *self = NativeList::default();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.cmds.is_empty()
+        !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier))
+    }
+
+    pub fn barrier(&mut self) {
+        self.cmds.push(Cmd::Barrier);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn ends_with_barrier(&self) -> bool {
+        matches!(self.cmds.last(), Some(Cmd::Barrier))
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn cmd_count(&self) -> usize {
+        self.cmds.len()
     }
 
     /// What was recorded so far as a list of its own, leaving this one empty with its state kept
