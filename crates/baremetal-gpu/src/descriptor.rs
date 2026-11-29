@@ -1075,7 +1075,7 @@ static FUNCTIONS: Table<24> = {
     f[8] = desc as *const (); // 0x40
     f[9] = start as *const (); // 0x48 CPU
     f[10] = start as *const (); // 0x50 GPU
-    Table::new(f)
+    Table::new("descriptor_heap", f)
 };
 
 /// A texture view's console image descriptor dwords 0-3 as far as its size
