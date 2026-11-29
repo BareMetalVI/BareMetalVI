@@ -1341,7 +1341,7 @@ pub struct Tracked<B: ResourceBackend> {
     barrier_owned: bool,
     /// The submission ([`Budget::serial`]) it was last named or shown at: the texture budget gives
     /// up the least recently used first.
-    used: u64,
+    pub(super) used: u64,
     /// Leading title mip levels omitted from [`Self::texture`].
     pub(super) dropped: usize,
     /// Approximate host Metal allocation size in bytes (accounts for dropped/trimmed mips).
@@ -3144,18 +3144,86 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.jobs(keys_to_sync(&unloaded, &dirty))
     }
 
-    /// Recreates trimmed textures whose leading fine mips have since been mapped in `pools`.
+    /// Invalidates pool-alias shares when `PoolTable::generation` changes (either VA was remapped
+    /// or unmapped), and updates owner `pool_origin` entries in `at_pool`.
+    pub(super) fn refresh_pool_aliases(&mut self) {
+        let pools = self.host.memory();
+        let pool_gen = pools.generation();
+        if pool_gen == self.pool_alias_gen {
+            return;
+        }
+        self.pool_alias_gen = pool_gen;
+        let origin_of = |info: &TextureInfo| {
+            let ranges = pools.pool_ranges(info.memory as u64, info.size as u64);
+            (ranges.len() == 1 && ranges[0].2 >= info.size as u64)
+                .then(|| (ranges[0].0, ranges[0].1))
+        };
+        let owner_keys: Vec<usize> = self
+            .textures
+            .iter()
+            .filter_map(|(&k, t)| t.pool_origin.map(|_| k))
+            .collect();
+        for key in owner_keys {
+            let (old_origin, new_origin) = {
+                let t = &self.textures[&key];
+                (t.pool_origin, origin_of(&t.info))
+            };
+            if old_origin != new_origin {
+                if let Some(old) = old_origin
+                    && let Some(keys) = self.at_pool.get_mut(&old)
+                {
+                    keys.retain(|&k| k != key);
+                    if keys.is_empty() {
+                        self.at_pool.remove(&old);
+                    }
+                }
+                if let Some(new) = new_origin {
+                    self.at_pool.entry(new).or_default().push(key);
+                }
+                self.textures.get_mut(&key).expect("listed").pool_origin = new_origin;
+            }
+        }
+        let stale: Vec<(usize, TextureInfo)> = self
+            .copies_of
+            .iter()
+            .filter_map(|(&key, (owner, info))| {
+                let owner_t = self.textures.get(owner)?;
+                if info.memory == owner_t.info.memory {
+                    return None;
+                }
+                let still_aliased = owner_t.pool_origin.is_some()
+                    && origin_of(info) == owner_t.pool_origin;
+                (!still_aliased).then(|| (key, info.clone()))
+            })
+            .collect();
+        for (key, info) in stale {
+            self.copies_of.remove(&key);
+            self.host.evict_texture(key);
+            self.pending.insert(key, info);
+            self.realize(key);
+        }
+    }
+
+    /// Recreates up to `TRIMMED_CHECKS` trimmed textures per sync whose leading fine mips have
+    /// since been mapped in `pools`.
     pub(super) fn upgrade_trimmed_textures(&mut self) {
+        const TRIMMED_CHECKS: usize = 64;
         if self.trimmed.is_empty() {
+            self.trimmed_queue.clear();
             return;
         }
         let pools = self.host.memory();
         let pool_gen = pools.generation();
-        if pool_gen == self.trimmed_pool_gen {
-            return;
+        if self.trimmed_queue.is_empty() {
+            if pool_gen == self.trimmed_pool_gen {
+                return;
+            }
+            self.trimmed_pool_gen = pool_gen;
+            self.trimmed_queue = self.trimmed.iter().copied().collect();
         }
-        self.trimmed_pool_gen = pool_gen;
-        let keys: Vec<usize> = self.trimmed.iter().copied().collect();
+        let keys = self
+            .trimmed_queue
+            .split_off(self.trimmed_queue.len().saturating_sub(TRIMMED_CHECKS));
         for key in keys {
             let Some((new_dropped, floor, new_desc)) = self.textures.get(&key).and_then(|t| {
                 let d = if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&t.info, &pools) };
@@ -3209,6 +3277,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     fn begin_sync(&mut self) -> std::collections::HashSet<usize> {
         self.sync_serial = self.sync_serial.wrapping_add(1);
         self.trace_unmapped_levels();
+        self.refresh_pool_aliases();
         self.upgrade_trimmed_textures();
         self.release_placed();
         for key in self.host.take_wanted() {
@@ -3886,7 +3955,7 @@ pub struct Budget {
     /// Bytes of every host texture copy made from a title texture (its size in title memory).
     pub live: u64,
     /// Submissions so far: the clock [`Tracked::used`] is read on.
-    serial: u64,
+    pub(super) serial: u64,
     /// The next submission a check over budget looks for textures to give up (a check that found
     /// too few waits [`RECHECK`] submissions: what entries show changes as the title rewrites them).
     next_check: u64,
@@ -4145,19 +4214,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub(super) fn names_wanted(&self) -> bool {
         let over = self.budget.limit > 0
             && self.budget.live > self.budget.limit
-            && self.budget.serial >= self.budget.next_check;
+            && self.budget.serial.saturating_add(1) >= self.budget.next_check;
         over || self.host.any_evicted() || self.budget.trace_due()
             || (self.covered_clear && !self.covered.is_empty())
-    }
-
-    pub(super) fn record_epoch(&mut self, epoch: u64) {
-        if epoch > self.retired_epoch
-            && self.pending_epochs.back().is_none_or(|(e, _)| *e < epoch)
-            && !self.queue_fences.is_empty()
-        {
-            self.pending_epochs
-                .push_back((epoch, self.queue_fences.values().cloned().collect()));
-        }
     }
 
     fn retire_gpu_epochs(&mut self) {
@@ -4196,16 +4255,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
         }
         let serial = self.budget.serial;
-        let epoch = self.gpu_epoch;
-        if !named.is_empty() {
-            self.record_epoch(epoch);
-        }
         for &key in &named {
             *self.budget.named.entry(key).or_default() += 1;
             let owner = self.owner_of(key);
             if let Some(t) = self.textures.get_mut(&owner) {
                 t.used = serial;
-                t.last_named_epoch = epoch;
             }
         }
         named
@@ -4231,6 +4285,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub(super) fn keep_to_budget(&mut self) {
         self.trace_memory();
         self.budget.serial += 1;
+        if !self.pending_epochs.is_empty() {
+            self.retire_gpu_epochs();
+        }
         let serial = self.budget.serial;
         let trace = self.budget.trace_due();
         let over = self.budget.live.saturating_sub(self.budget.limit);
@@ -4238,9 +4295,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !check && !trace {
             return;
         }
-        if check {
-            self.retire_gpu_epochs();
-        }
+        // guess: under BAREMETAL_COLD_HEAP_EVICT=1, evict memory-only textures still in a heap
+        // after 128 idle submissions once their last executing GPU epoch has retired. Off by
+        // default because compute dispatches or missed bindless reads can sample an unchanged
+        // heap entry after it is cleared.
         const COLD_HEAP_IDLE: u64 = 128;
         let (mut candidates, mut cold_heap, mut shown) = (Vec::new(), Vec::new(), 0);
         let keys: Vec<usize> = self.textures.keys().copied().collect();
@@ -4254,19 +4312,25 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 candidates.push((key, t.host_bytes, t.used));
             } else if self.host.texture_in_use(key) {
                 shown += t.host_bytes;
-                if self.holds_only_memory(key, t)
-                    && Rc::strong_count(&t.texture) <= 2
-                    && !self.heap_read_lately(key)
-                    && self.retired_epoch > 0
-                    && t.last_named_epoch < self.retired_epoch
-                    && serial.saturating_sub(t.used) >= COLD_HEAP_IDLE
-                {
-                    cold_heap.push((key, t.host_bytes, t.used));
+                if self.cold_heap_evict {
+                    if self.holds_only_memory(key, t)
+                        && Rc::strong_count(&t.texture) <= 2
+                        && !self.heap_read_lately(key)
+                        && self.retired_epoch > 0
+                        && t.last_named_epoch < self.retired_epoch
+                        && serial.saturating_sub(t.used) >= COLD_HEAP_IDLE
+                    {
+                        cold_heap.push((key, t.host_bytes, t.used));
+                    }
+                } else {
+                    self.textures.get_mut(&key).expect("listed").used = serial;
                 }
             }
         }
         let evictable: u64 = candidates.iter().map(|c| c.1).sum();
         if check {
+            // shortcut: evict down to a 90% low-water mark so subsequent frames do not thrash
+            // right at the budget boundary.
             let low_water = self.budget.limit * 9 / 10;
             let target_free = self.budget.live.saturating_sub(low_water).max(over);
             let mut to_evict = choose_evictions(candidates, target_free);
@@ -5909,16 +5973,210 @@ mod barrier_ownership_tests {
         t.set_texture_budget(1);
         t.retired_epoch = 5;
         t.textures.get_mut(&1).unwrap().last_named_epoch = 4;
-        // Not yet idle for 128 submissions.
-        t.budget.serial = 10;
+
+        // By default (`cold_heap_evict == false`), a shown-but-never-named heap texture survives
+        // `keep_to_budget` and refreshes `used` so compute dispatches / missed bindless reads stay safe.
+        t.budget.serial = 200;
+        t.budget.next_check = 0;
+        t.keep_to_budget();
+        assert!(t.textures.contains_key(&1), "shown texture survives when cold_heap_evict is off");
+        assert_eq!(t.textures[&1].used, 201);
+
+        // Under `cold_heap_evict = true`, not yet idle for 128 submissions: stays.
+        t.cold_heap_evict = true;
+        t.budget.serial = 210;
+        t.budget.next_check = 0;
         t.keep_to_budget();
         assert!(t.textures.contains_key(&1), "recently used heap texture stays");
 
         // Advance past COLD_HEAP_IDLE (128).
-        t.budget.serial = 200;
+        t.budget.serial = 400;
         t.budget.next_check = 0;
         t.keep_to_budget();
         assert!(!t.textures.contains_key(&1), "cold heap texture after retired epoch is evicted");
         assert!(t.host.is_evicted(1));
+    }
+
+    #[test]
+    fn names_wanted_fires_on_the_same_submission_as_keep_to_budget_recheck() {
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let mem = vec![0u8; layout.size as usize];
+        t.texture_created(
+            1,
+            TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 64,
+                height: 64,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: mem.as_ptr(),
+                size: mem.len(),
+            },
+        );
+        assert!(t.realize(1));
+        t.set_texture_budget(1);
+        t.budget.serial = 63;
+        t.budget.next_check = 64;
+        // `names_wanted` runs before `keep_to_budget` increments `serial` to 64.
+        assert!(t.names_wanted(), "names_wanted must fire on the submission that checks budget");
+    }
+
+    #[test]
+    fn pending_epochs_retires_under_budget_without_unbounded_growth() {
+        use baremetal_backend::backend::ComputeBackend as _;
+
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let fence = Rc::new(t.host.backend.create_fence(0).unwrap());
+        t.host.backend.signal(&fence, 5);
+        t.pending_epochs.push_back((1, vec![(fence.clone(), 3)]));
+        t.pending_epochs.push_back((2, vec![(fence, 5)]));
+        // Budget is 0 (under budget), so `check` is false, yet `keep_to_budget` still retires.
+        t.keep_to_budget();
+        assert!(t.pending_epochs.is_empty());
+        assert_eq!(t.retired_epoch, 2);
+    }
+
+    #[test]
+    fn held_piece_stamps_last_named_epoch_at_execution_not_submission() {
+        use crate::native::list::NativeList;
+        use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
+        use crate::native::title::Wait;
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let pools = Arc::new(PoolTable::default());
+        let mut gate_page = vec![0u8; 0x10000];
+        let pool = PoolInfo {
+            id: 1,
+            base: gate_page.as_ptr() as usize,
+            len: gate_page.len(),
+            memory_entry: None,
+        };
+        pools.pool_created(&pool);
+        let gate_va = 0x7_0000_0000usize;
+        pools.mapped(gate_va, gate_page.len(), &pool, 0);
+
+        let mut t = Title::new(Recording::default(), pools);
+        t.cold_heap_evict = true;
+        t.set_texture_budget(1);
+        assert!(t.ensure_queue(0x100).is_ok());
+
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let mem = vec![0u8; layout.size as usize];
+        t.texture_created(
+            1,
+            TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 64,
+                height: 64,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: mem.as_ptr(),
+                size: mem.len(),
+            },
+        );
+        assert!(t.realize(1));
+
+        // Put a held segment on queue 0x100 waiting on a mapped memory value, and advance
+        // `gpu_epoch` while it is still held.
+        let wait = Wait {
+            address: gate_va as u64,
+            bytes: 4,
+            comparison: 3, // EQUAL
+            reference: 1,
+            mask: u64::MAX,
+        };
+        t.submit_synced(0x100, vec![(NativeList::default(), vec![wait])]);
+        t.gpu_epoch = 10;
+        assert_eq!(t.textures[&1].last_named_epoch, 0, "not stamped while still held");
+
+        // Satisfy the wait and pump: execution advances `gpu_epoch` to 11 and records pending_epochs.
+        gate_page[..4].copy_from_slice(&1u32.to_le_bytes());
+        t.pump();
+        assert_eq!(t.gpu_epoch, 11);
+        assert_eq!(t.pending_epochs.back().map(|(e, _)| *e), Some(11));
+    }
+
+    #[test]
+    fn pool_alias_share_splits_when_remapped_to_different_pages() {
+        use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let pools = Arc::new(PoolTable::default());
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        let pool_mem1 = vec![0u8; size];
+        let pool_mem2 = vec![1u8; size];
+        let pool1 = PoolInfo { id: 7, base: pool_mem1.as_ptr() as usize, len: size, memory_entry: None };
+        let pool2 = PoolInfo { id: 8, base: pool_mem2.as_ptr() as usize, len: size, memory_entry: None };
+        pools.pool_created(&pool1);
+        pools.pool_created(&pool2);
+        let va1 = 0x5_0000_0000usize;
+        let va2 = 0x6_0000_0000usize;
+        pools.mapped(va1, size, &pool1, 0);
+        pools.mapped(va2, size, &pool1, 0);
+
+        let mut t = Title::new(Recording::default(), pools.clone());
+        let make = |va: usize| TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 28,
+            width: 64,
+            height: 64,
+            depth_or_layers: 1,
+            flags: 0,
+            layout: layout.clone(),
+            memory: va as *const u8,
+            size,
+        };
+        t.texture_created(1, make(va1));
+        t.texture_created(2, make(va2));
+        assert!(t.realize(1));
+        assert!(t.realize(2));
+        assert_eq!(t.copies_of.get(&2).map(|&(o, _)| o), Some(1));
+
+        // Remap va2 to pool2: `refresh_pool_aliases` must split key 2 onto its own host texture.
+        pools.mapped(va2, size, &pool2, 0);
+        t.refresh_pool_aliases();
+        assert!(!t.copies_of.contains_key(&2), "remapped alias must no longer share owner 1");
+        assert!(t.textures.contains_key(&2), "remapped alias gets its own host texture");
     }
 }

@@ -387,7 +387,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let mut found = Sources::default();
         let before = BAKE[0].fetch_add(draws.max(1), Relaxed);
         let after = before + draws.max(1);
-        let mut stamped_epoch = false;
         for &index in indices {
             let Some((key, placed)) = self.host.entry_texture(heap, index) else { continue };
             found.textures += 1;
@@ -425,12 +424,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.heap_read.insert(owner, stamp);
             self.heap_read.insert(key, stamp);
             let serial = self.budget.serial.saturating_add(1);
-            let epoch = self.gpu_epoch;
             let mut queue_upload = false;
             if let Some(t) = self.textures.get_mut(&owner) {
                 t.used = serial;
-                t.last_named_epoch = epoch;
-                stamped_epoch = true;
                 let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
                 if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth {
                     queue_upload = true;
@@ -450,9 +446,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             if queue_upload {
                 self.unloaded.insert(owner);
             }
-        }
-        if stamped_epoch {
-            self.record_epoch(self.gpu_epoch);
         }
         BAKE[1].fetch_add(found.textures as u64, Relaxed);
         BAKE[4].fetch_add(found.made as u64, Relaxed);

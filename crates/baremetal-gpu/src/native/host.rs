@@ -2782,34 +2782,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
         tables.dedup();
         let mut named = std::collections::HashSet::new();
         let mut records = Vec::new();
-        let mut parsed = Vec::new();
+        let mut views = None;
         let step = Self::step(HeapKind::Resource) as usize;
         let mut scan = |heap: u64, start: usize, end: usize| {
             records.resize((end - start) * step, 0);
             if !super::safe_read((heap + (start * step) as u64) as *const u8, &mut records) {
                 return false;
             }
-            parsed.clear();
             for record in records.chunks_exact(step).filter(|r| r[..12] != [0; 12]) {
-                parsed.push([
-                    u32::from_le_bytes(record[0..4].try_into().expect("4 bytes")),
-                    u32::from_le_bytes(record[4..8].try_into().expect("4 bytes")),
-                    u32::from_le_bytes(record[8..12].try_into().expect("4 bytes")),
-                ]);
-            }
-            if !parsed.is_empty() {
-                crate::descriptor::with_views(&parsed, |v| match v {
-                    View::Shader(r, _) | View::Unordered(r, ..) => {
-                        named.insert(*r);
+                let record: [u8; 12] = record[..12].try_into().expect("12 bytes");
+                let views = views.get_or_insert_with(crate::descriptor::view_records);
+                if let Ok(v) = views.get(record) {
+                    match v {
+                        View::Shader(r, _) | View::Unordered(r, ..) => {
+                            named.insert(*r);
+                        }
+                        View::Placed(_, res, d) => {
+                            named.insert(super::textures::placed_key(
+                                u64::from(d[10]) | u64::from(d[11]) << 32,
+                                res,
+                            ));
+                        }
+                        _ => {}
                     }
-                    View::Placed(_, res, d) => {
-                        named.insert(super::textures::placed_key(
-                            u64::from(d[10]) | u64::from(d[11]) << 32,
-                            res,
-                        ));
-                    }
-                    _ => {}
-                });
+                }
             }
             true
         };

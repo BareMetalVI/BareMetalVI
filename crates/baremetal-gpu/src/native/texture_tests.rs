@@ -3313,8 +3313,8 @@ fn textures_over_one_memory_each_hold_a_copy_of_their_own() {
     assert_eq!(under, ia.size as u64, "all three lie in the first one's 16 KiB");
     assert!(counted > under);
     assert_eq!(t.memory_under_copies(), (under, 0), "what the trace logs");
-    // The same pool pages mapped at a second title address: a texture there is over the same
-    // bytes, and counts once too.
+    // The same pool pages mapped at a second title address: an identical texture there shares
+    // the first host texture (until either address is remapped), and counts once.
     let info = PoolInfo { id: 9141, base: pool.mem.primary as usize, len: pool.mem.len, memory_entry: None };
     t.host.memory().mapped(pool.mem.primary as usize, pool.mem.len, &info, 0);
     let d = crate::resource::test_texture_at(pool.mem.primary as u64, (64, 64), 1, 28, Swizzle::LINEAR.0, 0);

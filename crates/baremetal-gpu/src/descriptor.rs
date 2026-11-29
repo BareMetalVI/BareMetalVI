@@ -662,21 +662,6 @@ pub(crate) fn views_of(records: &[[u32; 3]]) -> Vec<Option<View>> {
         .collect()
 }
 
-/// Calls `f` with the current [`View`] of each valid record in `records` under a single lock of `VIEWS`.
-pub(crate) fn with_views(records: &[[u32; 3]], mut f: impl FnMut(&View)) {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    for &[tag, i, generation] in records {
-        if tag != VIEW_TAG {
-            continue;
-        }
-        if let Some((view, current)) = views.list.get(i as usize)
-            && *current == generation
-        {
-            f(view);
-        }
-    }
-}
-
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {

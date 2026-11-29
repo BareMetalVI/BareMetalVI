@@ -316,10 +316,16 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) at_memory: HashMap<usize, Vec<usize>>,
     /// Keys in `textures` by their contiguous physical `(pool_id, pool_offset)` start.
     pub(super) at_pool: HashMap<(usize, u64), Vec<usize>>,
+    /// [`PoolTable::generation`] last checked for pool-alias sharing invalidation (`refresh_pool_aliases`).
+    pub(super) pool_alias_gen: u64,
     /// Live sampled textures whose leading unmapped fine mips were trimmed on creation, plus the
     /// [`PoolTable::generation`] last checked for newly mapped fine mips (`upgrade_trimmed_textures`).
     pub(super) trimmed: std::collections::HashSet<usize>,
+    pub(super) trimmed_queue: Vec<usize>,
     pub(super) trimmed_pool_gen: u64,
+    /// `BAREMETAL_COLD_HEAP_EVICT=1` (off by default): allow `keep_to_budget` to evict
+    /// memory-only textures still shown by descriptor heap entries once idle and retired.
+    pub(super) cold_heap_evict: bool,
     /// Monotonic GPU submission epoch advanced on each executed piece, and the highest epoch whose
     /// in-flight work has completed across all queues.
     pub(super) gpu_epoch: u64,
@@ -455,8 +461,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             copies_of: HashMap::new(),
             at_memory: HashMap::new(),
             at_pool: HashMap::new(),
+            pool_alias_gen: 0,
             trimmed: Default::default(),
+            trimmed_queue: Vec::new(),
             trimmed_pool_gen: 0,
+            cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
             gpu_epoch: 0,
             retired_epoch: 0,
             queue_fences: HashMap::new(),
@@ -636,9 +645,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             stats,
             back,
             textures,
+            copies_of,
             budget,
+            cold_heap_evict,
             gpu_epoch,
+            retired_epoch,
             queue_fences,
+            pending_epochs,
             ..
         } = self;
         let memory = host.memory();
@@ -683,8 +696,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 return;
             };
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
+            let track_epochs = *cold_heap_evict && budget.limit > 0;
+            let executed_named = track_epochs.then(|| host.resources_named(refs.iter().copied()));
             let ours = back.next(host, queue);
-            let epoch_sig = if budget.limit > 0 {
+            let epoch_sig = if track_epochs {
                 let entry = match queue_fences.entry(queue) {
                     std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
                     std::collections::hash_map::Entry::Vacant(e) => {
@@ -705,6 +720,32 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             match host.execute(&q, &refs, &[], &signals) {
                 Ok(()) => {
                     back.submitted(host, textures, ours);
+                    if let Some(named) = executed_named {
+                        *gpu_epoch += 1;
+                        let epoch = *gpu_epoch;
+                        let serial = budget.serial;
+                        for key in named {
+                            let owner = copies_of.get(&key).map_or(key, |&(o, _)| o);
+                            if let Some(t) = textures.get_mut(&owner) {
+                                t.used = serial;
+                                t.last_named_epoch = epoch;
+                            }
+                        }
+                        if !queue_fences.is_empty() {
+                            while let Some((_, fences)) = pending_epochs.front() {
+                                if !fences.iter().all(|(f, v)| host.backend.completed(f) >= *v) {
+                                    break;
+                                }
+                                let (e, _) = pending_epochs.pop_front().expect("front exists");
+                                *retired_epoch = (*retired_epoch).max(e);
+                            }
+                            if pending_epochs.len() >= 256 {
+                                pending_epochs.pop_front();
+                            }
+                            pending_epochs
+                                .push_back((epoch, queue_fences.values().cloned().collect()));
+                        }
+                    }
                     #[cfg(target_os = "macos")]
                     if trace_heap {
                         executed.push(lists);
@@ -719,7 +760,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     }
                 }
             }
-            *gpu_epoch += 1;
         };
         let mut signal = |n: usize, _: u64| {
             match actions.get(&n) {
