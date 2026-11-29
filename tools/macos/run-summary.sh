@@ -53,7 +53,7 @@ function tomsec(v,   n) {
     if (match(line, /frame=[0-9]+/)) bindf[substr(line, RSTART + 6, RLENGTH - 6) + 0]++
   }
   # Translations of 20 ms or more (shader_cache::native_shader), named by hash and stage (#184).
-  if (line ~ /native shader translation ms=/ && match(line, /ms=[0-9]+/)) {
+  if (line ~ /native shader translation ms=/ && line ~ / hit=false([[:space:]]|$)/ && match(line, /ms=[0-9]+/)) {
     ms = substr(line, RSTART + 3, RLENGTH - 3) + 0
     ntr++; trtot += ms; trms[ntr] = ms; desc = ""
     if (match(line, /hash=[0-9a-f]+/)) desc = substr(line, RSTART, RLENGTH)
@@ -432,6 +432,7 @@ self_test() {
 @ESC@[2m2026-01-01T00:00:02.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: draws dropped (no host pipeline, or an indirect execution) n=3 what="[\"mesh 6727d4b9c8c84c2f\", \"pixel c1e97a61dd4cb575\"] mesh refused NoPipeline into TargetFormats { color: [Rgba8Unorm], depth: None }"
 @ESC@[2m2026-01-01T00:00:02.300000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::shader_cache: native shader translation ms=82912 hit=false size=250000 hash=0123456789abcdef stage=Ms
 @ESC@[2m2026-01-01T00:00:02.400000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::shader_cache: native shader translation ms=25 hit=false size=1000 hash=fedcba9876543210 stage=refused
+@ESC@[2m2026-01-01T00:00:02.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::shader_cache: native shader translation ms=99000 hit=true size=1200 hash=1111111111111111 stage=Ps
 @ESC@[2m2026-01-01T00:00:03.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: first bind pipeline=0x1 frame=100 stage="pixel" size=1 hash=abc took=12.5ms
 @ESC@[2m2026-01-01T00:00:03.050000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: shaders prewarmed n=8192 pending=8 dxil_mb=31
 @ESC@[2m2026-01-01T00:00:03.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::shaders: title shader refused; its work is dropped shader="vertex aa pixel bb" reason=translation: code at 0x10: a thing

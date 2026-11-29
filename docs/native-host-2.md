@@ -81,6 +81,16 @@ Slow work shows in the log: a translation or a conversion of 20 ms or more logs 
 
 Translations of 20 to 40 s (27 November; 44 to 48 KB pixel shaders) were lowering done over: `lower_graphics` lowered the whole program again for each join with an incoming value that has no DXIL form (574 times for one shader), and `fill_phis` now reports all the joins a pass finds, so two passes do. The shaders were refused in 30 ms until descriptor tracing followed dwords swapped by XORs, and then reached this. `descriptor_data` also searched every descriptor's sources for each load read as data: one table (`load_use`), worth about a tenth of the heaviest translations. The walk in `live_edges` is bounded separately (see "Liveness of phi edges"). A program with several such joins may now be refused for another of them than before, so tallies of refusals by reason shift without any shader changing between translated and refused. Test: `joins_without_a_value_are_found_in_one_pass` (`gfx_refusal_tests`) bounds the passes, not the time.
 
+## Naming refused mesh draws and slow translations (#184)
+
+Three gaps made log-only investigations harder. All three are closed without new switches.
+
+- **Refused mesh draws by pipeline.** With `BAREMETAL_TRACE_TARGETS=1`, a refused mesh dispatch is counted in the same per-present `draws dropped (no host pipeline, or an indirect execution) n=.. what=..` lines as draws and dispatches. Its `what` is `[mesh <hash>, pixel <hash>] mesh refused <why> into <target formats>`, where `<why>` is `NoPipeline`, `OverLimit` or `ConversionFailed` (the three `mesh_refused_*` counters), or `NoPipeline (DispatchMeshX payload|amplification|flags)` for a `DispatchMeshX` refused before its pipeline is looked up. An `ExecuteIndirect` of n records counts n. A `DispatchMeshX` refused before pipeline lookup counts one API call, including with an indirect argument address. The fast recording path is off under that switch, so every refusal passes through `dispatch_mesh_from` or `native_mesh_x`. Before, only `BAREMETAL_TRACE_PASSES` named these pipelines. Test: `glue::refused_mesh_dispatches_are_counted_by_pipeline_and_reason`.
+- **Slow translations by hash.** `native shader translation ms=.. hit=.. size=..` now ends with `hash=<16 digits> stage=<Vs|Ps|Ms|Cs|..>`, or `stage=refused` when the translation failed. The hash is the one the pipeline lines print (`Shader::hash`). `shader_cache.rs` is part of the translation cache's key, so the first run after this change translates cold once; Metal libraries stay warm. Tests: `shader_cache::tests::slow_translations_name_their_hash_and_stage`, `pipeline::tests::slow_translations_are_named_by_the_shader_hash`.
+- **Profile keys by interface.** Each method table (`object::Table`) carries its interface's name (`device`, `list`, `queue`, `allocator`, `resource`, `heap`, `fence`, `pipeline`, `descriptor_heap`, `root_signature`, `command_signature`, `query_heap`, the DXGI objects, `blob`, `deserializer`). `object::expose` passes it to the bridge in place of `d3d12`, so `BAREMETAL_PROFILE`, `BAREMETAL_TRACE_FAILS` and the past-the-end slot warning say `list!0x230` instead of `d3d12!0x230`. Tests: `object::tests::tables_name_their_interface`, `list::tests::list_tables_are_named_list`, `queue::tests::queue_tables_are_named_queue`.
+
+`tools/macos/run-summary.sh` reads them: the shader section lists the 10 slowest translations by hash and stage (cache misses only), and a `mesh refused` section gives the last `native draws so far` line's `mesh_refused_*` counts and, with the trace, the 10 pipelines with the most refused mesh dispatches over the run. `--compare` adds rows for slow translations (count and seconds) and `mesh refused (no pipeline)`.
+
 ## Host CPU busy warning (#19)
 
 On by default when `baremetal run --execute` starts (`baremetal_gpu::native::cpu_watch::start`, `BAREMETAL_NO_CPU_WARN=1` turns it off; an empty value or `0` leaves it on). Runs slow down sharply when another build, test suite, corpus sweep or game slot contends for CPU cores, and nothing in the log used to say so.
@@ -1796,6 +1806,42 @@ whole readback, including every dumped slice. This separates useful RGB coverage
 values when comparing lighting inputs. The existing `nonzero` ratio counts any nonzero raw byte,
 including alpha, and `notfinite` counts individual RGB channels.
 
+## Movie planes made over old bytes
+
+A write to a sampled texture is seen at the next submission, within the probes' time budget, only
+if its last upload was blank (`blank_keys`) or it is hot (`hot_keys`), which takes a second upload.
+One made over old bytes (memory the title uses again) was neither after its first upload: its first
+write waited for the texture scanner, which reads at most 300 MiB a second
+(`BAREMETAL_TEXTURE_SCAN_MBPS`), and until then the host showed the old bytes. Now such a texture is
+hot until its first write if it has one mip of one or two bytes a texel and no unordered-access flag
+(`textures::awaits_first_write`). Guess: that tells a movie's planes from the textures a world
+streams. The scanner's limit stays. shortcuts: one that is never written is probed for as long as it
+lives; and over 2 KiB a probe reads only samples (whole reads start at the second upload), so a
+small first write that misses them, as a glyph cache's can, still waits for the scanner.
+
+Checked in game (24 GB M5, Series S, 1280x720, windowed, 29 November; one run of each, seen in the
+window). Some of the opening's title cards were coloured noise, in places with the text showing
+through. A pass trace found it in the interface plane, drawn from a 2560x1440 target made from three
+R8 textures (2560x1440 and twice 1280x720).
+
+| `textures.rs` | scan limit | title cards |
+| --- | --- | --- |
+| `dev` 01ac164f | 300 (default) | noise |
+| with this change | 300 (default) | all clean |
+
+Those two builds differ only in `textures.rs`. Before, with another build without this change, the
+cards were all clean with `BAREMETAL_TEXTURE_SCAN_MBPS=0` and noise again with the limit back. Not
+traced: that these planes' first uploads held old bytes, and when their first write was seen.
+
+Cost, with `BAREMETAL_TRACE_TEXTURE_SYNC=1`, over the 64 frames (1216 to 1280) where the opening
+starts: hot textures 280 with the change and 159 without (medians of one line a second; all of them,
+not only these), their off-lock probes 1.5 and 1.0 ms a submission, the 64 frames 16.5 and 15.8 s.
+One run of each, so neither a cost in frame time nor its absence is shown. A lit world was not
+measured.
+
+Tests: `texture_tests::planes_made_over_old_bytes_are_probed_until_each_is_written` and
+`texture_tests::other_textures_made_over_old_bytes_are_left_to_the_scanner`.
+
 ## Opening the pass trace on a key, and whether a table entry's mirror is current
 
 `BAREMETAL_TRACE_PASSES_KEY=1` (with `BAREMETAL_TRACE_PASSES=<dir>,<skip>,<presents>`, off unless set)
@@ -1971,12 +2017,14 @@ What changed:
 
 Swept across all 40,645 kept containers (`BAREMETAL_PAIRED_WAVES=1`, against `dev` `61034a05`): 39,653 translated, 992 refused, **0 regressions**, 0 newly translated, 0 changed refusal reasons, and 97 changed compute outputs (0 graphics, all placement/path changes among already-translated shaders): 14 in `paired.rs`, 14 routed to `synchronized.rs`, and 69 with updated `split_wave_barriers_in` barrier placement (`61` multi-wave groups gaining `once_blocks | barrier_blocks` barriers and `8` one-wave groups eliding redundant barriers between commuting non-returning LDS atomics). Tests: `split_wave_tests::paired_lanes_of_one_thread_read_each_others_lds_after_one_lane_loops` (fails deterministically on Metal without the fix: `got[32..64] == [0; 32]`), `console_tests::multi_wave_divergent_lds_is_refused_on_the_fast_path_and_runs_in_paired_lockstep`, `console_tests::paired_lds_fences_a_join_read_after_an_else_read_and_clears_after_s_barrier`, `console_tests::commutative_non_returning_lds_atomics_between_barriers_keep_the_fast_path`, and `communicating_tests::acyclic_buffer_add_min_max_and_compare_exchange_are_per_lane_with_console_wide_results`.
 
-## Naming refused mesh draws and slow translations (#184)
+## Split-wave LDS: write after read and write after write (#254)
 
-Three gaps made log-only investigations harder. All three are closed without new switches.
+`split_wave_barriers_in` (the fast path's check for a console wave the host runs as two halves) added a group barrier only before a read of LDS that an earlier write had touched. The halves run one after the other between barriers, so a write that follows a read of the other half's address is a hazard too (the other half may read after the write lands), and so is a write after a write. The check now keeps a `Read` state between `Clean` and `Dirty`: a read after reads needs no barrier, any write after a read or a write does. As before, a conflict in group-uniform code gets a barrier, and one in divergent code refuses with `SPLIT_LDS`, which sends the program to a retry form. Test: `console_tests::split_wave_lds_writes_after_reads_and_writes_get_a_barrier` (write after read 1, write after write 1, read after read 0; the write-after-read case gives 0 on `dev`).
 
-- **Refused mesh draws by pipeline.** With `BAREMETAL_TRACE_TARGETS=1`, a refused mesh dispatch is counted in the same per-present `draws dropped (no host pipeline, or an indirect execution) n=.. what=..` lines as draws and dispatches. Its `what` is `[mesh <hash>, pixel <hash>] mesh refused <why> into <target formats>`, where `<why>` is `NoPipeline`, `OverLimit` or `ConversionFailed` (the three `mesh_refused_*` counters), or `NoPipeline (DispatchMeshX payload|amplification|flags)` for a `DispatchMeshX` refused before its pipeline is looked up. An `ExecuteIndirect` of n records counts n. The fast recording path is off under that switch, so every refusal passes through `dispatch_mesh_from` or `native_mesh_x`. Before, only `BAREMETAL_TRACE_PASSES` named these pipelines. Test: `glue::refused_mesh_dispatches_are_counted_by_pipeline_and_reason`.
-- **Slow translations by hash.** `native shader translation ms=.. hit=.. size=..` now ends with `hash=<16 digits> stage=<Vs|Ps|Ms|Cs|..>`, or `stage=refused` when the translation failed. The hash is the one the pipeline lines print (`Shader::hash`). `shader_cache.rs` is part of the translation cache's key, so the first run after this change translates cold once; Metal libraries stay warm. Tests: `shader_cache::tests::slow_translations_name_their_hash_and_stage`, `pipeline::tests::slow_translations_are_named_by_the_shader_hash`.
-- **Profile keys by interface.** Each method table (`object::Table`) carries its interface's name (`device`, `list`, `queue`, `allocator`, `resource`, `heap`, `fence`, `pipeline`, `descriptor_heap`, `root_signature`, `command_signature`, `query_heap`, the DXGI objects, `blob`, `deserializer`). `object::expose` passes it to the bridge in place of `d3d12`, so `BAREMETAL_PROFILE`, `BAREMETAL_TRACE_FAILS` and the past-the-end slot warning say `list!0x230` instead of `d3d12!0x230`. Tests: `object::tests::tables_name_their_interface`, `list::tests::list_tables_are_named_list`, `queue::tests::queue_tables_are_named_queue`.
+Swept on the kept corpus (21,598 containers, against `dev` 84d5eba0): 0 newly translated, 16 regressions and 156 changed outputs.
 
-`tools/macos/run-summary.sh` reads them: the shader section lists the 10 slowest translations by hash and stage, and a `mesh refused` section gives the last `native draws so far` line's `mesh_refused_*` counts and, with the trace, the 10 pipelines with the most refused mesh dispatches over the run. `--compare` adds rows for slow translations (count and seconds) and `mesh refused (no pipeline)`.
+- **Regressions:** 16 programs translated before without the barrier they need, and their retry form now refuses: 10 with "a join of mismatched values" (#272) and 6 with "an s_barrier the console waves of a lockstep group may reach unevenly" (#273). A refusal was taken over a possibly wrong value (#5).
+- **94 changed outputs keep their form**, and differ only in the number of split-wave barriers (the change in `dx.op.barrier` calls equals the change in split barriers, shader by shader). 39 fast-path programs and 32 console-flow programs gain barriers. 23 console-flow programs lose all their split barriers: their check now meets a conflict in divergent code and returns none, which the console flow allows, since it already places a group barrier before every LDS instruction when it runs as halves (`if self.console_cf && self.halves && !self.synchronized`). The barriers they lose were duplicates.
+- **62 changed outputs take another form:** the fast path now refuses them with `SPLIT_LDS`, and they translate in a retry form that orders their LDS: 34 in the keep-lanes retry (`ir::keep_lanes_to_end`), 18 in the console schedule and 10 in the console flow. 59 have more barriers than before. 3 have fewer (the console schedule replaces scratch release barriers with its existing rendezvous).
+
+The counts come from a local, uncommitted print of `written_calls("dx.op.barrier")` and the split-barrier set in both trees, with `BAREMETAL_TRACE_CONSOLE_FLOW=1` for the form.
