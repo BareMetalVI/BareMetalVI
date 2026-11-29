@@ -140,6 +140,23 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
         let _: () = msg_send![&*window, center];
         let _: () = msg_send![&*window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
         let _: () = msg_send![app, finishLaunching];
+        // The launcher starts Contents/MacOS/baremetal directly. Give the live Dock tile
+        // the staged artwork even if the Dock cached a generic icon for this bundle ID.
+        let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
+        let icon_path: Option<Retained<NSString>> = msg_send![bundle,
+            pathForResource: &*NSString::from_str("AppIcon"), ofType: &*NSString::from_str("icns")];
+        if let Some(path) = icon_path {
+            let icon: Option<Retained<AnyObject>> = msg_send![msg_send![class!(NSImage), alloc],
+                initWithContentsOfFile: &*path];
+            if let Some(icon) = icon {
+                let _: () = msg_send![app, setApplicationIconImage: &*icon];
+                let tile: *mut AnyObject = msg_send![app, dockTile];
+                let image_view: Retained<AnyObject> = msg_send![class!(NSImageView), imageViewWithImage: &*icon];
+                let _: () = msg_send![&*image_view, setImageScaling: 3usize]; // proportionally up or down
+                let _: () = msg_send![tile, setContentView: &*image_view];
+                let _: () = msg_send![tile, display];
+            }
+        }
         let _: () = msg_send![app, activateIgnoringOtherApps: Bool::YES];
         Ok(window)
     }
