@@ -2054,4 +2054,14 @@ The counts come from a local, uncommitted print of `written_calls("dx.op.barrier
 A root parameter's SGPR has no value until something reads it: the first read loads it, in the entry block (`user_at`). A join could be that first read and didn't load it. The title copies such a register away, clears it for a 64-bit address (`s_mov_b32 s11, s9`, `s_mov_b32 s9, 0`, a load through `s[8:9]`) and copies it back. Both edges of the join after that branch bring the input itself, and nothing reads it before. Lockstep's paired form found no value on those edges and refused the program with "a join of mismatched values". `fill_phis` now loads such an argument as any first read does. The load sits in the entry block, so it holds on every edge. Test: `console_tests::a_root_constant_first_read_past_a_join_is_loaded_there` (paired form, both arrival orders; refused with that reason without the change).
 
 Swept on the kept corpus (21,598 containers, against #256's branch f2a7e225): 16 newly translated, 0 regressions, 0 changed outputs. The 16 are every program refused with this reason: the 10 that #256 sent to the paired form, and 6 that were already refused on `dev`.
-||||||| bac8f6d9
+
+## Compressed colour exports to integer targets (#13)
+
+World pixel programs `cba42e6f40917fe3` (`integer_targets = 0b100`, `exp mrt2 ... compr`) and `134f45123d4ef042` (`integer_targets = 0b1`, `exp mrt0 ... compr`) pack 16-bit integer outputs with `v_cvt_pk_u16_u32` and export them with `compr`. `Lower::export` refused every compressed colour export whose target output element had `comp != 9` (`"a compressed export to an integer target"`), because the half unpack unconditionally called `legacyF16ToF32`.
+
+`Lower::export` and `Lower::inst_reads_only_half` now accept compressed colour exports for DXIL integer output `ComponentType`s (`comp == 5` U32 unsigned, `comp == 4` I32 signed; today `Format::is_integer` and `Options::integer_targets` only produce `comp == 5`) alongside float (`comp == 9` F32): unsigned 16-bit halves are zero-extended (`And 0xFFFF` / `LShr 16`) and signed 16-bit halves are sign-extended (`Shl 16` + `AShr 16` / `AShr 16`), storing `.i32` without `legacyF16ToF32`.
+
+Verified:
+- Both `cba42e6f40917fe3` (`integer_targets = 0b100`) and `134f45123d4ef042` (`integer_targets = 0b1`) now translate and convert through Apple's Metal Shader Converter (11,888-byte and 14,104-byte metallibs).
+- Full corpus sweep (40,648 containers, `BAREMETAL_PAIRED_WAVES=1`, default `integer_targets = 0`, against `dev` `a6949218`): 39,629 ok, 1,019 refused; **0 regressions, 0 changed outputs** (confirms the float path is unchanged; the integer path is exercised by the two world shaders above and the unit/Metal tests below).
+- Tests: `baremetal-shader` `emit::export_tests::compressed_export_to_integer_targets_unpacks_16bit_integer_halves`, and real Metal GPU execution `baremetal-gpu` `native::tests::mesh_tests::a_pixel_program_writes_compressed_16bit_halves_to_integer_targets` (`Rgba16Float`, `Rgba16Uint`, and `R16Uint` targets rendered in one pass with bit-15 values `0x8123`/`0x8055` preserved).

@@ -717,3 +717,85 @@ fn a_join_read_only_through_a_kept_value_brings_0_for_an_interpolation_half() {
     // given up on and lowered a third time.
     assert_eq!(lower::PASSES.get(), 2);
 }
+
+/// A compressed colour export (`exp mrt<n> ... compr`) into an integer colour target unpacks
+/// two 16-bit integer halves per VGPR instead of converting FP16 halves: zero-extended for
+/// unsigned targets (`comp == 5`, `Options::integer_targets`) and sign-extended for signed
+/// targets (`comp == 4`), while float targets (`comp == 9`) keep `legacyF16ToF32`.
+#[test]
+fn compressed_export_to_integer_targets_unpacks_16bit_integer_halves() {
+    let words = [
+        0x7E00_02FF,
+        0xABCD_8123, // v_mov_b32 v0, 0xabcd8123
+        0x7E02_02FF,
+        0x0042_FFFF, // v_mov_b32 v1, 0x0042ffff
+        0x7E04_02FF,
+        0xFFFB_8001, // v_mov_b32 v2, 0xfffb8001 (-5, -32767 as i16)
+        0x7E06_02FF,
+        0x3800_3C00, // v_mov_b32 v3, 0x38003c00 (1.0f16, 0.5f16)
+        0xF800_140F,
+        0x0000_0100, // exp mrt0 v0, v0, v1, v1 compr vm
+        0xF800_1413,
+        0x0000_0002, // exp mrt1 v2, v2, off, off compr vm
+        0xF800_1C23,
+        0x0000_0003, // exp mrt2 v3, v3, off, off done compr vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let io = || StageIo::Ps {
+        inputs: vec![],
+        input_addr: 0,
+        db_shader_control: 0,
+        patches: vec![],
+    };
+    let uint = SigElement { comp: 5, ..element("SV_Target", 0, 16, 0, 4, false) };
+    let sint = SigElement { comp: 4, ..element("SV_Target", 1, 16, 1, 2, false) };
+    let float = element("SV_Target", 2, 16, 2, 2, false);
+    let l = lowered(HwStage::Ps, io(), &words, vec![uint.clone(), sint.clone(), float], vec![]).unwrap();
+    let stores: Vec<(u32, String)> = l
+        .output_stores
+        .iter()
+        .filter(|s| s.name.starts_with("dx.op.storeOutput."))
+        .map(|s| (s.args[0].0.expect("an element constant") as u32, s.name.clone()))
+        .collect();
+    assert_eq!(
+        stores,
+        vec![
+            (0, "dx.op.storeOutput.i32".into()),
+            (0, "dx.op.storeOutput.i32".into()),
+            (0, "dx.op.storeOutput.i32".into()),
+            (0, "dx.op.storeOutput.i32".into()),
+            (1, "dx.op.storeOutput.i32".into()),
+            (1, "dx.op.storeOutput.i32".into()),
+            (2, "dx.op.storeOutput.f32".into()),
+            (2, "dx.op.storeOutput.f32".into()),
+        ]
+    );
+    // With only integer compressed targets, no `legacyF16ToF32` conversion is emitted.
+    let int_only = [
+        0x7E00_02FF,
+        0xABCD_8123, // v_mov_b32 v0, 0xabcd8123
+        0x7E02_02FF,
+        0xFFFB_8001, // v_mov_b32 v1, 0xfffb8001
+        0xF800_1403,
+        0x0000_0000, // exp mrt0 v0, v0, off, off compr vm
+        0xF800_1C13,
+        0x0000_0001, // exp mrt1 v1, v1, off, off done compr vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let l_int = lowered(
+        HwStage::Ps,
+        io(),
+        &int_only,
+        vec![
+            SigElement { comp: 5, ..element("SV_Target", 0, 16, 0, 2, false) },
+            SigElement { comp: 4, ..element("SV_Target", 1, 16, 1, 2, false) },
+        ],
+        vec![],
+    )
+    .unwrap();
+    assert!(!l_int.dxil.windows(b"legacyF16ToF32".len()).any(|w| w == b"legacyF16ToF32"));
+    // Non-float/non-integer component types stay refused.
+    let bad = SigElement { comp: 1, ..element("SV_Target", 0, 16, 0, 2, false) };
+    let err = lowered(HwStage::Ps, io(), &int_only, vec![bad, sint], vec![]).err().expect("refused");
+    assert!(err.to_string().contains("compressed export to an integer target"), "{err}");
+}
