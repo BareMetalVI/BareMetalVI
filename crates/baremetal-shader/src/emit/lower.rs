@@ -312,11 +312,15 @@ fn lower_program(parts: &Parts, guessed: bool, console_cf: bool, keep: Option<&K
     // Pixel programs read their barycentric inputs as data from `SV_Barycentrics`: asked for
     // when the first try is refused for one.
     let mut barycentrics = false;
+    // Descriptor dwords of a CBV read as data come from the view address table: asked for when
+    // the first try is refused for one, so programs that never read them keep their code.
+    let mut table_words = false;
     loop {
         #[cfg(test)]
         PASSES.set(PASSES.get() + 1);
         let mut lower = Lower::new(parts, &bad, console, guessed, keep, console_cf);
         lower.barycentrics = barycentrics;
+        lower.table_words = table_words;
         match lower.run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(phis)) => {
@@ -343,6 +347,12 @@ fn lower_program(parts: &Parts, guessed: bool, console_cf: bool, keep: Option<&K
                 barycentrics = true;
                 // Joins the first try gave up on for a barycentric have one now.
                 bad.retain(|_, why| *why != BARYCENTRICS_READ);
+            }
+            Err(Stop::Fail(ShaderError::Unsupported { what: CBV_DATA | UNKNOWN_KIND_DATA, .. }))
+                if !table_words =>
+            {
+                table_words = true;
+                bad.retain(|_, why| !matches!(*why, CBV_DATA | UNKNOWN_KIND_DATA));
             }
             Err(Stop::Fail(e)) => return Err(e),
         }
@@ -591,6 +601,9 @@ struct Lower<'a> {
     opaque_open: HashSet<Value>,
     /// Barycentric inputs read as data come from `SV_Barycentrics` (`lower_graphics`).
     barycentrics: bool,
+    /// A constant buffer's (or unknown-kind buffer's) descriptor dwords read as data come from
+    /// the view address table (`descriptor_words`): asked for when the first try is refused for one.
+    table_words: bool,
     /// Console wave64 code on 32-lane host waves ([`Options::wave32_host`]).
     host32: bool,
     /// The same, where a console wave is two host waves and the program has
@@ -919,6 +932,11 @@ fn half_outputs(io: &StageIo) -> HashMap<u8, bool> {
 
 /// Why a barycentric input has no value until a program reads it as data (`Lower::get`).
 const BARYCENTRICS_READ: Why = "barycentrics read directly";
+/// Why a constant buffer's descriptor dwords have no value until the retry reads them from the
+/// view address table (`lower_program`).
+const CBV_DATA: Why = "a constant buffer's descriptor read as data";
+/// The same, for a scalar-loaded buffer the resource pass gives no kind.
+const UNKNOWN_KIND_DATA: Why = "a scalar-loaded buffer of unknown kind read as data";
 
 /// `buffer_atomic_sub` among the buffer atomics' DXIL operation numbers: no DXIL operation of its
 /// own, it is lowered as an add (0) of the negated data.
@@ -1520,6 +1538,7 @@ impl<'a> Lower<'a> {
             schedule_has_barriers: false,
             opaque_open: HashSet::new(),
             barycentrics: false,
+            table_words: false,
             host32,
             halves,
             once,
@@ -8738,10 +8757,11 @@ impl<'a> Lower<'a> {
         // DXIL has no size query for a constant buffer, but the view address table holds a
         // constant buffer view's four console words (`descriptors::constant_words`, #40), and a
         // buffer's of any kind: those are the descriptor's dwords, as `view_addresses` reads them.
-        // A scalar-loaded buffer of unknown kind is read the same way. Returned before
-        // `self.handle`, so no SRV-class handle is made for a CBV slot.
+        // A scalar-loaded buffer of unknown kind is read the same way. Only on the retry
+        // (`table_words`), so programs that never read these dwords keep their code; returned
+        // before `self.handle`, so no SRV-class handle is made for a CBV slot.
         let smem = matches!(self.x.p.blocks[at.0].insts[at.1].fields, Fields::Smem { .. });
-        if used.is_some_and(|u| u.kind == ResourceType::Cbv) || (smem && used.is_none()) {
+        if self.table_words && (used.is_some_and(|u| u.kind == ResourceType::Cbv) || (smem && used.is_none())) {
             let views = self.s.view_addresses_handle();
             let index = self.heap_index(site, first, false)?;
             let c = self.cur;
@@ -8787,7 +8807,7 @@ impl<'a> Lower<'a> {
                     (11 | u, 0)
                 };
                 if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
-                    return Err("a constant buffer's descriptor read as data");
+                    return Err(CBV_DATA);
                 }
                 (props, None)
             }
@@ -8795,9 +8815,9 @@ impl<'a> Lower<'a> {
             // at a uniform index): structured by the used-resource entry's
             // stride, so its record count is in elements, else raw (bytes).
             Fields::Smem { .. } => {
-                let used = used.ok_or("a scalar-loaded buffer of unknown kind read as data")?;
+                let used = used.ok_or(UNKNOWN_KIND_DATA)?;
                 if used.kind == ResourceType::Cbv {
-                    return Err("a constant buffer's descriptor read as data");
+                    return Err(CBV_DATA);
                 }
                 let props = match used.stride {
                     0 | 1 => (11 | u, 0),
