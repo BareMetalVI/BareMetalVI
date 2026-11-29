@@ -20800,7 +20800,7 @@ mod tests {
 
     /// One `s_load_dwordx8` holding a buffer SRV whose record count is read as data alongside a
     /// constant buffer used only by `s_buffer_load_dword` lowers in either slot order, a read of
-    /// the CBV's own dwords as data lowers from the view address table (#14), and a read of the
+    /// the CBV's own dwords as data lowers from the view address table (#11), and a read of the
     /// SRV's unbuilt format dword still reports the buffer-format refusal (#164).
     #[test]
     fn srv_size_field_beside_cbv_in_one_load_lowers() {
@@ -20858,7 +20858,7 @@ mod tests {
         lower_with(&program(false, 14), layout(), used_cbv_first.clone()).unwrap();
 
         // Reading a CBV dword (s14 when CBV@4, s10 when CBV@0) lowers too: the view address
-        // table holds the CBV's console words (#14).
+        // table holds the CBV's console words (#11).
         for (srv_at_zero, cbv_sgpr, used) in [
             (true, 14, used_srv_first),
             (false, 10, used_cbv_first),
@@ -20911,7 +20911,7 @@ mod tests {
         let used = || vec![entry(ResourceType::Srv, 0, 8, 0), entry(ResourceType::Cbv, 8, 4, 0)];
         // s14: the image's dword 2 (width's high bits and height).
         lower_with(&program(14), layout(), used()).unwrap();
-        // s20: the CBV's dword 0, from the view address table (#14).
+        // s20: the CBV's dword 0, from the view address table (#11).
         lower_with(&program(20), layout(), used()).unwrap();
     }
 
