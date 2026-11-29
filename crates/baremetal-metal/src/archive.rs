@@ -195,7 +195,12 @@ impl Archive {
         let loaded = NSArray::from_retained_slice(&loaded);
         let archive = Arc::new(Archive { archive, list, loaded, path, pending: Mutex::default(), changing: RwLock::new(()) });
         let weak = Arc::downgrade(&archive);
-        OPEN.lock().unwrap_or_else(|e| e.into_inner()).push(weak.clone());
+        {
+            // Archives dropped since (tests open many) leave dead entries: drop them here.
+            let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+            open.retain(|w| w.strong_count() > 0);
+            open.push(weak.clone());
+        }
         let _ = std::thread::Builder::new().name("pipeline-archive".into()).spawn(move || {
             let mut left = 0;
             loop {
