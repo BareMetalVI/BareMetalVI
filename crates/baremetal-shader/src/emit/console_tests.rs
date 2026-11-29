@@ -586,3 +586,96 @@ fn commutative_non_returning_lds_atomics_between_barriers_keep_the_fast_path() {
         "{err}"
     );
 }
+
+/// A one-wave wave64 group on the fast path runs as two 32-lane host waves, so an LDS write after
+/// a read or another write of the other half's slot needs a barrier between them (write after
+/// read, write after write; #254). Two reads need none.
+#[test]
+fn split_wave_lds_writes_after_reads_and_writes_get_a_barrier() {
+    const SETUP: [u32; 4] = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0: lane i's slot
+        0x3A06_02FF,
+        0x0000_0080, // v_xor_b32 v3, 0x80, v1: lane i ^ 32's slot (the other half)
+        0x7E0A_0300, // v_mov_b32 v5, v0
+    ];
+    const READ_OTHER: [u32; 3] = [
+        0xD8D8_0000,
+        0x0200_0003, // ds_read_b32 v2, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    const WRITE_OWN: [u32; 2] = [
+        0xD834_0000,
+        0x0000_0501, // ds_write_b32 v1, v5
+    ];
+    const WRITE_OTHER: [u32; 2] = [
+        0xD834_0000,
+        0x0000_0503, // ds_write_b32 v3, v5
+    ];
+    let fast_only = super::Options {
+        wave32_host: true,
+        no_if_convert: true,
+        no_sync_loops: true,
+        no_comm_waves: true,
+        ..Default::default()
+    };
+    let war: Vec<u32> = [&SETUP[..], &READ_OTHER, &WRITE_OWN].concat();
+    let waw: Vec<u32> = [&SETUP[..], &WRITE_OWN, &WRITE_OTHER].concat();
+    let rar: Vec<u32> = [&SETUP[..], &READ_OTHER, &READ_OTHER].concat();
+    for (what, body, barriers) in [("write after read", &war, 1), ("write after write", &waw, 1), ("two reads", &rar, 0)] {
+        let l = lower_body_options(body, 64, 512, fast_only).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(l.split_barriers, barriers, "{what}");
+    }
+    // Behind a lane branch the same pairs take lockstep's form, which fences every LDS write on
+    // both sides (`lockstep::lds_barriers`), so they were already safe there.
+}
+
+/// A root constant whose first read is past a join (#272): one arm copies it away, clears its
+/// register and copies it back, so both edges bring the input itself, and nothing read it before.
+/// Root parameters are loaded on their first use; the join has to load it, or lockstep's paired
+/// form refused the program ("a join of mismatched values").
+#[test]
+fn a_root_constant_first_read_past_a_join_is_loaded_there() {
+    let words = [
+        0xBE8A_0300, // s_mov_b32 s10, s0 (the table's address)
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xF408_0105,
+        0xFA00_0000, // s_load_dwordx4 s[4:7], s[10:11], 0
+        0x9308_FF02,
+        128 * 4, // s_mul_i32 s8, 512, s2 (the group id)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF06_8002, // s_cmp_eq_u32 s2, 0
+        0xBF84_0003, // s_cbranch_scc0 +3
+        0xBE8C_0301, // s_mov_b32 s12, s1 (the root constant)
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xBE81_030C, // s_mov_b32 s1, s12
+        0x7E04_0201, // v_mov_b32 v2, s1
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0x4A06_0608, // v_add_nc_u32 v3, s8, v3
+        0xE070_1000,
+        0x8001_0203, // buffer_store_dword v2, v3, s[4:7], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 256,
+        layout: vec![
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 1, slot: 0 },
+        ],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1 | 1 << 7, threads: [128, 1, 1] }),
+        code: words.iter().flat_map(|w: &u32| w.to_le_bytes()).collect(),
+    };
+    let options = super::Options { wave32_host: true, paired_waves: true, ..Default::default() };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let q = super::lockstep::branches(&p);
+    let mut st = structure::lockstep(&q).unwrap();
+    st.paired = true;
+    let l = lower_structured(&native, &q, &st, options).unwrap();
+    const K: u32 = 0x0BAD_F00D;
+    for reverse in [false, true] {
+        let got = l.values.as_ref().unwrap().run_paired_with_user_data(64, reverse, &[0, K]);
+        assert_eq!(got.output, vec![K; 128], "reverse={reverse}");
+    }
+}

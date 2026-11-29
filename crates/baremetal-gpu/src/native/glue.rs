@@ -712,7 +712,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 }
             }
             if t.names_wanted() {
-                named = t.keep_named(segments(t).iter().map(|(l, _)| l));
+                let segs = segments(t);
+                named = t.keep_named(segs.iter().map(|(l, _)| l));
+                t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+            } else {
+                super::list_local::keep_heap_draw_sources_for_lists(t, lists);
             }
             if let Some(w) = worker {
                 let mut jobs = Vec::new();
@@ -2755,13 +2759,57 @@ fn trace_drop(l: &MetalList) {
     l.target_keys.iter().for_each(|&k| trace_bump(k, 2));
 }
 
-/// A dropped draw or execution, by what it was (its shaders and targets), for the frame trace.
-pub(crate) fn trace_drop_pipe(key: String) {
-    let mut d = DROP_PIPES.lock().unwrap_or_else(|e| e.into_inner());
-    match d.iter_mut().find(|(k, _)| *k == key) {
-        Some((_, n)) => *n += 1,
-        None => d.push((key, 1)),
+/// `n` dropped draws or executions, by what they were (their shaders and targets), for the frame
+/// trace.
+pub(crate) fn trace_drop_pipe(key: String, n: u32) {
+    tally(&mut DROP_PIPES.lock().unwrap_or_else(|e| e.into_inner()), key, n);
+}
+
+/// Adds `n` to `key`'s count in `counts`, a new key last.
+fn tally(counts: &mut Vec<(String, u32)>, key: String, n: u32) {
+    match counts.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, c)) => *c += n,
+        None => counts.push((key, n)),
     }
+}
+
+/// `BAREMETAL_TRACE_TARGETS` (the caller checks): `n` refused mesh dispatches of `l`'s pipeline,
+/// counted by its shaders, why and targets in the frame's "draws dropped" lines (all of
+/// `mesh_refused_*`).
+fn trace_mesh_refused(l: &MetalList, why: &str, n: u32) {
+    trace_drop_pipe(mesh_refused_key(&stage_hashes(l.pipeline), why, &l.targets), n);
+}
+
+/// [`trace_mesh_refused`] for a mesh dispatch refused before it reached the list's pipeline
+/// (`DispatchMeshX` with a payload or unknown flags).
+pub(crate) fn trace_mesh_refused_on(this: This, why: &str) {
+    if tracing_targets() {
+        with_list(this, |_, l| trace_mesh_refused(l, why, 1));
+    }
+}
+
+/// What a refused mesh dispatch is counted as in the "draws dropped" lines: its pipeline's shaders
+/// (mesh and pixel), why it was refused, and the formats of its targets.
+fn mesh_refused_key(shaders: &[String], why: &str, targets: &TargetFormats) -> String {
+    format!("{shaders:?} mesh refused {why} into {targets:?}")
+}
+
+#[cfg(test)]
+#[test]
+fn refused_mesh_dispatches_are_counted_by_pipeline_and_reason() {
+    use baremetal_backend::resources::Format;
+    let gbuffer = TargetFormats { color: vec![Format::Rgba8Unorm, Format::Rgba16Float], depth: None };
+    let pair = ["mesh 6727d4b9c8c84c2f".to_string(), "pixel c1e97a61dd4cb575".to_string()];
+    let key = mesh_refused_key(&pair, "NoPipeline", &gbuffer);
+    assert!(key.contains("mesh 6727d4b9c8c84c2f") && key.contains("pixel c1e97a61dd4cb575"), "{key}");
+    assert!(key.contains("mesh refused NoPipeline into") && key.contains("Rgba16Float"), "{key}");
+    let mut counts = Vec::new();
+    tally(&mut counts, key.clone(), 37);
+    tally(&mut counts, mesh_refused_key(&pair, "OverLimit", &gbuffer), 2);
+    tally(&mut counts, mesh_refused_key(&pair[..1], "NoPipeline (DispatchMeshX payload)", &TargetFormats::default()), 1);
+    tally(&mut counts, key.clone(), 3);
+    assert_eq!(counts.len(), 3, "one entry per pipeline, reason and targets");
+    assert_eq!(counts[0], (key, 40), "an execution of n records counts n");
 }
 
 /// Work dropped since the last present, by reason, for the `BAREMETAL_TRACE_TARGETS` frame line.
@@ -3090,12 +3138,29 @@ pub fn shader_stats() -> Option<super::shaders::ShaderStats> {
     with_title(|t| t.shaders.clone())
 }
 
+/// Outcome and cache hit/miss deltas of [`prepare_compute`] (#19).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreparedCompute {
+    pub made: usize,
+    pub failed: usize,
+    pub conversions_hit: u64,
+    pub conversions_miss: u64,
+    pub archive_hit: u64,
+    pub archive_miss: u64,
+}
+
 /// Makes the compute pipelines of `shaders` (the name a dispatch gives one, its translation) before
 /// the title runs, into the library its dispatches look in, so its first frames compile none of
 /// them (`baremetal`'s prewarm before the title). The compiles run side by side on the
 /// `pipeline-compile` threads; the title lock is taken a round at a time. `done` counts the ones
-/// finished. Returns how many were made and how many failed (the title's own use refuses those).
-pub fn prepare_compute(shaders: &[(String, baremetal_shader::emit::HostShader)], done: &std::sync::atomic::AtomicUsize) -> (usize, usize) {
+/// finished. Returns how many were made, how many failed (the title's own use refuses those), and
+/// how many Metal conversion and pipeline-archive lookups hit or missed during this pass.
+pub fn prepare_compute(
+    shaders: &[(String, baremetal_shader::emit::HostShader)],
+    done: &std::sync::atomic::AtomicUsize,
+) -> PreparedCompute {
+    let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
+    let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
     let (mut left, mut made, mut failed): (Vec<_>, _, _) = (shaders.iter().collect(), 0, 0);
     while !left.is_empty() {
         let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break };
@@ -3105,7 +3170,16 @@ pub fn prepare_compute(shaders: &[(String, baremetal_shader::emit::HostShader)],
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
-    (made, failed)
+    let (conv_h1, conv_m1) = baremetal_metal::disk::counts();
+    let (arch_h1, arch_m1) = baremetal_metal::archive_counts();
+    PreparedCompute {
+        made,
+        failed,
+        conversions_hit: conv_h1.saturating_sub(conv_h0),
+        conversions_miss: conv_m1.saturating_sub(conv_m0),
+        archive_hit: arch_h1.saturating_sub(arch_h0),
+        archive_miss: arch_m1.saturating_sub(arch_m0),
+    }
 }
 
 /// Makes title pipeline `key` the compute pipeline of a pre-translated DXIL container with the
@@ -3562,6 +3636,9 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         // The frame trace's "dropped" of the targets this dispatch would have drawn into.
         if pass_on() {
             pass_note(t, l, "mesh", &format!("refused {failure:?}"), false, n);
+        }
+        if tracing_targets() {
+            trace_mesh_refused(l, &format!("{failure:?}"), n);
         }
         for _ in 0..n {
             trace_drop(l);
@@ -4466,7 +4543,7 @@ fn dropped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str, record: Option
                 format!("{r:#x} fmt {f} {w}x{h}")
             })
             .collect();
-        trace_drop_pipe(format!("{:?} {how} uavs {uavs:?}", stage_hashes(l.pipeline)));
+        trace_drop_pipe(format!("{:?} {how} uavs {uavs:?}", stage_hashes(l.pipeline)), 1);
     }
 }
 
@@ -4980,7 +5057,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) 
         });
         trace_drop(l);
         if tracing_targets() {
-            trace_drop_pipe(format!("{:?} into {:?}", stage_hashes(l.pipeline), l.targets));
+            trace_drop_pipe(format!("{:?} into {:?}", stage_hashes(l.pipeline), l.targets), 1);
         }
         return None;
     };
@@ -5008,28 +5085,9 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) 
         trace_drop(l);
         return None;
     };
-    let heap_reads = binding.as_ref().is_some_and(|b| b.heap || b.ps.as_ref().is_some_and(|p| p.heap));
     l.list.set_graphics_pipeline(&pso, topology);
     l.list.set_graphics_binding(binding);
-    if heap_reads && super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
-        heap_draw_sources(t, l);
-    }
     Some(strip)
-}
-
-/// `BAREMETAL_BAKE_SOURCES=1`: a draw whose shaders take views from the resource heap at indices
-/// they compute (a decoration bake picks its sources by indices in its constants): the textures
-/// its root constants and constant buffers name by index are on the host and shown before the
-/// draw is recorded (`textures/bake.rs`).
-fn heap_draw_sources(t: &mut MetalTitle, l: &MetalList) {
-    let Some(heap) = l.list.resource_heap().cloned() else { return };
-    let since = std::time::Instant::now();
-    let (root, binding) = l.list.graphics_args();
-    // Through the kernel: a pool's pages need not all be mapped readable.
-    let indices = super::textures::bake::candidates(root, heap.count, |at, out| super::safe_read(at as *const u8, out));
-    let name = binding.map_or_else(|| Rc::from(""), |b| b.name.clone());
-    t.heap_draw_sources(&heap, &indices, &name);
-    super::textures::bake::BAKE_NS.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {

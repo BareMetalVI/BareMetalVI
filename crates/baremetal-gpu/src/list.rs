@@ -1501,7 +1501,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     f[8] = allocator_reset as *const (); // 0x40
     f[9] = object::ignore as *const (); // 0x48 allocation callback
-    Table::new(f)
+    Table::new("allocator", f)
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
@@ -2168,14 +2168,18 @@ extern "system" fn native_mesh_x(this: This, x: u32, flags: u64, indirect: u64, 
     // The console payload ABI is not a D3D amplification shader. Never discard a payload
     // silently, read an amplification stage's output address as group counts, or reinterpret
     // unknown flags as ordinary group counts.
-    let why = match mesh_x(flags, indirect, payload) {
+    let (why, short) = match mesh_x(flags, indirect, payload) {
         MeshX::Mesh => return crate::native::glue::dispatch_mesh(this, [x, 1, 1], None),
-        MeshX::MeshWithPayload => "a mesh dispatch with a console payload (DispatchMeshX payload address)",
-        MeshX::Amplification => "an amplification launch (DispatchMeshX flags 1)",
-        MeshX::Malformed => "a DispatchMeshX with unknown flags, or an argument address and no amplification launch",
+        MeshX::MeshWithPayload => ("a mesh dispatch with a console payload (DispatchMeshX payload address)", "NoPipeline (DispatchMeshX payload)"),
+        MeshX::Amplification => ("an amplification launch (DispatchMeshX flags 1)", "NoPipeline (DispatchMeshX amplification)"),
+        MeshX::Malformed => (
+            "a DispatchMeshX with unknown flags, or an argument address and no amplification launch",
+            "NoPipeline (DispatchMeshX flags)",
+        ),
     };
     crate::kit::note("DispatchMeshX refused:", || format!("flags {flags:#x} payload {payload:#x} indirect {}", indirect != 0));
     crate::native::glue::warn_once(why);
+    crate::native::glue::trace_mesh_refused_on(this, short);
     crate::native::glue::refuse_mesh(crate::native::title::MeshRefusal::NoPipeline, indirect != 0);
 }
 
@@ -2260,7 +2264,7 @@ extern "system" fn execute_indirect(
     crate::native::glue::trace_reason("an indirect execution of a signature the host does not run");
     #[cfg(target_os = "macos")]
     if crate::native::glue::tracing_targets() {
-        crate::native::glue::trace_drop_pipe(format!("indirect {args:?} under {:?}", bound_pipeline(this)));
+        crate::native::glue::trace_drop_pipe(format!("indirect {args:?} under {:?}", bound_pipeline(this)), 1);
     }
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -2574,8 +2578,8 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 
 /// Every slot up to the limit exists and logs, for the methods newer
 /// titles add.
-static LIST_FUNCTIONS: Table<160> = Table::new(list_table(false));
-static NEWER_LIST_FUNCTIONS: Table<160> = Table::new(list_table(true));
+static LIST_FUNCTIONS: Table<160> = Table::new("list", list_table(false));
+static NEWER_LIST_FUNCTIONS: Table<160> = Table::new("list", list_table(true));
 
 #[cfg(test)]
 mod layout_tests {
@@ -2830,6 +2834,15 @@ mod tests {
             }
         });
         assert_eq!(release(allocator), 0);
+    }
+
+    /// List methods are traced and profiled as `list!<slot>`, apart from the device's.
+    #[test]
+    fn list_tables_are_named_list() {
+        for table in [&LIST_FUNCTIONS, &NEWER_LIST_FUNCTIONS] {
+            // SAFETY: a `Table`'s slots.
+            assert_eq!(unsafe { crate::object::table_header(table.f.as_ptr()) }, (160, "list"));
+        }
     }
 
     /// ClearUnorderedAccessViewUint/Float and DiscardResource come before

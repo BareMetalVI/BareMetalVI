@@ -18931,7 +18931,18 @@ impl<'a> Lower<'a> {
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 let read = live.contains(&(phi.value, n));
-                let x = match (self.vals.get(&arg).copied(), bit) {
+                // A root parameter is loaded on its first use, in the entry block (`user_at`). A
+                // join can be that first use (#272): an input that one arm copies away and back
+                // reaches the join unread on the other, so it is loaded here.
+                let val = match self.vals.get(&arg).copied() {
+                    None if let Some(&(param, dword)) = self.params.get(&arg) => {
+                        let val = self.user(param, dword);
+                        self.vals.insert(arg, val);
+                        Some(val)
+                    }
+                    val => val,
+                };
+                let x = match (val, bit) {
                     // A guarded write whose lanes outside the guard keep a value with no DXIL
                     // form, read past the join (#5): they read 0.
                     #[cfg(test)]
@@ -19744,11 +19755,15 @@ fn split_wave_barriers_in(p: &Program, uniform: &[bool]) -> Option<Set<(usize, u
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
         Clean,
+        /// Only reads since the last barrier: a later read needs none, a later write does (the
+        /// other half may not have read yet, #254).
+        Read,
         Commutative(u8),
         Dirty,
     }
     let join = |a: State, b: State| match (a, b) {
         (State::Clean, x) | (x, State::Clean) => x,
+        (State::Read, State::Read) => State::Read,
         (State::Commutative(x), State::Commutative(y)) if x == y => State::Commutative(x),
         _ => State::Dirty,
     };
@@ -19785,8 +19800,13 @@ fn split_wave_barriers_in(p: &Program, uniform: &[bool]) -> Option<Set<(usize, u
                     state = State::Commutative(op);
                     continue;
                 }
+                // A write after any access since the last barrier: the other half's earlier read
+                // or write of the slot may not have run yet (write after read, write after write,
+                // #254). A read conflicts only with a write.
                 let conflict = if name.starts_with("ds_write") {
-                    matches!(state, State::Commutative(_))
+                    state != State::Clean
+                } else if name.starts_with("ds_read") {
+                    !matches!(state, State::Clean | State::Read)
                 } else {
                     state != State::Clean
                 };
@@ -19797,7 +19817,7 @@ fn split_wave_barriers_in(p: &Program, uniform: &[bool]) -> Option<Set<(usize, u
                     at.insert((b, i));
                 }
                 state = if name.starts_with("ds_read") {
-                    State::Clean
+                    State::Read
                 } else {
                     State::Dirty
                 };

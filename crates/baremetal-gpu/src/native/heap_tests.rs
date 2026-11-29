@@ -252,6 +252,67 @@ fn a_draw_with_no_render_target_runs_and_writes_through_its_unordered_view() {
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
 
+/// A pixel shader that ORs 16 into texel (1, 1, 5) of the 3D R32_UINT image at heap entry 2
+/// (byte 0x40 from the heap base in s2) and exports no colour: the lighting's light-volume draw
+/// ORs each light's bit into its 27x15x192 cluster grid so, with no render target (#54).
+const PS_ATOMIC_3D: &[u32] = &[
+    0xBE83_0380, // s_mov_b32 s3, 0
+    0xF40C_0101, 0xFA00_0040, // s_load_dwordx8 s[4:11], s[2:3], 0x40
+    0x7E00_0281, // v_mov_b32 v0, 1
+    0x7E02_0281, // v_mov_b32 v1, 1
+    0x7E04_0285, // v_mov_b32 v2, 5
+    0x7E08_0290, // v_mov_b32 v4, 16
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF064_1110, 0x0001_0400, // image_atomic_or v4, v[0:2], s[4:11] dmask:0x1 dim:3D unorm
+    0xF800_1890, 0x0000_0000, // exp null, off, off, off, off done vm
+    0xBF81_0000, // s_endpgm
+];
+
+/// The light-volume draw's write: a draw with no render target whose pixel shader ORs a bit into
+/// a 3D R32_UINT texture through an unordered view of all its depth. The bit lands in the texel
+/// and slice the shader names, and nowhere else. Made without Metal's `ShaderAtomic` usage, the
+/// texture took the OR at slice 0 whatever slice the shader named (a store reached the slice), so
+/// the lighting's cluster grid kept only its reset slice and no local light reached a room (#54).
+#[test]
+fn a_targetless_draw_ors_into_a_3d_unordered_view() {
+    let (vs, ps) = (translate(HwStage::Vs, COVER), translate(HwStage::Ps, PS_ATOMIC_3D));
+    assert!(ps.heap);
+    let Some(mut t) = title() else { return };
+    let heap = Heap::new(&t);
+    let (w, h, d) = (27usize, 15usize, 192usize);
+    let mut desc = TextureDesc::d2(Format::R32Uint, w, h);
+    desc.dim = TexDim::D3;
+    desc.depth_or_layers = d;
+    desc.unordered_access = true;
+    let grid = t.host.texture(&desc).unwrap();
+    t.host.backend.upload_texture(&grid, 0, 0, &vec![0u8; w * h * d * 4], w * 4, w * h * 4);
+    let key = 0x4EA9_0002;
+    t.host.register_texture(key, &grid);
+    // DXGI_FORMAT_R32_UINT, D3D12_UAV_DIMENSION_TEXTURE3D, mip 0, first W slice 0, all of them.
+    let uav = [42u32, 8, 0, 0, u32::MAX, 0, 0, 0, 0, 0];
+    let slot = heap._records.as_ptr() as u64 + 64;
+    crate::descriptor::create_uav(std::ptr::null(), key as _, std::ptr::null(), &uav, slot);
+    assert!(t.host.mirror(slot).unwrap());
+    let state = Graphics::guess_base().for_draw(vec![], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "no target") else {
+        panic!("{:?}", t.shaders);
+    };
+    let mut list = NativeList::default();
+    list.set_render_targets(&[], None);
+    list.set_viewport(Some(Viewport { x: 0.0, y: 0.0, width: 27.0, height: 15.0, min_depth: 0.0, max_depth: 1.0 }));
+    list.set_heaps(Some(&heap.heap), None);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(binding);
+    list.draw_instanced(3, 7, 0, 0).unwrap();
+    super::run(&t.host, &[&list]);
+    let mut out = vec![0u8; w * h * d * 4];
+    t.host.backend.read_texture(&grid, 0, 0, &mut out, w * 4, w * h * 4);
+    let texels: Vec<u32> = out.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let set: Vec<(usize, u32)> = texels.iter().copied().enumerate().filter(|&(_, v)| v != 0).collect();
+    assert_eq!(set, [((5 * h + 1) * w + 1, 16)], "only texel (1, 1, 5) holds the bit");
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
 #[test]
 fn a_pixel_shader_reads_the_heap_entry_after_masking_the_address_carry() {
     // Address entry 1 explicitly, then run the same image load and export as PS_HEAP.
