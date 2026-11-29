@@ -2747,20 +2747,27 @@ impl<'a> Lower<'a> {
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => {
-                // Guess (RADV's reading of TG_SIZE): bits 0-5 the group's
-                // wave count, 6-11 this wave's index in it; the rest 0.
+                // Guess (docs/native-host-2.md, #67): bits 0-5 hold the group's
+                // wave count and bits 6-11 hold this wave's index in the group
+                // (RADV's reading of TG_SIZE); on GFX10 Wave32 compute shaders
+                // compiled for Scarlett (`77e145c1726c0912` and 47 others),
+                // `s_bfe_u32 s, tg_size, 0x00050014` also reads this wave's
+                // 5-bit index in the group from bits 20-24.
                 let f = if self.console_lanes { self.console_flat() } else { self.mesh_thread() };
                 let lanes: u32 = self.s.threads.expect("compute").iter().product();
                 let wave = self.wave();
                 let e = self.s.entry;
-                let (shift, k6, n) = (
+                let (shift, k6, k20, n) = (
                     self.s.m.i32(wave.trailing_zeros()),
                     self.s.m.i32(6),
+                    self.s.m.i32(20),
                     self.s.m.i32(lanes.div_ceil(wave)),
                 );
                 let w = self.s.m.bin(e, Bin::LShr, f, shift);
-                let w = self.s.m.bin(e, Bin::Shl, w, k6);
-                return Val::I32(self.s.m.bin(e, Bin::Or, w, n));
+                let w6 = self.s.m.bin(e, Bin::Shl, w, k6);
+                let w20 = self.s.m.bin(e, Bin::Shl, w, k20);
+                let wn = self.s.m.bin(e, Bin::Or, w6, n);
+                return Val::I32(self.s.m.bin(e, Bin::Or, wn, w20));
             }
             Input::MeshGroup => {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
