@@ -467,7 +467,7 @@ struct Lower<'a> {
     /// [`Lower::unneeded_edges`], made at the first join that asks.
     unneeded: std::cell::OnceCell<Set<(Value, usize)>>,
     /// [`Lower::load_use`], made at the first descriptor load read as data.
-    load_uses: std::cell::OnceCell<Map<Site, (Site, u8)>>,
+    load_uses: std::cell::OnceCell<Map<Site, Vec<(Site, u8)>>>,
     /// The bodies of the loops lanes leave at different passes ([`Lower::lane_loops`]).
     lane_loops: std::cell::OnceCell<Vec<Set<usize>>>,
     data_phis: Vec<(V, usize, usize)>,
@@ -8432,24 +8432,28 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Where the program uses the descriptor that load `site` reads, and the load's first
-    /// dword of it: the first resource descriptor (in their order) with that load among its
-    /// sources. One table for all loads: searching every descriptor's sources for each load
-    /// read as data, and again for each load of the same address, took a pixel shader with
-    /// some hundreds of each tens of seconds.
-    fn load_use(&self, site: Site) -> Option<(Site, u8)> {
+    /// Where the program uses the descriptors that load `site` reads, and the load's first
+    /// dword of each: for each first dword, the first resource descriptor (in their order) with
+    /// that load among its sources (an `s_load_dwordx16` can hold two image descriptors). One
+    /// table for all loads: searching every descriptor's sources for each load read as data,
+    /// and again for each load of the same address, took a pixel shader with some hundreds of
+    /// each tens of seconds.
+    fn load_use(&self, site: Site) -> Option<Vec<(Site, u8)>> {
         let uses = self.load_uses.get_or_init(|| {
-            let mut uses = Map::default();
+            let mut uses: Map<Site, Vec<(Site, u8)>> = Map::default();
             for d in self.x.res.descriptors.iter().filter(|d| d.role == Role::Resource) {
                 for l in d.source.leaves() {
                     if let Source::Loaded { load, first } = *l {
-                        uses.entry(load).or_insert((d.site, first));
+                        let at = uses.entry(load).or_default();
+                        if !at.iter().any(|u| u.1 == first) {
+                            at.push((d.site, first));
+                        }
                     }
                 }
             }
             uses
         });
-        uses.get(&site).copied()
+        uses.get(&site).cloned()
     }
 
     /// A descriptor load (`s_load_dword*` from a table or heap) whose dwords
@@ -8530,9 +8534,46 @@ impl<'a> Lower<'a> {
                 .filter(|&(s, a)| *s != site && address.is_some_and(|b| same(a, b)))
                 .find_map(|&(s, _)| use_of(s))
         });
-        let Some((at, first)) = use_at else {
+        let Some(uses) = use_at else {
             return self.view_addresses(inst, site, code, count);
         };
+        // Each descriptor's fields, by the load's dword; a dword no descriptor's fields cover
+        // has no host value.
+        let mut words: Vec<(u32, V)> = Vec::new();
+        let mut buffers = Vec::new();
+        for (at, first) in uses {
+            let (fields, image) = self.descriptor_words(inst, site, code, count, at, first)?;
+            if !image {
+                buffers.push(u32::from(first));
+            }
+            words.extend(fields.into_iter().map(|(rel, x)| (rel + u32::from(first), x)));
+        }
+        for k in 0..count {
+            match words.iter().find(|w| w.0 == k) {
+                Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
+                None => {
+                    let why = if buffers.iter().any(|&f| k.wrapping_sub(f) == 3) { BUFFER_FORMAT } else { OUTSIDE };
+                    if let Some(v) = inst.write(Reg::S(code + k as u8)) {
+                        self.vals.insert(v, Val::Missing(why));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The fields [`Self::descriptor_data`] rebuilds of the descriptor at dword `first` of load
+    /// `site` (written to SGPRs from `code`, `count` of them), which the program uses at `at`:
+    /// by dword of the descriptor, and whether it is an image's.
+    fn descriptor_words(
+        &mut self,
+        inst: &Inst,
+        site: Site,
+        code: u8,
+        count: u32,
+        at: Site,
+        first: u8,
+    ) -> Result<(Vec<(u32, V)>, bool), Why> {
         let src = Source::Loaded { load: site, first };
         let used = self.used_kind(&src);
         let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
@@ -8744,22 +8785,7 @@ impl<'a> Lower<'a> {
                 v
             }
         };
-        for k in 0..count {
-            let rel = k.wrapping_sub(u32::from(first));
-            match words.iter().find(|w| w.0 == rel) {
-                Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
-                None => {
-                    let why = match (image.is_some(), rel) {
-                        (false, 3) => BUFFER_FORMAT,
-                        _ => OUTSIDE,
-                    };
-                    if let Some(v) = inst.write(Reg::S(code + k as u8)) {
-                        self.vals.insert(v, Val::Missing(why));
-                    }
-                }
-            }
-        }
-        Ok(())
+        Ok((words, image.is_some()))
     }
 
     /// `s_load_dword*` from the root signature's memory: user-data dwords.
@@ -20381,6 +20407,44 @@ mod tests {
             format!("{err:?}").contains("a dword outside the descriptor"),
             "{err:?}"
         );
+    }
+
+    /// One `s_load_dwordx16` of two image descriptors of a table (dwords 0 to 7 and 8 to 15),
+    /// each used by an `image_load`, with the second's width bits (its dword 1, the load's
+    /// dword 9) read as data: they are the second view's. They were refused as a dword outside
+    /// the (first) descriptor.
+    #[test]
+    fn a_load_of_two_image_descriptors_gives_each_its_own_size_fields() {
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF410_0302,
+            0xFA00_0000, // s_load_dwordx16 s[12:27], s[4:5], 0x0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x901C_9E15, // s_lshr_b32 s28, s21, 30
+            0x7E0C_021C, // v_mov_b32 v6, s28
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xF000_1F08,
+            0x0003_0200, // image_load v[2:5], v[0:1], s[12:19] dmask:0xf dim:2D unorm
+            0xF000_1F08,
+            0x0005_0200, // image_load v[2:5], v[0:1], s[20:27] dmask:0xf dim:2D unorm
+            0xD834_0000,
+            0x0000_0600, // ds_write_b32 v0, v6
+            S_ENDPGM,
+        ];
+        let image = |at, slot| UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        };
+        let layout = vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)];
+        lower_with(&words, layout, vec![image(0, 0), image(8, 1)]).unwrap();
     }
 
     #[test]
