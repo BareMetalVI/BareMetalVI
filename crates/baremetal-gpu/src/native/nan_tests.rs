@@ -58,7 +58,11 @@ fn nan(x: u32) -> bool {
 
 /// A 32-bit denormal read as a zero of its sign, as the console's float mode reads operands.
 fn ftz(x: u32) -> u32 {
-    if x & 0x7F80_0000 == 0 { x & 0x8000_0000 } else { x }
+    if x & 0x7F80_0000 == 0 {
+        x & 0x8000_0000
+    } else {
+        x
+    }
 }
 
 /// `v_max_f32` / `v_min_f32` on the console: one NaN operand gives the other, two give the first;
@@ -70,7 +74,13 @@ fn min_max(max: bool, a: u32, b: u32) -> u32 {
         (true, _) if nan(b) => a,
         (false, true) => a,
         (true, false) => b,
-        _ if fa == fb => if max { a & b } else { a | b },
+        _ if fa == fb => {
+            if max {
+                a & b
+            } else {
+                a | b
+            }
+        }
         _ if (fa > fb) == max => a,
         _ => b,
     }
@@ -89,7 +99,11 @@ fn med3(a: u32, b: u32, c: u32) -> u32 {
 /// `a + 0` with the clamp: NaN, -0 and anything at or below 0 give +0, above 1 gives 1.
 fn add_zero_clamped(a: u32) -> u32 {
     let f = f32::from_bits(ftz(a)) + 0.0;
-    if f.is_nan() || f <= 0.0 { 0 } else { f.min(1.0).to_bits() }
+    if f.is_nan() || f <= 0.0 {
+        0
+    } else {
+        f.min(1.0).to_bits()
+    }
 }
 
 const ONE: u32 = 0x3F80_0000;
@@ -97,8 +111,24 @@ const ONE: u32 = 0x3F80_0000;
 /// Operand pairs: quiet and signalling NaNs of both signs against numbers, zeros, infinities and
 /// denormals, on either side, and both NaN.
 fn pairs() -> Vec<(u32, u32)> {
-    let nans = [0x7FC0_0000, 0xFFC0_0000, 0x7F80_0001, 0x7FA0_0000, 0xFFFF_FFFF];
-    let others = [0, 0x8000_0000, ONE, 0xBF80_0000, 0x4120_0000, 0x7F80_0000, 0xFF80_0000, 1, 0x477F_E000];
+    let nans = [
+        0x7FC0_0000,
+        0xFFC0_0000,
+        0x7F80_0001,
+        0x7FA0_0000,
+        0xFFFF_FFFF,
+    ];
+    let others = [
+        0,
+        0x8000_0000,
+        ONE,
+        0xBF80_0000,
+        0x4120_0000,
+        0x7F80_0000,
+        0xFF80_0000,
+        1,
+        0x477F_E000,
+    ];
     let mut v = Vec::new();
     for &n in &nans {
         for &o in &others {
@@ -109,7 +139,11 @@ fn pairs() -> Vec<(u32, u32)> {
             v.push((n, m));
         }
     }
-    v.extend([(ONE, 0x4000_0000), (0x8000_0000, 0), (0x3F00_0000, 0xBF00_0000)]);
+    v.extend([
+        (ONE, 0x4000_0000),
+        (0x8000_0000, 0),
+        (0x3F00_0000, 0xBF00_0000),
+    ]);
     v
 }
 
@@ -142,10 +176,17 @@ fn nan_operands_give_the_other_number_and_clamp_to_zero_as_on_the_console() {
                 let g = got[row * 64 + i];
                 // Two NaNs agree in kind: the console's payload of a NaN result is not checked.
                 if g != *want && !(nan(g) && nan(*want)) {
-                    wrong.push(format!("{name} of a={a:#010x} b={b:#010x}: got {g:#010x}, want {want:#010x}"));
+                    wrong.push(format!(
+                        "{name} of a={a:#010x} b={b:#010x}: got {g:#010x}, want {want:#010x}"
+                    ));
                 }
             }
         }
     }
-    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }
