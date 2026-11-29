@@ -869,11 +869,11 @@ pub extern "system" fn GetLogicalProcessorInformation(out: *mut u8, length: *mut
 }
 
 pub extern "system" fn IsProcessorFeaturePresent(feature: u32) -> i32 {
-    // SSE and later, RDTSC, NX, cmpxchg16b, XSAVE, AVX2, RDRAND: the console's CPU has them.
+    // SSE and later, RDTSC, NX, cmpxchg16b, XSAVE, AVX, AVX2, RDRAND: the console's CPU has them.
     // Not `__fastfail` (23): a failure then goes through `abort`, which we log.
     i32::from(matches!(
         feature,
-        6 | 8 | 10 | 12 | 13 | 14 | 17 | 28 | 36 | 37 | 38
+        6 | 8 | 10 | 12 | 13 | 14 | 17 | 28 | 36 | 37 | 38 | 39 | 40
     ))
 }
 
@@ -1790,7 +1790,7 @@ pub extern "system" fn InitOnceExecuteOnce(
     let mut result: *mut c_void = std::ptr::null_mut();
     // SAFETY: the title's own init routine, `BOOL (INIT_ONCE *, PVOID, PVOID *)`.
     let ok = unsafe {
-        native::call_win64(
+        crate::title::call_win64(
             init,
             &[once as u64, parameter as u64, &raw mut result as u64],
         )
@@ -2808,7 +2808,7 @@ pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
     macro_rules! table {
         ($($f:ident),* $(,)?) => {
             match name {
-                $(stringify!($f) => Some($f as *const () as usize),)*
+                $(stringify!($f) => Some(crate::fn_addr!($f)),)*
                 _ => None,
             }
         };
@@ -2987,6 +2987,18 @@ pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_consoles_cpu_has_avx_and_avx2() {
+        use super::IsProcessorFeaturePresent as present;
+        // PF_AVX_INSTRUCTIONS_AVAILABLE, PF_AVX2_INSTRUCTIONS_AVAILABLE, with the SSE levels they build on.
+        for feature in [6, 10, 13, 36, 37, 38, 39, 40] {
+            assert_eq!(present(feature), 1, "feature {feature}");
+        }
+        // AVX-512 (41) and the ARM codes are not.
+        assert_eq!(present(41), 0);
+        assert_eq!(present(29), 0);
+    }
+
     use super::*;
 
     /// What `amd_fidelityfx_upscaler_xbox.dll` imports by these names resolves (#123's run).
@@ -3269,6 +3281,8 @@ mod tests {
 
     const ONE_HOUR_DUE: i64 = -3600 * TICKS_PER_SECOND as i64;
 
+    // Title callbacks here are bridge stubs: the Rosetta host only.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn disarming_a_threadpool_timer_does_not_wait_for_its_deadline() {
         static CALLS: AtomicU32 = AtomicU32::new(0);
@@ -3290,6 +3304,8 @@ mod tests {
         assert_eq!(CALLS.load(Ordering::Relaxed), 0);
     }
 
+    // Title callbacks here are bridge stubs: the Rosetta host only.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn canceling_a_queued_timer_callback_preserves_the_armed_deadline() {
         let (done, result) = std::sync::mpsc::channel();
@@ -3320,6 +3336,8 @@ mod tests {
         result.recv_timeout(Duration::from_millis(750)).unwrap();
     }
 
+    // Title callbacks here are bridge stubs: the Rosetta host only.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_threadpool_timer_waits_for_a_running_callback_after_rearm() {
         use std::sync::mpsc::{self, RecvTimeoutError};
@@ -3444,6 +3462,8 @@ mod tests {
         assert!(!lock(&inner.state).worker_running);
     }
 
+    // Title callbacks here are bridge stubs: the Rosetta host only.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn wait_for_threadpool_work_callbacks_cancels_queued_submissions_when_requested() {
         static CALLS: AtomicU32 = AtomicU32::new(0);
@@ -3641,6 +3661,8 @@ mod tests {
         assert_eq!(super::super::GetLastError(), ERROR_GEN_FAILURE);
     }
 
+    // Title callbacks here are bridge stubs: the Rosetta host only.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn fls_destructors_duplicate_handle_open_thread_exit_thread_and_pooled_work() {
         for sym in ["DuplicateHandle", "GetThreadId", "ExitThread", "OpenThread"] {
