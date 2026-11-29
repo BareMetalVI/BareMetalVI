@@ -64,12 +64,16 @@ pub(super) mod switch {
     /// `BAREMETAL_BARRIER_OWNERSHIP=1`: enhanced texture barriers from `UNDEFINED` or with
     /// `DISCARD` mark the texture GPU-owned so `Watch` and `unloaded` do not upload stale title memory.
     pub const BARRIER_OWNERSHIP: u32 = 16;
-    const NAMES: [(&str, u32); 5] = [
+    /// `BAREMETAL_PROBE_PER_FRAME=1`: the hot and blank texture probes share one budget per
+    /// presented frame instead of per submission (`Title::round_probe_budget`).
+    pub const PROBE_PER_FRAME: u32 = 32;
+    const NAMES: [(&str, u32); 6] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
         ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
+        ("BAREMETAL_PROBE_PER_FRAME", PROBE_PER_FRAME),
     ];
 
     #[cfg(test)]
@@ -1056,15 +1060,37 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
     }
 }
 
+/// The scanner's rate in MiB a second from `BAREMETAL_TEXTURE_SCAN_MBPS`: 300 when unset or
+/// empty, none (as fast as it can) for 0 or a value that is not a number.
+fn scan_rate(var: Option<&str>) -> Option<u64> {
+    match var {
+        None | Some("") => Some(300),
+        Some(v) => v.trim().parse::<u64>().ok().filter(|&n| n > 0),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_scan_rate_defaults_to_300_and_0_means_no_limit() {
+    assert_eq!(scan_rate(None), Some(300));
+    assert_eq!(scan_rate(Some("")), Some(300));
+    assert_eq!(scan_rate(Some("0")), None);
+    assert_eq!(scan_rate(Some("120")), Some(120));
+    assert_eq!(scan_rate(Some("fast")), None);
+}
+
 /// `BAREMETAL_TEXTURE_SCAN_MBPS=<n>`: the scanner reads at most `n` MiB of title memory a second
-/// (unset or 0: as fast as it can, as before). The scanner touches every watched texture's
+/// (300 when unset or empty; 0: as fast as it can, as before; tests keep no limit). Measured on an
+/// M5 Max (Series S, lit world, 3 alternating runs each): 442 -> 365 ms a settled world frame,
+/// `sync_prepare` ~120 -> ~28 ms. The scanner touches every watched texture's
 /// memory each round; on a Mac near its memory limit that keeps pulling the title's cold texture
 /// pages back out of the compressor. With a limit, a write to a texture that is neither hot nor
 /// blank is seen later (a round takes the watched bytes divided by the rate).
 fn scan_pace(bytes: usize) {
     static RATE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let Some(rate) = *RATE.get_or_init(|| {
-        std::env::var("BAREMETAL_TEXTURE_SCAN_MBPS").ok()?.parse::<u64>().ok().filter(|&n| n > 0)
+        // Tests keep no limit (they time the scanner); the game gets the default.
+        if cfg!(test) { None } else { scan_rate(std::env::var("BAREMETAL_TEXTURE_SCAN_MBPS").ok().as_deref()) }
     }) else {
         return;
     };
@@ -2787,6 +2813,27 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.sync_jobs_within(Some(PROBE_BUDGET))
     }
 
+    /// Per-round probe time left in `frame` (`BAREMETAL_PROBE_PER_FRAME=1`: two rounds share
+    /// `2 * budget` across all submissions of a presented frame; subsequent submissions probe only
+    /// the `MIN_SYNC_HOT` minimum).
+    fn round_probe_budget(&mut self, frame: u64, budget: std::time::Duration) -> std::time::Duration {
+        if !switch::on(switch::PROBE_PER_FRAME) {
+            return budget;
+        }
+        if self.probe_frame.0 != frame {
+            self.probe_frame = (frame, std::time::Duration::ZERO);
+        }
+        budget.saturating_sub(self.probe_frame.1 / 2)
+    }
+
+    fn record_probe_time(&mut self, frame: u64, spent: std::time::Duration) {
+        if self.probe_frame.0 != frame {
+            self.probe_frame = (frame, spent);
+        } else {
+            self.probe_frame.1 += spent;
+        }
+    }
+
     /// [`Self::sync_jobs`] with `budget` of time for each round of probes (none: every hot and
     /// blank texture is probed).
     pub(super) fn sync_jobs_within(&mut self, budget: Option<std::time::Duration>) -> Vec<Job> {
@@ -2801,16 +2848,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // submissions, and the probes under the host lock cost about 55 ms of it. A submission
         // after the frame's budget is spent probes only the `MIN_SYNC_HOT` minimum.
         // shortcut: a texture write is noticed up to a frame late (the scanner may catch it first).
-        let budget = match budget {
-            Some(b) if env_set!("BAREMETAL_PROBE_PER_FRAME") => {
-                let frame = crate::frame::current();
-                if self.probe_frame.0 != frame {
-                    self.probe_frame = (frame, std::time::Duration::ZERO);
-                }
-                Some(b.saturating_sub(self.probe_frame.1 / 2))
-            }
-            b => b,
-        };
+        let frame = crate::frame::current();
+        let budget = budget.map(|b| self.round_probe_budget(frame, b));
         let until = budget.map(|budget| started + budget);
         probe_round(&pools, &mut self.textures, &mut self.hot_keys, &mut self.hot_cursor, until, Some(self.sync_serial), &mut self.probe_buf, &mut dirty);
         // The blank ones get a budget of their own: a busy movie must not starve its next planes.
@@ -2818,7 +2857,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let until = budget.map(|budget| hot + budget);
         probe_round(&pools, &mut self.textures, &mut self.blank_keys, &mut self.blank_cursor, until, None, &mut self.probe_buf, &mut dirty);
         sync_phase(lock_traced(), 3, started);
-        self.probe_frame.1 += started.elapsed();
+        self.record_probe_time(frame, started.elapsed());
         if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
             SyncCost { probe: [hot - started, hot.elapsed()], hot: self.hot_keys.len() as u64, ..Default::default() }.log(self.shared.len());
         }
@@ -2844,9 +2883,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         watch(|w| std::mem::take(&mut w.dirty))
     }
 
+    /// What a submission syncs without probing (`BAREMETAL_PROBES_ASYNC` while the probe worker
+    /// is busy): the textures the scanner or a write mark found changed, and those not loaded yet.
+    #[cfg(target_os = "macos")]
+    pub(super) fn dirty_jobs(&mut self) -> Vec<Job> {
+        let dirty = self.begin_sync();
+        let unloaded = std::mem::take(&mut self.unloaded);
+        self.jobs(keys_to_sync(&unloaded, &dirty))
+    }
+
     /// Snapshot only CPU metadata. No Rc or Metal object may cross the unlocked interval.
+    /// `glue::submit`'s `ORDER` mutex (and `ProbeWorker`'s single-round `idle` gate under
+    /// `BAREMETAL_PROBES_ASYNC=1`) ensures a round's `apply_probes` books its time before the
+    /// next `probe_jobs` runs, so two off-lock rounds never overlap.
     #[cfg(target_os = "macos")]
     pub(super) fn probe_jobs(&mut self) -> (Vec<Job>, ProbeJobs) {
+        self.probe_jobs_for_frame(crate::frame::current())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn probe_jobs_for_frame(&mut self, frame: u64) -> (Vec<Job>, ProbeJobs) {
         let dirty = self.begin_sync();
         let unloaded = std::mem::take(&mut self.unloaded);
         let initial = self.jobs(keys_to_sync(&unloaded, &dirty));
@@ -2857,9 +2913,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             t.hot_until != 0
         });
         self.blank_keys.retain(|key| self.textures.get(key).is_some_and(|t| t.blank && !t.kept_from_memory()));
+        let budget = self.round_probe_budget(frame, PROBE_BUDGET);
+        let cap = if budget.is_zero() { MIN_SYNC_HOT } else { PROBE_JOBS };
         let snapshot = |keys: &[usize], cursor: usize| {
             keys.iter().cycle().skip(if keys.is_empty() { 0 } else { cursor % keys.len() })
-                .take(keys.len().min(PROBE_JOBS)).filter_map(|key| {
+                .take(keys.len().min(cap)).filter_map(|key| {
                     let t = self.textures.get(key)?;
                     Some(ProbeJob {
                         key: *key, serial: t.serial, last: t.last, uploads: t.uploads,
@@ -2868,7 +2926,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }).collect()
         };
         let jobs = ProbeJobs {
-            memory: self.host.memory(), serial,
+            memory: self.host.memory(), serial, frame, budget,
             rounds: [snapshot(&self.hot_keys, self.hot_cursor), snapshot(&self.blank_keys, self.blank_cursor)],
         };
         (initial, jobs)
@@ -2877,6 +2935,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Reject results if release/replacement, an upload/copy-back, or GPU ownership intervened.
     #[cfg(target_os = "macos")]
     pub(super) fn apply_probes(&mut self, results: ProbeResults) -> Vec<Job> {
+        self.record_probe_time(results.frame, results.elapsed[0] + results.elapsed[1]);
         let mut dirty = std::collections::HashSet::new();
         for (round, entries) in results.rounds.into_iter().enumerate() {
             let mut last = None;
@@ -2900,6 +2959,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if let Some(resume) = resume { *cursor = keys[..resume].iter().filter(|k| !remove.contains(k)).count(); }
             keys.retain(|k| !remove.contains(k));
             if keys.is_empty() { *cursor = 0; } else { *cursor %= keys.len(); }
+        }
+        if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
+            SyncCost { probe_offlock: results.elapsed, hot: self.hot_keys.len() as u64, ..Default::default() }
+                .log(self.shared.len());
         }
         self.jobs(dirty.into_iter().collect())
     }
@@ -3098,20 +3161,46 @@ impl ProbeJob {
 pub(super) struct ProbeJobs {
     memory: Arc<PoolTable>,
     serial: u64,
+    frame: u64,
+    budget: std::time::Duration,
     rounds: [Vec<ProbeJob>; 2],
 }
 #[cfg(target_os = "macos")]
 pub(super) struct ProbeResults {
     serial: u64,
+    frame: u64,
+    elapsed: [std::time::Duration; 2],
     rounds: [Vec<(ProbeJob, ProbeSample)>; 2],
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl ProbeJobs {
+    pub(super) fn empty(memory: Arc<PoolTable>, serial: u64) -> ProbeJobs {
+        ProbeJobs {
+            memory,
+            serial,
+            frame: 0,
+            budget: PROBE_BUDGET,
+            rounds: [Vec::new(), Vec::new()],
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl ProbeResults {
+    pub(super) fn serial_for_tests(&self) -> u64 {
+        self.serial
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
     let mut scratch = Vec::new();
     let mut rounds = [Vec::new(), Vec::new()];
+    let mut elapsed = [std::time::Duration::ZERO; 2];
     for (round, entries) in jobs.rounds.into_iter().enumerate() {
-        let until = std::time::Instant::now() + PROBE_BUDGET;
+        let started = std::time::Instant::now();
+        let until = started + jobs.budget;
         for job in entries {
             if rounds[round].len() >= MIN_SYNC_HOT && std::time::Instant::now() >= until { break; }
             let sample = if round == 0 {
@@ -3119,10 +3208,11 @@ pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
             } else { ProbeSample::Blank(probe_nonzero(job.at, job.size, &job.layout, &mut scratch)) };
             rounds[round].push((job, sample));
         }
+        elapsed[round] = started.elapsed();
         #[cfg(target_os = "macos")]
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeReads, rounds[round].len() as u64);
     }
-    ProbeResults { serial: jobs.serial, rounds }
+    ProbeResults { serial: jobs.serial, frame: jobs.frame, elapsed, rounds }
 }
 
 /// A texture whose memory a submission reads: what the reading needs, taken under the host's lock
@@ -3286,6 +3376,8 @@ struct SyncCost {
     hot: u64,
     /// Under the host's lock: probing hot textures and blank ones, and uploading.
     probe: [std::time::Duration; 2],
+    /// Without the host's lock: probing hot textures and blank ones (`read_probes`).
+    probe_offlock: [std::time::Duration; 2],
     upload: std::time::Duration,
     /// What the reading took the submission, without the host's lock.
     prepare: std::time::Duration,
@@ -3297,13 +3389,14 @@ struct SyncCost {
 
 impl SyncCost {
     fn log(self, aliases: usize) {
-        static SUM: std::sync::Mutex<Option<(std::time::Instant, [u64; 14])>> = std::sync::Mutex::new(None);
+        static SUM: std::sync::Mutex<Option<(std::time::Instant, [u64; 16])>> = std::sync::Mutex::new(None);
         let mut sum = SUM.lock().unwrap_or_else(|e| e.into_inner());
-        let (since, s) = sum.get_or_insert_with(|| (std::time::Instant::now(), [0; 14]));
+        let (since, s) = sum.get_or_insert_with(|| (std::time::Instant::now(), [0; 16]));
         let us = |d: std::time::Duration| d.as_micros() as u64;
         let add = [
             self.batches, self.textures, self.first, self.unchanged, self.blank, self.unreadable, self.bytes,
             us(self.probe[0]), us(self.probe[1]), us(self.upload), us(self.prepare), us(self.read), us(self.hash), us(self.detile),
+            us(self.probe_offlock[0]), us(self.probe_offlock[1]),
         ];
         s.iter_mut().zip(add).for_each(|(s, a)| *s += a);
         static HOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3313,10 +3406,10 @@ impl SyncCost {
         if since.elapsed().as_secs() >= 1 {
             let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, std::sync::atomic::Ordering::Relaxed);
             tracing::info!(
-                "texture sync in the last {:.1} s: {} batches, {} textures ({} for the first time, {} unchanged, {} blank, {} partly unreadable), {} MiB; under the lock: probes of {} hot textures {} ms ({} read whole, {} MiB), of blank ones {} ms, uploads {} ms; off it: {} ms (on its threads: read {} ms, hash {} ms, detile {} ms); placements replaced {} ({} by one that was there before), {} live aliases",
+                "texture sync in the last {:.1} s: {} batches, {} textures ({} for the first time, {} unchanged, {} blank, {} partly unreadable), {} MiB; under the lock: probes of {} hot textures {} ms ({} read whole, {} MiB), of blank ones {} ms, uploads {} ms; off it: probes of hot {} ms and blank {} ms, reads {} ms (on its threads: read {} ms, hash {} ms, detile {} ms); placements replaced {} ({} by one that was there before), {} live aliases",
                 since.elapsed().as_secs_f32(), s[0], s[1], s[2], s[3], s[4], s[5], s[6] >> 20,
                 take(&HOT), s[7] / 1000, take(&WHOLE_PROBES[0]), take(&WHOLE_PROBES[1]) >> 20, s[8] / 1000, s[9] / 1000,
-                s[10] / 1000, s[11] / 1000, s[12] / 1000, s[13] / 1000,
+                s[14] / 1000, s[15] / 1000, s[10] / 1000, s[11] / 1000, s[12] / 1000, s[13] / 1000,
                 take(&REPLACED[0]), take(&REPLACED[1]), aliases
             );
             *sum = None;
@@ -5011,6 +5104,73 @@ mod offlock_probe_tests {
         assert!(t.blank_keys.is_empty());
         assert!(t.hot_cursor < t.hot_keys.len());
         assert_eq!(t.blank_cursor, 0);
+    }
+
+    #[test]
+    fn offlock_probe_per_frame_shares_one_budget_per_frame_and_caps_exhausted_rounds() {
+        let hot_mem = [0x42; 256];
+        let blank_mem = [0u8; 256];
+        let count = MIN_SYNC_HOT * 4;
+        let mut t = fixture(&hot_mem, count);
+        for blank_id in 0..count {
+            let key = count + blank_id;
+            let mut tr = tracked(&blank_mem, key);
+            tr.hot_until = 0;
+            tr.blank = true;
+            t.textures.insert(key, tr);
+            t.blank_keys.push(key);
+        }
+
+        // Default (`BAREMETAL_PROBE_PER_FRAME` off): prior frame time does not throttle snapshots.
+        let off = switch::force_off(switch::PROBE_PER_FRAME);
+        t.probe_frame = (10, PROBE_BUDGET * 2);
+        let (_, unthrottled) = t.probe_jobs_for_frame(10);
+        assert_eq!(unthrottled.budget, PROBE_BUDGET);
+        assert_eq!(unthrottled.rounds[0].len(), count);
+        assert_eq!(unthrottled.rounds[1].len(), count);
+
+        // Zero budget on `ProbeJobs` stops `read_probes` at `MIN_SYNC_HOT` even if more jobs exist.
+        let zero_budget = ProbeJobs { budget: std::time::Duration::ZERO, ..unthrottled };
+        let capped_read = read_probes(zero_budget);
+        assert_eq!(capped_read.rounds[0].len(), MIN_SYNC_HOT);
+        assert_eq!(capped_read.rounds[1].len(), MIN_SYNC_HOT);
+        t.apply_probes(capped_read);
+        drop(off);
+
+        // `BAREMETAL_PROBE_PER_FRAME=1`: first submission of frame 11 gets full `PROBE_BUDGET`,
+        // subsequent submissions after the frame's 2 * `PROBE_BUDGET` is spent snapshot and probe
+        // only `MIN_SYNC_HOT` while advancing the round-robin cursor, and frame 12 restores the
+        // full budget.
+        let _guard = switch::force(switch::PROBE_PER_FRAME);
+        let (_, first) = t.probe_jobs_for_frame(11);
+        assert_eq!(first.frame, 11);
+        assert_eq!(first.budget, PROBE_BUDGET);
+        assert_eq!(first.rounds[0].len(), count);
+        assert_eq!(first.rounds[1].len(), count);
+        let mut first_res = read_probes(first);
+        first_res.elapsed = [PROBE_BUDGET, PROBE_BUDGET];
+        t.apply_probes(first_res);
+        assert_eq!(t.probe_frame, (11, PROBE_BUDGET * 2));
+
+        let cursor_before = (t.hot_cursor, t.blank_cursor);
+        let (_, second) = t.probe_jobs_for_frame(11);
+        assert!(second.budget.is_zero());
+        assert_eq!(second.rounds[0].len(), MIN_SYNC_HOT);
+        assert_eq!(second.rounds[1].len(), MIN_SYNC_HOT);
+        let second_res = read_probes(second);
+        assert_eq!(second_res.rounds[0].len(), MIN_SYNC_HOT);
+        assert_eq!(second_res.rounds[1].len(), MIN_SYNC_HOT);
+        t.apply_probes(second_res);
+        assert_eq!(t.hot_cursor, (cursor_before.0 + MIN_SYNC_HOT) % count);
+        assert_eq!(t.blank_cursor, (cursor_before.1 + MIN_SYNC_HOT) % count);
+
+        let (_, next_frame) = t.probe_jobs_for_frame(12);
+        assert_eq!(next_frame.frame, 12);
+        assert_eq!(next_frame.budget, PROBE_BUDGET);
+        assert_eq!(next_frame.rounds[0].len(), count);
+        assert_eq!(next_frame.rounds[1].len(), count);
+        assert_eq!(next_frame.rounds[0][0].key, t.hot_keys[t.hot_cursor]);
+        assert_eq!(next_frame.rounds[1][0].key, t.blank_keys[t.blank_cursor]);
     }
 }
 

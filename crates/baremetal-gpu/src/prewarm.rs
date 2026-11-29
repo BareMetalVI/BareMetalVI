@@ -245,6 +245,39 @@ pub(crate) fn read_kept(file: &Path) -> Option<Vec<u8>> {
     (file.file_name()?.to_str()? == &blake3::hash(&bytes).to_hex()[..16]).then_some(bytes)
 }
 
+/// Where the mesh+pixel pairs a run linked are noted ([`keep_pair`]), beside [`kept_dir`].
+pub(crate) fn pairs_dir() -> Option<PathBuf> {
+    Some(crate::shader_cache::first_binds_file()?.parent()?.join("linked-pairs"))
+}
+
+/// Notes that a run linked the mesh container `mesh` to the pixel container `pixel` (short hashes,
+/// as [`keep`] names them; `None` for no pixel program): an empty file named `<mesh>-<pixel>`,
+/// or `<mesh>-none`, dated by this use. Failures are not fatal.
+pub(crate) fn keep_pair(dir: &Path, mesh: &str, pixel: Option<&str>) {
+    let path = dir.join(format!("{mesh}-{}", pixel.unwrap_or("none")));
+    let file = std::fs::create_dir_all(dir).and_then(|()| std::fs::File::options().create(true).append(true).open(&path));
+    if let Ok(f) = file {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// The pairs noted in `dir` ([`keep_pair`]), as the short hashes of the mesh and pixel containers.
+pub(crate) fn pairs(dir: &Path) -> Vec<(String, Option<String>)> {
+    let short = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut pairs: Vec<(String, Option<String>)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let (mesh, pixel) = name.split_once('-')?;
+            let pixel = (pixel != "none").then(|| pixel.to_string());
+            (short(mesh) && pixel.as_deref().is_none_or(short)).then(|| (mesh.to_string(), pixel))
+        })
+        .collect();
+    pairs.sort();
+    pairs
+}
+
 /// Runs the calling thread at the lowest priority of the default QoS class: below the title's
 /// threads, so its frame work goes first when cores are short. Not the utility class, which
 /// keeps a thread on the efficiency cores: there a pool of 16 translated each shader about twice
@@ -264,6 +297,23 @@ pub(crate) fn lower_priority() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_pairs_are_noted_once_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let pairs = dir.path().join("linked-pairs");
+        keep_pair(&pairs, "00000000000000aa", Some("00000000000000bb"));
+        keep_pair(&pairs, "00000000000000aa", Some("00000000000000bb"));
+        keep_pair(&pairs, "00000000000000cc", None);
+        std::fs::write(pairs.join("00000000000000dd-short"), b"").unwrap();
+        assert_eq!(
+            super::pairs(&pairs),
+            [
+                ("00000000000000aa".to_string(), Some("00000000000000bb".to_string())),
+                ("00000000000000cc".to_string(), None),
+            ]
+        );
+    }
 
     #[test]
     fn shaders_bound_before_come_first() {

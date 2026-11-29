@@ -37,7 +37,6 @@ fn reservations() -> MutexGuard<'static, BTreeMap<usize, usize>> {
 
 fn track(base: usize, len: usize) {
     reservations().insert(base, len);
-    #[cfg(target_arch = "x86_64")]
     crate::host_posix::adopt_region(base, len);
 }
 
@@ -105,7 +104,6 @@ pub(super) fn release_reservation(base: usize) {
     let Some(len) = reservations().get(&base).copied() else {
         return;
     };
-    #[cfg(target_arch = "x86_64")]
     crate::host_posix::forget_region(base);
     forget_physical(base, len);
     // SAFETY: a reservation we made and no longer track.

@@ -181,7 +181,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         }
     };
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[cfg(target_os = "macos")]
     // SAFETY: `path` is the title's NUL-terminated wide string, read above.
     let cache = crate::host_posix::files::translate(unsafe {
         std::slice::from_raw_parts(path, (0..).take_while(|&i| *path.add(i) != 0).count())
@@ -192,7 +192,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         File {
             file,
             path: name,
-            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            #[cfg(target_os = "macos")]
             cache,
         },
     );
@@ -222,7 +222,7 @@ fn open_for_reading(path: *const u16, _name: &str) -> std::io::Result<std::fs::F
 }
 
 /// Goes through the POSIX host's drive table, so virtual drives work too.
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[cfg(target_os = "macos")]
 fn open_for_reading(path: *const u16, _name: &str) -> std::io::Result<std::fs::File> {
     // SAFETY: the title passes a NUL-terminated path.
     let wide = unsafe {
@@ -233,7 +233,7 @@ fn open_for_reading(path: *const u16, _name: &str) -> std::io::Result<std::fs::F
     std::fs::File::open(host)
 }
 
-#[cfg(not(any(windows, all(target_os = "macos", target_arch = "x86_64"))))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn open_for_reading(_path: *const u16, name: &str) -> std::io::Result<std::fs::File> {
     std::fs::File::open(name)
 }
@@ -356,13 +356,13 @@ struct File {
     file: std::fs::File,
     /// As the title named it (diagnostics).
     path: String,
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[cfg(target_os = "macos")]
     cache: Option<super::read_cache::BlockCache>,
 }
 
 impl File {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        #[cfg(target_os = "macos")]
         if let Some(cache) = &self.cache {
             return cache.read_at(&self.file, buf, offset);
         }

@@ -765,6 +765,7 @@ extern "system" fn present(
     // The native display path scales the picture and UI planes into the app's layer.
     #[cfg(target_os = "macos")]
     {
+        baremetal_platform::thread::promote_frame_thread();
         let found = plane_resources(planes, plane_parameters);
         let want = std::env::var("BAREMETAL_PRESENT_PLANE").ok().and_then(|v| v.parse().ok());
         let shown: Vec<This> =
