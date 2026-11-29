@@ -453,7 +453,11 @@ from bulbulogludemir's VIctory-Metal fork (https://github.com/bulbulogludemir/VI
   (R9G9B9E5, or the R32_UINT it is written through) is overwritten on the GPU, in queue order,
   with the constant; the title's lighting then applies it with the surfaces' colours. The fork
   picks the pass by its program's name; nothing in a console program's code or binding tells it
-  apart, so the hash and place come from the switch and none is in the code.
+  apart, so the hash and place come from the switch and none is in the code. The hash is the one
+  `first bind` logs for the pipeline as it is dispatched: with `BAREMETAL_CONSOLE_COMPUTE=1` the
+  compute pipelines are made from the console descriptions, in containers the host puts together
+  (an `ACCC` part, no program name), so the same pass has another hash than its archive
+  container. A hash that never binds leaves the stand-in silent; grep the log's `first bind` lines.
 
 It does not touch the translator or the shader cache key. While on, list recording takes the
 slow path (`glue::fast_recording_allowed`), as for the other per-dispatch traces. Not ported from

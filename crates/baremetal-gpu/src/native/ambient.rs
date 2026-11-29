@@ -13,6 +13,8 @@
 //! the pass finds in that user SGPR and the entry in it (as `BAREMETAL_TRACE_IC` names views).
 //! The fork finds the pass by its program's name; nothing in a console program's code or binding
 //! tells this pass apart, so the hash and place come from the switch and none is written here.
+//! The hash is the dispatched pipeline's (as `first bind` logs it): `BAREMETAL_CONSOLE_COMPUTE=1`
+//! makes compute pipelines from console descriptions, in host-built containers with other hashes.
 //! shortcut: the same light everywhere, from every side; remove once #54 gives real indirect light.
 
 use super::glue::{MetalList, MetalTitle};
@@ -121,6 +123,11 @@ pub(super) fn after(t: &mut MetalTitle, l: &mut MetalList, pso: &ComputePso<Meta
         return warn_once("the texture is neither R9G9B9E5 nor R32_UINT");
     }
     let Some(dst) = t.texture_of(key) else { return };
+    static APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(n, width = info.width, height = info.height, format = info.format, "BAREMETAL_AMBIENT: light texture filled");
+    }
     fill(&t.host, &mut l.list, &dst, [info.width as usize, info.height as usize], spec.texel);
 }
 
