@@ -5134,6 +5134,9 @@ mod offlock_probe_tests {
     }
 
     fn fixture(memory: &[u8], count: usize) -> Title<Recording> {
+        // shortcut: resets the process-wide watch, so these tests must not run in parallel
+        // (`.cargo/config.toml` runs tests serially, #92); give them their own `Watched` to lift it.
+        watch(|w| *w = Watch::default());
         let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
         for key in 0..count { t.textures.insert(key, tracked(memory, key)); }
         t.hot_keys = (0..count).collect();
@@ -5159,6 +5162,16 @@ mod offlock_probe_tests {
         let unchanged = ProbeSample::Hot(streamed.probe.unwrap());
         assert!(apply_probe(&mut streamed, 2, Some(end), unchanged, &mut dirty, &mut whole, &mut spare));
         assert_eq!(streamed.hot_until, 0);
+    }
+
+    /// #148: `probe_jobs` takes the process-wide `WATCH.dirty` set, which an earlier test's
+    /// scanner marks (or its own writes) can leave holding keys the next fixture reuses.
+    #[test]
+    fn a_dirty_mark_left_by_an_earlier_test_does_not_reach_the_next_fixture() {
+        watch(|w| w.dirty.extend([0, 3]));
+        let memory = [0x42; 256];
+        let (initial, _) = fixture(&memory, 4).probe_jobs();
+        assert!(initial.is_empty());
     }
 
     #[test]
