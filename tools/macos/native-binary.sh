@@ -61,6 +61,9 @@ stage_native_bundle() {
   local app_bin="$macos/baremetal"
   local plist="$contents/Info.plist"
   local stamp="${bundle}.sha256"
+  local default_icon="$(dirname "${BASH_SOURCE[0]}")/../../apps/baremetal/resources/AppIcon.icns"
+  local icon="${BAREMETAL_APP_ICON-$default_icon}"
+  local resource="$contents/Resources/AppIcon.icns"
   local src_hash
   src_hash=$(/usr/bin/shasum -a 256 "$bin" | /usr/bin/awk '{print $1}') || return 1
   local changed=0
@@ -97,6 +100,18 @@ stage_native_bundle() {
 </dict>
 </plist>
 PLIST
+  if [[ -f "$icon" ]]; then
+    /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon.icns' "$plist.tmp" || return 1
+    if ! cmp -s "$icon" "$resource"; then
+      mkdir -p "$contents/Resources" || return 1
+      rm -f "$stamp" || return 1
+      cp "$icon" "$resource.tmp" && mv -f "$resource.tmp" "$resource" || return 1
+      changed=1
+    fi
+  elif [[ -f "$resource" ]]; then
+    rm -f "$stamp" "$resource" || return 1
+    changed=1
+  fi
   if [[ ! -f "$plist" ]] || ! cmp -s "$plist.tmp" "$plist"; then
     mv -f "$plist.tmp" "$plist" || return 1
     changed=1
@@ -123,6 +138,10 @@ PLIST
       printf '%s\n' "$src_hash" > "$stamp" || return 1
     else
       rm -f "$stamp"
+      if [[ -f "$resource" ]]; then
+        echo "Could not sign the app bundle with its local Dock icon." >&2
+        return 1
+      fi
     fi
   fi
   printf '%s\n' "$app_bin"

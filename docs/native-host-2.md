@@ -2150,3 +2150,7 @@ Verified:
 - Both `cba42e6f40917fe3` (`integer_targets = 0b100`) and `134f45123d4ef042` (`integer_targets = 0b1`) now translate and convert through Apple's Metal Shader Converter (11,888-byte and 14,104-byte metallibs).
 - Full corpus sweep (40,648 containers, `BAREMETAL_PAIRED_WAVES=1`, default `integer_targets = 0`, against `dev` `a6949218`): 39,629 ok, 1,019 refused; **0 regressions, 0 changed outputs** (confirms the float path is unchanged; the integer path is exercised by the two world shaders above and the unit/Metal tests below).
 - Tests: `baremetal-shader` `emit::export_tests::compressed_export_to_integer_targets_unpacks_16bit_integer_halves`, and real Metal GPU execution `baremetal-gpu` `native::tests::mesh_tests::a_pixel_program_writes_compressed_16bit_halves_to_integer_targets` (`Rgba16Float`, `Rgba16Uint`, and `R16Uint` targets rendered in one pass with bit-15 values `0x8123`/`0x8055` preserved).
+
+## macOS app icon
+
+The launcher stages the shared `apps/baremetal/resources/AppIcon.icns` before signing the bundle. The windowed app uses this artwork in the Dock. Set `BAREMETAL_APP_ICON` to an absolute ICNS path for a personal override, or to an empty value to disable the icon. Relaunch the app to apply a change.
