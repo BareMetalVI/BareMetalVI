@@ -945,8 +945,8 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
     f
 }
 
-static FUNCTIONS: Table<36> = Table::new(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table::new(queue_table(true));
+static FUNCTIONS: Table<36> = Table::new("queue", queue_table(false));
+static NEWER_FUNCTIONS: Table<36> = Table::new("queue", queue_table(true));
 
 #[cfg(test)]
 mod tests {
@@ -1017,6 +1017,15 @@ mod tests {
         let bogus = Box::new([planes.as_ptr() as This]);
         planes[10] = bogus.as_ptr() as u64;
         assert_eq!(plane_resources(2, planes.as_ptr().cast()), vec![vec![a]]);
+    }
+
+    /// Queue methods are traced and profiled as `queue!<slot>`, apart from the device's.
+    #[test]
+    fn queue_tables_are_named_queue() {
+        for table in [&FUNCTIONS, &NEWER_FUNCTIONS] {
+            // SAFETY: a `Table`'s slots.
+            assert_eq!(unsafe { crate::object::table_header(table.f.as_ptr()) }, (36, "queue"));
+        }
     }
 
     /// Where a queue's signal is: newer layouts have it two slots later.
