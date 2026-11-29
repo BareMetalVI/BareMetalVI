@@ -21,13 +21,14 @@ mkdir -p "$LIFT/rt" "$LIFT/input"
 cp "$ROOT/crates/baremetal-recomp/src/rt_host.c" "$ROOT/crates/baremetal-recomp/src/rt_unit.c" "$LIFT/rt/"
 
 # 1. Lift every image; the main executable from its patched copy.
+shopt -s nullglob
 for pe in "$GAME"/*.exe "$GAME"/*.dll; do
   name=$(basename "$pe"); stem=$(echo "${name%.*}" | tr '[:upper:]' '[:lower:]'); known=()
   if [[ $name == *.exe ]]; then
     BAREMETAL_UPSCALER=${BAREMETAL_UPSCALER:-6} BAREMETAL_OUTPUT=${BAREMETAL_OUTPUT:-1280x720} \
       "$TARGET/release/examples/lift_input" "$pe" "$LIFT/input/$name" | sed 's/^/  /'
     pe=$LIFT/input/$name
-    echo 0x7e93f0 > "$LIFT/input/known.txt"; known=(--known "$LIFT/input/known.txt")
+    known=(--known "$pe.known")   # written by lift_input
   fi
   mkdir -p "$LIFT/$stem"
   log "lift $stem"
@@ -47,7 +48,7 @@ log "compile with $JOBS jobs"
 export CF="${CFLAGS[*]}"
 find "$LIFT" -mindepth 2 -maxdepth 2 -name '*.c' ! -path "$LIFT/rt/*" | while read -r c; do
   o=${c%.c}.o; [[ -f $o && $o -nt $c ]] || echo "$c"
-done | xargs -P "$JOBS" -n 1 sh -c 'clang $CF -I "$(dirname "$0")" -c "$0" -o "${0%.c}.o" || echo "COMPILE FAILED $0"'
+done | xargs -P "$JOBS" -n 1 sh -c 'clang $CF -I "$(dirname "$0")" -c "$0" -o "${0%.c}.o" || { rm -f "${0%.c}.o"; echo "COMPILE FAILED $0" >&2; exit 255; }'
 
 # 4. One dylib per image.
 for d in "$LIFT"/*/; do

@@ -10,14 +10,21 @@
 //!
 //! `cargo run --release -p baremetal --example lift_input -- <title.exe> <out.exe>`, with the same
 //! switches as the runs that will use the lift (for example `BAREMETAL_UPSCALER=6`). Then lift
-//! `<out.exe>` with `lift-split ... --known <file>` listing the picker's RVA when it is patched (see
-//! below). The output is game data: it stays outside the repository.
+//! `<out.exe>` with `lift-split ... --known <out.exe>.known`: the tool writes that file, listing the
+//! picker's RVA when it patched it (see below). The output is game data: it stays outside the
+//! repository, and the tool refuses a path inside it.
 use anyhow::{Context, Result, bail};
 use baremetal_loader::resolution::{self, Patched, Site};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let [_, input, output] = args.as_slice() else { bail!("usage: lift_input <title.exe> <out.exe>") };
+    // Game bytes never go in the repository: refuse an output path inside it.
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()?;
+    let out_dir = std::path::Path::new(output).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    if out_dir.canonicalize().with_context(|| format!("no folder for {output}"))?.starts_with(&repo) {
+        bail!("{output} is inside the repository ({}): game data stays outside it", repo.display());
+    }
     let bytes = std::fs::read(input).with_context(|| format!("reading {input}"))?;
     let hash = blake3::hash(&bytes).to_hex().to_string();
     let known = baremetal_game::identify(&hash);
@@ -25,7 +32,12 @@ fn main() -> Result<()> {
     let info = baremetal_pe::ImageInfo::parse(&bytes)?;
     // The image as the loader lays it out (sections at their RVAs), so the patches find their sites.
     let mut image = vec![0u8; info.size_of_image as usize];
-    let raw = |s: &baremetal_pe::SectionInfo| (s.file_offset as usize, s.rva as usize, s.file_size.min(s.virtual_size.max(s.file_size)) as usize);
+    // A section's bytes in the file, up to its virtual size (file padding past it is not image), or
+    // all of them when the virtual size is 0.
+    let raw = |s: &baremetal_pe::SectionInfo| {
+        let n = if s.virtual_size == 0 { s.file_size } else { s.file_size.min(s.virtual_size) };
+        (s.file_offset as usize, s.rva as usize, n as usize)
+    };
     for s in &info.sections {
         let (off, rva, n) = raw(s);
         let src = bytes.get(off..off + n).context("a section past the end of the file")?;
@@ -48,11 +60,15 @@ fn main() -> Result<()> {
     // stray instructions (the lifter stubs the function). NOPs there; nothing reaches them.
     let p = resolution::PICKER;
     let site = p.at..p.at + p.bytes.len();
+    let mut known = String::new();
     if image[site.clone()] != original[site.clone()] {
         let end = site.clone().rev().find(|&i| image[i] != original[i]).map_or(p.at, |i| i + 1);
         image[end..site.end].fill(0x90);
-        println!("upscaler picker: {} bytes after the patch set to NOPs; lift with --known listing {:#x}", site.end - end, p.at);
+        known.push_str(&format!("{:#x}\n", p.at));
+        println!("upscaler picker: {} bytes after the patch set to NOPs; {:#x} listed in {output}.known", site.end - end, p.at);
     }
+    // The RVAs `lift-split --known` takes for this copy (empty when nothing needs one).
+    std::fs::write(format!("{output}.known"), known).with_context(|| format!("writing {output}.known"))?;
     let mut out = bytes.clone();
     let mut changed = 0usize;
     for s in &info.sections {
