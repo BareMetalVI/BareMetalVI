@@ -1312,6 +1312,81 @@ fn descriptor_words_at_an_index_translate() {
     }
 }
 
+/// A per-lane `global_load_dword` of the resource heap's own bytes (the 32-bit heap base plus
+/// each lane's index times 32, as the console compiler reads a heap-indexed buffer's record count
+/// for `GetDimensions`) reads the host's view addresses at the same byte offset. It used to
+/// refuse as "a root UAV or typed root view". Dwords the table does not hold as the console's
+/// (dword 1, dwords 4-7), or an offset not known to be whole descriptors, stay refused.
+#[test]
+fn a_per_lane_read_of_the_resource_heaps_bytes_takes_the_view_addresses() {
+    let program = |shift: u32, offset: u32| {
+        bytes_of(&[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the result UAV)
+            0x3402_0080 | shift, // v_lshlrev_b32 v1, shift, v0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x4A02_0206, // v_add_nc_u32 v1, s6, v1 (the heap base, address high 0)
+            0xDC30_8000 | offset,
+            0x037D_0001, // global_load_dword v3, v[1:2], off offset:<offset>
+            0xBF8C_0000, // s_waitcnt 0
+            0xE070_0000,
+            0x8002_0300, // buffer_store_dword v3, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ])
+    };
+    let lowered = |code: Vec<u8>| {
+        let table = RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        };
+        let heap = RootParam { root: RootType::ResourceHeap, user_data: 6, slot: 1, ..table };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![table, heap],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [32, 1, 1] }),
+            code,
+        };
+        let p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower::lower(&Parts {
+            native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
+            atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
+            wave32_host: false, zero_copy_memory: true, view_marks: false,
+            rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
+        })
+    };
+    let l = lowered(program(5, 8)).expect("a record count read per lane from the heap translates");
+    assert!(l.view_addresses, "it reads the host's view addresses");
+    for (shift, offset, why) in [
+        (5, 4, "dword 1"),
+        (5, 16, "a dword past a buffer's descriptor"),
+        (2, 8, "not in whole descriptors"),
+    ] {
+        let e = lowered(program(shift, offset)).err().unwrap_or_else(|| panic!("{why}: lowered"));
+        assert!(format!("{e:?}").contains(why), "{why}: {e:?}");
+    }
+}
+
 #[test]
 fn refusal2_pixel_system_inputs_lower_when_declared() {
     // Reads v0..v6 = Position.xyzw, FrontFace, Ancillary, SampleCoverage

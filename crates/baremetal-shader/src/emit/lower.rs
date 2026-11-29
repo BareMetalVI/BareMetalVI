@@ -1666,6 +1666,9 @@ impl<'a> Lower<'a> {
             }
             if a.param == CODE {
                 (None, off)
+            } else if self.x.native.layout.get(a.param).is_some_and(|p| p.root == RootType::ResourceHeap) {
+                self.heap_words_held(&a, bytes)?;
+                (Some(self.s.view_addresses_handle()), off)
             } else {
                 let src = Source::Built {
                     address: a,
@@ -1742,6 +1745,64 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// Whether a global load of `bytes` at `a`, in the resource heap's own bytes (a descriptor
+    /// read as numbers in each lane, `GetDimensions` of a heap-indexed buffer), reads only dwords
+    /// the view addresses hold at the same byte offset (32 bytes a heap index, as the heap): a
+    /// buffer's address low (dword 0), record count (dword 2) and type word (dword 3), as
+    /// [`Self::view_addresses`] reads a scalar load of fewer than eight dwords. Dword 1 (the table
+    /// holds a texture's as width bits only, #407) and dwords 4-7 stay refused.
+    fn heap_words_held(&self, a: &Address, bytes: u32) -> Result<(), Why> {
+        if a.dynamic.is_some_and(|d| self.low_zeros(d, 6) < 5) {
+            return Err("a per-lane read of the resource heap at an offset not in whole descriptors");
+        }
+        let last = a.offset.wrapping_add(bytes - 1);
+        for word in (a.offset / 4..=last / 4).map(|w| w % 8) {
+            match word {
+                0 | 2 | 3 => {}
+                1 => return Err("a per-lane read of a heap descriptor's dword 1 (a buffer's swizzle or a texture's width, #407)"),
+                _ => return Err("a view address field the table gives as 0: a dword past a buffer's descriptor"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Low bits of 32-bit `v` known to be 0 (moves, constant shifts, masks, products and sums
+    /// of such values), followed `depth` definitions deep.
+    fn low_zeros(&self, v: Value, depth: u8) -> u32 {
+        let Some(inst) = self.def_inst(v).filter(|_| depth > 0) else {
+            return 0;
+        };
+        let src: &[Operand] = match &inst.fields {
+            Fields::Sop { src, .. } => src,
+            Fields::Valu(x)
+                if x.sdwa.is_none() && x.dpp.is_none() && x.neg == 0 && x.abs == 0 && x.omod == 0 && !x.clamp =>
+            {
+                &x.src
+            }
+            _ => return 0,
+        };
+        let z = |k: usize| match src.get(k) {
+            Some(&Operand::Vector { reg, dwords: 1 }) => {
+                inst.read(Reg::V(reg)).map_or(0, |x| self.low_zeros(x, depth - 1))
+            }
+            Some(&o @ Operand::Scalar { .. }) => sgpr_operand(inst, o).map_or(0, |x| self.low_zeros(x, depth - 1)),
+            Some(o) => Self::const_u32(o).map_or(0, u32::trailing_zeros),
+            None => 0,
+        };
+        let shift = |k: usize| src.get(k).and_then(Self::const_u32).map(|s| s & 31);
+        let zeros = match (inst.name(), src.len()) {
+            ("v_mov_b32" | "s_mov_b32", 1) => z(0),
+            ("v_lshlrev_b32", 2) => shift(0).map_or(0, |s| z(1) + s),
+            ("s_lshl_b32", 2) => shift(1).map_or(0, |s| z(0) + s),
+            ("v_lshl_add_u32", 3) => shift(1).map_or(0, |s| (z(0) + s).min(z(2))),
+            ("v_and_b32" | "s_and_b32", 2) => z(0).max(z(1)),
+            ("v_mul_lo_u32" | "v_mul_u32_u24" | "s_mul_i32", 2) => z(0) + z(1),
+            ("v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32" | "s_add_u32" | "s_add_i32", 2) => z(0).min(z(1)),
+            _ => 0,
+        };
+        zeros.min(32)
     }
 
     /// The 64-bit address a `global_*` instruction accesses in each lane:
