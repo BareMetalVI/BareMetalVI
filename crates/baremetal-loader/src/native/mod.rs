@@ -55,3 +55,13 @@ pub use run::{
     register_thread_callbacks, run_entry, run_entry_with, spawn_title_thread,
     spawn_title_thread_with,
 };
+
+/// Tests that use process-wide title state take turns under this lock (#148). Every title thread
+/// a test starts calls the thread callbacks of every image another test registered, and that test
+/// may unmap the image or free what its callbacks write to. `run_entry` sets the write watch's
+/// image range, which decides what the watch's tests count as a site.
+#[cfg(test)]
+pub(crate) fn title_state_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}

@@ -1921,6 +1921,26 @@ fn described_stage_in_rectangle_lists_are_drawn_as_strip_instances() {
     glue::pipeline_released(pipeline);
 }
 
+/// `DispatchMeshX` with an argument address but no amplification launch (flags 0), or an
+/// amplification launch (flags 1): the GDK reference makes the address where the console's
+/// amplification stage writes its records, not records to read (#40). Both are refused and
+/// counted; neither draws, even over a record that would colour the target.
+#[test]
+fn a_dispatch_mesh_x_with_an_argument_address_draws_nothing() {
+    let Some(pool) = pool(9205, 4) else { return };
+    let records = 0x8000;
+    pool.write(records, &[1u32, 1, 1, 0]);
+    for (i, flags) in [0u64, 1].into_iter().enumerate() {
+        let before = glue::MESH_DROPPED[1].load(std::sync::atomic::Ordering::Relaxed);
+        // DispatchMeshX(x, flags, indirect arguments, payload).
+        let got = mesh_dispatch_into(&pool, 0x2000 * i, 0xDEAD_BEE8, |list| {
+            slot::<extern "system" fn(This, u32, u64, u64, u64)>(list, 0x310)(list, 1, flags, pool.va(records), 0)
+        });
+        assert!(got.iter().all(|p| *p == [0; 4]), "flags {flags}: {:?}", &got[..2]);
+        assert_eq!(glue::MESH_DROPPED[1].load(std::sync::atomic::Ordering::Relaxed), before + 1, "flags {flags}: counted");
+    }
+}
+
 /// A console `DISPATCH_MESH_X` record (gate kind 4) is read on the GPU, 16 bytes and only its first
 /// word a count: one group (a reserved 0 and payload words after it) colours the target; zero groups
 /// (with non-zero words after) draw nothing.
@@ -2044,14 +2064,12 @@ fn a_drawn_target_is_not_filled_from_title_memory_again() {
     glue::install_test_render_pipeline(pipe_key, pso);
     let heap = crate::descriptor::test_heap(false, 4);
     let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
-    let records = 0x8000;
-    pool.write(records, &[1u32, 1, 1]);
     let rt = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 28, Swizzle::SW_64KB_R_X.0, 1);
     crate::descriptor::create_rtv(std::ptr::null(), rt, std::ptr::null(), handle);
     let list = crate::list::test_list(false, std::ptr::null());
     glue::set_pipeline(list, pipe_key as This);
     slot::<extern "system" fn(This, u32, *const u64, i32, *const u64)>(list, 0x190)(list, 1, &handle, 0, std::ptr::null());
-    slot::<extern "system" fn(This, u32, u64, u64, u64)>(list, 0x310)(list, 7, 0, pool.va(records), 0);
+    slot::<extern "system" fn(This, u32, u64, u64, u64)>(list, 0x310)(list, 1, 0, 0, 0);
     run_title_list(list);
     let red = [255u8, 128, 128, 255];
     let drawn = || read_mip(rt as usize, 0, 16, 16).as_chunks::<4>().0.iter().all(|p| *p == red);

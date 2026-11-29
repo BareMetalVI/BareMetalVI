@@ -104,6 +104,9 @@ pub(crate) struct Lowered {
     /// Heap handles written.
     #[cfg(test)]
     pub heap_handles: u32,
+    /// Heap handles constructed before dead-instruction pruning.
+    #[cfg(test)]
+    pub built_handles: usize,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
@@ -135,6 +138,9 @@ pub(crate) struct Lowered {
     /// The wave reduction calls, with their constant arguments.
     #[cfg(test)]
     pub wave_active_calls: Vec<(String, Vec<Option<i64>>)>,
+    /// The raw buffer loads, with their constant arguments.
+    #[cfg(test)]
+    pub raw_loads: Vec<(String, Vec<Option<i64>>)>,
     /// Live f32 multiplies, including the inclusive and cross-wave prefix steps.
     #[cfg(test)]
     pub float_multiplies: usize,
@@ -199,6 +205,9 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 thread_local! {
     /// Lowering passes of this thread's last [`lower_graphics`].
     pub(super) static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Reads of a kept value with no DXIL form in this thread's last lowering, which read 0
+    /// ([`Lower::write_placed`]).
+    pub(super) static KEPT_ZEROS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, all(windows, feature = "host")))]
@@ -293,6 +302,8 @@ fn lower_program(parts: &Parts, guessed: bool, console_cf: bool, keep: Option<&K
     let mut bad = HashMap::new();
     #[cfg(test)]
     PASSES.set(0);
+    #[cfg(test)]
+    KEPT_ZEROS.set(0);
     // Compute programs hold masks the structurisation cannot see into
     // (built from scalars, shifted) only with the console's lanes: asked
     // for when the first try finds one used. So do first lane reads of a
@@ -491,7 +502,10 @@ struct Lower<'a> {
     /// its guard keep, and the writing instruction's EXEC dwords. Reading the result reads the
     /// old value in those lanes ([`Lower::read_kept`]).
     kept: Map<Value, Kept>,
-    /// A guarded write whose kept old value has no DXIL form: why.
+    /// The phis of `read_phis` code reads itself, not only through a guarded write that keeps
+    /// them ([`Lower::read_kept`]).
+    direct_phis: HashSet<Value>,
+    /// A guarded write whose kept old value has no DXIL form: why (it reads 0 there).
     kept_missing: Map<Value, Why>,
     /// The guard [`Lower::guard`] made last outside console flow, and the structuriser's
     /// per-lane condition it is (`Structured::guards`): a guarded write under it is skipped by
@@ -1329,7 +1343,7 @@ impl<'a> Lower<'a> {
                 }
                 if halves {
                     once = if one_wave { wave_blocks(p, x.st) } else { once_blocks(p) };
-                    for (o, at_barrier) in once.iter_mut().zip(barrier_blocks(p, x.st)) {
+                    for (o, at_barrier) in once.iter_mut().zip(barrier_blocks(p, x.st, &cs)) {
                         *o |= at_barrier;
                     }
                     s.xchg_dwords = if synchronized && predicate::shares(x) {
@@ -1427,6 +1441,7 @@ impl<'a> Lower<'a> {
             kept_reads: BTreeSet::new(),
             last_guard: None,
             kept: Map::default(),
+            direct_phis: HashSet::new(),
             kept_missing: Map::default(),
             whole_writes: Set::default(),
             reading_exec: None,
@@ -1654,6 +1669,13 @@ impl<'a> Lower<'a> {
             }
             if a.param == CODE {
                 (None, off)
+            } else if self.x.native.layout.get(a.param).is_some_and(|p| p.root == RootType::ResourceHeap) {
+                // The view addresses' load reads whole dwords at the byte offset rounded down.
+                if sub.is_none() && a.offset % 4 != 0 {
+                    return Err("a per-lane dword read of the resource heap not 4-byte aligned");
+                }
+                self.heap_words_held(inst, &a, bytes, (b, i))?;
+                (Some(self.s.view_addresses_handle()), off)
             } else {
                 let src = Source::Built {
                     address: a,
@@ -1730,6 +1752,137 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// Whether a global load of `bytes` at `a` (the load at `site`), in the resource heap's own
+    /// bytes (a descriptor read as numbers in each lane, `GetDimensions` of a heap-indexed
+    /// buffer), reads only dwords the view addresses hold at the same byte offset (32 bytes a heap
+    /// index, as the heap): a buffer's address low (dword 0), record count (dword 2) and type word
+    /// (dword 3), as [`Self::view_addresses`] reads a scalar load of fewer than eight dwords.
+    /// Dword 1 (the table holds a texture's as width bits only, #407) and dwords 4-7 stay refused.
+    /// The address registers, and the copies and additions resource tracking followed in them
+    /// down to the dynamic term, must be written in every lane the load runs in: lanes a
+    /// narrower EXEC skipped keep an older address, which the traced offset does not give.
+    fn heap_words_held(&self, inst: &Inst, a: &Address, bytes: u32, site: Site) -> Result<(), Why> {
+        let lanes = self.lanes_of(site);
+        let Fields::Flat { addr: Some(Operand::Vector { reg, .. }), saddr, .. } = inst.fields else {
+            return Err("a global address not in VGPRs");
+        };
+        let regs = if matches!(saddr, Some(Operand::Scalar { code, .. }) if code != NULL) { 1 } else { 2 };
+        if !(0..regs).all(|k| inst.read(Reg::V(reg + k)).is_some_and(|v| self.lanes_written(v, a.dynamic, lanes, 8))) {
+            return Err("a per-lane read of the resource heap at an address written in fewer lanes than the load");
+        }
+        match a.dynamic {
+            None if (a.offset as i32) < 0 => return Err("a per-lane read before the resource heap"),
+            Some(d) if self.low_zeros(d, 6, self.lanes_of(site)) < 5 => {
+                return Err("a per-lane read of the resource heap at an offset not in whole descriptors");
+            }
+            _ => {}
+        }
+        // Byte by byte, modulo 2^32 as the address adds: a read across 2^32 (a negative offset)
+        // checks every dword it touches.
+        for word in (0..bytes).map(|k| a.offset.wrapping_add(k) / 4 % 8) {
+            match word {
+                0 | 2 | 3 => {}
+                1 => return Err("a per-lane read of a heap descriptor's dword 1 (a buffer's swizzle or a texture's width, #407)"),
+                _ => return Err("a view address field the table gives as 0: a dword past a buffer's descriptor"),
+            }
+        }
+        Ok(())
+    }
+
+    /// The lanes, beyond reaching it, where the vector instruction at `site` writes, as
+    /// [`Self::guard`] takes them; `None` for every lane (and for scalar instructions).
+    fn lanes_of(&self, (b, i): Site) -> Option<Bool> {
+        if matches!(self.x.p.blocks[b].insts[i].fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) {
+            return None;
+        }
+        if self.console_cf {
+            self.x.st.execs[b].get(i).copied().flatten().filter(|&e| e != Bool::TRUE)
+        } else {
+            self.x.st.guards[b][i]
+        }
+    }
+
+    /// Whether the definition at `site` writes every lane of `lanes` (`None`: all).
+    fn writes_lanes(&self, site: Site, lanes: Option<Bool>) -> bool {
+        match (self.lanes_of(site), lanes) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(d), Some(l)) => d == l || !self.x.st.bools.meet(&[(l, true), (d, false)]),
+        }
+    }
+
+    /// Whether every definition from VGPR value `v` down to `stop` writes every lane of `lanes`:
+    /// through each VALU definition's source VGPRs and each phi's arguments, `depth` steps deep
+    /// (deeper is not proved). Other definitions and inputs end the walk.
+    fn lanes_written(&self, v: Value, stop: Option<Value>, lanes: Option<Bool>, depth: u8) -> bool {
+        if Some(v) == stop {
+            return true;
+        }
+        let Some(site) = self.def_site(v) else {
+            let phi = self.def_block.get(&v).and_then(|&b| self.x.p.blocks[b].phis.iter().find(|ph| ph.value == v));
+            return phi.is_none_or(|ph| depth > 0 && ph.args.iter().all(|&x| self.lanes_written(x, stop, lanes, depth - 1)));
+        };
+        let inst = &self.x.p.blocks[site.0].insts[site.1];
+        // The source VGPRs only: `reads` also holds the destination's old value, which only
+        // lanes the definition skips keep.
+        let sources = match &inst.fields {
+            Fields::Valu(x) => &x.src[..],
+            _ => &[],
+        };
+        depth > 0
+            && self.writes_lanes(site, lanes)
+            && sources.iter().all(|&o| match o {
+                Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
+                    inst.read(Reg::V(reg + k)).is_some_and(|x| self.lanes_written(x, stop, lanes, depth - 1))
+                }),
+                _ => true,
+            })
+    }
+
+    /// Low bits of 32-bit `v` known to be 0 (moves, constant shifts, masks, products and sums
+    /// of such values), followed `depth` definitions deep, in every lane of `lanes` (`None`: all).
+    /// A definition writing fewer lanes leaves the others their old value, so it proves nothing.
+    fn low_zeros(&self, v: Value, depth: u8, lanes: Option<Bool>) -> u32 {
+        let Some(site) = self.def_site(v).filter(|_| depth > 0) else {
+            return 0;
+        };
+        if !self.writes_lanes(site, lanes) {
+            return 0;
+        }
+        let inst = &self.x.p.blocks[site.0].insts[site.1];
+        let src: &[Operand] = match &inst.fields {
+            Fields::Sop { src, .. } => src,
+            Fields::Valu(x)
+                if x.sdwa.is_none() && x.dpp.is_none() && x.neg == 0 && x.abs == 0 && x.omod == 0 && !x.clamp =>
+            {
+                &x.src
+            }
+            _ => return 0,
+        };
+        let z = |k: usize| match src.get(k) {
+            Some(&Operand::Vector { reg, dwords: 1 }) => {
+                inst.read(Reg::V(reg)).map_or(0, |x| self.low_zeros(x, depth - 1, lanes))
+            }
+            Some(&o @ Operand::Scalar { .. }) => {
+                sgpr_operand(inst, o).map_or(0, |x| self.low_zeros(x, depth - 1, lanes))
+            }
+            Some(o) => Self::const_u32(o).map_or(0, u32::trailing_zeros),
+            None => 0,
+        };
+        let shift = |k: usize| src.get(k).and_then(Self::const_u32).map(|s| s & 31);
+        let zeros = match (inst.name(), src.len()) {
+            ("v_mov_b32" | "s_mov_b32", 1) => z(0),
+            ("v_lshlrev_b32", 2) => shift(0).map_or(0, |s| z(1) + s),
+            ("s_lshl_b32", 2) => shift(1).map_or(0, |s| z(0) + s),
+            ("v_lshl_add_u32", 3) => shift(1).map_or(0, |s| (z(0) + s).min(z(2))),
+            ("v_and_b32" | "s_and_b32", 2) => z(0).max(z(1)),
+            ("v_mul_lo_u32" | "v_mul_u32_u24" | "s_mul_i32", 2) => z(0) + z(1),
+            ("v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32" | "s_add_u32" | "s_add_i32", 2) => z(0).min(z(1)),
+            _ => 0,
+        };
+        zeros.min(32)
     }
 
     /// The 64-bit address a `global_*` instruction accesses in each lane:
@@ -2413,6 +2566,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             heap_handles: self.s.m.written_calls("dx.op.createHandleFromHeap") as u32,
             #[cfg(test)]
+            built_handles: self.handles.len() + self.entry_handles.len(),
+            #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             rovs: self.s.flags & flags::ROVS != 0,
@@ -2437,6 +2592,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             wave_active_calls: self.s.m.written_call_args("dx.op.waveActiveOp"),
             #[cfg(test)]
+            raw_loads: self.s.m.written_call_args("dx.op.rawBufferLoad"),
+            #[cfg(test)]
             float_multiplies: self.s.m.written_bin_ops(self.s.t.f32, Bin::Mul),
             #[cfg(test)]
             output_stores: [
@@ -2446,7 +2603,7 @@ impl<'a> Lower<'a> {
             ]
             .concat(),
             #[cfg(test)]
-            values: self.synchronized.then(|| self.s.m.test_program()),
+            values: (self.synchronized || self.paired).then(|| self.s.m.test_program()),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -2664,8 +2821,11 @@ impl<'a> Lower<'a> {
                     // holds what the last wave left, so no program depends
                     // on it: a read the paths only seem to allow (a branch
                     // past the write, taken only with one past the read)
-                    // reads zero, as VGPRs do.
-                    None if n <= 105 && self.x.io.initialized_sgprs.is_some_and(|k| n >= k) => {
+                    // reads zero, as VGPRs do. A wave32 program's VCC is VCC_LO alone,
+                    // and its compiler uses VCC_HI (s107) as one more such register.
+                    None if (n <= 105 || (n == crate::ir::VCC + 1 && !p.wave64))
+                        && self.x.io.initialized_sgprs.is_some_and(|k| n >= k) =>
+                    {
                         Val::I32(self.s.m.i32(0))
                     }
                     // The primitive mask (pixel), which console code only
@@ -3169,9 +3329,12 @@ impl<'a> Lower<'a> {
     fn get(&mut self, v: Value) -> Result<Val, Why> {
         if self.phi_at.contains_key(&v) {
             self.read_phis.insert(v);
+            if !self.keeping {
+                self.direct_phis.insert(v);
+            }
         }
         if !self.keeping && self.kept.contains_key(&v) {
-            self.read_kept(v)?;
+            self.read_kept(v);
         }
         let found = self.vals.get(&v).copied();
         // Most values have a DXIL form, which is the answer whatever they
@@ -6358,9 +6521,10 @@ impl<'a> Lower<'a> {
                 self.keeping = was;
                 let old = match old {
                     Some(Ok(o)) => o,
-                    // The validator refuses reads of undef. What lanes keep
-                    // has no DXIL form: a read of the result refuses
-                    // (`read_kept`), so this zero is never read.
+                    // Guess (docs/native-host-2.md, "A guarded write that keeps a value with
+                    // no DXIL form"): what the lanes outside the guard keep has no DXIL form
+                    // (the validator refuses undef), so they read 0, as before #5 did for every
+                    // kept value. Refusing cost about 1,450 of the title's programs.
                     Some(Err(why)) => {
                         self.kept_missing.insert(new, why);
                         self.s.m.i32(0)
@@ -6389,12 +6553,12 @@ impl<'a> Lower<'a> {
 
     /// A read of `v`, a guarded write's result, by the instruction being lowered: the lanes
     /// outside the write's guard read the old value it kept, and through it whatever that kept
-    /// in turn. The phis on that chain are read, and one with no DXIL form refuses (#5): its
-    /// lanes would read 0. The chain is followed only as far as some lane that reads goes:
+    /// in turn. The phis on that chain are read; a kept value with no DXIL form reads 0
+    /// ([`Lower::write_placed`]). The chain is followed only as far as some lane that reads goes:
     /// an instruction that reads a VGPR in EXEC's lanes alone ([`exec_reader`]) reads past a
     /// write only in its lanes outside every guard up to there (two writes under complementary
     /// guards, an if/else made straight, keep nothing for it).
-    fn read_kept(&mut self, v: Value) -> Result<(), Why> {
+    fn read_kept(&mut self, v: Value) {
         let st = self.x.st;
         let bit = |x: Option<Value>| x.and_then(|x| st.masks.get(&x).copied());
         // The reading lanes, then the lanes outside each guard on the way.
@@ -6404,7 +6568,7 @@ impl<'a> Lower<'a> {
             if let Some(k) = self.kept.get(&v)
                 && e == k.exec
             {
-                return Ok(());
+                return;
             }
             if let Some(r) = bit(e.0) {
                 outside.push((r, true));
@@ -6427,10 +6591,11 @@ impl<'a> Lower<'a> {
             let old = k.old;
             outside.extend(k.outside(st));
             if reader.is_some() && !st.bools.meet(&outside) {
-                return Ok(());
+                return;
             }
-            if let Some(&why) = self.kept_missing.get(&cur) {
-                return Err(why);
+            #[cfg(test)]
+            if self.kept_missing.contains_key(&cur) {
+                KEPT_ZEROS.set(KEPT_ZEROS.get() + 1);
             }
             if self.phi_at.contains_key(&old) {
                 // Read in these lanes only: an edge of the phi none of them takes (a branch
@@ -6445,7 +6610,6 @@ impl<'a> Lower<'a> {
             }
             cur = old;
         }
-        Ok(())
     }
 
     /// The phi the chain of guarded writes from `v` keeps, with what holds in the lanes that
@@ -8525,34 +8689,67 @@ impl<'a> Lower<'a> {
                     || a.dynamic.and_then(lane_index).is_some()
                         && a.dynamic.and_then(lane_index) == b.dynamic.and_then(lane_index))
         };
+        let in_range = |site: Site| {
+            let mut u = use_of(site)?;
+            u.retain(|&(_, first)| u32::from(first) < count);
+            (!u.is_empty()).then_some(u)
+        };
         let address = self.scalar.get(&site);
-        let use_at = use_of(site).or_else(|| {
+        let use_at = in_range(site).or_else(|| {
             self.x
                 .res
                 .scalar
                 .iter()
                 .filter(|&(s, a)| *s != site && address.is_some_and(|b| same(a, b)))
-                .find_map(|&(s, _)| use_of(s))
+                .find_map(|&(s, _)| in_range(s))
         });
         let Some(uses) = use_at else {
             return self.view_addresses(inst, site, code, count);
         };
         // Each descriptor's fields, by the load's dword; a dword no descriptor's fields cover
-        // has no host value.
+        // has no host value. A descriptor that cannot be built (for example a constant buffer)
+        // records its refusal only on its own dwords so sibling descriptors in the same load keep
+        // their size fields (#164).
         let mut words: Vec<(u32, V)> = Vec::new();
         let mut buffers = Vec::new();
+        let mut failed: Vec<(u32, Why)> = Vec::new();
         for (at, first) in uses {
-            let (fields, image) = self.descriptor_words(inst, site, code, count, at, first)?;
-            if !image {
-                buffers.push(u32::from(first));
+            let start = u32::from(first);
+            match self.descriptor_words(inst, site, code, count, at, first) {
+                Ok((fields, image)) => {
+                    if !image {
+                        buffers.push(start);
+                    }
+                    words.extend(fields.into_iter().map(|(rel, x)| (rel + start, x)));
+                }
+                Err(why) => {
+                    let span = if matches!(
+                        self.x.p.blocks[at.0].insts[at.1].fields,
+                        Fields::Image { .. }
+                    ) {
+                        8
+                    } else {
+                        4
+                    };
+                    for k in start..(start + span).min(count) {
+                        failed.push((k, why));
+                    }
+                }
             }
-            words.extend(fields.into_iter().map(|(rel, x)| (rel + u32::from(first), x)));
         }
         for k in 0..count {
             match words.iter().find(|w| w.0 == k) {
                 Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
                 None => {
-                    let why = if buffers.iter().any(|&f| k.wrapping_sub(f) == 3) { BUFFER_FORMAT } else { OUTSIDE };
+                    let why = failed
+                        .iter()
+                        .find(|f| f.0 == k)
+                        .map(|f| f.1)
+                        .unwrap_or(if buffers.iter().any(|&f| k.wrapping_sub(f) == 3) {
+                            BUFFER_FORMAT
+                        } else {
+                            OUTSIDE
+                        });
                     if let Some(v) = inst.write(Reg::S(code + k as u8)) {
                         self.vals.insert(v, Val::Missing(why));
                     }
@@ -8714,7 +8911,9 @@ impl<'a> Lower<'a> {
                 // (bits 20-28) being nonzero for every image format, and 0 for a null descriptor
                 // (all zeros), whose size the host reads as 0. When the code reads nothing else of
                 // the dword, set a format bit for a view and give 0 for a null one.
-                let d1_value = inst.write(Reg::S(code + first + 1));
+                let d1_value = (u32::from(first) + 1 < count)
+                    .then(|| inst.write(Reg::S(code + first + 1)))
+                    .flatten();
                 if d1_value.is_some_and(|v| self.width_bits_or_null_test(v)) {
                     let format = k(self, 1 << 20);
                     let view = self.s.m.bin(c, Bin::Or, d1, format);
@@ -8777,8 +8976,10 @@ impl<'a> Lower<'a> {
                             })
                     })
                 };
-                let d3 = inst.write(Reg::S(code + first + 3));
-                if u32::from(first) + 3 < count && d3.is_some_and(|x| as_data(self, x)) {
+                let d3 = (u32::from(first) + 3 < count)
+                    .then(|| inst.write(Reg::S(code + first + 3)))
+                    .flatten();
+                if d3.is_some_and(|x| as_data(self, x)) {
                     v.push((3, self.s.m.i32(DST_SEL | 22 << 12 | 1 << 24 | raw)));
                 }
                 v.extend(words);
@@ -18266,6 +18467,11 @@ impl<'a> Lower<'a> {
 
     /// The instruction writing `v`.
     fn def_inst(&self, v: Value) -> Option<&'a Inst> {
+        self.def_site(v).map(|(b, i)| &self.x.p.blocks[b].insts[i])
+    }
+
+    /// Where the instruction writing `v` is.
+    fn def_site(&self, v: Value) -> Option<Site> {
         let b = *self.def_block.get(&v)?;
         // Through an index: a block of thousands of instructions was walked for every value.
         let defs = self.defs.get_or_init(|| {
@@ -18279,7 +18485,7 @@ impl<'a> Lower<'a> {
             }
             defs
         });
-        defs.get(&v).filter(|d| d.0 == b).map(|&(b, i)| &self.x.p.blocks[b].insts[i])
+        defs.get(&v).filter(|d| d.0 == b).copied()
     }
 
     /// The constant `v` holds, `env` giving phi values: moves of constants.
@@ -18403,16 +18609,21 @@ impl<'a> Lower<'a> {
     /// so keeping only the last few stays sound, and so does walking a phi
     /// knowing nothing once it has been walked with `MAX_PATHS` sets.
     fn live_edges(&self) -> Set<(Value, usize)> {
+        self.live_edges_from(&self.read_phis, true)
+    }
+
+    /// [`Self::live_edges`] from the phis `start`, through guarded writes' kept values if `kept`.
+    fn live_edges_from(&self, start: &HashSet<Value>, kept: bool) -> Set<(Value, usize)> {
         const MAX_KNOWN: usize = 4;
         // A branchy pixel shader of the title reached thousands of sets per
         // phi, each compared with all before it, and never finished.
         const MAX_PATHS: usize = 64;
         let (p, st) = (self.x.p, &self.x.st);
         let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
-            self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
+            start.iter().map(|&v| (v, Vec::new())).collect();
         // Kept phis read in some lanes only (`read_kept`); the facts are kept last-first like
         // the walk's own.
-        for (v, known) in &self.kept_reads {
+        for (v, known) in self.kept_reads.iter().filter(|_| kept) {
             if st.bools.meet(known) {
                 let mut k = known.clone();
                 k.drain(..k.len().saturating_sub(MAX_KNOWN));
@@ -18463,7 +18674,7 @@ impl<'a> Lower<'a> {
                 let arg = p.blocks[b].phis[i].args[n];
                 if self.phi_at.contains_key(&arg) {
                     work.push((arg, k));
-                } else {
+                } else if kept {
                     // A guarded write's result: its lanes outside every guard on the chain
                     // bring the phi it kept (#5), and only those lanes read that phi's edges.
                     if let (Some((kept, outside)), _) = self.kept_chain(arg) {
@@ -18680,6 +18891,14 @@ impl<'a> Lower<'a> {
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         let live = self.live_edges();
+        // The edges live without following kept values: as `live` was before #5. Always walked:
+        // `live` can reach a kept phi through a join's argument alone (a guarded write read only
+        // by a later join), which neither `read_phis` nor `kept_reads` shows.
+        let direct = if !live.is_empty() {
+            self.live_edges_from(&self.direct_phis, false)
+        } else {
+            live.clone()
+        };
         let mut retry = Vec::new();
         'phi: for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
@@ -18709,15 +18928,16 @@ impl<'a> Lower<'a> {
                 let read = live.contains(&(phi.value, n));
                 let x = match (self.vals.get(&arg).copied(), bit) {
                     // A guarded write whose lanes outside the guard keep a value with no DXIL
-                    // form, read past the join (#5).
-                    (Some(Val::I32(_)), false)
+                    // form, read past the join (#5): they read 0.
+                    #[cfg(test)]
+                    (Some(Val::I32(x)), false)
                         if read
-                            && let Some(why) = self.kept_chain(arg).1
+                            && self.kept_chain(arg).1.is_some()
                             && !self.never_taken(q, b)
                             && !self.dead_on_edge(b, n, phi.reg) =>
                     {
-                        retry.push((phi.value, why));
-                        continue 'phi;
+                        KEPT_ZEROS.set(KEPT_ZEROS.get() + 1);
+                        x
                     }
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     // No lane from this edge reads it, or no lane comes
@@ -18778,6 +18998,14 @@ impl<'a> Lower<'a> {
                             && let Ok(x) = self.value_half(arg, high) =>
                     {
                         x
+                    }
+                    // Guess (docs/native-host-2.md, "A guarded write that keeps a value with no
+                    // DXIL form"): read only by lanes outside a guarded write that kept this
+                    // join, a value with no form is 0 there, as the write's own kept value is.
+                    (Some(Val::Missing(_)), false) if read && !direct.contains(&(phi.value, n)) => {
+                        #[cfg(test)]
+                        KEPT_ZEROS.set(KEPT_ZEROS.get() + 1);
+                        self.s.m.i32(0)
                     }
                     (Some(Val::Missing(why)), _) if read => {
                         retry.push((phi.value, why));
@@ -19140,9 +19368,9 @@ pub(crate) fn once_blocks(p: &Program) -> Vec<bool> {
 /// the other waits at the exchange's group barrier. As in [`wave_blocks`], such an SCC in the
 /// block's reach condition excludes it, unless the first lane read is of an LDS word both halves
 /// read alike after a barrier ([`barrier_reads`]).
-pub(crate) fn barrier_blocks(p: &Program, st: &Structured) -> Vec<bool> {
+pub(crate) fn barrier_blocks(p: &Program, st: &Structured, cs: &crate::native::ComputeIo) -> Vec<bool> {
     let n = p.blocks.len();
-    let split = split_scc(p, &barrier_reads(p, st));
+    let split = split_scc(p, &barrier_reads(p, st, cs));
     (0..n)
         .map(|b| {
             if !p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier") {
@@ -19175,7 +19403,7 @@ pub(crate) fn barrier_blocks(p: &Program, st: &Structured) -> Vec<bool> {
 /// brings every live thread to phase n with the same LDS, a wave that ended writes nothing more,
 /// and a write of another phase is ordered by the barriers around it, so nothing changes the
 /// word while any thread may read it in phase n (the G-buffer cullers' group flag, #182).
-pub(crate) fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
+pub(crate) fn barrier_reads(p: &Program, st: &Structured, cs: &crate::native::ComputeIo) -> Set<Value> {
     let phases = barrier_phases(p);
     let barriers = |b: usize, i: usize| {
         p.blocks[b].insts[..i].iter().filter(|x| x.name() == "s_barrier").count() as u32
@@ -19188,13 +19416,16 @@ pub(crate) fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             defs.extend(inst.writes.iter().map(|w| (w.1, (b, i))));
         }
     }
+    fn has_vop3_mod(f: &crate::gfx10::Valu) -> bool {
+        f.abs != 0 || f.neg != 0 || f.clamp || f.omod != 0
+    }
     // A VGPR value moved from a constant in every lane that holds it.
     let constant = |mut v: Value| {
         for _ in 0..8 {
             let &(b, i) = defs.get(&v)?;
             let inst = &p.blocks[b].insts[i];
             let Fields::Valu(f) = &inst.fields else { return None };
-            if inst.name() != "v_mov_b32" || f.dpp.is_some() || f.sdwa.is_some() {
+            if inst.name() != "v_mov_b32" || f.dpp.is_some() || f.sdwa.is_some() || has_vop3_mod(f) {
                 return None;
             }
             if st.guards[b][i].is_some() {
@@ -19222,7 +19453,10 @@ pub(crate) fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             return None;
         };
         let name = inst.name();
-        if ["write2", "read2", "addtid", "_d16", "_hi"].iter().any(|k| name.contains(k)) {
+        if ["write2", "read2", "wrxchg2", "src2", "addtid", "_d16", "_hi"]
+            .iter()
+            .any(|k| name.contains(k))
+        {
             return None;
         }
         let size = ["8", "16", "32", "64", "96", "128"]
@@ -19234,23 +19468,40 @@ pub(crate) fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             .checked_add(u32::from(offset0) | u32::from(offset1) << 8)?;
         Some((at, size))
     };
-    // An upper bound of a VGPR value in every lane: a compute thread id (v0-v2 on entry, below
-    // 1024), a constant, and products, shifts and sums of such.
-    fn most(p: &Program, st: &Structured, defs: &Map<Value, (usize, usize)>, v: Value, depth: u32) -> Option<u64> {
-        if p.inputs.iter().any(|&(r, x)| x == v && matches!(r, Reg::V(0..=2))) {
-            return Some(1023);
+    // An upper bound of a VGPR value in every lane: an initialized compute thread id (`v0`..`v2`
+    // up to `cs.thread_id_vgprs()`, at most `cs.threads[k] - 1`), a constant, and products, shifts
+    // and sums of such.
+    fn most(
+        p: &Program,
+        st: &Structured,
+        cs: &crate::native::ComputeIo,
+        defs: &Map<Value, (usize, usize)>,
+        v: Value,
+        depth: u32,
+    ) -> Option<u64> {
+        if let Some(&(Reg::V(k), _)) = p.inputs.iter().find(|&&(_, x)| x == v) {
+            return (k < cs.thread_id_vgprs() && usize::from(k) < cs.threads.len())
+                .then(|| cs.threads[usize::from(k)].checked_sub(1).map(u64::from))
+                .flatten();
         }
         let &(b, i) = defs.get(&v)?;
         let inst = &p.blocks[b].insts[i];
         let Fields::Valu(f) = &inst.fields else { return None };
-        if depth == 0 || f.dpp.is_some() || f.sdwa.is_some() || st.guards[b][i].is_some() {
+        if depth == 0
+            || f.dpp.is_some()
+            || f.sdwa.is_some()
+            || has_vop3_mod(f)
+            || st.guards[b][i].is_some()
+        {
             return None;
         }
         let src = |k: usize| -> Option<u64> {
             match *f.src.get(k)? {
                 Operand::Const(c @ 128..=192) => Some(u64::from(c) - 128),
                 Operand::Literal(x) => Some(u64::from(x)),
-                Operand::Vector { reg, .. } => most(p, st, defs, inst.read(Reg::V(reg))?, depth - 1),
+                Operand::Vector { reg, .. } => {
+                    most(p, st, cs, defs, inst.read(Reg::V(reg))?, depth - 1)
+                }
                 _ => None,
             }
         };
@@ -19269,16 +19520,25 @@ pub(crate) fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             return None;
         };
         let name = inst.name();
-        if ["st64", "addtid", "_d16", "_hi"].iter().any(|k| name.contains(k)) {
+        if ["st64", "src2", "addtid", "_d16", "_hi"].iter().any(|k| name.contains(k)) {
             return None;
         }
-        let top = most(p, st, &defs, inst.read(Reg::V(reg))?, 8)?;
+        let top = most(p, st, cs, &defs, inst.read(Reg::V(reg))?, 8)?;
         let size = ["8", "16", "32", "64", "96", "128"]
             .iter()
             .zip([1u64, 2, 4, 8, 12, 16])
             .find(|(k, _)| ["b", "u", "i", "f"].iter().any(|t| name.ends_with(&format!("_{t}{k}"))))
             .map(|(_, n)| n)?;
-        let (lo, hi) = if name.contains("2_") {
+        let pair = matches!(
+            name,
+            "ds_read2_b32"
+                | "ds_read2_b64"
+                | "ds_write2_b32"
+                | "ds_write2_b64"
+                | "ds_wrxchg2_rtn_b32"
+                | "ds_wrxchg2_rtn_b64"
+        );
+        let (lo, hi) = if pair {
             let (a, b) = (u64::from(offset0) * size, u64::from(offset1) * size);
             (a.min(b), a.max(b))
         } else {
@@ -19293,6 +19553,10 @@ pub(crate) fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             && !["ds_read", "ds_swizzle", "ds_permute", "ds_bpermute"]
                 .iter()
                 .any(|k| inst.name().starts_with(k))
+            || matches!(
+                inst.fields,
+                Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. }
+            )
     };
     let mut out = Set::default();
     for (b, block) in p.blocks.iter().enumerate() {
@@ -20447,6 +20711,170 @@ mod tests {
         lower_with(&words, layout, vec![image(0, 0), image(8, 1)]).unwrap();
     }
 
+    /// One `s_load_dwordx8` holding a buffer SRV whose record count is read as data alongside a
+    /// constant buffer used only by `s_buffer_load_dword` lowers in either slot order, while a
+    /// read of the CBV's own dwords as data still reports the CBV refusal and a read of the SRV's
+    /// unbuilt format dword still reports the buffer-format refusal (#164).
+    #[test]
+    fn srv_size_field_beside_cbv_in_one_load_lowers() {
+        let program = |srv_at_zero: bool, read_sgpr: u32| -> Vec<u32> {
+            let (buf_rsrc, cbv_load) = if srv_at_zero {
+                (0x8002_0100u32, [0xF420_0406u32, 0xFA00_0000])
+            } else {
+                (0x8003_0100u32, [0xF420_0404u32, 0xFA00_0000])
+            };
+            vec![
+                0xBE84_0300, // s_mov_b32 s4, s0
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF40C_0202,
+                0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], null
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x7E00_0280, // v_mov_b32 v0, 0
+                0xE030_2000,
+                buf_rsrc, // buffer_load_dword v1, v0, s[srv], 0 idxen
+                cbv_load[0],
+                cbv_load[1], // s_buffer_load_dword s16, s[cbv], 0
+                0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+                0x8011_1000 | read_sgpr, // s_add_u32 s17, s<read_sgpr>, s16
+                0x7E04_0211, // v_mov_b32 v2, s17
+                0xD834_0000,
+                0x0000_0200, // ds_write_b32 v0, v2
+                0xD834_0000,
+                0x0000_0100, // ds_write_b32 v0, v1
+                S_ENDPGM,
+            ]
+        };
+        let entry = |kind, at, stride, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride,
+            dwords: 4,
+            user_data: 0,
+            slot,
+        };
+        let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)];
+
+        // [SRV@0 (s8..s11), CBV@4 (s12..s15)]: reading SRV record count s10 lowers.
+        let used_srv_first = vec![
+            entry(ResourceType::Srv, 0, 4, 0),
+            entry(ResourceType::Cbv, 4, 0, 1),
+        ];
+        lower_with(&program(true, 10), layout(), used_srv_first.clone()).unwrap();
+
+        // [CBV@0 (s8..s11), SRV@4 (s12..s15)]: reading SRV record count s14 lowers.
+        let used_cbv_first = vec![
+            entry(ResourceType::Cbv, 0, 0, 0),
+            entry(ResourceType::Srv, 4, 4, 1),
+        ];
+        lower_with(&program(false, 14), layout(), used_cbv_first.clone()).unwrap();
+
+        // Reading a CBV dword (s14 when CBV@4, s10 when CBV@0) still reports the CBV refusal.
+        for (srv_at_zero, bad_sgpr, used) in [
+            (true, 14, used_srv_first),
+            (false, 10, used_cbv_first),
+        ] {
+            let why = refusal(lower_with(&program(srv_at_zero, bad_sgpr), layout(), used));
+            assert!(
+                why.as_deref()
+                    .is_some_and(|w| w.contains("a constant buffer's descriptor read as data")),
+                "{why:?}"
+            );
+        }
+    }
+
+    /// One `s_load_dwordx16` holding an image (dwords 0 to 7) and a constant buffer (dwords 8 to
+    /// 11) that only `s_buffer_load_dword` reads, which the resource pass records as a resource
+    /// used at that scalar load: the image's size field read as data lowers, and the scalar
+    /// load's descriptor operand does not count as reading the CBV as data. Reading a CBV dword
+    /// as data still reports the CBV refusal.
+    #[test]
+    fn image_size_field_beside_cbv_in_one_load_lowers() {
+        let program = |read_sgpr: u32| {
+            vec![
+                0xBE84_0300, // s_mov_b32 s4, s0
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF410_0302,
+                0xFA00_0000, // s_load_dwordx16 s[12:27], s[4:5], 0x0
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x7E00_0280, // v_mov_b32 v0, 0
+                0x7E02_0280, // v_mov_b32 v1, 0
+                0xF000_1F08,
+                0x0003_0200, // image_load v[2:5], v[0:1], s[12:19] dmask:0xf dim:2D unorm
+                0xF420_070A,
+                0xFA00_0000, // s_buffer_load_dword s28, s[20:23], 0x0
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x801D_1C00 | read_sgpr, // s_add_u32 s29, s<read_sgpr>, s28
+                0x7E0C_021D, // v_mov_b32 v6, s29
+                0xD834_0000,
+                0x0000_0600, // ds_write_b32 v0, v6
+                0xD834_0000,
+                0x0000_0200, // ds_write_b32 v0, v2
+                S_ENDPGM,
+            ]
+        };
+        let entry = |kind, at, dwords, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data: 0,
+            slot,
+        };
+        let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)];
+        let used = || vec![entry(ResourceType::Srv, 0, 8, 0), entry(ResourceType::Cbv, 8, 4, 0)];
+        // s14: the image's dword 2 (width's high bits and height).
+        lower_with(&program(14), layout(), used()).unwrap();
+        // s20: the CBV's dword 0.
+        let why = refusal(lower_with(&program(20), layout(), used()));
+        assert!(
+            why.as_deref()
+                .is_some_and(|w| w.contains("a constant buffer's descriptor read as data")),
+            "{why:?}"
+        );
+    }
+
+    /// A narrower data-only `s_load_dwordx4` that borrows `uses` from a wider `s_load_dwordx8` at
+    /// the same dynamic base skips descriptors at `first >= count` instead of emitting an unused
+    /// heap handle and `getDimensions` for descriptors the narrower load never read (#164).
+    #[test]
+    fn narrower_data_load_borrowing_wider_uses_skips_descriptors_past_its_count() {
+        // `s_load_dwordx8 s[12:19], s[4:5], s1` loads `[SRV@0, UAV@4]` at dynamic offset `s1` (2
+        // heap handles); `s_load_dwordx4 s[8:11], s[4:5], s1` reloads only `SRV@0` to read its
+        // record count `s10` (1 heap handle, not 2: `first = 4 >= count = 4` must be skipped).
+        let words = [
+            0x8004_0100, // s_add_u32 s4, s0, s1
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0302,
+            0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], null
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E04_020A, // v_mov_b32 v2, s10
+            0xE030_2000,
+            0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 idxen
+            0xE070_2000,
+            0x8004_0100, // buffer_store_dword v1, v0, s[16:19], 0 idxen
+            0xD834_0000,
+            0x0000_0200, // ds_write_b32 v0, v2
+            S_ENDPGM,
+        ];
+        let layout = vec![
+            root(RootType::ResourceHeap, 0, 0),
+            root(RootType::Constants, 1, 1),
+        ];
+        let out = lower_with(&words, layout, vec![])
+            .unwrap_or_else(|e| panic!("unexpected refusal: {e}"));
+        assert_eq!(
+            out.built_handles, 3,
+            "narrower 4-dword load must not construct a fourth heap handle for UAV@4 past its count"
+        );
+    }
+
     #[test]
     fn compute_spills_beside_a_descriptor_word_read_back() {
         // Dword 0 of a buffer descriptor (no host value) and a root constant
@@ -20857,10 +21285,52 @@ mod tests {
             lower_with(&w, layout, used).map(|_| ())
         };
         lowers(words(false, false)).expect("read under the guard");
+        lowers(words(false, true)).expect("read in a later block under the same guard");
         lowers(words(true, false)).expect("read with EXEC whole, in the compare's block");
         // shortcut: past the compare's block the wave may have skipped it with no lane on,
         // so a lane the guard left out is taken to keep the dword (still refused).
         assert!(lowers(words(true, true)).is_err(), "read with EXEC whole, later");
+
+        // Back-edge clear (#150): on trip 0 (`s7 == 0`), `READ` is skipped and `WRITE` replaces
+        // s18 under `v_cmpx_gt_u32 exec_lo, s1, v5`; across the back edge (`v5` modified, `s7`
+        // incremented), `offs` is cleared so trip 1's `READ` under the same `v_cmpx` site's guard
+        // stays refused rather than assuming trip 0's guard held the same lanes.
+        let loop_words = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0302,
+            0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], null
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBE95_0380, // s_mov_b32 s21, 0
+            0xBF06_8001, // s_cmp_eq_u32 s1, 0
+            0xBF85_0002, // s_cbranch_scc1 -> JOIN
+            0xBE92_0385, // s_mov_b32 s18, 5
+            0xBE95_0381, // s_mov_b32 s21, 1
+            0xBF07_8015, // JOIN: s_cmp_lg_u32 s21, 0
+            0xBF84_0001, // s_cbranch_scc0 +1
+            0x7E2E_2212, // v_cvt_f32_ubyte0 v23, s18
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0x7E0A_0300, // v_mov_b32 v5, v0
+            0xBE94_037E, // LOOP: s_mov_b32 s20, exec_lo
+            0x7DA8_0A01, // v_cmpx_gt_u32 exec_lo, s1, v5
+            0xBF07_8007, // s_cmp_lg_u32 s7, 0
+            0xBF84_0001, // s_cbranch_scc0 -> WRITE
+            0x7E2E_2212, // READ: v_cvt_f32_ubyte0 v23, s18
+            0x7E24_0500, // WRITE: v_readfirstlane_b32 s18, v0
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x7E0A_0281, // v_mov_b32 v5, 1
+            0x8007_8107, // s_add_u32 s7, s7, 1
+            0xBF0A_8207, // s_cmp_lt_u32 s7, 2
+            0xBF85_FFF5, // s_cbranch_scc1 -> LOOP
+            0xD834_0000,
+            0x0000_1700, // ds_write_b32 v0, v23
+            S_ENDPGM,
+        ];
+        let loop_why = refusal(lowers(loop_words));
+        assert!(
+            loop_why.is_some(),
+            "loop back-edge clear must keep the program refused, got: {loop_why:?}"
+        );
     }
 
     #[test]
@@ -21192,12 +21662,12 @@ mod tests {
     }
 
     #[test]
-    fn a_guarded_writes_kept_value_read_outside_the_guard_is_read() {
+    fn a_guarded_writes_kept_value_with_no_form_reads_0_outside_the_guard() {
         // v1 holds the timestamp where s0 == 0 (no DXIL form) and 0 elsewhere. Lane 0 then
         // writes 2 to it under `v_cmpx`; the other lanes keep it. Read after EXEC is restored,
-        // the other lanes of s0 == 0 read the timestamp: refused (#5; they read 0, the shortcut
-        // of a7fc47af). Read under the write's own EXEC (copied to v2 there), only lane 0 reads
-        // it: translated.
+        // the other lanes of s0 == 0 read 0 for the timestamp (a guess: #5 refused this, which
+        // cost about 1,450 of the title's programs). Read under the write's own EXEC (copied to
+        // v2 there), only lane 0 reads it. Both translate.
         let refusal = |code: &[u32]| match lowers(code, 1 << 7) {
             Ok(()) => None,
             Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
@@ -21222,8 +21692,7 @@ mod tests {
                 S_ENDPGM,
             ]
         };
-        let outside = refusal(&program(0xBF80_0000, 0x7D84_0280)); // s_nop 0; v1
-        assert!(outside.is_some(), "a kept timestamp read outside the guard translated");
+        assert_eq!(refusal(&program(0xBF80_0000, 0x7D84_0280)), None); // s_nop 0; v1
         // v_mov_b32 v2, v1; v2
         assert_eq!(refusal(&program(0x7E04_0301, 0x7D84_0480)), None);
         // Two writes under complementary guards (an if/else made straight): every lane that
@@ -21245,10 +21714,10 @@ mod tests {
             S_ENDPGM,
         ];
         assert_eq!(refusal(&both), None);
-        // Only the first of them: the lanes from 16 up read the timestamp.
+        // Only the first of them: the lanes from 16 up read 0 for the timestamp.
         let mut one = both;
         one[8] = 0xBF80_0000; // s_nop 0
-        assert!(refusal(&one).is_some(), "a kept timestamp read outside the guard translated");
+        assert_eq!(refusal(&one), None);
         // The same writes reaching the read through a join (a uniform branch around another
         // write): the edge brings what every lane wrote, no timestamp.
         let joined = [
@@ -21273,12 +21742,14 @@ mod tests {
         assert_eq!(refusal(&joined), None);
         let mut joined_one = joined;
         joined_one[8] = 0xBF80_0000; // s_nop 0
-        assert!(refusal(&joined_one).is_some(), "a kept timestamp joined and read translated");
+        assert_eq!(refusal(&joined_one), None);
     }
 
-    /// A program's refusal, if any ([`lowers`] with the group id in s0).
+    /// A program's refusal, if any ([`lowers`] with the group id in s0), or "a kept value with
+    /// no form" where a lane reads 0 for one (#135's reads; #5 refused them, a guess now reads 0).
     fn kept_refusal(code: &[u32]) -> Option<&'static str> {
         match lowers(code, 1 << 7) {
+            Ok(()) if super::KEPT_ZEROS.get() > 0 => Some("a kept value with no form"),
             Ok(()) => None,
             Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
             Err(error) => panic!("{error}"),
@@ -22057,5 +22528,75 @@ mod tests {
             let err = run(inst).expect_err(label);
             assert!(err.to_string().contains(want), "{label}: {err}");
         }
+    }
+
+    #[test]
+    fn barrier_reads_checks_initialized_thread_ids_vop3_modifiers_and_pair_opcodes() {
+        // Phase 0 writes LDS word `read_word` (bytes `read_word..read_word + 4`); after `s_barrier`,
+        // phase 1 reads `read_word` with `ds_read_b32 v2, v3` and runs `extra` (another LDS write).
+        let holds = |read_word: u16, extra: &[u32], cs: ComputeIo| {
+            let mut w = vec![
+                0x7E06_0280, // v_mov_b32 v3, 0
+                0xD834_0000 | u32::from(read_word),
+                0x0000_0003, // ds_write_b32 v3, v0 offset:read_word
+                0xBF8A_0000, // s_barrier
+                0xD8D8_0000 | u32::from(read_word),
+                0x0200_0003, // ds_read_b32 v2, v3 offset:read_word
+            ];
+            w.extend_from_slice(extra);
+            w.push(S_ENDPGM);
+            let code: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let p = ir::build(&code, false, 16).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let read_val = p.blocks[0]
+                .insts
+                .iter()
+                .find(|i| i.name() == "ds_read_b32")
+                .unwrap()
+                .writes[0]
+                .1;
+            super::barrier_reads(&p, &st, &cs).contains(&read_val)
+        };
+
+        let one_id = ComputeIo { rsrc2: 1 << 15, threads: [64, 1, 1] };
+        let two_ids = ComputeIo { rsrc2: 1 << 15 | 1 << 11, threads: [64, 1, 1] };
+
+        // `4 * v0` with `threads[0] == 64` covers `0..256` (`threads[0] - 1 == 63`, not `1023`),
+        // so word `256` is untouched while word `252` is covered.
+        let write_4_v0 = [
+            0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+            0xD834_0000,
+            0x0000_0004, // ds_write_b32 v4, v0
+        ];
+        assert!(holds(256, &write_4_v0, one_id));
+        assert!(!holds(252, &write_4_v0, one_id));
+
+        // `v1` is uninitialized when `thread_id_vgprs() == 1` (`rsrc2` bits 12:11 == 0), so
+        // `12 * v1 + 4` has no bound; with `thread_id_vgprs() == 2` and `threads[1] == 1`, `v1` is
+        // bounded by `0`, so `12 * v1 + 4` starts at byte 4 and misses word 0.
+        let write_12_v1_plus_4 = [
+            0x1608_028C, // v_mul_u32_u24 v4, 12, v1
+            0xD834_0004,
+            0x0000_0004, // ds_write_b32 v4, v0 offset:4
+        ];
+        assert!(!holds(0, &write_12_v1_plus_4, one_id));
+        assert!(holds(0, &write_12_v1_plus_4, two_ids));
+
+        // VOP3 `v_mov_b32` without modifiers keeps `v0`'s bound; `neg` (`-v0`, `-0.0 == 0x8000_0000`)
+        // and `abs` (`|v0|`) are refused in `most()` and `constant()`.
+        let vop3_plain = [0xD581_0004, 0x0000_0100, 0x3408_0882, 0xD834_0004, 0x0000_0004];
+        let vop3_neg = [0xD581_0004, 0x2000_0100, 0x3408_0882, 0xD834_0004, 0x0000_0004];
+        let vop3_abs = [0xD581_0104, 0x0000_0100, 0x3408_0882, 0xD834_0004, 0x0000_0004];
+        assert!(holds(0, &vop3_plain, one_id));
+        assert!(!holds(0, &vop3_neg, one_id));
+        assert!(!holds(0, &vop3_abs, one_id));
+
+        // `span()` pair opcodes:
+        // - `ds_write2_b32 v3, v0, v0 offset0:1 offset1:2` (`v3 == 0`) covers bytes `4..12` (misses 0).
+        // - `ds_add_src2_u32 v3 offset0:1 offset1:1` is rejected (`src2` is not a `write2` pair).
+        // - `ds_condxchg32_rtn_b64 v[6:7], v3, v[8:9] offset:4` uses a 16-bit byte offset (`4..12`, misses 0).
+        assert!(holds(0, &[0xD838_0201, 0x0000_0003], one_id));
+        assert!(!holds(0, &[0xDA00_0101, 0x0000_0003], one_id));
+        assert!(holds(0, &[0xD9F8_0004, 0x0600_0803], one_id));
     }
 }

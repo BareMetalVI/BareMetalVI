@@ -1312,6 +1312,137 @@ fn descriptor_words_at_an_index_translate() {
     }
 }
 
+/// A per-lane `global_load_dword` of the resource heap's own bytes (the 32-bit heap base plus
+/// each lane's index times 32, as the console compiler reads a heap-indexed buffer's record count
+/// for `GetDimensions`) reads the host's view addresses at the same byte offset. It used to
+/// refuse as "a root UAV or typed root view". Dwords the table does not hold as the console's
+/// (dword 1, dwords 4-7, also across 2^32 from a negative offset), an offset not known to be whole
+/// descriptors (a shift some lanes skip under a narrower EXEC), an address register (or a copy
+/// of it, or its high half) written in fewer lanes than the load, a dword read not 4-byte aligned
+/// and a read before the heap stay refused.
+#[test]
+fn a_per_lane_read_of_the_resource_heaps_bytes_takes_the_view_addresses() {
+    const DWORD: u32 = 0xDC30_8000; // global_load_dword v3, v[1:2], off offset:<low 12 bits>
+    const DWORDX2: u32 = 0xDC34_8000; // global_load_dwordx2 v[3:4], v[1:2], off offset:<low 12 bits>
+    let program = |body: &[u32], load: u32, offset: i32, tail: &[u32]| {
+        let mut ops = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the result UAV)
+            0x7E04_0280, // v_mov_b32 v2, 0 (the address high)
+        ];
+        ops.extend(body);
+        ops.extend([
+            load | (offset as u32 & 0xFFF),
+            0x037D_0001,
+            0xBF8C_0000, // s_waitcnt 0
+            0xE070_0000,
+            0x8002_0300, // buffer_store_dword v3, off, s[8:11], 0
+        ]);
+        ops.extend(tail);
+        ops.push(0xBF81_0000); // s_endpgm
+        bytes_of(&ops)
+    };
+    let indexed = |shift: u32| {
+        [
+            0x3402_0080 | shift, // v_lshlrev_b32 v1, shift, v0
+            0x4A02_0206,         // v_add_nc_u32 v1, s6, v1 (the heap base)
+        ]
+    };
+    const BASE: [u32; 1] = [0x7E02_0206]; // v_mov_b32 v1, s6 (the heap base, no index)
+    // v1 = v0, then v1 = v0 << 5 only where v0 < 4: the other lanes keep v0.
+    const NARROWED: [u32; 5] = [
+        0x7E02_0300, // v_mov_b32 v1, v0
+        0x7D88_0084, // v_cmp_gt_u32 vcc_lo, 4, v0
+        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+        0x3402_0085, // v_lshlrev_b32 v1, 5, v0
+        0x4A02_0206, // v_add_nc_u32 v1, s6, v1
+    ];
+    const RESTORE: u32 = 0x887E_0C7E; // s_or_b32 exec_lo, exec_lo, s12
+    let lowered = |code: Vec<u8>| {
+        let table = RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        };
+        let heap = RootParam { root: RootType::ResourceHeap, user_data: 6, slot: 1, ..table };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 5,
+            layout: vec![table, heap],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [32, 1, 1] }),
+            code,
+        };
+        let p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower::lower(&Parts {
+            native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
+            atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
+            wave32_host: false, zero_copy_memory: true, view_marks: false,
+            rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
+        })
+    };
+    let l = lowered(program(&indexed(5), DWORD, 8, &[])).expect("a record count read per lane from the heap translates");
+    assert!(l.view_addresses, "it reads the host's view addresses");
+    // At the heap base alone, the view addresses' load takes the console's byte offset as it is.
+    let l = lowered(program(&BASE, DWORD, 8, &[])).expect("the first descriptor's record count translates");
+    let offsets: Vec<_> = l.raw_loads.iter().map(|(_, args)| args.get(2).copied().flatten()).collect();
+    assert_eq!(offsets, [Some(8)], "{:?}", l.raw_loads);
+    // The previous descriptor's record count, at a negative offset.
+    lowered(program(&indexed(5), DWORD, -24, &[])).expect("dword 2 at a negative offset translates");
+    // Under the same EXEC as the shift, every lane the load runs in was shifted.
+    lowered(program(&NARROWED, DWORD, 8, &[RESTORE])).expect("a load under the shift's own EXEC translates");
+    // A copy of the address register, written in every lane, is followed.
+    const COPIED: [u32; 3] = [
+        0x3402_0085, // v_lshlrev_b32 v1, 5, v0
+        0x4A08_0206, // v_add_nc_u32 v4, s6, v1 (the heap base)
+        0x7E02_0304, // v_mov_b32 v1, v4
+    ];
+    lowered(program(&COPIED, DWORD, 8, &[])).expect("a copied heap address translates");
+    // EXEC restored before the load: the lanes the shift skipped load at the base plus v0.
+    let shift_narrowed = [&NARROWED[..4], &[RESTORE, NARROWED[4]]].concat();
+    // The shift in every lane, the heap base added under v0 < 4: the other lanes load at v0 << 5.
+    let base_narrowed = [0x3402_0085, NARROWED[1], NARROWED[2], NARROWED[4], RESTORE];
+    // The same through a copy of the address made under v0 < 4.
+    let copy_narrowed = [COPIED[0], COPIED[1], NARROWED[1], NARROWED[2], COPIED[2], RESTORE];
+    // The address high written under v0 < 4 (proved for the lanes the move wrote only).
+    let high_narrowed = [&indexed(5)[..], &[NARROWED[1], NARROWED[2], 0x7E04_0280, RESTORE]].concat();
+    for (body, load, offset, tail, why) in [
+        (&base_narrowed[..], DWORD, 8, &[][..], "written in fewer lanes"),
+        (&copy_narrowed, DWORD, 8, &[], "written in fewer lanes"),
+        (&high_narrowed, DWORD, 8, &[], "written in fewer lanes"),
+        // The host's raw load reads 4-byte aligned dwords: offset 10 would read 8.
+        (&indexed(5), DWORD, 10, &[], "not 4-byte aligned"),
+        (&indexed(5), DWORD, 4, &[], "dword 1"),
+        (&indexed(5), DWORD, 16, &[], "a dword past a buffer's descriptor"),
+        // Dwords 7 and 0: the last byte wraps past 2^32.
+        (&indexed(5), DWORDX2, -4, &[], "a dword past a buffer's descriptor"),
+        (&indexed(2), DWORD, 8, &[], "not in whole descriptors"),
+        (&shift_narrowed, DWORD, 8, &[], "not in whole descriptors"),
+        (&BASE, DWORD, -24, &[], "before the resource heap"),
+    ] {
+        let e = lowered(program(body, load, offset, tail)).err().unwrap_or_else(|| panic!("{why}: lowered"));
+        assert!(format!("{e:?}").contains(why), "{why}: {e:?}");
+    }
+}
+
 #[test]
 fn refusal2_pixel_system_inputs_lower_when_declared() {
     // Reads v0..v6 = Position.xyzw, FrontFace, Ancillary, SampleCoverage
@@ -1458,6 +1589,13 @@ fn lds_instructions_addressed_by_m0_translate() {
         matches!(err, Some(ShaderError::Unsupported { what: super::lower::DIVERGENT_EXCHANGE, .. })),
         "{err:?}"
     );
+    // Lockstep's paired form runs each console wave in one host wave, two lanes a thread: the
+    // divergent append is one atomic per host wave, of both lanes' valid counts (values:
+    // `console_tests`).
+    let paired = Options { paired_waves: true, ..host32 };
+    for threads in [128, 256] {
+        translate_with(&div_prog(threads), paired).unwrap();
+    }
 }
 
 /// Some of the title's compute programs append to a counter in LDS without setting M0 (the counter
@@ -3589,6 +3727,20 @@ fn a_32_lane_program_runs_in_lockstep_with_a_barrier_every_wave_reaches_once() {
     emit_cs(&both, false, 32, false).unwrap();
     let err = emit_cs(&both, false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
+
+    // An early-exit block that writes LDS or memory before `s_endpgm` is not `free`: Metal does
+    // not order an exiting simdgroup's writes against waves released from the barrier (#145).
+    for (label, exit_write, lds) in [
+        ("ds_write_b32 on early exit", &[0xD834_0000u32, 0x0000_0001][..], true),
+        ("global_store_dword on early exit", &[0xDC70_8000u32, 0x0002_0001][..], false),
+    ] {
+        let mut with_write = body.clone();
+        let end = with_write.len() - 1;
+        with_write.splice(end..end, exit_write.iter().copied());
+        emit_cs(&with_write, false, 32, lds).unwrap();
+        let err = emit_cs(&with_write, false, 64, lds).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{label}: {err:?}");
+    }
 }
 
 /// Every lane writes LDS word 0 and the group reads it back after a barrier: a first lane read
@@ -3626,7 +3778,7 @@ fn a_flag_word_past_a_per_thread_array_is_read_alike_by_the_group() {
         panic!("{e}");
     }
     let err = emit_cs(&program(0), false, 64, true).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(err.contains("barrier"), "{err:?}");
+    assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
 }
 
 /// A barrier behind a branch on a user SGPR, with another after the join: every wave of the
@@ -3653,22 +3805,41 @@ fn a_barrier_behind_a_branch_the_whole_group_takes_alike_runs_in_lockstep() {
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
 }
 
-/// A scalar loop counted up to a user SGPR, then a barrier behind a branch on a user SGPR and
-/// one after the join, and further on a branch on a first lane read of a VGPR with no barrier
-/// behind it (the tiled lighting's light loop, `7675b795738af176`, issue #1). The loop's counter
-/// is a join of different values, but every wave leaves the loop at the same pass, so the waves
-/// reach the barrier alike: the branch that splits them comes later and decides no edge into
-/// the loop. With the bound a first lane read of a VGPR, each wave counts to its own: refused.
+/// A scalar loop counted up to a user SGPR or a constant-buffer `s_buffer_load_dword`, then a
+/// barrier behind a branch on a user SGPR and one after the join, and further on a branch on a
+/// first lane read of a VGPR with no barrier behind it (the tiled lighting's light loop,
+/// `7675b795738af176`, issues #1 and #145). The loop's counter is a join of different values,
+/// but every wave leaves the loop at the same pass, so the waves reach the barrier alike: the
+/// branch that splits them comes later and decides no edge into the loop. With the bound a first
+/// lane read of a VGPR, each wave counts to its own: refused.
 #[test]
 fn a_barrier_after_a_scalar_loop_to_a_uniform_bound_runs_in_lockstep() {
-    let program = |own_bound: bool| {
+    let program = |own_bound: bool, cbv_bound: bool| {
         let mut w = SPILLED_JOIN_32.to_vec();
         let end = w.len() - 1;
-        let mut tail = vec![
+        let mut tail = Vec::new();
+        if cbv_bound {
+            tail.extend([
+                0xBE90_0400, // s_mov_b64 s[16:17], s[0:1]
+                0xBE92_03C1, // s_mov_b32 s18, -1
+                0xBE93_03FF,
+                0x3001_4FAC, // s_mov_b32 s19, 0x30014fac
+                0xF420_0388,
+                0xFA00_0000, // s_buffer_load_dword s14, s[16:19], 0
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            ]);
+        }
+        tail.extend([
             0x7E18_0500, // v_readfirstlane_b32 s12, v0
             0xBE8D_0380, // s_mov_b32 s13, 0
             0x808D_810D, // LOOP: s_add_u32 s13, s13, 1
-            if own_bound { 0xBF09_0C0D } else { 0xBF09_040D }, // s_cmp_ge_u32 s13, s12 / s4
+            if own_bound {
+                0xBF09_0C0D // s_cmp_ge_u32 s13, s12
+            } else if cbv_bound {
+                0xBF09_0E0D // s_cmp_ge_u32 s13, s14
+            } else {
+                0xBF09_040D // s_cmp_ge_u32 s13, s4
+            },
             0xBF84_FFFD, // s_cbranch_scc0 LOOP
             0xBF06_8004, // s_cmp_eq_u32 s4, 0
             0xBF85_0001, // s_cbranch_scc1 +1
@@ -3677,15 +3848,59 @@ fn a_barrier_after_a_scalar_loop_to_a_uniform_bound_runs_in_lockstep() {
             0xBF06_800C, // s_cmp_eq_u32 s12, 0
             0xBF85_0001, // s_cbranch_scc1 +1
             0xBF80_0000, // s_nop 0
-        ];
-        w.splice(end..end, tail.drain(..));
+        ]);
+        w.splice(end..end, tail);
         w
     };
-    if let Err(e) = emit_cs(&program(false), false, 64, false) {
+    if let Err(e) = emit_cs(&program(false, false), false, 64, false) {
         panic!("{e}");
     }
-    let err = emit_cs(&program(true), false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    let err = emit_cs(&program(true, false), false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
+
+    // Bound loaded via `s_buffer_load_dword` from a root CBV at `s[0:1]` (`7675b795738af176`'s
+    // constant-buffer light count; rests on `group_split`'s uniform-SMEM-load guess, #145).
+    let cbv_words = program(false, true);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            root_const(2, 3),
+        ],
+        used: vec![crate::native::UsedResource {
+            kind: crate::native::ResourceType::Cbv,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [64, 1, 1] }),
+        code: bytes_of(&cbv_words),
+    };
+    let p = ir::build(&native.code, false, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0; 16]);
+    empty.extend([1, 0, 0, 0]);
+    empty.extend(32u32.to_le_bytes());
+    empty.extend(0u32.to_le_bytes());
+    let c = Container::parse(&empty).unwrap();
+    super::emit_with(&c, &native, &p, &st, &io, &res, Options { wave32_host: true, ..Options::default() })
+        .expect("s_buffer_load_dword loop bound runs in lockstep");
 }
 
 #[test]

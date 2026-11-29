@@ -1231,6 +1231,33 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
     let uint_out = f.get(0x2_1000, 5);
     assert_eq!((uint_out[0], uint_out[4]), (uint_in[0], 16), "R32_UINT readback and dimensions");
 
+    // A view that starts 1, 2 or 3 elements into a 16-byte unit (the room's R32 views at +4, +8
+    // and +12 bytes): the texture buffer starts at the unit and the entry carries the element
+    // offset, which the shader adds, so element 1 is the view's, not the unit's.
+    for first in 1..4u32 {
+        f.put(0x2_0000, &[0u32; 24]);
+        f.put(0x2_1000, &[0u32; 8]);
+        let mut view_off = [0u32; 16];
+        (view_off[0], view_off[1], view_off[2], view_off[4]) = (42, 1, first, 16);
+        [view_off[10], view_off[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+        crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view_off, start);
+        assert!(t.host.mirror(start).unwrap());
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&pso_fmt);
+        l.set_compute_root_table(0, &heap, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        let mut want = [0u32; 8];
+        want[first as usize + 1] = uint_in[0];
+        assert_eq!(f.get(0x2_0000, 8), want, "view at +{} bytes: element 1 stored", first * 4);
+        let out = f.get(0x2_1000, 5);
+        // Limit: the size (`num_records`, the converter's GetDimensions) is the texture buffer's
+        // width, which holds the skipped elements too, so it is 16 + `first`. The fix (subtract
+        // the entry's element offset, metadata bits 32-39) belongs in the translator.
+        assert_eq!((out[0], out[4]), (uint_in[0], 16 + first), "view at +{} bytes: readback and dimensions", first * 4);
+    }
+
     // Format-converting typed UAVs: `R8G8B8A8_UNORM` (28) and `R16G16B16A16_FLOAT` (10).
     f.put(0x2_0000, &[0u32; 16]);
     f.put(0x2_1000, &[0u32; 8]);
@@ -1347,7 +1374,7 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
         ((-1.0f32).to_bits(), 1.0f32.to_bits(), 8),
         "R16G16_SNORM readback + getDimensions"
     );
-    assert_eq!(t.host.typed_views(), 9, "one promotion per tested typed descriptor");
+    assert_eq!(t.host.typed_views(), 12, "one promotion per tested typed descriptor");
     assert_eq!(t.host.live_typed_views(), 1, "only 1 entry holds a typed view at the end");
 
     // A typed view over a committed buffer (host memory no pool holds) is made over the host's

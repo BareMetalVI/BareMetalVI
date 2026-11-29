@@ -335,17 +335,20 @@ mod tests {
 
     #[test]
     fn late_register_tls_populates_already_live_threads() {
+        // A registration lasts as long as the process: every thread that makes its TEB later
+        // copies `INIT`, in this test binary too. So the template's data must outlive this test
+        // (#148: on this test's stack, other tests' new threads read a freed stack and crashed).
+        static INIT: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
         let teb = current();
-        let init: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-        let mut tls_index: u32 = u32::MAX;
         let template = TlsTemplate {
-            start: init.as_ptr() as usize,
-            end: init.as_ptr() as usize + init.len(),
+            start: INIT.as_ptr() as usize,
+            end: INIT.as_ptr() as usize + INIT.len(),
             zero_fill: 8,
-            index_at: (&mut tls_index as *mut u32) as usize,
+            index_at: Box::leak(Box::new(u32::MAX)) as *mut u32 as usize,
         };
         let index = register_tls(template);
-        assert_eq!(tls_index, index);
+        // SAFETY: `register_tls` wrote the index through `index_at`.
+        assert_eq!(unsafe { (template.index_at as *const u32).read() }, index);
 
         // SAFETY: `teb` is this thread's live TEB and `OFF_TLS_ARRAY` points to its TLS array.
         let block = unsafe {
@@ -353,9 +356,9 @@ mod tests {
             (*array.add(index as usize)).load(Ordering::Acquire) as *const u8
         };
         assert!(!block.is_null(), "live thread must receive a TLS block for late-loaded DLL");
-        // SAFETY: `block` has `init.len() + zero_fill` bytes allocated by `alloc_tls_block`.
+        // SAFETY: `block` has `INIT.len() + zero_fill` bytes allocated by `alloc_tls_block`.
         let bytes = unsafe { std::slice::from_raw_parts(block, 16) };
-        assert_eq!(&bytes[..8], &init);
+        assert_eq!(&bytes[..8], &INIT);
         assert_eq!(&bytes[8..16], &[0u8; 8]);
     }
 

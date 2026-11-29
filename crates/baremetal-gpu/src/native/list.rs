@@ -1508,6 +1508,68 @@ struct State<B: GraphicsBackend> {
     draw: DrawState,
 }
 
+/// The most groups one direct dispatch or mesh dispatch may ask for in all, and the most
+/// instances and vertices (or indices) in all one direct draw may: the GPU gate's limits on an
+/// indirect record (baremetal-metal `GATE`), kept on direct calls too (#20). A count past them is
+/// what a title left unfinished or misread; Metal would run it, and the queue (and on a 16 GB Mac
+/// the WindowServer, then the kernel) waits for ever. A guard of ours, not a console rule. Guess:
+/// none of the title's direct calls comes near (9,192 groups at most in its indirect records here).
+pub(crate) const MAX_GROUPS: u64 = 1 << 22;
+pub(crate) const MAX_INSTANCES: u64 = 1 << 20;
+pub(crate) const MAX_VERTICES: u64 = 1 << 26;
+
+/// The kinds of direct work the caps drop (`capped`): dispatch, draw, mesh dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Capped {
+    Dispatch,
+    Draw,
+    Mesh,
+}
+
+static CAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether direct `groups` ask for more than [`MAX_GROUPS`] in all.
+pub(crate) fn groups_over_cap(groups: [u64; 3]) -> bool {
+    groups.iter().map(|&g| u128::from(g)).product::<u128>() > u128::from(MAX_GROUPS)
+}
+
+/// The kind of a direct draw call over the caps, if it is.
+pub(crate) fn draw_over_cap(call: &DrawCall) -> Option<Capped> {
+    let many = |vertices: u32, instances: u32| {
+        u64::from(instances) > MAX_INSTANCES || u64::from(vertices) * u64::from(instances) > MAX_VERTICES
+    };
+    match *call {
+        DrawCall::Arrays { vertex_count, instance_count, .. } => many(vertex_count, instance_count).then_some(Capped::Draw),
+        DrawCall::Indexed { index_count, instance_count, .. } => many(index_count, instance_count).then_some(Capped::Draw),
+        DrawCall::Mesh { groups } => groups_over_cap(groups.map(u64::from)).then_some(Capped::Mesh),
+        // An indirect record's draw (#13): its counts are only known on the GPU, past the caps.
+        DrawCall::Rects | DrawCall::InstancedRect => None,
+    }
+}
+
+/// Counts one call of `kind` dropped by the caps; the first of each kind is logged with what it
+/// asked for. Returns whether this one was logged.
+pub(crate) fn note_capped(kind: Capped, asked: &dyn std::fmt::Debug) -> bool {
+    let first = CAPPED[kind as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+    if first {
+        tracing::warn!(
+            ?kind,
+            ?asked,
+            max_groups = MAX_GROUPS,
+            max_instances = MAX_INSTANCES,
+            max_vertices = MAX_VERTICES,
+            "a direct call asks for more work than any of the title's should: it runs nothing (logged once per kind; the count is `capped_*` in the stats line)"
+        );
+    }
+    first
+}
+
+/// Direct dispatches, draws and mesh dispatches the caps dropped so far.
+#[cfg(target_os = "macos")]
+pub(crate) fn capped() -> [u64; 3] {
+    CAPPED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 pub struct NativeList<B: GraphicsBackend> {
     pub(super) cmds: Vec<Cmd<B>>,
     /// Pass-trace lines (`BAREMETAL_TRACE_PASSES`), each with the command count when it was recorded;
@@ -1862,6 +1924,11 @@ impl<B: GraphicsBackend> NativeList<B> {
         if indirect.is_none() && groups.contains(&0) {
             return Ok(());
         }
+        // An indirect record is capped on the GPU, by the gate.
+        if indirect.is_none() && groups_over_cap(groups.map(|g| g as u64)) {
+            note_capped(Capped::Dispatch, &groups);
+            return Ok(());
+        }
         self.cmds.push(Cmd::Dispatch {
             pso,
             root: self.state.compute_root.clone(),
@@ -2107,11 +2174,15 @@ impl<B: GraphicsBackend> NativeList<B> {
             DrawCall::Mesh { groups } => groups.contains(&0),
             DrawCall::Rects | DrawCall::InstancedRect => false,
         };
-        if empty {
+        let capped = draw_over_cap(&call);
+        if empty || capped.is_some() {
             self.state
                 .graphics
                 .as_ref()
                 .ok_or("draw without a graphics pipeline")?;
+            if let (false, Some(kind)) = (empty, capped) {
+                note_capped(kind, &call);
+            }
             return Ok(());
         }
         self.draw_from(call, None, None)
@@ -2284,5 +2355,79 @@ impl<B: GraphicsBackend> NativeList<B> {
             first_instance,
             wide,
         })
+    }
+}
+
+/// The caps on direct work (#20), on a list of the CPU-only `Recording` backend: no GPU runs.
+#[cfg(all(test, target_os = "macos"))]
+mod cap_tests {
+    use super::*;
+    use crate::native::host::mirror_tests::Recording;
+
+    fn list() -> NativeList<Recording> {
+        let mut l = NativeList::<Recording>::default();
+        l.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [64, 1, 1], binding: None }));
+        l.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        l.set_index_buffer(0x1000, true);
+        l
+    }
+
+    #[test]
+    fn work_up_to_the_caps_is_recorded() {
+        let mut l = list();
+        l.dispatch(1 << 11, 1 << 11, 1).unwrap();
+        l.dispatch(9192, 1, 1).unwrap();
+        l.draw_instanced(1 << 6, 1 << 20, 0, 0).unwrap();
+        l.draw_indexed_instanced(1 << 26, 1, 0, 0, 0).unwrap();
+        l.dispatch_mesh(1 << 22, 1, 1).unwrap();
+        assert_eq!(l.cmds.len(), 5);
+    }
+
+    #[test]
+    fn a_direct_call_past_a_cap_records_nothing_and_is_counted() {
+        let before = capped();
+        let mut l = list();
+        // The garbage of #20's record, as direct counts.
+        l.dispatch(3_190_467_240, 1_051_372_204, 2_139_095_039).unwrap();
+        l.dispatch(1 << 11, 1 << 11, 2).unwrap();
+        l.dispatch_threads([u32::MAX, u32::MAX, 1]).unwrap();
+        l.draw_instanced(3, 864_026_624, 0, 0).unwrap();
+        l.draw_instanced((1 << 26) + 1, 1, 0, 0).unwrap();
+        l.draw_indexed_instanced(1 << 14, 1 << 13, 0, 0, 0).unwrap();
+        l.dispatch_mesh(1 << 11, 1 << 11, 2).unwrap();
+        assert!(l.cmds.is_empty());
+        let after = capped();
+        assert!(after[Capped::Dispatch as usize] >= before[Capped::Dispatch as usize] + 3);
+        assert!(after[Capped::Draw as usize] >= before[Capped::Draw as usize] + 3);
+        assert!(after[Capped::Mesh as usize] >= before[Capped::Mesh as usize] + 1);
+    }
+
+    #[test]
+    fn a_capped_draw_still_needs_its_pipeline() {
+        let mut l = NativeList::<Recording>::default();
+        assert!(l.draw_instanced(3, u32::MAX, 0, 0).is_err());
+        assert!(l.dispatch(u32::MAX, u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn the_caps_are_on_the_product_and_do_not_overflow() {
+        assert!(!groups_over_cap([MAX_GROUPS, 1, 1]));
+        assert!(groups_over_cap([MAX_GROUPS + 1, 1, 1]));
+        assert!(groups_over_cap([u64::from(u32::MAX); 3]));
+        assert!(!groups_over_cap([0, u64::from(u32::MAX), u64::from(u32::MAX)]));
+        let arrays = |v, i| DrawCall::Arrays { vertex_count: v, instance_count: i, first_vertex: 0, first_instance: 0 };
+        assert_eq!(draw_over_cap(&arrays(u32::MAX, u32::MAX)), Some(Capped::Draw));
+        assert_eq!(draw_over_cap(&arrays(1, (1 << 20) + 1)), Some(Capped::Draw));
+        assert_eq!(draw_over_cap(&arrays(1 << 6, 1 << 20)), None);
+        assert_eq!(draw_over_cap(&DrawCall::Rects), None);
+    }
+
+    /// One log line per kind: only the first call of a kind is logged.
+    #[test]
+    fn only_the_first_capped_call_of_a_kind_is_logged() {
+        // Whichever test caps a mesh dispatch first logs it; after that none is.
+        note_capped(Capped::Mesh, &"first");
+        assert!(!note_capped(Capped::Mesh, &"second"));
+        assert!(!note_capped(Capped::Mesh, &"third"));
     }
 }

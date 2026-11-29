@@ -931,3 +931,34 @@ fn zero_count_draws_do_not_fail_validation() {
         s.submit(&[s.pass(vec![d1, d2, d3, d4, d5], [0.0; 4])]);
     }
 }
+
+/// A cleared depth and stencil target gives no bytes to `read_texture` (the pass trace read every
+/// such target as zero this way); `debug_read_depth` reads its depth plane.
+#[test]
+fn a_depth_target_is_read_through_a_blit() {
+    let Some(m) = backend() else { return };
+    for format in [Format::D32FloatS8, Format::D32Float] {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, W, W);
+        d.render_target = true;
+        let color = m.create_texture(&d).unwrap();
+        d.format = format;
+        let depth = m.create_texture(&d).unwrap();
+        let q = m.create_queue().unwrap();
+        let f = m.create_fence(0).unwrap();
+        let pass = Pass::Render(RenderPass {
+            color: vec![ColorTarget { texture: &color, clear: Some([0.0; 4]) }],
+            depth: Some(DepthTarget { texture: &depth, clear: Some(0.25), clear_stencil: Some(0) }),
+            draws: vec![],
+            barrier_before: true,
+        });
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[pass], signals: &[(&f, 1)] }).unwrap();
+        assert!(m.wait(&f, 1, 10_000), "GPU did not finish");
+        let mut out = vec![0u8; W * W * 4];
+        m.read_texture(&depth, 0, 0, &mut out, W * 4, 0);
+        // Metal gives a combined depth and stencil texture no bytes this way (a plain depth one it does).
+        assert_eq!(out.iter().any(|&b| b != 0), format == Format::D32Float, "{format:?}");
+        out.fill(0);
+        assert_eq!(m.debug_read_depth(&depth, &mut out), Some(4), "{format:?}");
+        assert!(out.chunks_exact(4).all(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0.25), "{format:?}");
+    }
+}
