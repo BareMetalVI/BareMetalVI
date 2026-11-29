@@ -8735,6 +8735,26 @@ impl<'a> Lower<'a> {
     ) -> Result<(Vec<(u32, V)>, bool), Why> {
         let src = Source::Loaded { load: site, first };
         let used = self.used_kind(&src);
+        // DXIL has no size query for a constant buffer, but the view address table holds a
+        // constant buffer view's four console words (`descriptors::constant_words`, #40), and a
+        // buffer's of any kind: those are the descriptor's dwords, as `view_addresses` reads them.
+        // A scalar-loaded buffer of unknown kind is read the same way. Returned before
+        // `self.handle`, so no SRV-class handle is made for a CBV slot.
+        let smem = matches!(self.x.p.blocks[at.0].insts[at.1].fields, Fields::Smem { .. });
+        if used.is_some_and(|u| u.kind == ResourceType::Cbv) || (smem && used.is_none()) {
+            let views = self.s.view_addresses_handle();
+            let index = self.heap_index(site, first, false)?;
+            let c = self.cur;
+            let five = self.s.m.i32(5);
+            let base = self.s.m.bin(c, Bin::Shl, index, five);
+            let mut words = Vec::with_capacity(4);
+            for k in 0..4 {
+                let w = self.s.m.i32(4 * k);
+                let at = self.s.m.bin(c, Bin::Add, base, w);
+                words.push((k, self.raw_dword(views, at)));
+            }
+            return Ok((words, false));
+        }
         let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
         let un = ui.name();
         let uav = un.contains("store")
@@ -20779,9 +20799,9 @@ mod tests {
     }
 
     /// One `s_load_dwordx8` holding a buffer SRV whose record count is read as data alongside a
-    /// constant buffer used only by `s_buffer_load_dword` lowers in either slot order, while a
-    /// read of the CBV's own dwords as data still reports the CBV refusal and a read of the SRV's
-    /// unbuilt format dword still reports the buffer-format refusal (#164).
+    /// constant buffer used only by `s_buffer_load_dword` lowers in either slot order, a read of
+    /// the CBV's own dwords as data lowers from the view address table (#14), and a read of the
+    /// SRV's unbuilt format dword still reports the buffer-format refusal (#164).
     #[test]
     fn srv_size_field_beside_cbv_in_one_load_lowers() {
         let program = |srv_at_zero: bool, read_sgpr: u32| -> Vec<u32> {
@@ -20837,17 +20857,13 @@ mod tests {
         ];
         lower_with(&program(false, 14), layout(), used_cbv_first.clone()).unwrap();
 
-        // Reading a CBV dword (s14 when CBV@4, s10 when CBV@0) still reports the CBV refusal.
-        for (srv_at_zero, bad_sgpr, used) in [
+        // Reading a CBV dword (s14 when CBV@4, s10 when CBV@0) lowers too: the view address
+        // table holds the CBV's console words (#14).
+        for (srv_at_zero, cbv_sgpr, used) in [
             (true, 14, used_srv_first),
             (false, 10, used_cbv_first),
         ] {
-            let why = refusal(lower_with(&program(srv_at_zero, bad_sgpr), layout(), used));
-            assert!(
-                why.as_deref()
-                    .is_some_and(|w| w.contains("a constant buffer's descriptor read as data")),
-                "{why:?}"
-            );
+            lower_with(&program(srv_at_zero, cbv_sgpr), layout(), used).unwrap();
         }
     }
 
@@ -20855,7 +20871,7 @@ mod tests {
     /// 11) that only `s_buffer_load_dword` reads, which the resource pass records as a resource
     /// used at that scalar load: the image's size field read as data lowers, and the scalar
     /// load's descriptor operand does not count as reading the CBV as data. Reading a CBV dword
-    /// as data still reports the CBV refusal.
+    /// as data lowers too, from the view address table.
     #[test]
     fn image_size_field_beside_cbv_in_one_load_lowers() {
         let program = |read_sgpr: u32| {
@@ -20895,13 +20911,8 @@ mod tests {
         let used = || vec![entry(ResourceType::Srv, 0, 8, 0), entry(ResourceType::Cbv, 8, 4, 0)];
         // s14: the image's dword 2 (width's high bits and height).
         lower_with(&program(14), layout(), used()).unwrap();
-        // s20: the CBV's dword 0.
-        let why = refusal(lower_with(&program(20), layout(), used()));
-        assert!(
-            why.as_deref()
-                .is_some_and(|w| w.contains("a constant buffer's descriptor read as data")),
-            "{why:?}"
-        );
+        // s20: the CBV's dword 0, from the view address table (#14).
+        lower_with(&program(20), layout(), used()).unwrap();
     }
 
     /// A narrower data-only `s_load_dwordx4` that borrows `uses` from a wider `s_load_dwordx8` at
