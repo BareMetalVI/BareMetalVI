@@ -499,7 +499,7 @@ impl Structured {
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true, false, false)
+    structure_as(program, true, false, false, false)
 }
 
 /// The per-lane form with a pixel's discarded lanes taken out of the live
@@ -507,13 +507,13 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// what a program needs whose discarded lanes would read values no
 /// surviving lane does (see [`Structured::discards`]).
 pub fn killing(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, false, false, false)
+    structure_as(program, false, false, false, false)
 }
 
 /// Every lane follows the console's wave-wide branches; EXEC guards vector work.
 /// A join cannot assume that arriving lanes have their EXEC bit set.
 pub fn structure_console(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, false, true, false)
+    structure_as(program, false, true, false, false)
 }
 
 /// The form a console wave run in lockstep takes (`emit/lockstep.rs`): every branch tests a
@@ -521,13 +521,22 @@ pub fn structure_console(program: &Program) -> Result<Structured, ShaderError> {
 /// whole mask first, [`crate::emit`]'s `lockstep_branches`), so every lane reaches every block
 /// and each vector instruction keeps EXEC as its guard.
 pub fn lockstep(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true, false, true)
+    structure_as(program, true, false, true, false)
 }
 
-fn structure_as(program: &Program, helpers: bool, console: bool, lockstep: bool) -> Result<Structured, ShaderError> {
+/// [`lockstep`] with a swap's last XOR taken for what it gives back ([`Lanes::swap_copy`]). Tried
+/// only where every other form refuses (`emit_kept`), so what translated before is unchanged.
+pub fn lockstep_swaps(program: &Program) -> Result<Structured, ShaderError> {
+    structure_as(program, true, false, true, true)
+}
+
+fn structure_as(
+    program: &Program, helpers: bool, console: bool, lockstep: bool, swaps: bool,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
     l.console = console;
     l.lockstep = lockstep;
+    l.swaps = swaps;
     if !helpers {
         l.kills.clear();
     }
@@ -539,7 +548,7 @@ fn structure_as(program: &Program, helpers: bool, console: bool, lockstep: bool)
         let cond = l.paths()?;
         let wrong = l.wrong_joins(&cond);
         // Once a loop's back edges are known: a swap's copy of such a join is a mask after all.
-        let loops = if lockstep { l.new_loop_masks() } else { Vec::new() };
+        let loops = if swaps { l.new_loop_masks() } else { Vec::new() };
         if wrong.is_empty() && loops.is_empty() {
             return l.finish(&execs, kill_lanes, &cond);
         }
@@ -668,6 +677,8 @@ struct Lanes<'a> {
     /// In lockstep: joins at a loop header taken for data by their forward edges that a back
     /// edge brings a lane mask to ([`Lanes::swap_copy`]).
     loop_masks: Set<Value>,
+    /// [`lockstep_swaps`]: a swap's last XOR is what it gives back.
+    swaps: bool,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
@@ -752,6 +763,7 @@ impl<'a> Lanes<'a> {
             phis,
             unresolved: HashSet::new(),
             loop_masks: Set::default(),
+            swaps: false,
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -1223,12 +1235,12 @@ impl<'a> Lanes<'a> {
         Some((lo, hi))
     }
 
-    /// [`Self::copy_key`] in lockstep, where a swap's last XOR is what it gives back, a lane mask
+    /// [`Self::copy_key`] in [`lockstep_swaps`], where a swap's last XOR is what it gives back, a lane mask
     /// only if that is (see `mask`). Not where that judgement rests on a join at a loop header that
     /// takes a mask round a back edge ([`Self::loop_judged`]): the copy is left to `sop`, which
     /// counts it a mask as before.
     fn swap_copy(&self, k: Key) -> Option<Key> {
-        let src = self.copy_key(k).filter(|_| self.lockstep)?;
+        let src = self.copy_key(k).filter(|_| self.swaps)?;
         (!self.loop_judged(src)).then_some(src)
     }
 
@@ -2631,7 +2643,7 @@ mod tests {
             .and_then(|i| i.write(Reg::S(12)))
             .unwrap();
         assert!(p.blocks.iter().any(|b| b.phis.iter().any(|f| f.reg == Reg::S(10))));
-        for s in [structure(&p).unwrap(), lockstep(&p).unwrap()] {
+        for s in [structure(&p).unwrap(), lockstep_swaps(&p).unwrap()] {
             assert!(s.masks.contains_key(&copy), "lockstep {}", s.lockstep);
         }
     }
@@ -2667,9 +2679,12 @@ mod tests {
             insts.find(|i| i.machine.offset == offset).and_then(|i| i.write(r)).unwrap()
         };
         let (cmp, copy) = (at(12, Reg::S(12)), at(40, Reg::S(30)));
-        let s = lockstep(&p).unwrap();
+        let s = lockstep_swaps(&p).unwrap();
         assert_eq!(s.masks.get(&copy), s.masks.get(&cmp));
         assert!(s.active.contains(&copy));
+        // The plain lockstep form, which the translation tries first, judges it as before: what
+        // translated before keeps its output (#221's review).
+        assert!(!lockstep(&p).unwrap().active.contains(&copy));
     }
 
     #[test]

@@ -737,8 +737,8 @@ fn emit_kept(
 ) -> Result<HostShader, ShaderError> {
     let r = match emit_fast(c, native, p, st, io, res, options, keep, fit) {
         Err(ShaderError::Unsupported { what, .. }) if lockstep::fits(native, st, &options) => {
-            let r = lockstep::retry(c, native, p, io, res, options);
-            if r.is_err() && what == lower::SCALAR_LANE_JOIN {
+            let r = lockstep::retry(c, native, p, io, res, options, false);
+            let r = if r.is_err() && what == lower::SCALAR_LANE_JOIN {
                 // shortcut: lanes that skipped an arm keep their own edge's scalar there, which
                 // is not the console's; until lockstep takes these programs it is what they had.
                 lower::PER_LANE_SCALAR_JOINS.set(true);
@@ -748,7 +748,10 @@ fn emit_kept(
                 fast.or(r)
             } else {
                 r
-            }
+            };
+            // Swaps judged by what they give back, only where all of the above refuses: what
+            // translated without it keeps its output (#221's review). Still refused: its reason.
+            r.or_else(|_| lockstep::retry(c, native, p, io, res, options, true))
         }
         r => r,
     };

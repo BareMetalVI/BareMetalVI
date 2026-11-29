@@ -55,7 +55,7 @@ pub(super) fn fits(native: &NativeProgram, st: &Structured, options: &Options) -
 pub(crate) const UNEVEN_BARRIER: &str =
     "an s_barrier the console waves of a lockstep group may reach unevenly";
 
-/// The lockstep translation of `p` (see the module).
+/// The lockstep translation of `p` (see the module); with `swaps`, of [`structure::lockstep_swaps`].
 pub(super) fn retry(
     c: &Container,
     native: &NativeProgram,
@@ -63,9 +63,10 @@ pub(super) fn retry(
     io: &Io,
     res: &Resources,
     options: Options,
+    swaps: bool,
 ) -> Result<HostShader, ShaderError> {
     let q = branches(p);
-    let mut st = structure::lockstep(&q)?;
+    let mut st = if swaps { structure::lockstep_swaps(&q)? } else { structure::lockstep(&q)? };
     if let StageIo::Cs(cs) = &native.io
         && cs.threads.iter().product::<u32>() > if native.wave64 { 64 } else { 32 }
     {
