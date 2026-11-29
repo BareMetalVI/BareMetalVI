@@ -2073,12 +2073,16 @@ for the copy. Copies a frame, measured:
 - Every stage with an unordered heap handle, buffers included (run leo4-C, 28-nov, setup
   screens): about 36,000, where dev made none.
 - Texture write handles only (leo4-D, 29-nov, setup screens, 108 twins): about 1,400.
-- With the write side gated on the layout too (leo4-E, the dev5 route to the cell, 900 s): about
-  340 on average and 580 late in the run, against 2.8 for dev 30f06d17 on the same route
-  (leo4-Edev); fps the same (4.1 and 4.0 overall). A diagnostic run showed 102 of the 108 twins
-  in a layout without unordered access at the cell: the copies went back and forth on the few
-  left in an unordered access layout, between a stage that may write them and one that may read
-  their depth. Gating the reads too ends that.
+- With the write side gated on the barriers' layouts (leo4-E, the dev5 route to the cell, 900 s):
+  about 340 on average and 580 late in the run, against 2.8 for dev 30f06d17 on the same route
+  (leo4-Edev); fps the same (4.1 and 4.0 overall). Diagnostic runs showed the copies going back
+  and forth on three twins: two whose textures had no barrier after the twin was made, and one
+  whose barriers ended in `UNDEFINED`. The material depth itself alternates
+  `DEPTH_STENCIL_WRITE` and `UNORDERED_ACCESS`.
+- As described above, reads gated too, twins starting from their texture's layout, `UNDEFINED`
+  allowing nothing (leo4-G, same route): 3.6 (10,696 in 3,008 frames, 104 of them copies back
+  after a computed-index write), against dev's 2.8; fps 4.1 against 4.0, no GPU errors, and the
+  same picture at the cell.
 
 Counters in the "native draws so far" line: `twin_heap_copies` counts the copies before a
 command for its heap uses, and `twin_heap_write_copies` the copies back into a depth texture
