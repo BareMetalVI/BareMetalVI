@@ -466,6 +466,7 @@ pub(super) fn with_plain_list_inner<R>(this: This, f: impl FnOnce(&mut MetalList
 pub(super) fn fast_recording_allowed() -> bool {
     super::list_local::enabled()
         && !pass_on()
+        && !super::PASS_WINDOW.armed()
         && !flow_capturing()
         && !flow_snapping()
         && !tracing_targets()
@@ -980,7 +981,7 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                 let grey = |p: &[u8]| if bpp == 2 { p[1] } else { (f32::from_le_bytes([p[0], p[1], p[2], p[3]]).clamp(0.0, 1.0) * 255.0) as u8 };
                 let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
                 out.extend(raw.chunks_exact(bpp).flat_map(|p| [grey(p); 3]));
-                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}_single{}.ppm", info.memory as usize, info.format)), out);
+                write_dump(&dir, &format!("t{n}_{now}_{:x}_single{}.ppm", info.memory as usize, info.format), &out);
                 tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, first = format!("{first:02x?}"), differ = differ as f64 / (w * h).max(1) as f64, distinct, "single-channel target dumped");
                 continue;
             }
@@ -2133,8 +2134,38 @@ fn pass_trace_reads_its_switch_and_stays_off_without_it() {
     assert!(!pass_on());
 }
 
+/// The shaders `BAREMETAL_TRACE_PASSES_AFTER` names; empty when unset.
+fn pass_after_hashes() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| skip_hashes(&std::env::var("BAREMETAL_TRACE_PASSES_AFTER").unwrap_or_default()))
+}
+
+/// `BAREMETAL_TRACE_PASSES`, read once.
+fn pass_settings() -> Option<&'static (String, u64, i64)> {
+    static CONFIG: OnceLock<Option<(String, u64, i64)>> = OnceLock::new();
+    CONFIG.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES").ok().map(|v| pass_config(&v))).as_ref()
+}
+
+/// Called for each draw and dispatch before it is noted: opens an armed window
+/// (`BAREMETAL_TRACE_PASSES_AFTER`) at the first work of a named shader. One relaxed load
+/// unless the window is armed.
+fn pass_trigger(pipeline: usize) {
+    if !super::PASS_WINDOW.armed() {
+        return;
+    }
+    let Some(&(_, _, presents)) = pass_settings() else { return };
+    let hit = || {
+        let (stages, _) = crate::pipeline::native_stages(pipeline as This)?;
+        stages.iter().find(|(_, sh)| pass_after_hashes().contains(&sh.hash)).map(|(_, sh)| sh.hash.clone())
+    };
+    if let Some(hash) = super::PASS_WINDOW.work(presents, hit) {
+        super::PASS_ON.store(true, Ordering::Relaxed);
+        eprintln!("PASSWINDOW start after={hash}");
+    }
+}
+
 fn pass_tex(k: usize) -> String {
-    match crate::resource::texture_info(k as This) {
+    match pass_info(k, |_| None) {
         Some(i) => format!("{k:#x}:f{}:{}x{}@{:#x}", i.format, i.width, i.height, i.memory as usize),
         None => format!("{k:#x}:?"),
     }
@@ -2184,10 +2215,20 @@ fn pass_note_op(l: &mut MetalList, what: &str, src: Option<usize>, dst: Option<u
 /// (`textures::placed_key` sets its top bit), so only the host's record describes it: reading it
 /// as an object crashed the game at the window's last present.
 fn pass_info(key: usize, host: impl Fn(usize) -> Option<super::textures::TextureInfo>) -> Option<super::textures::TextureInfo> {
-    if key >> (usize::BITS - 1) != 0 {
+    // A texture the title released during the window is no resource object any more either.
+    if !crate::resource::is_resource(key as This) {
         return host(key);
     }
     crate::resource::texture_info(key as This).or_else(|| host(key))
+}
+
+#[cfg(test)]
+#[test]
+fn the_pass_trace_reads_no_object_where_there_is_no_resource() {
+    // An address nothing is mapped at: reading it as an object would fault.
+    let asked = std::cell::Cell::new(false);
+    assert!(pass_info(0x10, |_| { asked.set(true); None }).is_none());
+    assert!(asked.get());
 }
 
 #[cfg(test)]
@@ -2219,18 +2260,13 @@ fn slice_hashes_tell_changed_layers_apart() {
 /// work named: its range, how much is non-zero and not finite, and (colour formats) an image.
 fn pass_present(resource: This) {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
-    static LEFT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
     static NUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    static CONFIG: OnceLock<Option<(String, u64, i64)>> = OnceLock::new();
-    let Some((dir, skip, presents)) =
-        CONFIG.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES").ok().map(|v| pass_config(&v)))
-    else {
+    let Some((dir, skip, presents)) = pass_settings() else {
         return;
     };
     let (skip, presents) = (*skip, *presents);
     let num = NUM.fetch_add(1, Ordering::Relaxed);
     let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
-    let left = LEFT.load(Ordering::Relaxed);
     // `skip` counts world presents (500 draws or more recorded since the last present).
     static LASTREC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2238,23 +2274,26 @@ fn pass_present(resource: This) {
     if rec - LASTREC.swap(rec, Ordering::Relaxed) >= 500 {
         WORLD.fetch_add(1, Ordering::Relaxed);
     }
-    if left == i64::MIN {
+    if !super::PASS_WINDOW.opened() {
         if WORLD.load(Ordering::Relaxed) >= skip {
-            LEFT.store(presents, Ordering::Relaxed);
-            super::PASS_ON.store(true, Ordering::Relaxed);
-            eprintln!("PASSWINDOW start present={num} t={now}");
+            if pass_after_hashes().is_empty() {
+                super::PASS_WINDOW.open(presents);
+                super::PASS_ON.store(true, Ordering::Relaxed);
+                eprintln!("PASSWINDOW start present={num} t={now}");
+            } else if super::PASS_WINDOW.arm() {
+                eprintln!("PASSWINDOW armed present={num} t={now}");
+            }
         }
         return;
     }
-    if left < 0 {
+    let Some(left) = super::PASS_WINDOW.present() else {
         return;
-    }
+    };
     eprintln!("PASSPRESENT present={num} left={left} resource={}", pass_tex(resource as usize));
     let dump = left == 0 || std::env::var("BAREMETAL_TRACE_PASSES_DUMP_EACH").is_ok();
     if left == 0 {
         super::PASS_ON.store(false, Ordering::Relaxed);
     }
-    LEFT.store(left - 1, Ordering::Relaxed);
     if !dump {
         return;
     }
@@ -2885,6 +2924,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
             flow_snap_compute_missed(l, "dropped (builder policy)");
             return;
         }
+        pass_trigger(l.pipeline);
         if has_skipped_pipelines() && skipped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]")) {
             return;
         }
@@ -3006,6 +3046,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
     with_list(this, |t, l| {
         use super::title::MeshRefusal;
         let start = std::time::Instant::now();
+        pass_trigger(l.pipeline);
         let targets = l.targets.clone();
         // A described mesh stage (a stream pipeline) is made by `pipe`; a guessed pipeline whose
         // vertex program exports primitives is made for this dispatch's targets by `guess`.
@@ -3459,7 +3500,7 @@ fn flow_image(address: usize, format: u32, [w, h, _]: [usize; 3], raw: &[u8], bp
     };
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
     out.extend(raw[..w * h * bpp].chunks_exact(bpp).flat_map(texel));
-    let _ = std::fs::write(std::path::Path::new(dir).join(format!("late_{address:x}_f{format}_{w}x{h}.ppm")), out);
+    write_dump(dir, &format!("late_{address:x}_f{format}_{w}x{h}.ppm"), &out);
 }
 
 /// A 16-bit float.
@@ -4051,6 +4092,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
             flow_snap_compute_missed(l, "dropped (builder policy)");
             return;
         }
+        pass_trigger(l.pipeline);
         if has_skipped_pipelines() && skipped_dispatch(t, l, &format!("threads {threads:?}")) {
             return;
         }
@@ -4236,6 +4278,7 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool, one:
 /// pipeline).
 /// `one`: an indexed rectangle-list draw of one rectangle ([`one_rect_indices`]).
 fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) -> Option<bool> {
+    pass_trigger(l.pipeline);
     if !pass_on() {
         return graphics_inner(t, l, mesh, one);
     }
@@ -4638,6 +4681,7 @@ pub(crate) fn execute_indirect(
                     }
                     return;
                 }
+                pass_trigger(l.pipeline);
                 if skipped_dispatch(t, l, "indirect") {
                     return;
                 }

@@ -29,6 +29,81 @@ pub(crate) fn pass_on() -> bool {
     PASS_ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// When the pass trace's window opens and closes. With `BAREMETAL_TRACE_PASSES_AFTER` it is
+/// armed once the skipped world presents have gone by, and opens at the next work of a named
+/// shader.
+#[cfg(target_os = "macos")]
+pub(crate) struct PassWindow {
+    armed: std::sync::atomic::AtomicBool,
+    /// Presents the open window still has after the next one; `i64::MIN` before it opens.
+    left: std::sync::atomic::AtomicI64,
+}
+
+#[cfg(target_os = "macos")]
+impl PassWindow {
+    pub(crate) const fn new() -> Self {
+        Self { armed: std::sync::atomic::AtomicBool::new(false), left: std::sync::atomic::AtomicI64::new(i64::MIN) }
+    }
+
+    pub(crate) fn armed(&self) -> bool {
+        self.armed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn opened(&self) -> bool {
+        self.left.load(std::sync::atomic::Ordering::Relaxed) != i64::MIN
+    }
+
+    pub(crate) fn open(&self, presents: i64) {
+        self.armed.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.left.store(presents, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Waits for a named shader's work. True the first time.
+    pub(crate) fn arm(&self) -> bool {
+        !self.armed.swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Opens an armed window for work `hit` names; `hit` is only asked while armed.
+    pub(crate) fn work(&self, presents: i64, hit: impl FnOnce() -> Option<String>) -> Option<String> {
+        if !self.armed() {
+            return None;
+        }
+        let hash = hit()?;
+        self.open(presents);
+        Some(hash)
+    }
+
+    /// One present of an open window: how many follow it, or `None` once the window is over.
+    pub(crate) fn present(&self) -> Option<i64> {
+        let left = self.left.load(std::sync::atomic::Ordering::Relaxed);
+        if left < 0 {
+            return None;
+        }
+        self.left.store(left - 1, std::sync::atomic::Ordering::Relaxed);
+        Some(left)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[cfg(test)]
+#[test]
+fn an_armed_pass_window_opens_at_the_named_shaders_work_only() {
+    let w = PassWindow::new();
+    assert!(w.work(2, || panic!("asked while not armed")).is_none());
+    assert!(w.arm());
+    assert!(!w.arm());
+    assert!(w.work(2, || None).is_none());
+    assert!(w.armed() && !w.opened());
+    assert_eq!(w.work(2, || Some("a".into())).as_deref(), Some("a"));
+    assert!(w.opened() && !w.armed());
+    assert!(w.work(2, || panic!("asked after opening")).is_none());
+    assert_eq!([w.present(), w.present(), w.present(), w.present()], [Some(2), Some(1), Some(0), None]);
+    assert!(w.opened());
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) static PASS_WINDOW: PassWindow = PassWindow::new();
+
 pub mod addr;
 pub mod console_state;
 pub(crate) mod content_hash;
