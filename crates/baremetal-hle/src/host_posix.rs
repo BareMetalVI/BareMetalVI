@@ -1318,7 +1318,10 @@ mod clock_tests {
         }
         for (rate, setting) in [("1", None), ("0.25", Some("0.25"))] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.args(["--exact", NAME]).env(CHILD, rate);
+            child
+                .args(["--exact", NAME])
+                .env(CHILD, rate)
+                .env_remove("BAREMETAL_CLOCK_SLOW_AFTER");
             match setting {
                 Some(setting) => child.env("BAREMETAL_CLOCK_SLOW", setting),
                 None => child.env_remove("BAREMETAL_CLOCK_SLOW"),

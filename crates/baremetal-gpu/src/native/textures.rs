@@ -53,14 +53,15 @@ pub(super) mod switch {
     /// made without gives the texture all its levels ([`super::Title::full_levels`]). Run T1
     /// (2026-11-27): faces with eyes and hair, the best picture so far.
     pub const COPY_FULL: u32 = 2;
-    /// Switches on unless their variable is `0`.
-    const DEFAULT_ON: u32 = COPY_FULL;
-    /// `BAREMETAL_BAKE_SOURCES=1`: before a draw that takes its textures from the heap at indices
-    /// in its constants, those textures are made, shown and read again (`bake.rs`).
+    /// `BAREMETAL_BAKE_SOURCES` (on unless `0`): before a submission's draws that take textures
+    /// from the heap at indices in their constants or material buffers, those textures are made,
+    /// shown and read (`bake.rs`, #230).
     pub const BAKE_SOURCES: u32 = 4;
-    /// `BAREMETAL_REMIRROR=1`: a texture made again is shown again by every entry that showed it
-    /// ([`super::Title::realize`]).
+    /// `BAREMETAL_REMIRROR` (on unless `0`): a texture made again is shown again by every entry
+    /// that showed it ([`super::Title::realize`], #230).
     pub const REMIRROR: u32 = 8;
+    /// Switches on unless their variable is `0`.
+    const DEFAULT_ON: u32 = COPY_FULL | BAKE_SOURCES | REMIRROR;
     /// `BAREMETAL_BARRIER_OWNERSHIP=1`: enhanced texture barriers from `UNDEFINED` or with
     /// `DISCARD` mark the texture GPU-owned so `Watch` and `unloaded` do not upload stale title memory.
     pub const BARRIER_OWNERSHIP: u32 = 16;
