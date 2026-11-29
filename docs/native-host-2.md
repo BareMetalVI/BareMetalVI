@@ -1494,6 +1494,19 @@ What it showed on the path with console compute pipelines (`BAREMETAL_CONSOLE_CO
 `6b9a7a8c152de2d7` had 35,412. 85 of the 86 refused tiled-lighting variants that write the
 427x240 lighting targets had 0 groups in that scene.
 
+## Mesh pipeline preparation outside the recording locks (#202)
+
+Direct and indirect mesh recording queue the first Metal mesh pipeline compile during pipeline
+lookup. The caller waits for the worker's completion signal with neither the title lock nor
+the list lock held, using the original compile budget. It then reacquires both locks, checks
+the current list state and picks up the result through the ordinary cache path. A lookup for
+the same pipeline and targets can collect the request even if the frame's admission budget has
+since expired. If the result is still pending, the existing policy defers the dispatch.
+Repeated lookups of an already queued compile still poll without waiting. Cold mesh/pixel
+linking for a described pipeline also runs after both locks are released when the frame has
+budget left. The in-memory result, including a refusal, is keyed by the immutable digests of
+the two shader containers. Recording resumes against the current pipeline and targets.
+
 ## Method tables checked against the GDK reference (#40)
 
 Every command list, queue and device slot we bind was compared, by a script over the 2026.10
