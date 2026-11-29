@@ -524,6 +524,35 @@ fn record_loads_follow_the_heaps_memory() {
     }
 }
 
+/// The textures a dispatch may write are read from the same records with plain loads (a heap
+/// known readable) and through the kernel (loads off, or a released heap): the same keys.
+#[test]
+fn written_views_are_the_same_with_plain_loads_and_kernel_reads() {
+    use super::super::list::Records;
+    use crate::descriptor::View;
+    let mut slots = vec![0u32; 4 * 8];
+    let start = slots.as_mut_ptr() as u64;
+    let mut res = [0; 14];
+    res[0] = 4; // mips
+    let mut d = [0; 16];
+    (d[10], d[11]) = (0x4000_0000, 1);
+    crate::descriptor::record(start, View::Unordered(0x5e00_0010, 0, None));
+    crate::descriptor::record(start + 32, View::Placed(true, res, d));
+    crate::descriptor::record(start + 64, View::Shader(0x5e00_0020, None)); // read only: not noted
+    let want: std::collections::HashSet<usize> =
+        [0x5e00_0010, super::super::textures::placed_key(0x1_4000_0000, &res)].into();
+    for (loads, records) in [(true, Records::Owned), (false, Records::Owned), (true, Records::Released)] {
+        let mut h = NativeHost::new(Recording::default());
+        (h.dense_entries, h.record_loads) = (true, loads);
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        heap.records.set(records);
+        assert_eq!(h.records_readable(&heap), loads && records == Records::Owned);
+        h.note_written(&[Some(Root::Table(heap.clone(), 0))], None);
+        let got: std::collections::HashSet<usize> = h.take_gpu_written().into_iter().collect();
+        assert_eq!(got, want, "loads {loads}, {records:?}");
+    }
+}
+
 /// An unreadable record leaves its entry compared with the zeros the check saw: once the page is
 /// readable again, with nothing written meanwhile, the next check is not taken for new bytes (#15).
 #[test]

@@ -1805,3 +1805,21 @@ gates run in an encoder of their own, before the render encoder. Root arguments,
 of a world frame under the host lock; not yet measured in the game.
 `render_target_tests::each_draw_keeps_its_own_state_when_repeated_state_is_not_resent` draws four times in
 one pass (another viewport, scissor and depth state, then the same again) and checks each draw got its own.
+
+
+
+## The textures a dispatch may write, read with plain loads (#23)
+
+`NativeHost::note_written` reads the records of every resource table a prepared dispatch binds, to note the
+textures it holds unordered access views of. It read them with `table_records`: one `safe_read`, a
+`mach_vm_read_overwrite` system call, a table and dispatch, under Rosetta, under the `TITLE` lock, and outside
+the frame-time counters (`safe_reads` stayed at 0 for it). It now reads them with plain volatile loads when
+`records_readable` holds for the heap, the guarantee `remirror_tables` already loads under (memory the heap
+object owns, or title memory the kernel reported readable over the heap's whole range in this preparation
+scope). Otherwise it keeps `table_records`, now counted in `safe_reads`/`safe_read`. In the world runs
+`record_loads` equals `table_scan`, so the plain loads serve nearly every table. Expected: 2 to 5 ms a world
+frame (a dispatch's preparation costs about 1.7 µs more than a draw's, about 3,800 dispatches a world frame;
+the system call is most of that). `BAREMETAL_RECORD_LOADS=0` puts these reads back in the kernel with the
+others. Test: `host::mirror_tests::written_views_are_the_same_with_plain_loads_and_kernel_reads` (an unordered
+view, a placed unordered view of several mips and a read-only view: the same keys with plain loads, with loads
+off, and on a released heap).
