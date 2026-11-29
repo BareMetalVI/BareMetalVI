@@ -122,6 +122,52 @@ fn a_loop_halving_its_counter_is_copied_once_a_trip() {
     assert_eq!(one.len(), negative.len() * 4);
 }
 
+/// Whether the IR made copies of a block (they share its offset): a loop with two entries.
+fn ir_copies(words: &[u32]) -> bool {
+    let p = ir::build(&bytes(words), true, 16).expect("built");
+    let mut offsets: Vec<usize> = p.blocks.iter().map(|b| b.offset).collect();
+    offsets.sort_unstable();
+    offsets.windows(2).any(|w| w[0] == w[1])
+}
+
+#[test]
+fn a_two_entry_loop_before_a_barrier_loop_leaves_it_unrolled() {
+    // A loop entered both at its top and in its middle (`s_cbranch_scc1` on a user SGPR into it),
+    // which the IR gives one entry by copying blocks, then [`counted`]'s barrier loop of two trips.
+    // Before #288 any such copy in the program stopped all unrolling.
+    let mut w = vec![
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF85_0001, // s_cbranch_scc1 b
+        0x8122_8122, // a: s_add_i32 s34, s34, 1
+        0x8123_8123, // b: s_add_i32 s35, s35, 1
+        0xBF0A_8423, // s_cmp_lt_u32 s35, 4
+        0xBF85_FFFC, // s_cbranch_scc1 a
+    ];
+    let barrier = counted(0x80, CMP_EQ_2);
+    w.extend(&barrier);
+    assert!(ir_copies(&w), "the first loop has two entries");
+    let got = barrier_loops(&bytes(&w), true, 16).expect("the barrier loop is unrolled");
+    assert_eq!(got.len(), (w.len() + 14) * 4, "two trips: one more copy of the 14-word body");
+}
+
+#[test]
+fn a_barrier_loop_entered_in_its_middle_is_kept() {
+    // [`counted`]'s barrier loop, with the counter set before a branch that enters the loop at its
+    // `s_mov_b64 exec, s[28:29]` as well as at its top: the IR copies the loop's own blocks, whose
+    // counters it would then read from either entry. Such a loop is not unrolled. (Today `trips`
+    // refuses this one too, so the test pins the outcome, not `unroll_one`'s check alone.)
+    let c = counted(0x80, CMP_EQ_2);
+    let mut w = vec![
+        c[0],        // s_mov_b32 s33, 0
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF85_000A, // s_cbranch_scc1 into the loop (its `s_mov_b64 exec, s[28:29]`)
+    ];
+    w.extend(&c[1..]);
+    assert_eq!(w[13], 0xBEFE_041C, "the branch target");
+    assert!(ir_copies(&w), "the barrier loop has two entries");
+    assert_eq!(barrier_loops(&bytes(&w), true, 16), None);
+}
+
 #[test]
 fn a_loop_whose_trips_are_not_constant_is_kept() {
     // s33 starts at the user SGPR s4 (`s_mov_b32 s33, s4`): each group may differ.

@@ -42,8 +42,9 @@ fn unroll_one(code: &[u8], p: &Program) -> Option<Vec<u8>> {
         return None;
     }
     // The IR's copies of a block (a loop given one entry) share its offset. Inside the loop to
-    // unroll they would confuse its counters and its blocks: such a loop is not unrolled. Elsewhere
-    // they don't matter: the copies are made of the code, not the IR (#288).
+    // unroll they would confuse its counters and its blocks: such a loop is not unrolled (`trips`
+    // refuses the ones known so far as well; this keeps it from depending on that). Elsewhere they
+    // don't matter: the copies are made of the code, not the IR (#288).
     let mut offsets: Vec<usize> = p.blocks.iter().map(|b| b.offset).collect();
     offsets.sort_unstable();
     let shared: Vec<usize> = offsets.windows(2).filter(|w| w[0] == w[1]).map(|w| w[0]).collect();
