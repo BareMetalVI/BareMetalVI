@@ -24,6 +24,9 @@ baremetal-formats = { path = "crates/baremetal-formats" }
 baremetal-pipeline = { path = "crates/baremetal-pipeline" }
 baremetal-game = { path = "crates/baremetal-game" }
 baremetal-backend = { path = "crates/baremetal-backend" }
+baremetal-recomp = { path = "crates/baremetal-recomp" }
+baremetal-rt = { path = "crates/baremetal-rt" }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
 
 # External crates
 anyhow = "1.0.104"
