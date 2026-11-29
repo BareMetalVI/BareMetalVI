@@ -155,6 +155,11 @@ impl TestProgram {
         self.run_lanes(threads, 2, &[], reverse, &[])
     }
 
+    /// [`Self::run_paired`] with root constants `user` (dword `k` at index `k`).
+    pub(crate) fn run_paired_with_user_data(&self, threads: usize, reverse: bool, user: &[u32]) -> Execution {
+        self.run_lanes(threads, 2, &[], reverse, user)
+    }
+
     fn run_lanes(&self, threads: usize, per_thread: usize, input: &[u32], reverse: bool, user: &[u32]) -> Execution {
         let mut lanes: Vec<_> = (0..threads)
             .map(|_| Lane {

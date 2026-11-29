@@ -2067,3 +2067,10 @@ The counts come from a local, uncommitted print of `written_calls("dx.op.barrier
 ## Delayed guest clock scaling: `BAREMETAL_CLOCK_SLOW_AFTER` (#13)
 
 `BAREMETAL_CLOCK_SLOW=<rate>` (`docs/native-host.md`) scales the guest QPC and projected UTC clock from launch, which also stretches boot and menu waits. `BAREMETAL_CLOCK_SLOW_AFTER=<seconds>` (off by default) keeps real guest time for that many wall seconds first and applies `BAREMETAL_CLOCK_SLOW` afterwards (`crates/baremetal-gpu/src/clock.rs`), so a run can reach the world at normal speed before slowing guest time to separate low-frame-rate temporal effects from rendering bugs. Test: `clock::the_slow_clock_starts_after_its_delay`.
+
+## A root constant first read at a join (#272)
+
+A root parameter's SGPR has no value until something reads it: the first read loads it, in the entry block (`user_at`). A join could be that first read and didn't load it. The title copies such a register away, clears it for a 64-bit address (`s_mov_b32 s11, s9`, `s_mov_b32 s9, 0`, a load through `s[8:9]`) and copies it back. Both edges of the join after that branch bring the input itself, and nothing reads it before. Lockstep's paired form found no value on those edges and refused the program with "a join of mismatched values". `fill_phis` now loads such an argument as any first read does. The load sits in the entry block, so it holds on every edge. Test: `console_tests::a_root_constant_first_read_past_a_join_is_loaded_there` (paired form, both arrival orders; refused with that reason without the change).
+
+Swept on the kept corpus (21,598 containers, against #256's branch f2a7e225): 16 newly translated, 0 regressions, 0 changed outputs. The 16 are every program refused with this reason: the 10 that #256 sent to the paired form, and 6 that were already refused on `dev`.
+||||||| bac8f6d9
