@@ -4546,11 +4546,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // From here to the backend: the kept commands grouped into passes (`build`).
         #[cfg(target_os = "macos")]
         let build = Timer::new(Metric::Build);
+        // A title barrier between two draws (or copies) ends their pass: one Metal render or blit
+        // encoder does not order its commands' accesses to untracked memory, the passes either side
+        // are fenced (`Order`). Compute keeps one pass and a barrier inside it (`barrier_before`).
+        // `BAREMETAL_RENDER_BARRIERS=0` merges across barriers again.
+        static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let split =
+            *SPLIT.get_or_init(|| std::env::var("BAREMETAL_RENDER_BARRIERS").as_deref() != Ok("0"));
         let mut groups = vec![];
         let mut i = 0;
         while i < cmds.len() {
             let mut j = i + 1;
-            while j < cmds.len() && !cut[j] && same(cmds[i], cmds[j]) {
+            while j < cmds.len()
+                && !cut[j]
+                && same(cmds[i], cmds[j])
+                && !(split && cmd_barriers[j] && !matches!(cmds[i], Cmd::Dispatch { .. }))
+            {
                 j += 1;
             }
             groups.push(match cmds[i] {

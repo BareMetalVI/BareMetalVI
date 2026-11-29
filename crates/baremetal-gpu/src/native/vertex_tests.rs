@@ -36,6 +36,8 @@ pub(super) struct Capture {
     draws: RefCell<Vec<Vec<(usize, usize, usize)>>>,
     compute_barriers: RefCell<Vec<Vec<bool>>>,
     render_barriers: RefCell<Vec<bool>>,
+    // The op count of each blit pass.
+    blits: RefCell<Vec<usize>>,
     host_buffers: RefCell<Vec<Box<[u8]>>>,
     // (heap index, pool base, resolved address, size) for each buffer descriptor write.
     pub(super) buffer_writes: RefCell<Vec<(usize, usize, usize, u32)>>,
@@ -94,6 +96,7 @@ impl GraphicsBackend for Capture {
                         );
                     }
                 }
+                Pass::Blit(ops) => self.blits.borrow_mut().push(ops.len()),
                 _ => {}
             }
         }
@@ -283,6 +286,35 @@ fn a_submitted_piece_leaves_its_value_writes_to_the_gpu() {
     list.fill(alias + 0x100, 8, 0xAB);
     host.execute(&(), &[&list], &[], &[]).unwrap();
     assert_eq!(&mem[0x100..0x108], &[0; 8], "the host wrote a fill the GPU was given");
+}
+
+#[test]
+fn a_barrier_between_draws_or_copies_to_the_same_targets_ends_the_pass() {
+    let host = NativeHost::new(Capture::default());
+    let mem = vec![0u8; 0x4000].into_boxed_slice();
+    let alias = aliased_pool(&host, &mem);
+    let mut list = NativeList::default();
+    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1))], None);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    list.barrier();
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    list.fill(alias + 0x100, 8, 1);
+    list.fill(alias + 0x200, 8, 2);
+    list.barrier();
+    list.fill(alias + 0x300, 8, 3);
+    host.execute(&(), &[&list], &[], &[]).unwrap();
+    assert_eq!(
+        *host.backend.render_barriers.borrow(),
+        vec![false, true],
+        "a barrier between draws ends the render pass"
+    );
+    assert_eq!(
+        *host.backend.blits.borrow(),
+        vec![2, 1],
+        "a barrier between copies ends the blit pass"
+    );
 }
 
 #[test]
