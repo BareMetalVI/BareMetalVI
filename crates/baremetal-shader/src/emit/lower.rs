@@ -419,6 +419,9 @@ type EntryAddress = (usize, u32);
 /// A value's readers: phi results, and instructions by block and index ([`Lower::users`]).
 type Users = (Vec<Value>, Vec<(usize, usize)>);
 
+/// What holds in some lanes: each per-lane boolean and whether it holds (`Bools::meet`).
+type Facts = Vec<(Bool, bool)>;
+
 /// What a guarded VGPR write keeps ([`Lower::kept`]): the old value, the writing instruction's
 /// EXEC dwords, and the per-lane condition its guard is, when known (`Structured::guards`).
 #[derive(Debug, Clone, Copy)]
@@ -6442,7 +6445,7 @@ impl<'a> Lower<'a> {
     /// keep it (outside every guard on the way), and why one link's kept value has no DXIL form,
     /// if one has none: as far as some lane is outside every guard on the way (two writes under
     /// complementary guards keep nothing).
-    fn kept_chain(&self, mut v: Value) -> (Option<(Value, Vec<(Bool, bool)>)>, Option<Why>) {
+    fn kept_chain(&self, mut v: Value) -> (Option<(Value, Facts)>, Option<Why>) {
         let st = self.x.st;
         let mut outside: Vec<(Bool, bool)> = Vec::new();
         // A chain is as long as the writes of one register in a row; a loop's phi ends it.
