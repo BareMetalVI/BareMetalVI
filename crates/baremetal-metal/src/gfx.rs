@@ -3663,7 +3663,7 @@ fn wake_and_drain(
 /// finishes is the one committed and never done (#79).
 fn commits_traced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_COMMITS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_COMMITS"))
 }
 
 /// The completion line of [`commits_traced`].
