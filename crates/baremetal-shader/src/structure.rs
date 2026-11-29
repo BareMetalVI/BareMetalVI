@@ -533,10 +533,13 @@ fn structure_as(program: &Program, helpers: bool, console: bool, lockstep: bool)
         }
         let cond = l.paths()?;
         let wrong = l.wrong_joins(&cond);
-        if wrong.is_empty() {
+        // Once a loop's back edges are known: a swap's copy of such a join is a mask after all.
+        let loops = if lockstep { l.new_loop_masks() } else { Vec::new() };
+        if wrong.is_empty() && loops.is_empty() {
             return l.finish(&execs, kill_lanes, &cond);
         }
         l.unresolved.extend(wrong);
+        l.loop_masks.extend(loops);
         l.reset();
     }
 }
@@ -591,6 +594,9 @@ struct Lanes<'a> {
     phis: Map<Value, (usize, usize)>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
     unresolved: HashSet<Value>,
+    /// In lockstep: joins at a loop header taken for data by their forward edges that a back
+    /// edge brings a lane mask to ([`Lanes::swap_copy`]).
+    loop_masks: Set<Value>,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
@@ -674,6 +680,7 @@ impl<'a> Lanes<'a> {
             defs,
             phis,
             unresolved: HashSet::new(),
+            loop_masks: Set::default(),
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -1129,6 +1136,72 @@ impl<'a> Lanes<'a> {
         Some((lo, hi))
     }
 
+    /// [`Self::copy_key`] in lockstep, where a swap's last XOR is what it gives back, a lane mask
+    /// only if that is (see `mask`). Not where that judgement rests on a join at a loop header that
+    /// takes a mask round a back edge ([`Self::loop_judged`]): the copy is left to `sop`, which
+    /// counts it a mask as before.
+    fn swap_copy(&self, k: Key) -> Option<Key> {
+        let src = self.copy_key(k).filter(|_| self.lockstep)?;
+        (!self.loop_judged(src)).then_some(src)
+    }
+
+    /// Whether taking `k` for a lane mask or data rests on one of [`Lanes::loop_masks`], whose
+    /// `join` looked at its forward edges alone. Follows what that judgement follows: phis'
+    /// arguments, spill restores and the scalar operands of lane-width scalar operations (`sop`).
+    fn loop_judged(&self, k: Key) -> bool {
+        if self.loop_masks.is_empty() {
+            return false;
+        }
+        let p = self.p;
+        let width = if p.wave64 { "_b64" } else { "_b32" };
+        let (mut seen, mut todo) = (Set::default(), vec![k.0, k.1]);
+        while let Some(v) = todo.pop() {
+            if self.loop_masks.contains(&v) {
+                return true;
+            }
+            if !seen.insert(v) {
+                continue;
+            }
+            // shortcut: a bounded walk, past which the judgement is taken as resting on one.
+            if seen.len() > 64 {
+                return true;
+            }
+            if let Some(&(b, i)) = self.phis.get(&v) {
+                todo.extend(&p.blocks[b].phis[i].args);
+            } else if let Some(&s) = self.restored.get(&v) {
+                todo.push(s);
+            } else if let Some(&(b, i)) = self.defs.get(&v)
+                && let inst = &p.blocks[b].insts[i]
+                && matches!(inst.fields, Fields::Sop { .. })
+                && inst.name().ends_with(width)
+            {
+                let scalar = |r: &&(Reg, Value)| matches!(r.0, Reg::S(c) if c != EXEC && c != EXEC + 1);
+                todo.extend(inst.reads.iter().filter(scalar).map(|r| r.1));
+            }
+        }
+        false
+    }
+
+    /// Joins at a loop header taken for data, by their forward edges (`join`), that a back edge
+    /// brings a lane mask to, not yet in [`Lanes::loop_masks`].
+    fn new_loop_masks(&self) -> Vec<Value> {
+        let p = self.p;
+        let masks: Set<Value> = self.masks.keys().flat_map(|&(lo, hi)| [lo, hi]).collect();
+        let mut found = Vec::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                let back = self.incoming[b]
+                    .iter()
+                    .zip(&phi.args)
+                    .any(|(&(q, _), a)| self.index[q] >= self.index[b] && masks.contains(a));
+                if back && !masks.contains(&phi.value) && !self.loop_masks.contains(&phi.value) {
+                    found.push(phi.value);
+                }
+            }
+        }
+        found
+    }
+
     /// One step back across a 32-bit value-preserving copy or spill restore.
     fn unwrap_half_step(&self, v: Value) -> Option<Value> {
         if let Some(&s) = self.restored.get(&v) {
@@ -1569,7 +1642,15 @@ impl<'a> Lanes<'a> {
             // A mask spilled to VGPR lanes and read back: the same mask.
             (None, (Some(rlo), Some(rhi))) => self.mask((rlo, rhi)),
             (None, _) => {
-                if let (Some(at), Some(hi_at)) = (lo, hi)
+                if let Some(src) = self.swap_copy(k) {
+                    // In lockstep, the last XOR of a swap is what it gives back, a lane mask only
+                    // if that is: data swapped through a mask's register comes back data. The
+                    // per-lane form keeps counting it a mask (`sop`, below), which keeps a join
+                    // of it with other data off per-lane phis, where each lane would take its own
+                    // edge and not the one the wave ran last.
+                    let (m, d) = self.mask(src);
+                    (m, d || exec_w)
+                } else if let (Some(at), Some(hi_at)) = (lo, hi)
                     && at == hi_at
                     && let Some(r) = def(lo).and_then(|i| self.sop(i))
                     && let Some((_, m)) = r.dst
@@ -1921,6 +2002,13 @@ impl<'a> Lanes<'a> {
                     && let Some(r) = self.sop(inst).filter(|r| r.derived)
                 {
                     for (k, m) in r.dst.into_iter().chain(r.exec) {
+                        // In lockstep, a swap's last XOR gives back data that only passed a mask's
+                        // register (see `mask`).
+                        if r.exec.is_none_or(|e| e.0 != k)
+                            && self.swap_copy(k).is_some_and(|src| !self.mask(src).1)
+                        {
+                            continue;
+                        }
                         self.masks.insert(k, m);
                         // EXEC itself holds the lanes that run here.
                         if r.exec.is_some_and(|e| e.0 == k)
@@ -2330,6 +2418,43 @@ mod tests {
 
     fn guarded(s: &Structured) -> usize {
         s.guards.iter().flatten().filter(|g| g.is_some()).count()
+    }
+
+    /// A swap's last XOR giving back a register joined at a loop header: 0 from before the loop
+    /// (data, the only edge `join` judges by) and, on the back edge, the compare the swap left in
+    /// it. The copy (`s12`) is that mask from the second trip on, read as one by EXEC, so lockstep
+    /// keeps counting it a mask (`Lanes::loop_judged`) where a copy of data is data.
+    #[test]
+    fn a_swap_copy_of_a_loop_join_stays_a_mask_in_lockstep() {
+        let p = build(
+            &[
+                0xBE8A_0380, // s_mov_b32 s10, 0
+                0xBE8E_0380, // s_mov_b32 s14, 0
+                0xD4C4_000C,
+                0x0002_0090, // LOOP: v_cmp_gt_u32 s12, 16, v0
+                0x890A_0C0A, // s_xor_b32 s10, s10, s12
+                0x890C_0C0A, // s_xor_b32 s12, s10, s12 (s12: the join of s10)
+                0x890A_0C0A, // s_xor_b32 s10, s10, s12 (s10: the compare, round the back edge)
+                0x800E_810E, // s_add_u32 s14, s14, 1
+                0xBF0A_840E, // s_cmp_lt_u32 s14, 4
+                0xBF85_FFF8, // s_cbranch_scc1 LOOP
+                0xBE90_3C0C, // s_and_saveexec_b32 s16, s12
+                0x7E02_0281, // v_mov_b32 v1, 1
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let copy = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.machine.offset == 20)
+            .and_then(|i| i.write(Reg::S(12)))
+            .unwrap();
+        assert!(p.blocks.iter().any(|b| b.phis.iter().any(|f| f.reg == Reg::S(10))));
+        for s in [structure(&p).unwrap(), lockstep(&p).unwrap()] {
+            assert!(s.masks.contains_key(&copy), "lockstep {}", s.lockstep);
+        }
     }
 
     #[test]
