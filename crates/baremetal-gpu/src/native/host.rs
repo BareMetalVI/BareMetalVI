@@ -455,9 +455,14 @@ fn heaps<B: GraphicsBackend>(h: &HeapPair<B>) -> Heaps<'_, B> {
 
 /// The title's record in descriptor slot `handle` (tag, view index, generation).
 fn record_at(handle: u64) -> [u8; 12] {
+    record_read(handle).0
+}
+
+/// [`record_at`], and whether the record could be read (zeros when not).
+fn record_read(handle: u64) -> ([u8; 12], bool) {
     let mut r = [0u8; 12];
-    super::safe_read(handle as *const u8, &mut r);
-    r
+    let read = super::safe_read(handle as *const u8, &mut r);
+    (r, read)
 }
 
 /// [`record_at`] with a plain load, for a slot of a heap whose memory is known readable
@@ -1742,6 +1747,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             used: Default::default(),
             typed_pending: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
+            unread: Default::default(),
         });
         self.heaps.borrow_mut().push(heap.clone());
         Ok(heap)
@@ -2661,9 +2667,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
         let pool_gen = self.memory.generation();
+        // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
+        let trace = super::descriptor_trace::on();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
-            let (mut checked, mut changed) = (0, 0);
+            let mut checked = 0;
+            let mut causes = super::descriptor_trace::Causes::default();
             let step = Self::step(h.kind) as usize;
             let end = Self::table_span(h, slot, *at, binding).end;
             if heap_set_trace().is_some() {
@@ -2684,7 +2693,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::TableClean, 1);
                     frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
                 }
-                super::descriptor_trace::record(h.start, slot, (*at, end), 0, 0);
+                super::descriptor_trace::clean(h.start, slot, (*at, end));
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -2702,23 +2711,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             #[cfg(target_os = "macos")]
             if loads && self.trace_mirrors { frame_time::count(Metric::RecordLoads, 1); }
-            let record_of = |index: usize| -> [u8; 12] {
+            // The record, and whether it could be read (zeros when not).
+            let record_of = |index: usize| -> ([u8; 12], bool) {
                 let handle = h.start + (index * step) as u64;
                 if loads {
                     // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
-                    unsafe { record_loaded(handle) }
+                    (unsafe { record_loaded(handle) }, true)
                 } else if whole {
-                    span[(index - *at) * step..][..12].try_into().expect("12 bytes")
+                    (span[(index - *at) * step..][..12].try_into().expect("12 bytes"), true)
                 } else {
                     #[cfg(target_os = "macos")]
                     let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
-                    record_at(handle)
+                    record_read(handle)
                 }
             };
             // One entry that needs it, mirrored: the quick path if it was classified for it.
-            let mut mirror_entry = |index: usize, record: [u8; 12], kind: Quick, res_gen: u64| {
+            let mut mirror_entry = |index: usize, record: [u8; 12], read: bool, kind: Quick, res_gen: u64| {
                 let handle = h.start + (index * step) as u64;
-                changed += 1;
+                // Asked before the mirror below replaces the stamp or the pending attempt.
+                if trace {
+                    causes.add(self.remirror_cause(h, index, read.then_some(record), pool_gen, res_gen));
+                }
                 let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
                 #[cfg(target_os = "macos")]
                 if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
@@ -2734,19 +2747,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.mirror(handle)
                 };
                 match result {
-                    Ok(true) => {}
+                    Ok(true) => {
+                        if trace { causes.made += 1; }
+                    }
                     Ok(false) => {
+                        if trace { causes.put_off += 1; }
                         h.pending_mirror
                             .borrow_mut()
                             .insert(index, (record, pool_gen, res_gen));
                     }
                     Err(e) => {
+                        if trace { causes.failed += 1; }
                         complete = false;
                         tracing::debug!(error = %e, handle = format!("{handle:#x}"), "a table entry was not mirrored at submission");
                     }
                 }
                 // Only mirror() records success. In particular a null view
                 // after an unmapped-buffer failure must be retried once mapped.
+                // The trace: what this attempt left holds the zeros of a failed read.
+                if trace && !read {
+                    super::descriptor_trace::attempted_unread(&h.unread, index, Self::trace_reference(h, index));
+                }
             };
             // Every record of the table checked and, if changed, classified in one pass: the
             // stamps, the pending retries and the resources borrowed once, and one lock of the
@@ -2767,7 +2788,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let mut views = None;
                     let mut stamps = mirrored.cursor();
                     for index in *at..end {
-                        let record = record_of(index);
+                        let (record, _) = record_of(index);
                         let current = match stamps.get(index) {
                             Some(stamp) => same_record(&stamp.record, &record) && self.stamp_current(stamp, pool_gen, classified),
                             None => same_record(&record, &[0; 12]),
@@ -2781,7 +2802,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 exact_from = end;
                 for &(index, record, kind) in &quick {
-                    mirror_entry(index, record, kind, classified);
+                    mirror_entry(index, record, true, kind, classified);
                     if self.resources_epoch.get() != classified {
                         exact_from = index + 1;
                         break;
@@ -2790,9 +2811,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 checked += (exact_from - *at) as u64;
                 self.quick.replace(quick);
             }
+            let mut reads_failed = 0;
             for index in exact_from..end {
-                let record = record_of(index);
+                let (record, read) = record_of(index);
                 checked += 1;
+                reads_failed += u64::from(!read);
                 // A preceding UAV can create a twin and invalidate later SRVs in this table.
                 let res_gen = self.resources_epoch.get();
                 if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
@@ -2801,14 +2824,42 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 {
                     continue;
                 }
-                mirror_entry(index, record, Quick::General, res_gen);
+                mirror_entry(index, record, read, Quick::General, res_gen);
             }
             // A UAV can create a twin during this scan; never certify earlier entries against
             // an epoch they were not checked against. Mapping changes likewise force a retry.
             if complete && whole && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             }) { self.clean_tables.mark(table, dependencies); }
-            super::descriptor_trace::record(h.start, slot, (*at, end), checked, changed);
+            causes.reads_failed = reads_failed;
+            super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
+        }
+    }
+
+    /// Why `remirror_tables` mirrors entry `index` of `h` again (`BAREMETAL_TRACE_DESCRIPTORS`,
+    /// #15): its bytes (`None`: unreadable) against its pending attempt or its stamp, unless an
+    /// unreadable attempt left those, then what made the stamp stale (`stamp_current`, at mappings
+    /// `memory` and resource epoch `epoch`). Asked only about entries found changed, before they
+    /// are mirrored.
+    fn remirror_cause(&self, h: &NativeHeap<B>, index: usize, record: Option<[u8; 12]>, memory: u64, epoch: u64) -> super::descriptor_trace::Why {
+        use super::descriptor_trace::{Stamp, left_unread, why};
+        let after_unreadable = left_unread(&h.unread, index, Self::trace_reference(h, index));
+        let pending = h.pending_mirror.borrow().get(&index).map(|p| p.0);
+        let mirrored = h.mirrored.borrow();
+        let stamp = mirrored.get(&index).map(|s| Stamp {
+            record: &s.record,
+            memory_moved: !s.fixed_null && s.memory != memory,
+            resource_moved: s.resources.map(|(key, version)| self.resource_version(key) != version),
+            epoch_moved: s.epoch.get() != epoch,
+        });
+        why(record.as_ref(), pending.as_ref(), stamp, after_unreadable)
+    }
+
+    /// What the next check of entry `index` of `h` compares its record with (the trace, #15).
+    fn trace_reference(h: &NativeHeap<B>, index: usize) -> super::descriptor_trace::Reference {
+        super::descriptor_trace::Reference {
+            pending: h.pending_mirror.borrow().get(&index).copied(),
+            stamp: h.mirrored.borrow().get(&index).map(|s| s.record),
         }
     }
 
@@ -3240,6 +3291,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             used: Default::default(),
             typed_pending: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
+            unread: Default::default(),
         });
         self.contract.borrow_mut().heap = Some(heap.clone());
         Ok(heap)

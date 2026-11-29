@@ -177,6 +177,9 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// Whether the title's records of this heap can be read with plain loads
     /// (`NativeHost::records_readable`).
     pub records: std::cell::Cell<Records>,
+    /// `BAREMETAL_TRACE_DESCRIPTORS` (#15): the entries last attempted from a record that could
+    /// not be read, with what that attempt left them compared with. Here, they go with the heap.
+    pub(crate) unread: super::descriptor_trace::Unread,
 }
 
 /// How the host may read a heap's descriptor records (the title's memory at `NativeHeap::start`).
