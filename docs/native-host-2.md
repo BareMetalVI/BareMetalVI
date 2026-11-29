@@ -872,6 +872,22 @@ a cold cache.
 * **Heap comparison samplers, LOD clamps and `D3D12_SAMPLER_DESC`.** `SamplerDesc` and `dynamic_sampler_descriptor` carry `compare` (`MTLSamplerDescriptor` defaults to `Never`), `lod_min`, `lod_max` (clamping `lod_max = lod_min` when `mip == 0`), and `Address::MirrorOnce` (`MirrorClampToEdge`), and `descriptors::decode` decodes 13-dword `View::Sampler` (`sampler::d3d12_fields`) alongside 27-word `View::ConsoleSampler`.
 * **Checked on the GPU and in game (28 November, M5 Pro 48 GB, #16).** `native::tests::cube_tests` runs end-to-end GFX10 -> MSC -> Metal shaders sampling all six faces of a `TextureCube` with a `D3D12_SAMPLER_DESC`, sampling a mip-1 `Texture3D` view and a mip-1 `Texture1D` view, and evaluating `image_sample_c_lz` shadow comparisons with both `ConsoleSampler` and `D3D12_SAMPLER_DESC`. `gfx::heap_usage_tests::texture_views_reinterpret_cube_and_array_dimensions_and_refuse_invalid_shapes` and `descriptor::tests::image_words_encode_uav_mip_slice_from_word_two` cover view validation and UAV mip words. In game (Series S, headless), a 70 s world-entry run (`BAREMETAL_CONSOLE_PIPELINES=0`, 1,434 frames, 1,865 first binds) had 0 refused shaders and 0 GPU errors, and fresh-profile runs (`BAREMETAL_DATA_DIR`) on both `BAREMETAL_CONSOLE_PIPELINES=1` and `BAREMETAL_CONSOLE_PIPELINES=0` draw the full Brightness calibration box and publisher logo (`vertex f272259e344bd8d9` / `pixel 87141c47c3443436`) with bit-for-bit identical 1920x1080 targets covering all four quadrants and both diagonal triangles.
 
+## Atomics on a texture need Metal's `ShaderAtomic` usage (#54)
+
+The lighting's light-volume draw (no render target, see "Draws with no render target were
+dropped" in native-host.md) ORs each light's bit into a 27x15x192 R32_UINT 3D texture with
+`image_atomic_or` (dim 3D) and keeps tile bounds in two 27x15 2D textures. In the prison cell, on
+`dev`, the 3D grid held only its reset slice (`PASSTEX ... depth=192 slices_nonzero=1`, nonzero
+0.0052) after draws of 7 light volumes with a good index buffer and current views, and the room
+stayed dark. The host made UAV textures with `ShaderRead | ShaderWrite` only. Metal enables
+atomic operations on a texture through `MTLTextureUsageShaderAtomic`. Without it, an atomic on a
+3D R32_UINT texture took effect at depth slice 0 whatever slice it named, while an `image_store`
+through the same view reached the slice. `Metal::create_texture` (`ResourceBackend`) now adds `ShaderAtomic`
+to unordered-access R32_UINT textures. Other formats are left as they were: 64-bit atomics on
+R32G32_UINT (the alpha prepasses' `InterlockedMax`) go through their own path, and this was not
+checked for them. Test: `heap_tests::a_targetless_draw_ors_into_a_3d_unordered_view` (the bit
+landed at texel 28, (1, 1, 0), instead of 2053, (1, 1, 5), without the usage).
+
 ## GPU tests run one at a time (#20)
 
 With libtest's default thread count (one per core), `cargo test -p baremetal-gpu` on a 16 GB M1 Pro hung the GPU within about a second: the kernel log showed the test binary at "a high water mark of 80 gpu command queues" after 0.5 s, WindowServer then blocked in the GPU driver for 120 s, and the kernel panicked. Run one test per process, serially, the whole crate passed (659 tests on 28 November) with the GPU healthy, so the hang needs tests in parallel.
