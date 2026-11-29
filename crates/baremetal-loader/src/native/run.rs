@@ -6,10 +6,24 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use baremetal_platform::thread::{self, Thread};
 
-use super::bridge::{call_thread_entry, call_win64};
+#[cfg(target_arch = "x86_64")]
+use super::bridge::call_thread_entry;
+use super::call_win64;
+#[cfg(target_arch = "aarch64")]
+use super::guest::call_thread_entry;
 use super::image::NativeImage;
 use super::teb;
 use crate::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH};
+
+/// The host thread stack under title code. Recompiled code (the arm64 host) keeps its own guest stack, but
+/// every guest call is also a C frame of the host thread, and lifted frames are large.
+fn host_stack(size: usize) -> usize {
+    if cfg!(target_arch = "aarch64") {
+        size.saturating_mul(16).max(64 << 20)
+    } else {
+        size
+    }
+}
 
 /// Calls the image's TLS callbacks with `reason` (`DLL_PROCESS_ATTACH`...)
 /// on the calling thread.
@@ -230,7 +244,7 @@ unsafe fn spawn_title_thread_with_qos(
     on_start: impl FnOnce() + Send + 'static,
     on_exit: impl FnOnce(u32) + Send + 'static,
 ) -> std::io::Result<Thread> {
-    thread::spawn(name, stack_size, move || {
+    thread::spawn(name, host_stack(stack_size), move || {
         thread::apply_worker_thread_qos_for(qos);
         on_start();
         notify_threads(DLL_THREAD_ATTACH);
@@ -283,17 +297,20 @@ unsafe fn run_entry_with_qos(
         .max(1 << 20);
     teb::set_image_base(image.base());
     baremetal_platform::watch::set_image(image.base(), image.len());
-    super::dump::start();
-    super::dump::start_mem_watch();
-    super::dump::start_hold_byte();
-    super::dump::start_write_trap();
-    super::dump::start_spin_trace();
-    super::pool_watch::start(image.base());
-    super::bridge::start_profile();
+    #[cfg(target_arch = "x86_64")]
+    {
+        super::dump::start();
+        super::dump::start_mem_watch();
+        super::dump::start_hold_byte();
+        super::dump::start_write_trap();
+        super::dump::start_spin_trace();
+        super::pool_watch::start(image.base());
+        super::bridge::start_profile();
+    }
     let dlls = dlls.to_vec();
     let failure = std::sync::Arc::new(Mutex::new(None::<String>));
     let failed = failure.clone();
-    let thread = thread::spawn("title-main", stack, move || {
+    let thread = thread::spawn("title-main", host_stack(stack), move || {
         thread::apply_frame_thread_qos_for(qos);
         // SAFETY: forwarded from the caller.
         unsafe {
@@ -326,7 +343,8 @@ unsafe fn run_entry_with_qos(
     }
 }
 
-#[cfg(test)]
+// These tests map and run an x86-64 entry stub, so they need the x86-64 host.
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
