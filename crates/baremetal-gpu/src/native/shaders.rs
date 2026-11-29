@@ -47,12 +47,18 @@ pub fn options() -> Options {
         no_if_convert: std::env::var_os("BAREMETAL_NO_IF_CONVERT").is_some_and(|v| v == "1"),
         no_sync_loops: std::env::var_os("BAREMETAL_NO_SYNC_LOOPS").is_some_and(|v| v == "1"),
         no_comm_waves: std::env::var_os("BAREMETAL_NO_COMM_WAVES").is_some_and(|v| v == "1"),
-        // BAREMETAL_PAIRED_WAVES=1: lockstep in the paired form for compute groups of several
-        // console waves (#376; off by default). Part of the options, so of the shader cache key.
-        paired_waves: std::env::var("BAREMETAL_PAIRED_WAVES").is_ok_and(|v| v.trim() == "1"),
+        // Lockstep in the paired form as the retry for compute groups of several console waves
+        // that the other forms refuse (#376, #2); BAREMETAL_PAIRED_WAVES=0 turns it off. Part of
+        // the options, so of the shader cache key.
+        paired_waves: paired_waves(std::env::var("BAREMETAL_PAIRED_WAVES").ok().as_deref()),
         atomic_locks: atomic_locks(),
         ..Options::default()
     }
+}
+
+/// Whether the paired retry is on for `BAREMETAL_PAIRED_WAVES` set to `value`: unless it is `0`.
+pub fn paired_waves(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
 }
 
 /// Whether 64-bit image atomics run under lock words (`emit`, "Atomic locks"): on a GPU without
@@ -695,6 +701,17 @@ mod builder_tests {
             assert!(!builder_requested(Some(OsStr::new(value))), "{value:?}");
         }
         assert!(builder_requested(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn the_paired_retry_is_on_unless_switched_off_with_0() {
+        assert!(paired_waves(None));
+        for value in ["1", "", "true", "01", " 1"] {
+            assert!(paired_waves(Some(value)), "{value:?}");
+        }
+        for value in ["0", " 0", "0 "] {
+            assert!(!paired_waves(Some(value)), "{value:?}");
+        }
     }
 
     // Run this in separate processes with the variable absent and set to 1. No process-wide
