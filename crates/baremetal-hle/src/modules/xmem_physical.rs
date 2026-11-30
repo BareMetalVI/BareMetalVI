@@ -411,6 +411,7 @@ fn naming_calls() -> bool {
 }
 
 /// The outermost public call this thread is in (empty outside one, or when calls are not named).
+#[cfg(target_os = "macos")]
 pub(crate) fn current_call() -> &'static str {
     CALL.with(std::cell::Cell::get)
 }
