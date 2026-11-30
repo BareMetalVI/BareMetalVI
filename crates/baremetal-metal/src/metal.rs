@@ -22,6 +22,10 @@ pub struct Metal {
     /// The title's pool buffers in one set on every queue too (`BAREMETAL_METAL_RESIDENCY_SETS=1`);
     /// off = named by the encoders that use them.
     pub(crate) pool_sets: bool,
+    /// `BAREMETAL_NATIVE_DEPENDENCY_SYNC=1`: with residency sets, order encoders and command
+    /// buffers only after the earlier work whose resources they may conflict with (fences and a
+    /// shared event per submission), instead of one chain through every earlier one.
+    pub(crate) dependency_sync: bool,
     /// The set of the title's pool buffers, made when the first one is.
     pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
@@ -227,6 +231,9 @@ pub struct Queue(
     /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
+    /// `BAREMETAL_NATIVE_DEPENDENCY_SYNC`: the submissions of this queue that may still be in
+    /// flight, with what they access and the event each raises when done.
+    pub(crate) std::cell::RefCell<Vec<crate::gfx::PendingAccess>>,
 );
 pub struct Fence(
     /// Initial shared event (kept for Epoch 0 and direct `Owed` test helpers).
@@ -536,6 +543,7 @@ impl Metal {
             msc: Msc::try_open_default().map(std::sync::Arc::new),
             residency_sets,
             pool_sets,
+            dependency_sync: baremetal_core::env_on("BAREMETAL_NATIVE_DEPENDENCY_SYNC"),
             pool_set: Default::default(),
             counts: Default::default(),
             archive: Default::default(),
@@ -864,7 +872,7 @@ impl ComputeBackend for Metal {
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.residency_sets && !self.pool_sets;
-        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0)))
+        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0), Default::default()))
     }
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {
