@@ -5,7 +5,7 @@ description: Build and run the game on the native macOS host (windowed or headle
 
 # Run the game natively
 
-Needs your own copy of the game (the folder with `game_scarlett_master.exe`). Never copy any game file into the repo.
+Needs your own copy of the game (the folder with the title's `.exe`). Never copy any game file into the repo.
 
 ## Build
 
@@ -24,7 +24,7 @@ nice cargo build --release -j6 --target x86_64-apple-darwin -p baremetal
 ```bash
 BAREMETAL_GUESS_GRAPHICS=1 BAREMETAL_KEYS="$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)" \
   timeout 150 nice target/x86_64-apple-darwin/release/baremetal run --execute --headless \
-  --unimplemented zero <game folder>/game_scarlett_master.exe > run.log 2>&1
+  --unimplemented zero <game folder>/<the title's exe> > run.log 2>&1
 ```
 
 When several agents share a machine, wrap the run in `/usr/bin/lockf -k <dir>/game.lock ...` so only one game runs at a time.

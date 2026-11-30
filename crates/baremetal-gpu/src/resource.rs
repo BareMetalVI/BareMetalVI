@@ -657,8 +657,8 @@ static GRAPHICS_MEMORY: std::sync::OnceLock<(GraphicsAlloc, GraphicsFree)> =
 /// memory (the native host: a title address is a place in a physical-page
 /// pool). Without it they are in the host's heap, which that host cannot
 /// show the GPU: every copy from or into a buffer placed there, and every
-/// value write into one, was dropped ("is not in a mapped pool"; Grand
-/// Theft Auto VI reads its exposure back through such buffers and uploads
+/// value write into one, was dropped ("is not in a mapped pool"; the
+/// title reads its exposure back through such buffers and uploads
 /// three textures a frame from them).
 pub fn use_graphics_memory(alloc: GraphicsAlloc, free: GraphicsFree) {
     let _ = GRAPHICS_MEMORY.set((alloc, free));

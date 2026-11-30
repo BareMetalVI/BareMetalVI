@@ -55,7 +55,7 @@ pub(crate) struct Dense<R, V> {
     live: usize,
     /// Allocations with no entry, still owned for a pending reconciliation.
     retired: usize,
-    /// Views of entries whose allocation retired, owned as long as it is.
+    /// Views of overwritten or cleared entries waiting for a commit, owned until [`Self::finish_commit`].
     views: Vec<V>,
     /// Whether retired allocations wait for a commit (a residency set exists). Without one they
     /// are released at once, as the per-encoder naming needs nothing kept.
@@ -212,8 +212,9 @@ impl<R, V> Dense<R, V> {
         if slot.view.is_some() || view.is_some() {
             self.typed = self.typed + usize::from(view.is_some()) - usize::from(slot.view.is_some());
             let old_view = std::mem::replace(&mut slot.view, view);
-            // The last entry of an allocation: its view waits for the commit with it.
-            if change.retired && self.keep_retired && let Some(old_view) = old_view {
+            // Any overwritten or cleared view waits for the commit when residency sets are on,
+            // even if another entry still keeps its backing allocation resident.
+            if self.keep_retired && let Some(old_view) = old_view {
                 self.views.push(old_view);
             }
         }
@@ -270,6 +271,12 @@ impl<R, V> Dense<R, V> {
         }
         debug_assert_eq!(self.retired, 0);
         (gone, std::mem::take(&mut self.views))
+    }
+
+    /// Drains views of overwritten or cleared entries without reconciling allocations (when no
+    /// residency-set membership changed).
+    pub fn take_retired_views(&mut self) -> Vec<V> {
+        std::mem::take(&mut self.views)
     }
 }
 
@@ -380,13 +387,13 @@ mod tests {
         dense.set(0, Some(1), || buffer.clone(), Some(view.clone()));
         dense.set(1, Some(1), || unreachable!(), None);
         assert_eq!(dense.typed(), 1);
-        // Another entry still names the buffer: the replaced view is not kept.
+        // Another entry still names the buffer: the replaced view still waits for finish_commit.
         dense.set(0, Some(1), || unreachable!(), None);
-        assert_eq!((Rc::strong_count(&view), dense.retired_views(), dense.typed()), (1, 0, 0));
+        assert_eq!((Rc::strong_count(&view), dense.retired_views(), dense.typed()), (2, 1, 0));
         dense.set(1, Some(1), || unreachable!(), Some(view.clone()));
         dense.set(0, None, || unreachable!(), None);
         dense.set(1, None, || unreachable!(), None);
-        assert_eq!((dense.retired(), dense.retired_views(), Rc::strong_count(&view), Rc::strong_count(&buffer)), (1, 1, 2, 2));
+        assert_eq!((dense.retired(), dense.retired_views(), Rc::strong_count(&view), Rc::strong_count(&buffer)), (1, 2, 3, 2));
         dense.reconcile(|_| unreachable!(), |_| unreachable!());
         dense.finish_commit();
         assert_eq!((Rc::strong_count(&view), Rc::strong_count(&buffer)), (1, 1));
@@ -397,5 +404,39 @@ mod tests {
         assert_eq!((unset.retired(), unset.retired_views(), Rc::strong_count(&view), Rc::strong_count(&buffer)), (0, 0, 1, 1));
         unset.set(3, Some(1), || buffer.clone(), None);
         assert_eq!(unset.counts().count(), 1);
+    }
+
+    #[test]
+    fn overwritten_or_cleared_view_waits_for_commit_even_when_allocation_stays_live() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(4, true);
+        let (buffer, view1, view2) = (Rc::new(1), Rc::new(2), Rc::new(3));
+        dense.set(0, Some(1), || buffer.clone(), Some(view1.clone()));
+        dense.set(1, Some(1), || unreachable!(), None);
+        assert_eq!(dense.reconcile(|_| {}, |_| unreachable!()), (1, 0));
+        dense.finish_commit();
+        assert_eq!(dense.typed(), 1);
+
+        // Overwrite with a raw entry while slot 1 still holds allocation 1 (`!change.retired`),
+        // and drain it through the views-only fast path without reconciling allocations.
+        let change = dense.set(0, Some(1), || unreachable!(), None);
+        assert!(!change.retired);
+        assert_eq!(dense.retired_views(), 1);
+        assert_eq!(Rc::strong_count(&view1), 2);
+        let flushed = dense.take_retired_views();
+        assert_eq!((flushed.len(), dense.retired_views(), Rc::strong_count(&view1)), (1, 0, 2));
+        drop(flushed);
+        assert_eq!(Rc::strong_count(&view1), 1);
+
+        // Replace a typed view with another typed view, then clear it while slot 1 stays live.
+        let change = dense.set(0, Some(1), || unreachable!(), Some(view2.clone()));
+        assert!(!change.retired);
+        let change = dense.set(0, None, || unreachable!(), None);
+        assert!(!change.retired);
+        assert_eq!(dense.retired_views(), 1);
+        assert_eq!(Rc::strong_count(&view2), 2);
+
+        dense.reconcile(|_| unreachable!(), |_| unreachable!());
+        dense.finish_commit();
+        assert_eq!((dense.retired_views(), Rc::strong_count(&view1), Rc::strong_count(&view2)), (0, 1, 1));
     }
 }

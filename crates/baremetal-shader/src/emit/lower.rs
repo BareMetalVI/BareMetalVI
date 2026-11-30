@@ -4219,7 +4219,12 @@ impl<'a> Lower<'a> {
                     "s_not" => a.not(),
                     "s_and" => a.and(c),
                     "s_or" => a.or(c),
-                    "s_xor" => a.xor(c),
+                    "s_xor" => {
+                        if let Some(orig) = crate::structure::xored_back(inst, h, |x| self.def_inst(x)) {
+                            return self.left_bit(orig, body, assumed, depth + 1);
+                        }
+                        a.xor(c)
+                    }
                     "s_andn2" => a.and(c.not()),
                     "s_orn2" => a.or(c.not()),
                     "s_nand" => a.and(c).not(),
@@ -5286,7 +5291,7 @@ impl<'a> Lower<'a> {
     // Guess (docs/native-host.md, "Doubles"): the console's MODE may flush
     // f32 denormal results and may round otherwise; this follows IEEE
     // round-to-nearest-even with denormals kept, the default MODE of RDNA2
-    // compute and what Leonida's translator (ProjectLeonida/mandy) chose.
+    // compute and what mandy's translator chose.
     fn f64_bits_to_f32_bits(&mut self, x: V) -> V {
         let c = self.cur;
         let i64t = self.s.m.int(64);
@@ -9467,6 +9472,74 @@ impl<'a> Lower<'a> {
         (sum, hi)
     }
 
+    /// Whether the 64-bit image atomic `inst` takes a rasterizer-ordered view instead of a lock
+    /// (`emit`, "Ordered atomics"): at the pixel's own position, on the native host.
+    fn ordered(&self, inst: &Inst) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.s.pixel
+            && self.x.zero_copy_memory
+            && !*OFF.get_or_init(|| baremetal_core::env_on("BAREMETAL_NO_ORDERED_ATOMICS"))
+            && super::ordered::own_pixel(self.x.p, &self.x.io.inputs, inst)
+    }
+
+    /// A 64-bit image atomic's load, result and store on the texel at `cs` of the R32G32_UINT view
+    /// `h`, in block `c`, with nothing that makes them one step: the caller's lock does, or the view
+    /// is rasterizer-ordered. Returns the old value's low and high dwords.
+    fn read_modify_write64(&mut self, c: usize, h: V, cs: &[V], op: &str, value: V, compare: Option<V>) -> (V, V) {
+        let i32t = self.s.t.i32;
+        let i64t = self.s.m.int(64);
+        let void = self.s.t.void;
+        let iu = self.s.m.undef(i32t);
+        let mut args = vec![h, iu];
+        args.extend(cs);
+        args.extend([iu, iu, iu]);
+        let r = self.s.op(
+            c,
+            "textureLoad.i32",
+            Attr::ReadOnly,
+            self.s.t.res_ret_i32,
+            66,
+            &args,
+        );
+        let lo = self.s.m.extract(c, r, 0);
+        let hi = self.s.m.extract(c, r, 1);
+        let l64 = self.s.m.cast(c, Cast::ZExt, lo, i64t);
+        let h64 = self.s.m.cast(c, Cast::ZExt, hi, i64t);
+        let k32 = self.s.m.int_const(i64t, 32);
+        let h64 = self.s.m.bin(c, Bin::Shl, h64, k32);
+        let old = self.s.m.bin(c, Bin::Or, l64, h64);
+        let m = &mut self.s.m;
+        let pick = |m: &mut Module, p: u8| {
+            let keep = m.cmp(c, p, old, value);
+            m.select(c, keep, old, value)
+        };
+        let new = match op {
+            "add" | "sub" => m.bin(c, Bin::Add, old, value),
+            "and" => m.bin(c, Bin::And, old, value),
+            "or" => m.bin(c, Bin::Or, old, value),
+            "xor" => m.bin(c, Bin::Xor, old, value),
+            "smin" => pick(m, pred::SLT),
+            "smax" => pick(m, pred::SGT),
+            "umin" => pick(m, pred::IULT),
+            "umax" => pick(m, pred::IUGT),
+            "swap" => value,
+            _ => {
+                let same = m.cmp(c, pred::EQ, old, compare.expect("a compare value"));
+                m.select(c, same, value, old)
+            }
+        };
+        let nlo = self.s.m.cast(c, Cast::Trunc, new, i32t);
+        let nhi = self.s.m.bin(c, Bin::LShr, new, k32);
+        let nhi = self.s.m.cast(c, Cast::Trunc, nhi, i32t);
+        let mut args = vec![h];
+        args.extend(cs);
+        // DXIL stores all four channels; an R32G32 view keeps two.
+        args.extend([nlo, nhi, nlo, nhi, self.s.m.i8(0xF)]);
+        self.s
+            .op(c, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
+        (lo, hi)
+    }
+
     /// A 64-bit image atomic `op` of `value` (cmpswap: replacing
     /// `compare`) on the texel at `cs` of the globally coherent R32G32_UINT
     /// view `h`, under a lock word (`emit`, "Atomic locks"). The wave's
@@ -9486,7 +9559,6 @@ impl<'a> Lower<'a> {
         compare: Option<V>,
     ) -> (V, V) {
         let i32t = self.s.t.i32;
-        let i64t = self.s.m.int(64);
         let void = self.s.t.void;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         self.s.flags |= flags::WAVE_OPS | flags::TYPED_UAV_LOADS | flags::INT64;
@@ -9556,53 +9628,7 @@ impl<'a> Lower<'a> {
         // Held: fence, read, write, fence, free.
         self.s
             .op(held, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
-        let mut args = vec![h, iu];
-        args.extend(cs);
-        args.extend([iu, iu, iu]);
-        let r = self.s.op(
-            held,
-            "textureLoad.i32",
-            Attr::ReadOnly,
-            self.s.t.res_ret_i32,
-            66,
-            &args,
-        );
-        let lo = self.s.m.extract(held, r, 0);
-        let hi = self.s.m.extract(held, r, 1);
-        let l64 = self.s.m.cast(held, Cast::ZExt, lo, i64t);
-        let h64 = self.s.m.cast(held, Cast::ZExt, hi, i64t);
-        let k32 = self.s.m.int_const(i64t, 32);
-        let h64 = self.s.m.bin(held, Bin::Shl, h64, k32);
-        let old = self.s.m.bin(held, Bin::Or, l64, h64);
-        let m = &mut self.s.m;
-        let pick = |m: &mut Module, p: u8| {
-            let keep = m.cmp(held, p, old, value);
-            m.select(held, keep, old, value)
-        };
-        let new = match op {
-            "add" | "sub" => m.bin(held, Bin::Add, old, value),
-            "and" => m.bin(held, Bin::And, old, value),
-            "or" => m.bin(held, Bin::Or, old, value),
-            "xor" => m.bin(held, Bin::Xor, old, value),
-            "smin" => pick(m, pred::SLT),
-            "smax" => pick(m, pred::SGT),
-            "umin" => pick(m, pred::IULT),
-            "umax" => pick(m, pred::IUGT),
-            "swap" => value,
-            _ => {
-                let same = m.cmp(held, pred::EQ, old, compare.expect("a compare value"));
-                m.select(held, same, value, old)
-            }
-        };
-        let nlo = self.s.m.cast(held, Cast::Trunc, new, i32t);
-        let nhi = self.s.m.bin(held, Bin::LShr, new, k32);
-        let nhi = self.s.m.cast(held, Cast::Trunc, nhi, i32t);
-        let mut args = vec![h];
-        args.extend(cs);
-        // DXIL stores all four channels; an R32G32 view keeps two.
-        args.extend([nlo, nhi, nlo, nhi, self.s.m.i8(0xF)]);
-        self.s
-            .op(held, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
+        let (lo, hi) = self.read_modify_write64(held, h, cs, op, value, compare);
         self.s
             .op(held, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
         // Frees it only if taken: an `and` with all ones changes nothing.
@@ -12349,7 +12375,7 @@ impl<'a> Lower<'a> {
                 if floor {
                     // floor(x), or floor(x + 0.5) with the half added exactly
                     // (x - floor(x) is exact in f32), of x with denormals read
-                    // as zeros (measured on RDNA2 by the Leonida project).
+                    // as zeros (measured on RDNA2 by the mandy project).
                     let flushed = self.ftz(a);
                     let fl = self.unary(27, flushed);
                     a = fl;
@@ -15845,6 +15871,20 @@ impl<'a> Lower<'a> {
                     Some(v) if cache.glc => self.i32_of(v)?,
                     _ => self.s.m.i32(0),
                 });
+            }
+            if wide && self.x.atomic_locks && self.ordered(inst) {
+                let compare = (code == u32::MAX).then(|| value_at(self, 1));
+                self.s.flags |= flags::ROVS | flags::TYPED_UAV_LOADS | flags::INT64;
+                let h = self.handle(site, src, false, (kind | 0x1000 | 0x2000, 0x205))?;
+                let at = self.begin_guarded(guard);
+                let (lo, hi) = self.read_modify_write64(self.cur, h, &cs, op, value, compare);
+                let r = self.end_guarded(at, &[(lo, old[0]), (hi, old[1])]);
+                if cache.glc {
+                    for (k, x) in (0..).zip(r) {
+                        self.write(inst, Reg::V(reg + k), x, None);
+                    }
+                }
+                return Ok(());
             }
             if wide && self.x.atomic_locks {
                 let compare = (code == u32::MAX).then(|| value_at(self, 1));
@@ -23405,6 +23445,63 @@ mod tests {
             0xBF80_0000, // s_nop
         ]);
         assert_eq!(refusal(&gathered), None);
+    }
+
+    #[test]
+    fn a_mask_swapped_by_three_xors_in_a_loop_its_lanes_leave_apart_keeps_its_left_bit() {
+        // The loop above, with the loop-carried mask swapped with an unknown scalar (`s4`) via
+        // three `s_xor_b32` inside the loop: `left_bit` unwraps `xored_back` so a `Kept` mask
+        // stays `Kept` while a `~EXEC` (`One`) mask still stays refused.
+        let refusal = |code: &[u32]| match lowers(code, 1 << 7) {
+            Ok(()) => None,
+            Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
+            Err(error) => panic!("{error}"),
+        };
+        let program = |mid: [u32; 6]| {
+            let mut w = vec![
+                0xBE88_0380, // s_mov_b32 s8, 0
+                0x3608_0087, // v_and_b32 v4, 7, v0
+                0x7E0A_0280, // v_mov_b32 v5, 0
+                0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+                0x7D8C_0905, // v_cmp_ge_u32 vcc_lo, v5, v4
+            ];
+            w.extend(mid);
+            w.extend([
+                0x8A7E_6A7E, // s_andn2_b32 exec_lo, exec_lo, vcc_lo
+                0xBF89_FFF6, // s_cbranch_execnz loop
+                0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+                0xD501_0001,
+                0x0021_0280, // v_cndmask_b32 v1, 0, 1, s8
+                0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+                0xDC70_8000,
+                0x0002_0103, // global_store_dword v3, v1, s[2:3]
+                S_ENDPGM,
+            ]);
+            w
+        };
+        // Positive: `s8` (gathered exits, `Kept`) swapped into `s9` via three `s_xor_b32` with
+        // unknown scalar `s4` (`s9`), then ORed with `vcc_lo` back into `s8`.
+        let swapped_kept = program([
+            0xBE89_0304, // s_mov_b32 s9, s4 (unknown scalar data)
+            0x8908_0908, // s_xor_b32 s8, s8, s9
+            0x8909_0908, // s_xor_b32 s9, s8, s9 (s9 = old s8 via xored_back)
+            0x8908_0908, // s_xor_b32 s8, s8, s9 (s8 = s4)
+            0x8808_6A09, // s_or_b32 s8, s9, vcc_lo
+            0xBF80_0000, // s_nop
+        ]);
+        assert_eq!(refusal(&swapped_kept), None);
+
+        // Negative: `~EXEC` (`LeftBit::One`) swapped via three `s_xor_b32` with `s4` and ORed into
+        // `s8` must remain refused as `LEFT_LOOP_MASK` (not treated as `Kept`).
+        let swapped_not_exec = program([
+            0xBE89_077E, // s_not_b32 s9, exec_lo (`One` in lanes that left)
+            0xBE8A_0304, // s_mov_b32 s10, s4
+            0x8909_0A09, // s_xor_b32 s9, s9, s10
+            0x890A_0A09, // s_xor_b32 s10, s9, s10 (s10 = ~EXEC via xored_back)
+            0x8909_0A09, // s_xor_b32 s9, s9, s10
+            0x8808_0A08, // s_or_b32 s8, s8, s10
+        ]);
+        assert_eq!(refusal(&swapped_not_exec), Some(super::LEFT_LOOP_MASK));
     }
 
     #[test]
