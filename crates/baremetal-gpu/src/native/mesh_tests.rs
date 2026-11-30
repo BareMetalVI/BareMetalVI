@@ -2073,3 +2073,83 @@ fn a_mesh_uniform_mask_under_disjunctive_exec_branches_cleanly_on_metal() {
     }
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
+
+/// Mesh program joining an earlier uniform phi `P` (arm A: `s8`, arm B: `s8 ^ 0x3F80_0001`, chosen
+/// by bit 0 of `s8`) with a double-swapped copy of `P` through a lane mask on a divergent arm
+/// (`Lower::copy_leaf`, #13): verifies on real Metal GPU hardware that all four `(arm, scale)`
+/// combinations produce the exact value of `P` across lanes from both edges.
+#[test]
+fn a_mesh_join_of_swapped_copies_of_an_earlier_phi_preserves_value_on_metal() {
+    let words: &[u32] = &[
+        0xBEFE_0481, // s_mov_b64 exec, 1
+        0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xD765_0001, 0x0201_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001, 0x0202_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0xBE95_03F2, // s_mov_b32 s21, 1.0
+        // Earlier uniform diamond: P = (s8 & 1) == 0 ? s8 : (s8 ^ 0x3F80_0001) in s20.
+        0xBF0D_8008, // s_bitcmp1_b32 s8, 0
+        0xBF85_0002, // s_cbranch_scc1 +2
+        0xBE94_0308, // s_mov_b32 s20, s8
+        0xBF82_0002, // s_branch +2
+        0x8914_FF08, 0x3F80_0001, // s_xor_b32 s20, s8, 0x3F80_0001
+        // Divergent arm swaps s[20:21] through lane mask s[22:23] and back, then rejoins P.
+        0xD4C2_0016, 0x0002_0280, // v_cmp_eq_u32 s[22:23], 0, v1 (mask 1)
+        0xD4C4_0018, 0x0002_0282, // v_cmp_gt_u32 s[24:25], 2, v1 (lanes 0..1 take arm, lane 2 skips)
+        0xBE9A_2418, // s_and_saveexec_b64 s[26:27], s[24:25]
+        0xBF88_0006, // s_cbranch_execz +6
+        0x8996_1416, // s_xor_b64 s[22:23], s[22:23], s[20:21]
+        0x8994_1416, // s_xor_b64 s[20:21], s[22:23], s[20:21]
+        0x8996_1416, // s_xor_b64 s[22:23], s[22:23], s[20:21]
+        0x8994_1614, // s_xor_b64 s[20:21], s[20:21], s[22:23]
+        0x8996_1614, // s_xor_b64 s[22:23], s[20:21], s[22:23]
+        0x8994_1614, // s_xor_b64 s[20:21], s[20:21], s[22:23]
+        0x88FE_1A7E, // s_or_b64 exec, exec, s[26:27]
+        // Scale all 3 triangle vertices (lanes 0, 1 from swapped arm; lane 2 from skip edge) by s20.
+        0x7E18_0214, // v_mov_b32 v12, s20
+        0x7E14_02F3, // v_mov_b32 v10, -1.0
+        0x7E16_02FF, 0x4040_0000, // v_mov_b32 v11, 3.0
+        0x7D84_0281, // v_cmp_eq_u32 vcc, 1, v1
+        0x0204_170A, // v_cndmask_b32 v2, v10, v11, vcc
+        0x7D84_0282, // v_cmp_eq_u32 vcc, 2, v1
+        0x0206_170A, // v_cndmask_b32 v3, v10, v11, vcc
+        0x1004_1902, // v_mul_f32 v2, v2, v12
+        0x1006_1903, // v_mul_f32 v3, v3, v12
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0C_02F2, // v_mov_b32 v6, 1.0
+        0xF800_08CF, 0x0604_0302, // exp pos0 v2, v3, v4, v6 done
+        0x7E0E_02FF, 0x0020_0400, // v_mov_b32 v7, 0x200400 (corners 0, 1, 2)
+        0x7DA4_0280, // v_cmpx_eq_u32 0, v1
+        0xF800_0941, 0x0000_0007, // exp prim v7 done
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut meta = [0; 0x30];
+    meta[12..15].copy_from_slice(&[0x40, 0, 1]);
+    meta[0x10] = 0x41;
+    meta[0x14] = 2; // Root constant in slot 0 -> s8.
+    let (ms, ps) = (translate_with(HwStage::Vs, words, &meta), translate(HwStage::Ps, RED));
+    let Some(mut t) = title() else { return };
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "mesh-copy-leaf-phi") else {
+        panic!("{:?}", t.shaders);
+    };
+    for (bits, expect_red) in [
+        (0x0000_0000u32, false), // arm A -> 0.0f
+        (0x3F80_0000u32, true),  // arm A -> 1.0f
+        (0x0000_0001u32, true),  // arm B -> 0x0000_0001 ^ 0x3F80_0001 = 1.0f
+        (0x3F80_0001u32, false), // arm B -> 0x3F80_0001 ^ 0x3F80_0001 = 0.0f
+    ] {
+        let (color, mut list) = list_into(&t, &pso, binding.clone());
+        list.set_graphics_root_constants(0, &[bits]);
+        list.dispatch_mesh(1, 1, 1).unwrap();
+        super::run(&t.host, &[&list]);
+        let want = if expect_red { [255, 128, 128, 255] } else { [0, 0, 0, 0] };
+        let got = pixels(&t, &color);
+        assert!(
+            got.iter().all(|p| *p == want),
+            "s8=0x{bits:08x}: expected {want:?}, got {:?}",
+            got[0]
+        );
+    }
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
