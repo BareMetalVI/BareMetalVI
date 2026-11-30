@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::context::*;
+use super::fault_stack::location;
 use super::unwind::{self, Bounds, RuntimeFunction, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER};
 use crate::native::call_win64;
 use crate::native::teb::{self, OFF_STACK_BASE, OFF_STACK_LIMIT};
@@ -56,16 +57,6 @@ struct RecentFault {
 
 static RECENT: Mutex<VecDeque<RecentFault>> = Mutex::new(VecDeque::new());
 
-/// `module+offset` for an address in an image the title mapped, the address itself otherwise.
-fn location(pc: usize) -> String {
-    match unwind::image_base_of(pc) {
-        Some(base) => {
-            let name = super::super::dll::find_base(base).map_or("image", |d| d.name.as_str());
-            format!("{name}+{:#x}", pc - base)
-        }
-        None => format!("{pc:#x}"),
-    }
-}
 
 /// Up to 16 bytes at `pc`, hex, and nothing outside an image: the instruction that faulted stays
 /// readable after the fact, without the binary.
@@ -598,6 +589,10 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
             );
             // Where, what it named, and the bytes, without the summary's abbreviations.
             tracing::warn!("fault {line}");
+            // BAREMETAL_FAULT_STACK: how the thread got here and what the address it touched is.
+            if super::fault_stack::on() {
+                tracing::warn!("fault stack {}", super::fault_stack::line(c, r, stack_bounds()));
+            }
             // BAREMETAL_DUMP_THREADS=0: at a breakpoint (the title's asserts). An access violation
             // waits for `unhandled`: the title's handlers take some and go on.
             #[cfg(target_arch = "x86_64")]

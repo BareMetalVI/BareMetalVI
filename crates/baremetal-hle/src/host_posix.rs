@@ -168,6 +168,11 @@ fn region_held(what: &'static str, (base, len): (usize, usize), owner_at: usize)
     }
 }
 
+/// The region of `REGIONS` holding `at`, if any (for a fault on it, `BAREMETAL_FAULT_STACK`).
+pub(crate) fn region_containing(at: usize) -> Option<(usize, usize)> {
+    region_at(at)
+}
+
 /// Whether one region holds all of `[base, base + len)`; if not, the nearest region at or
 /// below `base` (for `BAREMETAL_TRACE_OWNERS`).
 pub(crate) fn region_of(base: usize, len: usize) -> Result<(), Held> {
@@ -321,6 +326,7 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
         if tracing_owners() {
             lock(&REGION_OWNERS).remove(&(address as usize));
         }
+        crate::modules::xmem_released::note("VirtualFree release", address as usize, len);
         // SAFETY: a region this shim made.
         unsafe { mem::release(address.cast(), len) }.is_ok()
     } else if kind & MEM_DECOMMIT != 0 {
@@ -345,6 +351,7 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
             let range = region_held("decommitted range", (start, end - start), base);
             xmem_physical::freeing("VirtualFree(MEM_DECOMMIT) over views", &range);
         }
+        crate::modules::xmem_released::note("VirtualFree decommit", start, end - start);
         // Physical-page views there stay, zeroed.
         xmem_physical::decommit(start, end - start)
     } else {

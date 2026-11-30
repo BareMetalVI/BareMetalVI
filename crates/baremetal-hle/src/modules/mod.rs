@@ -47,6 +47,8 @@ pub mod xmem_blocks;
 pub mod xmem_physical;
 #[cfg(target_os = "macos")]
 mod xmem_posix;
+#[cfg(target_os = "macos")]
+pub(crate) mod xmem_released;
 pub mod xnetworking;
 pub mod xpackage;
 pub mod xstore;
