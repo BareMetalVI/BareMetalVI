@@ -1677,9 +1677,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// `key`'s host level 0 for a readback, the title's level 0 being `w` x `h`: the title level it
     /// holds ([`Self::dropped_count`]) and that level's size. Reading the title's size from a
     /// texture made without its top level filled only a quarter of the image.
+    ///
+    /// This and [`Self::host_level`] are the only places a readback maps the title's levels to
+    /// the host texture's. Pass the title's size (`Title::title_desc`), never a host size: halving
+    /// a host size again read a quarter of the level.
     pub(crate) fn top_level(&self, key: usize, w: usize, h: usize) -> (usize, usize, usize) {
         let top = self.dropped_count(key);
         (top, (w >> top).max(1), (h >> top).max(1))
+    }
+
+    /// The host level of `key` that holds title level `mip`: `mip` less [`Self::dropped_count`],
+    /// `None` for a level the host texture lacks. Read by the title's index, a texture made without
+    /// its top level gave the next smaller level, and past its last level Metal asserted
+    /// ("Specified mipmap level OOB").
+    #[cfg(target_os = "macos")]
+    pub(crate) fn host_level(&self, key: usize, mip: usize) -> Option<usize> {
+        mip.checked_sub(self.dropped_count(key))
     }
 
     /// Writes again every heap entry that shows texture `key`, and every entry cleared when the

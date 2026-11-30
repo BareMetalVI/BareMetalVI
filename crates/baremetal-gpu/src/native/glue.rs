@@ -2751,15 +2751,6 @@ fn pass_hdr_coverage_excludes_nonfinite_texels_and_ignores_alpha() {
     assert!(stats.ends_with(" finite_nonzero_texels=1 nonfinite_texels=0"));
 }
 
-/// Where title level `mip` of `key` is on its host texture: level `mip - dropped` of one made
-/// without its top `dropped` levels (`BAREMETAL_TEXTURE_DROP_TOP_MIP`, or top levels the title had
-/// not mapped), which has the title level's size. `None` for a level the host texture lacks.
-/// Read by the title's index, such a texture gave the trace the next smaller level, and past its
-/// last level Metal asserted ("Specified mipmap level OOB").
-fn host_level(t: &MetalTitle, key: usize, mip: usize) -> Option<usize> {
-    mip.checked_sub(t.host.dropped_count(key))
-}
-
 /// What `PASSTEX` reads for the image of title texture `key` (`w` x `h`, `d` slices, `bpp` bytes
 /// a texel): the host texture's level 0, each layer of an array in turn (a 3D texture whole).
 /// Returns the title level that is (`NativeHost::top_level`), its size and its texels.
@@ -2785,7 +2776,7 @@ pub(super) fn pass_read(
 
 /// For a single 2D texture `PASSTEX` decodes no image of (block-compressed ones): the share of
 /// non-zero elements (blocks) in each mip of the host texture (`-` for a level it was made
-/// without, [`host_level`]), and in the title memory the host read it from (mips in the tail,
+/// without, `NativeHost::host_level`), and in the title memory the host read it from (mips in the tail,
 /// which share a block, are left out), so a trace shows which mips the title had not filled and
 /// which the host had not uploaded.
 pub(super) fn pass_mips(t: &mut MetalTitle, key: usize, info: &super::textures::TextureInfo) -> String {
@@ -2802,7 +2793,7 @@ pub(super) fn pass_mips(t: &mut MetalTitle, key: usize, info: &super::textures::
     let (mut host, mut title) = (Vec::new(), Vec::new());
     for (mip, m) in l.mips.iter().enumerate() {
         let (w, h) = (m.width as usize, m.height as usize);
-        host.push(host_level(t, key, mip).map_or_else(
+        host.push(t.host.host_level(key, mip).map_or_else(
             || "-".to_owned(),
             |level| {
                 let mut out = vec![0u8; w * h * n];
@@ -3865,16 +3856,19 @@ fn flow_dxgi_format(format: baremetal_backend::resources::Format) -> u32 {
 }
 
 /// Called after realization or registry lookup. Shared placed views keep their named format.
-fn flow_texture_info(t: &MetalTitle, named: FlowTexture) -> Option<FlowTexture> {
-    let desc = t.texture_desc(named.key)?;
-    Some(FlowTexture {
+/// Returns the title level the host texture's level 0 is (`NativeHost::top_level`), and the
+/// texture with that level's size: what the late readbacks and the snapshots read.
+fn flow_texture_info(t: &MetalTitle, named: FlowTexture) -> Option<(usize, FlowTexture)> {
+    let desc = t.title_desc(named.key)?;
+    let (top, width, height) = t.host.top_level(named.key, desc.width, desc.height);
+    Some((top, FlowTexture {
         format: t.format_of(named.key).map_or(named.format, flow_dxgi_format),
-        width: desc.width,
-        height: desc.height,
+        width,
+        height,
         depth: if desc.dim == baremetal_backend::resources::TexDim::D3 { desc.depth_or_layers } else { 1 },
         dim: desc.dim,
         ..flow_resource_texture(named.key).unwrap_or(named)
-    })
+    }))
 }
 
 fn flow_note_textures(views: &[String]) {
@@ -3897,10 +3891,8 @@ fn flow_late_textures(after: u32) {
         for named in keys {
             let key = named.key;
             let Some(tex) = t.texture_of(key).or_else(|| t.host.texture_at(key)) else { continue };
-            let Some(info) = flow_texture_info(t, named) else { continue };
-            // The host texture's level 0 is title level `top` (`NativeHost::top_level`).
-            let (top, w, h) = t.host.top_level(key, info.width, info.height);
-            let depth = info.depth;
+            let Some((top, info)) = flow_texture_info(t, named) else { continue };
+            let (w, h, depth) = (info.width, info.height, info.depth);
             if info.format != 41 || flow_texels([w, h, depth]).is_none() {
                 continue;
             }
@@ -3938,13 +3930,14 @@ fn flow_late_textures(after: u32) {
             tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), w, h, depth = format!("depth {depth}"), dropped = top, min, max, zero = zero as f64 / n, one_or_more = one as f64 / n, ?grid, "flow: late texture");
             // The other levels (a depth pyramid's coarse levels are what large objects are tested
             // against): each level's range, and its texels where there are 32 or fewer. Named by
-            // the title's level; the host's is `top` less.
+            // the title's level and read from the host's (`NativeHost::host_level`). Host level 0
+            // is the line above.
             let levels = crate::resource::is_resource(key as This)
                 .then(|| crate::resource::texture_info(key as This)).flatten()
                 .map_or(1, |i| i.layout.mips.len().min(12));
             let mut ranges = Vec::new();
-            for level in 1..levels.saturating_sub(top) {
-                let mip = level + top;
+            for mip in 1..levels {
+                let Some(level) = t.host.host_level(key, mip).filter(|&level| level > 0) else { continue };
                 let (mw, mh, md) = ((w >> level).max(1), (h >> level).max(1), (depth >> level).max(1));
                 let mut raw = vec![0u8; mw * mh * md * 4];
                 baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, level, 0, &mut raw, mw * 4, mw * mh * 4);
@@ -4175,10 +4168,8 @@ fn flow_late_draw_textures(after: u32) {
         for named in keys {
             let key = named.key;
             let Some(tex) = t.texture_of(key).or_else(|| t.host.texture_at(key)) else { continue };
-            let Some(info) = flow_texture_info(t, named) else { continue };
-            // The host texture's level 0 is title level `top` (`NativeHost::top_level`).
-            let (top, w, h) = t.host.top_level(key, info.width, info.height);
-            let depth = info.depth;
+            let Some((top, info)) = flow_texture_info(t, named) else { continue };
+            let (w, h, depth) = (info.width, info.height, info.depth);
             let Some((bytes, block)) = crate::resource::element(info.format) else { continue };
             // Depth cannot be read back this way; block formats are source art.
             if block != 1 || matches!(info.format, 19 | 20 | 39 | 40 | 44..=47 | 53 | 55 | 118..=120) || flow_texels([w, h, depth]).is_none() {
@@ -4245,6 +4236,16 @@ fn flow_late_draw_textures(after: u32) {
             }
         }
     });
+}
+
+/// Reads back title texture `key` as the flow trace's late records do ("flow: late draw texture"),
+/// as if a captured draw had named it.
+#[cfg(test)]
+pub(super) fn flow_read_back_late(key: usize) {
+    let Some(texture) = flow_resource_texture(key) else { return };
+    *FLOW_DRAW_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = vec![texture];
+    flow_late_draw_textures(2);
+    FLOW_DRAW_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// `BAREMETAL_TRACE_FLOW_SNAP=<hash>,...`: after the 1st, 30th, 60th, 90th and 120th captured
@@ -4365,7 +4366,7 @@ fn flow_snap_compute(
     let mut sources = Vec::new();
     let textures: Vec<_> = flow_uav_textures(&views).into_iter().filter_map(|(name, named)| {
         let src = t.texture_of(named.key).or_else(|| t.host.texture_at(named.key))?;
-        let info = flow_texture_info(t, named)?;
+        let (_, info) = flow_texture_info(t, named)?;
         let format = super::descriptors::format(info.format)?;
         if !flow_snap_copyable(format, [info.width, info.height, info.depth]) || sources.iter().any(|s| Rc::ptr_eq(s, &src)) {
             return None;

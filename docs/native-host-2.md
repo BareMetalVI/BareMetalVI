@@ -2684,11 +2684,18 @@ host textures by the title's level numbers and sizes, so on such a texture:
   host image read host level 0 at the title's level 0 size: the image filled a quarter of the
   buffer, and the statistics counted the rest as zero.
 
-Now each readback maps title level `n` to host level `n - dropped` (`glue::host_level`,
-`NativeHost::top_level`) and reads it at its own size. `mips_nonzero` shows a level the host
-texture lacks as `-`. A `PASSTEX` line of a texture with an image gets
-` dropped=<n> image=<W>x<H>`: the image is title level `n`, the host texture's level 0. The flow
-lines get `dropped`, and "flow: late texture levels" names title levels.
+Now each readback maps title level `n` to host level `n - dropped` and reads it at its own size.
+Two functions do this mapping, and no readback does it by itself: `NativeHost::host_level` (title
+level to host level) and `NativeHost::top_level` (host level 0's title level and size). Callers pass
+the title's size (`Title::title_desc` gives it). The first version of this fix passed the flow
+trace a host size (from `TextureInfo::host_desc`, now removed) and `top_level` halved it again, so a
+1024x1024 texture's 512x512 level 0 was read as 256x256. `host_desc` also counted only the
+setting's dropped levels, not top levels the title had not mapped.
 
-Tests (`baremetal-gpu`): `native::tests::texture_tests::the_pass_trace_reads_each_title_level_where_the_host_texture_has_it`
-and `native::tests::texture_tests::the_pass_trace_image_of_a_texture_without_its_top_level_is_its_level_1`.
+`mips_nonzero` shows a level the host texture lacks as `-`. A `PASSTEX` line of a texture with an
+image gets ` dropped=<n> image=<W>x<H>`: the image is title level `n`, the host texture's level 0.
+The flow lines get `dropped`, and "flow: late texture levels" names title levels.
+
+Tests (`baremetal-gpu`): `native::tests::texture_tests::the_pass_trace_reads_each_title_level_where_the_host_texture_has_it`,
+`native::tests::texture_tests::the_pass_trace_image_of_a_texture_without_its_top_level_is_its_level_1`
+and `native::tests::texture_tests::the_flow_trace_reads_a_texture_without_its_top_level_at_its_host_size`.

@@ -232,6 +232,84 @@ fn the_pass_trace_image_of_a_texture_without_its_top_level_is_its_level_1() {
     }
 }
 
+/// The `w`, `h` and `dropped` of each "flow: late draw texture" event.
+struct FlowLines(std::sync::Arc<std::sync::Mutex<Vec<(u64, u64, u64)>>>);
+
+impl tracing::Subscriber for FlowLines {
+    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event() && metadata.target() == "baremetal_gpu::native::glue"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        #[derive(Default)]
+        struct Fields {
+            message: String,
+            w: u64,
+            h: u64,
+            dropped: u64,
+        }
+        impl tracing::field::Visit for Fields {
+            fn record_u64(&mut self, field: &tracing::field::Field, v: u64) {
+                match field.name() {
+                    "w" => self.w = v,
+                    "h" => self.h = v,
+                    "dropped" => self.dropped = v,
+                    _ => {}
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.message = format!("{v:?}");
+                }
+            }
+        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        if fields.message == "flow: late draw texture" {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push((fields.w, fields.h, fields.dropped));
+        }
+    }
+}
+
+/// `BAREMETAL_TRACE_FLOW`: the late readback of a texture made without its top level reads the
+/// host texture's level 0 (the title's level 1) at its own size. The flow trace once took the
+/// host's size and halved it again, and read a 1024x1024 texture's 512x512 level 0 as 256x256.
+#[test]
+fn the_flow_trace_reads_a_texture_without_its_top_level_at_its_host_size() {
+    use super::super::textures::force_drop_top_mip;
+    let _drop = force_drop_top_mip();
+    let Some(pool) = pool(9382, 384) else { return };
+    // DXGI 28 (RGBA8) 1024x1024, two levels.
+    let res = crate::resource::test_texture_at(pool.va(0), (1024, 1024), 2, 28, Swizzle::SW_64KB_D.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    tile(&pool, 0, &info.layout);
+    let key = res as usize;
+    with_title(|t| {
+        assert!(t.realize(key));
+        assert_eq!(t.host.dropped_count(key), 1, "made without its top level");
+        t.sync_textures();
+    })
+    .unwrap();
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    tracing::dispatcher::with_default(&tracing::Dispatch::new(FlowLines(lines.clone())), || glue::flow_read_back_late(key));
+    glue::resource_released(res);
+    let lines = lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(lines, [(512, 512, 1)], "w, h and dropped of each \"flow: late draw texture\"");
+}
+
 /// Held by the tests that count on a texture staying hot: the many submissions of
 /// `a_texture_blank_for_thousands_of_submissions_is_still_probed` and
 /// `hot_textures_cool_by_submissions_even_when_probe_round_is_capped` cool every other test's
