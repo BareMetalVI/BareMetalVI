@@ -2790,6 +2790,15 @@ autoreleases in `submit_passes` lived until the thread exited: about 1.8 KB per 
 40,000-submission soak (M1 Max, no game). `SubmitPool` (`gfx.rs`) now drains them on every return;
 the soak stays flat. At most a small part of #8. Test: `a_submission_drains_what_metal_autoreleases`.
 
+Every encoder `submit_passes` makes is held in an `Encoding` guard (`gfx.rs`), which ends it when
+dropped. Metal aborts the process when it releases an encoder that was never ended. Before the
+guard, a panic while an encoder was open unwound to the pool's drain, and Metal's abort hid the
+panic's message (#373). The panic in #373 came from two gpu tests that used the same pool id and
+ran at once. A second pool under an id replaces the first in the pool table, so one test's
+record resolved into the other test's pool, and the gate's GPU address underflowed. The texture
+tests' `pool` now refuses an id that another test already took. Test:
+`a_panic_in_an_open_compute_encoder_reports_its_own_message`.
+
 ## Reverb and convolution DSP (`chad.dll`), a CPU fallback (`BAREMETAL_GUESS_DSP=1`)
 
 The title's audio DSP coprocessor convolves blocks of float samples with an impulse response

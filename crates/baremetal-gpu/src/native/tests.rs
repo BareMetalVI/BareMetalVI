@@ -1514,6 +1514,55 @@ fn an_indirect_dispatch_reads_a_record_written_earlier_on_the_gpu() {
     assert!(out[N / 2..].iter().all(|v| *v == 0), "only the record's groups ran");
 }
 
+/// A panic while a compute encoder is open reports its own message (#373). Metal aborts the
+/// process when it releases an encoder that was never ended, and the panic's message was lost.
+/// The panic here is the one two test pools under one id gave, when two tests that shared the id
+/// ran at once. The host's buffer for the id wraps the pool it resolved first. The record, in
+/// that pool's title pages, then resolves into the second pool, which lies below the first, and
+/// the gate's GPU address of the record underflows (an overflow check of a debug build). The
+/// root views are in a pool of their own, so nothing else resolves wrong before the gate.
+#[test]
+fn a_panic_in_an_open_compute_encoder_reports_its_own_message() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Some(h) = host() else { return };
+    let views = Pool::new(&h, 4);
+    let len = 4 * page_size().max(16384);
+    let mut shared = [Alias::new(len).unwrap(), Alias::new(len).unwrap()];
+    // The pool registered first is the higher one.
+    shared.sort_by_key(|m| std::cmp::Reverse(m.primary as usize));
+    let register = |m: &Alias| {
+        let info = PoolInfo { id: 2, base: m.primary as usize, len: m.len, memory_entry: None };
+        h.memory().pool_created(&info);
+        h.memory().mapped(m.alias as usize, m.len, &info, 0);
+    };
+    // SAFETY: inside the mapping; the GPU is idle.
+    unsafe { std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr(), shared[0].alias.cast(), 3) };
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    let list = || {
+        let mut l = NativeList::default();
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_constants(0, &[5, 7]);
+        l.set_compute_root_view(1, views.va(0));
+        l.set_compute_root_view(2, views.va(16384));
+        l.dispatch_indirect(shared[0].alias as u64).unwrap();
+        l
+    };
+    register(&shared[0]);
+    run(&h, &[&list()]);
+    assert_eq!(views.read::<u32>(16384, 1), [7], "the record's group ran");
+    register(&shared[1]);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&h, &[&list()])));
+    let payload = panicked.expect_err("the gate's address of the record did not underflow");
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or_default();
+    assert!(message.contains("overflow"), "another panic: {message}");
+}
+
 /// A command that names title memory outside every mapped pool is not encoded (no GPU fault) and
 /// is dropped by itself: the value writes, and the dispatch, recorded around it still run.
 #[test]
