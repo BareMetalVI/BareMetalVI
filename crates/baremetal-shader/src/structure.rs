@@ -156,6 +156,9 @@ const MAX_MEET: usize = 1 << 16;
 /// HashMap resizes (e.g. 35 MB at 2^21 buckets) under concurrent compilation.
 const MAX_MEMO: usize = 1 << 18;
 
+/// Memoization key for [`Bools::share_uniform`]: canonicalized per-lane fact sets for two lanes.
+type ShareKey = (Vec<(Bool, bool)>, Vec<(Bool, bool)>);
+
 impl Bools {
     fn new() -> Self {
         Bools {
@@ -348,6 +351,116 @@ impl Bools {
             (true, false) => Some(false),
             _ => None,
         }
+    }
+
+    /// Whether some wave-wide assignment to every atom matching `is_uniform` allows one lane to
+    /// satisfy every `(b, holds)` in `a` and another lane (with possibly different non-uniform
+    /// atoms) to satisfy every `(b, holds)` in `b`. Returning `false` proves no single wave can
+    /// simultaneously satisfy both `a` and `b`. Conservatively returns `true` on budget overflow.
+    pub fn share_uniform(
+        &self,
+        a: &[(Bool, bool)],
+        b: &[(Bool, bool)],
+        is_uniform: &impl Fn(Atom) -> bool,
+    ) -> bool {
+        let mut budget = MAX_MEET;
+        self.share_uniform_in(
+            a.to_vec(),
+            b.to_vec(),
+            is_uniform,
+            &mut budget,
+            &mut HashSet::new(),
+        )
+    }
+
+    fn share_uniform_in(
+        &self,
+        mut a: Vec<(Bool, bool)>,
+        mut b: Vec<(Bool, bool)>,
+        is_uniform: &impl Fn(Atom) -> bool,
+        budget: &mut usize,
+        refuted: &mut HashSet<ShareKey>,
+    ) -> bool {
+        let fails = |&(x, holds): &(Bool, bool)| x == if holds { Bool::FALSE } else { Bool::TRUE };
+        if a.iter().any(fails) || b.iter().any(fails) {
+            return false;
+        }
+        a.retain(|&(x, _)| x != Bool::FALSE && x != Bool::TRUE);
+        a.sort_unstable();
+        a.dedup();
+        b.retain(|&(x, _)| x != Bool::FALSE && x != Bool::TRUE);
+        b.sort_unstable();
+        b.dedup();
+        if a.windows(2).any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
+            || b.windows(2).any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
+        {
+            return false;
+        }
+        if a.is_empty() && b.is_empty() {
+            return true;
+        }
+        if a.is_empty() {
+            return self.meet(&b);
+        }
+        if b.is_empty() {
+            return self.meet(&a);
+        }
+        let key = (a.clone(), b.clone());
+        if refuted.contains(&key) {
+            return false;
+        }
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        let top = |x: Bool| self.nodes[x.0 as usize].0;
+        let va = a.iter().map(|&(x, _)| top(x)).min().expect("not empty");
+        let vb = b.iter().map(|&(x, _)| top(x)).min().expect("not empty");
+        let uniform = |v: u32| is_uniform(self.atoms[v as usize]);
+        let split_side = |side: &[(Bool, bool)], v: u32, val: bool| -> Vec<(Bool, bool)> {
+            side.iter()
+                .map(|&(x, holds)| {
+                    let (lo, hi) = self.split(x, v);
+                    (if val { hi } else { lo }, holds)
+                })
+                .collect()
+        };
+        let shared = if !uniform(va) {
+            [false, true].into_iter().any(|val| {
+                self.share_uniform_in(
+                    split_side(&a, va, val),
+                    b.clone(),
+                    is_uniform,
+                    budget,
+                    refuted,
+                )
+            })
+        } else if !uniform(vb) {
+            [false, true].into_iter().any(|val| {
+                self.share_uniform_in(
+                    a.clone(),
+                    split_side(&b, vb, val),
+                    is_uniform,
+                    budget,
+                    refuted,
+                )
+            })
+        } else {
+            let v = va.min(vb);
+            [false, true].into_iter().any(|val| {
+                self.share_uniform_in(
+                    split_side(&a, v, val),
+                    split_side(&b, v, val),
+                    is_uniform,
+                    budget,
+                    refuted,
+                )
+            })
+        };
+        if !shared {
+            refuted.insert(key);
+        }
+        shared
     }
 
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
@@ -3799,5 +3912,44 @@ mod tests {
                 given_old / given_new
             );
         }
+    }
+
+    #[test]
+    fn share_uniform_distinguishes_uniform_and_per_lane_joins() {
+        let mut b = Bools::new();
+        let u = b.atom(Atom::Uniform(Value(1)), 0);
+        let nu = b.not(u);
+        let outer = b.atom(Atom::Lane(Value(2)), 0);
+        let lane = b.atom(Atom::Lane(Value(3)), 0);
+        let nlane = b.not(lane);
+        let extra = b.atom(Atom::Lane(Value(4)), 0);
+        let is_uniform = |a: Atom| matches!(a, Atom::Uniform(_));
+
+        // Uniform diamond inside a per-lane outer EXEC: mutually exclusive per wave.
+        let arm_a = b.and(outer, u);
+        let arm_b = b.and(outer, nu);
+        let arm_a_inner = b.and(arm_a, extra);
+        assert!(!b.share_uniform(&[(arm_a, true)], &[(arm_b, true)], &is_uniform));
+        assert!(!b.share_uniform(&[(arm_a_inner, true)], &[(arm_b, true)], &is_uniform));
+        assert!(!b.share_uniform(
+            &[(outer, true), (u, true)],
+            &[(outer, true), (u, false)],
+            &is_uniform,
+        ));
+
+        // When `is_uniform` excludes a split-wave SCC (`v_readfirstlane_b32`), both arms can run
+        // in different host halves of the same console wave.
+        let no_split = |a: Atom| matches!(a, Atom::Uniform(v) if v != Value(1));
+        assert!(b.share_uniform(&[(arm_a, true)], &[(arm_b, true)], &no_split));
+
+        // Per-lane diamond under the same uniform state: different lanes can take opposite arms.
+        let lane_a = b.and(outer, lane);
+        let lane_b = b.and(outer, nlane);
+        assert!(b.share_uniform(&[(lane_a, true)], &[(lane_b, true)], &is_uniform));
+        assert!(b.share_uniform(
+            &[(outer, true), (lane, true)],
+            &[(outer, true), (lane, false)],
+            &is_uniform,
+        ));
     }
 }

@@ -2083,6 +2083,105 @@ mod tests {
         assert!(e.to_string().contains("lane mask"), "{e}");
     }
 
+    /// Mesh programs join two uniform lane masks (`s_cselect_b64` and `-1`) at an acyclic
+    /// wave-uniform join before testing `s_and_b64 ..., vcc, exec` + `s_mul_i32 ..., 1.0, src_scc`.
+    /// `uniform_mask_atom` + `Bools::share_uniform` prove the `Atom::Phi` mask wave-uniform, while
+    /// a per-lane join, per-lane arm, split-wave (`v_readfirstlane_b32`) join, or loop-enclosed
+    /// join stays refused.
+    #[test]
+    fn a_mesh_program_tests_a_uniform_mask_phi_at_a_uniform_join() {
+        // 1. Uniform diamond (s_cbranch_scc1) joining s_cselect_b64(-1, 0) and -1: translates.
+        let uniform = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+            0xBF88_0009, // s_cbranch_execz +9
+            0xBF0D_8008, // s_bitcmp1_b32 s8, 0
+            0xBF85_0003, // s_cbranch_scc1 +3
+            0xBF0D_8108, // s_bitcmp1_b32 s8, 1
+            0x85EA_80C1, // s_cselect_b64 vcc, -1, 0
+            0xBF82_0001, // s_branch +1
+            0xBEEA_04C1, // s_mov_b64 vcc, -1
+            0x8796_7E6A, // s_and_b64 s[22:23], vcc, exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0x1000_0014, // v_mul_f32 v0, s20, v0
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        mesh(&uniform).unwrap();
+
+        // 2. Per-lane split (v_cmp_eq_u32 + s_cbranch_vccz) into the same join: refused.
+        let mut per_lane_join = uniform;
+        per_lane_join[5] = 0x7D84_0080; // v_cmp_eq_u32 vcc, 0, v0
+        per_lane_join[6] = 0xBF86_0003; // s_cbranch_vccz +3
+        let e = mesh(&per_lane_join).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 3. Uniform diamond, but arm A sets vcc from a per-lane compare: refused.
+        let mut per_lane_arm = uniform;
+        per_lane_arm[7] = 0xD401_006A; // v_cmp_lt_f32 vcc, v0, 0.0
+        per_lane_arm[8] = 0x0001_0100;
+        let e = mesh(&per_lane_arm).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 4. Split-wave diamond (`v_readfirstlane_b32` -> `split_scc`): two host waves of a
+        // wave64 mesh program can take opposite arms, so refused.
+        let split_wave = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+            0xBF88_000A, // s_cbranch_execz +10
+            0x7E12_0500, // v_readfirstlane_b32 s9, v0
+            0xBF0D_8009, // s_bitcmp1_b32 s9, 0
+            0xBF85_0003, // s_cbranch_scc1 +3
+            0xBF0D_8108, // s_bitcmp1_b32 s8, 1
+            0x85EA_80C1, // s_cselect_b64 vcc, -1, 0
+            0xBF82_0001, // s_branch +1
+            0xBEEA_04C1, // s_mov_b64 vcc, -1
+            0x8796_7E6A, // s_and_b64 s[22:23], vcc, exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0x1000_0014, // v_mul_f32 v0, s20, v0
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let e = mesh(&split_wave).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 5. Uniform diamond inside a loop (`on_cycle(b)`): refused.
+        let in_loop = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBE89_0380, // s_mov_b32 s9, 0
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+            0xBF88_000C, // s_cbranch_execz +12
+            0xBF0D_8009, // s_bitcmp1_b32 s9, 0
+            0xBF85_0003, // s_cbranch_scc1 +3
+            0xBF0D_8108, // s_bitcmp1_b32 s8, 1
+            0x85EA_80C1, // s_cselect_b64 vcc, -1, 0
+            0xBF82_0001, // s_branch +1
+            0xBEEA_04C1, // s_mov_b64 vcc, -1
+            0x8796_7E6A, // s_and_b64 s[22:23], vcc, exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0x1000_0014, // v_mul_f32 v0, s20, v0
+            0x8009_8109, // s_add_u32 s9, s9, 1
+            0xBF0A_0809, // s_cmp_lt_u32 s9, s8
+            0xBF85_FFF4, // s_cbranch_scc1 -12
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let e = mesh(&in_loop).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+    }
+
     /// The NGG vertex programs ahead of the G-buffer spill SGPRs to VGPR lanes on two paths
     /// into a join and read the lane back after it (was refused: "a cross-lane operation in a
     /// mesh shader"): the read is a phi of the SGPRs written.

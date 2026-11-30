@@ -18654,12 +18654,105 @@ impl<'a> Lower<'a> {
         // Atoms EXEC decides (the EXEC a compare ANDs its lanes with) are those values in it.
         let exec = inst.read(Reg::S(EXEC)).and_then(|e| st.masks.get(&e));
         let mut fixed = Vec::new();
+        let mut memo = Map::default();
+        let mut split = None;
         for a in st.bools.support(m) {
-            if !self.uniform_atom(a) {
+            if !self.uniform_mask_atom(a, &mut memo, &mut split) {
                 fixed.push((a, st.bools.decides(&[(*exec?, true)], a)?));
             }
         }
         Some((m, not, fixed))
+    }
+
+    /// Whether `a` holds the same bit in every lane of a console wave for [`Self::uniform_with_exec`]:
+    /// everything [`Self::uniform_atom`] takes, plus a lane-mask phi at an acyclic wave-uniform
+    /// join ([`Self::uniform_phi_join`]) whose incoming masks are all wave-uniform.
+    fn uniform_mask_atom(
+        &self,
+        a: Atom,
+        memo: &mut Map<Value, bool>,
+        split: &mut Option<Set<Value>>,
+    ) -> bool {
+        if self.uniform_atom(a) {
+            return true;
+        }
+        let Atom::Phi(v) = a else {
+            return false;
+        };
+        if let Some(&ok) = memo.get(&v) {
+            return ok;
+        }
+        if memo.len() >= 32 {
+            return false;
+        }
+        memo.insert(v, false);
+        let Some(&(b, i)) = self.phi_at.get(&v) else {
+            return false;
+        };
+        let split_set = split.get_or_insert_with(|| split_scc(self.x.p, &Set::default()));
+        if !self.uniform_phi_join(b, split_set) {
+            return false;
+        }
+        let st = &self.x.st;
+        let ok = self.x.p.blocks[b].phis[i].args.iter().all(|arg| {
+            st.masks
+                .get(arg)
+                .or_else(|| st.other.get(arg))
+                .is_some_and(|&m| {
+                    st.bools
+                        .support(m)
+                        .into_iter()
+                        .all(|x| self.uniform_mask_atom(x, memo, split))
+                })
+        });
+        memo.insert(v, ok);
+        ok
+    }
+
+    /// Whether every lane reaching acyclic join `b` must have entered along the same predecessor
+    /// edge (no single wave-wide non-split uniform state allows two distinct predecessor edges to
+    /// be taken simultaneously, proved via [`Bools::share_uniform`]).
+    fn uniform_phi_join(&self, b: usize, split: &Set<Value>) -> bool {
+        let st = &self.x.st;
+        let preds = &self.x.p.blocks[b].preds;
+        if preds.len() < 2 || self.rpo[b] == usize::MAX || self.on_cycle(b) {
+            return false;
+        }
+        let mut edges: Vec<Vec<(Bool, bool)>> = Vec::with_capacity(preds.len());
+        for &q in preds {
+            if self.rpo[q] == usize::MAX {
+                continue;
+            }
+            if self.rpo[q] >= self.rpo[b] {
+                return false;
+            }
+            let edge = match st.exits[q] {
+                LaneExit::Jump(t) if t == b => vec![(st.reach[q], true)],
+                LaneExit::Branch { when, taken, not_taken } => {
+                    if taken == b && not_taken == b {
+                        vec![(st.reach[q], true)]
+                    } else if taken == b {
+                        vec![(st.reach[q], true), (when, true)]
+                    } else if not_taken == b {
+                        vec![(st.reach[q], true), (when, false)]
+                    } else {
+                        return false;
+                    }
+                }
+                _ => return false,
+            };
+            edges.push(edge);
+        }
+        let wave64 = self.x.native.wave64;
+        let is_uniform = |a: Atom| matches!(a, Atom::Uniform(v) if !wave64 || !split.contains(&v));
+        for i in 0..edges.len() {
+            for j in (i + 1)..edges.len() {
+                if st.bools.share_uniform(&edges[i], &edges[j], &is_uniform) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Whether `a` holds the same bit in every lane of a console wave: an SCC value, or a
