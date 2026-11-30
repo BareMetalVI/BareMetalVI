@@ -2184,3 +2184,15 @@ path is off while the switch is set. Tests: `shared_trace::tests`.
 range of those labels (`0.70`, say; 4 MiB or less) whenever its hash is new to it (its first sum,
 and each change) as `<dir>/p<present>_<label>_<address>.bin`, to see which words changed. Those
 files are game data: keep them outside the repository.
+
+**Measured on the prison courtyard (30 November, headless as the screen was locked, the W+turn
+walk with `BAREMETAL_CONSOLE_COMPUTE=1 BAREMETAL_PAIRED_WAVES=1 BAREMETAL_BVH_BUILDER=0`, sums at
+each target dump every 5 s).** A frame sums about 5,500 ranges and 470 MB. Of the ranges that
+outlive a frame, almost none change between two sums; the large `0.x` buffers (`0.5`, `0.57`,
+`0.84`, `0.86`, `0.33`) and the output of `983e9558` change at every sum, broken or clean. In one
+roll with 11 broken and 10 clean dumps, no range's hash, non-zero share, float range or non-finite
+count tells the broken frames from the clean ones, and the indirect records number the same (550 to
+700 a frame). In another roll the breakage began at the very sum where `0.7` (R16_UINT, 147,457
+entries, mostly 0xffff) and `0.70` (10,001 records of 28 bytes) changed, but in the next one those
+two never changed while frames broke on and off, so that was a coincidence. So the courtyard's
+breakage is not in what the shared buffers hold once the GPU has finished the frame.
