@@ -191,8 +191,6 @@ super::switches! {
         "Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines";
     COPIES_IN_VIDEO_MEMORY: Bool = "off", Gpu, Deprecated,
         "Puts host copies of title memory in CPU-mapped video memory to measure bus reads (Windows host only)";
-    COPY_FULL: Bool = "on", Gpu, KillSwitch,
-        "A GPU copy to or from a level the host texture lacks remakes the texture with all levels; 0 turns off";
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
     D3D12_DEBUG: Bool = "off", Gpu, Deprecated,
@@ -298,7 +296,7 @@ super::switches! {
     PREWARM_WORKERS: Int = "auto", Gpu, Experimental,
         "Number of shader prewarm threads; 0 or non-number uses performance cores minus 2, at least 2";
     PROBES_ASYNC: Bool = "off", Gpu, Experimental,
-        "Runs the off-lock texture probe reads on a worker thread so the submitting thread does not wait", requires SYNC_PROBES_OFFLOCK;
+        "Runs the off-lock texture probe reads on a worker thread so the submitting thread does not wait";
     PROBE_PER_FRAME: Bool = "off", Gpu, Experimental,
         "Hot and blank texture probes share one time budget per presented frame instead of per submission";
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch,
@@ -317,10 +315,6 @@ super::switches! {
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic,
         "Logs each submission's CPU time, split into prep and encode+commit";
-    SYNC_PROBES_OFFLOCK: Bool = "on", Gpu, KillSwitch,
-        "0: texture probe reads run under the title lock again instead of off the lock";
-    TABLE_CLEAN: Bool = "on", Gpu, KillSwitch,
-        "0: disables the check that skips re-reading descriptor tables found clean within one submission";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental,
@@ -495,8 +489,6 @@ super::switches! {
         "Emits each pixel export store right after its value (the old order) to compare pictures", translation = true;
     NO_CONSOLE_FLOW: Bool = "off", Shader, KillSwitch,
         "Uses the upstream lowering alone, never the console-flow lowering; part of the shader cache key", translation = true;
-    NO_LOCKSTEP: Bool = "off", Shader, KillSwitch,
-        "Turns off the lockstep fallback, so programs it would run are refused as before", translation = true;
     NO_ORDERED_ATOMICS: Bool = "off", Shader, KillSwitch,
         "Pixel 64-bit image atomics at the own texel use the lock path instead of rasterizer-ordered views", translation = true;
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic,

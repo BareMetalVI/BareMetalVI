@@ -739,13 +739,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     };
     let mut named = Default::default();
     if unlocked {
-        static OFFLOCK_PROBES: OnceLock<bool> = OnceLock::new();
-        let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| baremetal_core::switches::SYNC_PROBES_OFFLOCK.on());
         let mut probes = None;
         // BAREMETAL_PROBES_ASYNC=1: the probe reads run on a worker thread ([`ProbeWorker`]);
         // a submission applies what the worker finished since the last one and hands it the next
         // round only when it is idle, so the title's submitting thread never waits for the reads.
-        let worker = offlock_probes.then(probe_worker).flatten();
+        let worker = probe_worker();
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
@@ -775,11 +773,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                     jobs.extend(t.dirty_jobs());
                 }
                 jobs
-            } else if offlock_probes {
+            } else {
                 let (jobs, snapshot) = t.probe_jobs();
                 probes = Some(snapshot);
                 jobs
-            } else { t.sync_jobs() }
+            }
         })
         .unwrap_or_default();
         if worker.is_some() {

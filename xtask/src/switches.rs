@@ -68,6 +68,22 @@ const NOT_SWITCHES: &[(&str, &str)] = &[
 /// them (`--check` warns on any read of a name that is not a switch).
 const RETIRED: &[(&str, &str)] = &[
     (
+        "BAREMETAL_COPY_FULL",
+        "kill switch retired: its new path is the only one (#513)",
+    ),
+    (
+        "BAREMETAL_NO_LOCKSTEP",
+        "kill switch retired: its new path is the only one (#513)",
+    ),
+    (
+        "BAREMETAL_SYNC_PROBES_OFFLOCK",
+        "kill switch retired: its new path is the only one (#513)",
+    ),
+    (
+        "BAREMETAL_TABLE_CLEAN",
+        "kill switch retired: its new path is the only one (#513)",
+    ),
+    (
         "BAREMETAL_PIPELINE_TIMEOUT_S",
         "retired with the per-run archive writer",
     ),

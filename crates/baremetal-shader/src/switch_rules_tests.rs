@@ -13,7 +13,6 @@ const READ_WITH_ON: &[Switch] = &[
     switches::DEBUG_VS_TRI,
     switches::EXPORT_INTERLEAVED,
     switches::NO_CONSOLE_FLOW,
-    switches::NO_LOCKSTEP,
     switches::NO_ORDERED_ATOMICS,
     switches::PAIRED_WAVES,
     switches::RECT,

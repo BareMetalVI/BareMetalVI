@@ -1213,7 +1213,7 @@ mod tests {
     fn the_translation_switches_list_only_those_set() {
         use super::switches_from;
         assert_eq!(switches_from(|_| None), "");
-        use baremetal_core::switches::{DEBUG_PS, DEBUG_PS_RED, NO_LOCKSTEP, PAIRED_WAVES};
+        use baremetal_core::switches::{DEBUG_PS, DEBUG_PS_RED, NO_ORDERED_ATOMICS, PAIRED_WAVES};
         let set = |pairs: &'static [(&'static str, &'static str)]| {
             move |name: &str| {
                 pairs
@@ -1224,7 +1224,7 @@ mod tests {
         };
         // At their default (unset, empty, `0` for an off switch, `1` for an on one): no key.
         const DEFAULTS: &[(&str, &str)] = &[
-            (NO_LOCKSTEP.name, "0"),
+            (NO_ORDERED_ATOMICS.name, "0"),
             (DEBUG_PS_RED.name, ""),
             (PAIRED_WAVES.name, "1"),
             ("BAREMETAL_DEBUG_ELSEWHERE", "1"),
@@ -1232,14 +1232,14 @@ mod tests {
         assert_eq!(switches_from(set(DEFAULTS)), "");
         const CHANGED: &[(&str, &str)] = &[
             (DEBUG_PS_RED.name, "1"),
-            (NO_LOCKSTEP.name, "true"),
+            (NO_ORDERED_ATOMICS.name, "true"),
             (PAIRED_WAVES.name, "off"),
             (DEBUG_PS.name, "white"),
         ];
         let text = switches_from(set(CHANGED));
         for line in [
             "BAREMETAL_DEBUG_PS_RED=on\n",
-            "BAREMETAL_NO_LOCKSTEP=on\n",
+            "BAREMETAL_NO_ORDERED_ATOMICS=on\n",
             "BAREMETAL_PAIRED_WAVES=off\n",
             "BAREMETAL_DEBUG_PS=white\n",
         ] {

@@ -301,7 +301,7 @@ fn repeated_table_benchmark() {
     let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
     for i in 0..16 { crate::descriptor::record(start + i * 32, crate::descriptor::View::Constant(0, 256)); }
     let roots = [Some(Root::Table(heap, 0))];
-    let _tables = h.clean_tables.begin(h.table_clean);
+    let _tables = h.clean_tables.begin(true);
     let mut samples = Vec::new();
     for _ in 0..7 {
         let now = Instant::now();
@@ -387,7 +387,7 @@ fn dense_quick_mirrors_match_the_reference_host_through_random_writes() {
     ];
     let hosts: Vec<_> = [true, false].into_iter().map(|dense| {
         let mut h = NativeHost::new(Recording::default());
-        (h.dense_entries, h.record_loads, h.fast_buffers, h.cache_mirrors, h.table_clean) = (dense, true, true, true, true);
+        (h.dense_entries, h.record_loads, h.fast_buffers, h.cache_mirrors) = (dense, true, true, true);
         let heap = h.heap(HeapKind::Resource, start, N).unwrap();
         h.memory.mapped(A as usize, 65536, &pools[0], 0);
         h.memory.mapped(B as usize, 65536, &pools[1], 0);

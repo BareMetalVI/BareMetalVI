@@ -3806,14 +3806,13 @@ fn a_placed_copy_another_placement_covers_is_given_up_once_unused() {
 
 /// `BAREMETAL_TEXTURE_DROP_TOP_MIP` makes a large sampled texture without its top level, and a GPU
 /// encoder's result copied into that level (`CopyTextureRegion` of RGBA32_UINT into BC7, the
-/// title's compressors write level 0 only) went nowhere. With `BAREMETAL_COPY_FULL` (the default) the
-/// texture is made again with every level and the copy arrives; with `=0` the copy is skipped.
+/// title's compressors write level 0 only) went nowhere. Now the texture is made again with every
+/// level and the copy arrives.
 #[test]
 fn an_encoder_copy_into_a_level_left_off_gives_the_texture_every_level() {
-    use super::super::textures::{force_drop_top_mip, switch};
+    use super::super::textures::force_drop_top_mip;
     let _drop = force_drop_top_mip();
-    let run = |full: bool, at: usize| {
-        let _full = if full { switch::force(switch::COPY_FULL) } else { switch::force_off(switch::COPY_FULL) };
+    let run = |at: usize| {
         let pool = pool(9330 + at, 192)?;
         // DXGI 3 (R32G32B32A32_UINT) 256x256 for unordered access; DXGI 98 (BC7) 1024x1024, two levels.
         let src = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 3, Swizzle::LINEAR.0, 4);
@@ -3841,12 +3840,9 @@ fn an_encoder_copy_into_a_level_left_off_gives_the_texture_every_level() {
         glue::resource_released(dst);
         out
     };
-    let Some((dropped, arrived)) = run(true, 0) else { return };
+    let Some((dropped, arrived)) = run(0) else { return };
     assert_eq!(dropped, 0, "every level now");
     assert!(arrived, "the encoder's blocks are in level 0");
-    let (dropped, arrived) = run(false, 1).unwrap();
-    assert_eq!(dropped, 1);
-    assert!(!arrived, "skipped without the switch");
 }
 
 fn setup_placed_compressed_view(

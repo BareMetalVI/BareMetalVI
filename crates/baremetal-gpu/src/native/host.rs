@@ -235,7 +235,6 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
-    table_clean: bool,
     clean_tables: table_clean::CleanTables,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
@@ -698,7 +697,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             fast_buffers: baremetal_core::switches::BUFFER_FAST.on(),
             follow_pool_views: baremetal_core::switches::FOLLOW_POOL_VIEWS.on(),
             follow_changed: baremetal_core::switches::FOLLOW_CHANGED.on(),
-            table_clean: baremetal_core::switches::TABLE_CLEAN.on(),
             clean_tables: Default::default(),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -4944,7 +4942,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.follow_title_pages();
         #[cfg(target_os = "macos")]
         drop(follow);
-        let _tables = self.clean_tables.begin(self.table_clean);
+        let _tables = self.clean_tables.begin(true);
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that

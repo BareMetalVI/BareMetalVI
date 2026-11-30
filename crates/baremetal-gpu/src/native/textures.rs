@@ -15,8 +15,8 @@
 //!
 //! A submission's textures are read, hashed and detiled on a few threads without the host's lock
 //! ([`prepare`]). Probe snapshots (`Title::probe_jobs`) and final uploads/metadata updates
-//! (`Title::sync_apply`) hold it; probe reads (`read_probes`) also run outside it. The locked
-//! reference probe path remains available through `BAREMETAL_SYNC_PROBES_OFFLOCK=0`. Under the lock that work stopped every thread of a title that
+//! (`Title::sync_apply`) hold it; probe reads (`read_probes`) also run outside it. Tests keep the
+//! locked reference path (`Title::sync_jobs`). Under the lock that work stopped every thread of a title that
 //! streams (hundreds of MiB of textures a second), for most of each second.
 
 use super::descriptors::format;
@@ -42,7 +42,7 @@ pub(crate) mod bake;
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
 
 /// Behaviour of this file switched by a variable (docs/outfit-notes.md). Each is off unless its
-/// variable is `1`, except `COPY_FULL`, `BAKE_SOURCES` and `REMIRROR`, which are on unless it is
+/// variable is `1`, except `BAKE_SOURCES` and `REMIRROR`, which are on unless it is
 /// `0` (their registry default). Read once from the environment; a test turns one on for its own
 /// thread ([`force`]).
 pub(super) mod switch {
@@ -50,10 +50,6 @@ pub(super) mod switch {
     /// that texture whenever one host texture can show both ([`super::Title::alias_placed`]).
     /// Off: run T2 (2026-11-27) crashed the title with it.
     pub const SHARE: u32 = 1;
-    /// `BAREMETAL_COPY_FULL` (on unless `0`): a GPU copy to or from a level the host texture was
-    /// made without gives the texture all its levels ([`super::Title::full_levels`]). Run T1
-    /// (2026-11-27): faces with eyes and hair, the best picture so far.
-    pub const COPY_FULL: u32 = 2;
     /// `BAREMETAL_BAKE_SOURCES` (on unless `0`): before a submission's draws that take textures
     /// from the heap at indices in their constants or material buffers, those textures are made,
     /// shown and read (`bake.rs`, #230).
@@ -68,9 +64,8 @@ pub(super) mod switch {
     /// presented frame instead of per submission (`Title::round_probe_budget`).
     pub const PROBE_PER_FRAME: u32 = 32;
     use baremetal_core::switches::{self, Switch};
-    const NAMES: [(Switch, u32); 6] = [
+    const NAMES: [(Switch, u32); 5] = [
         (switches::PLACED_SHARE, SHARE),
-        (switches::COPY_FULL, COPY_FULL),
         (switches::BAKE_SOURCES, BAKE_SOURCES),
         (switches::REMIRROR, REMIRROR),
         (switches::BARRIER_OWNERSHIP, BARRIER_OWNERSHIP),
@@ -2658,14 +2653,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let n = LEVEL_COPIES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let bytes = LEVEL_COPIES[2].fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size;
         if n <= 32 || n.is_power_of_two() {
-            tracing::info!(key = format!("{key:#x}"), format = ?desc.format, w = desc.width, h = desc.height, mips = desc.mips, textures = n, mib = bytes >> 20, "a GPU copy names a level its host texture was made without: made again with every level (BAREMETAL_COPY_FULL)");
+            tracing::info!(key = format!("{key:#x}"), format = ?desc.format, w = desc.width, h = desc.height, mips = desc.mips, textures = n, mib = bytes >> 20, "a GPU copy names a level its host texture was made without: made again with every level");
         }
         true
     }
 
     /// The host texture's level for title level `mip` of `key` in a GPU copy: `None` for a level
     /// the host texture was made without, which the copy then skips (counted, and logged for
-    /// the first few). With `BAREMETAL_COPY_FULL` the texture is given every level instead
+    /// the first few). The texture is given every level instead when it can be
     /// ([`Self::full_levels`]).
     #[cfg(target_os = "macos")]
     pub(super) fn copy_level(&mut self, key: usize, mip: usize) -> Option<usize> {
@@ -2674,14 +2669,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if let Some(level) = mip.checked_sub(dropped) {
             return Some(level);
         }
-        if switch::on(switch::COPY_FULL) && self.full_levels(key) {
+        if self.full_levels(key) {
             return Some(mip);
         }
         let n = LEVEL_COPIES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < 16 || n.is_power_of_two() {
             let owner = self.owner_of(key);
             let described = self.textures.get(&owner).map(|t| (t.info.format, t.info.width, t.info.height, t.info.layout.mips.len(), t.gpu_written));
-            tracing::warn!(key = format!("{key:#x}"), mip, dropped, ?described, skipped = n + 1, "a GPU copy names a level the host texture was made without (BAREMETAL_TEXTURE_DROP_TOP_MIP): skipped, the texture keeps what it had (BAREMETAL_COPY_FULL=0 is set)");
+            tracing::warn!(key = format!("{key:#x}"), mip, dropped, ?described, skipped = n + 1, "a GPU copy names a level the host texture was made without (BAREMETAL_TEXTURE_DROP_TOP_MIP): skipped: it could not be made again with every level, so it keeps what it had");
         }
         None
     }
