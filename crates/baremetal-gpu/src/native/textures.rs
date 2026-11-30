@@ -78,7 +78,16 @@ pub(super) mod switch {
     /// sampled texture is a Metal texture over its pool pages (no copy, scan or upload); a remap
     /// gives it a copy again (`Title::alias_sampled`, `Title::refresh_texture_aliases`).
     pub const TEXTURE_ALIAS: u32 = 256;
-    const NAMES: [(&str, u32); 8] = [
+    /// `BAREMETAL_NATIVE_CPU_TEXTURE_REFRESH=1`: every submission also reads whole up to
+    /// `CPU_REFRESH_BYTES` of the sampled textures its tables name, in rotation, so a CPU write the
+    /// scanner has not reached yet is uploaded before the work that samples it
+    /// (`Title::refresh_named`). Wants the names at every submission (`Title::names_wanted`).
+    pub const CPU_TEXTURE_REFRESH: u32 = 512;
+    /// `BAREMETAL_NATIVE_REFRESH_LAZY=1`: that rotation runs over the names sorted once per change
+    /// of the name set and checks each only when reached (`Title::refresh_named_lazily`): the same
+    /// textures in the same order.
+    pub const REFRESH_LAZY: u32 = 1024;
+    const NAMES: [(&str, u32); 10] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
@@ -87,6 +96,8 @@ pub(super) mod switch {
         ("BAREMETAL_PROBE_PER_FRAME", PROBE_PER_FRAME),
         ("BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD", TEXTURE_UNLOCK_UPLOAD),
         ("BAREMETAL_NATIVE_TEXTURE_ALIAS", TEXTURE_ALIAS),
+        ("BAREMETAL_NATIVE_CPU_TEXTURE_REFRESH", CPU_TEXTURE_REFRESH),
+        ("BAREMETAL_NATIVE_REFRESH_LAZY", REFRESH_LAZY),
     ];
 
     #[cfg(test)]
@@ -3704,7 +3715,79 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.trim_heap_reads();
         sync_phase(timed, 2, t);
         self.stale_audit();
-        watch(|w| std::mem::take(&mut w.dirty))
+        let mut dirty = watch(|w| std::mem::take(&mut w.dirty));
+        if switch::on(switch::CPU_TEXTURE_REFRESH) {
+            self.refresh_named(&mut dirty);
+        }
+        dirty
+    }
+
+    /// Whether the CPU refresh may read title texture `key` (an owner) whole now: a copy that
+    /// holds only title memory, not read at this sync already, uploaded once, not too large.
+    fn refresh_candidate(&self, key: usize, dirty: &HashSet<usize>) -> bool {
+        self.textures.get(&key).is_some_and(|t| {
+            self.holds_only_memory(key, t)
+                && !self.texture_paths.aliases.contains_key(&key)
+                && !dirty.contains(&key)
+                && !self.unloaded.contains(&key)
+                && t.info.size <= CPU_REFRESH_BYTES
+        })
+    }
+
+    /// `BAREMETAL_NATIVE_CPU_TEXTURE_REFRESH`: marks for this sync, in rotation, up to
+    /// [`CPU_REFRESH_BYTES`] of the textures the submission's tables name ([`Self::keep_named`]).
+    /// Their whole reads find a CPU write the scanner has not reached yet; one with nothing new
+    /// is read and not uploaded.
+    fn refresh_named(&mut self, dirty: &mut HashSet<usize>) {
+        if self.budget.named.is_empty() {
+            return;
+        }
+        if switch::on(switch::REFRESH_LAZY) {
+            self.refresh_named_lazily(dirty);
+            return;
+        }
+        let mut keys: Vec<usize> = self
+            .budget
+            .named
+            .keys()
+            .map(|&key| self.owner_of(key))
+            .filter(|&key| self.refresh_candidate(key, dirty))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        self.refresh_rotation(&keys, dirty, false);
+    }
+
+    /// [`Self::refresh_named`] with `BAREMETAL_NATIVE_REFRESH_LAZY`: the owners of the names,
+    /// sorted once per change of the name set, each checked when the rotation reaches it.
+    fn refresh_named_lazily(&mut self, dirty: &mut HashSet<usize>) {
+        let set = names_fingerprint(self.budget.named.keys().copied());
+        if self.texture_paths.refresh_keys.as_ref().is_none_or(|(s, _)| *s != set) {
+            let mut keys: Vec<usize> = self.budget.named.keys().map(|&key| self.owner_of(key)).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            self.texture_paths.refresh_keys = Some((set, keys));
+        }
+        let Some((set, keys)) = self.texture_paths.refresh_keys.take() else { return };
+        self.refresh_rotation(&keys, dirty, true);
+        self.texture_paths.refresh_keys = Some((set, keys));
+    }
+
+    /// Marks `keys` (sorted) dirty from the one after the last marked, round, until the next does
+    /// not fit in [`CPU_REFRESH_BYTES`]; with `check`, passing over those not
+    /// [`Self::refresh_candidate`]s.
+    fn refresh_rotation(&mut self, keys: &[usize], dirty: &mut HashSet<usize>, check: bool) {
+        let start = keys.partition_point(|&key| key <= self.texture_paths.refresh_after);
+        let mut bytes = CPU_REFRESH_BYTES;
+        for &key in keys[start..].iter().chain(&keys[..start]) {
+            if check && !self.refresh_candidate(key, dirty) {
+                continue;
+            }
+            let Some(left) = bytes.checked_sub(self.textures[&key].info.size) else { break };
+            bytes = left;
+            self.texture_paths.refresh_after = key;
+            dirty.insert(key);
+        }
     }
 
     /// What a submission syncs without probing (`BAREMETAL_PROBES_ASYNC` while the probe worker
@@ -4095,6 +4178,26 @@ pub(crate) struct TexturePaths {
     pub(super) aliases: HashMap<usize, (usize, usize)>,
     /// [`PoolTable::generation`] last checked for remapped aliases.
     pub(super) alias_generation: u64,
+    /// The last texture the CPU refresh marked (`BAREMETAL_NATIVE_CPU_TEXTURE_REFRESH`): the
+    /// rotation goes on after it.
+    pub(super) refresh_after: usize,
+    /// `BAREMETAL_NATIVE_REFRESH_LAZY`: the named owners sorted, and the fingerprint of the name
+    /// set they were taken from ([`names_fingerprint`]).
+    pub(super) refresh_keys: Option<(u64, Vec<usize>)>,
+}
+
+/// `BAREMETAL_NATIVE_CPU_TEXTURE_REFRESH`: bytes of named textures read whole at a submission.
+/// The scanner still reads every watched texture in its own time.
+const CPU_REFRESH_BYTES: usize = 16 << 20;
+
+/// An order-free fingerprint of a set of keys: whether the names changed since the refresh last
+/// sorted them. A collision only keeps an older order a while; every key is checked when reached.
+fn names_fingerprint(keys: impl Iterator<Item = usize>) -> u64 {
+    let (n, sum, xor) = keys.fold((0u64, 0u64, 0u64), |(n, sum, xor), key| {
+        let m = (key as u64 ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(31);
+        (n + 1, sum.wrapping_add(m), xor ^ m)
+    });
+    n.wrapping_mul(0x94d0_49bb_1331_11eb) ^ sum ^ xor.rotate_left(17)
 }
 
 // Bound the hot/blank working set copied under TITLE, preserving round-robin coverage and
@@ -4796,6 +4899,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             && self.budget.serial.saturating_add(1) >= self.budget.next_check;
         over || self.host.any_evicted() || self.budget.trace_due()
             || (self.covered_clear && self.covered_needs_names())
+            || switch::on(switch::CPU_TEXTURE_REFRESH)
     }
 
     /// Whether a covered copy might be given up this sync, so the lists' names must be known
@@ -5256,6 +5360,98 @@ mod tests {
         pools.pool_released(&pool_info);
         // SAFETY: the test's own mapping.
         unsafe { unmap(address, PAGE).unwrap() };
+    }
+
+    /// An R8 linear `side` x `side` texture at `bytes`, made and uploaded once, with no scanner
+    /// entry (so only a refresh or probe can find a write to it).
+    fn refreshable(title: &mut Title<baremetal_metal::metal::Metal>, bytes: &[u8], side: u32) -> usize {
+        let layout = Layout::new(&baremetal_formats::texture::Desc {
+            dimension: Dimension::Tex2d, width: side, height: side, depth: 1, mips: 1,
+            element_bytes: 1, block: 1, samples: 1, swizzle: baremetal_formats::texture::Swizzle::LINEAR,
+        })
+        .unwrap();
+        assert!(bytes.len() >= layout.size as usize);
+        let key = placed_key(bytes.as_ptr() as u64, &[0; 14]);
+        title.texture_created(key, TextureInfo {
+            dimension: Dimension::Tex2d, format: 61, width: side, height: side, depth_or_layers: 1,
+            flags: 0, size: layout.size as usize, layout, memory: bytes.as_ptr(),
+        });
+        assert!(title.realize(key));
+        key
+    }
+
+    /// `BAREMETAL_NATIVE_CPU_TEXTURE_REFRESH`: a CPU write to a texture the submission names is
+    /// read and uploaded at its sync though no scanner or probe saw it; without the switch it is not.
+    #[test]
+    fn the_cpu_refresh_uploads_a_named_texture_the_scanner_did_not_reach() {
+        let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+        let mut title = Title::new(metal, Default::default());
+        let side = 256u32;
+        let mut bytes = vec![0x20u8; 256 * 256];
+        let key = refreshable(&mut title, &bytes, side);
+        title.sync_dirty();
+        assert_eq!(title.uploads_of(key), 1);
+        watch(|w| w.released(key));
+        title.hot_keys.clear();
+        title.blank_keys.clear();
+        title.budget.named.insert(key, 1);
+        bytes[100 * 256 + 7] = 0x71;
+        std::hint::black_box(&bytes);
+        assert!(!title.sync_jobs().iter().any(|j| j.key == key), "off: nothing reads it");
+        for lazy in [false, true] {
+            let _on = switch::force(switch::CPU_TEXTURE_REFRESH);
+            let _lazy = lazy.then(|| switch::force(switch::REFRESH_LAZY));
+            assert!(title.names_wanted());
+            // `sync_apply` gave it back to the scanner: taken away again.
+            watch(|w| w.released(key));
+            let value = if lazy { 0xa4 } else { 0x71 };
+            bytes[100 * 256 + 7] = value;
+            std::hint::black_box(&bytes);
+            let jobs = title.sync_jobs();
+            assert!(jobs.iter().any(|j| j.key == key), "lazy {lazy}");
+            title.sync(jobs);
+            let tex = title.texture_of(key).unwrap();
+            let mut out = vec![0u8; 256 * 256];
+            title.host.backend.read_texture(&tex, 0, 0, &mut out, 256, 0);
+            assert_eq!(out[100 * 256 + 7], value, "lazy {lazy}");
+        }
+        title.texture_released(key);
+    }
+
+    /// `BAREMETAL_NATIVE_REFRESH_LAZY` marks the same textures in the same order as the eager
+    /// rotation, and the rotation moves on within the byte budget.
+    #[test]
+    fn the_lazy_cpu_refresh_reads_the_same_named_textures_in_the_same_order() {
+        let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+        let mut title = Title::new(metal, Default::default());
+        // 40 named textures of 1 MiB: the 16 MiB budget reads 16 a submission, in rotation.
+        let memory: Vec<Vec<u8>> = (0..40).map(|_| vec![0x11; 1 << 20]).collect();
+        let keys: Vec<usize> = memory.iter().map(|bytes| refreshable(&mut title, bytes, 1024)).collect();
+        title.sync_dirty();
+        for &key in &keys {
+            watch(|w| w.released(key));
+            title.budget.named.insert(key, 1);
+        }
+        let start = title.texture_paths.refresh_after;
+        let mut rounds = [Vec::new(), Vec::new()];
+        for (lazy, picks) in rounds.iter_mut().enumerate() {
+            title.texture_paths.refresh_after = start;
+            let _lazy = (lazy == 1).then(|| switch::force(switch::REFRESH_LAZY));
+            for _ in 0..6 {
+                let mut dirty = HashSet::new();
+                title.refresh_named(&mut dirty);
+                let mut picked: Vec<usize> = dirty.into_iter().collect();
+                picked.sort_unstable();
+                picks.push(picked);
+            }
+        }
+        assert_eq!(rounds[1], rounds[0]);
+        assert!(rounds[0].iter().all(|p| p.len() == 16));
+        assert_ne!(rounds[0][0], rounds[0][1], "the rotation moves on");
+        for key in keys {
+            title.texture_released(key);
+        }
+        drop(memory);
     }
 
     /// `BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD`: staged texels reach the texture when they are run,
