@@ -101,6 +101,13 @@ const TEXTURE_MIN_LOD_CLAMP: u32 = 1 << 2;
 /// (`IRDescriptorTableSetSampler`'s `lodBias`). Without it the converter ignores it.
 const SAMPLER_LOD_BIAS: u32 = 1 << 3;
 
+/// Cache-key part for conversions made before [`TEXTURE_MIN_LOD_CLAMP`] and [`SAMPLER_LOD_BIAS`]:
+/// those ignore both flags, so their keys lack this part and are never read back.
+const KEY_MIN_LOD_CLAMP_LOD_BIAS: &[u8] = b"min-lod-clamp lod-bias";
+/// Cache-key part for a module with typed buffers converted with [`UNALIGNED_TYPED`] on: the
+/// switch changes its output, so it gets a key of its own (#476).
+const KEY_UNALIGNED_TYPED_BUFFERS: &[u8] = b"unaligned typed buffers";
+
 impl Parameter {
     fn of(p: &RootParam) -> Parameter {
         // IRRootParameterType: table 0, 32-bit constants 1, CBV 2, SRV 3, UAV 4.
@@ -425,14 +432,14 @@ impl Msc {
         // an entry of its own. Conversions made before the min-LOD clamp flag
         // and the LOD bias flag ([`TEXTURE_MIN_LOD_CLAMP`], [`SAMPLER_LOD_BIAS`]) ignore both:
         // every key changed so none is read back.
-        let mut parts: Vec<&[u8]> = vec![b"min-lod-clamp lod-bias"];
+        let mut parts: Vec<&[u8]> = vec![KEY_MIN_LOD_CLAMP_LOD_BIAS];
         if dual_source {
             parts.push(b"dual-source");
         }
         // Only modules with typed buffers convert differently with the switch, so only theirs
         // get a key of their own; the others keep theirs and stay warm.
         if self.unaligned_typed(dxil) {
-            parts.push(b"unaligned typed buffers");
+            parts.push(KEY_UNALIGNED_TYPED_BUFFERS);
         }
         parts.extend([
             dxil,
@@ -467,12 +474,7 @@ impl Msc {
         } else {
             STAGE_MESH
         };
-        let key = crate::disk::key(&[
-            b"mesh-reflection-v1",
-            dxil,
-            format!("{layout:?}").as_bytes(),
-            self.id.as_bytes(),
-        ]);
+        let key = mesh_cache_key(dxil, layout, &self.id, self.unaligned_typed(dxil));
         if let Some(b) = crate::disk::dir().and_then(|dir| crate::disk::read(dir, &key))
             && let Some((stage, lib)) = decode_mesh_cache(&b, wanted)
         {
@@ -708,6 +710,19 @@ impl Msc {
     }
 }
 
+/// The cache key of a mesh or amplification conversion: the record format, the compiler flags
+/// [`Msc::compiled`] always sets, the unaligned-typed-buffer switch when it applies, and the
+/// inputs. `unaligned` is [`Msc::unaligned_typed`] for `dxil`.
+fn mesh_cache_key(dxil: &[u8], layout: Option<&RootLayout>, id: &str, unaligned: bool) -> String {
+    let layout_text = format!("{layout:?}");
+    let mut parts: Vec<&[u8]> = vec![b"mesh-reflection-v1", KEY_MIN_LOD_CLAMP_LOD_BIAS];
+    if unaligned {
+        parts.push(KEY_UNALIGNED_TYPED_BUFFERS);
+    }
+    parts.extend([dxil, layout_text.as_bytes(), id.as_bytes()]);
+    crate::disk::key(&parts)
+}
+
 fn decode_mesh_cache(bytes: &[u8], wanted: i32) -> Option<(MeshStage, Vec<u8>)> {
     let words: Vec<u32> = bytes
         .get(..36)?
@@ -760,6 +775,36 @@ mod tests {
         assert_eq!(offset_of!(AmplificationInfo, version), 0);
         assert_eq!(offset_of!(AmplificationInfo, threads), 4);
         assert_eq!(offset_of!(AmplificationInfo, payload_bytes), 16);
+    }
+
+    #[test]
+    fn mesh_cache_keys_include_the_compiler_flags() {
+        // The pre-#476 key omitted the flags `compiled` sets and the unaligned switch, so warm
+        // entries survived a switch A/B: the new key must differ from it, and from itself when
+        // the switch is on.
+        let old = crate::disk::key(&[
+            b"mesh-reflection-v1",
+            b"dxil",
+            b"None",
+            b"converter".as_slice(),
+        ]);
+        assert_ne!(mesh_cache_key(b"dxil", None, "converter", false), old);
+        assert_ne!(
+            mesh_cache_key(b"dxil", None, "converter", true),
+            mesh_cache_key(b"dxil", None, "converter", false)
+        );
+        // Both parts are present, in the same shape `convert_with` uses.
+        assert_eq!(
+            mesh_cache_key(b"dxil", None, "converter", true),
+            crate::disk::key(&[
+                b"mesh-reflection-v1",
+                KEY_MIN_LOD_CLAMP_LOD_BIAS,
+                KEY_UNALIGNED_TYPED_BUFFERS,
+                b"dxil",
+                b"None",
+                b"converter".as_slice(),
+            ])
+        );
     }
 
     #[test]
