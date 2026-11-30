@@ -39,6 +39,7 @@ pub mod cpu_kind;
 pub mod cpu_watch;
 pub(crate) mod descriptor_trace;
 pub mod descriptors;
+pub mod drain;
 pub mod freed;
 mod entries;
 #[cfg(target_os = "macos")]
