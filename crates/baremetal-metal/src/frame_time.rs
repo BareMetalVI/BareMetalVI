@@ -56,6 +56,11 @@ metrics! {
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
+    EventExplained => ("event_explained", Count),
+    EventMiss => ("event_miss", Count),
+    EventFalse => ("event_false", Count),
+    EventOverflow => ("event_overflow", Count),
+    EventLead => ("event_lead", Ms),
     Pump => ("pump", Ms),
     Pumps => ("pumps", Count),
     Execute => ("execute", Ms),
@@ -207,7 +212,12 @@ struct Snapshot {
 
 impl fmt::Display for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for ((name, unit), value) in FIELDS.iter().zip(self.values) {
+        let event_fields = Metric::EventExplained as usize..=Metric::EventLead as usize;
+        let has_events = self.values[event_fields.clone()].iter().any(|&n| n != 0);
+        for (i, ((name, unit), value)) in FIELDS.iter().zip(self.values).enumerate() {
+            if !has_events && event_fields.contains(&i) {
+                continue;
+            }
             match unit {
                 Unit::Ms => write!(f, " {name}={:.1}", value as f64 / 1_000_000.0)?,
                 Unit::Count => write!(f, " {name}={value}")?,

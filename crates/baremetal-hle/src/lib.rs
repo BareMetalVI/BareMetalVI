@@ -18,6 +18,7 @@ mod minidump;
 mod host_posix;
 pub mod modules;
 pub(crate) mod title;
+pub mod write_observer;
 /// The arm64 host's side: threads, imports, objects and callbacks for recompiled title code.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use title::arm64;

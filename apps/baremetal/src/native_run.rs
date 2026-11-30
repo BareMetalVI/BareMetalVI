@@ -514,6 +514,20 @@ unsafe impl Send for Launch {}
 /// bridged ones (the title is Windows x64), the runtime's physical-memory pools feed the GPU's
 /// pool table, and fence events signal the title's event handles.
 fn connect_gpu() {
+    use baremetal_gpu::native::write_log::{self, Source};
+    use baremetal_hle::write_observer::{self, Destination};
+
+    if write_log::enabled() {
+        write_observer::set_hook(|destination, bytes| match destination {
+            Destination::DirectStorageAddress(at) => {
+                write_log::note_hle_title(at, bytes, Source::DirectStorage);
+            }
+            Destination::DirectStoragePool { id, offset } => {
+                write_log::note_hle_pool(id, offset, bytes);
+            }
+            Destination::ReadFile(at) => write_log::note_hle_title(at, bytes, Source::ReadFile),
+        });
+    }
     baremetal_gpu::object::set_bridge(crate::native_arch::gpu_bridge());
     baremetal_hle::modules::xmem_physical::set_observer(Some(std::sync::Arc::new(PoolFeed(
         baremetal_gpu::native::pool_observer(),

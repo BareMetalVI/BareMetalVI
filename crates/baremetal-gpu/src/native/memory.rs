@@ -217,17 +217,27 @@ impl PoolTable {
     /// Mapped `(pool.id, offset, len)` chunks covering `[addr, addr + len)`, coalescing adjacent
     /// contiguous chunks in the same pool. Unmapped gaps are skipped cleanly.
     pub fn pool_ranges(&self, addr: u64, len: u64) -> Vec<(usize, u64, u64)> {
+        self.with_pool_ranges(addr, len, |ranges| ranges)
+    }
+
+    // Keep the mapping stable through the write-log callback.
+    pub(super) fn with_pool_ranges<T>(
+        &self,
+        addr: u64,
+        len: u64,
+        use_ranges: impl FnOnce(Vec<(usize, u64, u64)>) -> T,
+    ) -> T {
         let Ok(addr) = usize::try_from(addr) else {
-            return Vec::new();
+            return use_ranges(Vec::new());
         };
         let Ok(len) = usize::try_from(len) else {
-            return Vec::new();
+            return use_ranges(Vec::new());
         };
         let Some(end) = addr.checked_add(len) else {
-            return Vec::new();
+            return use_ranges(Vec::new());
         };
         if len == 0 {
-            return Vec::new();
+            return use_ranges(Vec::new());
         }
         #[cfg(test)]
         POOL_RANGES_ASKED.with(|n| n.set(n.get() + 1));
@@ -259,7 +269,7 @@ impl PoolTable {
                 }
             }
         }
-        out
+        use_ranges(out)
     }
 
     /// Whether any byte in `[addr, addr + len)` is currently mapped in a pool.
@@ -577,6 +587,7 @@ impl PoolObserver for PoolTable {
                 mapped_at,
             },
         );
+        super::write_log::note_title(at, len, super::write_log::Source::PoolMap);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
@@ -584,6 +595,7 @@ impl PoolObserver for PoolTable {
         let mut g = self.lock();
         g.cut(at, len);
         g.note_change(at, at + len);
+        super::write_log::note_title(at, len, super::write_log::Source::PoolUnmap);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 }

@@ -1924,6 +1924,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     drop(present);
     super::textures::maybe_log_watch_trace(false);
+    super::write_log::log_shadow_totals(false);
     frame_time::report();
 }
 

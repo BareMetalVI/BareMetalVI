@@ -79,7 +79,11 @@ fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // The copy-back's modes (`textures::BackMode`), or the protection trace.
     *ON.get_or_init(|| {
-        matches!(std::env::var("BAREMETAL_TEXTURE_BACK").as_deref(), Ok("1" | "water" | "all")) || trace_on()
+        matches!(
+            std::env::var("BAREMETAL_TEXTURE_BACK").as_deref(),
+            Ok("1" | "water" | "all")
+        ) || trace_on()
+            || super::write_log::shadow_enabled()
     })
 }
 

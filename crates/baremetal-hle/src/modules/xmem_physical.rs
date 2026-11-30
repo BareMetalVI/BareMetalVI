@@ -823,8 +823,9 @@ pub(crate) fn pool_shown_at(at: usize) -> Option<usize> {
 struct View {
     window: Window,
     len: usize,
+    offset: usize,
     /// Keeps the pool, and with it the mapping, while this lives.
-    _pool: Arc<Pool>,
+    pool: Arc<Pool>,
 }
 
 impl View {
@@ -836,7 +837,8 @@ impl View {
         let view = View {
             window,
             len,
-            _pool: pool,
+            offset,
+            pool,
         };
         commit(view.at(), len).then_some(view)
     }
@@ -882,6 +884,15 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
 /// Through each pool's own mapping ([`View`]), one run of consecutive
 /// pages at a time. False if a page is unknown or the host fails.
 pub fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    write_physical_report(pages, offset, data, |_, _, _| {})
+}
+
+pub(crate) fn write_physical_report(
+    pages: &[usize],
+    offset: usize,
+    data: &[u8],
+    mut report: impl FnMut(usize, usize, usize),
+) -> bool {
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
     };
@@ -892,6 +903,7 @@ pub fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
         };
         let k = (n * PAGE - within).min(data.len() - done);
         view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+        report(slice.pool.info.id, view.offset + within, k);
         (within, done) = (0, done + k);
     }
     // Where the pages show once written (see `PageWindow`).
@@ -926,6 +938,18 @@ impl Drop for PageWindow {
 }
 
 impl PageWindow {
+    pub(crate) fn report_direct_storage(&self, bytes: usize) {
+        use crate::write_observer::{Destination, report};
+
+        report(
+            Destination::DirectStoragePool {
+                id: self.view.pool.info.id,
+                offset: self.view.offset + self.within,
+            },
+            bytes,
+        );
+    }
+
     pub fn bytes(&mut self) -> &mut [u8] {
         let (within, len) = (self.within, self.len);
         &mut self.view.bytes()[within..within + len]

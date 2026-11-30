@@ -24,6 +24,7 @@ use super::host::NativeHost;
 use super::memory::PoolTable;
 use super::list::NativeList;
 use super::title::Title;
+use super::write_log::{self, Class as ShadowClass, Stamp as ShadowStamp};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1085,6 +1086,8 @@ struct Watch {
     /// Bumped whenever a submission begins or applies a whole read of a watched texture, so an
     /// in-flight scanner round that started earlier discards its older (possibly torn) hash.
     epoch: HashMap<usize, u64>,
+    shadow: HashMap<usize, ShadowTexture>,
+    shadow_serial: u64,
 }
 
 impl Watch {
@@ -1098,6 +1101,100 @@ impl Watch {
         self.seen.remove(&key);
         self.partial.remove(&key);
         self.epoch.remove(&key);
+        self.shadow.remove(&key);
+    }
+}
+
+/// Scanner-side metadata. It never needs to lock TITLE to classify a mark.
+struct ShadowTexture {
+    state: write_log::Shadow,
+    format: u32,
+    layout: baremetal_formats::texture::Desc,
+    born: std::time::Instant,
+    blank: bool,
+    glyph: bool,
+    hot_until: u64,
+}
+
+impl ShadowTexture {
+    fn new(info: &TextureInfo) -> Self {
+        Self {
+            state: write_log::Shadow::default(),
+            format: info.format,
+            layout: info.layout.desc,
+            born: std::time::Instant::now(),
+            blank: false,
+            glyph: false,
+            hot_until: 0,
+        }
+    }
+}
+
+impl Watch {
+    fn shadow_baseline<B: ResourceBackend>(
+        &mut self,
+        key: usize,
+        t: &Tracked<B>,
+        stamp: ShadowStamp,
+    ) {
+        let shadow = self
+            .shadow
+            .entry(key)
+            .or_insert_with(|| ShadowTexture::new(&t.info));
+        shadow.state.baseline(stamp);
+        shadow.blank = t.blank;
+        shadow.glyph = t.is_glyph_cache() || t.is_blank_glyph_cache();
+        shadow.hot_until = t.hot_until;
+    }
+
+    fn observe_write(
+        &mut self,
+        key: usize,
+        entry: (usize, usize, bool, u64),
+        observation: (ShadowStamp, bool),
+        path: &'static str,
+    ) {
+        let (stamp, changed) = observation;
+        let (at, bytes, target, _) = entry;
+        let Some(shadow) = self.shadow.get_mut(&key) else {
+            return;
+        };
+        if !shadow.state.wants_observation(stamp, changed) {
+            return;
+        }
+        let class = if target {
+            ShadowClass::Target
+        } else if shadow.glyph {
+            ShadowClass::Glyph
+        } else if shadow.blank {
+            ShadowClass::Blank
+        } else if shadow.hot_until > self.shadow_serial {
+            ShadowClass::Hot
+        } else {
+            ShadowClass::Cold
+        };
+        use write_log::{Range, Space};
+        let Some(address) = Range::new(Space::Title, at as u64, bytes as u64) else {
+            return;
+        };
+        let chunks = self
+            .pools
+            .get(&key)
+            .map_or_else(Vec::new, |pool| pool.pool_ranges(at as u64, bytes as u64));
+        let mut ranges = Vec::with_capacity(1 + chunks.len());
+        ranges.push(address);
+        ranges.extend(
+            chunks
+                .into_iter()
+                .filter_map(|(id, offset, len)| Range::new(Space::Pool(id), offset, len)),
+        );
+        if shadow.state.report(stamp, changed, &ranges, class) {
+            tracing::info!(
+                key, format = shadow.format, bytes, layout = ?shadow.layout,
+                memory = ?super::cpu_kind::of(at as u64), path, ?class,
+                age_ms = shadow.born.elapsed().as_millis() as u64, "texture event shadow miss"
+            );
+        }
     }
 }
 
@@ -1182,6 +1279,7 @@ fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
         }) else {
             continue;
         };
+        let shadow_stamp = ShadowStamp::before_read();
         let mut h = crate::native::content_hash::Hasher::new();
         let mut unreadable = false;
         for off in (0..size).step_by(buf.len()) {
@@ -1191,6 +1289,7 @@ fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
             scan_pace(n);
         }
         let h = h.finalize();
+        let shadow_stamp = shadow_stamp.map(ShadowStamp::after_read);
         let kind = if target { &mut count.targets } else { &mut count.textures };
         kind[0] += 1;
         kind[1] += size as u64;
@@ -1204,6 +1303,15 @@ fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
                 w.partial.insert(key);
             } else {
                 w.partial.remove(&key);
+            }
+            if let Some(stamp) = shadow_stamp {
+                if before.is_some() && (before != Some(h) || !unreadable) {
+                    w.observe_write(key, entry, (stamp, before != Some(h)), "scanner");
+                } else if before.is_none()
+                    && let Some(shadow) = w.shadow.get_mut(&key)
+                {
+                    shadow.state.baseline(stamp);
+                }
             }
             w.seen.insert(key, h);
             if before != Some(h) && !(target && before.is_none()) {
@@ -1290,6 +1398,7 @@ fn start_scanner() {
                     (counted, rounds) = (RoundCount::default(), 0);
                 }
                 counted.add(scan_round(&WATCH, &mut buf, scan_targets()));
+                write_log::log_shadow_totals(false);
                 rounds += 1;
                 SCAN_ROUND[0].store(started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
                 SCAN_ROUND[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1778,11 +1887,20 @@ fn probe_glyph_round<B: ResourceBackend>(
         bytes += t.info.size;
         next_idx = (idx + 1) % len;
         let at = t.info.memory as usize;
+        let stamp = ShadowStamp::before_read();
         let t0 = std::time::Instant::now();
         if t.blank {
             let written = probe_nonzero_whole(Some(memory), at, t.info.size, t.partial, scratch);
             elapsed[1] += t0.elapsed();
-            if apply_probe(t, key, None, ProbeSample::Blank(written), dirty, &mut whole, &mut spare) {
+            if apply_probe(
+                t,
+                key,
+                None,
+                (ProbeSample::Blank(written), stamp.map(ShadowStamp::after_read)),
+                dirty,
+                &mut whole,
+                &mut spare,
+            ) {
                 blank_written.push(key);
             }
         } else {
@@ -1790,7 +1908,15 @@ fn probe_glyph_round<B: ResourceBackend>(
             WHOLE_PROBES[1].fetch_add(t.info.size as u64, std::sync::atomic::Ordering::Relaxed);
             let hash = probe_hash(Some(memory), at, t.info.size, Some(&t.info.layout), true, t.partial, scratch);
             elapsed[0] += t0.elapsed();
-            apply_probe(t, key, Some(sync_serial), ProbeSample::Whole(hash), dirty, &mut whole, &mut spare);
+            apply_probe(
+                t,
+                key,
+                Some(sync_serial),
+                (ProbeSample::Whole(hash), stamp.map(ShadowStamp::after_read)),
+                dirty,
+                &mut whole,
+                &mut spare,
+            );
         }
     }
     *glyph_cursor = next_idx;
@@ -1877,10 +2003,30 @@ fn probe_round<B: ResourceBackend>(
         }
         probed += 1;
         let at = t.info.memory as usize;
+        let stamp = ShadowStamp::before_read();
         let sample = if hot_serial.is_some() {
-            ProbeSample::Hot(probe_hash(Some(memory), at, t.info.size, Some(&t.info.layout), false, t.partial, scratch))
-        } else { ProbeSample::Blank(probe_nonzero(at, t.info.size, &t.info.layout, scratch)) };
-        let leave = apply_probe(t, key, hot_serial, sample, dirty, &mut whole, &mut spare);
+            ProbeSample::Hot(probe_hash(
+                Some(memory),
+                at,
+                t.info.size,
+                Some(&t.info.layout),
+                false,
+                t.partial,
+                scratch,
+            ))
+        } else {
+            ProbeSample::Blank(probe_nonzero(at, t.info.size, &t.info.layout, scratch))
+        };
+        let stamp = stamp.map(ShadowStamp::after_read);
+        let leave = apply_probe(
+            t,
+            key,
+            hot_serial,
+            (sample, stamp),
+            dirty,
+            &mut whole,
+            &mut spare,
+        );
         if leave {
             remove(keys, idx, &mut start, wrapped);
         } else {
@@ -1897,11 +2043,37 @@ enum ProbeSample {
     Blank(bool),
 }
 
+type ProbeReading = (ProbeSample, Option<ShadowStamp>);
+
 // Shared by the locked reference path and off-lock snapshots: scheduling/backoff is unchanged.
 fn apply_probe<B: ResourceBackend>(
-    t: &mut Tracked<B>, key: usize, hot_serial: Option<u64>, sample: ProbeSample,
-    dirty: &mut std::collections::HashSet<usize>, whole: &mut usize, spare: &mut usize,
+    t: &mut Tracked<B>,
+    key: usize,
+    hot_serial: Option<u64>,
+    reading: ProbeReading,
+    dirty: &mut std::collections::HashSet<usize>,
+    whole: &mut usize,
+    spare: &mut usize,
 ) -> bool {
+    let (sample, stamp) = reading;
+    if let Some(stamp) = stamp {
+        let changed = match sample {
+            ProbeSample::Whole(hash) => t.last != Some(hash),
+            ProbeSample::Hot(hash) => t.probe != Some(hash),
+            ProbeSample::Blank(written) => written,
+        };
+        if changed {
+            watch(|w| {
+                let entry = (
+                    t.info.memory as usize,
+                    t.info.size,
+                    t.info.render_target(),
+                    t.serial,
+                );
+                w.observe_write(key, entry, (stamp, true), "probe");
+            });
+        }
+    }
     if let Some(sync_serial) = hot_serial {
         if let ProbeSample::Whole(hash) = sample {
             if t.last != Some(hash) {
@@ -2176,6 +2348,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 // memory afterwards is uploaded when it changes.
                 let pools = self.host.memory();
                 watch(|w| {
+                    if write_log::shadow_enabled() {
+                        w.shadow.insert(key, ShadowTexture::new(&info));
+                    }
                     w.entries.insert(key, (info.memory as usize, info.size, true, serial));
                     w.pools.insert(key, pools);
                 });
@@ -2192,6 +2367,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             } else {
                 // Sampled textures enter `WATCH` once their first submission read populates `seen`
                 // (`sync_apply`), avoiding a duplicate whole read by the background scanner.
+                if write_log::shadow_enabled() {
+                    watch(|w| w.shadow.insert(key, ShadowTexture::new(&info)));
+                }
                 self.unloaded.insert(key);
             }
         }
@@ -2444,6 +2622,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 start_scanner();
                 watch(|w| {
                     w.released(target);
+                    if write_log::shadow_enabled() {
+                        w.shadow.insert(target, ShadowTexture::new(&t.info));
+                    }
                     w.entries.insert(target, entry);
                     w.pools.insert(target, pools);
                     w.dirty.insert(target);
@@ -2456,6 +2637,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.follow_memory(target);
         } else if !t.info.desc().is_none_or(|d| d.format.is_depth()) {
             let pools = self.host.memory();
+            let shadow_stamp = ShadowStamp::before_read();
             let mut tiled = vec![0u8; t.info.size];
             t.partial = read_into(Some(&pools), t.info.memory as usize, &mut tiled, t.partial);
             let hash = crate::native::content_hash::hash(&tiled);
@@ -2468,6 +2650,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 w.entries.insert(target, entry);
                 w.pools.insert(target, pools);
                 w.seen.insert(target, hash);
+                if let Some(stamp) = shadow_stamp {
+                    w.shadow_baseline(target, t, stamp);
+                }
                 if partial {
                     w.partial.insert(target);
                 }
@@ -2689,6 +2874,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if t.info.render_target() || t.info.desc().is_none_or(|d| d.format.is_depth()) {
             return;
         }
+        let shadow_stamp = ShadowStamp::before_read();
         let mut tiled = vec![0u8; t.info.size];
         t.partial = read_into(Some(&pools), t.info.memory as usize, &mut tiled, t.partial);
         let hash = crate::native::content_hash::hash(&tiled);
@@ -2703,6 +2889,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             w.entries.insert(key, entry);
             w.pools.insert(key, pools);
             w.seen.insert(key, hash);
+            if let Some(stamp) = shadow_stamp {
+                w.shadow_baseline(key, t, stamp);
+            }
             if partial {
                 w.partial.insert(key);
             }
@@ -2771,7 +2960,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if let Some(origin) = t.pool_origin {
                     self.at_pool.entry(origin).or_default().push(first);
                 }
-                watch(|w| w.entries.insert(first, (at, info.size, false, t.serial)));
+                watch(|w| {
+                    w.entries.insert(first, (at, info.size, false, t.serial));
+                    if let Some(mut shadow) = w.shadow.remove(&key) {
+                        shadow.format = info.format;
+                        shadow.layout = info.layout.desc;
+                        w.shadow.insert(first, shadow);
+                    }
+                });
                 let mut t = t;
                 t.info = info;
                 if t.dropped > t.info.dropped_levels() {
@@ -3539,7 +3735,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.trim_heap_reads();
         sync_phase(timed, 2, t);
         self.stale_audit();
-        watch(|w| std::mem::take(&mut w.dirty))
+        watch(|w| {
+            if write_log::shadow_enabled() {
+                w.shadow_serial = self.sync_serial;
+            }
+            std::mem::take(&mut w.dirty)
+        })
     }
 
     /// What a submission syncs without probing (`BAREMETAL_PROBES_ASYNC` while the probe worker
@@ -3768,6 +3969,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // What a probe of this memory reads: the next one reports a write since, not this
             // content again (a texture's first probe used to, and that was a whole read wasted).
             let sampled = t.probe.replace(r.probe);
+            let had_baseline = t.last.is_some();
             // `last` again: a copy back into title memory may have moved it meanwhile.
             let Some((levels, detiled_mips, detiled)) = r.levels.filter(|_| t.last != Some(r.hash)) else {
                 // Nothing changed since the last upload: if its previous write missed the samples,
@@ -3779,7 +3981,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     t.sampled_sees_writes = true;
                 }
                 if !t.kept_from_memory() {
-                    read.push((key, entry, r.hash, r.unreadable));
+                    let observation = (!r.unreadable && t.last == Some(r.hash)).then_some(false);
+                    read.push((
+                        key,
+                        entry,
+                        r.hash,
+                        r.unreadable,
+                        r.shadow_stamp,
+                        observation,
+                        false,
+                    ));
                 }
                 cost.unchanged += 1;
                 continue;
@@ -3844,12 +4055,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 glyph_keys.push(key);
             }
             if !t.kept_from_memory() {
-                read.push((key, entry, r.hash, r.unreadable));
+                read.push((
+                    key,
+                    entry,
+                    r.hash,
+                    r.unreadable,
+                    r.shadow_stamp,
+                    had_baseline.then_some(true),
+                    true,
+                ));
             }
         }
         let pools = host.memory();
         watch(|w| {
-            for (key, entry, hash, unreadable) in read {
+            for (key, entry, hash, unreadable, stamp, observation, uploaded) in read {
                 let (_, _, target, serial) = entry;
                 let watch_entry = if target {
                     w.entries.get(&key).is_some_and(|e| e.3 == serial)
@@ -3858,6 +4077,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 };
                 if watch_entry {
                     w.pools.entry(key).or_insert_with(|| pools.clone());
+                    if let Some(stamp) = stamp {
+                        if let Some(changed) = observation {
+                            if !changed && let Some(shadow) = w.shadow.get_mut(&key) {
+                                shadow.state.reconcile_unchanged(stamp);
+                            }
+                            w.observe_write(key, entry, (stamp, changed), "upload");
+                        }
+                        if uploaded && let Some(t) = textures.get(&key) {
+                            w.shadow_baseline(key, t, stamp);
+                        }
+                    }
                     *w.epoch.entry(key).or_default() += 1;
                     if unreadable {
                         w.partial.insert(key);
@@ -3914,8 +4144,8 @@ pub(super) struct ProbeResults {
     serial: u64,
     frame: u64,
     elapsed: [std::time::Duration; 2],
-    glyphs: Vec<(ProbeJob, ProbeSample)>,
-    rounds: [Vec<(ProbeJob, ProbeSample)>; 2],
+    glyphs: Vec<(ProbeJob, ProbeReading)>,
+    rounds: [Vec<(ProbeJob, ProbeReading)>; 2],
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -3945,6 +4175,7 @@ pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
     let mut glyphs = Vec::with_capacity(jobs.glyphs.len());
     let mut elapsed = [std::time::Duration::ZERO; 2];
     for job in jobs.glyphs {
+        let stamp = ShadowStamp::before_read();
         let t0 = std::time::Instant::now();
         let sample = if job.blank {
             let written = probe_nonzero_whole(Some(&jobs.memory), job.at, job.size, job.partial, &mut scratch);
@@ -3957,7 +4188,7 @@ pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
             elapsed[0] += t0.elapsed();
             ProbeSample::Whole(hash)
         };
-        glyphs.push((job, sample));
+        glyphs.push((job, (sample, stamp.map(ShadowStamp::after_read))));
     }
     #[cfg(target_os = "macos")]
     if !glyphs.is_empty() {
@@ -3969,12 +4200,13 @@ pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
         let until = started + jobs.budget;
         for job in entries {
             if rounds[round].len() >= MIN_SYNC_HOT && std::time::Instant::now() >= until { break; }
+            let stamp = ShadowStamp::before_read();
             let sample = if round == 0 {
                 ProbeSample::Hot(probe_hash(Some(&jobs.memory), job.at, job.size, Some(&job.layout), false, job.partial, &mut scratch))
             } else {
                 ProbeSample::Blank(probe_nonzero(job.at, job.size, &job.layout, &mut scratch))
             };
-            rounds[round].push((job, sample));
+            rounds[round].push((job, (sample, stamp.map(ShadowStamp::after_read))));
         }
         elapsed[round] += started.elapsed();
         #[cfg(target_os = "macos")]
@@ -4005,6 +4237,7 @@ pub(super) struct Job {
 
 /// What a [`Job`]'s memory held when [`prepare`] read it.
 struct Ready {
+    shadow_stamp: Option<ShadowStamp>,
     key: usize,
     serial: u64,
     bytes: usize,
@@ -4052,6 +4285,7 @@ impl Job {
     /// Reads its memory into `tiled` (kept from job to job: a fresh buffer each time maps and
     /// faults in new pages) and detiles it unless it is what the host texture holds.
     fn read(&self, tiled: &mut Vec<u8>) -> Ready {
+        let shadow_stamp = ShadowStamp::before_read();
         let started = std::time::Instant::now();
         // Sampled before the whole read: a write between the two is then a change to the next
         // probe, not part of what it compares with.
@@ -4072,6 +4306,7 @@ impl Job {
         let read = started.elapsed();
         let hash = crate::native::content_hash::hash(tiled);
         let hashed = started.elapsed();
+        let shadow_stamp = shadow_stamp.map(ShadowStamp::after_read);
         let changed = self.last != Some(hash);
         let addressable = self.layout.addressable();
         let blank = changed && addressable && is_all_zero(tiled);
@@ -4086,6 +4321,7 @@ impl Job {
             }
         });
         Ready {
+            shadow_stamp,
             key: self.key,
             serial: self.serial,
             bytes: self.size,
@@ -5924,18 +6160,45 @@ mod offlock_probe_tests {
         glyphs.partial_rewrites = GLYPH_CACHE_REWRITES;
         let end = glyphs.hot_until;
         let unchanged = ProbeSample::Whole(glyphs.last.unwrap());
-        assert!(!apply_probe(&mut glyphs, 1, Some(end), unchanged, &mut dirty, &mut whole, &mut spare));
+        assert!(!apply_probe(
+            &mut glyphs,
+            1,
+            Some(end),
+            (unchanged, None),
+            &mut dirty,
+            &mut whole,
+            &mut spare
+        ));
         assert_eq!(glyphs.hot_until, end + u64::from(HOT));
         assert!(dirty.is_empty(), "unchanged whole probe schedules no upload job");
 
         let changed = ProbeSample::Whole(crate::native::content_hash::hash(&[0x99; 256]));
-        assert!(!apply_probe(&mut glyphs, 1, Some(end), changed, &mut dirty, &mut whole, &mut spare));
-        assert!(dirty.contains(&1), "changed whole probe marks the glyph cache dirty at once");
+        assert!(!apply_probe(
+            &mut glyphs,
+            1,
+            Some(end),
+            (changed, None),
+            &mut dirty,
+            &mut whole,
+            &mut spare
+        ));
+        assert!(
+            dirty.contains(&1),
+            "changed whole probe marks the glyph cache dirty at once"
+        );
 
         let mut streamed = tracked(&memory, 2);
         streamed.partial_rewrites = GLYPH_CACHE_REWRITES - 1;
         let unchanged = ProbeSample::Hot(streamed.probe.unwrap());
-        assert!(apply_probe(&mut streamed, 2, Some(end), unchanged, &mut dirty, &mut whole, &mut spare));
+        assert!(apply_probe(
+            &mut streamed,
+            2,
+            Some(end),
+            (unchanged, None),
+            &mut dirty,
+            &mut whole,
+            &mut spare
+        ));
         assert_eq!(streamed.hot_until, 0);
 
         // A mip-streamed texture (`mips > 1`) whose streamed mips happened to miss the sampled
@@ -5947,7 +6210,15 @@ mod offlock_probe_tests {
         }).unwrap();
         mipmapped.partial_rewrites = GLYPH_CACHE_REWRITES;
         let unchanged = ProbeSample::Hot(mipmapped.probe.unwrap());
-        assert!(apply_probe(&mut mipmapped, 3, Some(end), unchanged, &mut dirty, &mut whole, &mut spare));
+        assert!(apply_probe(
+            &mut mipmapped,
+            3,
+            Some(end),
+            (unchanged, None),
+            &mut dirty,
+            &mut whole,
+            &mut spare
+        ));
         assert_eq!(mipmapped.hot_until, 0);
     }
 

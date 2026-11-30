@@ -373,6 +373,12 @@ pub extern "system" fn ReadFile(
     };
     let position = IoPosition::new(&f, overlapped);
     let at = position.offset();
+    let report = |done| {
+        crate::write_observer::report(
+            crate::write_observer::Destination::ReadFile(buffer as usize),
+            done,
+        )
+    };
     let mut done = 0;
     while done < out.len() {
         match f.file.read_at(&mut out[done..], at + done as u64) {
@@ -380,11 +386,13 @@ pub extern "system" fn ReadFile(
             Ok(n) => done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => {
+                report(done);
                 set_error(ERROR_ACCESS_DENIED);
                 return 0;
             }
         }
     }
+    report(done);
     if !read.is_null() {
         // SAFETY: the title's out-pointer.
         unsafe { read.write(done as u32) };
@@ -1341,6 +1349,39 @@ mod tests {
         assert_eq!(count, 0);
         assert_eq!(super::super::CloseHandle(h), 1);
         assert_eq!(std::fs::read(path).unwrap(), b"save");
+    }
+
+    #[test]
+    fn write_observer_reports_only_the_bytes_read_at_eof() {
+        use crate::write_observer::{Destination, reports_during};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.dat");
+        std::fs::write(&path, b"abc").unwrap();
+        let name = wide(path.to_str().unwrap());
+        let null = std::ptr::null_mut();
+        let h = CreateFileW(name.as_ptr(), GENERIC_READ, 0, null, OPEN_EXISTING, 0, null);
+        assert_ne!(h, invalid_handle());
+        let mut data = [0u8; 8];
+        let mut count = 0;
+        let reports = reports_during(|| {
+            assert_eq!(
+                ReadFile(h, data.as_mut_ptr(), 8, &mut count, null.cast()),
+                1
+            );
+            assert_eq!(count, 3);
+            assert_eq!(
+                ReadFile(h, data.as_mut_ptr(), 8, &mut count, null.cast()),
+                1
+            );
+            assert_eq!(count, 0);
+        });
+        assert_eq!(
+            reports,
+            [(Destination::ReadFile(data.as_ptr() as usize), 3)]
+        );
+        assert_eq!(&data[..3], b"abc");
+        assert_eq!(super::super::CloseHandle(h), 1);
     }
 
     #[test]

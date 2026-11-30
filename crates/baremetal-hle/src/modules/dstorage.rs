@@ -1343,6 +1343,8 @@ fn into_destination(
     len: usize,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    use crate::write_observer::{Destination, report};
+
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first.
@@ -1351,7 +1353,12 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        return fill(out).map(drop);
+        let n = fill(out)?;
+        report(
+            Destination::DirectStorageAddress(request.destination as usize),
+            n,
+        );
+        return Ok(());
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);
@@ -1366,12 +1373,15 @@ fn into_destination(
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(&list(), offset, len) {
-        return fill(window.bytes()).map(drop);
+        let n = fill(window.bytes())?;
+        window.report_direct_storage(n);
+        return Ok(());
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
+    let report_run = |id, offset, size| report(Destination::DirectStoragePool { id, offset }, size);
     let mut pages = list();
-    if super::xmem::write_physical(&pages, offset, &data[..n]) {
+    if super::xmem::write_physical_report(&pages, offset, &data[..n], report_run) {
         return Ok(());
     }
     // Page number 0 is no page (numbers start at 0x10_0000): a list naming
@@ -1385,7 +1395,9 @@ fn into_destination(
         rereads += 1;
         std::thread::sleep(std::time::Duration::from_millis(1));
         pages = list();
-        if !pages.contains(&0) && super::xmem::write_physical(&pages, offset, &data[..n]) {
+        if !pages.contains(&0)
+            && super::xmem::write_physical_report(&pages, offset, &data[..n], report_run)
+        {
             let late = LATE_LISTS.fetch_add(1, Ordering::Relaxed) + 1;
             if late.is_power_of_two() {
                 tracing::info!(
@@ -2061,6 +2073,84 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(result(array, 0), E_PENDING);
         assert_eq!(out, [0; 16]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn write_observer_reports_address_and_exact_physical_runs() {
+        use crate::modules::xmem;
+        use crate::write_observer::{Destination, reports_during};
+
+        fn fill_one(out: &mut [u8]) -> Result<usize, HRESULT> {
+            out[0] = b'a';
+            Ok(1)
+        }
+
+        let mut buffer = [0u8; 4];
+        let r = request(0, buffer.as_mut_ptr().cast(), 4, std::ptr::null(), 0, 0);
+        let fill = |out: &mut [u8]| {
+            out[..2].copy_from_slice(b"ab");
+            Ok(2)
+        };
+        let reports = reports_during(|| into_destination(&r, buffer.len(), fill).unwrap());
+        assert_eq!(
+            reports,
+            [(
+                Destination::DirectStorageAddress(buffer.as_ptr() as usize),
+                2
+            )]
+        );
+        assert_eq!(&buffer, b"ab\0\0");
+
+        let mut pages = [0usize; 2];
+        for page in &mut pages {
+            let mut n = 1;
+            assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut n, page), 1);
+        }
+        let ids = pages.map(xmem::pool_of);
+        let mut r = request(
+            PAGE_DESTINATION,
+            pages.as_mut_ptr().cast(),
+            2,
+            std::ptr::null(),
+            0,
+            0,
+        );
+        r.page_offset = (PAGE - 1) as u64;
+        let reports = reports_during(|| into_destination(&r, 1, fill_one).unwrap());
+        assert_eq!(
+            reports,
+            [(
+                Destination::DirectStoragePool {
+                    id: ids[0],
+                    offset: PAGE - 1
+                },
+                1
+            )]
+        );
+        let reports = reports_during(|| into_destination(&r, 2, fill).unwrap());
+        assert_eq!(
+            reports,
+            [
+                (
+                    Destination::DirectStoragePool {
+                        id: ids[0],
+                        offset: PAGE - 1
+                    },
+                    1
+                ),
+                (
+                    Destination::DirectStoragePool {
+                        id: ids[1],
+                        offset: 0
+                    },
+                    1
+                ),
+            ]
+        );
+        for page in &pages {
+            assert_eq!(xmem::XMemFreePhysicalPages(1, page), 1);
+        }
     }
 
     #[test]

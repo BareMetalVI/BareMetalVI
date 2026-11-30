@@ -62,6 +62,7 @@ pub mod state;
 pub mod textures;
 pub mod title;
 pub(crate) mod twin;
+pub mod write_log;
 
 #[cfg(target_os = "macos")]
 pub type Host = host::NativeHost<baremetal_metal::metal::Metal>;

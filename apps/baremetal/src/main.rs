@@ -183,9 +183,10 @@ fn save_pipelines_at_exit() {
         fn atexit(f: extern "C" fn()) -> i32;
     }
     extern "C" fn at_exit() {
+        baremetal_gpu::native::write_log::log_shadow_totals(true);
         save_pipelines_before_exit();
     }
-    // SAFETY: libSystem's `atexit` with a function that never unwinds (it only waits on a channel).
+    // SAFETY: libSystem's `atexit` with a function that does not unwind.
     unsafe { atexit(at_exit) };
 }
 
