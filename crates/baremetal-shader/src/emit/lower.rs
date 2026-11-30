@@ -18586,10 +18586,10 @@ impl<'a> Lower<'a> {
     }
 
     /// `s_and` of EXEC and a compare of wave-uniform values (SGPRs, constants, or VGPRs proved
-    /// wave-uniform under EXEC) made under the same EXEC (the console compiler's form of a
-    /// wave-uniform boolean, `v_cmp_* vcc, ...` then `s_and_b64 sN, vcc, exec`): the compare's
-    /// result. The compare holds the same bit in every active lane, so SCC (some lane set) is that
-    /// bit, in every lane, those outside EXEC included, as the console's wave holds it.
+    /// wave-uniform across every lane reaching the block) made under the same EXEC (the console
+    /// compiler's form of a wave-uniform boolean, `v_cmp_* vcc, ...` then `s_and_b64 sN, vcc, exec`):
+    /// the compare's result. The compare holds the same bit in every lane reaching the block
+    /// (every lane when unnarrowed), so SCC (some lane set) is that bit.
     // Guess: EXEC is not empty where the title's programs do this (they branch around their
     // EXEC regions with `s_cbranch_execz`); with an empty EXEC the console's SCC is 0.
     fn uniform_and_exec(&self, inst: &Inst) -> Option<Value> {
@@ -18610,10 +18610,9 @@ impl<'a> Lower<'a> {
         let cmp = self.def_inst(u)?;
         let same_exec = (EXEC..=EXEC + u8::from(self.x.native.wave64))
             .all(|r| cmp.read(Reg::S(r)).is_some() && cmp.read(Reg::S(r)) == inst.read(Reg::S(r)));
-        let exec = inst.read(Reg::S(EXEC)).and_then(|e| self.x.st.masks.get(&e).copied());
         (matches!(cmp.fields, Fields::Valu(_))
             && same_exec
-            && self.uniform_atom_on(Atom::Lane(u), exec, self.cur_ir))
+            && self.uniform_atom_on(Atom::Lane(u), self.cur_ir))
         .then_some(u)
     }
 
@@ -18642,7 +18641,7 @@ impl<'a> Lower<'a> {
         let exec = inst.read(Reg::S(EXEC)).and_then(|e| st.masks.get(&e));
         let mut fixed = Vec::new();
         for a in st.bools.support(m) {
-            if !self.uniform_atom_on(a, exec.copied(), self.cur_ir) {
+            if !self.uniform_atom_on(a, self.cur_ir) {
                 fixed.push((a, st.bools.decides(&[(*exec?, true)], a)?));
             }
         }
@@ -18670,20 +18669,22 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Like [`Self::uniform_atom`], but for a compare evaluated under `under` in block `use_b`
-    /// also accepts VGPR operands proved wave-uniform on every active lane (`Self::uniform_vgpr`).
+    /// Like [`Self::uniform_atom`], but for a compare evaluated in block `use_b` also accepts VGPR
+    /// operands proved wave-uniform across every lane that can reach `use_b` (`st.reach[use_b]`,
+    /// without narrowing to EXEC, because the lowered compare runs in every lane of `use_b`).
     /// GFX10 has no scalar FPU or scalar image gather, so uniform float math and explicit-LOD
     /// gathers run in VGPRs before `v_cmp_*` + `s_and_b64 ..., exec` recovers a scalar boolean.
-    fn uniform_atom_on(&self, a: Atom, under: Option<Bool>, use_b: usize) -> bool {
+    fn uniform_atom_on(&self, a: Atom, use_b: usize) -> bool {
         if self.uniform_atom(a) {
             return true;
         }
         let Atom::Lane(v) = a else {
             return false;
         };
-        let Some(under) = under.filter(|&u| u != Bool::FALSE) else {
+        let reach = self.x.st.reach[use_b];
+        if reach == Bool::FALSE {
             return false;
-        };
+        }
         let Some((b, idx)) = self.def_site(v) else {
             return false;
         };
@@ -18697,11 +18698,10 @@ impl<'a> Lower<'a> {
         {
             return false;
         }
-        let active = [(under, true), (self.x.st.reach[use_b], true)];
         let mut seen = Set::default();
         u.src
             .iter()
-            .all(|op| self.uniform_operand(inst, *op, &active, &mut seen))
+            .all(|op| self.uniform_operand(inst, *op, reach, &mut seen))
     }
 
     /// Whether scalar value `v` holds wave-wide data (not a lane mask or a cross-lane read that
@@ -18719,12 +18719,12 @@ impl<'a> Lower<'a> {
             })
     }
 
-    /// Whether source operand `op` of `inst` holds the same bits in every lane satisfying `active`.
+    /// Whether source operand `op` of `inst` holds the same bits in every lane satisfying `reach`.
     fn uniform_operand(
         &self,
         inst: &Inst,
         op: Operand,
-        active: &[(Bool, bool)],
+        reach: Bool,
         seen: &mut Set<Value>,
     ) -> bool {
         match op {
@@ -18737,16 +18737,17 @@ impl<'a> Lower<'a> {
             }),
             Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
                 inst.read(Reg::V(reg + k))
-                    .is_some_and(|x| self.uniform_vgpr(x, active, seen))
+                    .is_some_and(|x| self.uniform_vgpr(x, reach, seen))
             }),
             Operand::Attr { .. } => false,
         }
     }
 
-    /// Whether VGPR SSA value `v` holds the same 32-bit value in every lane satisfying `active`:
+    /// Whether VGPR SSA value `v` holds the same 32-bit value in every lane satisfying `reach`:
     /// a non-phi chain of allowlisted pure full-width VALU ops and explicit-LOD read-only image
-    /// samples/gathers whose active execution mask covers `active` and whose inputs are uniform.
-    fn uniform_vgpr(&self, v: Value, active: &[(Bool, bool)], seen: &mut Set<Value>) -> bool {
+    /// samples/gathers whose execution mask, block reach, and guard all cover `reach` (so every
+    /// lane reaching the compare writes the uniform value without retaining a prior VGPR value).
+    fn uniform_vgpr(&self, v: Value, reach: Bool, seen: &mut Set<Value>) -> bool {
         if !seen.insert(v) {
             return true;
         }
@@ -18758,11 +18759,11 @@ impl<'a> Lower<'a> {
         };
         let st = &self.x.st;
         let inst = &self.x.p.blocks[b].insts[idx];
-        // Every active lane must execute `inst` (no kept prior VGPR value).
+        // Every lane that can reach the compare must execute `inst` unguarded.
         let Some(&def_exec) = inst.read(Reg::S(EXEC)).and_then(|e| st.masks.get(&e)) else {
             return false;
         };
-        let covers = |cond: Bool| !st.bools.meet(&[active[0], active[1], (cond, false)]);
+        let covers = |cond: Bool| !st.bools.meet(&[(reach, true), (cond, false)]);
         if !covers(def_exec)
             || !covers(st.reach[b])
             || st.guards[b][idx].is_some_and(|g| !covers(g))
@@ -18846,10 +18847,10 @@ impl<'a> Lower<'a> {
                 let srcs_ok = u
                     .src
                     .iter()
-                    .all(|&op| self.uniform_operand(inst, op, active, seen));
+                    .all(|&op| self.uniform_operand(inst, op, reach, seen));
                 let acc_ok = name != "v_fmac_f32"
                     || u.dst
-                        .is_some_and(|op| self.uniform_operand(inst, op, active, seen));
+                        .is_some_and(|op| self.uniform_operand(inst, op, reach, seen));
                 srcs_ok && acc_ok
             }
             Fields::Image { addr, rsrc, sampler, d16, tfe, lwe, cache, .. } => {
@@ -18870,10 +18871,10 @@ impl<'a> Lower<'a> {
                     return false;
                 }
                 addr.iter()
-                    .all(|&op| self.uniform_operand(inst, op, active, seen))
-                    && self.uniform_operand(inst, *rsrc, active, seen)
+                    .all(|&op| self.uniform_operand(inst, op, reach, seen))
+                    && self.uniform_operand(inst, *rsrc, reach, seen)
                     && sampler
-                        .is_none_or(|op| self.uniform_operand(inst, op, active, seen))
+                        .is_none_or(|op| self.uniform_operand(inst, op, reach, seen))
             }
             _ => false,
         }

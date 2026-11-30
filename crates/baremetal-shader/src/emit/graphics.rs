@@ -2089,7 +2089,7 @@ mod tests {
     /// VGPR inputs, narrower-EXEC writes, and `v_readfirstlane_b32` sources stay refused.
     #[test]
     fn a_mesh_program_tests_a_compare_of_a_wave_uniform_vgpr_chain() {
-        // 1. Uniform VGPR chain from SGPRs (s8, s9): translates.
+        // 1. Uniform VGPR chain inside a branched EXEC region (`s_cbranch_execz`): translates.
         let uniform = [
             0xBEFE_0481, // s_mov_b64 exec, 1
             0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
@@ -2110,6 +2110,26 @@ mod tests {
             ENDPGM,
         ];
         mesh(&uniform).unwrap();
+
+        // 1a. Uniform VGPR chain written under full EXEC before a narrowed-EXEC compare without
+        //     a branch: every lane reaching the block holds the uniform value, so translates.
+        let full_exec_then_narrow = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBE89_03F0, // s_mov_b32 s9, 0.5
+            0xD504_000A, 0x0000_1208, // v_sub_f32_e64 v10, s8, s9 (full EXEC)
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0 (narrowed EXEC, no branch)
+            0xD404_0016, 0x0002_14F2, // v_cmp_gt_f32 s[22:23], 1.0, v10
+            0x8796_7E16, // s_and_b64 s[22:23], s[22:23], exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x1000_0014, // v_mul_f32 v0, s20, v0
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        mesh(&full_exec_then_narrow).unwrap();
 
         // 2. Per-lane VGPR input (v0) in the chain: stays refused.
         let mut per_lane = uniform;
@@ -2140,7 +2160,30 @@ mod tests {
         let e = mesh(&narrower).unwrap_err();
         assert!(e.to_string().contains("lane mask"), "{e}");
 
-        // 4. Scalar leaf from v_readfirstlane_b32 (could split across 32-lane halves): refused.
+        // 4. Unbranched narrowed-EXEC block: v10 is written and compared under the same narrowed
+        //    EXEC, then s20 is read after restoring EXEC. Because lanes outside EXEC still run
+        //    the lowered compare with their stale per-lane v10, this must stay refused.
+        let unbranched_narrow = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBE89_03F0, // s_mov_b32 s9, 0.5
+            0x7E14_0300, // v_mov_b32 v10, v0 (per-lane prior value)
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0 (narrows EXEC without branching)
+            0xD504_000A, 0x0000_1208, // v_sub_f32_e64 v10, s8, s9 (guarded by narrowed EXEC)
+            0xD404_0016, 0x0002_14F2, // v_cmp_gt_f32 s[22:23], 1.0, v10
+            0x8796_7E16, // s_and_b64 s[22:23], s[22:23], exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x1000_0014, // v_mul_f32 v0, s20, v0 (read in lanes outside narrowed EXEC!)
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let e = mesh(&unbranched_narrow).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 5. Scalar leaf from v_readfirstlane_b32 (could split across 32-lane halves): refused.
         let readfirst = [
             0xBEFE_0481, // s_mov_b64 exec, 1
             0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
