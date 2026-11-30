@@ -99,24 +99,27 @@ pub(super) fn post_submit(queue: This, lists: &[This]) -> bool {
     if on_host_thread() {
         return false;
     }
-    let Some(copied) = with_title_kind(Metric::HoldSubmit, |t| UnderTitle(copy_segments(t, lists)))
-    else {
+    // `BAREMETAL_NATIVE_LOCK_SPLIT`, every list split: their ops are copied under the lists' own
+    // mutexes and the host thread replays them; this thread takes no `TITLE`.
+    if let Some(ops) = super::split::all_ops(lists) {
+        let queue = queue as usize;
+        post(move || {
+            if let Some(copied) = with_title_kind(Metric::HoldSubmit, |t| {
+                UnderTitle(super::split::replay_all(t, &ops))
+            }) {
+                submit_from(queue as This, &[], Some(copied));
+            }
+        });
+        return true;
+    }
+    let Some(copied) = with_title_kind(Metric::HoldSubmit, |t| {
+        UnderTitle(super::split::lists_segments(t, lists))
+    }) else {
         return false;
     };
     let queue = queue as usize;
     post(move || submit_from(queue as This, &[], Some(copied)));
     true
-}
-
-/// The segments of `lists`, in order, under `TITLE`.
-pub(super) fn copy_segments(t: &MetalTitle, lists: &[This]) -> Segments {
-    let mut segments = Vec::new();
-    for &l in lists.iter().filter(|l| !l.is_null()) {
-        let list = crate::list::native(l);
-        let list = list.lock().unwrap_or_else(|e| e.into_inner());
-        segments.extend(super::super::list_local::build_segments(t, &list));
-    }
-    segments
 }
 
 /// A queue signal or wait with the host thread: posted in order with the submissions. False
