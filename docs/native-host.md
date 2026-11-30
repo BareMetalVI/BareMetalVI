@@ -1595,18 +1595,26 @@ frame rate decayed to 0.4 fps and the title's watchdog ended the run (`0xc000000
 commits, so the fills of the dropped pass never run and nothing paid them; a piece refused before a
 command buffer exists at all loses them the same way.
 
-Now: `submit_passes` reports what it lost (`baremetal_backend::resources::SubmitFailure`): whether the
-command buffer committed, and which pass indices were dropped from it. A committed submission's
-refused fills are re-encoded by the backend as a blit pass of the same command buffer (`gfx.rs`),
-so they land in the GPU's order — after the passes that ran, before the queue's order event and
-the fence signals a waiter reads — where paying them on the CPU at submit time would let a waiting
-queue go on before this command buffer's earlier GPU passes have run, and a kept pass's own GPU
-fill could then overwrite a newer value the title wrote after seeing the CPU write. The fills go
-before the order event too (#478): an event signal covers only the work encoded before it, and
-with residency sets the queue's next command buffer waits for nothing but that event, so with the
-event signalled first that buffer could start before the fills landed. A blit fill always
-encodes (it needs no attachments or pipeline), so the re-encode cannot fail; copies are not
-re-encoded (a copy may have
+Now: `submit_passes` reports what it lost (`baremetal_backend::resources::SubmitFailure`): whether
+the command buffer committed, and which pass indices were dropped from it. A committed submission's
+refused fills are re-encoded by the backend as a blit pass of the same command buffer (`gfx.rs`), so
+they land in the GPU's order — after the passes that ran, before the queue's order event and the
+fence signals a waiter reads — where paying them on the CPU at submit time would let a waiting queue
+go on before this command buffer's earlier GPU passes have run, and a kept pass's own GPU fill could
+then overwrite a newer value the title wrote after seeing the CPU write. The fills go before the
+order event too (#478): an event signal covers only the work encoded before it, and with residency
+sets the queue's next command buffer waits for nothing but that event, so with the event signalled
+first that buffer could start before the fills landed. A blit fill needs no attachments or pipeline,
+so only a command buffer with no blit encoder refuses the re-encode, most likely the one that
+refused the pass. Its fills are then held with what would be signalled after them (the order event
+and fence signals, or a piece's piece event), none encoded on the GPU: the completion handler writes
+the fills on the CPU once the command buffer's passes have run, then raises the events (`Owed`'s
+refund, below). Signalled on the GPU anyway, the fence and the order event were reached with the
+fill never written. These cases are tested by
+`owed_tests::a_refused_pass_fills_that_cannot_be_re_encoded_are_paid_before_the_signals`,
+`owed_tests::a_piece_refused_fills_that_cannot_be_re_encoded_are_paid_before_the_piece_event` and,
+behind a kept blit pass, `owed_tests::a_refused_pass_fills_land_after_a_kept_blit_pass_before_it`.
+Copies are neither re-encoded nor paid on the CPU, whichever way they were lost (a copy may have
 partly run, and its source may have changed since). When a piece boundary stops later passes from
 ever being encoded (`next_piece` failed), their fills are attached to the last committed piece's
 `Owed` and paid from its completion handler — after that piece's GPU passes have run, whether it
