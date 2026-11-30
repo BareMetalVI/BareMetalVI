@@ -176,6 +176,16 @@ struct Pool {
     mem: Alias,
 }
 
+/// Takes `id` for a test's pool in the title's pool table (`glue::pool_observer`), which the
+/// process shares. A second pool under an id replaces the first in it: two tests that shared an id
+/// and ran at once resolved one test's records into the other's pool (#373). So each id is one
+/// test's, and a second taker fails here, even with one test thread.
+fn take_pool_id(id: usize) {
+    static TAKEN: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    assert!(TAKEN.lock().unwrap_or_else(|e| e.into_inner()).insert(id), "pool id {id} is another test's");
+}
+
 impl Pool {
     fn new(h: &Host, pages: usize) -> Pool {
         // Tests assume at least 16 KiB per page (e.g. offsets 16384, 32768); under x86_64

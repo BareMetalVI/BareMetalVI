@@ -12,13 +12,9 @@ use baremetal_backend::resources::*;
 use baremetal_formats::texture::Swizzle;
 use baremetal_metal::mem::{Alias, page_size};
 
-/// A pool of `pages` pages in the title's pool table, under `id`. Each test has ids of its own:
-/// the table is the process's, and a second pool under an id replaces the first in it. Two tests
-/// that shared an id and ran at once resolved one test's records into the other's pool (#373).
+/// A pool of `pages` pages in the title's pool table, under `id` ([`super::take_pool_id`]).
 fn pool(id: usize, pages: usize) -> Option<Pool> {
-    static TAKEN: std::sync::Mutex<std::collections::BTreeSet<usize>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    assert!(TAKEN.lock().unwrap_or_else(|e| e.into_inner()).insert(id), "pool id {id} is another test's");
+    super::take_pool_id(id);
     // Needs a device; the title is made on first use.
     with_title(|_| ())?;
     let mem = Alias::new(pages * page_size().max(16384)).unwrap();
@@ -955,7 +951,7 @@ fn a_page_that_becomes_readable_after_the_upload_is_uploaded() {
     use baremetal_platform::mem::{Protect, protect};
     let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
     let page = page_size().max(16384);
-    let Some(pool) = pool(9381, 8) else { return };
+    let Some(pool) = pool(9501, 8) else { return };
     // 128x128 RGBA8, linear: 64 KiB, its rows 32 at a time a 16 KiB page.
     let res = crate::resource::test_texture_at(pool.va(0), (128, 128), 1, 28, Swizzle::LINEAR.0, 0);
     let info = crate::resource::texture_info(res).unwrap();
@@ -1309,7 +1305,7 @@ fn incompatible_placed_views_keep_their_own_texture() {
 
 #[test]
 fn a_placed_alias_preserves_the_render_targets_cpu_write_tracking() {
-    let Some(pool) = pool(9385, 4) else { return };
+    let Some(pool) = pool(9505, 4) else { return };
     let object = crate::resource::test_texture_at(pool.va(0), (32, 16), 1, 42, Swizzle::LINEAR.0, 1);
     let info = crate::resource::texture_info(object).unwrap();
     let mut words = crate::resource::texture_desc(object).unwrap();
@@ -1456,7 +1452,7 @@ fn a_render_target_view_stores_in_the_format_it_names() {
 /// an error that stops the submission.
 #[test]
 fn an_undetilable_layout_is_counted_not_fatal() {
-    let Some(pool) = pool(9380, 4) else { return };
+    let Some(pool) = pool(9500, 4) else { return };
     let res = crate::resource::test_texture_at(pool.va(0), (64, 64), 1, 28, Swizzle::SW_4KB_R_X.0, 0);
     let before = with_title(|t| t.stats.undetilable).unwrap();
     with_title(|t| {
@@ -2324,7 +2320,7 @@ fn a_dispatch_mesh_x_record_draws_the_groups_its_first_word_holds() {
     use super::mesh_tests::{RED, TRIANGLE, translate};
     use baremetal_backend::backend::ComputeBackend;
     use baremetal_shader::native::HwStage;
-    let Some(pool) = pool(9382, 4) else { return };
+    let Some(pool) = pool(9502, 4) else { return };
     let (ms, ps) = (translate(HwStage::Vs, TRIANGLE), translate(HwStage::Ps, RED));
     let state = crate::native::state::Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
     let pso = match with_title(|t| t.render_pipe(&ms, Some(&ps), &state, "mesh")).unwrap() {
@@ -2428,7 +2424,7 @@ fn a_drawn_target_is_not_filled_from_title_memory_again() {
     use super::mesh_tests::{RED, TRIANGLE, translate};
     use baremetal_backend::backend::ComputeBackend;
     use baremetal_shader::native::HwStage;
-    let Some(pool) = pool(9383, 4) else { return };
+    let Some(pool) = pool(9503, 4) else { return };
     let (ms, ps) = (translate(HwStage::Vs, TRIANGLE), translate(HwStage::Ps, RED));
     let state = crate::native::state::Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
     let pso = match with_title(|t| t.render_pipe(&ms, Some(&ps), &state, "mesh")).unwrap() {
@@ -2582,7 +2578,7 @@ fn a_rectangular_color_clear_preserves_texels_outside_the_selected_regions() {
     .into_iter()
     .enumerate()
     {
-        check_rectangular_color_clear(9390 + n, storage_format, view_format, color, pixel);
+        check_rectangular_color_clear(9506 + n, storage_format, view_format, color, pixel);
     }
 }
 
@@ -2878,7 +2874,7 @@ fn an_unordered_view_of_a_depth_texture_writes_a_colour_twin() {
 /// unchanged, bit for bit.
 #[test]
 fn a_depth_twin_and_its_depth_plane_hold_the_same_texels() {
-    let Some(pool) = pool(9384, 16) else { return };
+    let Some(pool) = pool(9504, 16) else { return };
     let heap = crate::descriptor::test_heap(false, 4);
     let start = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
     with_title(|t| {

@@ -2704,7 +2704,8 @@ guard, a panic while an encoder was open unwound to the pool's drain, and Metal'
 panic's message (#373). The panic in #373 came from two gpu tests that used the same pool id and
 ran at once. A second pool under an id replaces the first in the pool table, so one test's
 record resolved into the other test's pool, and the gate's GPU address underflowed. The texture
-tests' `pool` now refuses an id that another test already took. Test:
+and title tests' `pool` helpers now refuse an id that another test already took
+(`take_pool_id` in `native/tests.rs`). Test:
 `a_panic_in_an_open_compute_encoder_reports_its_own_message`.
 
 ## Reverb and convolution DSP (`chad.dll`), a CPU fallback (`BAREMETAL_GUESS_DSP=1`)
