@@ -4128,20 +4128,33 @@ impl<'a> Lower<'a> {
             let first = bits.next().unwrap_or(Unknown);
             return if bits.all(|x| x == first) { first } else { Unknown };
         };
+        // The dword of a 64-bit scalar op `v` is (its high one, in a 32-lane program, is its own
+        // register: `structure::Lanes::pair_dword`): the operands' same dword decides it.
+        let h = match &inst.fields {
+            Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. }
+                if inst.name().ends_with("_b64") && inst.write(Reg::S(code + 1)) == Some(v) =>
+            {
+                1
+            }
+            _ => 0,
+        };
         let operand = |o: Option<&Operand>| -> LeftBit {
             match o {
                 Some(&Operand::Scalar { code, .. }) if code == EXEC || code == EXEC + 1 => Zero,
-                Some(&Operand::Scalar { code, .. }) => match inst.read(Reg::S(code)) {
+                Some(&Operand::Scalar { code, .. }) => match inst.read(Reg::S(code + h)) {
                     Some(x) => self.left_bit(x, body, assumed, depth + 1),
                     None => Unknown,
                 },
+                // Inline constants sign-extend to 64 bits.
                 Some(&Operand::Const(k)) => match crate::resource::inline(k) {
                     Some(0) => Zero,
                     Some(u32::MAX) => One,
+                    Some(x) if h == 1 && (x as i32) < 0 && (128..=208).contains(&k) => One,
+                    Some(_) if h == 1 && (128..=208).contains(&k) => Zero,
                     _ => Unknown,
                 },
-                Some(&Operand::Literal(0)) => Zero,
-                Some(&Operand::Literal(u32::MAX)) => One,
+                Some(&Operand::Literal(0)) if h == 0 => Zero,
+                Some(&Operand::Literal(u32::MAX)) if h == 0 => One,
                 _ => Unknown,
             }
         };

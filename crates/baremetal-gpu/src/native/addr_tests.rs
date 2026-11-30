@@ -794,9 +794,10 @@ fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn() {
 }
 
 /// A wave64 pixel program's compare mask copied into VCC half by half, the high dword swapped in
-/// by three `s_xor_b32` and the low one moved (issue #12): VCC selects in every lane, those of
-/// the upper half included (whose bits come from the swapped dword). Drawn (1.0, 0.5, 0.5,
-/// 1.0); the program was refused as "an opaque lane mask" before. Lowering test:
+/// by three `s_xor_b32` and the low one moved (issue #12): VCC is the compare's mask and selects
+/// in every lane. Drawn (1.0, 0.5, 0.5, 1.0); the program was refused as "an opaque lane mask"
+/// before. (Pixel programs run as 32-lane host waves whatever the console's wave size, so this
+/// checks that VCC is the compare's mask, not how a console wave's upper 32 lanes read it.) Lowering test:
 /// `baremetal-shader`'s `gfx_refusal_tests::a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_translates`.
 #[test]
 fn a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn() {

@@ -2795,6 +2795,41 @@ mod tests {
         }
     }
 
+    /// A 32-lane program's `s_mov_b64` moves each dword as its own register: the low dword of
+    /// the copy is the compare's own mask (`Lanes::pair_dword`, #12). The bitwise 64-bit ops are
+    /// not read so: their SCC is of both dwords, which a mask of one does not give, so
+    /// `s_not_b64`'s low dword stays the opaque number it was.
+    #[test]
+    fn a_32_lane_move_of_two_registers_copies_each_dword_and_bitwise_ops_stay_opaque() {
+        let p = build(
+            &[
+                0xD4C1_0004, 0x0002_0085, // v_cmp_lt_u32_e64 s4, 5, v0
+                0xBE85_0381, // s_mov_b32 s5, 1
+                0xBE86_0404, // s_mov_b64 s[6:7], s[4:5]
+                0xBE88_0804, // s_not_b64 s[8:9], s[4:5]
+                0xBE8A_3C06, // s_and_saveexec_b32 s10, s6
+                0xBE8B_3C08, // s_and_saveexec_b32 s11, s8
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let written = |offset: usize, reg: u8| {
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.machine.offset == offset)
+                .and_then(|i| i.write(Reg::S(reg)))
+                .unwrap()
+        };
+        let (cmp, copy, not) = (written(0, 4), written(12, 6), written(16, 8));
+        let s = structure(&p).unwrap();
+        assert_eq!(s.masks.get(&copy), s.masks.get(&cmp));
+        assert!(s.masks.contains_key(&cmp));
+        let m = s.masks.get(&not).or(s.other.get(&not)).copied().expect("s8 read as a mask");
+        assert!(s.bools.support(m).iter().any(|a| matches!(a, Atom::Opaque(_))), "{:?}", s.bools.support(m));
+    }
+
     /// A compare swapped as a pair (`s_xor_b64`, which `sop` does not follow in a 32-lane
     /// program) and then by three `s_xor_b32` with data: no operand of the last XOR is a mask the
     /// pass recorded, yet it is a copy of the compare, so lockstep takes it for that mask and,
