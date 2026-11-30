@@ -151,9 +151,10 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// The entries that show a buffer view through a span buffer (`NativeHost::span`): which
     /// span, and which of its buffers. Written again when the title maps the range differently.
     pub spanned: std::cell::RefCell<Entries<super::host::SpanRef>>,
-    /// The entries given the null view because their buffer view's memory was not mapped: tried
-    /// again when the pool table changes.
-    pub unmapped: std::cell::RefCell<std::collections::BTreeSet<usize>>,
+    /// The entries given the null view because their buffer view's memory was not mapped, with
+    /// the view's range: tried again when the pool table changes over that range
+    /// (`NativeHost::refresh_spans`).
+    pub unmapped: std::cell::RefCell<std::collections::BTreeMap<usize, (u64, u64)>>,
     /// The entries that show a plane of a depth texture's writable twin (an unordered access
     /// view of the depth texture, `NativeHost::twin_plane`), with the depth texture's key.
     pub twin_uavs: std::cell::RefCell<Entries<usize>>,
