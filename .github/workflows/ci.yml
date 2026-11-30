@@ -8,7 +8,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: [dev]
+    branches: [dev, infra/tracker-ci]
   workflow_dispatch:
 
 permissions:
