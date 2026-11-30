@@ -18,7 +18,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/labeler@v6
+      # Pinned to a commit: this job holds a write token on pull_request_target. To update, look up
+      # the new tag's commit and change the SHA and the version comment together.
+      - uses: actions/labeler@b8dd2d9be0f68b860e7dae5dae7d772984eacd6d # v6.2.0
         with:
           # Labels are only added. One a maintainer set by hand stays.
           sync-labels: false
