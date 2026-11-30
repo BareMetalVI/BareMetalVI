@@ -9464,6 +9464,74 @@ impl<'a> Lower<'a> {
         (sum, hi)
     }
 
+    /// Whether the 64-bit image atomic `inst` takes a rasterizer-ordered view instead of a lock
+    /// (`emit`, "Ordered atomics"): at the pixel's own position, on the native host.
+    fn ordered(&self, inst: &Inst) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.s.pixel
+            && self.x.zero_copy_memory
+            && !*OFF.get_or_init(|| baremetal_core::env_on("BAREMETAL_NO_ORDERED_ATOMICS"))
+            && super::ordered::own_pixel(self.x.p, &self.x.io.inputs, inst)
+    }
+
+    /// A 64-bit image atomic's load, result and store on the texel at `cs` of the R32G32_UINT view
+    /// `h`, in block `c`, with nothing that makes them one step: the caller's lock does, or the view
+    /// is rasterizer-ordered. Returns the old value's low and high dwords.
+    fn read_modify_write64(&mut self, c: usize, h: V, cs: &[V], op: &str, value: V, compare: Option<V>) -> (V, V) {
+        let i32t = self.s.t.i32;
+        let i64t = self.s.m.int(64);
+        let void = self.s.t.void;
+        let iu = self.s.m.undef(i32t);
+        let mut args = vec![h, iu];
+        args.extend(cs);
+        args.extend([iu, iu, iu]);
+        let r = self.s.op(
+            c,
+            "textureLoad.i32",
+            Attr::ReadOnly,
+            self.s.t.res_ret_i32,
+            66,
+            &args,
+        );
+        let lo = self.s.m.extract(c, r, 0);
+        let hi = self.s.m.extract(c, r, 1);
+        let l64 = self.s.m.cast(c, Cast::ZExt, lo, i64t);
+        let h64 = self.s.m.cast(c, Cast::ZExt, hi, i64t);
+        let k32 = self.s.m.int_const(i64t, 32);
+        let h64 = self.s.m.bin(c, Bin::Shl, h64, k32);
+        let old = self.s.m.bin(c, Bin::Or, l64, h64);
+        let m = &mut self.s.m;
+        let pick = |m: &mut Module, p: u8| {
+            let keep = m.cmp(c, p, old, value);
+            m.select(c, keep, old, value)
+        };
+        let new = match op {
+            "add" | "sub" => m.bin(c, Bin::Add, old, value),
+            "and" => m.bin(c, Bin::And, old, value),
+            "or" => m.bin(c, Bin::Or, old, value),
+            "xor" => m.bin(c, Bin::Xor, old, value),
+            "smin" => pick(m, pred::SLT),
+            "smax" => pick(m, pred::SGT),
+            "umin" => pick(m, pred::IULT),
+            "umax" => pick(m, pred::IUGT),
+            "swap" => value,
+            _ => {
+                let same = m.cmp(c, pred::EQ, old, compare.expect("a compare value"));
+                m.select(c, same, value, old)
+            }
+        };
+        let nlo = self.s.m.cast(c, Cast::Trunc, new, i32t);
+        let nhi = self.s.m.bin(c, Bin::LShr, new, k32);
+        let nhi = self.s.m.cast(c, Cast::Trunc, nhi, i32t);
+        let mut args = vec![h];
+        args.extend(cs);
+        // DXIL stores all four channels; an R32G32 view keeps two.
+        args.extend([nlo, nhi, nlo, nhi, self.s.m.i8(0xF)]);
+        self.s
+            .op(c, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
+        (lo, hi)
+    }
+
     /// A 64-bit image atomic `op` of `value` (cmpswap: replacing
     /// `compare`) on the texel at `cs` of the globally coherent R32G32_UINT
     /// view `h`, under a lock word (`emit`, "Atomic locks"). The wave's
@@ -9483,7 +9551,6 @@ impl<'a> Lower<'a> {
         compare: Option<V>,
     ) -> (V, V) {
         let i32t = self.s.t.i32;
-        let i64t = self.s.m.int(64);
         let void = self.s.t.void;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         self.s.flags |= flags::WAVE_OPS | flags::TYPED_UAV_LOADS | flags::INT64;
@@ -9553,53 +9620,7 @@ impl<'a> Lower<'a> {
         // Held: fence, read, write, fence, free.
         self.s
             .op(held, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
-        let mut args = vec![h, iu];
-        args.extend(cs);
-        args.extend([iu, iu, iu]);
-        let r = self.s.op(
-            held,
-            "textureLoad.i32",
-            Attr::ReadOnly,
-            self.s.t.res_ret_i32,
-            66,
-            &args,
-        );
-        let lo = self.s.m.extract(held, r, 0);
-        let hi = self.s.m.extract(held, r, 1);
-        let l64 = self.s.m.cast(held, Cast::ZExt, lo, i64t);
-        let h64 = self.s.m.cast(held, Cast::ZExt, hi, i64t);
-        let k32 = self.s.m.int_const(i64t, 32);
-        let h64 = self.s.m.bin(held, Bin::Shl, h64, k32);
-        let old = self.s.m.bin(held, Bin::Or, l64, h64);
-        let m = &mut self.s.m;
-        let pick = |m: &mut Module, p: u8| {
-            let keep = m.cmp(held, p, old, value);
-            m.select(held, keep, old, value)
-        };
-        let new = match op {
-            "add" | "sub" => m.bin(held, Bin::Add, old, value),
-            "and" => m.bin(held, Bin::And, old, value),
-            "or" => m.bin(held, Bin::Or, old, value),
-            "xor" => m.bin(held, Bin::Xor, old, value),
-            "smin" => pick(m, pred::SLT),
-            "smax" => pick(m, pred::SGT),
-            "umin" => pick(m, pred::IULT),
-            "umax" => pick(m, pred::IUGT),
-            "swap" => value,
-            _ => {
-                let same = m.cmp(held, pred::EQ, old, compare.expect("a compare value"));
-                m.select(held, same, value, old)
-            }
-        };
-        let nlo = self.s.m.cast(held, Cast::Trunc, new, i32t);
-        let nhi = self.s.m.bin(held, Bin::LShr, new, k32);
-        let nhi = self.s.m.cast(held, Cast::Trunc, nhi, i32t);
-        let mut args = vec![h];
-        args.extend(cs);
-        // DXIL stores all four channels; an R32G32 view keeps two.
-        args.extend([nlo, nhi, nlo, nhi, self.s.m.i8(0xF)]);
-        self.s
-            .op(held, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
+        let (lo, hi) = self.read_modify_write64(held, h, cs, op, value, compare);
         self.s
             .op(held, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
         // Frees it only if taken: an `and` with all ones changes nothing.
@@ -15842,6 +15863,20 @@ impl<'a> Lower<'a> {
                     Some(v) if cache.glc => self.i32_of(v)?,
                     _ => self.s.m.i32(0),
                 });
+            }
+            if wide && self.x.atomic_locks && self.ordered(inst) {
+                let compare = (code == u32::MAX).then(|| value_at(self, 1));
+                self.s.flags |= flags::ROVS | flags::TYPED_UAV_LOADS | flags::INT64;
+                let h = self.handle(site, src, false, (kind | 0x1000 | 0x2000, 0x205))?;
+                let at = self.begin_guarded(guard);
+                let (lo, hi) = self.read_modify_write64(self.cur, h, &cs, op, value, compare);
+                let r = self.end_guarded(at, &[(lo, old[0]), (hi, old[1])]);
+                if cache.glc {
+                    for (k, x) in (0..).zip(r) {
+                        self.write(inst, Reg::V(reg + k), x, None);
+                    }
+                }
+                return Ok(());
             }
             if wide && self.x.atomic_locks {
                 let compare = (code == u32::MAX).then(|| value_at(self, 1));

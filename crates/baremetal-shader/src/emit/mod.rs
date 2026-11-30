@@ -184,6 +184,11 @@
 //!   for each other), so such a shader sets [`HostShader::view_marks`] and
 //!   the host makes that buffer [`VIEW_WRITES_BYTES`] long, zeroed. Locks
 //!   are free again when the shader ends.
+//! * **Ordered atomics** (with the locks on, on the native host, `zero_copy_memory`): a pixel
+//!   program's 64-bit image atomic at the pixel's own position, in a program run once a pixel
+//!   (`ordered`), is a load and a store through a rasterizer-ordered view instead: the host runs
+//!   overlapping pixels there one after another, so it needs no lock word. The order holds within
+//!   one render pass. `BAREMETAL_NO_ORDERED_ATOMICS=1` leaves them their locks.
 //! * **Read marks** (with [`Options::view_marks`]; added 2026-11-25):
 //!   every image instruction that reads a texture shader view the program
 //!   takes from the resource heap itself (not through a table, whose slots
@@ -222,6 +227,7 @@ pub(crate) use container::{SigElement as TestSigElement, signature as test_signa
 #[cfg(test)]
 mod container_tests;
 pub mod graphics;
+mod ordered;
 mod mesh;
 #[cfg(test)]
 mod mesh_fit_tests;
@@ -332,6 +338,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_DEBUG_VS_TRI",
     "BAREMETAL_NO_LOCKSTEP",
     "BAREMETAL_NO_CONSOLE_FLOW",
+    "BAREMETAL_NO_ORDERED_ATOMICS",
     "BAREMETAL_EXPORT_INTERLEAVED",
     "BAREMETAL_STALE_JOINS",
 ];

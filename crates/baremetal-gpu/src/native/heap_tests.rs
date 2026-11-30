@@ -3748,3 +3748,120 @@ fn a_64_bit_image_atomic_makes_a_pipeline_on_this_gpu() {
         assert!(all.iter().all(|&b| b == 0), "the lock words start free");
     }
 }
+
+/// A vertex shader of two triangles (vertices 0-2 and 3-5) that cover the target between them and
+/// meet on its diagonal, with the instance as parameter 0. Under 4 samples a pixel on the diagonal
+/// is shaded for both triangles, each covering other samples of it.
+const SPLIT: &[u32] = &[
+    0x7E18_0303, // v_mov_b32 v12, v3 (the instance, before v3 is written)
+    0x7E14_029A, // v_mov_b32 v10, 26 (x is 1 for vertices 1, 3, 4)
+    0x7E16_02B4, // v_mov_b32 v11, 52 (y is 1 for vertices 2, 4, 5)
+    0x2C14_1500, // v_lshrrev_b32 v10, v0, v10
+    0x2C16_1700, // v_lshrrev_b32 v11, v0, v11
+    0x3614_1481, // v_and_b32 v10, 1, v10
+    0x3616_1681, // v_and_b32 v11, 1, v11
+    0x7E14_0D0A, // v_cvt_f32_u32 v10, v10
+    0x7E16_0D0B, // v_cvt_f32_u32 v11, v11
+    0x0614_150A, // v_add_f32 v10, v10, v10
+    0x0616_170B, // v_add_f32 v11, v11, v11
+    0x0604_14F3, // v_add_f32 v2, -1.0, v10
+    0x0606_16F3, // v_add_f32 v3, -1.0, v11
+    0x7E08_0280, // v_mov_b32 v4, 0
+    0x7E0C_02F2, // v_mov_b32 v6, 1.0
+    0xF800_0201, 0x0000_000C, // exp param0 v12
+    0xF800_08CF, 0x0604_0302, // exp pos0 v2, v3, v4, v6 done
+    0xBF81_0000, // s_endpgm
+];
+
+/// 64-bit maxima at each pixel of a 64x64 R32G32_UINT view by `write` (GFX10 code from v[0:1], the
+/// pixel, and v[6:7], its value), 256 instances of [`SPLIT`] deep, without a render target (4
+/// samples) or with one (1): the texels that do not hold the exact maximum, and how many of them
+/// are on the triangles' shared edge.
+fn wrong_maxima(write: &[u32], target: bool) -> Option<(usize, usize)> {
+    const N: usize = 64;
+    const DEEP: u64 = 256;
+    let mut ps = vec![
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF40C_0101, 0xFA00_0040, // s_load_dwordx8 s[4:11], s[2:3], 0x40
+        0x7E00_0F02, // v_cvt_u32_f32 v0, v2 (x)
+        0x7E02_0F03, // v_cvt_u32_f32 v1, v3 (y)
+        0xC822_0002, // v_interp_mov_f32 v8, p0, attr0.x (the instance)
+        0x1612_10FF, 167, // v_mul_u32_u24 v9, 167, v8
+        0x4A12_1300, // v_add_nc_u32 v9, v0, v9
+        0x1614_0283, // v_mul_u32_u24 v10, 3, v1
+        0x4A12_130A, // v_add_nc_u32 v9, v10, v9
+        0x360E_12FF, 0xFF, // v_and_b32 v7, 0xff, v9 (high dword)
+        0x7E0C_0308, // v_mov_b32 v6, v8 (low dword)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    ps.extend(write);
+    ps.extend([0xF800_1890, 0, 0xBF81_0000]); // exp null, off, off, off, off done vm; s_endpgm
+    let code: Vec<u8> = ps.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut meta = [0; 0x10];
+    meta[12] = 0x40;
+    // PERSP_CENTER, POS_X, POS_Y.
+    let ena = Some(1 << 1 | 3 << 8);
+    let c = baremetal_shader::emit::graphics::container_with_inputs(HwStage::Ps, &code, &meta, ena, None).unwrap();
+    // Locks on, as on a GPU without the atomics, whatever this one has.
+    let o = baremetal_shader::emit::Options { atomic_locks: true, ..shaders::options() };
+    let ps = baremetal_shader::emit::translate_with(&c, o).unwrap();
+    assert!(!ps.view_marks, "no lock words");
+    let vs = translate(HwStage::Vs, SPLIT);
+    let mut t = title()?;
+    let heap = Heap::new(&t);
+    let mut desc = TextureDesc::d2(Format::Rg32Uint, N, N);
+    desc.unordered_access = true;
+    let tex = t.host.texture(&desc).unwrap();
+    t.host.backend.upload_texture(&tex, 0, 0, &vec![0; N * N * 8], N * 8, N * N * 8);
+    let key = 0x4EA9_0002;
+    t.host.register_texture(key, &tex);
+    // DXGI_FORMAT_R32G32_UINT, D3D12_UAV_DIMENSION_TEXTURE2D, mip 0.
+    let slot = heap._records.as_ptr() as u64 + 64;
+    crate::descriptor::create_uav(std::ptr::null(), key as _, std::ptr::null(), &[17u32, 4, 0, 0, 0, 0, 0, 0, 0, 0], slot);
+    assert!(t.host.mirror(slot).unwrap());
+    let mut desc = TextureDesc::d2(Format::Rgba8Unorm, N, N);
+    desc.render_target = true;
+    let color = t.host.texture(&desc).unwrap();
+    let formats = if target { vec![Format::Rgba8Unorm] } else { vec![] };
+    let state = Graphics::guess_base().for_draw(formats, None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "64-bit maximum") else {
+        panic!("{:?}", t.shaders);
+    };
+    let mut list = NativeList::default();
+    list.set_render_targets(if target { std::slice::from_ref(&color) } else { &[] }, None);
+    list.set_viewport(Some(Viewport { x: 0.0, y: 0.0, width: N as f32, height: N as f32, min_depth: 0.0, max_depth: 1.0 }));
+    list.set_heaps(Some(&heap.heap), None);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(binding);
+    // Two draws of one pass: the second one's pixels overlap the first one's.
+    for _ in 0..2 {
+        list.draw_instanced(6, DEEP as u32, 0, 0).unwrap();
+    }
+    super::run(&t.host, &[&list]);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let mut out = vec![0u8; N * N * 8];
+    t.host.backend.read_texture(&tex, 0, 0, &mut out, N * 8, N * N * 8);
+    let wrong = |x: usize, y: usize| {
+        let want = (0..DEEP).map(|i| ((i * 167 + x as u64 + 3 * y as u64) & 0xFF) << 32 | i).max().unwrap();
+        u64::from_le_bytes(out[(y * N + x) * 8..][..8].try_into().unwrap()) != want
+    };
+    let all = (0..N * N).filter(|i| wrong(i % N, i / N)).count();
+    Some((all, (0..N).filter(|&k| wrong(k, k)).count()))
+}
+
+/// Overlapping pixels that each take a 64-bit maximum at their own pixel, through the ordered view
+/// that replaces the lock words (`emit`, "Ordered atomics"): every texel holds the exact maximum,
+/// also where the overlapping pixels cover other samples of it.
+#[test]
+fn own_pixel_64_bit_maxima_are_exact_without_locks() {
+    // image_atomic_umax v[6:7], v[0:1], s[4:11] dmask:0x3 dim:2D
+    let umax = [0xF05C_1308, 0x0001_0600];
+    if !baremetal_metal::metal::raster_order_groups() {
+        eprintln!("skipped: no raster order groups");
+        return;
+    }
+    for target in [false, true] {
+        let Some(wrong) = wrong_maxima(&umax, target) else { return };
+        assert_eq!(wrong, (0, 0), "target {target}");
+    }
+}
