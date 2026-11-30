@@ -107,6 +107,13 @@ fn is_ps_bounded_table_sbuf(b: &Binding, slot: usize, offset: usize) -> bool {
     })
 }
 
+/// [`is_ps_bounded_table_sbuf`] for entry `offset` of a span whose first 64 offsets' answers
+/// `mask` holds ([`ps_sbuf_mask_for_slot`] over the span's length): a bit test there, the list of
+/// bounded accesses only past it.
+fn is_sbuf_offset(b: &Binding, slot: usize, offset: usize, mask: u64) -> bool {
+    if offset < 64 { mask >> offset & 1 != 0 } else { is_ps_bounded_table_sbuf(b, slot, offset) }
+}
+
 fn ps_sbuf_mask_for_slot(b: &Binding, slot: usize, max_len: usize) -> u64 {
     let mut mask = 0u64;
     if let Some(a) = &b.ps_heap_access {
@@ -339,7 +346,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                 View::Constant(cb_addr, cb_size) if *cb_addr != 0 && *cb_size != 0 => {
                                     found.push(TableSource::Constant(*cb_addr, (*cb_size as usize).min(CBV_BYTES)));
                                 }
-                                _ if is_ps_bounded_table_sbuf(b, slot, k) => {
+                                _ if is_sbuf_offset(b, slot, k, sbuf_mask) => {
                                     found.push(TableSource::Parameters(view.clone()));
                                 }
                                 _ => {}
@@ -873,4 +880,40 @@ fn should_log_named_draw(name: &str, frame: u64) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The span's mask answers as the list of bounded accesses does for every offset inside the
+    /// span, below 64 and past it (#345: the bake scan asks it of most of a table's records).
+    #[test]
+    fn the_sbuf_mask_answers_as_the_bounded_accesses_do() {
+        let table = |slot, offset, writes| StageHeapElem::Table { slot, offset, writes };
+        let bounded = vec![
+            table(0, 3, false),
+            table(0, 4, true),
+            table(0, 63, false),
+            table(0, 64, false),
+            table(0, 90, false),
+            table(1, 5, false),
+            StageHeapElem::Fixed { index: 7, writes: false },
+            StageHeapElem::Pairs { writes: false },
+        ];
+        let b = Binding {
+            ps_heap_access: Some(crate::native::list::StageHeapAccess { unbounded: true, unbounded_writes: false, bounded }),
+            ..Default::default()
+        };
+        for slot in 0..3 {
+            for span in [16, 64, 100] {
+                let mask = ps_sbuf_mask_for_slot(&b, slot, span);
+                for k in 0..span {
+                    assert_eq!(is_sbuf_offset(&b, slot, k, mask), is_ps_bounded_table_sbuf(&b, slot, k), "slot {slot} span {span} offset {k}");
+                }
+            }
+        }
+        assert!(is_sbuf_offset(&b, 0, 90, ps_sbuf_mask_for_slot(&b, 0, 100)));
+        assert!(!is_sbuf_offset(&b, 0, 4, ps_sbuf_mask_for_slot(&b, 0, 16)), "a written table entry is not a parameter buffer");
+    }
 }
