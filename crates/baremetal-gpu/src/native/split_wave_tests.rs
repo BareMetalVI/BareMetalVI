@@ -437,8 +437,8 @@ fn count_of_exec(wave64: bool) -> Vec<u32> {
 #[test]
 fn a_dispatch_of_thread_counts_starts_the_lanes_past_them_off() {
     // 100 threads in groups of 64: the second group's lanes from 36 on are not launched. They
-    // store nothing and the group's count of EXEC is 36 (the ray-tracing node writers of Grand
-    // Theft Auto VI count their nodes so; run as 100 groups they wrote 6,400).
+    // store nothing and the group's count of EXEC is 36 (the ray-tracing node writers of the
+    // title count their nodes so; run as 100 groups they wrote 6,400).
     let w = count_of_exec(true);
     let got = run_threads(&w, true, 64, 100, 192);
     if got.is_empty() {
@@ -4724,6 +4724,124 @@ fn wave32_scc_phi_joining_saveexec_and_compare_runs_in_lockstep_on_metal() {
         let want: Vec<u32> = (0..32u32)
             .map(|l| if l < 10 { want_lo } else { want_hi })
             .collect();
+        assert_eq!(got, want, "flag={flag:#x}");
+    }
+}
+
+/// Wave32 three-XOR `s_xor_b64` swap of `(data_lo, mask_hi)` (`s[10:11]`) with `(5, 9)`
+/// (`s[20:21]`): verifies that `s20` receives the low-dword data directly, `s21` receives the
+/// high-dword compare mask, `s[10:11]` receives `(5, 9)`, and `SCC` of the second `s_xor_b64`
+/// reflects `(s20 | s21) != 0` across all four `(data == 0 / != 0) x (mask == 0 / != 0)` cases.
+#[test]
+fn wave32_xor_swap_with_mask_in_high_dword_preserves_data_mask_and_scc_on_metal() {
+    let w = [
+        0x8705_BF04u32, // s_and_b32 s5, s4, 63 (limit)
+        0x900A_8804,    // s_lshr_b32 s10, s4, 8 (low dword data)
+        0xD4C4_000B,
+        0x0002_0005,    // v_cmp_gt_u32_e64 s11, s5, v0 (high dword mask: v0 < limit)
+        0xBE94_0385,    // s_mov_b32 s20, 5
+        0xBE95_0389,    // s_mov_b32 s21, 9
+        0x898A_140A,    // s_xor_b64 s[10:11], s[10:11], s[20:21]
+        0x8994_140A,    // s_xor_b64 s[20:21], s[10:11], s[20:21] (s20: data, s21: mask, SCC: (s20|s21)!=0)
+        0x850C_80FF,
+        100,            // s_cselect_b32 s12, 100, 0 (reads SCC)
+        0x898A_140A,    // s_xor_b64 s[10:11], s[10:11], s[20:21] (s10: 5, s11: 9)
+        0xD501_0002,
+        0x0055_1480,    // v_cndmask_b32_e64 v2, 0, 10, s21
+        0x4A04_0414,    // v_add_nc_u32 v2, s20, v2
+        0x4A04_040C,    // v_add_nc_u32 v2, s12, v2
+        0x4A04_040A,    // v_add_nc_u32 v2, s10, v2
+        0x4A04_040B,    // v_add_nc_u32 v2, s11, v2
+/// Wave64 loop whose lanes leave at different passes (`(lane & 7) + 1`), gathering `v5 == 3` into
+/// `s[8:9]` while swapping `s[8:9]` with unknown scalars `(flag, ~flag)` via three `s_xor_b64`
+/// inside the loop, then reading `s[8:9]` after the loop with `v_cndmask_b32`. Runs `128` threads
+/// (two Wave64 waves) on the fast path (`fast_path()`, where lockstep does not take the program,
+/// so `Lower::left_bit` must unwrap `xored_back`), and verifies all 128 lanes' exact mask bit and
+/// recovered `flag` on Metal.
+#[test]
+fn wave64_xor_swapped_loop_mask_read_after_exit_runs_on_metal() {
+    let w = [
+        0xBE88_0480u32, // s_mov_b64 s[8:9], 0
+        0xBE8C_0380,    // s_mov_b32 s12, 0
+        0x3608_0087,    // v_and_b32 v4, 7, v0
+        0x7E0A_0280,    // v_mov_b32 v5, 0
+        // loop:
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+        0xD4C2_000E,
+        0x0002_0A83, // v_cmp_eq_u32_e64 s[14:15], 3, v5
+        0x7D88_0905, // v_cmp_gt_u32 vcc, v5, v4
+        0xBE8A_0304, // s_mov_b32 s10, s4 (dynamic flag)
+        0xBE8B_0704, // s_not_b32 s11, s4
+        0x8988_0A08, // s_xor_b64 s[8:9], s[8:9], s[10:11]
+        0x898A_0A08, // s_xor_b64 s[10:11], s[8:9], s[10:11] (`xored_back` -> old s[8:9])
+        0x8988_0A08, // s_xor_b64 s[8:9], s[8:9], s[10:11] (`xored_back` -> (flag, ~flag))
+        0xBE8C_0308, // s_mov_b32 s12, s8
+        0x8888_0E0A, // s_or_b64 s[8:9], s[10:11], s[14:15]
+        0x8AFE_6A7E, // s_andn2_b64 exec, exec, vcc
+        0xBF89_FFF3, // s_cbranch_execnz loop
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xD501_0002,
+        0x0021_0280, // v_cndmask_b32_e64 v2, 0, 1, s[8:9]
+        0x4A04_040C, // v_add_nc_u32 v2, s12, v2
+/// Wave32 `WaveIsFirstLane` prologue (`s74 = exec_lo; exec_lo = wqm(exec_lo); s10 = s74 & exec_lo;
+/// s11 = s_ff1_i32_b32(s10); v_cmpx_eq_i32 exec_lo, s11, lane_id; s_cbranch_execz B2`) writing an
+/// otherwise-uninitialized hardware SGPR (`vcc_lo`) in `B1` and reading it in `B2`. Lockstep proves
+/// `B0 -> B2` never taken (`Bool::FALSE`), pruning the `INPUT S(106)` phi edge (which otherwise
+/// fails as `"a hardware SGPR input"`), and produces exact results across all 32 lanes on Metal.
+#[test]
+fn wave32_first_lane_branch_eliminates_uninitialized_sgpr_edge_on_metal() {
+    let w = [
+        0xBECA_037Eu32, // s_mov_b32 s74, exec_lo
+        0xBEFE_097E,    // s_wqm_b32 exec_lo, exec_lo
+        0xD765_0006,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v6, -1, 0
+        0x870A_7E4A, // s_and_b32 s10, s74, exec_lo
+        0xBE8B_130A, // s_ff1_i32_b32 s11, s10
+        0xBE8C_037E, // s_mov_b32 s12, exec_lo
+        0x7D24_0C0B, // v_cmpx_eq_i32 exec_lo, s11, v6
+        0xBF88_0003, // s_cbranch_execz +3 (skip B1)
+        // B1 (first lane only; writes vcc_lo, an uninitialized hardware SGPR on entry):
+        0x4A0E_0004, // v_add_nc_u32 v7, s4, v0
+        0x7E1E_0507, // v_readfirstlane_b32 s15, v7
+        0x806A_870F, // s_add_u32 vcc_lo, s15, 7
+        // B2:
+        0xBEFE_030C, // s_mov_b32 exec_lo, s12
+        0x4A04_006A, // v_add_nc_u32 v2, vcc_lo, v0
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    assert_eq!(refusal32(&w), None);
+    for (data, limit) in [(0u32, 0u32), (0, 10), (7, 0), (7, 10)] {
+        let flag = (data << 8) | limit;
+    assert_eq!(refusal(&w), None);
+
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let cs = translate_wave(&w, 5, 0, 128, true, fast_path());
+    let [c, d] = halves(VA_A + 0x4_0000);
+    for flag in [0u32, 0xA5A5_5A50, 0xFFFF_FFF0] {
+        dispatch(&mut t, &cs, &[0, 0, c, d, flag], false);
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+        let got = f.get(DST, 128);
+        // Lanes with `(lane & 7) >= 2` are still active on pass 3 (`v5 == 3`), so `s[8:9][lane]`
+        // becomes 1 (including `(lane & 7) == 2`, which leaves on pass 3 while passes 4..8 keep
+        // swapping `s[8:9]` with `(flag, ~flag)`). Lanes with `(lane & 7) < 2` leave before pass 3.
+        let want: Vec<u32> =
+            (0..128u32).map(|l| flag.wrapping_add(u32::from((l & 7) >= 2))).collect();
+    assert_eq!(refusal32(&w), None);
+    for flag in [0u32, 100, 0x1234_5600] {
+        let got = run32(&w, flag);
+        if got.is_empty() {
+            return;
+        }
+        let scc_bonus = if data != 0 || limit != 0 { 100 } else { 0 };
+        let want: Vec<u32> = (0..32u32)
+            .map(|l| data + if l < limit { 10 } else { 0 } + scc_bonus + 5 + 9)
+            .collect();
+        assert_eq!(got, want, "data={data} limit={limit}");
+        let want: Vec<u32> = (0..32u32).map(|l| flag.wrapping_add(7).wrapping_add(l)).collect();
         assert_eq!(got, want, "flag={flag:#x}");
     }
 }

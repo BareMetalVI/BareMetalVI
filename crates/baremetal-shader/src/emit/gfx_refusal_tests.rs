@@ -4565,6 +4565,33 @@ fn a_pair_swap_of_a_mask_and_data_gives_the_data_back_as_a_number() {
     }
 }
 
+/// Companion to [`SWAPPED_MASK_AND_DATA_PAIR`] with the lane mask in the HIGH dword (`s11`) and
+/// data in the LOW dword (`s10`), in a 32-lane pixel program (`MaskData::Host`): after three
+/// `s_xor_b64` swaps with `s[20:21]`, `s20` holds the float data (and `s21` the compare mask).
+/// Previously `xor_copies` only handled low-dword masks (`self.is_mask(lo)`), falling through to
+/// XORing the mask as data and refusing `s20` as `"a lane mask read as data"`.
+#[test]
+fn a_wave32_pair_swap_with_mask_in_high_dword_gives_low_dword_data_back() {
+    let code = [
+        0xBE8A_03F2u32, // s_mov_b32 s10, 1.0 (data in low dword)
+        0xD4C4_000B,
+        0x0002_0090, // v_cmp_gt_u32_e64 s11, 16, v0 (lane mask in high dword)
+        0xBE94_03F4, // s_mov_b32 s20, 2.0
+        0xBE95_03F5, // s_mov_b32 s21, -2.0
+        0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21]
+        0x8994_140A, // s_xor_b64 s[20:21], s[10:11], s[20:21] (s20: 1.0 data, s21: mask)
+        0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21] (s10: 2.0, s11: -2.0)
+        0xD501_0000,
+        0x0055_0214, // v_cndmask_b32_e64 v0, s20, 1.0, s21 (reads s20 as data, s21 as mask)
+        0x7E02_020A, // v_mov_b32 v1, s10 (reads s10 as data)
+        0xF800_180F,
+        0x0100_0100, // exp mrt0 v0, v1, v0, v1 done
+        0xBF81_0000, // s_endpgm
+    ];
+    let made = lower_ps(&code, false, vec![], vec![], 0, 0, vec![], true);
+    assert!(made.is_ok(), "{:?}", made.err());
+}
+
 /// A wave64 program swaps a lane mask (`s[10:11]`) with data (`s[20:21]`) by three `s_xor_b64`,
 /// where `s20` is a join: 7 on one path, dword 4 of an eight-dword load of a buffer's descriptor
 /// (a dword outside the descriptor: no host value) on the other, the register reused. The first

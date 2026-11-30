@@ -3731,7 +3731,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The memory of the null view (a page, shown with size 0), made at first use. Borrows the
     /// contract only for the call.
-    fn null_view(&self) -> Result<Rc<Pages<B>>, String> {
+    pub(super) fn null_view(&self) -> Result<Rc<Pages<B>>, String> {
         let mut c = self.contract.borrow_mut();
         if c.null.is_none() {
             c.null = Some(Rc::new(Pages::new(&self.backend, 1)?));

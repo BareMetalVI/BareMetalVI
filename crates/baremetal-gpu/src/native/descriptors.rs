@@ -489,6 +489,10 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
             size: *size,
 
         }),
+        // A buffer view of no resource (D3D12's null descriptor): the null view, as one of address
+        // 0 is. Left undecoded, the host entry kept the view the slot held before, and stores the
+        // console drops went there (#14: compute eee76bf6 zeroed 400 bytes of a stale mesh slot).
+        View::Shader(0, Some(d)) | View::Unordered(0, _, Some(d)) if d[1] == BUFFER => Some(Decoded::Buffer { addr: 0, size: 0 }),
         // SRV words: format, dimension, mapping, pad, then the union (buffer: first element (8
         // bytes), count, stride, flags; 2D: first mip, mip count).
         View::Shader(r, Some(d)) if d[1] == BUFFER => {

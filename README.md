@@ -143,12 +143,12 @@ A connected Xbox, DualShock 4 or DualSense controller works while the window is 
 
 - **Tasks are issues.** Every task is one issue in this repository, labelled by area and by priority (P0, P1, P2).
 - **One owner per task.** The assignee owns the issue. You are either handed one, or you assign an open, unassigned issue to yourself.
-- **The board.** [BareMetalVI board](https://github.com/users/LakshanSivakumar/projects/1) shows every task by status, priority and owner.
+- **The board.** [BareMetalVI board](https://github.com/orgs/BareMetalVI/projects/1) shows every task by status, priority and owner.
 - **Branch from `dev`, pull request against `dev`.** Open a draft pull request that says `Refs #<issue>` at your first commit, so others can see the work.
 - **Labels show state.** `in progress` means someone owns it. `needs owner` means it waits on a review or an answer from the maintainer.
 - **Stale tasks are freed.** A task with nothing from its owner for two days gets a nudge. After four days it goes back to the pool.
 
-There is no CI at the moment. Before you open a pull request, run:
+CI ([CONTRIBUTING.md](CONTRIBUTING.md#ci)) runs the policy check, the Windows clippy gate and the tests that need no GPU on every pull request. It does not run the GPU and converter tests, so before you mark a pull request ready, run:
 
 ```bash
 cargo test -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask

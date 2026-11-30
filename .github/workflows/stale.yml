@@ -1,0 +1,29 @@
+name: Stale
+
+# Once a week, marks issues and pull requests with no activity for 21 days as `stale`.
+# It never closes anything and posts no comment. Any new comment or push removes the label.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/stale@1e223db275d687790206a7acac4d1a11bd6fe629 # v10.4.0
+        with:
+          days-before-stale: 21
+          days-before-close: -1
+          stale-issue-label: stale
+          stale-pr-label: stale
+          exempt-issue-labels: P0,blocked
+          exempt-pr-labels: P0,blocked
+          remove-stale-when-updated: true
+          operations-per-run: 200

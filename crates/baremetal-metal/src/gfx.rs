@@ -181,7 +181,7 @@ const VERTEX_BUFFERS: usize = 6;
 const STAGE_IN_ATTRIBUTES: usize = 11;
 
 pub struct Heap {
-    buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    buf: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     kind: HeapKind,
     count: usize,
     trace_mirrors: bool,
@@ -210,6 +210,9 @@ pub struct Heap {
     /// Committed allocations, excluding the heap buffer (which stays until Drop).
     in_set: RefCell<HashSet<usize>>,
     dirty: Cell<bool>,
+    /// Overwritten or cleared typed views waiting to be handed to `keep_until_done` without
+    /// triggering a full residency-set reconcile when membership did not change.
+    views_dirty: Cell<bool>,
     /// The set asked to stay resident (`BAREMETAL_METAL_REQUEST_RESIDENCY`): it ends that when dropped.
     requested: bool,
     /// MTLResidencySet does not retain allocations, even while a removal awaits commit.
@@ -221,6 +224,44 @@ pub struct Heap {
     dense: Option<RefCell<crate::dense::Dense<Res, TextureObject>>>,
     /// Per-heap commits, including creation, for residency lifetime regression tests.
     set_commits: Cell<u64>,
+    /// Weak reference to [`Metal::kept_until_done`] so dropping a heap while command buffers
+    /// referencing its residency set are in flight defers teardown until `work_done`.
+    kept: std::rc::Weak<RefCell<std::collections::VecDeque<KeptEntry>>>,
+}
+
+pub(crate) struct KeptEntry {
+    mark: u64,
+    resources: Vec<Res>,
+    views: Vec<TextureObject>,
+    heaps: Vec<RetiredHeap>,
+}
+
+pub(crate) type KeptQueue = Rc<RefCell<std::collections::VecDeque<KeptEntry>>>;
+
+pub(crate) struct RetiredHeap {
+    set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    requested: bool,
+    _buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    _dense: Option<crate::dense::Dense<Res, TextureObject>>,
+    _refs: HashMap<usize, Rc<HeapRef>>,
+    _alloc_counts: HashMap<usize, (usize, Res)>,
+    _retired: HashMap<usize, Res>,
+    _retired_views: Vec<TextureObject>,
+    _in_set: HashSet<usize>,
+}
+
+impl Drop for RetiredHeap {
+    fn drop(&mut self) {
+        // MTLResidencySet does not retain allocations: detach everything and commit before
+        // `_buf` and allocations are dropped.
+        let Some(_changes) = RESIDENCY.changes() else { return };
+        if self.requested {
+            crate::metal::residency_timed("end", Some(&self.set), || self.set.endResidency());
+        }
+        self.set.removeAllAllocations();
+        let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
+        crate::metal::residency_timed("heap_commit", Some(&self.set), || self.set.commit());
+    }
 }
 
 /// Prepared Metal descriptor words and ownership, independent of any heap slot. Sampler IDs
@@ -235,10 +276,15 @@ pub struct Descriptor {
 }
 
 impl Heap {
+    #[inline]
+    fn buf(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {
+        self.buf.as_ref().expect("live heap")
+    }
+
     pub fn capture_descriptor(&self, index: usize) -> Descriptor {
         assert!(index < self.count);
         // SAFETY: the checked slot is live; the descriptor writer excludes concurrent GPU use.
-        let words = unsafe { self.buf.contents().as_ptr().cast::<[u64; 3]>().add(index).read() };
+        let words = unsafe { self.buf().contents().as_ptr().cast::<[u64; 3]>().add(index).read() };
         let keep = match &self.dense {
             Some(dense) => dense.borrow().get(index).map(|(_, r, view)| Rc::new((r.clone(), view.cloned()))),
             None => self.refs.borrow().get(&index).cloned(),
@@ -262,7 +308,7 @@ impl Heap {
             let mut dense = self.dense.as_ref().map(|d| d.borrow_mut());
             let (mut adds, mut removes) = (0, 0);
             if self.set_commits.get() == 0 {
-                set.addAllocation(ProtocolObject::from_ref(&*self.buf));
+                set.addAllocation(ProtocolObject::from_ref(&**self.buf()));
                 adds += 1;
             }
             let add = |allocation: &Res| set.addAllocation(ProtocolObject::from_ref(&**allocation));
@@ -295,6 +341,23 @@ impl Heap {
             gone.extend(retired.drain().map(|(_, r)| r));
             metal.keep_until_done(gone, views);
             self.dirty.set(false);
+            self.views_dirty.set(false);
+        }
+    }
+
+    /// Move overwritten or cleared typed views to `keep_until_done` without reconciling the
+    /// residency set or calling `requestResidency` when no allocation membership changed.
+    fn flush_retired_views(&self, metal: &Metal) {
+        if self.set.is_some() {
+            let mut views = match &self.dense {
+                Some(dense) => dense.borrow_mut().take_retired_views(),
+                None => Vec::new(),
+            };
+            views.append(&mut self.retired_views.borrow_mut());
+            if !views.is_empty() {
+                metal.keep_until_done(Vec::new(), views);
+            }
+            self.views_dirty.set(false);
         }
     }
 
@@ -425,16 +488,34 @@ impl Heap {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        // MTLResidencySet does not retain allocations: detach everything and commit before
-        // `buf` and `refs` are dropped.
-        if let Some(set) = &self.set {
-            let Some(_changes) = RESIDENCY.changes() else { return };
-            if self.requested {
-                crate::metal::residency_timed("end", Some(set), || set.endResidency());
+        let Some(set) = self.set.take() else { return };
+        let Some(buf) = self.buf.take() else { return };
+        let retired = RetiredHeap {
+            set,
+            requested: self.requested,
+            _buf: buf,
+            _dense: self.dense.take().map(RefCell::into_inner),
+            _refs: std::mem::take(self.refs.get_mut()),
+            _alloc_counts: std::mem::take(self.alloc_counts.get_mut()),
+            _retired: std::mem::take(self.retired.get_mut()),
+            _retired_views: std::mem::take(self.retired_views.get_mut()),
+            _in_set: std::mem::take(self.in_set.get_mut()),
+        };
+        let mark = work_mark();
+        if !work_done(mark)
+            && RESIDENCY.changes().is_some()
+            && let Some(kept) = self.kept.upgrade()
+        {
+            let mut kept = kept.borrow_mut();
+            match kept.back_mut() {
+                Some(entry) if entry.mark == mark => entry.heaps.push(retired),
+                _ => kept.push_back(KeptEntry {
+                    mark,
+                    resources: Vec::new(),
+                    views: Vec::new(),
+                    heaps: vec![retired],
+                }),
             }
-            set.removeAllAllocations();
-            self.publish_set(set);
-            self.in_set.borrow_mut().clear();
         }
     }
 }
@@ -961,7 +1042,7 @@ impl Metal {
         assert!(index < heap.count, "descriptor index {index} out of {}", heap.count);
         // SAFETY: index is inside the shared heap. The title must not change an entry while
         // the GPU reads it (D3D12 has the same rule).
-        let p = unsafe { heap.buf.contents().as_ptr().cast::<u64>().add(index * ENTRY / 8) };
+        let p = unsafe { heap.buf().contents().as_ptr().cast::<u64>().add(index * ENTRY / 8) };
         let allocation = |r: &Rc<HeapRef>| (&*r.0 as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
         let new_id = keep.as_ref().map(allocation);
         if let Some(dense) = &heap.dense {
@@ -984,6 +1065,11 @@ impl Metal {
             unsafe { for (i, w) in words.iter().enumerate() { p.add(i).write_volatile(*w); } }
             self.count(|c| c.entry_writes += 1);
             if heap.trace_mirrors { frame_time::count(kind, 1); }
+            if old_id == new_id && same_view {
+                drop(dense);
+                heap.note_entry(index, keep.is_some() && !can_write, false);
+                return;
+            }
             // The slab takes its own reference only for an allocation the heap does not hold;
             // a changed offset, size or view of the same allocation changes no count.
             let change = match &keep {
@@ -991,12 +1077,24 @@ impl Metal {
                 None => dense.set(index, None, || unreachable!("nothing is named"), None),
             };
             heap.typed_views.set(dense.typed());
-            let full = dense.retired() + dense.retired_views() > RETIRED_OBJECTS;
+            let retired_views = dense.retired_views();
+            let full = dense.retired() + retired_views > RETIRED_OBJECTS;
             drop(dense);
             heap.note_entry(index, keep.is_some() && !can_write, change.added || change.retired);
-            if heap.set.is_some() && (change.added || change.retired) {
-                heap.dirty.set(true);
-                if change.retired && full { heap.commit_set(self); }
+            if heap.set.is_some() {
+                if change.added || change.retired {
+                    heap.dirty.set(true);
+                }
+                if retired_views > 0 {
+                    heap.views_dirty.set(true);
+                }
+                if (change.retired || retired_views > 0) && full {
+                    if heap.dirty.get() {
+                        heap.commit_set(self);
+                    } else {
+                        heap.flush_retired_views(self);
+                    }
+                }
             }
             return;
         }
@@ -1018,6 +1116,11 @@ impl Metal {
         unsafe { for (i, w) in words.iter().enumerate() { p.add(i).write_volatile(*w); } }
         self.count(|c| c.entry_writes += 1);
         if heap.trace_mirrors { frame_time::count(kind, 1); }
+        if same_allocation && same_view {
+            drop(refs);
+            heap.note_entry(index, new_id.is_some() && !can_write, false);
+            return;
+        }
         // Changing an offset, byte size, or texture-buffer view of the same allocation cannot
         // change residency. In particular raw -> typed -> raw never touches alloc_counts.
         let (added, retired) = if same_allocation { (false, None) } else {
@@ -1038,23 +1141,41 @@ impl Metal {
             heap.typed_views.set(if added_typed { n + 1 } else { n - 1 });
         }
         if heap.set.is_some() {
-            if added { heap.dirty.set(true); }
-            if let Some((id, allocation)) = retired {
+            let retired_view = (!same_view || retired.is_some())
+                .then(|| old.as_ref().and_then(|r| r.1.clone()))
+                .flatten();
+            if added || retired.is_some() {
                 heap.dirty.set(true);
-                let mut retired = heap.retired.borrow_mut();
-                retired.insert(id, allocation);
+            }
+            if retired_view.is_some() {
+                heap.views_dirty.set(true);
+            }
+            if retired.is_some() || retired_view.is_some() {
+                let mut retired_allocs = heap.retired.borrow_mut();
+                if let Some((id, allocation)) = retired {
+                    retired_allocs.insert(id, allocation);
+                }
                 let mut views = heap.retired_views.borrow_mut();
-                if let Some(view) = old.as_ref().and_then(|r| r.1.as_ref()) { views.push(view.clone()); }
-                let full = retired.len() + views.len() > RETIRED_OBJECTS;
+                if let Some(view) = retired_view {
+                    views.push(view);
+                }
+                let full = retired_allocs.len() + views.len() > RETIRED_OBJECTS;
                 drop(views);
-                drop(retired);
-                if full { heap.commit_set(self); }
+                drop(retired_allocs);
+                if full {
+                    if heap.dirty.get() {
+                        heap.commit_set(self);
+                    } else {
+                        heap.flush_retired_views(self);
+                    }
+                }
             }
         }
     }
 
     /// A descriptor heap whose entry ownership is dense arrays (`dense`) or the reference maps.
     fn create_heap_as(&self, kind: HeapKind, count: usize, dense: bool) -> Result<Heap, String> {
+        self.let_go_of_done();
         let buf = self
             .dev
             .newBufferWithLength_options(count * ENTRY, MTLResourceOptions::StorageModeShared)
@@ -1071,7 +1192,7 @@ impl Metal {
         };
         let heap = Heap {
             dense: dense.then(|| RefCell::new(crate::dense::Dense::new(count, set.is_some()))),
-            buf,
+            buf: Some(buf),
             kind,
             count,
             trace_mirrors: frame_time::enabled(),
@@ -1087,9 +1208,11 @@ impl Metal {
             set,
             in_set: RefCell::default(),
             dirty: Cell::new(false),
+            views_dirty: Cell::new(false),
             retired: RefCell::default(),
             retired_views: RefCell::default(),
             set_commits: Cell::new(0),
+            kept: Rc::downgrade(&self.kept_until_done),
         };
         heap.commit_set(self);
         if let Some(set) = &heap.set { self.request(set); }
@@ -1174,6 +1297,8 @@ impl Metal {
                     c.heap_allocations = c.heap_allocations.max(heap.named_allocations() as u64);
                     c.heap_set_bytes = c.heap_set_bytes.max(set.allocatedSize());
                 });
+            } else if heap.views_dirty.get() {
+                heap.flush_retired_views(self);
             }
             if !attached_heaps.contains(&std::ptr::from_ref(heap)) {
                 attached_heaps.push(heap);
@@ -1261,7 +1386,7 @@ impl Metal {
         }
 
         for (sh, st) in samplers {
-            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&*sh.buf));
+            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&**sh.buf()));
             use_batch(std::slice::from_ref(&buf_ptr), MTLResourceUsage::Read, st);
             self.count(|c| c.heap_resources += 1);
         }
@@ -1275,7 +1400,7 @@ impl Metal {
                 .ranges
                 .iter()
                 .fold(plan.full_stages, |acc, r| acc | r.3);
-            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&*rh.buf));
+            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&**rh.buf()));
             let refs_len = rh.named_entries() as u64;
             let allocs_len = rh.named_allocations() as u64;
 
@@ -1416,10 +1541,10 @@ impl Metal {
         .enumerate()
         {
             if let Some(h) = h {
-                let key = Retained::as_ptr(&h.buf) as *const u8 as usize;
+                let key = Retained::as_ptr(h.buf()) as *const u8 as usize;
                 if bound_heaps[i] != Some(key) {
                     // SAFETY: a live buffer at an in-range slot.
-                    unsafe { e.setBuffer_offset_atIndex(Some(&h.buf), 0, slot) };
+                    unsafe { e.setBuffer_offset_atIndex(Some(h.buf()), 0, slot) };
                     bound_heaps[i] = Some(key);
                 }
             }
@@ -1479,17 +1604,17 @@ impl Metal {
         .zip(bound_heaps)
         {
             if let Some(h) = h
-                && set_if_changed(bound, (Retained::as_ptr(&h.buf) as *const u8 as usize, stages))
+                && set_if_changed(bound, (Retained::as_ptr(h.buf()) as *const u8 as usize, stages))
             {
                 // SAFETY: a live buffer at an in-range slot.
                 unsafe {
                     if let Some(m) = mesh {
-                        e.setMeshBuffer_offset_atIndex(Some(&h.buf), 0, slot);
-                        if m.object { e.setObjectBuffer_offset_atIndex(Some(&h.buf), 0, slot); }
+                        e.setMeshBuffer_offset_atIndex(Some(h.buf()), 0, slot);
+                        if m.object { e.setObjectBuffer_offset_atIndex(Some(h.buf()), 0, slot); }
                     } else {
-                        e.setVertexBuffer_offset_atIndex(Some(&h.buf), 0, slot);
+                        e.setVertexBuffer_offset_atIndex(Some(h.buf()), 0, slot);
                     }
-                    e.setFragmentBuffer_offset_atIndex(Some(&h.buf), 0, slot);
+                    e.setFragmentBuffer_offset_atIndex(Some(h.buf()), 0, slot);
                 }
             }
         }
@@ -1571,7 +1696,7 @@ impl ResourceBackend for Metal {
     }
 
     fn heap_address(&self, heap: &Heap, index: usize) -> u64 {
-        heap.buf.gpuAddress() + (index * ENTRY) as u64
+        heap.buf().gpuAddress() + (index * ENTRY) as u64
     }
 
     fn write_buffer(
@@ -1593,7 +1718,7 @@ impl ResourceBackend for Metal {
             let mut dense = dense.borrow_mut();
             let same = dense.is_raw(index, id);
             // SAFETY: the slot is in bounds; the title excludes descriptor writes during use.
-            let p = unsafe { heap.buf.contents().as_ptr().cast::<[u64; 3]>().add(index) };
+            let p = unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(index) };
             if same && unsafe { p.read_volatile() } == words {
                 if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
             } else {
@@ -1612,13 +1737,25 @@ impl ResourceBackend for Metal {
             let made = Cell::new(false);
             let change = dense.set(index, Some(id), || { made.set(true); allocation.retain() }, None);
             heap.typed_views.set(dense.typed());
-            let full = dense.retired() + dense.retired_views() > RETIRED_OBJECTS;
+            let retired_views = dense.retired_views();
+            let full = dense.retired() + retired_views > RETIRED_OBJECTS;
             drop(dense);
             heap.note_entry(index, false, change.added || change.retired);
             if heap.trace_mirrors && !made.get() { frame_time::count(Metric::BufferRetained, 1); }
-            if heap.set.is_some() && (change.added || change.retired) {
-                heap.dirty.set(true);
-                if change.retired && full { heap.commit_set(self); }
+            if heap.set.is_some() {
+                if change.added || change.retired {
+                    heap.dirty.set(true);
+                }
+                if retired_views > 0 {
+                    heap.views_dirty.set(true);
+                }
+                if (change.retired || retired_views > 0) && full {
+                    if heap.dirty.get() {
+                        heap.commit_set(self);
+                    } else {
+                        heap.flush_retired_views(self);
+                    }
+                }
             }
             return;
         }
@@ -1632,7 +1769,7 @@ impl ResourceBackend for Metal {
                 // particular no retain/release, Rc allocation, reference-count update or
                 // residency-set mutation is needed. commit_set still reconciles every change.
                 // SAFETY: the slot is in bounds; the title excludes descriptor writes during use.
-                let p = unsafe { heap.buf.contents().as_ptr().cast::<[u64; 3]>().add(index) };
+                let p = unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(index) };
                 if unsafe { p.read_volatile() } == words {
                     if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
                 } else {
@@ -3405,21 +3542,33 @@ impl Metal {
         let mark = work_mark();
         let mut kept = self.kept_until_done.borrow_mut();
         match kept.back_mut() {
-            Some((m, r, v)) if *m == mark => {
-                r.extend(resources);
-                v.extend(views);
+            Some(entry) if entry.mark == mark => {
+                entry.resources.extend(resources);
+                entry.views.extend(views);
             }
-            _ => kept.push_back((mark, resources, views)),
+            _ => kept.push_back(KeptEntry {
+                mark,
+                resources,
+                views,
+                heaps: Vec::new(),
+            }),
         }
     }
 
-    /// Lets go of what [`Self::keep_until_done`] kept once the work made before it has finished.
+    /// Lets go of what [`Self::keep_until_done`] and dropped heaps kept once the work made before
+    /// them has finished.
     pub(crate) fn let_go_of_done(&self) {
-        let mut kept = self.kept_until_done.borrow_mut();
-        // Marks only grow: the oldest goes first.
-        while kept.front().is_some_and(|(mark, ..)| work_done(*mark)) {
-            kept.pop_front();
+        let mut done = Vec::new();
+        {
+            let mut kept = self.kept_until_done.borrow_mut();
+            // Marks only grow: the oldest goes first.
+            while kept.front().is_some_and(|entry| work_done(entry.mark)) {
+                if let Some(entry) = kept.pop_front() {
+                    done.push(entry);
+                }
+            }
         }
+        drop(done);
     }
 }
 
@@ -6997,6 +7146,7 @@ mod heap_set_tests {
             assert_eq!((dense.named_entries(), dense.named_allocations()), (maps.named_entries(), maps.named_allocations()));
             assert_eq!(dense.typed_views.get(), maps.typed_views.get());
             assert_eq!(dense.dirty.get(), maps.dirty.get(), "write {n}");
+            assert_eq!(dense.views_dirty.get(), maps.views_dirty.get(), "write {n}");
             assert_eq!(dense.set_commits.get(), maps.set_commits.get(), "write {n}");
             if n % 13 == 0 {
                 let calls = heaps.each_ref().map(|heap| {
@@ -7072,7 +7222,7 @@ mod heap_set_tests {
         let set = heap.set.as_ref().unwrap();
         let counts = heap.allocation_counts();
         assert_eq!(set.allocationCount(), counts.len() + 1, "includes the heap buffer");
-        assert!(set.containsAllocation(ProtocolObject::from_ref(&*heap.buf)));
+        assert!(set.containsAllocation(ProtocolObject::from_ref(&**heap.buf())));
         assert_eq!(heap.committed(), counts.keys().copied().collect::<HashSet<_>>());
         heap.each_allocation(|_, allocation| {
             assert!(set.containsAllocation(ProtocolObject::from_ref(&**allocation)));
@@ -7322,6 +7472,7 @@ mod heap_set_tests {
 
     #[test]
     fn multiple_removals_commit_once_and_drop_detaches_before_releasing_objects() {
+        let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 4).unwrap();
         let Some(set) = heap.set.clone() else { return };
@@ -7355,9 +7506,8 @@ mod heap_set_tests {
         drop(new);
         let calls = set_calls(&m);
         drop(heap);
-        assert_eq!(set.allocationCount(), 0);
+        assert!(let_go(&m, || set.allocationCount() == 0 && weak[3].load().is_none() && new_weak.load().is_none()));
         assert_eq!(set_calls(&m), calls, "Drop uses removeAllAllocations without reconciliation");
-        assert!(weak[3].load().is_none() && new_weak.load().is_none());
     }
 
     #[test]
@@ -7527,7 +7677,7 @@ mod heap_set_tests {
         m.clear_entry(&heap, 1);
         assert_eq!(held(), 1, "cleared entries let their texture go");
         // SAFETY: the heap buffer holds four entries of `ENTRY` bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(heap.buf.contents().as_ptr().cast::<u8>(), 2 * ENTRY) };
+        let bytes = unsafe { std::slice::from_raw_parts(heap.buf().contents().as_ptr().cast::<u8>(), 2 * ENTRY) };
         assert!(bytes.iter().all(|b| *b == 0), "a cleared entry reads as one never written");
 
         let heap_only = set.allocatedSize();
@@ -7541,7 +7691,7 @@ mod heap_set_tests {
         let entry_words = |i: usize| -> [u64; 3] {
             // SAFETY: the heap buffer holds four entries of `ENTRY` (24) bytes.
             unsafe {
-                heap.buf
+                heap.buf()
                     .contents()
                     .as_ptr()
                     .cast::<[u64; 3]>()
@@ -7578,6 +7728,182 @@ mod heap_set_tests {
         m.clear_entry(&heap, 1);
         assert_eq!(m.heap_typed_views(&heap), 0, "clear_entry drops the last typed view");
         assert_eq!(held(), 1, "cleared typed buffer entries release the pool allocation");
+    }
+
+    #[test]
+    fn overwritten_typed_view_outlives_in_flight_cb_while_pool_stays_in_heap() {
+        let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        for dense in [true, false] {
+            let m = Metal::new().unwrap().with_heap_sets();
+            let heap = m.create_heap_as(HeapKind::Resource, 4, dense).unwrap();
+            if heap.set.is_none() {
+                return;
+            }
+            let (buf, ptr) = m.host_buffer((BUFFER_VIEWS + 2) * 16).unwrap();
+            assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 16, Format::Rgba32Uint, true));
+            let view_weak = objc2::rc::Weak::from_retained(&heap.entry(0).unwrap().1.unwrap());
+            // Keep the same Buffer alive in slot 1 so overwriting slot 0 does not retire `buf`.
+            m.write_buffer(&heap, 1, &buf, ptr, 16);
+            // Overflow `buffer.views` (`BUFFER_VIEWS = 8192`) so slot 0 holds the last ref to `view_weak`.
+            for k in 2..=BUFFER_VIEWS + 1 {
+                assert!(m.write_typed_buffer(&heap, 2, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
+            }
+            assert!(view_weak.load().is_some(), "dense={dense}: slot 0 owns the view after cache clear");
+
+            m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
+            let commits_before = heap.set_commits.get();
+            let requests_before = m.residency_counts().requests;
+            let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
+            flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed });
+
+            // Overwrite slot 0 with a raw buffer entry while `buf` remains in slot 1: membership
+            // does not change (`!dirty`), only `views_dirty` is set.
+            m.write_buffer(&heap, 0, &buf, ptr, 16);
+            assert!(!heap.dirty.get(), "dense={dense}: overwriting a typed view must not dirty residency membership");
+            assert!(heap.views_dirty.get(), "dense={dense}: overwriting a typed view marks views_dirty");
+            assert_eq!(heap.pending_retired().1, 1, "dense={dense}: replaced view waits for flush");
+            assert!(view_weak.load().is_some(), "dense={dense}: view must survive before flush");
+
+            // Flushing takes the views-only fast path: moves the view to `keep_until_done` with
+            // zero residency reconcile, zero commits, and zero `requestResidency` calls.
+            m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
+            assert!(!heap.views_dirty.get(), "dense={dense}: views_dirty cleared after flush");
+            assert_eq!(heap.pending_retired(), (0, 0));
+            assert_eq!(heap.set_commits.get(), commits_before, "dense={dense}: no set commit when only views retired");
+            assert_eq!(m.residency_counts().requests, requests_before, "dense={dense}: views-only flush skips requestResidency");
+            m.let_go_of_done();
+            assert!(view_weak.load().is_some(), "dense={dense}: view must outlive in-flight CB");
+
+            landed(serial, 0, false);
+            assert!(let_go(&m, || view_weak.load().is_none()), "dense={dense}: view released once CB finishes");
+
+            // Also verify replacing a typed view with another typed view and clearing a typed slot.
+            assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 16, Format::Rgba32Uint, true));
+            let view_a = objc2::rc::Weak::from_retained(&heap.entry(0).unwrap().1.unwrap());
+            for k in 2..=BUFFER_VIEWS + 1 {
+                assert!(m.write_typed_buffer(&heap, 2, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
+            }
+            assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 32, Format::Rgba32Uint, true));
+            let view_b = objc2::rc::Weak::from_retained(&heap.entry(0).unwrap().1.unwrap());
+            for k in 3..=BUFFER_VIEWS + 2 {
+                assert!(m.write_typed_buffer(&heap, 2, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
+            }
+            assert!(view_a.load().is_some() && view_b.load().is_some());
+            m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
+
+            let serial2 = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let owed2 = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
+            flights().push_back(Flight { serial: serial2, queue: 0, since: std::time::Instant::now(), owed: owed2 });
+
+            let requests_before2 = m.residency_counts().requests;
+            assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 48, Format::Rgba32Uint, true));
+            assert!(!heap.dirty.get());
+            assert!(heap.views_dirty.get());
+            assert_eq!(heap.pending_retired().1, 1);
+            m.clear_entry(&heap, 0);
+            assert!(!heap.dirty.get());
+            assert!(heap.views_dirty.get());
+            assert_eq!(heap.pending_retired().1, 2);
+            m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
+            assert!(!heap.views_dirty.get());
+            assert_eq!(m.residency_counts().requests, requests_before2);
+            m.let_go_of_done();
+            assert!(view_b.load().is_some(), "dense={dense}: replaced typed view outlives in-flight CB");
+            landed(serial2, 0, false);
+            assert!(let_go(&m, || view_a.load().is_none() && view_b.load().is_none()));
+        }
+    }
+
+    #[test]
+    fn dropped_heap_keeps_residency_set_and_allocations_until_in_flight_cb_finishes() {
+        let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap().with_heap_sets();
+        let heap = m.create_heap(HeapKind::Resource, 2).unwrap();
+        let Some(set) = heap.set.clone() else { return };
+        let heap_buf_weak = objc2::rc::Weak::from_retained(heap.buf());
+
+        let tex = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        let tex_weak = objc2::rc::Weak::from_retained(&tex.tex);
+        m.write_texture(&heap, 0, &tex, 0.0);
+        drop(tex);
+
+        let (buf, ptr) = m.host_buffer(4096).unwrap();
+        let buf_weak = objc2::rc::Weak::from_retained(&buf.buf);
+        assert!(m.write_typed_buffer(&heap, 1, &buf, ptr, 64, Format::Rgba32Uint, true));
+        let view_weak = objc2::rc::Weak::from_retained(&heap.entry(1).unwrap().1.unwrap());
+        drop(buf);
+
+        let q = m.create_queue().unwrap();
+        let gate = m.create_fence(0).unwrap();
+        let cb = m.new_command_buffer(&q).unwrap();
+        let mut attached = Vec::new();
+        m.use_heap_cb(&heap, &mut attached, |s| cb.useResidencySet(s));
+        if let Some((ev, raw)) = gate.encode_wait(1) {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
+        }
+        let _owed = m.commit_piece(&q, &cb, Owed::of(Vec::new(), &[], 0), 1, None);
+        assert_eq!(set.allocationCount(), 3);
+
+        drop(heap);
+        m.let_go_of_done();
+        assert_eq!(set.allocationCount(), 3, "residency set stays populated while CB is in flight");
+        assert!(heap_buf_weak.load().is_some(), "heap buffer stays alive while CB is in flight");
+        assert!(tex_weak.load().is_some(), "heap texture stays alive while CB is in flight");
+        assert!(buf_weak.load().is_some(), "heap buffer allocation stays alive while CB is in flight");
+        assert!(view_weak.load().is_some(), "heap typed view stays alive while CB is in flight");
+
+        m.signal(&gate, 1);
+        cb.waitUntilCompleted();
+        assert!(
+            let_go(&m, || {
+                set.allocationCount() == 0
+                    && heap_buf_weak.load().is_none()
+                    && tex_weak.load().is_none()
+                    && buf_weak.load().is_none()
+                    && view_weak.load().is_none()
+            }),
+            "residency set and heap allocations are torn down once CB finishes"
+        );
+    }
+
+    #[test]
+    fn dropping_metal_drains_kept_heaps_and_empties_residency_sets() {
+        let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        // Case 1: Heap dropped while a CB is in flight, then Metal dropped before let_go_of_done.
+        let m1 = Metal::new().unwrap().with_heap_sets();
+        let heap1 = m1.create_heap(HeapKind::Resource, 1).unwrap();
+        let Some(set1) = heap1.set.clone() else { return };
+        let tex1 = m1.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
+        let tex1_weak = objc2::rc::Weak::from_retained(&tex1.tex);
+        m1.write_texture(&heap1, 0, &tex1, 0.0);
+        drop(tex1);
+        m1.use_heap_cb(&heap1, &mut Vec::new(), |_| {});
+
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
+        flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed });
+        drop(heap1);
+        assert_eq!(set1.allocationCount(), 2);
+        drop(m1);
+        landed(serial, 0, false);
+        assert_eq!(set1.allocationCount(), 0, "dropping Metal drains kept heaps and empties residency sets");
+        assert!(tex1_weak.load().is_none(), "dropping Metal releases kept heap allocations");
+
+        // Case 2: Metal dropped before Heap is dropped.
+        let m2 = Metal::new().unwrap().with_heap_sets();
+        let heap2 = m2.create_heap(HeapKind::Resource, 1).unwrap();
+        let Some(set2) = heap2.set.clone() else { return };
+        let tex2 = m2.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
+        let tex2_weak = objc2::rc::Weak::from_retained(&tex2.tex);
+        m2.write_texture(&heap2, 0, &tex2, 0.0);
+        drop(tex2);
+        m2.use_heap_cb(&heap2, &mut Vec::new(), |_| {});
+        drop(m2);
+        assert_eq!(set2.allocationCount(), 2);
+        drop(heap2);
+        assert_eq!(set2.allocationCount(), 0, "dropping Heap after Metal still empties its residency set");
+        assert!(tex2_weak.load().is_none(), "dropping Heap after Metal releases its allocations");
     }
 
     #[test]
@@ -7854,7 +8180,7 @@ mod typed_view_tests {
     fn words(heap: &Heap, index: usize) -> [u64; 3] {
         // SAFETY: `index` is inside the heap buffer; the GPU is idle.
         unsafe {
-            let p = heap.buf.contents().as_ptr().cast::<u64>().add(index * ENTRY / 8);
+            let p = heap.buf().contents().as_ptr().cast::<u64>().add(index * ENTRY / 8);
             [p.read(), p.add(1).read(), p.add(2).read()]
         }
     }
@@ -8071,7 +8397,7 @@ mod unaligned_typed_view_tests {
         let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
         let words = |i: usize| -> [u64; 3] {
             // SAFETY: `i` is inside the heap buffer; the GPU is idle.
-            unsafe { heap.buf.contents().as_ptr().cast::<[u64; 3]>().add(i).read_unaligned() }
+            unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(i).read_unaligned() }
         };
         for (i, (offset, format, skip)) in
             [(0x1dd2usize, Format::R16Uint, 1u64), (0x1e88, Format::Rg32Float, 1), (0x100c, Format::R32Uint, 3)]

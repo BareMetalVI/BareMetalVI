@@ -978,6 +978,30 @@ fn a_null_buffer_view_is_not_retried_when_the_pool_table_changes() {
     assert_eq!(host.backend.buffer_writes.borrow().len(), 1);
 }
 
+/// A null buffer UAV (no resource, a buffer description) written over a slot that held a buffer
+/// view replaces the host entry with the null view. It was left undecoded, so the entry kept the
+/// old view and a shader's stores, which the console drops, landed in that buffer (#14).
+#[test]
+fn a_null_buffer_uav_replaces_the_view_the_slot_held() {
+    let host = super::host::NativeHost::new(super::vertex_tests::Capture::default());
+    let mut slot = [0u32; 8];
+    let handle = slot.as_mut_ptr() as u64;
+    let _heap = host.heap(HeapKind::Resource, handle, 1).unwrap();
+    let pool = PoolInfo { id: 1, base: 0x40000, len: 0x4000, memory_entry: None };
+    host.memory().mapped(0x80000, pool.len, &pool, 0);
+    let key = 0x57D_0021usize;
+    host.register_buffer(key, 0x80200, 512);
+    let mut uav = [0u32; 10];
+    (uav[0], uav[1], uav[4]) = (42, 1, 128); // R32_UINT, buffer, 128 elements
+    crate::descriptor::create_uav(std::ptr::null(), key as _, std::ptr::null(), &uav, handle);
+    assert!(host.mirror(handle).unwrap());
+    assert_eq!(host.backend.buffer_writes.borrow().as_slice(), &[(0, pool.base, pool.base + 0x200, 512)]);
+
+    crate::descriptor::create_uav(std::ptr::null(), std::ptr::null(), std::ptr::null(), &uav, handle);
+    assert!(host.mirror(handle).unwrap(), "the null view is mirrored");
+    assert!(matches!(host.backend.buffer_writes.borrow().last(), Some(&(0, _, _, 0))), "the entry is the null view now");
+}
+
 #[test]
 fn submission_retries_an_unrealized_resource_descriptor_once_registered() {
     let host = super::host::NativeHost::new(super::vertex_tests::Capture::default());

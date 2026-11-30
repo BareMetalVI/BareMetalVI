@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated 30 November 2026. The roadmap is the issue tracker: every open problem is one issue, ranked P0 to P2, with what is known, what to try next and how to check the fix. The [board](https://github.com/users/LakshanSivakumar/projects/1) shows who has what. The deep detail, with addresses and every diagnostic switch, is in [native-host.md](native-host.md) and [native-host-2.md](native-host-2.md).
+Updated 30 November 2026. The roadmap is the issue tracker: every open problem is one issue, ranked P0 to P2, with what is known, what to try next and how to check the fix. The [board](https://github.com/orgs/BareMetalVI/projects/1) shows who has what. The deep detail, with addresses and every diagnostic switch, is in [native-host.md](native-host.md) and [native-host-2.md](native-host-2.md).
 
 **Where it stands:** the title boots, plays its boot movie, shows the start screen and every setup screen, loads story mode and runs into the first scene. On `dev` the first interior is lit and its walls are drawn. It runs at 1 to 3 fps, with speckles, dropped draws, freezes and GPU time-outs still open. A recompiled arm64 path (no Rosetta) is on `dev` too (#160): two windowed runs on its pre-merge branch went 10 minutes without a crash, at about the frame rate Rosetta gives; it has not been run on `dev` yet; its follow-ups are #166. The README has a progress table by area.
 

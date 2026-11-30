@@ -29,7 +29,7 @@ export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
 cargo build --release --target x86_64-apple-darwin -p baremetal
 ```
 
-There is no CI. Before opening a PR, run `tools/macos/verify.sh full`, or at least these (the lint targets Windows):
+CI (`.github/workflows/ci-macos.yml`, GitHub-hosted runners) checks rustfmt on newly added `.rs` files, the asset policy, script tests, Windows clippy and the unit tests that need no GPU or Metal Shader Converter. It does not run the GPU or converter suites, so before opening a PR, run `tools/macos/verify.sh full`, or at least these (the lint targets Windows):
 
 ```bash
 cargo test -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask
