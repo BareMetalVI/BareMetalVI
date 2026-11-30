@@ -1957,7 +1957,9 @@ log. Now (`title.rs`):
   63, which no title address has), with the backend fence if it was made and any kept CPU value.
   The pump makes one backend fence per ghost, outside the title's fences, and binds both sides to
   it, so the old Signal still releases the old Waits and a new fence at the same address takes
-  neither. That is what the made path's `Rc` of the fence gives.
+  neither. That is what the made path's `Rc` of the fence gives. A ghost's fence and kept value
+  are let go once nothing held refers to it. A kept CPU value with nothing held for its fence goes
+  with the fence: a new fence at the address starts at its own initial value.
 - `ExecuteCommandLists` with no queue still drops its lists: a held piece runs once, so it cannot be
   held for a later try.
 
@@ -1968,7 +1970,8 @@ made)` in `BAREMETAL_TRACE_HOLD`, the stuck report and the hold-limit error. Tes
 `a_wait_whose_fence_was_not_made_holds_its_queue_until_signalled`,
 `an_unmade_signal_and_wait_stay_paired_when_their_fence_is_released`,
 `a_signal_held_for_its_queue_still_signals_its_released_fence`,
-`a_fence_made_before_its_release_keeps_its_waits`, `a_cpu_signal_of_an_unmade_fence_is_kept` (the
+`a_fence_made_before_its_release_keeps_its_waits`, `a_kept_cpu_signal_does_not_outlive_its_fence`,
+`a_ghosts_kept_value_is_let_go_with_its_waits`, `a_cpu_signal_of_an_unmade_fence_is_kept` (the
 `Recording` backend's `refuse_queues` / `refuse_fences`, and `signals_complete` for a submitted
 signal that completes at once).
 

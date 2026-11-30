@@ -294,6 +294,11 @@ impl Unmade {
         self.cpu.get(&w.key).copied().unwrap_or(w.initial)
     }
 
+    /// Whether a ghost has a kept CPU value (let go with the last item that refers to it).
+    fn has_ghost_value(&self) -> bool {
+        self.cpu.keys().any(|&k| k & GHOST != 0)
+    }
+
     /// Whether any Signal or Wait refers to fence `key`.
     fn refers_to<B: PresentBackend + super::host::DescriptorBackend>(
         &self,
@@ -625,6 +630,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         self.fences.remove(&key);
         self.requested.remove(&key);
+        // A CPU Signal kept for it and not moved to a ghost: a new fence at the address has none.
+        self.unmade.cpu.remove(&key);
     }
 
     /// Moves the held Signals and Waits (and a kept CPU Signal) of title fence `key`, which the
@@ -851,8 +858,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.waiting.insert(token, (title, f));
             }
         }
-        // A ghost's fence is let go once nothing held refers to it (the bound ones hold its `Rc`).
-        if !self.ghosts.is_empty() {
+        // A ghost's fence and kept CPU value are let go once nothing held refers to it (the bound
+        // ones hold its `Rc`).
+        if !self.ghosts.is_empty() || self.unmade.has_ghost_value() {
             let Title {
                 ghosts,
                 unmade,
@@ -860,6 +868,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 ..
             } = self;
             ghosts.retain(|&g, _| unmade.refers_to(g, actions));
+            let dead: Vec<usize> = (unmade.cpu.keys().copied())
+                .filter(|&k| k & GHOST != 0 && !unmade.refers_to(k, actions))
+                .collect();
+            for k in dead {
+                unmade.cpu.remove(&k);
+            }
         }
         if create {
             self.unmade.retry_at = Some(std::time::Instant::now() + UNMADE_RETRY);
@@ -883,6 +897,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !self.unmade.signals.is_empty()
             || !self.unmade.waits.is_empty()
             || !self.ghosts.is_empty()
+            || self.unmade.has_ghost_value()
         {
             let create = self
                 .unmade
@@ -1422,6 +1437,36 @@ mod timer_cpu_tests {
         t.forget_fence(10);
         let line = &t.stuck(std::time::Duration::ZERO)[0];
         assert!(line.ends_with("fence 0xa wait for 5, GPU at 3"), "{line}");
+    }
+
+    /// A CPU Signal kept for a fence not made yet goes with the fence when the title releases
+    /// it: a new fence at the same address starts at its own value (#486).
+    #[test]
+    fn a_kept_cpu_signal_does_not_outlive_its_fence() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.host.backend.refuse_fences.set(true);
+        t.signal_cpu(10, 0, 5);
+        t.forget_fence(10);
+        t.host.backend.refuse_fences.set(false);
+        assert_eq!(t.fence_value(10, 0), 0, "the new fence has had no Signal");
+    }
+
+    /// A ghost's kept CPU value is let go with its last Wait, even if its fence is never made.
+    #[test]
+    fn a_ghosts_kept_value_is_let_go_with_its_waits() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.hold_limit = None;
+        t.host.backend.refuse_fences.set(true);
+        t.wait_queue(1, 10, 0, 5);
+        t.signal_cpu(10, 0, 3);
+        t.forget_fence(10);
+        assert!(t.unmade.has_ghost_value());
+        t.hold_limit = Some(std::time::Duration::ZERO);
+        t.pump(); // Breaks the Wait: nothing refers to the ghost now.
+        assert!(!t.held.holds_work(1));
+        t.hold_limit = None;
+        t.wait_queue(2, 11, 0, 1); // Held work, so the next pump runs.
+        assert!(!t.unmade.has_ghost_value(), "{:?}", t.unmade.cpu);
     }
 
     /// A CPU Signal of a fence not made yet is kept: the title reads it back, a held Wait for it
