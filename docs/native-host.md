@@ -1606,15 +1606,25 @@ order event too (#478): an event signal covers only the work encoded before it, 
 sets the queue's next command buffer waits for nothing but that event, so with the event signalled
 first that buffer could start before the fills landed. A blit fill needs no attachments or pipeline,
 so only a command buffer with no blit encoder refuses the re-encode, most likely the one that
-refused the pass. Its fills are then held with what would be signalled after them (the order event
-and fence signals, or a piece's piece event), none encoded on the GPU: the completion handler writes
-the fills on the CPU once the command buffer's passes have run, then raises the events (`Owed`'s
-refund, below). Signalled on the GPU anyway, the fence and the order event were reached with the
-fill never written. These cases are tested by
+refused the pass. Its fills are then held with what would be signalled after them (the fence signals
+and the order event, or a piece's piece event), none encoded on the GPU: the completion handler
+writes the fills on the CPU once the command buffer's passes have run, then raises the events
+(`Owed`'s refund, below). Signalled on the GPU anyway, the fence and the order event were reached
+with the fill never written. Both kinds of queue keep their next command buffer behind the held
+fills. With residency sets it waits for the order event, as above. Without them (the default under
+32 GiB, `create_queue`) the host does not order the queue, and Metal's hazard tracking puts the next
+command buffer after this one's GPU work but not after its completion handler: it read the word
+before the CPU fill, which then overwrote the newer value it wrote. So a held submission on such a
+queue raises the queue's order event too (the next count, from its refund), and each command buffer
+of a queue the host does not order waits for the count so far (0, so no wait at all, until some
+submission has held). The numbering carries on if `make_resident` later orders the queue. A held
+piece event needs nothing more: the submission's later pieces wait for it, and the queue's next
+command buffer comes after them. Tests of held signals:
 `owed_tests::a_refused_pass_fills_that_cannot_be_re_encoded_are_paid_before_the_signals`,
-`owed_tests::a_piece_refused_fills_that_cannot_be_re_encoded_are_paid_before_the_piece_event` and,
-behind a kept blit pass, `owed_tests::a_refused_pass_fills_land_after_a_kept_blit_pass_before_it`.
-Copies are neither re-encoded nor paid on the CPU, whichever way they were lost (a copy may have
+`owed_tests::a_piece_refused_fills_that_cannot_be_re_encoded_are_paid_before_the_piece_event` and
+`owed_tests::held_fills_land_before_the_next_command_buffer_of_an_unordered_queue`; with the
+re-encode kept, `owed_tests::a_refused_pass_fills_land_after_a_kept_blit_pass_before_it` guards it
+behind a kept blit pass. Copies are neither re-encoded nor paid on the CPU (a copy may have
 partly run, and its source may have changed since). When a piece boundary stops later passes from
 ever being encoded (`next_piece` failed), their fills are attached to the last committed piece's
 `Owed` and paid from its completion handler — after that piece's GPU passes have run, whether it
