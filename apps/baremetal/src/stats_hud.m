@@ -4,6 +4,8 @@
 #import <sys/resource.h>
 #import <sys/sysctl.h>
 
+static NSString *const HUDCompactPreference = @"StatsHUDCompact";
+
 static NSString *hardware(const char *key) {
     char value[256] = {0};
     size_t length = sizeof(value);
@@ -111,6 +113,7 @@ typedef enum {
 }
 - (instancetype)initWithFrame:(NSRect)rect {
     if (!(self = [super initWithFrame:rect])) return nil;
+    _compact = [NSUserDefaults.standardUserDefaults boolForKey:HUDCompactPreference];
     NSProcessInfo *process = NSProcessInfo.processInfo;
     NSOperatingSystemVersion os = process.operatingSystemVersion;
     NSString *machine = [NSString stringWithFormat:@"%@ · %@ · macOS %ld.%ld.%ld",
@@ -140,6 +143,7 @@ typedef enum {
 }
 - (void)toggle:(id)sender {
     _compact = !_compact;
+    [NSUserDefaults.standardUserDefaults setBool:_compact forKey:HUDCompactPreference];
     [self refresh];
 }
 - (void)setMinimal:(BOOL)minimal {

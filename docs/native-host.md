@@ -47,8 +47,10 @@ lists the keyboard equivalents and highlights them as gamepad inputs arrive.
 
 **Version** shows copyable version and revision details. **Credits** links to
 the project contributors and license. **HUD** shows or hides the performance
-overlay during play and saves the preference for future runs. **Minimal HUD**
-shows only the FPS, CPU, and memory values on a transparent background.
+overlay during play and saves the preference for future runs. Clicking the
+HUD corner switches between the compact and expanded views and remembers that
+size for the next launch. **Minimal HUD** shows only the FPS, CPU, and memory
+values on a transparent background and preserves the chosen standard size.
 **Position** selects one of the four corners and updates the HUD during play. The
 overlay defaults to off. `BAREMETAL_STATS_HUD` can set the initial state for a
 single launch.
