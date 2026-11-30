@@ -7899,10 +7899,9 @@ impl<'a> Lower<'a> {
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
         // The last XOR of a swap by three (the console compiler's swap of two SGPRs, a mask's
         // and data's say) is a copy of the data: what it XORs back out. A 32-lane program swaps
-        // two pairs with `s_xor_b64` where one dword is a mask and the other data: the mask's
-        // dword is a copy of that mask (the structure's, served from it), the data's is its data.
-        // (Only where the low dword is the mask: with the mask high, the data's XORs are worked
-        // out below on the mask's number, the same value.)
+        // two pairs with `s_xor_b64` where one dword (either low or high) is a mask and the other
+        // data: the mask's dword is a copy of that mask (the structure's, served from it), and
+        // the data's is its data.
         if let Some(copies) = self.xor_copies(inst)
             && let Ok(vals) = copies
                 .iter()
@@ -7914,7 +7913,7 @@ impl<'a> Lower<'a> {
                 })
                 .collect::<Result<Vec<_>, _>>()
             && vals.iter().any(Option::is_some)
-            && (vals.iter().all(Option::is_some) || self.is_mask(lo))
+            && (vals.iter().all(Option::is_some) || self.is_mask(lo) || !self.x.native.wave64)
         {
             let mut any = None;
             for (&(w, _), x) in copies.iter().zip(&vals) {
@@ -7934,14 +7933,18 @@ impl<'a> Lower<'a> {
                     let b = self.s.m.cmp(self.cur, pred::NE, any, z);
                     self.vals.insert(scc, Val::Bit(b));
                 }
-                // With the mask in the low dword (a 32-lane mask): some lane of the mask, or the
+                // With one dword a 32-lane mask and the other data: some lane of the mask, or the
                 // data dword non-zero (the console's SCC is the whole 64-bit result's).
                 (Some(scc), _) => {
-                    if let Some(lo) = lo
+                    if let Some(mask_w) = copies
+                        .iter()
+                        .zip(&vals)
+                        .find(|(_, x)| x.is_none())
+                        .map(|(&(w, _), _)| w)
                         && self.mask_data != MaskData::None
                     {
                         let data = copies.iter().zip(&vals).find(|(_, x)| x.is_some()).map(|(&(w, _), _)| w);
-                        self.mask_scc.insert(scc, (lo, data));
+                        self.mask_scc.insert(scc, (mask_w, data));
                     }
                     self.vals.insert(scc, Val::Missing(LANE_MASK));
                 }
