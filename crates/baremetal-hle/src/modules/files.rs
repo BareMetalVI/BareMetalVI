@@ -521,13 +521,6 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
     )
 }
 
-// Kernel reads into title memory. The GPU side leaves blocks of title GPU
-// buffers read-only to see the title's next write, and the kernel's writes
-// fail there instead of faulting into its handler; the title's
-// synchronous reads (title+0x313fc0) read straight into 4 KiB-aligned
-// destinations and retry a failed `ReadFile` forever. So the destination
-// is opened first.
-
 pub extern "system" fn ReadFile(
     file: *mut c_void,
     buffer: *mut u8,
@@ -535,8 +528,7 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
-    let writing = baremetal_gpu::kernel_will_write(buffer as usize, len as usize);
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
     );
@@ -545,23 +537,6 @@ pub extern "system" fn ReadFile(
     // change it (it was 203, a variable not found, from our own setup).
     // SAFETY: a plain query of the thread's last error.
     let error = unsafe { GetLastError() };
-    // An overlapped read can still be writing the destination after the
-    // call returns, when the blocks are guarded again, and a kernel write
-    // into a guarded block under Wine on Rosetta stops the process for
-    // good (#50). With tracking on, the read is waited for before the
-    // destination is guarded again; the title still sees the pending
-    // result, and its event or completion port is signalled as before.
-    if done == 0
-        && error == ERROR_IO_PENDING
-        && !overlapped.is_null()
-        && baremetal_gpu::fault_tracking()
-    {
-        let mut n = 0u32;
-        host!("kernel32.dll", "GetOverlappedResult": extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32)(
-            file, overlapped, &mut n, 1,
-        );
-    }
-    drop(writing);
     // SAFETY: sets the thread's last error.
     unsafe { SetLastError(error) };
     done
@@ -569,7 +544,6 @@ pub extern "system" fn ReadFile(
 
 /// The host CRT reads large requests straight into the caller's buffer.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    let _writing = baremetal_gpu::kernel_will_write(buffer as usize, size.saturating_mul(count));
     host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
         buffer, size, count, stream,
     )

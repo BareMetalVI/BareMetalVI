@@ -16,78 +16,39 @@
 //! libraries recording into title lists. Planned:
 //! `present` (swap chain).
 
-#[cfg(windows)]
-mod bindless;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod capture;
 pub mod clock;
-#[cfg(windows)]
-#[cfg(windows)]
-mod composite;
-#[cfg(windows)]
-mod compute;
 pub mod console;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod copystat;
 pub mod descriptor;
 pub mod device;
-#[cfg(windows)]
-mod draw;
 pub mod dxgi;
-#[cfg(windows)]
-pub mod external;
 pub mod fence;
 pub mod frame;
 mod hold;
-#[cfg(windows)]
-mod host;
-#[cfg(windows)]
-mod indirect;
 pub mod kit;
 mod linked_cache;
 pub mod list;
-#[cfg(windows)]
-mod memory;
 pub mod object;
 pub mod pipeline;
-#[cfg(windows)]
-mod placement;
-#[cfg(windows)]
-mod primitive;
 pub mod query;
 pub mod queue;
 // Plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 mod ranges;
 pub mod resource;
 pub mod root;
 pub mod root_trace;
 mod rootser;
 mod sampler;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub mod shader_cache;
 #[cfg(target_os = "macos")]
 mod prewarm;
-#[cfg(windows)]
-mod shadow;
 pub mod signature;
 mod switch;
 #[cfg(target_os = "macos")]
 mod variant;
 pub mod native;
-#[cfg(windows)]
-mod tdr;
-#[cfg(windows)]
-mod texture;
-#[cfg(windows)]
-mod twin;
-#[cfg(windows)]
-mod watch;
 
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use copystat::CountingAlloc;
-#[cfg(windows)]
-pub use host::on_failure;
 /// Wakes and drains the GPU's queued work before the process exits (`baremetal_metal::gfx::stop_gpu`).
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::gfx::stop_gpu;
@@ -99,11 +60,6 @@ pub use baremetal_metal::save_pipeline_archives;
 /// The window's visibility, for its presents (`baremetal_metal::present::set_window_hidden`).
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::present::set_window_hidden;
-#[cfg(windows)]
-pub use watch::{
-    Writing as KernelWrite, fault_tracking, title_memory_aliased, title_memory_remapped,
-    writing as kernel_will_write,
-};
 
 /// A whole file, read without asking for its size or other metadata.
 /// `std::fs::read` and `read_to_end` call `File::metadata()`, which Wine

@@ -46,11 +46,8 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
-# The host's D3D12 objects handed to a host library (`modules::fidelityfx`);
 # diagnostics: recording our own audio (`modules::audio::capture`).
 windows = { workspace = true, features = [
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Dxgi_Common",
     "Win32_Media_Audio",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -65,7 +62,7 @@ tempfile.workspace = true
 
 [features]
 # Debugging switches (scripted keys and the like).
-diagnostics = ["baremetal-gpu/diagnostics", "baremetal-loader/diagnostics", "dep:windows-core"]
+diagnostics = ["baremetal-loader/diagnostics", "dep:windows-core"]
 
 [lints]
 workspace = true

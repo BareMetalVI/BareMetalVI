@@ -75,9 +75,6 @@ pub(super) const HOST_PROTECTION: u32 = 0x1ff;
 pub(super) const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
-/// The host's write watching (not in windows-sys' memory module).
-#[cfg(windows)]
-const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -144,14 +141,6 @@ pub extern "system" fn XMemVirtualAlloc(
     let constrained = base.is_null();
     if constrained {
         kind |= MEM_RESERVE;
-        // The GPU side copies only the pages the title wrote since its last
-        // copy (`baremetal_gpu`, decision 0007); placeholders cannot be
-        // watched (their physical-page views are copied whole). Nor is
-        // anything under Rosetta, where Wine's watch faults on first writes
-        // Rosetta cannot resume (`baremetal_gpu::fault_tracking`).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 && baremetal_gpu::fault_tracking() {
-            kind |= MEM_WRITE_WATCH;
-        }
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
@@ -660,8 +649,6 @@ mod tests {
                 &mut granularity,
             )
         };
-        // Not under Rosetta (`baremetal_gpu::fault_tracking`).
-        assert_eq!(watched == 0, baremetal_gpu::fault_tracking());
         // SAFETY: our own reservation.
         assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
         assert_eq!(query(p).flags, 0);

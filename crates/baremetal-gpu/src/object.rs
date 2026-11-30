@@ -437,32 +437,6 @@ fn trace_missing(kind: usize, slot: usize, args: [usize; 6]) {
 /// module.
 #[inline(never)]
 fn caller() -> String {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-        use windows_sys::Win32::System::LibraryLoader::{
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            GetModuleHandleExW,
-        };
-        let mut frame = std::ptr::null_mut();
-        // SAFETY: room for one frame; skips this function and its caller.
-        if unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1 {
-            let mut module = std::ptr::null_mut();
-            // SAFETY: looks up the module holding the address, no reference.
-            let found = unsafe {
-                GetModuleHandleExW(
-                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                    frame as *const u16,
-                    &mut module,
-                )
-            };
-            if found != 0 {
-                return format!("+{:#x}", frame as usize - module as usize);
-            }
-            return format!("{frame:?}");
-        }
-    }
     String::new()
 }
 

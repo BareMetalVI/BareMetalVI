@@ -112,9 +112,9 @@ pub fn translate(container: &[u8]) -> Result<HostShader, String> {
 
 /// Whether [`translate`]'s translation is in the disk cache already.
 pub fn cached(container: &[u8]) -> bool {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     return crate::shader_cache::native_present(container, &format!("{:?}", options()));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = container;
         false
@@ -175,11 +175,11 @@ pub fn read_kept(file: &std::path::Path) -> Option<Vec<u8>> {
 /// [`baremetal_shader::emit::translate_with`] through the on-disk cache (`shader_cache::native_shader`):
 /// `o` is part of the key.
 fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     return crate::shader_cache::native_shader(container, &format!("{o:?}"), |c| {
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
     });
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     return baremetal_shader::emit::translate_with(container, o).map_err(|e| e.to_string());
 }
 
@@ -204,9 +204,9 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
 /// Whether [`translate_extra`]'s translation is in the disk cache already.
 pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32], pixel_reads: Option<(u32, u64)>) -> bool {
     let o = Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads, ..options() };
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     return crate::shader_cache::native_present(container, &format!("{o:?}"));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = (container, rect, extra, copy_params, pixel_reads, o);
         false
@@ -221,9 +221,9 @@ pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, St
 /// Whether [`translate_targets`]'s translation is in the disk cache already.
 pub fn targets_cached(container: &[u8], integer: u8) -> bool {
     let o = Options { integer_targets: integer, ..options() };
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     return crate::shader_cache::native_present(container, &format!("{o:?}"));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = (container, o);
         false

@@ -13,13 +13,8 @@ mod inspect;
 mod native_arch;
 #[cfg(target_os = "macos")]
 mod native_run;
-#[cfg(windows)]
-mod prebuild;
 mod run;
 mod shader;
-#[cfg(windows)]
-mod translate;
-#[cfg(not(windows))]
 mod translate_native;
 #[cfg(target_os = "macos")]
 mod warm;
@@ -276,11 +271,6 @@ fn stop_gpu_on_signals() {
     }
 }
 
-/// Diagnostics: the heap bytes Rust code holds, for the statistics.
-#[cfg(all(windows, feature = "diagnostics"))]
-#[global_allocator]
-static ALLOC: baremetal_gpu::CountingAlloc = baremetal_gpu::CountingAlloc;
-
 /// The project was called victory: a `VICTORY_X` switch still sets `BAREMETAL_X` unless that
 /// is set, so older scripts and notes keep working.
 fn old_switch_names() {
@@ -302,10 +292,6 @@ fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     save_pipelines_at_exit();
     // The audio recorder `run` starts for `BAREMETAL_AUDIO_CAPTURE`.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if baremetal_hle::modules::audio::capture::child() {
-        return Ok(());
-    }
     let cli = Cli::parse();
     match cli.command {
         Command::Inspect {
@@ -332,10 +318,6 @@ fn main() -> Result<()> {
             cache: true,
             ..
         } => {
-            #[cfg(windows)]
-            {
-                translate::warm(paths, jobs, pipelines)
-            }
             // The native host's warm-up goes from the containers earlier runs
             // kept, and its Metal libraries and pipelines are made in the run.
             #[cfg(target_os = "macos")]
@@ -347,7 +329,7 @@ fn main() -> Result<()> {
                 );
                 warm::native(jobs)
             }
-            #[cfg(not(any(windows, target_os = "macos")))]
+            #[cfg(not(target_os = "macos"))]
             {
                 anyhow::ensure!(!pipelines, "pipeline warm-up needs a Windows host");
                 translate_native::run(paths, false, jobs, true)
@@ -363,12 +345,6 @@ fn main() -> Result<()> {
             mesh_pairs,
             sets,
         } => {
-            #[cfg(windows)]
-            {
-                anyhow::ensure!(mesh_pairs.is_none() && sets.is_none(), "--mesh-pairs and --sets are for the native host");
-                translate::run(paths, validate, pipelines, list, jobs)
-            }
-            #[cfg(not(windows))]
             {
                 if let Some(pairs) = mesh_pairs {
                     return translate_native::mesh_pairs(&pairs, paths);

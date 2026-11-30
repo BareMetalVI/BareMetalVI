@@ -363,9 +363,6 @@ fn report_written(shown: &[usize]) {
     for &page in shown {
         #[cfg(test)]
         tests::REPORTED.with(|r| r.borrow_mut().push(page));
-        #[cfg(windows)]
-        drop(baremetal_gpu::kernel_will_write(page, PAGE));
-        #[cfg(not(windows))]
         let _ = page; // the GPU reads title memory itself
     }
 }
@@ -1213,15 +1210,10 @@ fn record(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
         let at = base + k * PAGE;
         match physical.shown.entry(slice.key(k)) {
             Entry::Vacant(entry) => {
-                #[cfg(windows)]
-                baremetal_gpu::title_memory_aliased(at, &[]);
                 entry.insert(Addresses::One(at));
             }
             Entry::Occupied(mut entry) => {
                 let shown = entry.get_mut();
-                // Pages shown elsewhere already: guarded here too if they are there.
-                #[cfg(windows)]
-                baremetal_gpu::title_memory_aliased(at, shown.as_slice());
                 shown.push(at);
             }
         }
@@ -1263,9 +1255,6 @@ fn host_map(base: usize, len: usize, slice: &Slice) -> std::io::Result<()> {
 }
 
 fn finish_map(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
-    // New contents, read-write: the GPU side's copies no longer guard it.
-    #[cfg(windows)]
-    baremetal_gpu::title_memory_remapped(base, len);
     if let Some(observer) = observer() {
         observer.mapped(base, len, &slice.pool.info, slice.index * PAGE);
     }
@@ -1341,8 +1330,6 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 }
             }
         }
-        #[cfg(windows)]
-        baremetal_gpu::title_memory_remapped(from, to - from);
         if let Some(observer) = observer() {
             observer.unmapped(from, to - from);
         }

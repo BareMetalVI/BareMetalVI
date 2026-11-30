@@ -69,10 +69,8 @@ pub(crate) struct Shader {
     builder: bool,
     /// Shared source container. Native graphics retains it for rectangle-list translation
     /// and mesh/pixel linking; other stages release it after translation.
-    #[cfg(any(windows, test, target_os = "macos"))]
+    #[cfg(any(test, target_os = "macos"))]
     container: Mutex<Vec<u8>>,
-    #[cfg(windows)]
-    translated: OnceLock<Option<Translated>>,
     /// Its standalone translation for the native host.
     #[cfg(target_os = "macos")]
     native: std::sync::OnceLock<Result<Arc<baremetal_shader::emit::HostShader>, String>>,
@@ -208,10 +206,8 @@ impl Shader {
             size: bytes.len(),
             #[cfg(target_os = "macos")]
             builder: stage == "compute" && is_builder_container(bytes),
-            #[cfg(any(windows, test, target_os = "macos"))]
+            #[cfg(any(test, target_os = "macos"))]
             container: Mutex::new(bytes.to_vec()),
-            #[cfg(windows)]
-            translated: OnceLock::new(),
             #[cfg(target_os = "macos")]
             native: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
@@ -491,113 +487,6 @@ impl Shader {
     }
 }
 
-/// A translated shader and the console resources its code reads.
-#[cfg(windows)]
-pub(crate) struct Translated {
-    pub(crate) host: baremetal_shader::emit::HostShader,
-    pub(crate) used: Vec<baremetal_shader::UsedResource>,
-}
-
-#[cfg(windows)]
-impl Shader {
-    /// The translation, made on first use (or taken from the cache); a
-    /// shader that does not translate is logged once.
-    pub(crate) fn translated(&self) -> Option<&Translated> {
-        self.translated
-            .get_or_init(|| {
-                let (started, cpu) = (std::time::Instant::now(), thread_cpu());
-                let (done, cached) = {
-                    let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-                    let done = translate(&container);
-                    // After the translation, not before: if it panics, the
-                    // bytes are still there for the next try.
-                    *container = Vec::new();
-                    done
-                };
-                let ms = started.elapsed().as_millis() as u64;
-                let (user_ms, kernel_ms) = thread_cpu_since(cpu);
-                match &done {
-                    Ok(t) => tracing::info!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        user_data = t.host.user_data.len(),
-                        samplers = t.host.samplers.len(),
-                        cached,
-                        ms,
-                        user_ms,
-                        kernel_ms,
-                        "shader translated"
-                    ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        cached,
-                        ms,
-                        user_ms,
-                        kernel_ms,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
-                }
-                done.ok()
-            })
-            .as_ref()
-    }
-}
-
-/// This thread's processor time so far, user and kernel, in 100 ns units.
-#[cfg(windows)]
-fn thread_cpu() -> (u64, u64) {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
-    let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
-    let [created, exited, kernel, user] = &mut t;
-    // SAFETY: four times of our own thread into our own variables.
-    unsafe { GetThreadTimes(GetCurrentThread(), created, exited, kernel, user) };
-    let v = |f: &FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
-    (v(user), v(kernel))
-}
-
-/// This thread's processor time since `then` ([`thread_cpu`]): user and
-/// kernel milliseconds. Against the wall time, it tells work from waiting
-/// (for a processor, a lock, the disk).
-#[cfg(windows)]
-fn thread_cpu_since(then: (u64, u64)) -> (u64, u64) {
-    let now = thread_cpu();
-    ((now.0 - then.0) / 10_000, (now.1 - then.1) / 10_000)
-}
-
-/// The translation, and whether it came from the cache.
-#[cfg(windows)]
-fn translate(container: &[u8]) -> (Result<Translated, String>, bool) {
-    let (host, cached) = crate::shader_cache::host_shader(container);
-    (host.and_then(|host| with_resources(container, host)), cached)
-}
-
-#[cfg(windows)]
-fn with_resources(
-    container: &[u8],
-    host: baremetal_shader::emit::HostShader,
-) -> Result<Translated, String> {
-    use baremetal_shader::{Container, FourCC, HwStage};
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let used = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
-        Some(part) => baremetal_shader::native_programs(part.data)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|p| {
-                matches!(
-                    p.stage,
-                    HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-                )
-            })
-            .map(|p| p.used)
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-    Ok(Translated { host, used })
-}
-
 #[repr(C)]
 struct Pipeline {
     object: Object,
@@ -608,10 +497,6 @@ struct Pipeline {
     builder: bool,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
-    /// What its host pipeline is made from, and the host pipeline once made
-    /// (by a worker: the title may release the pipeline meanwhile).
-    #[cfg(windows)]
-    host: Arc<make::Pending>,
     /// Its graphics state, for the native host (streams only).
     #[cfg(target_os = "macos")]
     graphics: Option<Box<crate::native::state::Graphics>>,
@@ -716,32 +601,10 @@ pub(crate) fn bound(this: This) {
     }
 }
 
-/// The host pipeline of a title pipeline; `None` if one of its shaders does
-/// not translate, the host refuses it, or it is still being made (its first
-/// use starts that, see [`make`]).
-#[cfg(windows)]
-pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
-        return None;
-    }
-    make::ready(&pipeline(this).host)
-}
-
-/// Host pipelines queued and not made yet.
-#[cfg(windows)]
-pub(crate) fn making() -> u64 {
-    make::waiting()
-}
-
-/// Draws and dispatches dropped since the last [`take_drops`], by reason
-/// (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
-static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
-
 /// Shader hashes as printed in the pipeline diagnostics.
 /// The `BAREMETAL_SKIP_PIPELINES` list: lower-case 16-digit shader hashes, others warned about and
 /// left out (the D3D12 path and the native host read it alike).
-#[cfg(any(target_os = "macos", all(windows, feature = "diagnostics")))]
+#[cfg(target_os = "macos")]
 pub(crate) fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -759,74 +622,6 @@ pub(crate) fn parse_skip_hashes(value: &str) -> Vec<String> {
             }
         })
         .collect()
-}
-
-#[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("BAREMETAL_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
-    });
-    if hashes.is_empty() {
-        return None;
-    }
-    p.shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
-}
-
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
-}
-
-/// The shaders of `this`, as host pipelines are named (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn shaders_of(this: This) -> String {
-    if this.is_null() {
-        return "no pipeline".into();
-    }
-    format!("{:?}", pipeline(this).shaders)
-}
-
-/// Counts a draw or dispatch of `this` intentionally skipped or dropped
-/// for want of a host pipeline (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn note_drop(this: This) {
-    let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
-    } else {
-        let p = pipeline(this);
-        skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
-    };
-    if let Some(why) = why {
-        note_why(why);
-    }
-}
-
-/// Counts a draw or dispatch dropped for `why` (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn note_why(why: String) {
-    let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
-    *drops
-        .get_or_insert_with(HashMap::new)
-        .entry(why)
-        .or_default() += 1;
-}
-
-/// The drops counted since the last call, most first (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn take_drops() -> Vec<(String, u64)> {
-    let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
-    // Frame reports only show the first 40 reasons. Keep ties ordered so
-    // a HashMap iteration order change cannot change which reasons appear.
-    drops.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    drops
 }
 
 /// The stage's container, if it has one.
@@ -876,21 +671,14 @@ fn code_of(code: &Bytecode) -> Option<*const [u8]> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
-    #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
     #[cfg(target_os = "macos")] graphics: Option<Box<crate::native::state::Graphics>>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
-    #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
-    #[cfg(windows)]
-    make::early(&host);
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
-        #[cfg(windows)]
-        host,
         #[cfg(target_os = "macos")]
         graphics,
         #[cfg(target_os = "macos")]
@@ -934,8 +722,6 @@ pub(crate) extern "system" fn create_graphics(
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
     hand_out(
         shaders,
-        #[cfg(windows)]
-        None,
         #[cfg(target_os = "macos")]
         None,
         iid,
@@ -956,8 +742,6 @@ pub(crate) extern "system" fn create_compute(
     };
     hand_out(
         copy("compute", &desc.stage).into_iter().collect(),
-        #[cfg(windows)]
-        None,
         #[cfg(target_os = "macos")]
         None,
         iid,
@@ -1152,8 +936,6 @@ pub(crate) extern "system" fn create_compute_pieces(
         if let Some(container) = unsafe { compute_container(root.as_deref(), desc.add(8)) } {
             return hand_out(
                 vec![shader("compute", &container)],
-                #[cfg(windows)]
-                None,
                 None,
                 iid,
                 out,
@@ -1274,8 +1056,6 @@ fn create_unread_at(
     }
     hand_out(
         Vec::new(),
-        #[cfg(windows)]
-        None,
         #[cfg(target_os = "macos")]
         None,
         iid,
@@ -1358,8 +1138,6 @@ pub(crate) extern "system" fn create_stream(
     let (shaders, graphics) = read_stream(stream, copy);
     hand_out(
         shaders,
-        #[cfg(windows)]
-        Some(Box::new(graphics)),
         #[cfg(target_os = "macos")]
         Some(Box::new(graphics)),
         iid,
@@ -1389,11 +1167,9 @@ fn trace_stream(stream: &[u8]) {
     }
 }
 
-#[cfg(windows)]
-type Graphics = host::GraphicsState;
 #[cfg(target_os = "macos")]
 type Graphics = crate::native::state::Graphics;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 type Graphics = ();
 
 /// A stream's shaders (each made by `shader` from its stage and bytecode)
@@ -1429,7 +1205,7 @@ fn read_stream(
             let code = unsafe { &*stream.as_ptr().add(at + 8).cast::<Bytecode>() };
             shaders.extend(shader(stage, code));
         }
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(target_os = "macos")]
         // SAFETY: a whole subobject of this kind lies at `at`.
         unsafe {
             graphics.read(kind, stream.as_ptr().add(at))
@@ -1488,127 +1264,8 @@ static FUNCTIONS: Table<24> = {
     Table::new("pipeline", f)
 };
 
-#[cfg(windows)]
-pub(crate) mod host;
-#[cfg(windows)]
-mod library;
-#[cfg(windows)]
-mod make;
-
-/// Keeps compiled host pipelines, and the list of title pipelines to start
-/// early, in `dir` (a folder of the cache) across runs.
-#[cfg(windows)]
-pub fn use_pipeline_cache(dir: std::path::PathBuf) {
-    library::use_pipeline_cache(dir);
-}
-
-/// Saves the pipeline cache now if anything was added (at the end of a run).
-#[cfg(windows)]
-pub fn save_pipeline_cache() {
-    library::save(true);
-}
-
-/// The pre-build: a title pipeline made ahead of a run into the pipeline
-/// library (`use_pipeline_cache`), by the code a run makes it with, so the
-/// run finds it there under the same name.
-#[cfg(windows)]
-pub struct Prebuild {
-    shaders: Vec<Arc<Shader>>,
-    graphics: Option<Box<host::GraphicsState>>,
-}
-
 // SAFETY: as `make::Pending`: the graphics state's input elements point
 // into its own names, and it is only read.
-#[cfg(windows)]
-unsafe impl Send for Prebuild {}
-
-#[cfg(windows)]
-impl Prebuild {
-    /// The pipeline a creation stream describes, as the title passes it to
-    /// the device.
-    ///
-    /// # Safety
-    /// The stream's pointers point at live shader code and input elements.
-    pub unsafe fn graphics(stream: &[u8]) -> Prebuild {
-        // Shaders of their own: a pre-build must not keep every container.
-        let own = |stage, code: &Bytecode| {
-            // SAFETY: the caller's pointers.
-            code_of(code).map(|b| Arc::new(Shader::new(stage, unsafe { &*b })))
-        };
-        let (shaders, graphics) = read_stream(stream, own);
-        Prebuild {
-            shaders,
-            graphics: Some(Box::new(graphics)),
-        }
-    }
-
-    /// The compute pipeline of a container.
-    pub fn compute(container: &[u8]) -> Prebuild {
-        Prebuild {
-            shaders: vec![Arc::new(Shader::new("compute", container))],
-            graphics: None,
-        }
-    }
-
-    /// What a run lists the pipeline by (its early list).
-    pub fn key(&self) -> String {
-        make::key(&self.shaders, self.graphics.as_deref())
-    }
-
-    /// Its shaders and state as a diagnostics build logs them.
-    pub fn describe(&self) -> String {
-        let state = self.graphics.as_ref().map(|g| g.describe()).unwrap_or_default();
-        format!("{:?}\t{state}", self.shaders)
-    }
-
-    /// Makes the host pipeline, or finds it in the library; why not if it
-    /// gets none.
-    pub fn make(&self) -> Result<(), String> {
-        let key = self.key();
-        library::keep_early_list();
-        // Without the run's log lines per shader and pipeline: tens of
-        // thousands of them would bury the pre-build's own report.
-        let quiet = tracing::Dispatch::none();
-        let made = tracing::dispatcher::with_default(&quiet, || {
-            host::HostPipeline::new(&self.shaders, self.graphics.as_deref())
-        });
-        #[cfg(feature = "diagnostics")]
-        make::log_built(&key);
-        if made.is_some() {
-            // shortcut: a pipeline the library refused to store is listed
-            // too; a run then makes it at first use.
-            library::note_prebuilt(key);
-        }
-        library::save(false);
-        match made {
-            Some(_) => Ok(()),
-            None => Err(match self.shaders.iter().find(|s| s.translated().is_none()) {
-                Some(s) => format!("{} shader does not translate", s.stage),
-                None => "the host refuses it".into(),
-            }),
-        }
-    }
-}
-
-/// Host pipelines made, and loaded from the library, since the start.
-#[cfg(windows)]
-pub fn pipeline_counts() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (library::MADE.load(Relaxed), library::LOADED.load(Relaxed))
-}
-
-/// Whether a pre-build has put the title pipeline `key` in the library
-/// (a second pre-build skips it without translating or loading anything).
-#[cfg(windows)]
-pub fn prebuilt(key: &str) -> bool {
-    library::prebuilt(key)
-}
-
-/// Whether an earlier run drew or dispatched with the title pipeline `key`.
-#[cfg(windows)]
-pub fn wanted_early(key: &str) -> bool {
-    library::wanted_early(key)
-}
 
 /// A descriptor changed after loading, on the native host's own path.
 #[cfg(all(test, target_os = "macos"))]
@@ -1674,7 +1331,7 @@ mod changed_descriptor_tests {
 #[cfg(test)]
 mod tests {
     /// The slow-translation line names a container by the hash the pipeline lines print.
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn slow_translations_are_named_by_the_shader_hash() {
         let container = b"a console container";
@@ -1683,7 +1340,7 @@ mod tests {
         assert_eq!(stage, "refused");
     }
 
-    #[cfg(any(target_os = "macos", all(windows, feature = "diagnostics")))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
@@ -1819,16 +1476,6 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn translation_lets_the_container_go() {
-        // Not a container: it does not translate, and goes all the same.
-        let s = Shader::new("compute", &[1, 2, 3]);
-        assert!(s.translated().is_none());
-        assert!(s.container.lock().unwrap().is_empty());
-        assert_eq!(s.size, 3);
-    }
-
     /// The stream layout the title builds (title+0x86f090): root
     /// signature, five shader slots (the first a mesh shader), blend, sample
     /// mask, rasterizer, depth-stencil 1, sample description, input layout,
@@ -1872,71 +1519,8 @@ mod tests {
         let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p);
         assert_eq!(hr, S_OK);
         assert_eq!(shaders(p), [("mesh", ms.to_vec()), ("pixel", ps.to_vec())]);
-        #[cfg(windows)]
-        {
-            let g = pipeline(p).host.graphics.as_deref().unwrap();
-            assert_eq!(g.topology.0, 3);
-            assert_eq!(
-                (g.targets.NumRenderTargets, g.targets.RTFormats[0].0),
-                (1, 28)
-            );
-        }
     }
 
-    /// The pre-build reads a stream as the title's creation does: the same
-    /// shaders and state, so the same key and the same host pipeline name.
-    #[cfg(windows)]
-    #[test]
-    fn a_prebuild_is_the_pipeline_the_title_creates() {
-        let (vs, ps) = ([7u8; 9], [5u8; 6]);
-        let name = c"TEXCOORD";
-        // One input element: name, index 2, format 16, slot 1, offset 8.
-        let mut element = [0u8; 32];
-        element[..8].copy_from_slice(&(name.as_ptr() as u64).to_le_bytes());
-        for (i, w) in [2u32, 16, 1, 8, 0, 0].iter().enumerate() {
-            element[8 + 4 * i..12 + 4 * i].copy_from_slice(&w.to_le_bytes());
-        }
-        let mut stream = vec![0u8; 0x2b0];
-        let put = |s: &mut Vec<u8>, at: usize, v: u64| {
-            s[at..at + 8].copy_from_slice(&v.to_le_bytes())
-        };
-        let kinds = [(0x10, 1), (0x28, 2), (0x40, 3), (0x58, 4), (0x70, 5), (0x88, 8)];
-        for (at, kind) in kinds.into_iter().chain([(0x210, 21), (0x250, 17)]) {
-            put(&mut stream, at, kind);
-        }
-        put(&mut stream, 0x18, vs.as_ptr() as u64);
-        put(&mut stream, 0x20, vs.len() as u64);
-        put(&mut stream, 0x30, ps.as_ptr() as u64);
-        put(&mut stream, 0x38, ps.len() as u64);
-        put(&mut stream, 0x8c, 1 << 32); // independent blend
-        put(&mut stream, 0x1d8, 9 | 0xffff_ffff << 32);
-        put(&mut stream, 0x1e0, 10 | 3 << 32); // solid fill
-        put(&mut stream, 0x254, 1);
-        put(&mut stream, 0x260, 12);
-        put(&mut stream, 0x268, element.as_ptr() as u64);
-        put(&mut stream, 0x270, 1);
-        put(&mut stream, 0x278, 14 | 4 << 32);
-        put(&mut stream, 0x280, 15 | 87 << 32);
-        put(&mut stream, 0x2a0, 1 << 32);
-        put(&mut stream, 0x2a8, 16 | 40 << 32);
-        let desc = StreamDesc {
-            size: stream.len(),
-            stream: stream.as_ptr(),
-        };
-        let mut p = std::ptr::null();
-        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
-        // SAFETY: the stream points at live code and elements.
-        let pre = unsafe { Prebuild::graphics(&stream) };
-        let title = pipeline(p);
-        assert_eq!(pre.key(), title.host.key);
-        let state = title.host.graphics.as_deref().unwrap().describe();
-        assert!(state.contains(r#"\"TEXCOORD\" 2 16 1 8 0 0"#), "{state}");
-        assert_eq!(pre.describe(), format!("{:?}\t{state}", title.shaders));
-        // Another state is another pipeline.
-        put(&mut stream, 0x1e0, 10 | 2 << 32);
-        // SAFETY: as above.
-        assert_ne!(unsafe { Prebuild::graphics(&stream) }.key(), title.host.key);
-    }
 }
 
 /// The container the host makes from a compute description's pieces: wave32 code of 32 threads

@@ -136,7 +136,7 @@ pub(crate) extern "system" fn wait(
     let origin = kind == ORIGIN;
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // The tick is only logged (diagnostics); taking it is what counts.
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    #[allow(unused_variables)]
     let (tick, wait) = next_tick(kind, limit);
     let hr = if wait > limit {
         std::thread::sleep(limit);
@@ -145,13 +145,6 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(wait);
         S_OK
     };
-    #[cfg(feature = "diagnostics")]
-    {
-        WAITS[0].fetch_add(1, Ordering::Relaxed);
-        if hr == S_OK && wait.is_zero() {
-            WAITS[1].fetch_add(1, Ordering::Relaxed);
-        }
-    }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
@@ -161,41 +154,7 @@ pub(crate) extern "system" fn wait(
             unsafe { token.write(frame) };
         }
     }
-    #[cfg(feature = "diagnostics")]
-    tracing::debug!(
-        kind,
-        timeout_ms,
-        flags,
-        hr,
-        tick,
-        wait_us = wait.as_micros() as u64,
-        frame = current(),
-        "frame wait"
-    );
     hr
-}
-
-/// Diagnostics: frame waits, and those that ended at once (their tick had
-/// passed); presents whose flip tick was the previous present's.
-#[cfg(feature = "diagnostics")]
-static WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-#[cfg(feature = "diagnostics")]
-static PRESENT_TICK: AtomicU64 = AtomicU64::new(0);
-
-/// Diagnostics: a frame was presented (counts presents sharing a flip tick).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn presented() {
-    let flip = LAST[2].load(Ordering::Relaxed);
-    if flip != 0 && PRESENT_TICK.swap(flip, Ordering::Relaxed) == flip {
-        WAITS[2].fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// Diagnostics: logs [`WAITS`] since the last call.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn log() {
-    let [waits, at_once, shared] = [0, 1, 2].map(|i| WAITS[i].swap(0, Ordering::Relaxed));
-    tracing::info!("frame waits: {waits}, {at_once} of them ended at once; presents sharing a flip tick: {shared}");
 }
 
 /// Device method (`GetFrameStatistics`): for the frame `token`, one 0x38-byte record per kind

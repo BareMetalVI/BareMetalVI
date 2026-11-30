@@ -690,8 +690,6 @@ extern "system" fn present(
     }
     #[cfg(windows)]
     account_frame(frame);
-    #[cfg(feature = "diagnostics")]
-    crate::frame::presented();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
@@ -718,13 +716,6 @@ extern "system" fn present(
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
-        }
-    }
-    #[cfg(all(windows, feature = "diagnostics"))]
-    {
-        crate::capture::presented(frame);
-        if crate::capture::listed(frame) || crate::capture::has_targets() {
-            crate::capture::dump_targets(frame);
         }
     }
     #[cfg(windows)]
@@ -757,9 +748,6 @@ extern "system" fn present(
             crate::resource::host_transition(*o, s);
         }
         crate::resource::host_transition(resource, state);
-        #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, state, shown);
-        #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
     // The native display path scales the picture and UI planes into the app's layer.
@@ -775,39 +763,6 @@ extern "system" fn present(
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (planes, plane_parameters);
     S_OK
-}
-/// Diagnostics: logs a presented frame that is black after one that was
-/// not, with what was presented and how many draws ran since.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn blinks(frame: u64, resource: This, state: u32, shown: Option<bool>) {
-    static LAST: std::sync::Mutex<(bool, u64, u64)> = std::sync::Mutex::new((false, 0, 0));
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let drawn = crate::draw::drawn();
-    let black = shown.unwrap_or(false);
-    let draws = crate::draw::take_frame();
-    if black && !last.0 {
-        last.2 += 1;
-        tracing::warn!(
-            frame,
-            resource = ?resource,
-            state = format_args!("{state:#x}"),
-            draws = drawn - last.1,
-            copied = shown.is_some(),
-            black_frames = last.2,
-            levels = ?crate::capture::recent_levels(),
-            "a black frame after a frame that was not"
-        );
-        for d in draws {
-            tracing::warn!("black frame {frame}: {d}");
-        }
-        AFTER.store(frame + 6, Ordering::Relaxed);
-    }
-    // Six frames on: the levels around it (a fade or a single drop).
-    static AFTER: AtomicU64 = AtomicU64::new(0);
-    if AFTER.load(Ordering::Relaxed) == frame {
-        tracing::warn!(frame, levels = ?crate::capture::recent_levels(), "levels after the black frame");
-    }
-    *last = (black, drawn, last.2);
 }
 
 /// A run of destination pages: how they are mapped (0 pool pages from

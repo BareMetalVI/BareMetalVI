@@ -13,7 +13,7 @@ baremetal-pe.workspace = true
 baremetal-loader.workspace = true
 baremetal-hle.workspace = true
 baremetal-gpu.workspace = true
-baremetal-shader = { workspace = true, features = ["host"] }
+baremetal-shader.workspace = true
 baremetal-game.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
