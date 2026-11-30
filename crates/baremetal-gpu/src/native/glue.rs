@@ -1424,7 +1424,12 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
     // Overwrite `d` before sweeping so `old_key` is no longer shown by any live heap entry.
     crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 256, 0], d);
     let copied_before = with_title(|t| {
-        assert!(t.covered.contains_key(&old_key), "cov must cover old before the sweep");
+        // The title is shared: a sync of another test's (`begin_sync` runs `give_up_covered`) may
+        // have given `old` up already, which is what the sweep below is for (#148).
+        assert!(
+            t.covered.contains_key(&old_key) || t.host.is_covered(old_key),
+            "cov must cover old before the sweep"
+        );
         for _ in 0..32 {
             t.give_up_covered();
             if t.host.is_covered(old_key) {
