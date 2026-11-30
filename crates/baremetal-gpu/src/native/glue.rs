@@ -709,6 +709,23 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
     assert!(w.idle(), "idle again once the results are taken");
 }
 
+#[path = "glue_host.rs"]
+mod host_thread;
+pub(crate) use host_thread::drain as drain_host;
+
+/// The bake's heap-draw scan of a submission that takes no census: of `lists`, or of the segments
+/// the host thread was handed (`copied`).
+fn keep_heap_draw_sources(
+    t: &mut MetalTitle,
+    lists: &[This],
+    copied: &Option<host_thread::UnderTitle<host_thread::Segments>>,
+) {
+    match copied {
+        Some(c) => t.keep_heap_draw_sources(c.0.iter().map(|(l, _)| l)),
+        None => super::list_local::keep_heap_draw_sources_for_lists(t, lists),
+    }
+}
+
 /// `BAREMETAL_NATIVE_CENSUS_ONCE=1` (#128): the descriptor census (`keep_named`) runs at one
 /// submission a frame instead of at each ([`super::census`]).
 fn census_once() -> bool {
@@ -721,6 +738,16 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
+    // `BAREMETAL_NATIVE_HOST_THREAD`: the segments are copied now and the rest is posted.
+    if host_thread::on() && host_thread::post_submit(queue, lists) {
+        return;
+    }
+    submit_from(queue, lists, None);
+}
+
+/// [`submit`] of `lists`, or of segments already copied from them (`copied`, on the host thread
+/// of `BAREMETAL_NATIVE_HOST_THREAD`, with `lists` empty): the same steps in the same order.
+fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::UnderTitle<host_thread::Segments>>) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     static ORDER: Mutex<()> = Mutex::new(());
@@ -766,15 +793,29 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                     // its names stay kept until the next one.
                     if let Some(old) = t.census_due(presents()) {
                         t.let_named_go(old);
-                        let segs = segments(t);
+                        let fresh;
+                        let segs = match &copied {
+                            Some(c) => &c.0,
+                            None => {
+                                fresh = segments(t);
+                                &fresh
+                            }
+                        };
                         let kept = t.keep_named(segs.iter().map(|(l, _)| l));
                         t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
                         t.census_keep(kept);
                     } else {
-                        super::list_local::keep_heap_draw_sources_for_lists(t, lists);
+                        keep_heap_draw_sources(t, lists, &copied);
                     }
                 } else {
-                    let segs = segments(t);
+                    let fresh;
+                    let segs = match &copied {
+                        Some(c) => &c.0,
+                        None => {
+                            fresh = segments(t);
+                            &fresh
+                        }
+                    };
                     named = t.keep_named(segs.iter().map(|(l, _)| l));
                     t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
                 }
@@ -782,7 +823,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 if census_once() {
                     t.census_release();
                 }
-                super::list_local::keep_heap_draw_sources_for_lists(t, lists);
+                keep_heap_draw_sources(t, lists, &copied);
             }
             if let Some(w) = worker {
                 let mut jobs = Vec::new();
@@ -840,10 +881,14 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             t.gpu_written(key);
         }
         if t.ensure_queue(queue as usize).is_err() {
+            drop(copied.take());
             t.let_named_go(named);
             return;
         }
-        let segments = segments(t);
+        let segments = match copied.take() {
+            Some(c) => c.0,
+            None => segments(t),
+        };
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
@@ -856,9 +901,17 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             baremetal_platform::watch::watch(&t.host.heap_ranges());
         }
     });
+    // Not submitted (no title): copied segments still go under the lock.
+    if let Some(c) = copied.take() {
+        let _ = with_title(move |_| drop(c));
+    }
 }
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
+    let (q, f) = (queue as usize, fence as usize);
+    if host_thread::post_queue_op(move || queue_signal(q as This, f as This, value)) {
+        return;
+    }
     let initial = crate::fence::initial(fence);
     with_title_kind(Metric::HoldFence, |t| {
         let _ = t.ensure_queue(queue as usize);
@@ -867,6 +920,10 @@ pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
 }
 
 pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
+    let (q, f) = (queue as usize, fence as usize);
+    if host_thread::post_queue_op(move || queue_wait(q as This, f as This, value)) {
+        return;
+    }
     let initial = crate::fence::initial(fence);
     with_title_kind(Metric::HoldFence, |t| {
         let _ = t.ensure_queue(queue as usize);
@@ -875,6 +932,7 @@ pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
 }
 
 pub(crate) fn queue_released(queue: This) {
+    host_thread::drain();
     with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue as usize));
 }
 
@@ -1901,6 +1959,8 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 /// `PresentX` on title queue `queue`: title textures `planes` over the layer, the first under the
 /// others (`Title::present`). The traces name the first.
 pub(crate) fn present(queue: This, planes: &[This]) {
+    // `BAREMETAL_NATIVE_HOST_THREAD`: the frame's posted submissions run first.
+    host_thread::drain();
     let Some(&resource) = planes.first() else { return };
     let present = Timer::new(Metric::Present);
     if present_every().is_some() {
