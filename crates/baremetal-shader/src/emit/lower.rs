@@ -5286,7 +5286,7 @@ impl<'a> Lower<'a> {
     // Guess (docs/native-host.md, "Doubles"): the console's MODE may flush
     // f32 denormal results and may round otherwise; this follows IEEE
     // round-to-nearest-even with denormals kept, the default MODE of RDNA2
-    // compute and what Leonida's translator (ProjectLeonida/mandy) chose.
+    // compute and what mandy's translator chose.
     fn f64_bits_to_f32_bits(&mut self, x: V) -> V {
         let c = self.cur;
         let i64t = self.s.m.int(64);
@@ -12346,7 +12346,7 @@ impl<'a> Lower<'a> {
                 if floor {
                     // floor(x), or floor(x + 0.5) with the half added exactly
                     // (x - floor(x) is exact in f32), of x with denormals read
-                    // as zeros (measured on RDNA2 by the Leonida project).
+                    // as zeros (measured on RDNA2 by the mandy project).
                     let flushed = self.ftz(a);
                     let fl = self.unary(27, flushed);
                     a = fl;

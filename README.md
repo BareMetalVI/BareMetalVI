@@ -9,11 +9,10 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 <img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
 <img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
 <img alt="Overall progress about 66 percent" src="https://img.shields.io/badge/progress-~66%25-orange">
-<img alt="Private development" src="https://img.shields.io/badge/development-private-critical">
 </p>
 
 > [!IMPORTANT]
-> **This repository is private.** Do not share the code, builds, logs or pictures outside the team. No files from the title are stored here, ever. Everyone runs against their own legally obtained copy.
+> No files from the title are stored here, ever. Everyone runs against their own legally obtained copy.
 
 ## Where we are
 
@@ -149,7 +148,7 @@ A connected Xbox, DualShock 4 or DualSense controller works while the window is 
 - **Labels show state.** `in progress` means someone owns it. `needs owner` means it waits on a review or an answer from the maintainer.
 - **Stale tasks are freed.** A task with nothing from its owner for two days gets a nudge. After four days it goes back to the pool.
 
-Before you open a pull request, run what CI runs:
+There is no CI at the moment. Before you open a pull request, run:
 
 ```bash
 cargo test -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask
@@ -167,7 +166,7 @@ A change to the shader translator also needs a corpus sweep with no regression. 
 
 ## Rules
 
-- **Nothing from the title goes in the repository:** no executables, data, shaders, disassembly, dumps, screenshots or audio. `cargo xtask policy` enforces this and runs in CI.
+- **Nothing from the title goes in the repository:** no executables, data, shaders, disassembly, dumps, screenshots or audio. `cargo xtask policy` enforces this.
 - **Nothing from the title goes to any outside service or model.**
 - **Do not vendor** Apple's Metal Shader Converter.
 - **Guesses about undocumented console behaviour** are marked in the code and explained in the docs.
