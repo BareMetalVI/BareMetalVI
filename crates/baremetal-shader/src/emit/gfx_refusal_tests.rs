@@ -1058,6 +1058,82 @@ fn a_join_of_data_with_a_stale_descriptor_dword_translates_with_stale_joins() {
     assert!(made.is_ok(), "{:?}", made.err());
 }
 
+/// A join of data with a stale descriptor dword (dword 7 of an eight-dword buffer load, as in the
+/// test above) whose read the wave never reaches along the stale edge, translated without
+/// `BAREMETAL_STALE_JOINS`: in lockstep every branch is the wave's, so what the branches on the
+/// way said holds for scalars too. `middle` sits between the join and the read's branch: `scc`
+/// the read is skipped on the stale edge (by the first branch's SCC tested again, or by SCC of an
+/// AND of a 0 that edge brings), `guard` the same with the read on the stale edge, which stays
+/// refused.
+#[test]
+fn a_stale_descriptor_dword_the_waves_branches_skip_translates() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let program = |middle: &[u32]| {
+        let head = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xF40C_0302,
+            0xFA00_0020, // s_load_dwordx8 s[12:19], s[4:5], 0x20 (the buffer is s[12:15])
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE030_1000,
+            0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 offen
+            0xBF06_800C, // s_cmp_eq_u32 s12, 0
+        ];
+        let tail = [
+            0x7E04_0213, // v_mov_b32 v2, s19
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+            0xE070_0000,
+            0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        [&head[..], middle, &tail[..]].concat()
+    };
+    let same_scc = |read_branch: u32| {
+        vec![
+            0xBF85_0001, // s_cbranch_scc1 past the write (the stale edge: SCC = 1)
+            0xBE93_0387, // s_mov_b32 s19, 7
+            read_branch, // s_cbranch_scc1 / scc0 past the read, on the same SCC
+        ]
+    };
+    let and_zero = |read_branch: u32| {
+        vec![
+            0xBF85_0003, // s_cbranch_scc1 else (the stale edge)
+            0xBE93_0387, // s_mov_b32 s19, 7
+            0xBE94_030C, // s_mov_b32 s20, s12
+            0xBF82_0001, // s_branch join
+            0xBE94_0380, // else: s_mov_b32 s20, 0
+            0x8715_0D14, // join: s_and_b32 s21, s20, s13 (SCC = 0 from else)
+            read_branch, // s_cbranch_scc0 / scc1 past the read
+        ]
+    };
+    let resources = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0)];
+    let translate = |middle: Vec<u32>| {
+        let part = fspx(&bytes_of(&program(&middle)), 5 << 1, [32, 1, 1], true, &resources);
+        let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+        lower::STALE_JOINS.set(Some(false));
+        // A 32-lane host, where a refused compute program is retried in lockstep.
+        let made = translate_with(&container, Options { wave32_host: true, ..Options::default() });
+        lower::STALE_JOINS.set(None);
+        made
+    };
+    const SCC1: u32 = 0xBF85_0001; // s_cbranch_scc1 +1
+    const SCC0: u32 = 0xBF84_0001; // s_cbranch_scc0 +1
+    for (label, middle) in [("scc", same_scc(SCC1)), ("and", and_zero(SCC0))] {
+        let made = translate(middle);
+        assert!(made.is_ok(), "{label}: {:?}", made.err());
+    }
+    for (label, middle) in [("scc guard", same_scc(SCC0)), ("and guard", and_zero(SCC1))] {
+        let err = translate(middle).err();
+        assert!(
+            matches!(err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
+            "{label}: {err:?}"
+        );
+    }
+}
+
 /// `BAREMETAL_STALE_JOINS` at a spill join: a lane one path fills with a descriptor dword that has
 /// no host value (dword 7 of an eight-dword load of buffer A) and the other with a constant
 /// translates with the switch (two variables sharing the lane). Where the other path fills it

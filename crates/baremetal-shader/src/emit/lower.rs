@@ -18720,10 +18720,12 @@ impl<'a> Lower<'a> {
         };
         // Lane-divergent path facts are only sound for per-lane VGPRs: on the console an SGPR
         // or SCC is wave-wide and the wave executes both arms of a divergent branch, so lanes on
-        // the other arm can still read a scalar written on this edge.
+        // the other arm can still read a scalar written on this edge. In lockstep every branch is
+        // the wave's (all threads follow its one PC), so they hold for scalars too.
+        let lockstep = st.lockstep;
         let mut init_path = Path::new();
         let pred = p.blocks[b].preds[n];
-        if matches!(reg, Reg::V(_)) && self.rpo[pred] < self.rpo[b] {
+        if (lockstep || matches!(reg, Reg::V(_))) && self.rpo[pred] < self.rpo[b] {
             if let Some(&r) = st.reach.get(pred) {
                 push_cond(&mut init_path, r, true);
             }
@@ -18761,7 +18763,7 @@ impl<'a> Lower<'a> {
                     None => env.remove(&v),
                 };
             }
-            let vgprs_only = regs.keys().all(|r| matches!(r, Reg::V(_)));
+            let vgprs_only = lockstep || regs.keys().all(|r| matches!(r, Reg::V(_)));
             if !vgprs_only {
                 path.clear();
             }
@@ -18983,7 +18985,9 @@ impl<'a> Lower<'a> {
                         fresh.remove(&r);
                         regs.insert(r, Vec::new());
                         if !matches!(r, Reg::V(_)) {
-                            path.clear();
+                            if !lockstep {
+                                path.clear();
+                            }
                             if tainted.insert(w) {
                                 last_clean_guard = None;
                             }
@@ -19089,7 +19093,7 @@ impl<'a> Lower<'a> {
                                 }
                             }
                         }
-                        let vgprs_only = regs.keys().all(|r| matches!(r, Reg::V(_)));
+                        let vgprs_only = lockstep || regs.keys().all(|r| matches!(r, Reg::V(_)));
                         let mut taken_path = path.clone();
                         if vgprs_only {
                             push_cond(&mut taken_path, when, true);
@@ -19833,6 +19837,11 @@ impl<'a> Lower<'a> {
     fn compared(&self, env: &HashMap<Value, u32>, v: Value) -> Option<bool> {
         let (b, i) = self.def_site(v)?;
         let inst = &self.x.p.blocks[b].insts[i];
+        // SCC of an AND the path's values fix to 0 (`s_and_b32 s11, vcc_lo, exec_lo` after
+        // `s_mov_b32 vcc_lo, 0`): 0.
+        if inst.writes.contains(&(Reg::Scc, v)) && self.konst(env, v) == Some(0) {
+            return Some(false);
+        }
         let name = inst.name();
         let rest = ["v_cmpx_", "v_cmp_", "s_cmp_"]
             .iter()
