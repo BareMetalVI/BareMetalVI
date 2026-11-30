@@ -4727,3 +4727,47 @@ fn wave32_scc_phi_joining_saveexec_and_compare_runs_in_lockstep_on_metal() {
         assert_eq!(got, want, "flag={flag:#x}");
     }
 }
+
+/// Wave32 three-XOR `s_xor_b64` swap of `(data_lo, mask_hi)` (`s[10:11]`) with `(5, 9)`
+/// (`s[20:21]`): verifies that `s20` receives the low-dword data directly, `s21` receives the
+/// high-dword compare mask, `s[10:11]` receives `(5, 9)`, and `SCC` of the second `s_xor_b64`
+/// reflects `(s20 | s21) != 0` across all four `(data == 0 / != 0) x (mask == 0 / != 0)` cases.
+#[test]
+fn wave32_xor_swap_with_mask_in_high_dword_preserves_data_mask_and_scc_on_metal() {
+    let w = [
+        0x8705_BF04u32, // s_and_b32 s5, s4, 63 (limit)
+        0x900A_8804,    // s_lshr_b32 s10, s4, 8 (low dword data)
+        0xD4C4_000B,
+        0x0002_0005,    // v_cmp_gt_u32_e64 s11, s5, v0 (high dword mask: v0 < limit)
+        0xBE94_0385,    // s_mov_b32 s20, 5
+        0xBE95_0389,    // s_mov_b32 s21, 9
+        0x898A_140A,    // s_xor_b64 s[10:11], s[10:11], s[20:21]
+        0x8994_140A,    // s_xor_b64 s[20:21], s[10:11], s[20:21] (s20: data, s21: mask, SCC: (s20|s21)!=0)
+        0x850C_80FF,
+        100,            // s_cselect_b32 s12, 100, 0 (reads SCC)
+        0x898A_140A,    // s_xor_b64 s[10:11], s[10:11], s[20:21] (s10: 5, s11: 9)
+        0xD501_0002,
+        0x0055_1480,    // v_cndmask_b32_e64 v2, 0, 10, s21
+        0x4A04_0414,    // v_add_nc_u32 v2, s20, v2
+        0x4A04_040C,    // v_add_nc_u32 v2, s12, v2
+        0x4A04_040A,    // v_add_nc_u32 v2, s10, v2
+        0x4A04_040B,    // v_add_nc_u32 v2, s11, v2
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    assert_eq!(refusal32(&w), None);
+    for (data, limit) in [(0u32, 0u32), (0, 10), (7, 0), (7, 10)] {
+        let flag = (data << 8) | limit;
+        let got = run32(&w, flag);
+        if got.is_empty() {
+            return;
+        }
+        let scc_bonus = if data != 0 || limit != 0 { 100 } else { 0 };
+        let want: Vec<u32> = (0..32u32)
+            .map(|l| data + if l < limit { 10 } else { 0 } + scc_bonus + 5 + 9)
+            .collect();
+        assert_eq!(got, want, "data={data} limit={limit}");
+    }
+}
