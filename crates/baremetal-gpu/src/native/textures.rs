@@ -68,13 +68,17 @@ pub(super) mod switch {
     /// `BAREMETAL_PROBE_PER_FRAME=1`: the hot and blank texture probes share one budget per
     /// presented frame instead of per submission (`Title::round_probe_budget`).
     pub const PROBE_PER_FRAME: u32 = 32;
-    const NAMES: [(&str, u32); 6] = [
+    /// `BAREMETAL_NATIVE_PROBE_CURSOR_KEEP=1`: a hot or blank probe result rejected as stale is
+    /// probed again first next round instead of being passed over (`retry_rejected_first`).
+    pub const PROBE_CURSOR_KEEP: u32 = 64;
+    const NAMES: [(&str, u32); 7] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
         ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
         ("BAREMETAL_PROBE_PER_FRAME", PROBE_PER_FRAME),
+        ("BAREMETAL_NATIVE_PROBE_CURSOR_KEEP", PROBE_CURSOR_KEEP),
     ];
 
     #[cfg(test)]
@@ -1732,6 +1736,31 @@ fn remove_from_round(keys: &mut Vec<usize>, cursor: &mut usize, removed: &[usize
     } else {
         *cursor %= keys.len();
     }
+}
+
+/// `BAREMETAL_NATIVE_PROBE_CURSOR_KEEP`: moves the keys whose probe result was rejected as stale
+/// (still in `keys`) to `cursor`, so the next round reads them first. The cursor still advanced
+/// past them, so a texture rejected round after round does not hold the others back.
+#[cfg(target_os = "macos")]
+fn retry_rejected_first(keys: &mut Vec<usize>, cursor: &mut usize, rejected: &[usize]) {
+    if rejected.is_empty() || keys.is_empty() {
+        return;
+    }
+    let mut at = (*cursor).min(keys.len());
+    let mut retry = Vec::with_capacity(rejected.len());
+    for key in rejected {
+        if retry.contains(key) {
+            continue;
+        }
+        let Some(i) = keys.iter().position(|k| k == key) else { continue };
+        keys.remove(i);
+        if i < at {
+            at -= 1;
+        }
+        retry.push(*key);
+    }
+    keys.splice(at..at, retry);
+    *cursor = at;
 }
 
 /// Probes `glyph_keys` whole round-robin from `glyph_cursor`, bounded by `MAX_GLYPH_PROBES` and
@@ -3662,9 +3691,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             remove_from_round(&mut self.blank_keys, &mut self.blank_cursor, &blank_written);
         }
+        let keep = switch::on(switch::PROBE_CURSOR_KEEP);
         for (round, entries) in results.rounds.into_iter().enumerate() {
             let mut last = None;
             let mut remove = std::collections::HashSet::new();
+            let mut rejected = Vec::new();
             let (mut whole, mut spare) = (0, 0);
             for (visited, (job, sample)) in entries.into_iter().enumerate() {
                 if visited >= MIN_SYNC_HOT && whole >= WHOLE_BUDGET { break; }
@@ -3672,6 +3703,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 let Some(t) = self.textures.get_mut(&job.key).filter(|t| job.current(t)) else {
                     #[cfg(target_os = "macos")]
                     baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeStale, 1);
+                    if keep && self.textures.contains_key(&job.key) {
+                        rejected.push(job.key);
+                    }
                     continue;
                 };
                 if apply_probe(t, job.key, (round == 0).then_some(results.serial), sample, &mut dirty, &mut whole, &mut spare) {
@@ -3688,6 +3722,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             keys.retain(|k| !remove.contains(k));
             if keys.is_empty() { *cursor = 0; } else { *cursor %= keys.len(); }
+            retry_rejected_first(keys, cursor, &rejected);
         }
         if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
             SyncCost { probe_offlock: results.elapsed, hot: self.hot_keys.len() as u64, ..Default::default() }
@@ -6078,6 +6113,35 @@ mod offlock_probe_tests {
             if seen.len() == PROBE_JOBS + 7 { break; }
         }
         assert_eq!(seen.len(), PROBE_JOBS + 7);
+    }
+
+    /// `BAREMETAL_NATIVE_PROBE_CURSOR_KEEP`: a probe result rejected as stale is read again first
+    /// next round; with the switch off the cursor passes over it as before.
+    #[test]
+    fn a_rejected_probe_is_retried_first_with_cursor_keep() {
+        let memory = [0x42; 256];
+        for keep in [false, true] {
+            let _on = keep.then(|| switch::force(switch::PROBE_CURSOR_KEEP));
+            let mut t = fixture(&memory, 4);
+            let (_, jobs) = t.probe_jobs();
+            let results = read_probes(jobs);
+            assert_eq!(results.rounds[0].len(), 4);
+            t.textures.get_mut(&1).unwrap().uploads += 1;
+            t.apply_probes(results);
+            let (_, jobs) = t.probe_jobs();
+            let first = jobs.rounds[0].first().map(|j| j.key);
+            if keep {
+                assert_eq!(first, Some(1), "the rejected texture is probed first");
+                assert_eq!(jobs.rounds[0].len(), 4, "every hot texture is still in the round");
+            } else {
+                assert_eq!(first, Some(0), "dev: the cursor passed over the rejected texture");
+            }
+        }
+        let mut keys = vec![10, 11, 12, 13, 14];
+        let mut cursor = 4;
+        retry_rejected_first(&mut keys, &mut cursor, &[11, 99, 11, 13]);
+        assert_eq!(keys, vec![10, 12, 11, 13, 14]);
+        assert_eq!(cursor, 2);
     }
 
     #[test]
