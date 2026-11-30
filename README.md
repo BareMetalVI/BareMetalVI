@@ -46,7 +46,7 @@ The percentages are our own estimates, not measurements. We update them when som
 | Lighting | `███████░░░` | 70% | Bounced light indoors needs the builder (draft #244), which still corrupts geometry; blocky light squares and warm spots remain |
 | Stability in the world | `██████░░░░` | 55% | Crashes 7 to 24 minutes into the world (#366) and during the world load (#227); GPU time-outs |
 | Frame rate in the world | `█░░░░░░░░░` | 10% | About 4 fps against a 30 fps target; costs under the title lock are being measured and cut (#341, #345, #357) |
-| Running without Rosetta (arm64 recompile) | `██░░░░░░░░` | 20% | On `dev` (#160, #263) but paused by the owner and not a supported path; open crashes and memory limits are recorded in #196 |
+| Running without Rosetta (arm64 recompile) | `█████░░░░░` | 50% | Runs natively from statically recompiled code and performs on par with the Rosetta build, but crashes more often; open crashes and memory limits are recorded in #196 |
 | **Overall, toward a playable first hour** | `███████░░░` | **~66%** | |
 
 ### What works
