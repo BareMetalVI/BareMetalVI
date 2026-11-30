@@ -1176,8 +1176,9 @@ impl ComputeBackend for Metal {
 mod tests {
     /// Every queue `create_queue` makes is counted (#20).
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn command_queues_are_counted() {
-        let Ok(metal) = Metal::new() else { return };
+        let metal = Metal::new().expect("a Metal device");
         let before = queues_made();
         let _queues = [metal.create_queue().unwrap(), metal.create_queue().unwrap()];
         assert!(queues_made() >= before + 2);
@@ -1194,10 +1195,7 @@ mod tests {
     const N: usize = 4096;
 
     fn backend() -> Option<Metal> {
-        if !std::path::Path::new(crate::msc::DEFAULT_DYLIB).exists()
-            && !baremetal_core::switches::MSC_DYLIB.is_set()
-        {
-            eprintln!("skipped: Metal Shader Converter not installed");
+        if !crate::msc::test_ready(cfg!(feature = "gpu-tests")) {
             return None;
         }
         Some(Metal::new().unwrap())
@@ -1263,6 +1261,7 @@ mod tests {
     /// and dispatches over the same memory; the CPU waits. B is submitted first, so it is the fence
     /// and not the submission order that makes the result right.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn queue_b_waits_for_queue_a_over_the_same_buffer() {
         let Some(m) = backend() else { return };
         let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
@@ -1306,6 +1305,7 @@ mod tests {
 
     /// `ID3D12Fence::Signal` from the CPU releases a queue that waits (a title Signal / `hold.rs`).
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn cpu_signal_releases_a_waiting_queue() {
         let Some(m) = backend() else { return };
         let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
@@ -1333,6 +1333,7 @@ mod tests {
     /// Many submissions in flight over several queues, chained by fence values, one CPU wait: a
     /// frame's worth of the pattern above (35 submissions, alternating queues, `x = x * 1 + 1`).
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn many_submissions_in_flight_one_wait() {
         let Some(m) = backend() else { return };
         let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
@@ -1394,6 +1395,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn missing_msc_returns_error_instead_of_panicking() {
         let mut m = Metal::new().expect("Metal device available on macOS");
         m.msc = crate::msc::Msc::open("/nonexistent/libmetalirconverter.dylib").map(std::sync::Arc::new);
@@ -1408,6 +1410,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn recommended_working_set_is_nonzero_on_real_hardware() {
         let m = Metal::new().expect("Metal device available on macOS");
         assert!(m.recommended_working_set() > 0);
@@ -1416,6 +1419,7 @@ mod tests {
     /// A pipeline still compiling when the wait ends is not an error: the same call later picks
     /// it up, and nothing is compiled twice.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_pipeline_still_compiling_is_picked_up_later() {
         let Some(m) = backend() else { return };
         let none = std::time::Duration::ZERO;
@@ -1438,6 +1442,7 @@ mod tests {
     /// A fence rewound to 0 on the CPU or GPU and signalled to 1 again keeps waiting for each new
     /// command buffer even though `MTLSharedEvent.signaledValue` only increases.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn rewound_and_repeated_fence_signals_order_work_across_cycles() {
         let Some(m) = backend() else { return };
         let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());

@@ -11,8 +11,8 @@
 //! Like those shaders, the programs reach no title memory by address (they store through a
 //! buffer view of a descriptor table) and read a first lane, so they are lowered with the console
 //! flow in halves (`baremetal_shader`'s `lower/console.rs`); `BAREMETAL_NO_CONSOLE_FLOW=1` runs them
-//! through upstream's lowering instead, where a program it refuses is skipped. Skipped without
-//! the Metal Shader Converter.
+//! through upstream's lowering instead, where a program it refuses is skipped. Needs the
+//! `gpu-tests` feature (a GPU and the Metal Shader Converter).
 
 use super::addr_tests::{CANARY, Fixture, VA_A, halves, title};
 use crate::native::list::NativeList;
@@ -619,6 +619,7 @@ fn a_switch_by_narrowing_exec_then_a_guarded_rewrite_gathered_through_lds() {
 /// dwords across `s_barrier`. Without `wave_id` in bits `24:20`, wave 1 (`threads 32..63`) aliases
 /// wave 0 in LDS and leaves `LDS[32..63]` zero.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn wave32_group_info_bits_20_to_24_keep_two_waves_apart_in_lds() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);

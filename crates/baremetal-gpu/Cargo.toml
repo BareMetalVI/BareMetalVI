@@ -24,6 +24,9 @@ tempfile.workspace = true
 [features]
 # Debugging switches and statistics.
 diagnostics = []
+# Runs the tests that need a GPU and Apple's Metal Shader Converter; without it they show as
+# ignored, and with it a missing converter fails them (#514). `tools/macos/verify.sh` turns it on.
+gpu-tests = []
 
 [lints]
 workspace = true

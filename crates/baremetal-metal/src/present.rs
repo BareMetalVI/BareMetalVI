@@ -515,12 +515,13 @@ mod tests {
     /// Two planes: the first (a smaller picture) scaled to the drawable, the second blended over
     /// it by its alpha: clear where alpha is 0, its own colour where alpha is 1.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_second_plane_is_blended_over_the_first_by_its_alpha() {
         let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
         // A recovery of every flight would signal this test's fence before its present ran.
         let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         use crate::backend::Submission;
-        let Ok(metal) = Metal::new() else { return };
+        let metal = Metal::new().expect("a Metal device");
         let layer = metal.create_layer(4, 4);
         let surface = metal.create_surface(layer.as_ptr()).unwrap();
         let queue = metal.create_queue().unwrap();
@@ -547,11 +548,12 @@ mod tests {
     static PRESENTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_hidden_window_presents_without_a_drawable() {
         let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
         // A recovery of every flight would signal this test's fence before its present ran.
         let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let Ok(metal) = Metal::new() else { return };
+        let metal = Metal::new().expect("a Metal device");
         let layer = metal.create_layer(4, 4);
         let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
         let queue = metal.create_queue().unwrap();
@@ -572,11 +574,12 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn blocking_present_times_out_when_acquisition_never_returns() {
         let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
         // A recovery of every flight would signal this test's fence before its present ran.
         let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let Ok(metal) = Metal::new() else { return };
+        let metal = Metal::new().expect("a Metal device");
         let layer = metal.create_layer(4, 4);
         let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
         let queue = metal.create_queue().unwrap();

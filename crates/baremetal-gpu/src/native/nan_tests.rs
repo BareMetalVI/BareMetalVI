@@ -3,7 +3,7 @@
 //! number, `v_max_f32` and `v_min_f32` give the number, and the clamp gives 0 (RDNA2 in the
 //! console's float mode, the model `semantics_tests` checks on Windows adapters). These check the
 //! same through the Metal Shader Converter, where a pass that kept a NaN would keep it in every
-//! history target it feeds. Skipped without the Metal Shader Converter.
+//! history target it feeds. Needs the `gpu-tests` feature (a GPU and the Metal Shader Converter).
 
 use super::addr_tests::{Fixture, VA_A, dispatch, halves, title, translate_io};
 use crate::native::shaders;
@@ -148,6 +148,7 @@ fn pairs() -> Vec<(u32, u32)> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn nan_operands_give_the_other_number_and_clamp_to_zero_as_on_the_console() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);

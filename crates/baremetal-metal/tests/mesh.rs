@@ -8,11 +8,13 @@ use baremetal_metal::metal::Metal;
 use baremetal_metal::resources::*;
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn mesh_triangle_direct_and_indirect_read_title_memory() {
     triangle_direct_and_indirect(false);
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn mesh_triangle_amplified_direct_and_indirect_read_title_memory() {
     triangle_direct_and_indirect(true);
 }
@@ -195,6 +197,7 @@ fn submit_mesh<'a>(
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn mesh_uav_proves_execution_without_rasterization() {
     for m in backends() {
         let ms = fixture("mesh_exec_ms");
@@ -262,6 +265,7 @@ fn mesh_uav_proves_execution_without_rasterization() {
 
 /// A count written by earlier GPU work gates a three-dword mesh record.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_gpu_count_buffer_limits_indirect_mesh_dispatches() {
     for m in backends() {
         let ms = fixture("mesh_exec_ms");
@@ -298,6 +302,7 @@ fn a_gpu_count_buffer_limits_indirect_mesh_dispatches() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn mesh_fullscreen_constant_fragment_without_stage_in() {
     for m in backends() {
         let ms = fixture("mesh_fullscreen_ms");
@@ -345,6 +350,7 @@ fn mesh_fullscreen_constant_fragment_without_stage_in() {
 
 /// Reproduce the original failure with its unchanged shaders, then vary only culling/winding.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn mesh_culling_matches_winding() {
     for m in backends() {
         let ms = fixture("tri_ms");
@@ -401,11 +407,9 @@ fn mesh_culling_matches_winding() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn converter_reflects_mesh_threadgroups_and_outputs() {
-    if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && !baremetal_core::switches::MSC_DYLIB.is_set()
-    {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if !baremetal_metal::msc::test_ready(cfg!(feature = "gpu-tests")) {
         return;
     }
     let cache = tempfile::tempdir().unwrap();
@@ -454,6 +458,7 @@ fn converter_reflects_mesh_threadgroups_and_outputs() {
 /// pass draws the left half of the target and the second the right half, directly and through
 /// an indirect record the GPU writes; the first pass alone leaves the right half as cleared.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_mesh_pipeline_of_passes_draws_every_pass() {
     for m in backends() {
         let (left, right) = (fixture("mesh_part_ms"), fixture("mesh_part_right_ms"));
@@ -527,6 +532,7 @@ fn a_mesh_pipeline_of_passes_draws_every_pass() {
 /// size Metal itself reports for this shader ("Total mesh size (37888) exceeds the maximum mesh
 /// size allowed (32768)"): the outputs counted in the order they are declared.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn mesh_outputs_at_metals_limit_draw_and_over_it_are_refused_with_metals_count() {
     use baremetal_shader::emit::{METAL_MESH_OUTPUT_BYTES, metal_mesh_bytes};
     for m in backends() {

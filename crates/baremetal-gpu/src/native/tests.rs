@@ -60,10 +60,7 @@ mod title_tests;
 mod volume_tests;
 
 fn host() -> Option<Host> {
-    if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && !baremetal_core::switches::MSC_DYLIB.is_set()
-    {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if !baremetal_metal::msc::test_ready(cfg!(feature = "gpu-tests")) {
         return None;
     }
     Some(Host::new(Metal::new().unwrap()))
@@ -337,6 +334,7 @@ impl Drop for TitlePages {
 /// G-buffer culling programs' 174 MB instance buffer, #258): not one linear run of the pool, so
 /// it was the null view and the shader read zeros. It now wraps the title's own mapping.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_buffer_view_across_title_pages_out_of_pool_order_reads_the_title_mapping() {
     let Some(h) = host() else { return };
     let page = page_size().max(16384);
@@ -385,6 +383,7 @@ fn a_buffer_view_across_title_pages_out_of_pool_order_reads_the_title_mapping() 
 /// the old pages, which belong to something else by then, so shaders read that and wrote into
 /// it (a world run, 2026-11-27: 2,048 such views moved in 300 s). It is followed as a wrap is.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_view_one_pool_run_holds_follows_title_pages_remapped_under_it() {
     let Some(h) = host() else { return };
     let page = page_size().max(16384);
@@ -452,6 +451,7 @@ fn a_view_one_pool_run_holds_follows_title_pages_remapped_under_it() {
 /// next work it submits (`NativeHost::follow_title_pages`), so the view reads the new page, and
 /// then zeros (the null view) once part of its range is unmapped.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_wrapped_view_follows_title_pages_remapped_or_unmapped_under_it() {
     let Some(h) = host() else { return };
     let page = page_size().max(16384);
@@ -517,6 +517,7 @@ fn a_wrapped_view_follows_title_pages_remapped_or_unmapped_under_it() {
 /// pool table once for that range a look, not once an entry, and every copy still follows a
 /// remap (#267 review: 54 copies of the 174 MiB view cost about 3 ms a look).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
     let Some(h) = host() else { return };
     let page = page_size().max(16384);
@@ -592,6 +593,7 @@ const N: usize = 1024;
 /// dst[i] = src[i] * 5 + 7, root views to title memory; the source arrives through a GPU copy and
 /// the destination is cleared first with a GPU fill, all in one list.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn compute_dispatch_writes_title_memory() {
     let Some(h) = host() else { return };
     let pool = Pool::new(&h, 4);
@@ -631,6 +633,7 @@ fn fixture_affine() -> Vec<u8> {
 /// its buffers through a descriptor table. Two submissions on one queue, the second waiting on the
 /// first's fence value (no CPU wait between).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn descriptor_table_buffers_decode_into_metal_heap() {
     let Some(h) = host() else { return };
     let pool = Pool::new(&h, 4);
@@ -696,6 +699,7 @@ fn descriptor_table_buffers_decode_into_metal_heap() {
 /// A title copies view records between heap slots with plain stores (no device call): the
 /// submission mirrors a bound table's entries whose record changed.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn table_records_copied_by_the_title_are_mirrored_at_submission() {
     let Some(h) = host() else { return };
     let pool = Pool::new(&h, 4);
@@ -784,6 +788,7 @@ fn named_for_a_heap(h: &Host) -> [u64; 2] {
 /// naming each entry at each draw made frame time grow with the entries the title fills. Two
 /// entries naming one pool buffer are one allocation, so a dispatch names the heap and that buffer.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_heap_is_named_once_per_encoder() {
     if host().is_none() {
         return;
@@ -799,6 +804,7 @@ fn a_heap_is_named_once_per_encoder() {
 /// per drawing render pass), and the title's pools are in no set of their own (all of title
 /// memory would stay resident).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_heap_is_resident_through_its_set() {
     if host().is_none() {
         return;
@@ -822,6 +828,7 @@ type Vertex = [f32; 8];
 /// that buffer. The entry now shows nothing: the dispatch still runs, and the old buffer stays as
 /// it was.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_view_of_unmapped_memory_no_longer_shows_the_previous_buffer() {
     let Some(h) = host() else { return };
     let pool = Pool::new(&h, 4);
@@ -1052,6 +1059,7 @@ fn vertex(x: f32, y: f32, c: [f32; 4]) -> Vertex {
 /// Clear a render target, draw a triangle with a texture and sampler reached through descriptor
 /// tables (written the title's way, then decoded), and read the pixels back.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn clear_and_draw_into_render_target() {
     let Some(h) = host() else { return };
     const W: usize = 16;
@@ -1152,6 +1160,7 @@ fn clear_and_draw_into_render_target() {
 /// them. Without the twin the unordered view is of the depth texture itself, and the depth test
 /// does not see the compute writes: every pixel failed on this Mac (M4 Pro).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_draw_tests_against_the_depth_compute_wrote_through_an_unordered_view() {
     let Some(h) = host() else { return };
     const W: usize = 16;
@@ -1237,6 +1246,7 @@ fn a_draw_tests_against_the_depth_compute_wrote_through_an_unordered_view() {
 /// read both compute-written depth (surviving a stencil-only clear) and render-cleared depth when
 /// sampled by a render pass with no compute pass in between.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn depth_plane_srvs_and_render_sampled_twins_read_compute_and_depth_writes() {
     let Some(h) = host() else { return };
     const W: usize = 16;
@@ -1358,6 +1368,7 @@ fn depth_plane_srvs_and_render_sampled_twins_read_compute_and_depth_writes() {
 /// represent) is dropped by itself: Metal opens no pass without an attachment, and the value
 /// write recorded with it still runs.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_draw_with_no_render_target_is_dropped_alone() {
     let Some(h) = host() else { return };
     const W: usize = 16;
@@ -1427,6 +1438,7 @@ fn a_draw_with_no_render_target_is_dropped_alone() {
 /// dispatches run: only the first two run, so 256 values are written, not 512 (or none, if the
 /// count were read before the copy).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_count_written_earlier_on_the_gpu_limits_the_indirect_dispatches() {
     let Some(h) = host() else { return };
     let pool = Pool::new(&h, 4);
@@ -1461,6 +1473,7 @@ fn a_count_written_earlier_on_the_gpu_limits_the_indirect_dispatches() {
 /// records one by one do: dispatch records of 2, 0, 8 and 4 groups (12 bytes apart, or 16 with
 /// padding), with no count or a count of 0 to 4 written on the GPU, leave the same values.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn batched_indirect_dispatches_write_what_one_by_one_ones_do() {
     let Some(h) = host() else { return };
     let pool = Pool::new(&h, 4);
@@ -1524,6 +1537,7 @@ fn batched_indirect_dispatches_write_what_one_by_one_ones_do() {
 /// `ExecuteIndirect` of a dispatch: the record is read on the GPU when the dispatch runs, so a copy
 /// earlier in the same list that writes it (as a culling pass would) decides the group count.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn an_indirect_dispatch_reads_a_record_written_earlier_on_the_gpu() {
     let Some(h) = host() else { return };
     let pool = Pool::new(&h, 4);
@@ -1556,6 +1570,7 @@ fn an_indirect_dispatch_reads_a_record_written_earlier_on_the_gpu() {
 /// the gate's GPU address of the record underflows (an overflow check of a debug build). The
 /// root views are in a pool of their own, so nothing else resolves wrong before the gate.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_panic_in_an_open_compute_encoder_reports_its_own_message() {
     if !cfg!(debug_assertions) {
         return;
@@ -1600,6 +1615,7 @@ fn a_panic_in_an_open_compute_encoder_reports_its_own_message() {
 /// A command that names title memory outside every mapped pool is not encoded (no GPU fault) and
 /// is dropped by itself: the value writes, and the dispatch, recorded around it still run.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_command_at_unmapped_title_memory_is_dropped_alone() {
     let Some(h) = host() else { return };
     let pool = Pool::new(&h, 4);
@@ -1635,6 +1651,7 @@ fn a_command_at_unmapped_title_memory_is_dropped_alone() {
 /// A committed buffer's memory is the host's own (no pool holds it): root views and copies into it
 /// reach it while the buffer lives, and are refused as unmapped once it is released.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn root_views_and_copies_reach_committed_buffer_memory() {
     let Some(h) = host() else { return };
     let pool = Pool::new(&h, 1);
@@ -1672,6 +1689,7 @@ fn root_views_and_copies_reach_committed_buffer_memory() {
 /// A dispatch that reads a root parameter nothing was set in is dropped by itself: the value
 /// write recorded before it and the dispatch after it still run (a queue may wait for that value).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_dispatch_with_an_unset_root_parameter_is_dropped_alone() {
     let Some(h) = host() else { return };
     let pool = Pool::new(&h, 4);
@@ -1702,6 +1720,7 @@ fn a_dispatch_with_an_unset_root_parameter_is_dropped_alone() {
 /// not what its shader reads it as) is dropped by itself, not the whole piece: the value write
 /// recorded after it still runs.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_dispatch_the_host_cannot_prepare_is_dropped_alone() {
     let Some(h) = host() else { return };
     let pool = Pool::new(&h, 4);
@@ -1762,6 +1781,7 @@ fn triangle_pipeline(h: &Host) -> Rc<<Metal as GraphicsBackend>::RenderPipeline>
 /// draw is dropped (it has no render target). A dropped dispatch between two dispatches never
 /// ended a pass, and does not start to.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_dropped_command_between_two_dispatches_keeps_them_in_two_passes() {
     let Some(h) = host() else { return };
     let pool = Pool::new(&h, 4);
@@ -1824,6 +1844,7 @@ fn a_dropped_command_between_two_dispatches_keeps_them_in_two_passes() {
 /// when the dispatch is dropped (it reads a root parameter nothing was set in): one encoder for
 /// both would lose the ordering of their pool-buffer accesses the backend keeps between passes.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_dropped_dispatch_between_two_draws_keeps_them_in_two_passes() {
     let Some(h) = host() else { return };
     const W: usize = 16;
@@ -1887,6 +1908,7 @@ fn a_dropped_dispatch_between_two_draws_keeps_them_in_two_passes() {
 /// of a `useResource` per dispatch; a buffer leaves it with its pool. The same work with sets off
 /// names every buffer on every dispatch, and gives the same results.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn pool_buffers_are_resident_through_one_set_per_queue() {
     if host().is_none() {
         return;
@@ -1936,6 +1958,7 @@ fn pool_buffers_are_resident_through_one_set_per_queue() {
 
 /// A pool that goes away takes its buffer out of the set (and does not break the next work).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_released_pool_leaves_the_residency_set() {
     if host().is_none() {
         return;
@@ -1987,6 +2010,7 @@ fn a_released_pool_leaves_the_residency_set() {
 /// The native list snapshots graphics roots, ignores stale vertex/index state, resolves the
 /// 12-byte mesh record through an aliased pool, and reads a prior GPU copy at execution time.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn an_indirect_mesh_reads_a_record_written_earlier_on_the_gpu() {
     let Some(h) = host() else { return };
     let pool = Pool::new(&h, 1);
@@ -2036,6 +2060,7 @@ fn an_indirect_mesh_reads_a_record_written_earlier_on_the_gpu() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn zero_count_commands_are_not_recorded_and_still_check_pipeline() {
     let Some(h) = host() else { return };
     let mut l = NativeList::default();
@@ -2092,6 +2117,7 @@ fn zero_count_commands_are_not_recorded_and_still_check_pipeline() {
 /// pages (`resolve_span` / `resolve_or_alias`), follow page remaps, tolerate partially mapped
 /// reserved `SizeInBytes`, and ignore stale unmapped index bindings on non-indexed draws (#442).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn descending_pool_page_vertex_index_and_blit_spans_render_and_follow_remaps() {
     let Some(h) = host() else { return };
     const W: usize = 16;

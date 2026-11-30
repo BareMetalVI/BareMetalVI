@@ -3,7 +3,7 @@
 //! their `_d16` forms) from LDS, at byte offsets 0 to 3 of a known pattern, and the 16-bit LDS
 //! stores there. A half at byte 3 has its low byte in one dword and its high byte in the next.
 //! The halves straddling two title pages are in `addr_tests` (`*_half_*_straddling_*`).
-//! Skipped without the Metal Shader Converter.
+//! Needs the `gpu-tests` feature (a GPU and the Metal Shader Converter).
 
 use super::addr_tests::{
     Fixture, VA_A, dispatch, halves, title, translate_io, translate_wave, try_translate_native,
@@ -41,6 +41,7 @@ fn check(rows: &[u32]) {
 /// Case A: `global_load_ushort` at byte offsets 0 to 3 of `src` (`s[0:1]`) and `global_load_sshort`
 /// at 3, each result stored to its own 64-dword row of `dst` (`s[2:3]`).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_half_at_a_dwords_last_byte_reads_the_next_dword_in_a_global_load_on_the_gpu() {
     let w = [
         0x3406_0082, // v_lshlrev_b32_e32 v3, 2, v0
@@ -74,6 +75,7 @@ fn a_half_at_a_dwords_last_byte_reads_the_next_dword_in_a_global_load_on_the_gpu
 /// the descriptor of from the title's table, each result stored to its own 64-dword row of a
 /// second raw UAV.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_half_at_a_dwords_last_byte_reads_the_next_dword_in_a_buffer_load_on_the_gpu() {
     const BUFFER: &[u32] = &[
         0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
@@ -176,6 +178,7 @@ fn run_lds(words: &[u32], rows: usize) -> Vec<u32> {
 /// Case C: `ds_read_u16` at byte offsets 0 to 3 of the pattern in LDS and `ds_read_i16` at 3
 /// (#5: the high byte at 3 read 0).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_half_at_a_dwords_last_byte_reads_the_next_dword_in_an_lds_read_on_the_gpu() {
     let w = [
         0x7E14_02FF, 0x4433_2211, // v_mov_b32 v10, 0x44332211
@@ -213,6 +216,7 @@ fn a_half_at_a_dwords_last_byte_reads_the_next_dword_in_an_lds_read_on_the_gpu()
 /// `ds_read_u16_d16_hi` read the half at 3 back into the halves of one register, and
 /// `ds_write_b16` at bytes 16, 21 and 26 (a dword's bytes 0, 1 and 2) stays in its dword.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_half_at_a_dwords_last_byte_writes_the_next_dword_in_an_lds_store_on_the_gpu() {
     let w = [
         0x7E14_02FF, 0xEEEE_EEEE, // v_mov_b32 v10, 0xeeeeeeee

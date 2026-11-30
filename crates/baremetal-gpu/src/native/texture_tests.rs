@@ -1,6 +1,6 @@
 //! Title textures on the native host: textures laid out in the console's tiled layouts in title
 //! memory, detiled into host textures; textures the title places in memory itself; render targets
-//! cleared through the title's views. Our own synthetic texels. Skipped without Metal.
+//! cleared through the title's views. Our own synthetic texels. Needs the `gpu-tests` feature (a GPU).
 
 use super::Pool;
 use crate::native::glue::{self, with_list, with_title};
@@ -1736,9 +1736,9 @@ fn a_target_the_host_cannot_make_does_not_shift_the_ones_after_it() {
 /// write are still noted from the entries that can be, and the rest are skipped, not loaded. Here
 /// the copy-back shows the UAV was noted.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_table_running_into_an_unreadable_page_is_noted_without_a_fault() {
     use baremetal_platform::mem::{Protect, protect};
-    // Skips without the Shader Converter.
     if super::host().is_none() {
         return;
     }
@@ -1801,8 +1801,8 @@ fn a_table_running_into_an_unreadable_page_is_noted_without_a_fault() {
 /// A compute dispatch writes a tiled title texture through a UAV; once its fence value shows, the
 /// title's own memory holds the texels, in the texture's layout (the ocean maps' path, #46).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_texture_compute_writes_is_copied_back_into_title_memory() {
-    // Skips without the Shader Converter.
     if super::host().is_none() {
         return;
     }
@@ -1934,8 +1934,8 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
 /// With copy-back off (the default), what a compute dispatch writes stays in the host texture:
 /// title memory keeps its bytes.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_texture_compute_writes_stays_on_the_gpu_with_copy_back_off() {
-    // Skips without the Shader Converter.
     if super::host().is_none() {
         return;
     }
@@ -2021,6 +2021,7 @@ fn depth_textures_are_not_watched_or_uploaded_from_cpu_memory() {
 
 /// A described RTV binds and clears its selected subresource in the named format.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_render_target_view_selects_its_mip_and_slice() {
     use std::rc::Rc;
     use baremetal_backend::backend::ComputeBackend;
@@ -2569,6 +2570,7 @@ fn copy_resource_and_copy_texture_region_run_on_the_gpu() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_rectangular_color_clear_preserves_texels_outside_the_selected_regions() {
     for (n, (storage_format, view_format, color, pixel)) in [
         (28, 28, [1.0, 0.0, 0.0, 1.0], [255, 0, 0, 255]),
@@ -2912,10 +2914,11 @@ fn a_depth_twin_and_its_depth_plane_hold_the_same_texels() {
 /// create twins on placed UAVs, immediately re-mirror pre-existing heap entries onto the twin, and
 /// round-trip every `(slice, mip)` subresource through the depth plane bit for bit.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn streamed_mips_across_scattered_pool_pages_upload_each_step_without_whole_rereads() {
     use baremetal_platform::mem::{Protect, protect};
 
-    let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+    let metal = baremetal_metal::metal::Metal::new().expect("a Metal device");
     let mut t = Title::new(metal, Default::default());
     const TILE: usize = 64 << 10;
     const POOL_TILES: usize = 32;
@@ -3079,7 +3082,7 @@ fn bench_streamed_texture_sync_pool_reads_and_mip_probes() {
     use std::time::Instant;
     use baremetal_platform::mem::{Protect, next_region, page_size, protect};
 
-    let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+    let metal = baremetal_metal::metal::Metal::new().expect("a Metal device");
     let mut t = Title::new(metal, Default::default());
     const N: usize = 32;
     const TILE: usize = 64 << 10;
@@ -3307,6 +3310,7 @@ fn budget_texture(t: &mut Title<baremetal_metal::metal::Metal>, pool: &Pool, at:
 /// Over budget, only textures no heap entry shows, no recorded or submitted work holds, and that
 /// are filled only from title memory are given up; one named again is made and filled again.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn over_budget_only_textures_nothing_uses_are_given_up_and_come_back() {
     let Some((mut t, pool)) = budget_title() else { return };
     let idle = budget_texture(&mut t, &pool, 0, 0, 0x11);
@@ -3367,6 +3371,7 @@ fn over_budget_only_textures_nothing_uses_are_given_up_and_come_back() {
 /// makes it again and the entry is written then. Until then the entry shows nothing (a draw would
 /// sample transparent black), not what it showed before.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn an_entry_copied_with_plain_stores_gets_an_evicted_texture_back() {
     let Some((mut t, pool)) = budget_title() else { return };
     let gone = budget_texture(&mut t, &pool, 0, 0, 0x66);
@@ -3478,6 +3483,7 @@ fn sampling_list(
 /// stored with plain stores in the table it binds: the texture is made again for that draw, in
 /// that submission (it sampled transparent black, the entry cleared, until the next one).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_texture_given_up_is_back_for_the_draw_whose_table_names_it() {
     let Some((mut t, pool)) = budget_title() else { return };
     let gone = budget_texture(&mut t, &pool, 0, 0, 0x66);
@@ -3492,6 +3498,7 @@ fn a_texture_given_up_is_back_for_the_draw_whose_table_names_it() {
 /// in the submission names through a record the title stored with plain stores, is not given up
 /// at that submission's sync, under the draw.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_texture_the_submission_names_is_not_given_up_under_its_draw() {
     let Some((mut t, pool)) = budget_title() else { return };
     let live = budget_texture(&mut t, &pool, 0, 0, 0x66);
@@ -3504,6 +3511,7 @@ fn a_texture_the_submission_names_is_not_given_up_under_its_draw() {
 /// its queue, even when another submission's sync comes in between (`glue::submit` lets the title
 /// lock go between the two).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_texture_named_by_a_submission_in_flight_is_not_given_up_by_another() {
     let Some((mut t, pool)) = budget_title() else { return };
     let named = budget_texture(&mut t, &pool, 0, 0, 0x66);
@@ -3534,6 +3542,7 @@ fn a_texture_named_by_a_submission_in_flight_is_not_given_up_by_another() {
 /// The budget counts a copy by its size in title memory, once per title texture: views of one
 /// object, in other formats or of other mips, name the object, and share its one host texture.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn views_of_one_texture_share_one_copy_counted_once() {
     use crate::descriptor::View;
     let Some((mut t, pool)) = budget_title() else { return };
@@ -3582,6 +3591,7 @@ fn placed_views_of_one_description_share_one_key() {
 /// inside another's memory each get a host texture of their own, so the copies add up to more
 /// than the title memory under them. The trace's distinct figure counts that memory once.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn textures_over_one_memory_each_hold_a_copy_of_their_own() {
     use crate::native::textures::{distinct_bytes, placed_key};
     let Some((mut t, pool)) = budget_title() else { return };
@@ -3622,6 +3632,7 @@ fn textures_over_one_memory_each_hold_a_copy_of_their_own() {
 
 /// A copy over memory in no title pool is logged as outside them.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_copy_outside_the_titles_pools_is_logged_so() {
     let Some((mut t, _pool)) = budget_title() else { return };
     let own = vec![0u8; 16 * 16 * 4];
@@ -3662,6 +3673,7 @@ fn budget_placed(t: &mut Title<baremetal_metal::metal::Metal>, pool: &Pool, at: 
 /// in another host format gets its own. A GPU write through the sharing key makes the shared
 /// copy the GPU's.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn an_identical_texture_over_the_same_memory_shares_its_copy() {
     let Some((mut t, pool)) = budget_title() else { return };
     let object = budget_texture(&mut t, &pool, 0, 0, 0x11);
@@ -3690,6 +3702,7 @@ fn an_identical_texture_over_the_same_memory_shares_its_copy() {
 /// When the copy a texture shared goes with its title texture, the texture that shared it takes the
 /// copy over: still registered, the same texture, not uploaded again, counted once; a draw reads it.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_texture_sharing_a_released_copy_takes_it_over() {
     let Some((mut t, pool)) = budget_title() else { return };
     let object = budget_texture(&mut t, &pool, 0, 0, 0x66);
@@ -3711,6 +3724,7 @@ fn a_texture_sharing_a_released_copy_takes_it_over() {
 /// A sync checks a bounded share of the covered copies, round-robin: thousands of them are not
 /// all read again at every submission, and every one is checked within a sweep.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_sync_checks_covered_copies_a_share_at_a_time() {
     let Some((mut t, _pool)) = budget_title() else { return };
     // Keys with no copy any more: a check drops them from the set.
@@ -3740,6 +3754,7 @@ fn show(t: &mut Title<baremetal_metal::metal::Metal>, views: &[u32], key: usize)
 /// not (GPU-written). A view of a copy given up, written again at its own address, is not a new
 /// placement and covers nothing.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_placed_copy_another_placement_covers_is_given_up_once_unused() {
     let Some((mut t, pool)) = budget_title() else { return };
     t.covered_clear = false; // Preserve this regression's upstream wait semantics.
@@ -3867,6 +3882,7 @@ fn submit_and_wait_isolated(t: &mut Title<baremetal_metal::metal::Metal>, fence_
 /// submissions that write it, and title memory (which never gets the GPU's result) is not
 /// uploaded over it again.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_placed_compressed_view_over_plain_texels_the_gpu_writes_gets_them_copied() {
     use super::super::textures::switch;
     let _share = switch::force(switch::SHARE);
@@ -3898,6 +3914,7 @@ fn a_placed_compressed_view_over_plain_texels_the_gpu_writes_gets_them_copied() 
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn placed_compressed_view_copy_keeps_its_own_sync_serial_and_expires_past_alias_due() {
     use super::super::textures::switch;
     let _share = switch::force(switch::SHARE);
@@ -3957,6 +3974,7 @@ fn placed_compressed_view_copy_keeps_its_own_sync_serial_and_expires_past_alias_
 /// builds a description's console layout once, not at each question (about 80 us each under
 /// Rosetta, 27 ms a world frame).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn entry_texture_of_a_shader_view_builds_its_layout_once() {
     use crate::descriptor::View;
     let Some((t, pool)) = budget_title() else { return };
@@ -3986,6 +4004,7 @@ fn entry_texture_of_a_shader_view_builds_its_layout_once() {
 /// replaced: constant buffers (capped at 4 KiB), small parameter buffers at the fragment stage's
 /// bounded table offsets, and nothing for an empty, foreign, stale or texture record.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn the_bake_scan_decodes_a_tables_records_under_one_lock() {
     use crate::descriptor::View;
     use crate::native::list::{Binding, NativeList, StageHeapAccess, StageHeapElem};
@@ -4109,6 +4128,7 @@ fn the_bake_scan_decodes_a_tables_records_under_one_lock() {
 /// names a placed copy covered-clear gave up (its entry null): before the draw it is made again,
 /// its entry shows it, and it is kept from being given up again while such draws name it.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_heap_indexed_draw_gets_back_a_covered_texture_its_constants_name() {
     use crate::native::list::Root;
     let Some((mut t, pool)) = budget_title() else { return };
@@ -4395,6 +4415,7 @@ fn a_texture_made_in_layout_undefined_is_gpu_owned_until_the_cpu_writes_it() {
 /// `ps = None`) names their heap indices inside a bound-table CBV (`t0.10`) or small parameter SRV
 /// buffer (`sbuf0.3`).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbufs() {
     use crate::descriptor::View;
     use crate::native::list::{Binding, NativeList, StageHeapAccess, StageHeapElem};

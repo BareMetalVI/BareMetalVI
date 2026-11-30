@@ -1287,8 +1287,9 @@ mod tests {
 
     /// A mesh pipeline is compiled once: a later run finds it in the archive's file.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_mesh_pipeline_is_kept_in_the_archive() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in(&dev, dir.path()).unwrap();
         assert!(first.archived_mesh(&dev, &mesh_descriptor(&dev)).is_none());
@@ -1303,8 +1304,9 @@ mod tests {
     /// What `keep_late` gives a compile refused at its deadline puts the pipeline in the archive's
     /// file: a later run finds it without compiling.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_pipeline_kept_late_is_in_the_archive_for_the_next_run() {
-        let Some(m) = crate::metal::Metal::new().ok() else { return };
+        let m = crate::metal::Metal::new().expect("a Metal device");
         let Some(msc) = m.msc().ok() else { return };
         let (_, lib) = msc.convert(include_bytes!("../tests/affine.dxil"), None).unwrap();
         let descriptor = || {
@@ -1346,8 +1348,9 @@ mod tests {
     /// is not needed afterwards: a second write and a later run still find every pipeline. It
     /// checks the folders the writes made, not the count: other processes write there too.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn writing_the_archive_leaves_no_metal_folders() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         if Scratch::dir().is_none() {
             return;
         }
@@ -1372,8 +1375,9 @@ mod tests {
     /// the newest are kept, B before A by name, and A is deleted. A cap on the number of files
     /// keeps the newest the same way.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn the_cap_keeps_the_newest_archives() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let make = |dir: &std::path::Path| {
             let mut files = Vec::new();
             for (secs, kernel) in [(1000, "run_a_kernel"), (2000, "run_b_kernel_x"), (3000, "run_c_kernel_xy")] {
@@ -1431,8 +1435,9 @@ mod tests {
 
     /// Two archives open at once (an offline warm beside a game run) keep each other's pipelines.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn archives_open_side_by_side_keep_each_others_pipelines() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let warm = Archive::open_in(&dev, dir.path()).unwrap();
         let run = Archive::open_in(&dev, dir.path()).unwrap();
@@ -1450,8 +1455,9 @@ mod tests {
     /// A run that loads the archive keeps it: its own file starts empty and the earlier one is
     /// left for later runs to read.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_later_run_keeps_what_earlier_runs_put_in_the_archive() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in(&dev, dir.path()).unwrap();
         first.compute(&dev, &compute_descriptor(&dev, "first_run"), "a").unwrap();
@@ -1468,8 +1474,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn an_archive_over_the_size_cap_starts_fresh() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in_capped(&dev, dir.path(), u64::MAX).unwrap();
         first.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
@@ -1502,8 +1509,9 @@ mod tests {
     /// whole length (4.6 s in a run before #178), and the compile's add, taking it for writing,
     /// waited for it, and every lookup after the add waited behind it.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_compile_does_not_wait_for_a_write() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let a = Archive::open_in(&dev, dir.path()).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -1524,8 +1532,9 @@ mod tests {
     /// A lookup is not held up by an add (a cold one can take as long as a compile): it searches
     /// all but the archive being added to meanwhile.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_lookup_does_not_wait_for_an_add() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in(&dev, dir.path()).unwrap();
         first.compute(&dev, &compute_descriptor(&dev, "loaded_kernel"), "l").unwrap();
@@ -1551,8 +1560,9 @@ mod tests {
     /// files loaded alone, so during a backlog (the writer holds `changing` nearly all the time)
     /// every pipeline the run had made was a miss, compiled again and queued twice.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_lookup_during_an_add_finds_what_this_run_wrote() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in(&dev, dir.path()).unwrap();
         first.compute(&dev, &compute_descriptor(&dev, "from_an_earlier_run"), "e").unwrap();
@@ -1586,8 +1596,9 @@ mod tests {
     /// A write adds queued pipelines for about its budget only; the rest stay queued, in order,
     /// ahead of what is queued after.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_write_adds_for_its_budget_and_keeps_the_rest_queued() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let a = Archive::open_in(&dev, dir.path()).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -1620,8 +1631,9 @@ mod tests {
     /// archive, a lookup has nothing to search: it is a miss without asking Metal, which Apple
     /// doesn't say how it treats an empty list under `FailOnBinaryArchiveMiss` (#217).
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_lookup_with_nothing_to_search_is_a_miss_without_metal() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let a = Archive::open_in(&dev, dir.path()).unwrap();
         assert_eq!(a.loaded.count(), 0);
@@ -1642,8 +1654,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn compute_archive_hits_after_flush_across_reloaded_libraries() {
-        let Some(m) = crate::metal::Metal::new().ok() else { return };
+        let m = crate::metal::Metal::new().expect("a Metal device");
         let Some(msc) = m.msc().ok() else { return };
         let affine = include_bytes!("../tests/affine.dxil");
         let (_, lib) = msc.convert(affine, None).unwrap();
@@ -1685,8 +1698,9 @@ mod tests {
     /// never added. Metal loses pipelines of an archive that is added to once it was written: of
     /// these it kept one of each, and half of the writes failed.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn converted_pipelines_saved_one_at_a_time_are_all_kept() {
-        let Some(m) = crate::metal::Metal::new().ok() else { return };
+        let m = crate::metal::Metal::new().expect("a Metal device");
         let Some(msc) = m.msc().ok() else { return };
         let lib = |dxil: &[u8]| msc.convert(dxil, None).unwrap().1;
         let function = |lib: &[u8]| {
@@ -1769,8 +1783,9 @@ mod tests {
     /// write. Each write is a file of its own, an earlier one is not written again, and a later
     /// run finds every pipeline.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn pipelines_added_are_written_later_or_at_the_exit_each_in_one_file() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let files = || {
             let mut f: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| (e.path(), std::fs::read(e.path()).unwrap())).collect();
@@ -1855,8 +1870,9 @@ mod tests {
 
     /// Review of #275: a run that misses a little all the time makes fewer files as it goes on.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_long_run_writes_less_often() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let a = Archive::open_in(&dev, dir.path()).unwrap();
         let round = |timed: u32, waited: u64| {
@@ -1879,8 +1895,9 @@ mod tests {
     /// Review of #275: a split stops after its time in a round and goes on in the next, so an exit
     /// does not wait for all of it; and at an exit no part is begun past the exit's time.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_split_goes_on_in_the_next_round_and_an_exit_begins_no_part_late() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let wait = Duration::from_nanos(1);
         let a = most(&dev, dir.path(), 8);
@@ -1919,8 +1936,9 @@ mod tests {
     /// in the next round, in the same archive, so that slow adds do not make small files; an exit
     /// writes what was added by then.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_part_added_slowly_keeps_its_time_and_goes_on_in_its_archive() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let slow = |a: &Arc<Archive>, what: &str, again: Duration| {
             let all = names(what, 4);
             for name in &all {
@@ -1979,8 +1997,9 @@ mod tests {
 
     /// Each lookup counts once, as found or not: one with no file and nothing added to search too.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn lookups_are_counted_once_as_found_or_not() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let looked = |a: &Archive| [0, 1].map(|k| a.looked[k].load(Ordering::Relaxed));
         let a = Archive::open_in(&dev, dir.path()).unwrap();
@@ -2023,8 +2042,9 @@ mod tests {
     /// Metal's compiler service can crash on a big write, so a full archive is written
     /// at once, in a round that would not write yet, and the rest wait for their time.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_full_archive_is_written_at_once_and_another_begun() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let a = most(&dev, dir.path(), 3);
         let names = names("full_batch", 7);
@@ -2039,8 +2059,9 @@ mod tests {
 
     /// A write that crashes the service is split until each part is written: nothing is lost.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_write_that_crashes_the_service_is_split_and_all_are_kept() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let a = most(&dev, dir.path(), 8);
         *a.fault.lock().unwrap() = Some(Box::new(|_, n| n > 2));
@@ -2054,8 +2075,9 @@ mod tests {
     /// One pipeline that crashes the service in any archive costs only itself, and later writes go
     /// on. Another kind of failure is not split.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn only_a_pipeline_that_crashes_the_service_alone_is_lost() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let a = most(&dev, dir.path(), 8);
         let d = dev.clone();
@@ -2079,8 +2101,9 @@ mod tests {
     /// At an exit a failed write is not split past its time, and the writes of full archives count
     /// in the time the adds have (the exit waits 8 s in all).
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn an_exit_keeps_its_time_through_several_writes_and_failed_ones() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let dir = tempfile::tempdir().unwrap();
         let a = most(&dev, dir.path(), 8);
         queue_all(&a, &dev, &names("exit_fails", 4));

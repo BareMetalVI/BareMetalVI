@@ -5184,9 +5184,10 @@ mod tests {
     /// Every mip, array slice and depth slice goes up and comes back where it was: 1D, 2D and 3D,
     /// element sizes 1 to 8, the shapes a world run names (#46).
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn download_undoes_upload_for_every_mip_and_slice() {
         use baremetal_formats::texture::{Desc, Swizzle};
-        let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+        let metal = baremetal_metal::metal::Metal::new().expect("a Metal device");
         use Dimension::{Tex1d, Tex2d, Tex3d};
         // (dimension, DXGI format, element bytes, width, height, depth or layers, mips)
         let shapes = [

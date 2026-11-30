@@ -4,7 +4,8 @@
 #
 # usage: tools/macos/verify.sh [quick|full]
 #
-#   quick  the test suites: CONTRIBUTING.md's two, and baremetal-gpu natively
+#   quick  the test suites: CONTRIBUTING.md's two, and baremetal-gpu, baremetal-metal and
+#          baremetal-rt natively, with the GPU tests on (`--features gpu-tests`, #514)
 #   full   quick + cargo xtask policy + the CI clippy gate for the Windows target (default)
 #
 # Prints one PASS/FAIL line per gate and exits non-zero if any gate failed,
@@ -57,16 +58,32 @@ if [ "$(uname)" = "Darwin" ] && [ ! -f "$MSC" ]; then
     exit 1
 fi
 
-# One test thread for suite-hle and suite-gpu: their tests share process-wide
+# One test thread for suite-hle and the GPU suites: their tests share process-wide
 # memory state, and running them in parallel segfaults (#148).
 run_gate "suite-hle" sh -c \
     "$RUNNER cargo test $HLE_TARGET -p baremetal-hle -p baremetal-loader -p baremetal --locked -- --test-threads=1"
 
 run_gate "suite-shader" sh -c \
-    "$RUNNER cargo test -p baremetal-shader -p baremetal-hle --locked"
+    "$RUNNER cargo test -p baremetal-shader --locked"
 
+# On a Mac, suite-hle is x86_64: the arm64-only tests of baremetal-hle (title::arm64, abi) run
+# here, for the host target. Elsewhere suite-hle is the host target already.
+if [ -n "$HLE_TARGET" ]; then
+    run_gate "suite-hle-arm" sh -c \
+        "$RUNNER cargo test -p baremetal-hle --locked -- --test-threads=1"
+fi
+
+# The tests that need a GPU and the converter are ignored unless the crate's
+# gpu-tests feature is on; with it, a missing converter fails them (#514).
 run_gate "suite-gpu" sh -c \
-    "$RUNNER cargo test -p baremetal-gpu --locked -- --test-threads=1"
+    "$RUNNER cargo test -p baremetal-gpu --features gpu-tests --locked -- --test-threads=1"
+
+run_gate "suite-metal" sh -c \
+    "$RUNNER cargo test -p baremetal-metal --features gpu-tests --locked -- --test-threads=1"
+
+# Runtime tests over lifted images; they build their PE files with Homebrew's llvm and lld.
+run_gate "suite-rt" sh -c \
+    "$RUNNER cargo test -p baremetal-rt --locked -- --test-threads=1"
 
 if [ "$GATE" = "full" ]; then
     run_gate "policy" sh -c \

@@ -91,6 +91,7 @@ fn the_loop_program_translates() {
 
 /// Every lane makes `(lane & 7) + 1` passes, then the loop ends.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn lanes_leave_a_loop_one_at_a_time_after_their_own_passes() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -154,6 +155,7 @@ const PIXEL_LOOP: [u32; 29] = [
 
 /// Every pixel of a triangle over an 8 x 8 target makes the passes its lane should.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn pixel_lanes_leave_a_loop_one_at_a_time_after_their_own_passes() {
     use crate::native::state::Graphics;
     use baremetal_backend::resources::{Format, ResourceBackend, TextureDesc, Topology};
@@ -192,6 +194,7 @@ fn pixel_lanes_leave_a_loop_one_at_a_time_after_their_own_passes() {
 /// passes. Taken for a discard's exit, the loop's end discarded every pixel (and each ran on as a
 /// helper to the iteration limit), so no depth was written and the red covered the target.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn pixels_that_leave_a_loop_through_a_null_export_write_depth() {
     use crate::native::state::Graphics;
     use baremetal_backend::resources::{Format, ResourceBackend, TextureDesc, Topology};

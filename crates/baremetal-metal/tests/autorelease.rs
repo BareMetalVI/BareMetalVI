@@ -34,8 +34,9 @@ fn pool_growth(f: impl FnOnce()) -> isize {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_submission_drains_what_metal_autoreleases() {
-    let Ok(m) = Metal::new() else { return };
+    let m = Metal::new().expect("a Metal device");
     let q = m.create_queue().unwrap();
     let f = m.create_fence(0).unwrap();
     let a = Arena::new(&m, 1);

@@ -15,6 +15,7 @@ use baremetal_metal::resources::*;
 const N: usize = 4096;
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn srv_and_uav_through_a_descriptor_table() {
     for m in backends() {
         let p = m.create_compute_pipeline(&fixture("heap_rw")).unwrap();
@@ -148,6 +149,7 @@ fn d2(f: Format, w: usize, h: usize) -> TextureDesc {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn sample_rgba8_2d() {
     for m in backends() {
         let t = m.create_texture(&d2(Format::Rgba8Unorm, 4, 4)).unwrap();
@@ -179,6 +181,7 @@ fn sample_rgba8_2d() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn sample_rgba16f_and_r32f() {
     let Some(m) = backend() else { return };
     // Exact half floats: 0 = 0x0000, 0.25 = 0x3400, 0.5 = 0x3800, 1 = 0x3C00.
@@ -215,6 +218,7 @@ fn bytes<T>(v: &[T]) -> &[u8] {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn sample_bc1_and_create_every_bc_format() {
     let Some(m) = backend() else { return };
     // 8x8 BC1 = 2x2 blocks: red, green, blue, white (colour0 = RGB565, colour1 = 0, all indices 0).
@@ -279,6 +283,7 @@ fn sample_bc1_and_create_every_bc_format() {
 /// BC3's alpha block with every index 0 is alpha0; BC4 and BC5 read their endpoint 0 (index 0),
 /// with alpha 1 and absent channels 0.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn bc_formats_decode_their_alpha() {
     let Some(m) = backend() else { return };
     let cases: [(Format, Vec<u8>, [f32; 4]); 4] = [
@@ -318,6 +323,7 @@ fn bc_formats_decode_their_alpha() {
 /// Metal's `BC6H_RGBFloat` is the signed format and `BC6H_RGBUfloat` the unsigned one; the host
 /// used the signed one for DXGI 95.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn sample_bc6h_unsigned_and_signed() {
     let Some(m) = backend() else { return };
     let block = (0b00011u128 | 0x100 << 5 | 0x300 << 15).to_le_bytes();
@@ -345,6 +351,7 @@ fn sample_bc6h_unsigned_and_signed() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn sample_2d_array_and_3d() {
     let Some(m) = backend() else { return };
     let mut d = d2(Format::Rgba8Unorm, 4, 4);
@@ -417,6 +424,7 @@ fn sample_2d_array_and_3d() {
 /// given up under the texture budget, or released): zeros, a transparent black texel, not the
 /// texture it showed and not a fault.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn sampling_a_cleared_entry_reads_transparent_black() {
     let Some(m) = backend() else { return };
     let t = m.create_texture(&d2(Format::Rgba8Unorm, 2, 2)).unwrap();
@@ -439,6 +447,7 @@ fn sampling_a_cleared_entry_reads_transparent_black() {
 /// explicit LOD) reads mip 0 whatever the clamp, with or without the flag (M-series, macOS 26;
 /// Metal's `level()` sample takes no clamp).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn an_entrys_min_lod_clamp_keeps_samples_off_finer_mips() {
     let Some(m) = backend() else { return };
     let mut d = d2(Format::Rgba8Unorm, 4, 4);
@@ -460,6 +469,7 @@ fn an_entrys_min_lod_clamp_keeps_samples_off_finer_mips() {
 /// at every bias. Measured, not asserted: a `SampleGrad` reads mip 0 whatever the bias, with or
 /// without the flag (Metal's gradient sample takes no bias).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_sampler_entrys_lod_bias_moves_samples_to_coarser_mips() {
     let Some(m) = backend() else { return };
     let mut d = d2(Format::Rgba8Unorm, 4, 4);
@@ -476,6 +486,7 @@ fn a_sampler_entrys_lod_bias_moves_samples_to_coarser_mips() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn texture_views_and_sampler_filters() {
     let Some(m) = backend() else { return };
     // A 4x4 texture with 3 mips: mip 0 all 0, mip 1 (2x2) all 200, mip 2 all 50. A view of mip 1 only.
@@ -568,6 +579,7 @@ fn texture_views_and_sampler_filters() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn texture_over_zero_copy_memory() {
     let Some(m) = backend() else { return };
     let a = Arena::new(&m, 2);
@@ -615,6 +627,7 @@ fn texture_over_zero_copy_memory() {
 /// bits, alpha the top one); `ABGR4Unorm` has alpha in the low nibble and red in the top one, where
 /// DXGI's `B4G4R4A4_UNORM` has blue low and alpha top.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn packed_16_bit_channel_order() {
     let Some(m) = backend() else { return };
     let rgba = [[0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -633,6 +646,7 @@ fn packed_16_bit_channel_order() {
 /// replaced allocations from the heap's residency set before dropping them, and dropping the
 /// heap detaches all remaining allocations cleanly.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn heap_overwrite_detaches_replaced_residency_allocations() {
     for m in backends() {
         let heap = m.create_heap(HeapKind::Resource, 4).unwrap();
@@ -658,6 +672,7 @@ fn heap_overwrite_detaches_replaced_residency_allocations() {
 const INDIRECT_ARENA: usize = 48 * 1024;
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn indirect_dispatch_reads_its_group_counts_from_title_memory() {
     for m in backends() {
         let p = m.create_compute_pipeline(&fixture("heap_rw")).unwrap();
@@ -722,6 +737,7 @@ fn indirect(m: &Metal, record: [u32; 3]) -> Vec<u32> {
 /// A record that asks for more than 2^22 groups in all is what its writer left unfinished there:
 /// it dispatches nothing (Metal would run it, for as long as it takes).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn an_indirect_dispatch_past_the_most_groups_runs_nothing() {
     for m in backends() {
         let half = (N / 128) as u32;
@@ -737,6 +753,7 @@ fn an_indirect_dispatch_past_the_most_groups_runs_nothing() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_count_buffer_limits_the_indirect_dispatches_that_run() {
     for m in backends() {
         let p = m.create_compute_pipeline(&fixture("heap_rw")).unwrap();
@@ -780,6 +797,7 @@ fn a_count_buffer_limits_the_indirect_dispatches_that_run() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn zero_sized_dispatch_and_blit_do_not_fail_validation() {
     for m in backends() {
         let p = m.create_compute_pipeline(&fixture("heap_rw")).unwrap();
@@ -818,8 +836,9 @@ fn zero_sized_dispatch_and_blit_do_not_fail_validation() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn texture_blit_ops_copy_between_textures_and_buffers() {
-    let Ok(m) = Metal::new() else { return };
+    let m = Metal::new().expect("a Metal device");
     let q = m.create_queue().unwrap();
     let f = m.create_fence(0).unwrap();
     let a = Arena::new(&m, 0x20000);
@@ -933,6 +952,7 @@ fn fill(m: &Metal, dxil: &[u8], tex: &<Metal as ResourceBackend>::Texture, k: &[
 /// A view with a component mapping (D3D12's `Shader4ComponentMapping`, as the host gives it):
 /// red reads alpha, green a forced 1, blue red, alpha a forced 0.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_view_samples_through_its_component_mapping() {
     let Some(m) = backend() else { return };
     let t = m.create_texture(&d2(Format::Rgba8Unorm, 4, 4)).unwrap();
@@ -951,6 +971,7 @@ fn a_view_samples_through_its_component_mapping() {
 /// A title's R9G9B9E5 view over an R32_UINT texture compute writes (fix 5): Metal casts the
 /// integer texture to `RGB9E5Float`, and a sample of the view decodes the bits the dispatch stored.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn an_rgb9e5_view_reads_what_compute_stored_as_r32_uint() {
     let Some(m) = backend() else { return };
     let mut d = d2(Format::R32Uint, 4, 4);
@@ -972,6 +993,7 @@ fn an_rgb9e5_view_reads_what_compute_stored_as_r32_uint() {
 /// The B5G5R5A1 sun-mask lead: a compute store into a `BGR5A1Unorm` texture through a converted
 /// shader lands, quantized to 5 bits a channel.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_compute_store_into_bgr5a1() {
     let Some(m) = backend() else { return };
     let mut d = d2(Format::Bgr5a1Unorm, 8, 8);
@@ -993,6 +1015,7 @@ fn a_compute_store_into_bgr5a1() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_split_producers() {
     let Some(m) = backend() else { return };
     let p = m.create_compute_pipeline(&fixture("heap_rw")).unwrap();

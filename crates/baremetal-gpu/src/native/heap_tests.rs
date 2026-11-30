@@ -108,6 +108,7 @@ const COVER: &[u32] = &[
 /// to green. Before, the converter refused the pair (`TEXCOORD6` was taken for written), and the
 /// copy then overwrote `HALF6` with `HALF2` (green 64).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn an_extra_parameter_beside_a_half_of_its_index_links_with_its_own_values() {
     let mut vs_words = COVER.to_vec();
     let at = vs_words.iter().position(|&w| w == 0xF800_08CF).unwrap(); // before exp pos0
@@ -175,6 +176,7 @@ const PS_HEAP: &[u32] = &[
 
 /// A pixel shader indexing the heap itself is not refused, and reads the entry it names.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_pixel_shader_loads_a_texture_by_heap_index() {
     let (vs, ps) = (translate(HwStage::Vs, COVER), translate(HwStage::Ps, PS_HEAP));
     assert!(ps.heap && !vs.heap);
@@ -207,6 +209,7 @@ const PS_STORE: &[u32] = &[
 /// viewport; dropped, the masks stay empty and no local light reaches the scene. Without a
 /// viewport nothing says where to draw: that one is skipped, and what follows it still runs.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_draw_with_no_render_target_runs_and_writes_through_its_unordered_view() {
     let (vs, ps) = (translate(HwStage::Vs, COVER), translate(HwStage::Ps, PS_STORE));
     assert!(ps.heap);
@@ -274,6 +277,7 @@ const PS_ATOMIC_3D: &[u32] = &[
 /// texture took the OR at slice 0 whatever slice the shader named (a store reached the slice), so
 /// the lighting's cluster grid kept only its reset slice and no local light reached a room (#54).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_targetless_draw_ors_into_a_3d_unordered_view() {
     let (vs, ps) = (translate(HwStage::Vs, COVER), translate(HwStage::Ps, PS_ATOMIC_3D));
     assert!(ps.heap);
@@ -314,6 +318,7 @@ fn a_targetless_draw_ors_into_a_3d_unordered_view() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_pixel_shader_reads_the_heap_entry_after_masking_the_address_carry() {
     // Address entry 1 explicitly, then run the same image load and export as PS_HEAP.
     let mut words = vec![
@@ -368,6 +373,7 @@ const RED: &[u32] = &[
 
 /// A vertex shader indexing the heap itself (base in s2) reads the entry it names.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_vertex_shader_loads_a_texture_by_heap_index() {
     let vs = translate(HwStage::Vs, &with_heap_scale(COVER, 2));
     let ps = translate(HwStage::Ps, RED);
@@ -381,6 +387,7 @@ fn a_vertex_shader_loads_a_texture_by_heap_index() {
 /// A mesh shader indexing the heap itself (base in s10, user data 2 of a mesh program) reads the
 /// entry it names: the heap is bound for the mesh stage.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_mesh_shader_loads_a_texture_by_heap_index() {
     let ms = translate(HwStage::Vs, &with_heap_scale(super::mesh_tests::TRIANGLE, 10));
     let ps = translate(HwStage::Ps, RED);
@@ -451,6 +458,7 @@ const CS_HEAP: &[u32] = &[
 /// A compute program that indexes the heap through an undeclared user SGPR is translated with
 /// that SGPR as the heap, is not refused, and reads the entry it names.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_compute_shader_loads_a_texture_by_heap_index() {
     // A raw UAV (kind 3) in a table (root type 3) at user data 4, slot 0.
     let mut uav = [0u8; 32];
@@ -537,6 +545,7 @@ const CS_ATOMIC_SUB: &[u32] = &[
 /// `buffer_atomic_sub` has no DXIL operation; it runs as an add of the negated data, which leaves
 /// the same dword and returns the same old value, wrapping below zero as the console does.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_buffer_atomic_sub_leaves_the_difference_and_returns_the_old_value() {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
@@ -600,6 +609,7 @@ fn cs_load_then_swap(at: u32) -> Vec<u32> {
 /// a view the console reads 0 and its atomics write nothing and return 0, as its loads and stores
 /// do.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_swap_agrees_with_a_load_of_the_same_dword_inside_a_view_and_past_its_end() {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
@@ -678,6 +688,7 @@ const CS_APPEND: &[u32] = &[
 /// Lanes that append to one count at once all get in: each try, the lane whose swap finds what it
 /// loaded wins and the others load again. The count is the lanes, and no lane runs out of tries.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn lanes_that_swap_one_count_at_once_all_append() {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
@@ -751,6 +762,7 @@ const CS_APPEND_64: &[u32] = &[
 /// eight waves of 32. Each of the eight counts is appended to by 32 lanes, eight from each
 /// console wave.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn lanes_of_split_waves_that_swap_counts_at_once_all_append() {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
@@ -810,6 +822,7 @@ const CS_HEAP_BUFFER: &[u32] = &[
 /// stored); once the title writes one, the mirrored write brings the table's dword up to date
 /// and the stores land.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_compute_shader_stores_through_a_buffer_view_it_takes_from_the_heap() {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
@@ -854,6 +867,7 @@ fn a_compute_shader_stores_through_a_buffer_view_it_takes_from_the_heap() {
 /// in a bound table and a view was mirrored there, so the next submission mirrors it: its
 /// view-stride dword goes to 0 and the shader reads the null view, not the old buffer.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_heap_record_the_title_zeroes_with_plain_stores_reads_the_null_view_at_the_next_dispatch() {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
@@ -918,6 +932,7 @@ const CS_TABLE_STORE: &[u32] = &[
 /// program's stores, as the console's NUM_RECORDS 0 does: nothing lands in the buffer the entry
 /// showed before, nor in the host's null view.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn stores_through_a_null_buffer_uav_in_a_table_are_dropped() {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
@@ -1000,6 +1015,7 @@ const CS_UAV_SIZE: &[u32] = &[
 /// at all with 0, and the title's sun-shadow min/max program then lit or shadowed whole 16x16
 /// tiles: halfwave50/VIctory-macOS-halfwave50 0f3ed38.)
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_size_query_of_a_writable_image_reads_its_size() {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
@@ -1069,6 +1085,7 @@ const CS_NULL_TEST_DATA: &[u32] = &[
 /// descriptor read only as data (the view-address table): a 5x8 view is no null descriptor, an
 /// entry never written is one.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_null_test_of_view_addresses_tells_a_view_from_an_empty_entry() {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
@@ -1135,6 +1152,7 @@ const CS_SIZE: &[u32] = &[
 /// rule of `Lower::descriptor_data` takes for a null view. The view of no resource used to leave
 /// the entry as it was, showing the texture's size.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_texture_entry_never_written_or_null_has_size_0() {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
@@ -1194,6 +1212,7 @@ fn a_texture_entry_never_written_or_null_has_size_0() {
 /// `R32G32B32A32_FLOAT` view, an `R32_UINT` view, and an `R8G8B8A8_UNORM` view write and read back
 /// through the same heap entry that `buffer_store_dwordx4` writes (`#255`).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
     // Table at s4: entry 0 (dwords 0..4) is the tested UAV, entry 1 (dwords 4..8) is a raw output UAV.
     // Lane 0 stores `[v1..v4]` to element 1 of entry 0 with `buffer_store_format_xyzw ... idxen`,
@@ -1577,6 +1596,7 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
 /// slot and after overwriting a previously promoted slot. The record count a program reads (dword 2
 /// as a number) is the view's own 8 from the view addresses, not the empty texture's width (#203).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn wrong_typed_buffer_scan_reads_zero_without_crashing() {
     // Entry 0 (dwords 0..4) is a read-only SRV `Buffer<float4>`, entry 1 (dwords 8..12) is a raw output UAV.
     const CS_FMT_SRV_LOAD: &[u32] = &[
@@ -1924,6 +1944,7 @@ const CS_TABLE_SCC_CARRY: &[u32] = &[
 ];
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_compute_shader_loads_a_texture_with_scc_carry() {
     // SRV range (kind 2) of 2 textures at dwords 0..16, and raw UAV (kind 3) at dword 16, in
     // table (root type 3) at user data 4, slot 0.
@@ -1984,6 +2005,7 @@ const CS_VIEW_ADDRESS: &[u32] = &[
 /// buffer view in the heap (#306). The native host bound no such table and refused the program
 /// ("needs view addresses or write marks"), as it did 7 compute programs of the world.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_compute_shader_reads_title_memory_at_a_heap_views_address() {
     // A raw UAV and a raw SRV (kinds 3 and 0) in a table (root type 3) at user data 4.
     let record = |kind: u8, offset: u8, register: u8| {
@@ -2056,6 +2078,7 @@ const CS_STRIDES_AND_ADDRESSES: &[u32] = &[
 ];
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_compute_shader_reads_both_the_view_strides_and_the_view_addresses() {
     // A raw SRV (kind 0) in a table (root type 3) at user data 4.
     let mut record = [0u8; 32];
@@ -2125,6 +2148,7 @@ fn a_compute_shader_reads_both_the_view_strides_and_the_view_addresses() {
 /// elements), with a 4-byte decoy at entry 1, verifies that the element size comes from the host's
 /// `VIEW_STRIDES` table at `table_base + descriptor_offset` and reads `0` past `NumElements`.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() {
     const CS_INDEXED_TABLE_SRV: &[u32] = &[
         0xBE84_0300, // s_mov_b32 s4, s0
@@ -2311,6 +2335,7 @@ fn view_address_program_translates_without_a_gpu() {
 /// heap's view addresses, made from the heap as it is at the first such dispatch and kept current
 /// by later mirrored writes (the D3D12 host's `view_addresses`).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_compute_shader_reads_view_addresses_on_the_gpu() {
     let cs = view_address_program();
     let Some(mut t) = title() else { return };
@@ -2363,6 +2388,7 @@ fn a_compute_shader_reads_view_addresses_on_the_gpu() {
 /// the view used to be null (nothing read, nothing written). Then the title maps another pool's
 /// page into the range: the next mirrored write of the view reaches that page.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_buffer_view_over_pages_of_two_pools_reaches_both_on_the_gpu() {
     use crate::native::memory::{PoolInfo, PoolObserver};
     use baremetal_metal::mem::Alias;
@@ -2434,6 +2460,7 @@ fn a_buffer_view_over_pages_of_two_pools_reaches_both_on_the_gpu() {
 /// the pages mapped at that time. Without `NativeHost::refresh_spans` the entry kept the null
 /// view, then the first buffer made for the range (zeros where pages came later).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_heap_entry_outside_every_table_shows_pages_mapped_after_the_view_was_made() {
     use crate::native::memory::{PoolInfo, PoolObserver};
     use baremetal_metal::mem::Alias;
@@ -2538,6 +2565,7 @@ const CS_HEAP_SAMPLE_LZ: &[u32] = &[
 /// applies an entry's clamp only to samples that pick their own level, so the translator raises
 /// the level to the clamp the view-stride table holds; before, this read mip 0 (0.0).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_sample_at_level_zero_reads_no_finer_mip_than_the_views_clamp() {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
@@ -2608,6 +2636,7 @@ const CS_NULL_TEST: &[u32] = &[
 /// rebuilt, so the program took it for null and sized it 0 (the console's dword 1 holds a nonzero
 /// format as well).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn an_image_whose_width_bits_in_dword_1_are_0_is_no_null_descriptor() {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
@@ -2661,6 +2690,7 @@ fn an_image_whose_width_bits_in_dword_1_are_0_is_no_null_descriptor() {
 /// (`view_addresses == true`) still keeps its own `ps` binding on `Title::make_render`, rather
 /// than falling back to the vertex shader's `root` bytes at fragment `buffer(2)` (#410).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_pixel_shader_with_only_view_addresses_gets_its_own_fragment_root() {
     let mut vs_words = vec![
         // Read s4 so the vertex shader keeps its 2-dword root-constant block (`0xDEAD_BEEF` x 2).
@@ -2814,11 +2844,9 @@ fn a_pixel_shader_with_only_view_addresses_gets_its_own_fragment_root() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn encoder_residency_scopes_bounded_passes_and_batches_bindless_passes() {
-    if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && !baremetal_core::switches::MSC_DYLIB.is_set()
-    {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if !baremetal_metal::msc::test_ready(cfg!(feature = "gpu-tests")) {
         return;
     }
     let mut t = Title::new(
@@ -3072,10 +3100,7 @@ fn encoder_residency_scopes_bounded_passes_and_batches_bindless_passes() {
 #[test]
 #[ignore = "benchmark: cargo test -p baremetal-gpu per_encoder_residency_10k_textures_benchmark -- --ignored --nocapture"]
 fn per_encoder_residency_10k_textures_benchmark() {
-    if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && !baremetal_core::switches::MSC_DYLIB.is_set()
-    {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if !baremetal_metal::msc::test_ready(cfg!(feature = "gpu-tests")) {
         return;
     }
     let mut t = Title::new(
@@ -3261,6 +3286,7 @@ const CS_TYPED_ATOMIC_ADD: &[u32] = &[
 /// fix `write_typed_buffer` gave such views a raw entry with no texture:
 /// loads read 0 and stores went nowhere.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn typed_views_that_start_inside_a_16_byte_unit_read_and_write_the_titles_elements() {
     let mut uav0 = [0u8; 32];
     uav0[0] = 0x41;
@@ -3421,6 +3447,7 @@ const TYPED_CASES: &[(&str, u32, usize, usize, char)] = &[
 /// (the 16-byte unit), far below the metadata's 255. A view inside an element keeps the old
 /// raw-entry behaviour: loads read 0 and stores go nowhere.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn typed_views_of_every_format_and_offset_keep_to_their_own_elements() {
     let mut uav0 = [0u8; 32];
     uav0[0] = 0x41;
@@ -3596,6 +3623,7 @@ const STORE_DWORDX4: [u32; 2] = [0xE078_2000, 0x8003_0100];
 /// (`VIEW_STRIDES`), which only the D3D12 host bound then; the native host now binds it too
 /// (`NativeHost::view_strides`, #264), and every row stores all 128.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn formatted_and_dword_stores_through_structured_and_typed_buffer_views() {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
@@ -3652,6 +3680,7 @@ fn formatted_and_dword_stores_through_structured_and_typed_buffer_views() {
 /// own, and read back from its first element; a row no copy reaches keeps the fill. The dispatch
 /// adds 5 to element 1 of the view (`CS_TYPED_ATOMIC_ADD`): the copy shows the value after it.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn the_irradiance_cache_trace_copies_a_view_after_the_dispatch_that_writes_it() {
     use crate::native::host::EntryView;
     use crate::native::ic_trace::{ROW_WORDS, UNWRITTEN, copy_view, view_words};
@@ -3719,6 +3748,7 @@ fn the_irradiance_cache_trace_copies_a_view_after_the_dispatch_that_writes_it() 
 /// at creation ("Unsupported i64 atomic operation", #117). The lock words the host binds start
 /// free. On a GPU with the atomics the program keeps them and needs no lock words.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_64_bit_image_atomic_makes_a_pipeline_on_this_gpu() {
     const CS_UMAX_64: &[u32] = &[
         0xBE8A_0304, // s_mov_b32 s10, s4
@@ -3758,6 +3788,7 @@ fn a_64_bit_image_atomic_makes_a_pipeline_on_this_gpu() {
 ///    `take_ready_memory` returns the `RawMemory` to be freed on the host thread after Metal's
 ///    no-copy deallocator fires (`freed`).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn own_buffer_released_while_metal_cb_is_in_flight_stays_mapped_and_clears_heap() {
     use baremetal_backend::backend::ComputeBackend;
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
@@ -3941,6 +3972,7 @@ fn wrong_maxima(write: &[u32], target: bool) -> Option<(usize, usize)> {
 /// that replaces the lock words (`emit`, "Ordered atomics"): every texel holds the exact maximum,
 /// also where the overlapping pixels cover other samples of it.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn own_pixel_64_bit_maxima_are_exact_without_locks() {
     // image_atomic_umax v[6:7], v[0:1], s[4:11] dmask:0x3 dim:2D
     let umax = [0xF05C_1308, 0x0001_0600];

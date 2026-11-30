@@ -1,7 +1,7 @@
 //! #321 on Metal: on RDNA2 (GFX10.3) VOP3 0x140 and VOP2 0x006 are `v_fma_legacy_f32` and
 //! `v_fmac_legacy_f32`, one rounding with DX9's zero rule, where GFX10.1 had `v_mad_legacy_f32`
-//! and `v_mac_legacy_f32` (`llvm-mc -mcpu=gfx1030` and `gfx1010`). Skipped without the Metal
-//! Shader Converter.
+//! and `v_mac_legacy_f32` (`llvm-mc -mcpu=gfx1030` and `gfx1010`). Needs the `gpu-tests`
+//! feature (a GPU and the Metal Shader Converter).
 
 use super::addr_tests::{Fixture, VA_A, dispatch, halves, title, translate_io};
 use crate::native::shaders;
@@ -10,6 +10,7 @@ use crate::native::shaders;
 const DST: usize = 0x6_0000;
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn the_legacy_multiply_adds_round_once_and_keep_dx9_zeros() {
     // (1 + 2^-12)^2 - 1 is 2^-11 + 2^-24 exactly (0x3a000400); rounding the product first loses
     // the 2^-24 (0x3a000000). Each result goes to its own 64-dword row of `dst`.

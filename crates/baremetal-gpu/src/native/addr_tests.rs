@@ -4,8 +4,8 @@
 //! the GPU. They read and write title memory at addresses they compute (a global load, a scalar load
 //! through a pointer loaded from memory, global stores through an SGPR base and through a VGPR pair,
 //! an atomic), at title addresses no CPU pointer is at: the pool is shown to the title at addresses
-//! the process never mapped, and the results are read from the pool's own mapping. Skipped without
-//! the Metal Shader Converter.
+//! the process never mapped, and the results are read from the pool's own mapping. Needs the
+//! `gpu-tests` feature (a GPU and the Metal Shader Converter).
 
 use crate::native::list::NativeList;
 use crate::native::memory::{PoolInfo, PoolObserver};
@@ -225,10 +225,7 @@ pub(super) fn try_translate_native(
 }
 
 pub(super) fn title() -> Option<Title<Metal>> {
-    if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && !baremetal_core::switches::MSC_DYLIB.is_set()
-    {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if !baremetal_metal::msc::test_ready(cfg!(feature = "gpu-tests")) {
         return None;
     }
     Some(Title::new(
@@ -331,6 +328,7 @@ fn prepare_computed(f: &Fixture, src_at: usize, dst_at: usize) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn computed_addresses_read_and_write_the_pool_at_its_title_addresses() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -348,6 +346,7 @@ fn computed_addresses_read_and_write_the_pool_at_its_title_addresses() {
 /// `s_absdiff_i32` on the GPU: |S0 - S1| of the 32-bit (wrapping) difference read as signed,
 /// SCC whether it is not 0 (RDNA2 ISA, SOP2).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn absdiff_is_the_magnitude_of_the_signed_difference_on_the_gpu() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -374,6 +373,7 @@ fn absdiff_is_the_magnitude_of_the_signed_difference_on_the_gpu() {
 /// `s_sext_i32_i8` and `s_sext_i32_i16` of s2 on the GPU: the low byte and the low half
 /// sign-extended to 32 bits (RDNA2 ISA, SOP1), stored to dst and dst + 256.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn scalar_sign_extensions_on_the_gpu() {
     const SEXT: &[u32] = &[
         0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
@@ -405,6 +405,7 @@ fn scalar_sign_extensions_on_the_gpu() {
 /// v2 = the lane index compares the value two lanes over in the quad with the lane's own, so
 /// lanes 0 and 1 of each quad hold 1 and lanes 2 and 3 hold 0.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_compare_with_dpp_reads_the_quad_neighbour_on_the_gpu() {
     const DPP_CMP: &[u32] = &[
         0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
@@ -430,6 +431,7 @@ fn a_compare_with_dpp_reads_the_quad_neighbour_on_the_gpu() {
 /// read 0. Before, the load was refused and its value dropped, so a program using it ran on
 /// without the table (a colour grading LUT of one value).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_buffer_load_through_a_descriptor_around_the_code_table_reads_it_on_the_gpu() {
     const CODE_TABLE: &[u32] = &[
         0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
@@ -457,6 +459,7 @@ fn a_buffer_load_through_a_descriptor_around_the_code_table_reads_it_on_the_gpu(
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn compares_with_16bit_dpp_vcmpx_and_class_run_on_the_gpu() {
     // Input words at `VA_A + 0x1000` (`s[2:3]`): each lane loads its own pre-built dword into `v2`
     // (with junk in the upper 16 bits to verify `half_src` masks low 16 bits), and writes its
@@ -571,6 +574,7 @@ fn compares_with_16bit_dpp_vcmpx_and_class_run_on_the_gpu() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_fragment_buffer_reads_the_pool_and_checks_record_bounds_in_guessed_and_described_pipelines() {
     let vertex = SCREEN_TRIANGLE;
     let pixel = [
@@ -601,17 +605,13 @@ fn a_fragment_buffer_reads_the_pool_and_checks_record_bounds_in_guessed_and_desc
     meta[0x10] = 0x41;
     meta[0x14] = 2; // Root constants in slot 0.
     let ps = translate(HwStage::Ps, &pixel, &meta);
-    use baremetal_metal::msc::{DEFAULT_DYLIB, Msc};
-    if !std::path::Path::new(DEFAULT_DYLIB).exists() && !baremetal_core::switches::MSC_DYLIB.is_set() {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    use baremetal_metal::msc::Msc;
+    if !baremetal_metal::msc::test_ready(cfg!(feature = "gpu-tests")) {
         return;
     }
     let layout = crate::native::list::Binding::of(&ps).layout().unwrap();
     Msc::open_default().convert_with(&ps.dxil, None, Some(&layout), false).unwrap();
-    let Ok(metal) = Metal::new() else {
-        eprintln!("skipped the draw: no Metal device");
-        return;
-    };
+    let metal = Metal::new().expect("a Metal device");
     let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
     let f = Fixture::new(&t);
     f.put(20, &[1.0f32]); // base + 4
@@ -673,6 +673,7 @@ pub(super) const SCREEN_TRIANGLE: [u32; 13] = [
 /// 63 inside a later whole-wave section (and shifted there by a scalar step) and after it:
 /// (39 >> 1, 39) out as unorm bytes.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_pixel_wave_maximum_read_at_its_last_lane_is_drawn() {
     let pixel = [
         0x7E00_02A7, // v_mov_b32_e32 v0, 39
@@ -707,15 +708,10 @@ fn a_pixel_wave_maximum_read_at_its_last_lane_is_drawn() {
         shaders::translate(&c).unwrap()
     };
     let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
-    use baremetal_metal::msc::{DEFAULT_DYLIB, Msc};
-    if !std::path::Path::new(DEFAULT_DYLIB).exists() && !baremetal_core::switches::MSC_DYLIB.is_set() {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if !baremetal_metal::msc::test_ready(cfg!(feature = "gpu-tests")) {
         return;
     }
-    let Ok(metal) = Metal::new() else {
-        eprintln!("skipped the draw: no Metal device");
-        return;
-    };
+    let metal = Metal::new().expect("a Metal device");
     let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
     let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
     let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "wave maximum") else {
@@ -741,6 +737,7 @@ fn a_pixel_wave_maximum_read_at_its_last_lane_is_drawn() {
 /// program was refused before. Lowering test:
 /// `baremetal-shader`'s `gfx_refusal_tests::a_32_lane_pixel_program_moving_a_mask_and_data_at_once_translates`.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn() {
     let pixel = [
         0xBE89_037E, // s_mov_b32 s9, exec_lo (a 32-lane program)
@@ -765,15 +762,10 @@ fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn() {
         shaders::translate(&c).unwrap()
     };
     let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
-    use baremetal_metal::msc::DEFAULT_DYLIB;
-    if !std::path::Path::new(DEFAULT_DYLIB).exists() && !baremetal_core::switches::MSC_DYLIB.is_set() {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if !baremetal_metal::msc::test_ready(cfg!(feature = "gpu-tests")) {
         return;
     }
-    let Ok(metal) = Metal::new() else {
-        eprintln!("skipped the draw: no Metal device");
-        return;
-    };
+    let metal = Metal::new().expect("a Metal device");
     let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
     let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
     let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "mask and data") else {
@@ -800,6 +792,7 @@ fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn() {
 /// checks that VCC is the compare's mask, not how a console wave's upper 32 lanes read it.) Lowering test:
 /// `baremetal-shader`'s `gfx_refusal_tests::a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_translates`.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn() {
     let pixel = [
         0xBE8A_047E, // s_mov_b64 s[10:11], exec (a wave64 program)
@@ -822,15 +815,10 @@ fn a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn() {
         shaders::translate(&c).unwrap()
     };
     let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
-    use baremetal_metal::msc::DEFAULT_DYLIB;
-    if !std::path::Path::new(DEFAULT_DYLIB).exists() && !baremetal_core::switches::MSC_DYLIB.is_set() {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if !baremetal_metal::msc::test_ready(cfg!(feature = "gpu-tests")) {
         return;
     }
-    let Ok(metal) = Metal::new() else {
-        eprintln!("skipped the draw: no Metal device");
-        return;
-    };
+    let metal = Metal::new().expect("a Metal device");
     let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
     let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
     let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "mask swapped into vcc") else {
@@ -854,6 +842,7 @@ fn a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn() {
 /// in its root constants: the page table is bound for the vertex stage. Read as zeros (no table),
 /// the triangle would have no area and nothing would be drawn.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn guessed_vertex_buffer_reads_the_pool() {
     let vertex = [
         0x8004_9000, // s_add_u32 s4, s0, 16
@@ -921,6 +910,7 @@ fn guessed_vertex_buffer_reads_the_pool() {
 /// the pool from the root address on read the pool's own next bytes there (the canary): the
 /// triangle had no area and nothing was drawn.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_vertex_root_view_follows_the_title_across_pages_apart_in_the_pool() {
     let vertex = [
         0xBE84_0300, // s_mov_b32 s4, s0
@@ -987,6 +977,7 @@ fn a_vertex_root_view_follows_the_title_across_pages_apart_in_the_pool() {
 /// One access whose dwords straddle two title pages mapped apart in the pool: a vertex's x ends the
 /// first page and its y starts the next (a raw `offen` load, as the mesh programs read positions).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_vertex_fetch_straddling_title_pages_apart_in_the_pool_reads_each_dword_where_the_title_has_it() {
     let vertex = [
         0xBE84_0300, // s_mov_b32 s4, s0
@@ -1055,6 +1046,7 @@ fn a_vertex_fetch_straddling_title_pages_apart_in_the_pool_reads_each_dword_wher
 /// `o2 < 4 * (count - 1)` used to underflow `base = o2 - last` to `0xFFFF_FFFC`, which Metal's
 /// 64-bit bounds check rejected as out of range so the dwords on the second page read as 0.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_vertex_fetch_straddling_into_pool_offset_zero_reads_each_dword_where_the_title_has_it() {
     let vertex = [
         0xBE84_0300, // s_mov_b32 s4, s0
@@ -1175,6 +1167,7 @@ fn check_straddling_store(cs: &HostShader, view: bool) {
 
 /// `global_load_dwordx4` straddling two title pages apart in the pool.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_global_load_straddling_title_pages_apart_in_the_pool_reads_each_dword_where_the_title_has_it() {
     const LOAD: &[u32] = &[
         0x3402_0084, // v_lshlrev_b32 v1, 4, v0
@@ -1189,6 +1182,7 @@ fn a_global_load_straddling_title_pages_apart_in_the_pool_reads_each_dword_where
 
 /// `global_store_dwordx4` straddling two title pages apart in the pool.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_global_store_straddling_title_pages_apart_in_the_pool_writes_each_dword_where_the_title_has_it() {
     const STORE: &[u32] = &[
         0x7E04_02F2, // v_mov_b32 v2, 1.0
@@ -1204,6 +1198,7 @@ fn a_global_store_straddling_title_pages_apart_in_the_pool_writes_each_dword_whe
 
 /// `s_load_dwordx4` straddling two title pages apart in the pool.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_scalar_load_straddling_title_pages_apart_in_the_pool_reads_each_dword_where_the_title_has_it() {
     const LOAD: &[u32] = &[
         0x3402_0084, // v_lshlrev_b32 v1, 4, v0
@@ -1233,6 +1228,7 @@ macro_rules! root_descriptor {
 
 /// `s_buffer_load_dwordx4` through a root view, straddling two title pages apart in the pool.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_scalar_buffer_load_straddling_title_pages_apart_in_the_pool_reads_each_dword_where_the_title_has_it() {
     let load = [
         &[0x3402_0084][..], // v_lshlrev_b32 v1, 4, v0
@@ -1255,6 +1251,7 @@ fn a_scalar_buffer_load_straddling_title_pages_apart_in_the_pool_reads_each_dwor
 /// `tbuffer_load_format_xyzw` (32_32_32_32_FLOAT) through a root view, straddling two title
 /// pages apart in the pool.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_typed_format_load_straddling_title_pages_apart_in_the_pool_reads_each_dword_where_the_title_has_it() {
     let load = [
         &[
@@ -1276,6 +1273,7 @@ fn a_typed_format_load_straddling_title_pages_apart_in_the_pool_reads_each_dword
 /// `buffer_load_dwordx4` through a root SRV straddling onto pool offset 0 at every split (1, 2 or
 /// 3 dwords on the second page).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_root_buffer_load_dwordx4_straddling_into_pool_offset_zero_reads_each_dword() {
     let load = [
         &[
@@ -1319,6 +1317,7 @@ fn a_root_buffer_load_dwordx4_straddling_into_pool_offset_zero_reads_each_dword(
 
 /// `buffer_store_dwordx4` through a root UAV, straddling two title pages apart in the pool.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_buffer_store_straddling_title_pages_apart_in_the_pool_writes_each_dword_where_the_title_has_it() {
     let store = [
         &[
@@ -1371,6 +1370,7 @@ fn half_load_program(load: &[u32], view: bool) -> Vec<u32> {
 
 /// `global_load_ushort`/`sshort` of a half straddling two title pages apart in the pool.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_global_half_load_straddling_title_pages_apart_in_the_pool_reads_its_high_byte_where_the_title_has_it() {
     let load = half_load_program(
         &[
@@ -1384,6 +1384,7 @@ fn a_global_half_load_straddling_title_pages_apart_in_the_pool_reads_its_high_by
 
 /// `buffer_load_ushort`/`sshort` through a root view, straddling two title pages apart in the pool.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_buffer_half_load_straddling_title_pages_apart_in_the_pool_reads_its_high_byte_where_the_title_has_it() {
     let load = half_load_program(
         &[
@@ -1398,6 +1399,7 @@ fn a_buffer_half_load_straddling_title_pages_apart_in_the_pool_reads_its_high_by
 /// `tbuffer_load_format_x` of 16_UINT and 16_SINT through a root view, straddling two title pages
 /// apart in the pool.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_typed_half_load_straddling_title_pages_apart_in_the_pool_reads_its_high_byte_where_the_title_has_it() {
     let load = half_load_program(
         &[
@@ -1413,6 +1415,7 @@ fn a_typed_half_load_straddling_title_pages_apart_in_the_pool_reads_its_high_byt
 /// pool: its low byte ends the first page, its high byte starts the next, and the bytes around
 /// them and the pool after the first page are left alone (#5).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_buffer_half_store_straddling_title_pages_apart_in_the_pool_writes_its_high_byte_where_the_title_has_it() {
     let store = [
         &[
@@ -1441,6 +1444,7 @@ fn a_buffer_half_store_straddling_title_pages_apart_in_the_pool_writes_its_high_
 /// `buffer_store_short` of 0x8544 through a root UAV at byte offsets 0 to 3 of the first page's
 /// last two dwords (one page): its two bytes land there and only there, at 3 across the dwords.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_buffer_half_store_at_each_byte_of_a_dword_writes_its_two_bytes() {
     for k in 0..4u32 {
         let store = [
@@ -1474,6 +1478,7 @@ fn a_buffer_half_store_at_each_byte_of_a_dword_writes_its_two_bytes() {
 /// The table follows the title's maps: the same dispatch, the same title addresses, after the title
 /// mapped the pages somewhere else.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn the_table_follows_remaps_and_a_title_heap_serves_as_well() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -1502,6 +1507,7 @@ fn the_table_follows_remaps_and_a_title_heap_serves_as_well() {
 /// wrote wherever those sent it (the title's first world frame: its BVH builder's empty
 /// nodes over streamed resources, with a compute queue held for seconds).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_page_table_lasts_until_the_gpu_ran_the_work_submitted_with_it() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -1581,6 +1587,7 @@ fn check_described_memory(t: &Title<Metal>, color: &std::rc::Rc<<Metal as Resour
 /// the table, red would be 0 everywhere), the pixel stage a dword. The same again after the
 /// title mapped the address somewhere else in the pool.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn described_vertex_and_pixel_shaders_read_the_pool() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -1606,6 +1613,7 @@ fn described_vertex_and_pixel_shaders_read_the_pool() {
 /// while the title moves the view twelve times, with a draw (and so a new table) each time;
 /// then it runs and still reads where its address was when it was submitted.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_page_table_lasts_until_the_gpu_ran_the_draw_submitted_with_it() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -1637,6 +1645,7 @@ fn a_page_table_lasts_until_the_gpu_ran_the_draw_submitted_with_it() {
 /// A released pool's view pair goes to the next pool, and a heap that wrote the old pair (the
 /// host's own) writes it again: the same title addresses reach the new pool.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_released_pools_pair_serves_the_next_pool() {
     let Some(mut t) = title() else { return };
     let cs = shader(COMPUTED, 4);
@@ -1658,6 +1667,7 @@ fn a_released_pools_pair_serves_the_next_pool() {
 /// 256 MiB region with no mapping at all and in the pool's own range below it; none of it lands in
 /// the pool where a naive offset from the mapping would put it.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn memory_no_pool_shows_reads_zero_and_drops_writes() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -1683,6 +1693,7 @@ fn memory_no_pool_shows_reads_zero_and_drops_writes() {
 /// Shaders the translator marks pages in (translated without the host's option) are refused, not
 /// run with a bitmap nobody binds.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_shader_that_marks_pages_is_refused() {
     let Some(mut t) = title() else { return };
     let mut cs = shader(COMPUTED, 4);
@@ -1702,6 +1713,7 @@ fn only_the_zero_copy_option_drops_the_page_marks() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -1804,6 +1816,7 @@ fn run_with_lds(t: &mut Title<Metal>, words: &[u32], wave64: bool, threads: u32)
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn lds_append_consume_and_addtid_follow_m0_on_the_gpu() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -1841,6 +1854,7 @@ const STRIDE_CLEARED: &[u32] = &[
 ];
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_descriptor_with_its_stride_cleared_reads_the_view_raw_on_the_gpu() {
     use baremetal_shader::native::{ResourceType, UsedResource};
     let Some(mut t) = title() else { return };
@@ -1913,6 +1927,7 @@ fn a_descriptor_with_its_stride_cleared_reads_the_view_raw_on_the_gpu() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn clamped_integer_carry_mad_sad_and_half_packs_saturate_on_the_gpu() {
     const CLAMPED: &[u32] = &[
         0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
@@ -2135,6 +2150,7 @@ fn clamped_integer_carry_mad_sad_and_half_packs_saturate_on_the_gpu() {
 /// `lane` from it by byte offset, then stores it to `dst[lane]` (`s[2:3]`). The host reads title
 /// memory there (`zero_copy_memory`), above 4 GiB too; past the byte count a lane reads 0.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_compute_buffer_descriptor_around_a_computed_address_loads_title_memory() {
     let program = |bytes: u32| -> Vec<u32> {
         vec![
@@ -2188,6 +2204,7 @@ fn a_compute_buffer_descriptor_around_a_computed_address_loads_title_memory() {
 ///   record in lanes `0..20` and `0` in lanes `20..32`.
 /// - With `stride = 4` and `offset:4`, `offset >= stride` under mode 0 so every lane reads `0`.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_compute_buffer_descriptor_honours_stride_and_mode_zero_bounds_on_the_gpu() {
     let program = |stride: u32, records: u32, indexed: bool| -> Vec<u32> {
         let (load0, load1) = if indexed {

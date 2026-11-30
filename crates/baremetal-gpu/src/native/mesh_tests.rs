@@ -61,6 +61,7 @@ fn translate_with(stage: HwStage, words: &[u32], meta: &[u8]) -> HostShader {
 /// A guessed pipeline whose vertex program is mesh-style becomes a Metal mesh pipeline, with the
 /// thread-group size the converter reflects for its mesh shader.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_mesh_style_vertex_program_makes_a_mesh_pipeline() {
     let ms = translate(HwStage::Vs, TRIANGLE);
     assert_eq!(ms.stage, HwStage::Ms);
@@ -74,6 +75,7 @@ fn a_mesh_style_vertex_program_makes_a_mesh_pipeline() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn an_over_limit_mesh_keeps_its_dispatch_refusal_reason() {
     use crate::native::title::MeshRefusal;
     let mut ms = translate(HwStage::Vs, TRIANGLE);
@@ -116,6 +118,7 @@ fn pixels(t: &Title<Metal>, color: &Texture) -> Vec<[u8; 4]> {
 
 /// `DispatchMesh` of one group of the triangle program colours the whole target.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_mesh_draw_colours_the_target() {
     let (ms, ps) = (translate(HwStage::Vs, TRIANGLE), translate(HwStage::Ps, RED));
     let Some(mut t) = title() else { return };
@@ -136,6 +139,7 @@ fn a_mesh_draw_colours_the_target() {
 /// waves (`mesh_first_lane`); its ballot of the lanes on counted every thread, so lane 0 was read,
 /// the scale was 0 and nothing was drawn.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_mesh_first_lane_read_under_a_narrowed_exec_reads_the_first_lane_on() {
     const WORDS: &[u32] = &[
         0xBEFE_0481, // s_mov_b64 exec, 1
@@ -181,6 +185,7 @@ fn a_mesh_first_lane_read_under_a_narrowed_exec_reads_the_first_lane_on() {
 /// root constant in user data dword 0 (s8 of a mesh program), 1.0. Without them it reads 0 and
 /// draws nothing.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_mesh_shader_reads_its_root_constants() {
     let mut words = TRIANGLE.to_vec();
     let at = words.iter().position(|&w| w == 0x7E08_0280).unwrap(); // before v_mov_b32 v4, 0
@@ -210,6 +215,7 @@ fn a_mesh_shader_reads_its_root_constants() {
 /// (1) are read on the GPU, so record 0 colours the target and record 1 of the same count, not
 /// below it, leaves it black.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_counted_indirect_mesh_dispatch_runs_only_the_records_below_the_count() {
     let (ms, ps) = (translate(HwStage::Vs, TRIANGLE), translate(HwStage::Ps, RED));
     let Some(mut t) = title() else { return };
@@ -234,6 +240,7 @@ fn a_counted_indirect_mesh_dispatch_runs_only_the_records_below_the_count() {
 /// draws what the records one by one do: record 0 of no groups, record 1 of one, with no count or
 /// a count of 0, 1 or 2 (only a count of 2, or none, reaches record 1 and colours the target).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn batched_indirect_mesh_dispatches_draw_what_one_by_one_ones_do() {
     let (ms, ps) = (translate(HwStage::Vs, TRIANGLE), translate(HwStage::Ps, RED));
     let Some(mut t) = title() else { return };
@@ -273,6 +280,7 @@ fn batched_indirect_mesh_dispatches_draw_what_one_by_one_ones_do() {
 /// `DispatchMesh`) is what a culling pass left unfinished in title memory: it draws nothing
 /// (Metal would run it, for as long as it takes), and one below that still draws.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn an_indirect_mesh_dispatch_past_the_most_groups_draws_nothing() {
     let (ms, ps) = (translate(HwStage::Vs, TRIANGLE), translate(HwStage::Ps, RED));
     let Some(mut t) = title() else { return };
@@ -297,6 +305,7 @@ fn an_indirect_mesh_dispatch_past_the_most_groups_draws_nothing() {
 /// and writes them to mrt0 as (x.lo, x.hi, y.lo, y.hi). Without a cross-stage convention the
 /// pixel program is refused.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn packed_half_parameters_reach_the_pixel_program() {
     let mut words = TRIANGLE.to_vec();
     let at = words.iter().position(|&w| w == 0xF800_08CF).unwrap(); // before exp pos0
@@ -339,6 +348,7 @@ fn packed_half_parameters_reach_the_pixel_program() {
 /// (else it scales the corners by 0 and draws nothing). s8 = 1.0 colours the target, -1.0
 /// leaves it black.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_mesh_program_branches_on_the_scc_of_a_uniform_lane_mask() {
     let mut words = TRIANGLE.to_vec();
     let at = words.iter().position(|&w| w == 0x7E08_0280).unwrap(); // before v_mov_b32 v4, 0
@@ -381,6 +391,7 @@ fn a_mesh_program_branches_on_the_scc_of_a_uniform_lane_mask() {
 /// set, so the triangle drawn, unless s8 is at least 0 with bit 29 set. 1.0 leaves the target
 /// black; -1.0 (below 0) and 2.0 (bit 29 clear) colour it.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_mesh_program_branches_on_the_scc_of_exec_without_a_uniform_lane_mask() {
     let mut words = TRIANGLE.to_vec();
     let at = words.iter().position(|&w| w == 0x7E08_0280).unwrap(); // before v_mov_b32 v4, 0
@@ -427,6 +438,7 @@ fn a_mesh_program_branches_on_the_scc_of_exec_without_a_uniform_lane_mask() {
 /// both): the triangle's scale is 1.0 when s8 is not negative, else 0. 1.0 colours the target,
 /// -1.0 leaves it black.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_mesh_program_reads_back_a_spill_joined_and_swapped_with_a_mask() {
     let mut words = TRIANGLE.to_vec();
     let at = words.iter().position(|&w| w == 0x7E08_0280).unwrap(); // before v_mov_b32 v4, 0
@@ -472,6 +484,7 @@ fn a_mesh_program_reads_back_a_spill_joined_and_swapped_with_a_mask() {
 /// copy of one it has): only x's low half, of a parameter of x and y. Before, the converter
 /// refused such pairs as mismatching types, and crashed when the channels were left unwritten.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn halves_of_some_channels_link() {
     let mut words = TRIANGLE.to_vec();
     let at = words.iter().position(|&w| w == 0xF800_08CF).unwrap(); // before exp pos0
@@ -502,6 +515,7 @@ fn halves_of_some_channels_link() {
 /// The halves fit the converter's mesh size (32 KiB of outputs): ten parameters a literal fills
 /// (so each may hold halves) still make a mesh pipeline, those past the room left without them.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn halves_of_many_parameters_stay_within_the_mesh_size() {
     let mut words = TRIANGLE.to_vec();
     let at = words.iter().position(|&w| w == 0xF800_08CF).unwrap(); // before exp pos0
@@ -522,6 +536,7 @@ fn halves_of_many_parameters_stay_within_the_mesh_size() {
 /// (`Options::pixel_reads`, as the guessed pipeline asks): before, the converter refused the
 /// pair, the fragment inputs mismatching the mesh outputs.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn halves_left_out_for_room_are_exported_for_the_pixel_program_that_reads_them() {
     let mut words = TRIANGLE.to_vec();
     let at = words.iter().position(|&w| w == 0xF800_08CF).unwrap(); // before exp pos0
@@ -563,6 +578,7 @@ fn halves_left_out_for_room_are_exported_for_the_pixel_program_that_reads_them()
 /// exported as its halves alone, and the pixel program's f16 interpolations of both halves of
 /// x read them.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_parameter_of_halves_only_reaches_the_pixel_program() {
     let mut words = TRIANGLE.to_vec();
     let at = words.iter().position(|&w| w == 0xF800_08CF).unwrap(); // before exp pos0
@@ -599,8 +615,9 @@ fn a_parameter_of_halves_only_reaches_the_pixel_program() {
 /// library used it before its definition ("Instruction does not dominate all uses" from
 /// `metal-as`, and compiler failures in Metal for larger programs). The library is taken apart
 /// with `metal-objdump` and put together again with `metal-as`, which verifies it. Skipped
-/// without the converter or those tools.
+/// without those tools.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_converted_mesh_program_with_run_time_parameters_is_valid_ir() {
     use std::process::Command;
     let mut words = TRIANGLE.to_vec();
@@ -610,10 +627,7 @@ fn a_converted_mesh_program_with_run_time_parameters_is_valid_ir() {
     ]);
     let ms = translate(HwStage::Vs, &words);
     assert_eq!(ms.stage, HwStage::Ms);
-    let Ok(msc) = baremetal_metal::msc::Msc::try_open_default() else {
-        eprintln!("skipped: Metal Shader Converter not installed");
-        return;
-    };
+    let msc = baremetal_metal::msc::Msc::open_default();
     let tool = |name: &str| {
         let found = Command::new("xcrun").args(["-f", name]).output().ok()?;
         found.status.success().then(|| String::from_utf8_lossy(&found.stdout).trim().to_owned())
@@ -683,6 +697,7 @@ fn lit(t: &Title<Metal>, color: &Texture) -> usize {
 /// `SV_Position.xy`, and extrapolates the fourth corner `p + q - r`, covering all 64 texels of the
 /// 8x8 target instead of only the lower-left 28 texels.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_rectangle_of_a_vertex_id_program_covers_half_its_rectangle() {
     let Some(mut t) = title() else { return };
     let (color, mut list) = rect_list_into(&mut t);
@@ -697,6 +712,7 @@ fn a_rectangle_of_a_vertex_id_program_covers_half_its_rectangle() {
 /// corner holds the right angle, and extrapolate `TEXCOORD` varyings linearly across the fourth
 /// corner.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn vertex_id_rectangle_lists_draw_half_tiles_multiple_rects_and_interpolated_params() {
     // Rectangle 0 (`v0 = 0..2`, right angle at corner 0): left half `x in [-1, 0], y in [-1, 1]`,
     // `param0 = (u, v)` in `[0, 0.5] x [0.5, 1.0]` (32 of 64 texels).
@@ -824,6 +840,7 @@ fn vertex_id_rectangle_lists_draw_half_tiles_multiple_rects_and_interpolated_par
 /// (the record rewritten on the GPU to four-vertex instances): a record of 3 vertices lights what
 /// the direct draw does, one of 0 vertices, an instanced one, or one past the count, nothing.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn an_indirect_rectangle_list_draws_its_records_as_a_direct_one() {
     let Some(mut t) = title() else { return };
     let direct = {
@@ -853,6 +870,7 @@ fn an_indirect_rectangle_list_draws_its_records_as_a_direct_one() {
 /// `ExecuteIndirect` of a rectangle list recorded as one command draws what the records one by
 /// one do: records of 0 and of 3 vertices, 16 bytes apart, with no count or a count of 1 or 2.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn batched_indirect_rectangle_lists_draw_what_one_by_one_ones_do() {
     let Some(mut t) = title() else { return };
     let pool = super::Pool::new(&t.host, 1);
@@ -888,6 +906,7 @@ fn batched_indirect_rectangle_lists_draw_what_one_by_one_ones_do() {
 /// integer target (`Options::integer_targets`, the mask `glue::make_host_pipe` computes from the
 /// formats), Metal makes the pipeline and the target holds the bits, not 3 (a conversion).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_pixel_program_writes_exact_bits_to_an_r32uint_target() {
     const BITS: &[u32] = &[
         0x7E00_02F2, // v_mov_b32 v0, 1.0
@@ -947,6 +966,7 @@ fn a_pixel_program_writes_exact_bits_to_an_r32uint_target() {
 /// integer targets unpack 16-bit unsigned halves (preserving bit 15, e.g. `0x8123`, `0x8055`)
 /// while the float target keeps FP16 conversion.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_pixel_program_writes_compressed_16bit_halves_to_integer_targets() {
     const PS: &[u32] = &[
         0x7E00_02FF, 0x3800_3C00, // v_mov_b32 v0, 0x38003c00 (1.0f16, 0.5f16)
@@ -1060,6 +1080,7 @@ fn exported_input(ena: u32, v: u32) -> Option<Vec<u32>> {
 /// in v1: each texel holds its own coordinates. Guessed from the VGPRs it reads, v1 was the float y
 /// position.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_pixel_program_reads_its_fixed_point_position_where_the_register_image_says() {
     let Some(words) = exported_input(0x8080, 1) else { return };
     let want: Vec<u32> = (0..64u32).map(|i| i % 8 | (i / 8) << 16).collect();
@@ -1068,6 +1089,7 @@ fn a_pixel_program_reads_its_fixed_point_position_where_the_register_image_says(
 
 /// Line stipple alone enabled (0x80): v0 is its coordinate, 0 for a triangle (a guess).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_pixel_program_reads_a_zero_line_stipple_coordinate_on_a_triangle() {
     let Some(words) = exported_input(0x80, 0) else { return };
     assert_eq!(words, vec![0; 64]);
@@ -1078,6 +1100,7 @@ fn a_pixel_program_reads_a_zero_line_stipple_coordinate_on_a_triangle() {
 /// when `SV_Position` was not otherwise enabled, and `POS_W_FLOAT` (bit 11) supplies `1 / W` so a
 /// console pixel shader's `v_rcp_f32` recovers `W` (#557).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn pull_model_barycentrics_and_pixel_pos_w_match_perspective_weights() {
     let mut ms_words = TRIANGLE.to_vec();
     let at = ms_words.iter().position(|&w| w == 0xF800_08CF).unwrap();
@@ -1183,6 +1206,7 @@ const PACKED_BY_MIX: &[u32] = &[
 ];
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_half_kept_by_mixlo_and_replaced_by_mixhi_draws_without_the_barycentric() {
     // The triangle program, exporting param0 for the pixel program's interpolation.
     let mut words = TRIANGLE.to_vec();
@@ -1215,6 +1239,7 @@ fn a_half_kept_by_mixlo_and_replaced_by_mixhi_draws_without_the_barycentric() {
 /// pixel centre `i = (x + 1) / 4` and `j = (y + 1) / 4` in normalized coordinates (w is 1). They
 /// were refused as "barycentrics read directly" and come from `SV_Barycentrics` now.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn barycentrics_read_as_data_weigh_the_second_and_third_corners() {
     let mut words = TRIANGLE.to_vec();
     let at = words.iter().position(|&w| w == 0xF800_08CF).unwrap(); // before exp pos0
@@ -1334,6 +1359,7 @@ mod over_limit {
     /// rows of a float3 and a float: 280 bytes a vertex, 35,840 a group) are declared in the
     /// tightest order (192 bytes, 24,576) and draw what the in-limit program draws.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn reordered_outputs_draw_what_the_declared_order_draws() {
         let Some(mut t) = title() else { return };
         let expected = reference(&mut t, 11, true);
@@ -1350,6 +1376,7 @@ mod over_limit {
     /// declared, 272 reordered). The four passes together draw what the in-limit program draws;
     /// each pass alone draws a part of it, no two of them the same pixel.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_program_split_in_passes_draws_what_the_whole_program_draws() {
         let Some(mut t) = title() else { return };
         for split in [false, true] {
@@ -1386,6 +1413,7 @@ mod over_limit {
     /// With the fitting off (`BAREMETAL_MESH_FIT=0`) such a program is left as linked and refused
     /// with its size, as before; so is a program whose outputs are too large even for passes.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_program_that_is_not_fitted_is_refused_with_its_size() {
         let Some(mut t) = title() else { return };
         let state = Graphics::guess_base().for_draw(vec![Format::Rgba32Float], None, vec![], &[], false);
@@ -1408,6 +1436,7 @@ mod over_limit {
     /// outputs, their order and its passes depend on what the pixel program reads. One partner
     /// here reads all sixteen rows (the mesh program is split), one reads four (it fits).
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_linked_translation_is_kept_by_the_mesh_and_the_pixel_program() {
         use crate::pipeline::{link, link_key};
         let (ms, all) = synthetic::grid_pair(16, false, 128);
@@ -1428,6 +1457,7 @@ mod over_limit {
     /// A pipeline of passes is one pipeline of the host's library, kept by all its passes: the
     /// first pass alone is another pipeline.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_pipeline_of_passes_is_kept_by_all_its_passes() {
         let Some(mut t) = title() else { return };
         let l = linked(16, false, 128, true);
@@ -1450,6 +1480,7 @@ mod over_limit {
     /// `shader-put-off` worker (`why::PUT_OFF_TRANSLATION`) instead of translating synchronously
     /// under the host lock; once ready, a subsequent bind builds the render pipeline (#112).
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_cold_linked_mesh_pair_past_frame_budget_is_put_off_then_made() {
         let Some(mut t) = title() else { return };
         let (ms_bytes, mut ps_bytes) = synthetic::grid_pair(6, false, 64);
@@ -1504,6 +1535,7 @@ mod over_limit {
 /// Lanes 32-63 and 96-127 are the upper host waves (32 lanes): their first lane is outside
 /// EXEC, so they read the unshifted input as the index and drew off the target (256 pixels).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_two_wave_meshlet_draws_each_primitive_below_its_count_not_culled() {
     const MESHLET: &[u32] = &[
         0xBEFE_0481, // s_mov_b64 exec, 1
@@ -1628,9 +1660,9 @@ fn a_two_wave_meshlet_draws_each_primitive_below_its_count_not_culled() {
 /// measure of Metal's count (`baremetal_shader::emit::mesh_footprint`) is checked on the title's
 /// programs, not only on ours. Needs your own dump of the title's containers (nothing of the
 /// title is in the repository): `BAREMETAL_TITLE_SHADERS=<folder>` of the `<stage>_<hash>.bin`
-/// files `BAREMETAL_DUMP_ALL_SHADERS=1 BAREMETAL_DUMP_REFUSED=<folder>` writes. Skipped without it
-/// or without the converter. A pair whose containers the folder lacks is passed over, but a folder
-/// with none of the pairs fails: the test has to build at least one.
+/// files `BAREMETAL_DUMP_ALL_SHADERS=1 BAREMETAL_DUMP_REFUSED=<folder>` writes. Skipped without
+/// it. A pair whose containers the folder lacks is passed over, but a folder with none of the
+/// pairs fails: the test has to build at least one.
 mod title_pairs {
     use super::*;
     use baremetal_shader::emit::{Fitted, METAL_MESH_OUTPUT_BYTES, metal_mesh_bytes};
@@ -1729,6 +1761,7 @@ mod title_pairs {
     /// bound), and Metal builds its pipeline with every pass. A pair over the limit as linked is
     /// not left as linked.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn the_titles_mesh_programs_over_metals_limit_are_built_once_fitted() {
         let Some(dir) = folder() else { return };
         let Some(mut t) = title() else { return };
@@ -1806,6 +1839,7 @@ mod title_pairs {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_two_wave_meshlet_reads_wave0_counts_behind_const_execz() {
     // Same two-wave 128-lane meshlet as `a_two_wave_meshlet_draws_each_primitive_below_its_count_not_culled`,
     // except wave 1 does NOT start with `s38`/`s39` preloaded (and reuses `s8` — the saved lane-0
@@ -1942,6 +1976,7 @@ fn a_two_wave_meshlet_reads_wave0_counts_behind_const_execz() {
 /// (the `0417ed059965af63` idiom): `uniform_atom_on` + `uniform_vgpr` prove `v12` wave-uniform on
 /// every active lane so `s20` evaluates to `1.0f` when `s8 < 1.0` and `0.0f` when `s8 >= 1.0`.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_mesh_uniform_vgpr_compare_scales_output_via_src_scc_on_metal() {
     let words: &[u32] = &[
         0xBEFE_0481, // s_mov_b64 exec, 1
@@ -2009,6 +2044,7 @@ fn a_mesh_uniform_vgpr_compare_scales_output_via_src_scc_on_metal() {
 /// `s8 < 0.0` on every active lane via `Bools::agrees_on` regardless of `bit0(s8)`. Verifies all
 /// four combinations of `(sign(s8), bit0(s8))` on real Metal GPU hardware.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_mesh_uniform_mask_under_disjunctive_exec_branches_cleanly_on_metal() {
     let words: &[u32] = &[
         0xBEFE_0481, // s_mov_b64 exec, 1
@@ -2079,6 +2115,7 @@ fn a_mesh_uniform_mask_under_disjunctive_exec_branches_cleanly_on_metal() {
 /// diamond (`spill_slot` phi joining `src_scc` with `s20 = 1`): verifies exact boolean output
 /// across all four `(bit0(s8), bit1(s8))` inputs on real Metal GPU hardware.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_mesh_program_restores_spilled_src_scc_on_metal() {
     let words: &[u32] = &[
         0xBEFE_0481, // s_mov_b64 exec, 1
@@ -2153,6 +2190,7 @@ fn a_mesh_program_restores_spilled_src_scc_on_metal() {
 /// `s_and_b64 s[22:23], vcc, exec; s_mul_i32 s20, 1.0, src_scc` (the `07d71b5447491335` idiom):
 /// `s20` evaluates to `0.0` only when both bits 0 and 1 of `s8` are clear, and `1.0` otherwise.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_mesh_uniform_mask_phi_scales_output_on_metal() {
     let words: &[u32] = &[
         0xBEFE_0481, // s_mov_b64 exec, 1
@@ -2222,6 +2260,7 @@ fn a_mesh_uniform_mask_phi_scales_output_on_metal() {
 /// (`Lower::copy_leaf`, #13): verifies on real Metal GPU hardware that all four `(arm, scale)`
 /// combinations produce the exact value of `P` across lanes from both edges.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_mesh_join_of_swapped_copies_of_an_earlier_phi_preserves_value_on_metal() {
     let words: &[u32] = &[
         0xBEFE_0481, // s_mov_b64 exec, 1

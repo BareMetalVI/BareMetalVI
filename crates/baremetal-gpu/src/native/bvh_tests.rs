@@ -6,7 +6,7 @@
 //! for a structure above 32 GiB / 8. A tiny structure of our own in title memory (a box32 root over
 //! two triangle nodes and a box16 node) and rays with known hits walk two levels: the root, then
 //! the nearest child it returns. Assembled with `llvm-mc -arch=amdgcn -mcpu=gfx1030
-//! -mattr=+wavefrontsize32`. Skipped without the Metal Shader Converter.
+//! -mattr=+wavefrontsize32`. Needs the `gpu-tests` feature (a GPU and the Metal Shader Converter).
 
 use super::addr_tests::{CANARY, Fixture, VA_A, dispatch, halves, title, translate_wave};
 use crate::native::shaders;
@@ -210,6 +210,7 @@ fn check(n: usize, got: &[u32; 8]) -> Result<(), String> {
 /// The probe tracers' node tests find the hits a tiny structure in title memory holds, through a
 /// pointer above 32 bits and a descriptor made in code with base 0.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn node_tests_find_the_hits_of_a_structure_in_title_memory_on_the_gpu() {
     let Some(lanes) = walk(false) else { return };
     let wrong: Vec<String> = lanes.iter().enumerate().filter_map(|(n, l)| check(n, l).err()).collect();
@@ -219,6 +220,7 @@ fn node_tests_find_the_hits_of_a_structure_in_title_memory_on_the_gpu() {
 /// With the builder off (`Options::bvh_no_hit`, the default) the same rays find nothing: every
 /// root test enters no child, and the probes' rays all miss.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn with_no_hit_the_probe_rays_find_nothing_on_the_gpu() {
     let Some(lanes) = walk(true) else { return };
     for (n, l) in lanes.iter().enumerate() {
@@ -236,6 +238,7 @@ fn with_no_hit_the_probe_rays_find_nothing_on_the_gpu() {
 /// counts. Once one of the builder's pipelines is not made, all of its dispatches are held back.
 /// Without the fix the builder's pipelines are put off like the ordinary one.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn the_bvh_builders_pipelines_are_made_past_the_frames_budget_or_held_back_together() {
     use crate::native::glue::{self, with_title};
     use crate::native::title::Pipe;

@@ -2,7 +2,7 @@
 //! doubles. Apple GPUs run no doubles, so the translation works on the doubles' bits; these check
 //! it against Rust's own conversion and sum (round to nearest even, denormal results kept) on
 //! special values and on many random doubles, with the sources' neg and abs modifiers and the
-//! conversion's clamp. Skipped without the Metal Shader Converter.
+//! conversion's clamp. Needs the `gpu-tests` feature (a GPU and the Metal Shader Converter).
 
 use super::addr_tests::{Fixture, VA_A, dispatch, halves, title, translate_io};
 use crate::native::shaders;
@@ -116,6 +116,7 @@ fn randoms(n: usize) -> Vec<u64> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_double_rounds_to_the_nearest_float_with_its_modifiers() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -217,6 +218,7 @@ fn sum_pairs() -> Vec<(u64, u64)> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_double_sum_is_the_nearest_double_with_its_modifiers() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);

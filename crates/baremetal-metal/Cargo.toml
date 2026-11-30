@@ -24,6 +24,11 @@ tracing.workspace = true
 objc2-quartz-core = "0.3"
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
 
+[features]
+# Runs the tests that need a GPU and Apple's Metal Shader Converter; without it they show as
+# ignored, and with it a missing converter fails them (#514). `tools/macos/verify.sh` turns it on.
+gpu-tests = []
+
 [lints]
 workspace = true
 

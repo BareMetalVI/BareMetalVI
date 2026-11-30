@@ -6281,6 +6281,7 @@ mod render_target_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_draw_into_a_narrowed_render_target_view_preserves_neighbors() {
         let metal = Metal::new().expect("Metal device");
         let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
@@ -6319,6 +6320,7 @@ mod render_target_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn default_viewport_restores_the_full_target_in_the_same_pass() {
         let metal = Metal::new().expect("Metal device");
         let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
@@ -6350,6 +6352,7 @@ mod render_target_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn each_draw_keeps_its_own_state_when_repeated_state_is_not_resent() {
         let metal = Metal::new().expect("Metal device");
         let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
@@ -6391,6 +6394,7 @@ mod owed_tests {
     /// `BAREMETAL_PASS_TIMING`: each pass of a submission is timed on the GPU and kept under its key;
     /// a pass that writes 64 MiB takes longer than ones of a few bytes.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn pass_timing_times_each_pass_and_ranks_the_long_one_first() {
         // Declared first, so dropped after the region: a recovery of every flight
         // (`a_lost_command_buffer_pays_what_it_owes`) must not pay these fills once it is unmapped.
@@ -6441,6 +6445,7 @@ mod owed_tests {
     /// A submission of more passes than a command buffer takes goes in several, in order: every
     /// pass runs and the fence is signalled once the last has.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_long_submission_is_cut_into_command_buffers_of_at_most_n_passes() {
         // Declared first, so dropped after the region: a recovery of every flight
         // (`a_lost_command_buffer_pays_what_it_owes`) must not pay these fills once it is unmapped.
@@ -6483,6 +6488,7 @@ mod owed_tests {
     /// signalled and the queue's order event raised, so the queue's next command buffer runs at
     /// once instead of waiting for `recover_lost`.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_piece_that_cannot_start_still_raises_the_fence_and_order_event() {
         let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_passes_per_buffer(4);
@@ -6525,6 +6531,7 @@ mod owed_tests {
     /// order value as it was: the queue's next command buffer does not wait for a value nothing
     /// raises (#10).
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_split_submission_without_its_piece_event_leaves_the_queue_order_untouched() {
         let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_passes_per_buffer(4);
@@ -6554,6 +6561,7 @@ mod owed_tests {
     /// fence is signalled by the last one. Nothing is paid twice: a write made after the fence was
     /// reached stays.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_failed_earlier_piece_pays_its_own_writes_and_the_later_pieces_still_run() {
         let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_passes_per_buffer(4);
@@ -6600,6 +6608,7 @@ mod owed_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_failed_command_buffer_is_paid_on_the_cpu() {
         // Declared first, so dropped after the region: a recovery of every flight
         // (`a_lost_command_buffer_pays_what_it_owes`) must not pay these fills once it is unmapped.
@@ -6638,6 +6647,7 @@ mod owed_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn repeated_recovery_preserves_the_waiters_write() {
         let m = Metal::new().unwrap();
         let region = Region::new(page_size(), None).unwrap();
@@ -6665,6 +6675,7 @@ mod owed_tests {
     /// found once it is old enough, and what it owes is paid: the fill and the fence signal the
     /// title's queues wait for.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_lost_command_buffer_pays_what_it_owes() {
         let _alone = FLIGHTS_IN_TESTS.write().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap();
@@ -6695,6 +6706,7 @@ mod owed_tests {
     /// when the process is told to stop: it completes on the GPU (its fence is reached by the GPU,
     /// not paid), and nothing is left in flight.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_stop_wakes_command_buffers_waiting_on_events_nobody_signals() {
         let _alone = FLIGHTS_IN_TESTS.write().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap();
@@ -6721,6 +6733,7 @@ mod owed_tests {
     /// completes within it is not left behind, and one that never does is paid and left after
     /// `longest`, not before and not much after.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_stop_waits_longer_for_command_buffers_its_events_do_not_wake() {
         let _alone = FLIGHTS_IN_TESTS.write().unwrap_or_else(|e| e.into_inner());
         let ms = std::time::Duration::from_millis;
@@ -6761,6 +6774,7 @@ mod owed_tests {
 
     /// A stop empties the residency sets it tracks, so nothing it made stays resident.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_stop_empties_the_residency_sets() {
         use objc2_foundation::NSObjectProtocol;
         let m = Metal::new().unwrap();
@@ -6785,6 +6799,7 @@ mod owed_tests {
     /// handler: its recovery pays what later pieces that never started owe, fills then signals,
     /// and an attach after it pays at once (#10).
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn recovery_pays_the_refund_of_pieces_that_never_started() {
         let m = Metal::new().unwrap();
         let region = Region::new(page_size(), None).unwrap();
@@ -6806,6 +6821,7 @@ mod owed_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn fills_attached_after_a_piece_commit_are_paid_by_the_completion() {
         let m = Metal::new().unwrap();
         let region = Region::new(page_size(), None).unwrap();
@@ -6844,6 +6860,7 @@ mod owed_tests {
     /// handler runs (flag up, pays them), the title writes a newer value, and only then does the
     /// attach see the flag and pay. The fills are paid once, by the handler; the newer value stays.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_completion_between_an_attach_and_its_flag_check_pays_the_fills_once() {
         let m = Metal::new().unwrap();
         let region = Region::new(page_size(), None).unwrap();
@@ -6869,6 +6886,7 @@ mod owed_tests {
     /// block must reach Metal as a block and stay alive), which pays a fill attached after the
     /// commit, once.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_committed_piece_pays_its_attached_fills_from_the_completion_handler() {
         // Declared first, so dropped after the region: a recovery of every flight
         // (`a_lost_command_buffer_pays_what_it_owes`) must not pay these fills once it is unmapped.
@@ -6903,6 +6921,7 @@ mod owed_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn recovery_writes_the_fills_before_it_signals() {
         struct Send<T>(T);
         // SAFETY: test only; the recovery runs on one other thread while this one only reads.
@@ -6954,6 +6973,7 @@ mod sampler_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn dynamic_samplers_sample_their_border_color_and_keep_distinct_cache_keys() {
         use objc2_foundation::NSString;
 
@@ -7064,6 +7084,7 @@ mod sampler_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_sampler_in_a_heap_keeps_its_id() {
         let m = Metal::new().unwrap();
         let desc = |min_mag| SamplerDesc {
@@ -7080,6 +7101,7 @@ mod sampler_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn heap_samplers_keep_distinct_ids_for_independent_min_and_mag_filters() {
         use MTLSamplerMinMagFilter as MetalFilter;
 
@@ -7127,6 +7149,7 @@ mod heap_set_tests {
     /// may still read the texture through an entry or a table copy written before), and goes once
     /// Metal has reported on that command buffer.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_retired_texture_outlives_the_command_buffers_committed_before() {
         let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_heap_sets();
@@ -7150,6 +7173,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn raw_buffer_fast_path_matches_reference_ownership_and_residency() {
         let m = Metal::new().unwrap().with_heap_sets();
         let mut fast = m.create_heap(HeapKind::Resource, 8).unwrap();
@@ -7187,6 +7211,7 @@ mod heap_set_tests {
     /// residency sets. Same entry words, counts, typed views and dirty state after every write;
     /// the same adds, removes, commits and committed membership at every commit.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn dense_ownership_matches_the_reference_maps_through_random_writes_and_commits() {
         let m = Metal::new().unwrap().with_heap_sets();
         const SLOTS: [usize; 8] = [0, 1, 2, 4094, 4095, 4096, 4097, 4999];
@@ -7253,6 +7278,7 @@ mod heap_set_tests {
     /// Coordinator/GPU companion to residency::tests: the same transitions through actual
     /// descriptor snapshots, retained Metal objects, and MTLResidencySet membership.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn prepared_descriptors_preserve_words_and_random_residency() {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 37).unwrap();
@@ -7322,6 +7348,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn typed_buffer_views_are_reused_and_identical_entries_are_not_written() {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 2).unwrap();
@@ -7347,6 +7374,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn texture_views_are_cached_by_the_fitted_ranges() {
         let m = Metal::new().unwrap().with_heap_sets();
         let texture = m.create_texture(&TextureDesc {
@@ -7374,6 +7402,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn replaced_allocations_live_until_the_next_heap_use_commits_their_removal() {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
@@ -7408,6 +7437,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn an_allocation_removed_then_added_before_commit_stays_resident() {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 2).unwrap();
@@ -7435,6 +7465,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn an_allocation_added_and_retired_before_commit_never_enters_the_set() {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
@@ -7458,6 +7489,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn alternating_entry_changes_issue_only_the_net_membership_change() {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
@@ -7487,6 +7519,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_retired_typed_entry_keeps_both_the_buffer_and_its_view_until_commit() {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
@@ -7510,6 +7543,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_heap_without_command_buffers_bounds_pending_removals() {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
@@ -7535,6 +7569,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn retired_views_also_force_reconciliation_at_the_bound() {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
@@ -7556,6 +7591,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn multiple_removals_commit_once_and_drop_detaches_before_releasing_objects() {
         let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_heap_sets();
@@ -7596,6 +7632,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn without_sets_removed_objects_are_released_at_once() {
         let m = Metal::new().unwrap().with_residency_sets(false);
         let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
@@ -7613,6 +7650,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn tracked_title_wrap_stays_off_pool_set_and_signals_deallocator_after_heap_and_gpu_finish() {
         let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_residency_sets(true);
@@ -7651,6 +7689,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn each_command_buffer_attaches_each_heap_once_and_commits_later_changes() {
         let m = Metal::new().unwrap().with_heap_sets();
         let a = m.create_heap(HeapKind::Resource, 1).unwrap();
@@ -7687,6 +7726,7 @@ mod heap_set_tests {
     /// its allocations resident only for the command buffers it was given to: the next piece
     /// attaches every heap again.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn the_next_piece_of_a_split_submission_attaches_the_heaps_again() {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
@@ -7710,6 +7750,7 @@ mod heap_set_tests {
     /// With `BAREMETAL_METAL_REQUEST_RESIDENCY` a heap's set asks to stay resident when it is made
     /// and after each commit a use makes; without it, never.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_heaps_set_asks_to_stay_resident_only_when_switched_on() {
         for on in [false, true] {
             let m = Metal::new().unwrap().with_heap_sets().with_requested_residency(on);
@@ -7735,6 +7776,7 @@ mod heap_set_tests {
     /// and lets an allocation go at the next command-buffer use after its last entry is
     /// overwritten: the set is what a command buffer that uses the heap keeps resident.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_heaps_set_follows_its_entries() {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 4).unwrap();
@@ -7816,6 +7858,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn overwritten_typed_view_outlives_in_flight_cb_while_pool_stays_in_heap() {
         let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         for dense in [true, false] {
@@ -7901,6 +7944,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn dropped_heap_keeps_residency_set_and_allocations_until_in_flight_cb_finishes() {
         let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_heap_sets();
@@ -7953,6 +7997,7 @@ mod heap_set_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn dropping_metal_drains_kept_heaps_and_empties_residency_sets() {
         let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         // Case 1: Heap dropped while a CB is in flight, then Metal dropped before let_go_of_done.
@@ -8096,9 +8141,10 @@ mod heap_usage_tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn heap_allocations_give_each_allocation_once_with_its_latest_use() {
         use objc2_foundation::NSObjectProtocol;
-        let Ok(mut m) = Metal::new() else { return };
+        let mut m = Metal::new().expect("a Metal device");
         if !m.dev.respondsToSelector(objc2::sel!(newResidencySetWithDescriptor:error:)) {
             return;
         }
@@ -8125,8 +8171,9 @@ mod heap_usage_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn texture_views_reinterpret_cube_and_array_dimensions_and_refuse_invalid_shapes() {
-        let Ok(m) = Metal::new() else { return };
+        let m = Metal::new().expect("a Metal device");
         let mut cube_backing = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
         cube_backing.dim = TexDim::D2Array;
         cube_backing.depth_or_layers = 12;
@@ -8276,6 +8323,7 @@ mod typed_view_tests {
     /// writability is a texture of its own. Without the per-buffer cache (`buffer.views`) entries 0
     /// and 1 name two textures and this fails.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_typed_view_written_again_reuses_its_texture_and_others_get_their_own() {
         let m = Metal::new().unwrap();
         let region = Region::new(4 * page_size(), None).unwrap();
@@ -8473,6 +8521,7 @@ mod unaligned_typed_view_tests {
     /// starts (metadata bits 32-39), not a raw entry with no texture. One that starts inside an
     /// element, or more than 255 elements in, still falls back to a raw entry.
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn a_typed_view_inside_a_16_byte_unit_names_a_texture_and_its_element_offset() {
         let m = Metal::new().unwrap();
         let region = Region::new(4 * page_size(), None).unwrap();

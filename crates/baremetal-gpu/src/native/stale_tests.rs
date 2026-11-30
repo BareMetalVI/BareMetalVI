@@ -3,8 +3,8 @@
 //! branch ANDs in (`lower.rs`, `dead_on_edge`): the console compiler's form behind most pixel
 //! refusals "a descriptor read only as data" and "a descriptor's address or format read as data".
 //! Synthetic GFX10 programs of our own (`llvm-mc -arch=amdgcn -mcpu=gfx1030
-//! -mattr=+wavefrontsize64`), run on the GPU. `s[2:3]` is `dst`, `s4` a flag. Skipped without
-//! the Metal Shader Converter.
+//! -mattr=+wavefrontsize64`), run on the GPU. `s[2:3]` is `dst`, `s4` a flag. Needs the
+//! `gpu-tests` feature (a GPU and the Metal Shader Converter).
 
 use super::addr_tests::{
     CANARY, Fixture, VA_A, dispatch, halves, title, translate_io, try_translate_wave,
@@ -96,6 +96,7 @@ fn a_stale_register_that_decides_a_branch_stays_refused() {
 /// then overwrite `v1` under the same guard with `v_cvt_f32_f16` (1.0f = `0x3F80_0000`); lanes
 /// `16..32` keep `v1 = 10`. Verifies exact values on Metal GPU.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn dead_edge_cndmask_and_guarded_full_overwrite_produce_exact_values_on_metal() {
     let words: [u32; 20] = [
         0x7E02_028A, // v_mov_b32 v1, 10
@@ -133,6 +134,7 @@ fn dead_edge_cndmask_and_guarded_full_overwrite_produce_exact_values_on_metal() 
 /// `s_cbranch_scc0` proves the stale `s_memtime` arm skips reading `v1` when `flag == 0`, while
 /// the clean arm (`flag == 1`) reads `v1 = 42` and stores `42 + lane`.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn dead_edge_branch_known_scc_selects_clean_arm_on_metal() {
     let words: [u32; 19] = [
         0x7E04_02FF,
@@ -169,6 +171,7 @@ fn dead_edge_branch_known_scc_selects_clean_arm_on_metal() {
 /// still reach the `else` arm (`v0 >= 16`) via lockstep (`SCALAR_LANE_JOIN`), NOT be pruned as
 /// a per-lane dead edge: lanes `16..32` must store `100` (from lane 0), not the pre-branch `7`.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn scalar_written_in_divergent_then_reaches_else_lanes_on_metal() {
     let words: [u32; 16] = [
         0x4A02_00FF,

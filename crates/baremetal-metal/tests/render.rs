@@ -176,6 +176,7 @@ fn px(p: &[[u8; 4]], x: usize, y: usize) -> [u8; 4] {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn triangle_offscreen() {
     let Some(m) = backend() else { return };
     let s = Scene::new(&m, Some((true, Compare::Less)));
@@ -211,6 +212,7 @@ fn triangle_offscreen() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn indexed_draw_with_depth_test_and_depth_sampling() {
     let Some(m) = backend() else { return };
     let s = Scene::new(&m, Some((true, Compare::Less)));
@@ -302,6 +304,7 @@ fn indexed_draw_with_depth_test_and_depth_sampling() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn depth_test_rejects_a_draw_behind() {
     let Some(m) = backend() else { return };
     let s = Scene::new(&m, Some((true, Compare::Less)));
@@ -330,6 +333,7 @@ fn depth_test_rejects_a_draw_behind() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn switching_to_disabled_depth_clears_the_previous_test() {
     let Some(m) = backend() else { return };
     let s = Scene::new(&m, Some((true, Compare::Never)));
@@ -374,6 +378,7 @@ fn switching_to_disabled_depth_clears_the_previous_test() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_count_buffer_limits_the_indirect_draws_that_run() {
     let Some(m) = backend() else { return };
     for (count, red) in [(1u32, false), (2, true), (0, false)] {
@@ -438,6 +443,7 @@ fn a_count_buffer_limits_the_indirect_draws_that_run() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn indirect_draws_read_their_records_from_title_memory() {
     let Some(m) = backend() else { return };
     let s = Scene::new(&m, Some((true, Compare::Less)));
@@ -496,6 +502,7 @@ fn indirect_draws_read_their_records_from_title_memory() {
 /// writer left unfinished in title memory (stale float bits where the instance count should be):
 /// it draws nothing, where Metal would draw it for as long as it takes. One at the limit draws.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn an_indirect_draw_past_the_most_instances_draws_nothing() {
     let Some(m) = backend() else { return };
     let none = DrawCall::Arrays { vertex_count: 0, instance_count: 0, first_vertex: 0, first_instance: 0 };
@@ -513,6 +520,7 @@ fn an_indirect_draw_past_the_most_instances_draws_nothing() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_refused_pass_keeps_its_fence_signal_and_the_passes_after_it() {
     // The submission commits even when a pass cannot be encoded (its fence signals and the value
     // writes other queues wait on must still go out), and the passes after it still run.
@@ -565,6 +573,7 @@ fn a_refused_pass_keeps_its_fence_signal_and_the_passes_after_it() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_pass_refused_mid_encoding_closes_its_encoder() {
     // An indexed record without an index buffer is refused after the render encoder is open; the
     // encoder must still be ended, or the next pass cannot open its own.
@@ -611,6 +620,7 @@ fn a_pass_refused_mid_encoding_closes_its_encoder() {
 /// A title's present pass: a target drawn in one pass is sampled through a descriptor table by
 /// the pixel shader of the next pass, in the same submission (both residency modes).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_target_drawn_in_one_pass_is_sampled_by_the_next() {
     for m in backends() {
         let s = Scene::new(&m, None);
@@ -796,6 +806,7 @@ fn heap_sampled(m: &Metal, ps: &str, index: usize, sampler: [u32; 10]) -> [u8; 4
 /// Static samplers come from a table the backend fills (the converter does not build them into
 /// the shader): without it the sample read zeros on M1 and M2 GPUs, the title's black window.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_static_sampler_samples_a_heap_texture() {
     // Point and clamp; anisotropic 4x with wrap and LOD 0 to 12, as the title's present pass.
     let point = [0, 3, 3, 3, 0, 1, 1, 0, 0, f32::MAX.to_bits()];
@@ -815,6 +826,7 @@ fn a_static_sampler_samples_a_heap_texture() {
 
 /// Where the converter puts the static sampler table: one pointer after the root parameters.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn the_static_sampler_table_follows_the_root_parameters() {
     use baremetal_metal::backend::{RootLayout, RootParam};
     if backend().is_none() {
@@ -858,6 +870,7 @@ fn the_static_sampler_table_follows_the_root_parameters() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn zero_count_draws_do_not_fail_validation() {
     for m in backends() {
         let s = Scene::new(&m, None);
@@ -935,6 +948,7 @@ fn zero_count_draws_do_not_fail_validation() {
 /// A cleared depth and stencil target gives no bytes to `read_texture` (the pass trace read every
 /// such target as zero this way); `debug_read_depth` reads its depth plane.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_depth_target_is_read_through_a_blit() {
     let Some(m) = backend() else { return };
     for format in [Format::D32FloatS8, Format::D32Float] {

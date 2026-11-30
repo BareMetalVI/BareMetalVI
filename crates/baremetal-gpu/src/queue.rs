@@ -617,6 +617,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn queue_signals_complete_at_once() {
         let null = std::ptr::null();
         let desc = QueueDesc {

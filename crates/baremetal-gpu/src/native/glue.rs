@@ -3760,6 +3760,7 @@ fn with_compute_dispatch(
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn indirect_compute_translation_releases_title_and_list_locks() {
     use std::cell::Cell;
 

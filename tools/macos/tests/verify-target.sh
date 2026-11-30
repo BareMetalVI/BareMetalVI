@@ -33,5 +33,14 @@ check() { # check <fake-os> <expected-substring> <forbidden-substring>
 check Darwin "cargo test --target x86_64-apple-darwin -p baremetal-hle -p baremetal-loader -p baremetal" ""
 # Elsewhere (Linux agents, #316) it runs for the host target: no --target.
 check Linux "cargo test -p baremetal-hle -p baremetal-loader -p baremetal" "--target"
+# The GPU suites run their GPU tests (#514): without the feature they are only ignored.
+check Darwin "cargo test -p baremetal-gpu --features gpu-tests" ""
+check Darwin "cargo test -p baremetal-metal --features gpu-tests" ""
+check Darwin "cargo test -p baremetal-rt" ""
+# baremetal-hle is not run with baremetal-shader. On a Mac it runs a second time for the host
+# target (its arm64-only tests); elsewhere suite-hle is the host target already.
+check Darwin "cargo test -p baremetal-shader --locked" "-p baremetal-shader -p baremetal-hle"
+check Darwin "cargo test -p baremetal-hle --locked" ""
+check Linux "cargo test -p baremetal-hle -p baremetal-loader -p baremetal" "cargo test -p baremetal-hle --locked"
 
 echo "verify host target: ok"

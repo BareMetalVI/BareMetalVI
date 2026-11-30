@@ -1,7 +1,7 @@
 //! The shader path of the native host: translation settings, the library cache, pipelines from
 //! translated shaders and graphics state, and refusals that are counted instead of failing a
 //! submission. Our own HLSL (`baremetal-metal/tests/fixtures`) stands in for translator output: a
-//! `HostShader` is plain data. Skipped without the Metal Shader Converter.
+//! `HostShader` is plain data. Needs the `gpu-tests` feature (a GPU and the Metal Shader Converter).
 
 use crate::native::memory::PoolTable;
 use crate::native::shaders::{self, ShaderStats};
@@ -18,10 +18,7 @@ fn read(path: &str) -> Vec<u8> {
 }
 
 fn title() -> Option<Title<Metal>> {
-    if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && !baremetal_core::switches::MSC_DYLIB.is_set()
-    {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if !baremetal_metal::msc::test_ready(cfg!(feature = "gpu-tests")) {
         return None;
     }
     Some(Title::new(Metal::new().unwrap(), Arc::new(PoolTable::default())))
@@ -106,6 +103,7 @@ fn group_sizes_come_from_the_converted_container() {
 /// One conversion per distinct DXIL: a second pipeline of the same shader (another title pipeline
 /// object with the same container) is served from the library cache.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn compute_pipelines_are_cached_by_the_content_of_their_dxil() {
     let Some(mut t) = title() else { return };
     let cs = host_shader(HwStage::Cs, read("tests/affine.dxil"));
@@ -125,6 +123,7 @@ fn compute_pipelines_are_cached_by_the_content_of_their_dxil() {
 /// A compute pipeline Metal has not compiled within the frame's wait is put off, not refused: a
 /// later use picks it up, and each miss is counted.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_compute_pipeline_put_off_is_made_by_a_later_use() {
     let Some(mut t) = title() else { return };
     let cs = host_shader(HwStage::Cs, read("tests/affine.dxil"));
@@ -142,6 +141,7 @@ fn a_compute_pipeline_put_off_is_made_by_a_later_use() {
 /// dispatch finds: nothing compiled or put off then. Making them counts nothing as the title's own
 /// work, and a shader the host refuses is left for the title's use to refuse.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn compute_pipelines_made_before_the_title_serve_its_first_dispatch() {
     let Some(mut t) = title() else { return };
     let cs = ("compute a".to_owned(), host_shader(HwStage::Cs, read("tests/affine.dxil")));
@@ -167,6 +167,7 @@ fn compute_pipelines_made_before_the_title_serve_its_first_dispatch() {
 /// What the host cannot give a shader is refused, counted by reason, and logged once; nothing
 /// fails.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn shaders_the_host_cannot_run_are_refused_and_counted() {
     let Some(mut t) = title() else { return };
     let dxil = read("tests/affine.dxil");
@@ -201,6 +202,7 @@ fn shaders_the_host_cannot_run_are_refused_and_counted() {
 /// A graphics pipeline from a vertex and pixel shader and a pipeline-state stream's state:
 /// the input layout in the shader's signature order, formats, blend, depth, stencil and raster.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn render_pipelines_come_from_the_translated_shaders_and_the_streams_state() {
     let Some(mut t) = title() else { return };
     let vs = host_shader(HwStage::Vs, read("tests/fixtures/tri_vs.dxil"));
@@ -280,6 +282,7 @@ fn render_pipelines_come_from_the_translated_shaders_and_the_streams_state() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn known_16bit_halves_draw_across_mix_pack_joins_and_odd_compressed_exports() {
     use crate::native::list::NativeList;
     use baremetal_backend::resources::{Format, ResourceBackend, TextureDesc, Topology};
@@ -343,6 +346,7 @@ fn known_16bit_halves_draw_across_mix_pack_joins_and_odd_compressed_exports() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_2d_compute_sample_selects_the_mip_from_both_quad_gradients() {
     check_compute_gradient_mips([4, 4, 2], false);
     check_compute_gradient_mips([8, 4, 1], false);
@@ -488,8 +492,9 @@ fn check_compute_gradient_mips(threads: [u32; 3], wave64: bool) {
 /// folder, while any shader whose translated DXIL is byte-identical hits the shared `metal`
 /// library and crash cache instead of re-converting (#19).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn byte_identical_dxil_across_translator_builds_reuses_metal_library_and_crash_cache() {
-    let Ok(msc) = baremetal_metal::msc::Msc::try_open_default() else { return };
+    let msc = baremetal_metal::msc::Msc::open_default();
     let dir = tempfile::tempdir().unwrap();
     let (build_a, build_b) = ([0xAA; 32], [0xBB; 32]);
     let (_, trans_a, metal_a) = crate::shader_cache::native_cache_paths(dir.path(), &build_a);

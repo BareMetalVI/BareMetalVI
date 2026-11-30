@@ -137,6 +137,7 @@ fn the_stencil_program_translates() {
 /// Every texel reads the cleared stencil, 0x5A, in green, through the console's stencil view
 /// format (120) and the PC one (22).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_stencil_view_reads_the_stencil_in_green() {
     for format in [120, 22] {
         let Some(got) = read_stencil(format) else { return };

@@ -129,6 +129,7 @@ const SAMPLE_CUBE_FACES: &[u32] = &[
 ];
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn cube_srv_and_d3d12_sampler_sample_all_six_faces_on_metal() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -212,6 +213,7 @@ fn cube_size_words() -> Vec<u32> {
 /// swizzle, one level and type 11 (`SQ_RSRC_IMG_CUBE`). Refused before as "an image dimension
 /// (cube or MSAA)".
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_cube_descriptor_read_as_data_gives_its_size_and_type_on_metal() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -320,6 +322,7 @@ const SAMPLE_1D_TEXELS: &[u32] = &[
 ];
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn volume_3d_mip_ranged_srv_and_1d_srv_read_expected_texels_on_metal() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
@@ -439,6 +442,7 @@ const SAMPLE_SHADOW_CMP: &[u32] = &[
 ];
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn shadow_comparison_samplers_evaluate_depth_comparisons_on_metal() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);

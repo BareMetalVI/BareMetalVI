@@ -1,16 +1,14 @@
-//! Shared helpers of the native tests: skip without the converter, zero-copy arenas, run-and-wait.
+//! Shared helpers of the native tests: the device and converter, zero-copy arenas, run-and-wait.
 #![allow(dead_code)]
 
 use baremetal_metal::backend::{ComputeBackend, Dispatch, Submission};
 use baremetal_metal::mem::{Region, page_size};
 use baremetal_metal::metal::{Buffer, Metal};
 
-/// `None` (and a note on stderr) when Apple's Metal Shader Converter is not installed.
+/// `None` (and a note on stderr) when Apple's Metal Shader Converter is not installed; with the
+/// `gpu-tests` feature, a failure instead.
 pub fn backend() -> Option<Metal> {
-    if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && !baremetal_core::switches::MSC_DYLIB.is_set()
-    {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if !baremetal_metal::msc::test_ready(cfg!(feature = "gpu-tests")) {
         return None;
     }
     Some(Metal::new().unwrap())

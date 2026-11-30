@@ -1,7 +1,7 @@
 //! The title-facing objects on the native host, called the way a title calls them: through the
 //! method tables of queues, fences and lists (slot offsets of the older layout), with title memory
 //! shown at an alias address of a pool the pool observer was told about. Our own HLSL
-//! (`baremetal-metal/tests/fixtures`), our own data. Skipped without the Metal Shader Converter.
+//! (`baremetal-metal/tests/fixtures`), our own data. Needs the `gpu-tests` feature (a GPU and the Metal Shader Converter).
 
 use super::Pool;
 use crate::native::{glue, memory::PoolInfo};
@@ -12,13 +12,7 @@ use baremetal_metal::mem::{Alias, page_size};
 type HResult = i32;
 
 fn available() -> bool {
-    if std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        || baremetal_core::switches::MSC_DYLIB.is_set()
-    {
-        return true;
-    }
-    eprintln!("skipped: Metal Shader Converter not installed");
-    false
+    baremetal_metal::msc::test_ready(cfg!(feature = "gpu-tests"))
 }
 
 fn read(path: &str) -> Vec<u8> {
@@ -189,6 +183,7 @@ fn pipeline() -> This {
 /// a bottom-of-pipe write; the queue's Signal reaches the fence (read from the fence's own
 /// address as a title does), and a CPU wait on it returns.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_submitted_list_runs_and_its_fence_is_signalled() {
     if !available() {
         return;
@@ -216,6 +211,7 @@ fn a_submitted_list_runs_and_its_fence_is_signalled() {
 /// commands. The part before the wait runs at once, the part after it only once the other queue's
 /// list has written the value, and the queue's Signal comes after both.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_wait_on_a_memory_value_cuts_the_list_and_holds_the_rest() {
     if !available() {
         return;
@@ -264,6 +260,7 @@ fn a_wait_on_a_memory_value_cuts_the_list_and_holds_the_rest() {
 /// A queue's Wait on a fence the CPU signals later: the GPU holds the queue's later work (an
 /// `MTLSharedEvent` wait), and the CPU's Signal lets it go.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_queue_waits_for_a_fence_the_cpu_signals() {
     if !available() {
         return;
@@ -291,6 +288,7 @@ fn a_queue_waits_for_a_fence_the_cpu_signals() {
 /// `kIOGPUCommandBufferCallbackErrorTimeout`, and drops its work and its signals: a wait encoded
 /// on the GPU before its signal exists loses the queue's later work and leaves its fence behind.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_queue_wait_longer_than_metals_event_wait_limit_still_runs_the_work() {
     if !available() {
         return;
@@ -316,6 +314,7 @@ fn a_queue_wait_longer_than_metals_event_wait_limit_still_runs_the_work() {
 /// A queue's Wait for a value another queue's Signal will reach once its work has run: the
 /// waiting queue's list reads what the signalling queue's list wrote.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_queue_waits_for_another_queues_signal() {
     if !available() {
         return;
@@ -348,6 +347,7 @@ fn a_queue_waits_for_another_queues_signal() {
 /// its own memory, `CreateUnorderedAccessView`) into a shader-visible heap reach the shader
 /// through `SetDescriptorHeaps` and a root descriptor table.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn buffer_views_in_a_descriptor_heap_reach_the_shader() {
     if !available() {
         return;
@@ -393,6 +393,7 @@ fn buffer_views_in_a_descriptor_heap_reach_the_shader() {
 /// `CopyBufferRegion` between title buffers runs on the GPU in order with the list's dispatch
 /// (the copy feeds it).
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_copy_runs_in_order_with_the_dispatch_it_feeds() {
     if !available() {
         return;
@@ -427,6 +428,7 @@ fn a_copy_runs_in_order_with_the_dispatch_it_feeds() {
 /// A title pipeline the host refuses (here a container that does not translate) drops the work
 /// that uses it and counts the refusal; the submission, the list's other work and the fence go on.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_refused_pipeline_drops_its_work_and_nothing_else() {
     if !available() {
         return;
@@ -461,6 +463,7 @@ fn a_refused_pipeline_drops_its_work_and_nothing_else() {
 /// Rewinding a title `ID3D12Fence` to 0 after it reached a higher value keeps both `GetCompletedValue`
 /// and the in-memory fence word at 0 across background refreshes until the next GPU `Signal` finishes.
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn rewound_title_fences_stay_low_until_the_new_gpu_signal_completes() {
     if !available() {
         return;

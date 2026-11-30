@@ -233,6 +233,24 @@ fn sym<T: Copy>(h: *mut c_void, name: &str) -> T {
 /// Where Apple's installer puts the converter (universal binary); `BAREMETAL_MSC_DYLIB` overrides.
 pub const DEFAULT_DYLIB: &str = "/usr/local/lib/libmetalirconverter.dylib";
 
+/// For a test that needs the converter: true when it is installed (the default path exists or
+/// `BAREMETAL_MSC_DYLIB` is set). When it is not, `gpu_tests` (the caller's `cfg!(feature =
+/// "gpu-tests")`) decides: on, the test fails here with the way to install it, so a GPU run
+/// without the converter is a failure and not a pass; off, the test is noted as skipped (#514).
+pub fn test_ready(gpu_tests: bool) -> bool {
+    if std::path::Path::new(DEFAULT_DYLIB).exists() || baremetal_core::switches::MSC_DYLIB.is_set() {
+        return true;
+    }
+    assert!(
+        !gpu_tests,
+        "the gpu-tests feature needs Apple's Metal Shader Converter, and there is none at {DEFAULT_DYLIB}: \
+         install it (https://developer.apple.com/metal/shader-converter/) or set BAREMETAL_MSC_DYLIB \
+         to its libmetalirconverter.dylib"
+    );
+    eprintln!("skipped: Metal Shader Converter not installed");
+    false
+}
+
 /// The converter to load, and whether `BAREMETAL_MSC_DYLIB` named it (an empty value counts as
 /// unset, as in `native-setup.sh`).
 fn dylib_path(var: Option<String>) -> (String, bool) {

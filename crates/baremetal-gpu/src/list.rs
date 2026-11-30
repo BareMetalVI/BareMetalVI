@@ -1625,11 +1625,9 @@ mod tests {
     /// Exercise the title-facing ABI and real descriptor lookup.
     #[cfg(target_os = "macos")]
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn native_dsv_clear_rejects_rectangles_and_unrepresented_views() {
-        if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-            && !baremetal_core::switches::MSC_DYLIB.is_set()
-        {
-            eprintln!("skipped: Metal Shader Converter not installed");
+        if !baremetal_metal::msc::test_ready(cfg!(feature = "gpu-tests")) {
             return;
         }
         use crate::resource::{HeapProperties, ResourceDesc, create_committed};
@@ -1875,6 +1873,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
     fn barriers_and_syncs_mark_the_native_list_while_discard_and_split_begin_do_not() {
         let null = std::ptr::null();
         let mut allocator = null;

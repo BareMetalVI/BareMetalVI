@@ -24,10 +24,10 @@ rustup run 1.98.1 cargo test --target x86_64-apple-darwin -p baremetal-hle -p ba
 rustup run 1.98.1 cargo test -p baremetal-shader -p baremetal-hle
 ```
 
-The native host tests translate shaders and need Apple's Metal Shader Converter; this wrapper fails fast with the install steps when it is missing, instead of letting the tests panic inside the converter's `dlopen`:
+The native host tests translate shaders and need a GPU and Apple's Metal Shader Converter. They show as ignored unless you turn on the `gpu-tests` feature of `baremetal-gpu` or `baremetal-metal`; with it, a missing converter fails them. This wrapper fails fast with the install steps when the converter is missing:
 
 ```bash
-tools/macos/test-native.sh -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask
+tools/macos/test-native.sh -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask --features baremetal-gpu/gpu-tests
 ```
 
 The merge gate is a strict clippy run for Windows, which you can run on a Mac:
@@ -56,17 +56,17 @@ One issue is one task. If an issue covers several pieces of work (a tracking iss
 
 ## CI
 
-`.github/workflows/ci-macos.yml` runs on GitHub-hosted Apple Silicon Macs (`macos-15`) for every pull request against `dev` (drafts too), every push to `dev`, and by hand from the Actions tab. A new push to a pull request cancels its older run. It has three jobs:
+`.github/workflows/ci-macos.yml` runs on GitHub-hosted Apple Silicon Macs (`macos-15`) for every pull request against `dev` (drafts too), every push to `dev`, and by hand from the Actions tab. A new push to a pull request cancels its older run. It has two jobs, because the organisation shares 5 macOS runners at a time across its repositories:
 
 | Job | What it checks |
 | --- | --- |
-| Format, policy and scripts | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, the switch registry check (advisory, `cargo xtask switches --check`), and the Bash 3.2 self-tests of the scripts in `tools/` |
-| Clippy (Windows target) | The merge gate: `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings` |
-| Unit tests | `cargo test` for the crates that need no Metal device and no Metal Shader Converter (the list is in `ci-macos.yml`) |
+| Lint | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, the switch registry check (advisory, `cargo xtask switches --check`), the Bash 3.2 self-tests of the scripts in `tools/`, and the merge gate: `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings` |
+| Tests | `cargo test` for the crates that need no Metal device and no Metal Shader Converter, the unit tests of `baremetal-recomp`, `cargo test` for `baremetal-gpu`, `baremetal-metal` and `baremetal-rt`, and `baremetal-hle --lib`. The tests that need a GPU or the converter show as ignored (the lists are in `ci-macos.yml`) |
 
 CI does not cover:
 
-- the tests that need a GPU or Apple's Metal Shader Converter: `baremetal-gpu`, `baremetal-metal`, `baremetal-hle`, `baremetal-rt` and the `baremetal` app. The hosted Macs have no usable GPU and no converter, so run `tools/macos/verify.sh full` on your Mac before you mark a pull request ready;
+- the tests that need a GPU or Apple's Metal Shader Converter. The hosted Macs have no usable GPU and no converter, so these tests are ignored without the `gpu-tests` feature (`#[cfg_attr(not(feature = "gpu-tests"), ignore = ...)]`). Run `tools/macos/verify.sh full` on your Mac before you mark a pull request ready: it turns the feature on. Give a new test that needs a GPU or the converter the same attribute;
+- the x86-64 suite of `baremetal-hle`, `baremetal-loader` and the `baremetal` app (`--target x86_64-apple-darwin`, title code under Rosetta). `verify.sh` runs it;
 - the Rosetta differential tests of `baremetal-recomp` (`tests/`): they take many minutes. Its unit tests run;
 - rustfmt on files that already exist: most of the tree predates rustfmt, so only new files are checked, and the job summary gives the count for the whole tree;
 - anything that needs the title. CI never has it.

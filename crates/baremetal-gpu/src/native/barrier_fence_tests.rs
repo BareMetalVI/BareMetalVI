@@ -3,7 +3,7 @@
 //! to an execution-only rendezvous after an atomic fence, so the rendezvous no longer carries the
 //! thread-group memory flag. Synthetic GFX10 of our own (assembled with `llvm-mc -arch=amdgcn
 //! -mcpu=gfx1030 -mattr=+wavefrontsize32`), translated and run on Metal. No instructions or data
-//! come from a title. Skipped without the converter.
+//! come from a title. Needs the `gpu-tests` feature (a GPU and the Metal Shader Converter).
 
 use super::addr_tests::{Fixture, VA_A, halves, title};
 use crate::native::{list::NativeList, shaders, title::Pipe};
@@ -222,6 +222,7 @@ fn fenced_exchange(code: &[u32], runs: u32, form: BarrierFence) -> Option<[u32; 
 const FORMS: [BarrierFence; 4] = [BarrierFence::Translator, BarrierFence::Combined, BarrierFence::LdsOnly, BarrierFence::Split];
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_title_barrier_orders_lds_and_uav_writes_across_the_waves_of_a_group() {
     let runs = 128;
     for form in FORMS {
@@ -237,6 +238,7 @@ fn a_title_barrier_orders_lds_and_uav_writes_across_the_waves_of_a_group() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn title_barriers_between_phases_order_lds_reads_and_the_next_writes() {
     let runs = 64;
     for form in FORMS {
