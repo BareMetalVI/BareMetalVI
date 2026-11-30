@@ -1759,6 +1759,40 @@ pub(crate) fn note_capped(kind: Capped, asked: &dyn std::fmt::Debug) -> bool {
     first
 }
 
+/// Drops empty and oversized direct dispatches. Indirect records use the GPU gate.
+pub(super) fn skip_direct_dispatch(groups: [usize; 3]) -> bool {
+    if groups.contains(&0) {
+        return true;
+    }
+    if groups_over_cap(groups.map(|g| g as u64)) {
+        note_capped(Capped::Dispatch, &groups);
+        return true;
+    }
+    false
+}
+
+/// Drops empty and oversized direct draws and mesh dispatches.
+pub(super) fn skip_direct_draw(call: &DrawCall) -> bool {
+    let empty = match *call {
+        DrawCall::Arrays { vertex_count, instance_count, .. } => {
+            vertex_count == 0 || instance_count == 0
+        }
+        DrawCall::Indexed { index_count, instance_count, .. } => {
+            index_count == 0 || instance_count == 0
+        }
+        DrawCall::Mesh { groups } => groups.contains(&0),
+        DrawCall::Rects | DrawCall::InstancedRect => false,
+    };
+    if empty {
+        return true;
+    }
+    if let Some(kind) = draw_over_cap(call) {
+        note_capped(kind, call);
+        return true;
+    }
+    false
+}
+
 /// Direct dispatches, draws and mesh dispatches the caps dropped so far.
 #[cfg(target_os = "macos")]
 pub(crate) fn capped() -> [u64; 3] {
@@ -2122,12 +2156,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             .compute
             .clone()
             .ok_or("dispatch without a compute pipeline")?;
-        if indirect.is_none() && groups.contains(&0) {
-            return Ok(());
-        }
-        // An indirect record is capped on the GPU, by the gate.
-        if indirect.is_none() && groups_over_cap(groups.map(|g| g as u64)) {
-            note_capped(Capped::Dispatch, &groups);
+        if indirect.is_none() && skip_direct_dispatch(groups) {
             return Ok(());
         }
         self.cmds.push(Cmd::Dispatch {
@@ -2365,27 +2394,6 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     fn draw_call(&mut self, call: DrawCall) -> Result<(), String> {
-        let empty = match call {
-            DrawCall::Arrays { vertex_count, instance_count, .. } => {
-                vertex_count == 0 || instance_count == 0
-            }
-            DrawCall::Indexed { index_count, instance_count, .. } => {
-                index_count == 0 || instance_count == 0
-            }
-            DrawCall::Mesh { groups } => groups.contains(&0),
-            DrawCall::Rects | DrawCall::InstancedRect => false,
-        };
-        let capped = draw_over_cap(&call);
-        if empty || capped.is_some() {
-            self.state
-                .graphics
-                .as_ref()
-                .ok_or("draw without a graphics pipeline")?;
-            if let (false, Some(kind)) = (empty, capped) {
-                note_capped(kind, &call);
-            }
-            return Ok(());
-        }
         self.draw_from(call, None, None)
     }
 
@@ -2458,12 +2466,15 @@ impl<B: GraphicsBackend> NativeList<B> {
         let (pso, topology) = self
             .state
             .graphics
-            .clone()
+            .as_ref()
             .ok_or("draw without a graphics pipeline")?;
+        if indirect.is_none() && skip_direct_draw(&call) {
+            return Ok(());
+        }
         self.cmds.push(Cmd::Draw {
-            pso,
+            pso: pso.clone(),
             binding: self.state.graphics_binding.clone(),
-            topology,
+            topology: *topology,
             root: self.state.graphics_root.clone(),
             heaps: self.state.heaps.clone(),
             targets: self.state.targets.clone(),
