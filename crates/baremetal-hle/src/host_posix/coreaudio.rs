@@ -33,8 +33,17 @@ pub trait Output: Send {}
 /// Opens an output of `channels` at `rate` that pulls frames from `render`.
 pub type Opener = fn(rate: u32, channels: u32, render: Render) -> io::Result<Box<dyn Output>>;
 
-/// CoreAudio, or the silent clock if it cannot open.
+/// CoreAudio, or the silent clock if it cannot open. `BAREMETAL_MUTE=1` always picks the silent
+/// clock: the title's audio still runs at real pace, and nothing reaches the speakers.
 pub fn open_default(rate: u32, channels: u32, render: Render) -> io::Result<Box<dyn Output>> {
+    open_output(baremetal_core::switches::MUTE.on(), rate, channels, render)
+}
+
+fn open_output(mute: bool, rate: u32, channels: u32, render: Render) -> io::Result<Box<dyn Output>> {
+    if mute {
+        tracing::info!("BAREMETAL_MUTE: sound is mixed and dropped");
+        return Ok(Box::new(Silent::open(rate, channels, render)));
+    }
     match CoreAudio::open(rate, channels, render) {
         Ok(output) => Ok(Box::new(output)),
         Err((e, render)) => {
@@ -622,6 +631,27 @@ mod tests {
         drop(silent);
         let frames = pulled.load(Ordering::Relaxed);
         // About 14,400 frames in 300 ms.
+        assert!((7_000..30_000).contains(&frames), "pulled {frames} frames");
+    }
+
+    #[test]
+    fn a_muted_output_keeps_time_without_a_device() {
+        // Muted, the silent clock pulls frames at real pace even where an output device exists,
+        // so the title's audio timing is the same as an unmuted run.
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let count = pulled.clone();
+        let output = open_output(
+            true,
+            48_000,
+            2,
+            Box::new(move |out| {
+                count.fetch_add(out.unwrap().len() / 2, Ordering::Relaxed);
+            }),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        drop(output);
+        let frames = pulled.load(Ordering::Relaxed);
         assert!((7_000..30_000).contains(&frames), "pulled {frames} frames");
     }
 

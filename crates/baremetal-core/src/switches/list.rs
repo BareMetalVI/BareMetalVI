@@ -135,6 +135,8 @@ super::switches! {
         "Scripted input: <seconds>:<key>,... holds each key 0.2 s at that time after input starts";
     KEYS_FILE: String = "unset", Hle, Stable, Value,
         "File path: each key name appended while the title runs is held 0.2 s (live input for headless runs)";
+    MUTE: Bool = "off", Hle, Stable, Number,
+        "Audio outputs open the silent clock, not CoreAudio: the title still mixes at real pace, nothing reaches the speakers";
     READ_CACHE: String = "unset", Hle, Experimental, Value,
         "<dir>:<prefix>: keeps 64 KiB DirectStorage read blocks of files under <prefix> in <dir> across runs";
     RELAUNCHED_FROM: Int = "unset", Hle, Deprecated, Value,
