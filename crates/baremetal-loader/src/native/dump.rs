@@ -242,17 +242,7 @@ fn read_into(at: usize, out: &mut [u64]) -> bool {
     r == 0 && got == size
 }
 
-/// A qword at `at`, if the kernel says it can be read.
-pub(crate) fn read_checked(at: usize) -> Option<usize> {
-    unsafe extern "C" {
-        static mach_task_self_: u32;
-        fn mach_vm_read_overwrite(task: u32, address: u64, size: u64, data: u64, out: *mut u64) -> i32;
-    }
-    let (mut v, mut got) = (0usize, 0u64);
-    // SAFETY: `v` is 8 writable bytes; the kernel checks the source.
-    let r = unsafe { mach_vm_read_overwrite(mach_task_self_, at as u64, 8, &raw mut v as u64, &mut got) };
-    (r == 0 && got == 8).then_some(v)
-}
+pub(crate) use super::read_checked;
 
 fn read(teb: usize, off: usize) -> usize {
     // SAFETY: inside a live TEB block.
