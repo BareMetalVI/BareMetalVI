@@ -39,7 +39,7 @@ rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_6
 ## Find something to work on
 
 - The [issues](../../issues) are the task list, ranked `P0` to `P2` and labelled by area. [docs/ROADMAP.md](docs/ROADMAP.md) lists them in order.
-- The [board](https://github.com/users/LakshanSivakumar/projects/1) shows every task by status, priority and owner.
+- The [board](https://github.com/orgs/BareMetalVI/projects/1) shows every task by status, priority and owner.
 - Issues labelled `good first issue` are small and self-contained.
 
 ## Claim it before you start
@@ -47,12 +47,31 @@ rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_6
 Tasks are the issues of this repository, and each has one assignee.
 
 1. **Take one.** Work on the issue you are assigned, or assign an open, unassigned issue to yourself (or comment on it that you want it). No issue for it yet? Open one, with what is wrong and what you plan to do.
-2. **Open a draft pull request early**, from a branch off `dev` and against `dev`, with `Refs #<issue>` in its description, at your first commit. There is no CI: run `tools/macos/verify.sh full` locally before you mark it ready for review.
+2. **Open a draft pull request early**, from a branch off `dev` and against `dev`, with `Refs #<issue>` in its description, at your first commit. CI runs on every push to it, drafts included (see [CI](#ci)). Run `tools/macos/verify.sh full` locally before you mark it ready for review: CI does not run the GPU and converter tests.
 3. **Labels show the state:** `in progress` while you work on it, `needs owner` when it waits on the owner.
 
 Then the loop is: develop, test, push, take the next issue.
 
 One issue is one task. If an issue covers several pieces of work (a tracking issue), say which piece you are taking, or open a smaller issue for it.
+
+## CI
+
+`.github/workflows/ci-macos.yml` runs on GitHub-hosted Apple Silicon Macs (`macos-15`) for every pull request against `dev` (drafts too), every push to `dev`, and by hand from the Actions tab. A new push to a pull request cancels its older run. It has three jobs:
+
+| Job | What it checks |
+| --- | --- |
+| Format, policy and scripts | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, and the Bash 3.2 self-tests of the scripts in `tools/` |
+| Clippy (Windows target) | The merge gate: `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings` |
+| Unit tests | `cargo test` for the crates that need no Metal device and no Metal Shader Converter (the list is in `ci-macos.yml`) |
+
+CI does not cover:
+
+- the tests that need a GPU or Apple's Metal Shader Converter: `baremetal-gpu`, `baremetal-metal`, `baremetal-hle`, `baremetal-rt` and the `baremetal` app. The hosted Macs have no usable GPU and no converter, so run `tools/macos/verify.sh full` on your Mac before you mark a pull request ready;
+- the Rosetta differential tests of `baremetal-recomp` (`tests/`): they take many minutes. Its unit tests run;
+- rustfmt on files that already exist: most of the tree predates rustfmt, so only new files are checked, and the job summary gives the count for the whole tree;
+- anything that needs the title. CI never has it.
+
+Other workflows: `triage.yml` labels each new issue `needs-triage`, `labeler.yml` adds area labels to a pull request from the paths it changes (`.github/labeler.yml`), and `stale.yml` labels issues and pull requests with no activity for 21 days `stale` once a week. Nothing closes them, and `P0` and `blocked` are exempt.
 
 ## How the code is laid out
 

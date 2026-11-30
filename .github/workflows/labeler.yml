@@ -1,0 +1,24 @@
+name: Labeler
+
+# Adds area labels to a pull request from the paths it changes (.github/labeler.yml).
+# pull_request_target runs in the base repository's context so it can label pull requests from
+# forks. It never checks out or runs the pull request's code: actions/labeler reads only the list
+# of changed files through the API.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/labeler@v6
+        with:
+          # Labels are only added. One a maintainer set by hand stays.
+          sync-labels: false
