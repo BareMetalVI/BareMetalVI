@@ -3770,6 +3770,131 @@ fn entry_texture_of_a_shader_view_builds_its_layout_once() {
     drop(views);
 }
 
+/// The bindless draw-source scan reads each bound table's records, about 85k a world frame (#345).
+/// It decodes a table's records under one lock of the view table, not a lock (and a copy of the
+/// view) for each, and finds the same buffers and indices as the record-by-record reading it
+/// replaced: constant buffers (capped at 4 KiB), small parameter buffers at the fragment stage's
+/// bounded table offsets, and nothing for an empty, foreign, stale or texture record.
+#[test]
+fn the_bake_scan_decodes_a_tables_records_under_one_lock() {
+    use crate::descriptor::View;
+    use crate::native::list::{Binding, NativeList, StageHeapAccess, StageHeapElem};
+    use crate::native::textures::bake::HeapDrawScan;
+    use baremetal_backend::resources::{
+        Cull, RenderPipelineDesc, Topology, VertexAttr, VertexFormat, VertexStream,
+    };
+    use std::rc::Rc;
+
+    let Some((t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 64 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 64).unwrap();
+    let word_at = |bytes: &mut [u8], off: usize, w: u32| bytes[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    // 0: a 256-byte constant buffer naming 40 and 41.
+    let mut cb = [0u8; 256];
+    word_at(&mut cb, 0x10, 40);
+    word_at(&mut cb, 0x20, 41);
+    pool.write(0x10000, &cb);
+    crate::descriptor::record(at, View::Constant(pool.va(0x10000), 256));
+    // 1: empty. 2: a texture view (not a buffer, not a parameter offset).
+    let texture = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    crate::descriptor::record(at + 2 * 32, View::Shader(texture as usize, None));
+    // 3: a 288-byte parameter buffer at a bounded offset, naming 50.
+    let mut sb = [0u8; 288];
+    word_at(&mut sb, 0x11c, 50);
+    pool.write(0x12000, &sb);
+    let sb_key = at as usize ^ 0x3345;
+    t.host.register_buffer(sb_key, pool.va(0x12000), 288);
+    crate::descriptor::record(at + 3 * 32, View::Shader(sb_key, None));
+    // 4: a constant buffer of no bytes at a bounded offset: nothing.
+    crate::descriptor::record(at + 4 * 32, View::Constant(pool.va(0x13000), 0));
+    // 5: a stale record (its resource released since).
+    let gone = at as usize ^ 0x3346;
+    t.host.register_buffer(gone, pool.va(0x14000), 64);
+    crate::descriptor::record(at + 5 * 32, View::Shader(gone, None));
+    crate::descriptor::forget(gone);
+    // 6: bytes that are not a view record.
+    // SAFETY: entry 6 of `views`, which this test owns.
+    unsafe { ((at + 6 * 32) as *mut [u8; 12]).write(*b"abcdefghijkl") };
+    // 7: a parameter buffer too large to scan, at a bounded offset.
+    let big = at as usize ^ 0x3347;
+    t.host.register_buffer(big, pool.va(0x15000), 4096);
+    crate::descriptor::record(at + 7 * 32, View::Shader(big, None));
+    // 8: a constant buffer larger than the 4 KiB scanned, naming 42 in its first bytes.
+    let mut large = vec![0u8; 8192];
+    word_at(&mut large, 0x40, 42);
+    word_at(&mut large, 0x1400, 43);
+    pool.write(0x18000, &large);
+    crate::descriptor::record(at + 8 * 32, View::Constant(pool.va(0x18000), 8192));
+
+    let attrs = [
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+        VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+    ];
+    let pso = t
+        .host
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &super::fixture("tri_vs"),
+            ps: Some(&super::fixture("tri_ps")),
+            attributes: &attrs,
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
+            color: &[Format::Rgba8Unorm],
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+    let bounded = [3, 4, 7].map(|offset| StageHeapElem::Table { slot: 0, offset, writes: false }).to_vec();
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_graphics_root_table(0, &heap, 0);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(Some(Rc::new(Binding {
+        name: "table_records_345".into(),
+        ps_heap_access: Some(StageHeapAccess { unbounded: true, unbounded_writes: false, bounded }),
+        ..Default::default()
+    })));
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+
+    // The reading it replaced: each record read with its mirror status, decoded on its own, and
+    // a parameter buffer's record read and decoded again.
+    let mut old = Vec::new();
+    for e in 0..16 {
+        let (rec, _) = t.host.entry_mirror_status(&heap, e, None);
+        if &rec[..4] != b"vVIE" {
+            continue;
+        }
+        if let Some(View::Constant(a, n)) = crate::descriptor::view_record(rec)
+            && a != 0
+            && n != 0
+        {
+            old.push((a, (n as usize).min(4096)));
+        } else if [3, 4, 7].contains(&e)
+            && let Some((a, n)) = t.host.entry_buffer(&heap, e)
+            && n <= 512
+        {
+            old.push((a, n as usize));
+        }
+    }
+    old.sort_unstable();
+
+    let mut scan = HeapDrawScan::new(t.host.memory());
+    let locks = crate::descriptor::VIEW_LOCKS.with(std::cell::Cell::get);
+    scan.visit_native_list(&t, &list);
+    let locks = crate::descriptor::VIEW_LOCKS.with(std::cell::Cell::get) - locks;
+    let (indices, buffers) = scan.found();
+    assert_eq!(buffers, [(pool.va(0x10000), 256), (pool.va(0x12000), 288), (pool.va(0x18000), 4096)]);
+    assert_eq!(buffers, old, "the same buffers as record by record");
+    assert_eq!(indices, [40, 41, 42, 50]);
+    assert_eq!(locks, 1, "one lock of the view table for the table's 16 records");
+
+    glue::resource_released(texture);
+    for key in [sb_key, big] {
+        crate::descriptor::forget(key);
+    }
+    drop(views);
+}
+
 /// `BAREMETAL_BAKE_SOURCES=1`: a draw that takes views from the heap at indices in its constants
 /// names a placed copy covered-clear gave up (its entry null): before the draw it is made again,
 /// its entry shows it, and it is kept from being given up again while such draws name it.

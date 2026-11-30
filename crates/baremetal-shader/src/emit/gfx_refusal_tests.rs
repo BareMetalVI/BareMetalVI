@@ -4602,9 +4602,10 @@ fn a_select_and_a_carry_in_on_constant_lane_sets_take_each_lanes_bit() {
 }
 
 /// A 64-lane program reads the pair s[10:11] as a mask twice, with the same low dword (lanes 2-31)
-/// and two high dwords: 0, then all lanes. The masks are held by low dword for the lowering, so
-/// both selects took the same one and lanes 32-63 of one of them were wrong; such a dword is now
-/// left out and its selects refused.
+/// and two high dwords: 0, then all lanes. `Structured::mask_or_other` keeps exact `(lo, hi)`
+/// pairs in `paired_masks` / `paired_other` so both selects get their own 64-bit constant masks
+/// without being confused for each other; meanwhile a re-paired `Atom::Opaque` of an ambiguous low
+/// dword stays refused because lowering `Atom::Opaque` looks up `pair_high(lo)` by low dword alone.
 const PAIRS_SHARING_A_LOW_DWORD: &[u32] = &[
     0xBE8A_03C4, // s_mov_b32 s10, -4
     0xBE8B_0380, // s_mov_b32 s11, 0
@@ -4622,7 +4623,65 @@ const PAIRS_SHARING_A_LOW_DWORD: &[u32] = &[
 
 #[test]
 fn two_wave64_masks_sharing_a_low_dword_are_not_taken_for_each_other() {
-    let err = emit_cs(PAIRS_SHARING_A_LOW_DWORD, true, 64, false)
+    // 1. Two constant Wave64 pairs sharing s10 resolve to distinct `Atom::Constant` masks on the
+    //    first pass (`selects_by_lane_set` + `v_cndmask_b32` via `mask_or_other`).
+    let code: Vec<u8> = PAIRS_SHARING_A_LOW_DWORD
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let p = ir::build(&code, true, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let selects: Vec<_> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| i.name() == "v_cndmask_b32")
+        .map(|i| {
+            let lo = i.read(ir::Reg::S(10)).unwrap();
+            let hi = i.read(ir::Reg::S(11));
+            assert!(!st.masks.contains_key(&lo) && !st.other.contains_key(&lo));
+            st.mask_or_other(lo, hi).unwrap()
+        })
+        .collect();
+    assert_eq!(selects.len(), 2);
+    assert_ne!(selects[0], selects[1]);
+    emit_cs(PAIRS_SHARING_A_LOW_DWORD, true, 64, false).unwrap();
+
+    // 2. A Wave64 compare pair `s[10:11]` used in both `v_cndmask_b32` and `v_add_co_ci_u32`
+    //    still translates when `s11` is later overwritten and re-paired (`0f2e7d54`, `2e847f25`).
+    let cmp_repaired_unused = [
+        0xD4C4_000A,
+        0x0002_00A8, // v_cmp_gt_u32_e64 s[10:11], 40, v0
+        0xD501_0001,
+        0x0029_1480, // v_cndmask_b32_e64 v1, 0, 10, s[10:11]
+        0xD528_0C02,
+        0x002A_0280, // v_add_co_ci_u32 v2, s[12:13], 0, v1, s[10:11]
+        0xBE8B_0380, // s_mov_b32 s11, 0 (re-pairs s10 with a new high dword)
+        0x870E_7E0A, // s_and_b64 s[14:15], s[10:11], exec (makes s10 ambiguous in st.masks)
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xDC70_8000,
+        0x0002_0203, // global_store_dword v3, v2, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    emit_cs(&cmp_repaired_unused, true, 64, false).unwrap();
+
+    // 3. Reading the re-paired `(s10, new_s11)` (`Atom::Split(s10)` on an ambiguous low dword) in
+    //    `v_cndmask_b32` stays refused so lowering cannot borrow `v_cmp`'s high dword via `pair_high`.
+    let cmp_repaired_selected = [
+        0xD4C4_000A,
+        0x0002_00A8, // v_cmp_gt_u32_e64 s[10:11], 40, v0
+        0xD501_0001,
+        0x0029_1480, // v_cndmask_b32_e64 v1, 0, 10, s[10:11]
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xD501_0002,
+        0x0029_0280, // v_cndmask_b32_e64 v2, 0, 1, s[10:11] (re-paired Atom::Opaque)
+        0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xDC70_8000,
+        0x0002_0103, // global_store_dword v3, v1, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    let err = emit_cs(&cmp_repaired_selected, true, 64, false)
         .err()
         .map(|e| e.to_string())
         .unwrap_or_default();
