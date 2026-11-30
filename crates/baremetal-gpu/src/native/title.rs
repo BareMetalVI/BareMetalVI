@@ -249,12 +249,12 @@ pub struct Guessed<B: GraphicsBackend> {
 /// An operation that must keep its place between list submissions in the held FIFO.
 enum QueuedAction<B: PresentBackend + super::host::DescriptorBackend> {
     Signal(Rc<B::Queue>, Rc<B::Fence>, u64),
-    Present(Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>),
     /// A Signal whose title queue or fence the backend could not make yet: title queue, title
     /// fence (or a ghost key: [`GHOST`]), the fence's initial value, the value. Held until
     /// [`Title::make_unmade`] makes both, it holds its queue as a refused Signal does, and is never
     /// dropped: every waiter on the value would wait forever (#486, #532).
     Unmade(usize, usize, u64, u64),
+    Present(Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>),
 }
 
 /// Queue Signals and Waits, and CPU Signals, whose queue or fence the backend could not make
@@ -728,7 +728,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // Kept: the title reads it back, Waits for it go on, the fence is made at it (#486).
             Err(e) => {
                 static LOGGED: AtomicBool = AtomicBool::new(false);
-                let what = "a CPU Signal's fence could not be made; kept, made again at each pump";
+                let what = "a CPU Signal's fence could not be made; its value is kept until the fence is made";
                 warn_once_with(&LOGGED, what, &e);
                 self.unmade.cpu.insert(key, value);
             }
@@ -1060,8 +1060,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         return false;
                     }
                 }
-                // Not made yet ([`Self::make_unmade`]): retried at the next pump.
-                Some(QueuedAction::Unmade(..)) => return false,
                 Some(QueuedAction::Present(queue, surface, planes)) => {
                     let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
                     match host.backend.try_present(queue, surface, &planes) {
@@ -1070,6 +1068,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
                     }
                 }
+                Some(QueuedAction::Unmade(..)) => return false,
                 None => {}
             }
             actions.remove(&n);
@@ -1489,6 +1488,45 @@ mod timer_cpu_tests {
         t.hold_limit = None;
         t.wait_queue(2, 11, 0, 1); // Held work, so the next pump runs.
         assert!(!t.unmade.has_ghost_value(), "{:?}", t.unmade.cpu);
+    }
+
+    /// A new failure does not put off the retry of an older one that is due: the title fails
+    /// often while the backend cannot make its objects, and each failure moving `retry_at` on
+    /// would keep an older Signal from ever being retried (#486). A queue Signal and a queue Wait
+    /// each fail after an older Signal's retry is due; the pump they run still retries it.
+    #[test]
+    fn a_new_failure_does_not_put_off_a_due_retry() {
+        // The second failure is a queue Signal's: its queue cannot be made.
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.ensure_queue(1).unwrap();
+        t.host.backend.refuse_fences.set(true);
+        t.signal_queue(1, 10, 0, 3);
+        t.host.backend.refuse_fences.set(false);
+        t.unmade.retry_at = Some(std::time::Instant::now()); // Due.
+        t.host.backend.refuse_queues.set(true);
+        t.signal_queue(2, 11, 0, 5);
+        assert_eq!(
+            *t.host.backend.signalled.borrow(),
+            [3],
+            "the due retry of the older Signal was put off"
+        );
+        assert!(t.held.holds_work(2), "the new Signal waits for its queue");
+
+        // The second failure is a queue Wait's: its fence cannot be made.
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.hold_limit = None;
+        t.host.backend.refuse_queues.set(true);
+        t.signal_queue(1, 10, 0, 7);
+        t.host.backend.refuse_queues.set(false);
+        t.unmade.retry_at = Some(std::time::Instant::now()); // Due.
+        t.host.backend.refuse_fences.set(true);
+        t.wait_queue(2, 11, 0, 1);
+        assert_eq!(
+            *t.host.backend.signalled.borrow(),
+            [7],
+            "the due retry of the older Signal was put off"
+        );
+        assert!(t.held.holds_work(2), "the new Wait holds its queue");
     }
 
     /// A CPU Signal of a fence not made yet is kept: the title reads it back, a held Wait for it

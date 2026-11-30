@@ -1964,17 +1964,19 @@ the rest paired and throttles the retries. Now (`title.rs`):
 - `ExecuteCommandLists` with no queue holds its lists as usual (#532): the pump makes the queue when
   they may run, or pays their value writes on the CPU if it still cannot.
 
-Each case logs one warning with the backend's error, the first time only (`... (logged once)`). A
-Wait not made yet shows as `... (fence not made yet)` or `... (fence released before it was
-made)` in `BAREMETAL_TRACE_HOLD`, the stuck report and the hold-limit error. Tests in
-`title::timer_cpu_tests`: `a_signal_whose_fence_or_queue_was_not_made_is_kept_until_it_can_be`,
+A failed queue Signal, queue Wait or CPU Signal logs one warning, the first time only (with the
+backend's error, `... (logged once)`). A Wait not made yet shows as `... (fence not made yet)` or
+`... (fence released before it was made)` in `BAREMETAL_TRACE_HOLD`, the stuck report and the
+hold-limit error. Tests in `title::timer_cpu_tests`:
+`a_signal_whose_fence_or_queue_was_not_made_is_kept_until_it_can_be`,
 `a_wait_whose_fence_was_not_made_holds_its_queue_until_signalled`,
 `an_unmade_signal_and_wait_stay_paired_when_their_fence_is_released`,
 `a_signal_held_for_its_queue_still_signals_its_released_fence`,
 `a_fence_made_before_its_release_keeps_its_waits`, `a_kept_cpu_signal_does_not_outlive_its_fence`,
-`a_ghosts_kept_value_is_let_go_with_its_waits`, `a_cpu_signal_of_an_unmade_fence_is_kept` (the
-`Recording` backend's `refuse_queues` / `refuse_fences`, `signalled` for the values submitted,
-and `complete_on_submit` for a submitted signal that completes at once).
+`a_ghosts_kept_value_is_let_go_with_its_waits`, `a_cpu_signal_of_an_unmade_fence_is_kept`,
+`a_new_failure_does_not_put_off_a_due_retry` (the `Recording` backend's `refuse_queues` /
+`refuse_fences`, `signalled` for the values submitted, and `complete_on_submit` for a submitted
+signal that completes at once).
 
 #### `BAREMETAL_TRACE_RECORDS`: indirect work as the GPU has it at the dispatch
 
