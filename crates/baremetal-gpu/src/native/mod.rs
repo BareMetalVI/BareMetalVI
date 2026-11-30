@@ -32,6 +32,8 @@ pub(crate) fn pass_on() -> bool {
 }
 
 pub mod addr;
+#[cfg(any(target_os = "macos", test))]
+mod census;
 pub mod console_state;
 pub(crate) mod content_hash;
 pub mod cpu_kind;
