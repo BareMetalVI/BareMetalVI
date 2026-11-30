@@ -2532,3 +2532,14 @@ Tests (`baremetal-gpu`): `native::memory::tests::read_mapped_with_coalesces_adja
 `native::textures::tests::mip_aware_probes_catch_tail_and_coarse_mips_in_reverse_mip_layout`,
 `native::textures::tests::read_texture_chunk_coalesces_adjacent_readable_regions`, and
 `native::tests::texture_tests::streamed_mips_across_scattered_pool_pages_upload_each_step_without_whole_rereads`.
+
+## Spilling `src_scc` to a VGPR lane (`v_writelane_b32`, #13)
+
+Three Wave64 mesh programs (`678ca6e4dc2733d9`, `54e78d3a40bf3c11`, `e2761c91f974a6b0`) spill `src_scc` (`Operand::Const(253)`) to a VGPR lane via `v_writelane_b32 vN, src_scc, lane` and restore it later with `v_readlane_b32`. Both `Lanes::spilled` (`crates/baremetal-shader/src/structure.rs`) and `Lower::spill_slot` (`crates/baremetal-shader/src/emit/lower.rs`) looked up `Operand::Const(c)` only in `resource::inline(c)` (which returns `None` for `253`), leaving the restore untracked so `v_readlane_b32` fell through to reading the spill VGPR per-lane (`"a VGPR of spilled SGPRs read per lane"`) or cross-lane (`"a cross-lane operation in a mesh shader"`).
+
+- **`Lanes::spilled`** (`crates/baremetal-shader/src/structure.rs`): maps `Operand::Const(253)` to `Spilled::Value(inst.read(Reg::Scc)?)`, so single-path restores enter `st.restored` and zero-extend `Val::Bit` to `i32` via `i32_of`.
+- **`Lower::spill_slot`** (`crates/baremetal-shader/src/emit/lower.rs`): maps `Operand::Const(253)` to `inst.read(Reg::Scc)`, zero-extending `Val::Bit` at the defining block's tail (or `self.cur` while still inside it) when `make` is set for multi-path spill joins.
+
+Verified:
+- Full corpus sweep (40,648 containers, `--no-cache -j 4`, against `dev` `94acb3bf` / `a84366f5`): **+3 newly translated** (`40,145 -> 40,148` ok, `503 -> 500` refused: `678ca6e4dc2733d9` clearing **1/1** `"a VGPR of spilled SGPRs read per lane"` to 0, and `54e78d3a40bf3c11`, `e2761c91f974a6b0` clearing **2/2** `"a cross-lane operation in a mesh shader"` to 0), **0 regressions**, **0 refusal changes**, **23 changed outputs** (all **23/23** are Wave32 compute programs with `scc_writelane=2, scc_restored=2` that previously lowered the two `src_scc` spills via cross-lane `WaveReadLaneAt` and now resolve them directly through `st.restored`; `HostShader` metadata identical on 23/23, **0 unexplained**). All **26/26** (3 newly translated + 23 changed) convert cleanly through Apple's Metal Shader Converter (`msc_fail=0`).
+- Tests: `emit::graphics::tests::a_mesh_program_reads_back_spilled_src_scc_from_single_and_joined_paths`, and real Metal GPU execution `baremetal-gpu` `native::tests::mesh_tests::a_mesh_program_restores_spilled_src_scc_on_metal`.

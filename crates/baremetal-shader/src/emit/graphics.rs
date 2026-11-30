@@ -2266,6 +2266,53 @@ mod tests {
         .unwrap();
     }
 
+    /// Mesh programs spill `src_scc` (`Operand::Const(253)`) to a VGPR lane with
+    /// `v_writelane_b32 vN, src_scc, lane` and read it back via `v_readlane_b32` (matching
+    /// `678ca6e4dc2733d9`, which was refused as `"a VGPR of spilled SGPRs read per lane"`).
+    /// Covers both single-path `st.restored` and two-path diamond `spill_slot` joins.
+    #[test]
+    fn a_mesh_program_reads_back_spilled_src_scc_from_single_and_joined_paths() {
+        // 1. Single-path spill/restore of `src_scc` (`st.restored`).
+        mesh(&[
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBF01_8008, // s_cmp_lg_i32 s8, 0
+            0xD761_000E, 0x0001_08FD, // v_writelane_b32 v14, src_scc, 4
+            0xBF00_8008, // s_cmp_eq_i32 s8, 0 (clobbers SCC before restore)
+            0xD760_0016, 0x0001_090E, // v_readlane_b32 s22, v14, 4
+            0xBF01_8016, // s_cmp_lg_i32 s22, 0
+            0xBF84_0001, // s_cbranch_scc0 +1
+            0x7E00_02F2, // v_mov_b32 v0, 1.0
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ])
+        .unwrap();
+
+        // 2. Two-path diamond joining `src_scc` on arm A with SGPR `s20` on arm B (`spill_slot`).
+        mesh(&[
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBE94_0381, // s_mov_b32 s20, 1
+            0xBF0D_8008, // s_bitcmp1_b32 s8, 0
+            0xBF85_0004, // s_cbranch_scc1 +4
+            0xBF0D_8108, // s_bitcmp1_b32 s8, 1 (sets SCC)
+            0xD761_000E, 0x0001_08FD, // v_writelane_b32 v14, src_scc, 4
+            0xBF82_0002, // s_branch +2
+            0xD761_000E, 0x0001_0814, // v_writelane_b32 v14, s20, 4
+            0xD760_0016, 0x0001_090E, // v_readlane_b32 s22, v14, 4
+            0xBF01_8016, // s_cmp_lg_i32 s22, 0
+            0xBF84_0001, // s_cbranch_scc0 +1
+            0x7E00_02F2, // v_mov_b32 v0, 1.0
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ])
+        .unwrap();
+    }
+
     /// They also swap a mask and data between two SGPRs by three XORs (was refused: "a lane
     /// mask read as data"): the last XOR gives back the data.
     #[test]
