@@ -342,6 +342,9 @@ fn lower_program_with(
     // Pixel programs read their barycentric inputs as data from `SV_Barycentrics`: asked for
     // when the first try is refused for one.
     let mut barycentrics = false;
+    // Descriptor dwords of a CBV read as data come from the view address table: asked for when
+    // the first try is refused for one, so programs that never read them keep their code.
+    let mut table_words = false;
     loop {
         #[cfg(test)]
         PASSES.set(PASSES.get() + 1);
@@ -349,6 +352,7 @@ fn lower_program_with(
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = fence;
         lower.barycentrics = barycentrics;
+        lower.table_words = table_words;
         match lower.run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(phis)) => {
@@ -375,6 +379,12 @@ fn lower_program_with(
                 barycentrics = true;
                 // Joins the first try gave up on for a barycentric have one now.
                 bad.retain(|_, why| *why != BARYCENTRICS_READ);
+            }
+            Err(Stop::Fail(ShaderError::Unsupported { what: CBV_DATA | UNKNOWN_KIND_DATA, .. }))
+                if !table_words =>
+            {
+                table_words = true;
+                bad.retain(|_, why| !matches!(*why, CBV_DATA | UNKNOWN_KIND_DATA));
             }
             Err(Stop::Fail(e)) => return Err(e),
         }
@@ -675,6 +685,9 @@ struct Lower<'a> {
     opaque_open: HashSet<Value>,
     /// Barycentric inputs read as data come from `SV_Barycentrics` (`lower_graphics`).
     barycentrics: bool,
+    /// A constant buffer's (or unknown-kind buffer's) descriptor dwords read as data come from
+    /// the view address table (`descriptor_words`): asked for when the first try is refused for one.
+    table_words: bool,
     /// Console wave64 code on 32-lane host waves ([`Options::wave32_host`]).
     host32: bool,
     /// The same, where a console wave is two host waves and the program has
@@ -1007,6 +1020,11 @@ fn half_outputs(io: &StageIo) -> HashMap<u8, bool> {
 
 /// Why a barycentric input has no value until a program reads it as data (`Lower::get`).
 const BARYCENTRICS_READ: Why = "barycentrics read directly";
+/// Why a constant buffer's descriptor dwords have no value until the retry reads them from the
+/// view address table (`lower_program`).
+const CBV_DATA: Why = "a constant buffer's descriptor read as data";
+/// The same, for a scalar-loaded buffer the resource pass gives no kind.
+const UNKNOWN_KIND_DATA: Why = "a scalar-loaded buffer of unknown kind read as data";
 
 /// `buffer_atomic_sub` among the buffer atomics' DXIL operation numbers: no DXIL operation of its
 /// own, it is lowered as an add (0) of the negated data.
@@ -1614,6 +1632,7 @@ impl<'a> Lower<'a> {
             schedule_has_barriers: false,
             opaque_open: HashSet::new(),
             barycentrics: false,
+            table_words: false,
             host32,
             halves,
             once,
@@ -9005,6 +9024,27 @@ impl<'a> Lower<'a> {
     ) -> Result<(Vec<(u32, V)>, bool), Why> {
         let src = Source::Loaded { load: site, first };
         let used = self.used_kind(&src);
+        // DXIL has no size query for a constant buffer, but the view address table holds a
+        // constant buffer view's four console words (`descriptors::constant_words`, #40), and a
+        // buffer's of any kind: those are the descriptor's dwords, as `view_addresses` reads them.
+        // A scalar-loaded buffer of unknown kind is read the same way. Only on the retry
+        // (`table_words`), so programs that never read these dwords keep their code; returned
+        // before `self.handle`, so no SRV-class handle is made for a CBV slot.
+        let smem = matches!(self.x.p.blocks[at.0].insts[at.1].fields, Fields::Smem { .. });
+        if self.table_words && (used.is_some_and(|u| u.kind == ResourceType::Cbv) || (smem && used.is_none())) {
+            let views = self.s.view_addresses_handle();
+            let index = self.heap_index(site, first, false)?;
+            let c = self.cur;
+            let five = self.s.m.i32(5);
+            let base = self.s.m.bin(c, Bin::Shl, index, five);
+            let mut words = Vec::with_capacity(4);
+            for k in 0..4 {
+                let w = self.s.m.i32(4 * k);
+                let at = self.s.m.bin(c, Bin::Add, base, w);
+                words.push((k, self.raw_dword(views, at)));
+            }
+            return Ok((words, false));
+        }
         let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
         let un = ui.name();
         let uav = un.contains("store")
@@ -9037,7 +9077,7 @@ impl<'a> Lower<'a> {
                     (11 | u, 0)
                 };
                 if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
-                    return Err("a constant buffer's descriptor read as data");
+                    return Err(CBV_DATA);
                 }
                 (props, None)
             }
@@ -9045,9 +9085,9 @@ impl<'a> Lower<'a> {
             // at a uniform index): structured by the used-resource entry's
             // stride, so its record count is in elements, else raw (bytes).
             Fields::Smem { .. } => {
-                let used = used.ok_or("a scalar-loaded buffer of unknown kind read as data")?;
+                let used = used.ok_or(UNKNOWN_KIND_DATA)?;
                 if used.kind == ResourceType::Cbv {
-                    return Err("a constant buffer's descriptor read as data");
+                    return Err(CBV_DATA);
                 }
                 let props = match used.stride {
                     0 | 1 => (11 | u, 0),
@@ -21251,9 +21291,9 @@ mod tests {
     }
 
     /// One `s_load_dwordx8` holding a buffer SRV whose record count is read as data alongside a
-    /// constant buffer used only by `s_buffer_load_dword` lowers in either slot order, while a
-    /// read of the CBV's own dwords as data still reports the CBV refusal and a read of the SRV's
-    /// unbuilt format dword still reports the buffer-format refusal (#164).
+    /// constant buffer used only by `s_buffer_load_dword` lowers in either slot order, a read of
+    /// the CBV's own dwords as data lowers from the view address table (#11), and a read of the
+    /// SRV's unbuilt format dword still reports the buffer-format refusal (#164).
     #[test]
     fn srv_size_field_beside_cbv_in_one_load_lowers() {
         let program = |srv_at_zero: bool, read_sgpr: u32| -> Vec<u32> {
@@ -21309,17 +21349,13 @@ mod tests {
         ];
         lower_with(&program(false, 14), layout(), used_cbv_first.clone()).unwrap();
 
-        // Reading a CBV dword (s14 when CBV@4, s10 when CBV@0) still reports the CBV refusal.
-        for (srv_at_zero, bad_sgpr, used) in [
+        // Reading a CBV dword (s14 when CBV@4, s10 when CBV@0) lowers too: the view address
+        // table holds the CBV's console words (#11).
+        for (srv_at_zero, cbv_sgpr, used) in [
             (true, 14, used_srv_first),
             (false, 10, used_cbv_first),
         ] {
-            let why = refusal(lower_with(&program(srv_at_zero, bad_sgpr), layout(), used));
-            assert!(
-                why.as_deref()
-                    .is_some_and(|w| w.contains("a constant buffer's descriptor read as data")),
-                "{why:?}"
-            );
+            lower_with(&program(srv_at_zero, cbv_sgpr), layout(), used).unwrap();
         }
     }
 
@@ -21327,7 +21363,7 @@ mod tests {
     /// 11) that only `s_buffer_load_dword` reads, which the resource pass records as a resource
     /// used at that scalar load: the image's size field read as data lowers, and the scalar
     /// load's descriptor operand does not count as reading the CBV as data. Reading a CBV dword
-    /// as data still reports the CBV refusal.
+    /// as data lowers too, from the view address table.
     #[test]
     fn image_size_field_beside_cbv_in_one_load_lowers() {
         let program = |read_sgpr: u32| {
@@ -21367,13 +21403,8 @@ mod tests {
         let used = || vec![entry(ResourceType::Srv, 0, 8, 0), entry(ResourceType::Cbv, 8, 4, 0)];
         // s14: the image's dword 2 (width's high bits and height).
         lower_with(&program(14), layout(), used()).unwrap();
-        // s20: the CBV's dword 0.
-        let why = refusal(lower_with(&program(20), layout(), used()));
-        assert!(
-            why.as_deref()
-                .is_some_and(|w| w.contains("a constant buffer's descriptor read as data")),
-            "{why:?}"
-        );
+        // s20: the CBV's dword 0, from the view address table (#11).
+        lower_with(&program(20), layout(), used()).unwrap();
     }
 
     /// A narrower data-only `s_load_dwordx4` that borrows `uses` from a wider `s_load_dwordx8` at
