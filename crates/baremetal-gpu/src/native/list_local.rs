@@ -632,6 +632,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
     }
     let mut scan = super::textures::bake::HeapDrawScan::new(t.host.memory());
     let mut root_scratch: Vec<Root<Metal>> = Vec::new();
+    let mut slots: Vec<usize> = Vec::new();
     for &raw in lists.iter().filter(|l| !l.is_null()) {
         let list = crate::list::native(raw);
         let l = list.lock().unwrap_or_else(|e| e.into_inner());
@@ -657,7 +658,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
             let heap = l.fast.heaps[*h_slot as usize].get(t);
             root_scratch.clear();
             let len = scalars.len().max(tables.len());
-            let mut slots = Vec::with_capacity(len);
+            slots.clear();
             for slot in 0..len {
                 if let Some(Some((th_slot, idx))) = tables.get(slot) {
                     let th = l.fast.heaps[*th_slot as usize].get(t).clone();
@@ -672,7 +673,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
                 t,
                 b,
                 heap,
-                slots.into_iter().zip(root_scratch.iter()),
+                slots.iter().copied().zip(root_scratch.iter()),
             );
         }
     }
