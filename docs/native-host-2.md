@@ -2403,6 +2403,7 @@ The alpha prepasses' `InterlockedMax` on R32G32_UINT views becomes a 64-bit imag
 - **When:** `baremetal_metal::metal::image_atomics_64()` is false, that is, the GPU is not in the Apple8 family. shortcut: the family stands in for the feature, as Apple's feature tables give it; Metal has no query for the atomics themselves. `BAREMETAL_ATOMIC_LOCKS=0` or `1` overrides it. The option is part of the shader cache key.
 - **Binding:** such a shader's `view_marks` is its lock words, because the native host translates without write marks. `Binding::atomic_locks` adds `u1` of the memory space (`VIEW_WRITES`) as the last root parameter, after the view addresses. The host binds one zeroed buffer of `VIEW_WRITES_BYTES` (`NativeHost::lock_words`), shared by every such shader. Each lock is freed before its shader ends, so the words are 0 again between uses.
 - **Refusal:** "needs write marks" now applies only when the locks are off.
+- **Ordered views instead, for a pixel's own texel (#7):** a pixel program's 64-bit image atomic at the pixel's own position is a load and a store through a rasterizer-ordered view (Metal's raster order groups), with no lock word to spin on (`emit/ordered.rs`; the module notes' "Ordered atomics"). All others keep the locks, compute programs among them. The order holds within one render pass. `BAREMETAL_NO_ORDERED_ATOMICS=1` gives every atomic its lock back; it is in the shader cache key.
 
 ## Ray-tracing structure views read as data (#54)
 

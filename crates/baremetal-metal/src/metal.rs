@@ -445,6 +445,12 @@ pub fn image_atomics_64() -> bool {
     *HAS.get_or_init(|| MTLCreateSystemDefaultDevice().is_some_and(|d| d.supportsFamily(MTLGPUFamily::Apple8)))
 }
 
+/// Whether the default GPU has raster order groups: pixels that overlap at a rasterizer-ordered
+/// view run one after another.
+pub fn raster_order_groups() -> bool {
+    MTLCreateSystemDefaultDevice().is_some_and(|d| d.areRasterOrderGroupsSupported())
+}
+
 fn sets_supported(dev: &Dev) -> bool {
     dev.respondsToSelector(objc2::sel!(newResidencySetWithDescriptor:error:))
 }
