@@ -1761,13 +1761,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if index >= heap.count {
             return ([0; 12], "out");
         }
-        let handle = heap.start + index as u64 * Self::step(heap.kind);
-        let rec = if self.records_readable(heap) {
-            // SAFETY: the heap's whole range is readable, and `index` is inside it.
-            unsafe { record_loaded(handle) }
-        } else {
-            record_at(handle)
-        };
+        let rec = self.entry_record(heap, index);
         let status = match heap.mirrored.borrow().get(&index) {
             None if heap.pending_mirror.borrow().contains_key(&index) => "mir=pending",
             None => "mir=none",
@@ -1784,15 +1778,37 @@ impl<B: DescriptorBackend> NativeHost<B> {
         (rec, status)
     }
 
+    /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or past
+    /// the heap): what [`Self::entry_mirror_status`] reads, without looking up the mirror.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn entry_record(&self, heap: &NativeHeap<B>, index: usize) -> [u8; 12] {
+        if index >= heap.count {
+            return [0; 12];
+        }
+        let handle = heap.start + index as u64 * Self::step(heap.kind);
+        if self.records_readable(heap) {
+            // SAFETY: the heap's whole range is readable, and `index` is inside it.
+            unsafe { record_loaded(handle) }
+        } else {
+            record_at(handle)
+        }
+    }
+
     /// Title address and byte length of a buffer view in entry `index` of `heap`.
     #[cfg(target_os = "macos")]
     pub(crate) fn entry_buffer(&self, heap: &NativeHeap<B>, index: usize) -> Option<(u64, u32)> {
-        let (rec, _) = self.entry_mirror_status(heap, index, None);
+        let rec = self.entry_record(heap, index);
         if &rec[..4] != b"vVIE" {
             return None;
         }
-        let view = crate::descriptor::view_record(rec)?;
-        match decode(&view, &self.resources.borrow())? {
+        self.view_buffer(&crate::descriptor::view_record(rec)?)
+    }
+
+    /// Title address and byte length of the buffer `view` shows ([`Self::entry_buffer`] for a
+    /// view already decoded from the entry's record).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn view_buffer(&self, view: &crate::descriptor::View) -> Option<(u64, u32)> {
+        match decode(view, &self.resources.borrow())? {
             Decoded::Buffer { addr, size } if addr != 0 && size != 0 => Some((addr, size)),
             _ => None,
         }
