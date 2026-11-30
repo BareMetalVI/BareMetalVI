@@ -2146,3 +2146,72 @@ fn a_mesh_program_restores_spilled_src_scc_on_metal() {
     }
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
+
+
+/// Mesh uniform mask phi joining `s_cselect_b64 vcc, -1, 0` (arm A, when `s8` bit 0 is 0) and
+/// `s_mov_b64 vcc, -1` (arm B, when `s8` bit 0 is 1) at an acyclic wave-uniform diamond before
+/// `s_and_b64 s[22:23], vcc, exec; s_mul_i32 s20, 1.0, src_scc` (the `07d71b5447491335` idiom):
+/// `s20` evaluates to `0.0` only when both bits 0 and 1 of `s8` are clear, and `1.0` otherwise.
+#[test]
+fn a_mesh_uniform_mask_phi_scales_output_on_metal() {
+    let words: &[u32] = &[
+        0xBEFE_0481, // s_mov_b64 exec, 1
+        0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xD765_0001, 0x0201_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001, 0x0202_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0x7E1A_0280, // v_mov_b32 v13, 0.0
+        0x7DA8_0290, // v_cmpx_gt_u32 16, v1 (exec = v1 < 16)
+        0xBF88_0009, // s_cbranch_execz +9
+        0xBF0D_8008, // s_bitcmp1_b32 s8, 0
+        0xBF85_0003, // s_cbranch_scc1 +3
+        0xBF0D_8108, // s_bitcmp1_b32 s8, 1
+        0x85EA_80C1, // s_cselect_b64 vcc, -1, 0
+        0xBF82_0001, // s_branch +1
+        0xBEEA_04C1, // s_mov_b64 vcc, -1
+        0x8796_7E6A, // s_and_b64 s[22:23], vcc, exec
+        0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+        0x7E1A_0214, // v_mov_b32 v13, s20
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x7E14_02F3, // v_mov_b32 v10, -1.0
+        0x7E16_02FF, 0x4040_0000, // v_mov_b32 v11, 3.0
+        0x7D84_0281, // v_cmp_eq_u32 vcc, 1, v1
+        0x0204_170A, // v_cndmask_b32 v2, v10, v11, vcc
+        0x7D84_0282, // v_cmp_eq_u32 vcc, 2, v1
+        0x0206_170A, // v_cndmask_b32 v3, v10, v11, vcc
+        0x1004_1B02, // v_mul_f32 v2, v2, v13
+        0x1006_1B03, // v_mul_f32 v3, v3, v13
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0C_02F2, // v_mov_b32 v6, 1.0
+        0xF800_08CF, 0x0604_0302, // exp pos0 v2, v3, v4, v6 done
+        0x7E0E_02FF, 0x0020_0400, // v_mov_b32 v7, 0x200400 (corners 0, 1, 2)
+        0x7DA4_0280, // v_cmpx_eq_u32 0, v1
+        0xF800_0941, 0x0000_0007, // exp prim v7 done
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut meta = [0; 0x30];
+    meta[12..15].copy_from_slice(&[0x40, 0, 1]);
+    meta[0x10] = 0x41;
+    meta[0x14] = 2; // Root constant in slot 0 -> s8.
+    let (ms, ps) = (translate_with(HwStage::Vs, words, &meta), translate(HwStage::Ps, RED));
+    let Some(mut t) = title() else { return };
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "mesh-uniform-phi") else {
+        panic!("{:?}", t.shaders);
+    };
+    for (s8, expect_red) in [
+        (0b00u32, false), // arm A: bit 1 = 0 -> vcc = 0
+        (0b01u32, true),  // arm B: vcc = -1
+        (0b10u32, true),  // arm A: bit 1 = 1 -> vcc = -1
+        (0b11u32, true),  // arm B: vcc = -1
+    ] {
+        let (color, mut list) = list_into(&t, &pso, binding.clone());
+        list.set_graphics_root_constants(0, &[s8]);
+        list.dispatch_mesh(1, 1, 1).unwrap();
+        super::run(&t.host, &[&list]);
+        let want = if expect_red { [255, 128, 128, 255] } else { [0, 0, 0, 0] };
+        let got = pixels(&t, &color);
+        assert!(got.iter().all(|p| *p == want), "s8={s8:#b}: expected {want:?}, got {:?}", got[0]);
+    }
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}

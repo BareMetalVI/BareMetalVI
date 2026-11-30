@@ -19290,8 +19290,12 @@ impl<'a> Lower<'a> {
         let exec = inst.read(Reg::S(EXEC)).and_then(|e| st.masks.get(&e));
         let mut fixed = Vec::new();
         let mut undecided = Vec::new();
+        let mut memo = Map::default();
+        let mut split = None;
         for a in st.bools.support(m) {
-            if !self.uniform_atom_on(a, self.cur_ir) {
+            if !self.uniform_atom_on(a, self.cur_ir)
+                && !self.uniform_mask_atom(a, false, &mut memo, &mut split)
+            {
                 let ex = *exec?;
                 if let Some(val) = st.bools.decides(&[(ex, true)], a) {
                     fixed.push((a, val));
@@ -19318,6 +19322,150 @@ impl<'a> Lower<'a> {
             }
         }
         None
+    }
+
+    /// Whether `a` is a wave-uniform lane-mask phi (or, when `in_phi` is set inside a phi's
+    /// incoming arguments, a non-loop-defined [`Self::uniform_atom`] leaf): an `Atom::Phi` at an
+    /// acyclic wave-uniform join ([`Self::uniform_phi_join`]) whose Wave64 high-dword phi matches
+    /// each incoming low dword (`pair_high`) and whose incoming masks are all wave-uniform.
+    fn uniform_mask_atom(
+        &self,
+        a: Atom,
+        in_phi: bool,
+        memo: &mut Map<Value, bool>,
+        split: &mut Option<Set<Value>>,
+    ) -> bool {
+        if in_phi && self.uniform_atom(a) {
+            // An atom defined inside a loop can take different values across iterations when lanes
+            // leave the loop on different passes.
+            let def_on_cycle = match a {
+                Atom::Uniform(u) | Atom::Lane(u) => {
+                    self.def_block.get(&u).is_some_and(|&db| self.on_cycle(db))
+                }
+                _ => false,
+            };
+            return !def_on_cycle;
+        }
+        let Atom::Phi(v) = a else {
+            return false;
+        };
+        if let Some(&ok) = memo.get(&v) {
+            return ok;
+        }
+        if memo.len() >= 32 {
+            return false;
+        }
+        memo.insert(v, false);
+        let Some(&(b, i)) = self.phi_at.get(&v) else {
+            return false;
+        };
+        let split_set = split.get_or_insert_with(|| split_scc(self.x.p, &Set::default()));
+        if !self.uniform_phi_join(b, split_set) {
+            return false;
+        }
+        let phis = &self.x.p.blocks[b].phis;
+        let phi = &phis[i];
+        let high_phi = if self.x.native.wave64 {
+            let Reg::S(c) = phi.reg else {
+                return false;
+            };
+            let Some(h) = phis.iter().find(|q| q.reg == Reg::S(c + 1)) else {
+                return false;
+            };
+            // Reject if any instruction pairs `v` with a different high dword than `h.value`
+            // (e.g. `s_mov_b32 vcc_hi, 0` after the join), since `Lanes::join` names both
+            // `(v, h.value)` and `(v, other_hi)` as `Atom::Phi(v)`.
+            let split_use = self.x.p.blocks.iter().any(|blk| {
+                blk.insts.iter().any(|inst| {
+                    inst.reads.iter().any(|&(r, x)| {
+                        x == v
+                            && matches!(r, Reg::S(rc) if rc
+                                .checked_add(1)
+                                .and_then(|hi_r| inst.read(Reg::S(hi_r)))
+                                .is_some_and(|hi| hi != h.value))
+                    })
+                })
+            });
+            if split_use {
+                return false;
+            }
+            Some(h)
+        } else {
+            None
+        };
+        let st = &self.x.st;
+        let ok = phi.args.iter().enumerate().all(|(n, &arg)| {
+            if let Some(h) = high_phi
+                && self.pair_high(arg) != Some(h.args[n])
+            {
+                return false;
+            }
+            st.masks
+                .get(&arg)
+                .or_else(|| st.other.get(&arg))
+                .is_some_and(|&m| {
+                    st.bools
+                        .support(m)
+                        .into_iter()
+                        .all(|x| self.uniform_mask_atom(x, true, memo, split))
+                })
+        });
+        memo.insert(v, ok);
+        ok
+    }
+
+    /// Whether every lane reaching acyclic join `b` must have entered along the same predecessor
+    /// edge (no single wave-wide assignment to non-split, non-loop-defined `Atom::Uniform` atoms
+    /// allows two distinct predecessor edges to be taken simultaneously, proved via
+    /// [`Bools::share_uniform`]).
+    fn uniform_phi_join(&self, b: usize, split: &Set<Value>) -> bool {
+        let st = &self.x.st;
+        let preds = &self.x.p.blocks[b].preds;
+        if preds.len() < 2 || self.rpo[b] == usize::MAX || self.on_cycle(b) {
+            return false;
+        }
+        let mut edges: Vec<Vec<(Bool, bool)>> = Vec::with_capacity(preds.len());
+        for &q in preds {
+            if self.rpo[q] == usize::MAX {
+                continue;
+            }
+            if self.rpo[q] >= self.rpo[b] || self.on_cycle(q) {
+                return false;
+            }
+            let edge = match st.exits[q] {
+                LaneExit::Jump(t) if t == b => vec![(st.reach[q], true)],
+                LaneExit::Branch { when, taken, not_taken } => {
+                    if taken == b && not_taken == b {
+                        vec![(st.reach[q], true)]
+                    } else if taken == b {
+                        vec![(st.reach[q], true), (when, true)]
+                    } else if not_taken == b {
+                        vec![(st.reach[q], true), (when, false)]
+                    } else {
+                        return false;
+                    }
+                }
+                _ => return false,
+            };
+            edges.push(edge);
+        }
+        let wave64 = self.x.native.wave64;
+        let is_uniform = |a: Atom| {
+            matches!(
+                a,
+                Atom::Uniform(v)
+                    if (!wave64 || !split.contains(&v))
+                        && !self.def_block.get(&v).is_some_and(|&db| self.on_cycle(db))
+            )
+        };
+        for i in 0..edges.len() {
+            for j in (i + 1)..edges.len() {
+                if st.bools.share_uniform(&edges[i], &edges[j], &is_uniform) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Whether `a` holds the same bit in every lane of a console wave: an SCC value, or a
