@@ -2146,7 +2146,7 @@ So #313's stated cause (the combined barrier loses LDS ordering) is not reproduc
 | `lds` | `1\|8` everywhere: no UAV fence | `wg.barrier(2)` |
 | `split` | a UAV fence alone (`2`), then `1\|8` | fence(5) + `simdgroup.barrier(0)` + `wg.barrier(2)` |
 
-`split` keeps the device fence before a rendezvous that keeps the thread-group flag, with no second rendezvous: run on the exposure shader `92298455bb30ed0e` at Jason's House against `combined`, it tells the flag from the fence. Another value warns once and is ignored. Test: `emit::lower::tests::barrier_forms_change_only_the_barriers_that_fence_lds_and_uavs` (in the ordinary schedule and the retry's, each form replaces only the `1|2|8` barriers).
+Over the same corpus `split` converts the same 2,306 programs, with no execution-only rendezvous left and 58,018 rendezvous with the thread-group flag (50,941 + 7,077). It has 10,477 device fences, not 7,077: where the order-fence elision (`elide_order_fences`) drops a split-wave barrier it judges redundant, which the other forms lose whole, `split` keeps that barrier's lone `2`, a fence more but no rendezvous. `split` keeps the device fence before a rendezvous that keeps the thread-group flag, with no second rendezvous: run on the exposure shader `92298455bb30ed0e` at Jason's House against `combined`, it tells the flag from the fence. Another value warns once and is ignored. Test: `emit::lower::tests::barrier_forms_change_only_the_barriers_that_fence_lds_and_uavs` (in the ordinary schedule and the retry's, each form replaces only the `1|2|8` barriers).
 
 ## Split-wave LDS: write after read and write after write (#254)
 
