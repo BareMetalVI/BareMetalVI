@@ -24,10 +24,12 @@ thread_local! {
 
 /// `BAREMETAL_SHADER_OPT`'s bit 64; off when unset or unreadable. Pure, for testing.
 pub(super) fn shader_opt_wide(value: Option<&str>) -> bool {
-    let bits = value.map(str::trim).and_then(|v| match v.strip_prefix("0x") {
-        Some(hex) => u32::from_str_radix(hex, 16).ok(),
-        None => v.parse().ok(),
-    });
+    let bits = value
+        .map(str::trim)
+        .and_then(|v| match v.strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => v.parse().ok(),
+        });
     bits.is_some_and(|b: u32| b & 64 != 0)
 }
 
@@ -52,7 +54,14 @@ impl Lower<'_> {
         let mut out = Vec::with_capacity(count as usize);
         let read = |l: &mut Self, out: &mut Vec<V>, a: V, n: u32| {
             let mask = l.s.m.i8((1u8 << n) - 1);
-            let r = l.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, l.s.t.res_ret, 139, &[h, a, u, mask, al]);
+            let r = l.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                l.s.t.res_ret,
+                139,
+                &[h, a, u, mask, al],
+            );
             for k in 0..n {
                 let x = l.s.m.extract(c, r, k);
                 out.push(l.as_int(x));
@@ -78,6 +87,8 @@ impl Lower<'_> {
                 read(self, &mut out, a, 1);
             }
         }
-        (0..count).map(|k| self.tail_pick(tail, k, out[k as usize])).collect()
+        (0..count)
+            .map(|k| self.tail_pick(tail, k, out[k as usize]))
+            .collect()
     }
 }
