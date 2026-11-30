@@ -2622,6 +2622,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if self.trace_mirrors { frame_time::count(Metric::MirrorSame, 1); }
             return Ok(true);
         }
+        #[cfg(target_os = "macos")]
+        if super::textures::bake::inflight_on() {
+            let now = self.entry_texture(&heap, index).map(|(k, _)| k);
+            super::textures::bake::inflight_rewrite(heap.start, index, now);
+        }
         if self.quick_mirrors(&heap) {
             let quick = {
                 let resources = self.resources.borrow();

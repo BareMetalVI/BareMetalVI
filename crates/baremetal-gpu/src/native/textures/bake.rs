@@ -763,6 +763,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                     }
                                 }
                             }
+                            if log_named && inflight_on() {
+                                note_inflight(heap.start, idx, key, frame, &b.name);
+                            }
                             if log_named {
                                 let desc = tr.map_or_else(
                                     || "untracked".to_owned(),
@@ -837,6 +840,82 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 }
 
 static SCAN_TOTAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `BAREMETAL_TRACE_HEAP_INFLIGHT=1` with `BAREMETAL_TRACE_HEAP_DRAWS=<hash>,...` (diagnostics,
+/// off by default, #230): the texture each heap entry a traced draw reads names at submission is
+/// noted with the last command buffer committed then, and when the host writes one of those
+/// entries again so that it names another texture or none, a warning gives the entry, both keys,
+/// the frames since and whether the GPU had finished that submission (`gpu_done`). A rewrite while
+/// it had not (`gpu_done=false`) is one the draw may still read: on the console the title only
+/// reuses an entry once its fence says the GPU is done with it.
+pub(crate) fn inflight_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| tracing_heap_draws() && baremetal_core::env_on("BAREMETAL_TRACE_HEAP_INFLIGHT"))
+}
+
+/// Frames after a submission during which a rewrite is reported even once the GPU finished it.
+const INFLIGHT_FRAMES: u64 = 2;
+
+/// Traced entries by (heap start, index): the key named at submission, its frame, the last
+/// command buffer committed then, the pipeline.
+type Inflight = HashMap<(u64, usize), (usize, u64, u64, String)>;
+static INFLIGHT: std::sync::Mutex<Option<Inflight>> = std::sync::Mutex::new(None);
+static INFLIGHT_SEEN: AtomicU64 = AtomicU64::new(0);
+
+fn note_inflight(heap: u64, index: usize, key: usize, frame: u64, pipeline: &str) {
+    let seq = baremetal_metal::gfx::gpu_seq::committed();
+    let mut g = INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_default();
+    // shortcut: entries are dropped only when written again or after 4096 are noted; enough for a few traced pipelines.
+    if map.len() >= 4096 {
+        map.retain(|_, (_, f, _, _)| frame.saturating_sub(*f) <= INFLIGHT_FRAMES);
+    }
+    map.insert((heap, index), (key, frame, seq, pipeline.to_owned()));
+}
+
+/// Whether a write of an entry noted at frame `noted` (naming `old`) that now names `new` at
+/// `now` is one to report: naming something else, and while the GPU may still run the submission
+/// (`gpu_done` false) or within [`INFLIGHT_FRAMES`] of it (for comparison).
+fn rewritten_in_flight(old: usize, noted: u64, new: Option<usize>, now: u64, gpu_done: bool) -> bool {
+    new != Some(old) && (!gpu_done || now.saturating_sub(noted) <= INFLIGHT_FRAMES)
+}
+
+/// Called by the host for every heap entry it writes again (not one already current).
+pub(crate) fn inflight_rewrite(heap: u64, index: usize, new: Option<usize>) {
+    let Some((old, noted, seq, pipeline)) =
+        INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&(heap, index)))
+    else {
+        return;
+    };
+    let now = crate::frame::current();
+    let gpu_done = baremetal_metal::gfx::gpu_seq::done_through(seq);
+    if rewritten_in_flight(old, noted, new, now, gpu_done) {
+        let n = INFLIGHT_SEEN.fetch_add(1, Relaxed);
+        if n < 200 || n.is_power_of_two() {
+            tracing::warn!(
+                heap = format_args!("{heap:#x}"),
+                index,
+                old = format_args!("{old:#x}"),
+                new = ?new.map(|k| format!("{k:#x}")),
+                frames_since = now - noted,
+                gpu_done,
+                %pipeline,
+                seen = n + 1,
+                "heap entry a traced draw read rewritten while its submission may still run (#230)"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_rewrite_is_reported_only_in_flight_and_only_when_it_names_another_texture() {
+    assert!(rewritten_in_flight(0x10, 100, Some(0x20), 101, true));
+    assert!(rewritten_in_flight(0x10, 100, None, 102, true));
+    assert!(rewritten_in_flight(0x10, 100, Some(0x20), 109, false), "the GPU has not run it yet");
+    assert!(!rewritten_in_flight(0x10, 100, Some(0x10), 100, false), "same texture written again");
+    assert!(!rewritten_in_flight(0x10, 100, Some(0x20), 103, true), "the submission is long done");
+}
 
 pub(crate) fn tracing_heap_draws() -> bool {
     heap_draw_trace_spec().is_some()

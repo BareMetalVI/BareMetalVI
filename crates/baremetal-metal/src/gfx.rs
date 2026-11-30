@@ -2744,8 +2744,10 @@ impl GraphicsBackend for Metal {
             .pass_timing
             .as_ref()
             .and_then(|t| self.samples.borrow_mut().take().map(|s| (t.sink(&self.dev), s)));
+        let seq = gpu_seq::begin();
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            gpu_seq::end(seq);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
             if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
@@ -3026,10 +3028,12 @@ impl Metal {
             std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
         });
         let completed_commit = committed.clone();
+        let seq = gpu_seq::begin();
         let failed = {
             let owed = std::sync::Arc::clone(&owed);
             block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            gpu_seq::end(seq);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
             if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
@@ -8488,5 +8492,63 @@ mod unaligned_typed_view_tests {
         assert!(!m.write_typed_buffer(&heap, 3, &buf, at(0x1002), 64, Format::R32Uint, false));
         assert_eq!(words(3)[1], 0);
         assert_eq!(words(3)[2], 64);
+    }
+}
+
+/// GPU completion of committed command buffers, for `BAREMETAL_TRACE_HEAP_INFLIGHT` (diagnostics,
+/// off by default, #230): each commit takes the next number, and its completion handler retires it,
+/// so a trace can ask whether everything committed up to a point has finished on the GPU.
+pub mod gpu_seq {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    static PENDING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_HEAP_INFLIGHT"))
+    }
+
+    /// Before a commit: its number (0 when the trace is off).
+    pub fn begin() -> u64 {
+        if !on() {
+            return 0;
+        }
+        let seq = NEXT.fetch_add(1, Relaxed);
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(seq);
+        seq
+    }
+
+    /// From the commit's completion handler.
+    pub fn end(seq: u64) {
+        if seq != 0 {
+            PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&seq);
+        }
+    }
+
+    /// The number of the last commit so far.
+    pub fn committed() -> u64 {
+        NEXT.load(Relaxed) - 1
+    }
+
+    /// Whether every commit up to `seq` has completed on the GPU.
+    pub fn done_through(seq: u64) -> bool {
+        done(&PENDING.lock().unwrap_or_else(|e| e.into_inner()), seq)
+    }
+
+    fn done(pending: &BTreeSet<u64>, seq: u64) -> bool {
+        pending.first().is_none_or(|&oldest| oldest > seq)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_commit_is_done_once_it_and_every_earlier_one_completed() {
+        let mut p = BTreeSet::from([3u64, 5]);
+        assert!(done(&p, 2));
+        assert!(!done(&p, 3) && !done(&p, 4));
+        p.remove(&3);
+        assert!(done(&p, 4) && !done(&p, 5));
     }
 }
