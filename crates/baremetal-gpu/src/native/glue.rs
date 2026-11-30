@@ -2468,7 +2468,10 @@ fn pass_tex(k: usize) -> String {
 fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compute: bool, n: u32) {
     let sh = stage_hashes(l.pipeline);
     let (reads, writes, none, keys) = if compute {
-        t.host.pass_views(l.list.compute_args(), &[], l.list.compute_binding())
+        // Every entry the shader declares (#54: a writer at entry 81 was hidden); past 24, only
+        // views it can write, so a window over thousands of dispatches still finishes.
+        let limits = super::host::compute_pass_limits(l.list.compute_binding());
+        t.host.pass_views(l.list.compute_args(), &limits, l.list.compute_binding(), super::host::PASS_READS_LISTED)
     } else {
         let (root, binding) = l.list.graphics_args();
         let mut limits: Vec<(u8, usize)> = Vec::new();
@@ -2479,7 +2482,7 @@ fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compu
             }
             if limits.is_empty() { limits.push((255, 0)); }
         }
-        t.host.pass_views(root, &limits, binding)
+        t.host.pass_views(root, &limits, binding, usize::MAX)
     };
     let tg: Vec<String> = if compute { Vec::new() } else { l.target_keys.iter().map(|&k| pass_tex(k)).collect() };
     {
