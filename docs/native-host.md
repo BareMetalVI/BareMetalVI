@@ -1598,11 +1598,15 @@ command buffer exists at all loses them the same way.
 Now: `submit_passes` reports what it lost (`baremetal_backend::resources::SubmitFailure`): whether the
 command buffer committed, and which pass indices were dropped from it. A committed submission's
 refused fills are re-encoded by the backend as a blit pass of the same command buffer (`gfx.rs`),
-so they land in the GPU's order — after the passes that ran, before the fence signals a waiter
-reads — where paying them on the CPU at submit time would let a waiting queue go on before this
-command buffer's earlier GPU passes have run, and a kept pass's own GPU fill could then overwrite
-a newer value the title wrote after seeing the CPU write. A blit fill always encodes (it needs no
-attachments or pipeline), so the re-encode cannot fail; copies are not re-encoded (a copy may have
+so they land in the GPU's order — after the passes that ran, before the queue's order event and
+the fence signals a waiter reads — where paying them on the CPU at submit time would let a waiting
+queue go on before this command buffer's earlier GPU passes have run, and a kept pass's own GPU
+fill could then overwrite a newer value the title wrote after seeing the CPU write. The fills go
+before the order event too (#478): an event signal covers only the work encoded before it, and
+with residency sets the queue's next command buffer waits for nothing but that event, so with the
+event signalled first that buffer could start before the fills landed. A blit fill always
+encodes (it needs no attachments or pipeline), so the re-encode cannot fail; copies are not
+re-encoded (a copy may have
 partly run, and its source may have changed since). When a piece boundary stops later passes from
 ever being encoded (`next_piece` failed), their fills are attached to the last committed piece's
 `Owed` and paid from its completion handler — after that piece's GPU passes have run, whether it
@@ -1619,8 +1623,9 @@ console has no refused submissions. Tests:
 `vertex_tests::a_submission_that_never_committed_pays_its_value_writes_on_the_cpu`,
 `vertex_tests::a_committed_failure_leaves_the_fills_to_the_backend`,
 `vertex_tests::an_uncommitted_failure_pays_every_fill_on_the_cpu`,
-`vertex_tests::a_submitted_piece_leaves_its_value_writes_to_the_gpu` and
-`owed_tests::fills_attached_after_a_piece_commit_are_paid_by_the_completion`.
+`vertex_tests::a_submitted_piece_leaves_its_value_writes_to_the_gpu`,
+`owed_tests::fills_attached_after_a_piece_commit_are_paid_by_the_completion` and
+`owed_tests::a_refused_pass_fills_land_before_the_queue_order_event`.
 
 #### A split submission still pays its fence signals
 
