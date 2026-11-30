@@ -695,7 +695,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let texture = texture.clone();
                 let info = texture_info_of(resource);
                 let (format, size) = info.map_or((0, (0, 0)), |i| (i.format, (i.width, i.height)));
-                if let Some((plane, _)) = self.twin_plane(resource, &texture, view) {
+                if let Some((plane, _, _)) = self.twin_plane_at(resource, &texture, view) {
                     return Some((ClearTarget::Texture(plane), format!("depth twin of format {format}"), size));
                 }
                 if self.depths.borrow().contains_key(&resource) {
@@ -766,14 +766,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         out
     }
 
-    /// A view of a depth plane: unordered views create a writable twin, and later colour
-    /// reads share it. All resource keys backed by one host texture share one plane-aware twin.
-    /// Depth-format reads stay on the depth texture. `BAREMETAL_DEPTH_TWINS=0` disables twins.
+    /// [`Self::twin_plane_at`] without the plane's index (tests).
+    #[cfg(all(test, target_os = "macos"))]
     fn twin_plane(&self, resource: usize, depth: &Rc<B::Texture>, view: &crate::descriptor::View) -> Option<(Rc<B::Texture>, Format)> {
         self.twin_plane_at(resource, depth, view).map(|(texture, format, _)| (texture, format))
     }
 
-    /// [`Self::twin_plane`], with the plane's index (0 depth, 1 stencil).
+    /// A view of a depth plane: unordered views create a writable twin, and later colour
+    /// reads share it. All resource keys backed by one host texture share one plane-aware twin.
+    /// Depth-format reads stay on the depth texture. `BAREMETAL_DEPTH_TWINS=0` disables twins.
+    /// The twin plane's texture, its view format, and the plane's index (0 depth, 1 stencil).
     fn twin_plane_at(&self, resource: usize, depth: &Rc<B::Texture>, view: &crate::descriptor::View) -> Option<(Rc<B::Texture>, Format, usize)> {
         use crate::descriptor::View;
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
