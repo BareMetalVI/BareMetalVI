@@ -1066,7 +1066,7 @@ fn a_dump_makes_its_folder_and_reports_a_write_it_cannot_make() {
 
 /// `BAREMETAL_DUMP_TARGETS=<dir>,<seconds>`: once, at the first present after that many seconds,
 /// every 8-bit colour target drawn to since the last present is written as `<dir>/t<n>.ppm`; HDR
-/// and 10-bit targets (DXGI 2, 10, 24, 26) are tone-mapped into `..._f<format>.ppm`, their range logged.
+/// and 10-bit targets (DXGI 2, 10, 24, 26, 67) are tone-mapped into `..._f<format>.ppm`, their range logged.
 fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
     use std::sync::atomic::AtomicBool;
     static DONE: AtomicBool = AtomicBool::new(false);
@@ -1094,7 +1094,7 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
         for (n, key) in stats.keys().enumerate() {
             let Some(info) = crate::resource::texture_info(*key as This) else { continue };
             let (w, h) = (info.width as usize, info.height as usize);
-            if matches!(info.format, 2 | 10 | 24 | 26) {
+            if matches!(info.format, 2 | 10 | 24 | 26 | 67) {
                 // HDR and 10-bit targets: tone-mapped to 8 bits, with their range logged.
                 let Some(tex) = t.texture_of(*key) else { continue };
                 let bpp = match info.format { 2 => 16, 10 => 8, _ => 4 };
@@ -1171,7 +1171,7 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
     });
 }
 
-/// One texel of an HDR or 10-bit colour target (DXGI 2, 10, 24, 26) as linear RGB.
+/// One texel of an HDR or 10-bit colour target (DXGI 2, 10, 24, 26, 67) as linear RGB.
 fn decode_hdr(format: u32, p: &[u8]) -> [f32; 3] {
     let word = |i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
     // The magnitude of a small float with `mbits` mantissa bits and a 5-bit exponent.
@@ -1192,6 +1192,12 @@ fn decode_hdr(format: u32, p: &[u8]) -> [f32; 3] {
             if h >> 15 == 1 { -v } else { v }
         }),
         24 => [0, 10, 20].map(|s| ((word(0) >> s) & 0x3ff) as f32 / 1023.0),
+        // RGB9E5: 9-bit mantissas with one shared 5-bit exponent, and no infinities or NaNs.
+        67 => {
+            let v = word(0);
+            let scale = 2f32.powi(((v >> 27) & 0x1f) as i32 - 24);
+            [0, 9, 18].map(|s| ((v >> s) & 0x1ff) as f32 * scale)
+        }
         _ => {
             let v = word(0);
             [small(v & 0x7ff, 6), small((v >> 11) & 0x7ff, 6), small(v >> 22, 5)]
@@ -1220,6 +1226,20 @@ fn hdr_dump_preserves_non_finite_channels() {
     assert!(g.is_nan());
     assert_eq!(b, f32::INFINITY);
     assert_eq!(rgb11(0x3c0, 1, 0x1c0), [1.0, 2f32.powi(-20), 0.5]);
+}
+
+#[test]
+fn hdr_dump_decodes_rgb9e5() {
+    let rgb9 = |exp: u32, r: u32, g: u32, b: u32| {
+        decode_hdr(67, &((exp << 27) | (b << 18) | (g << 9) | r).to_le_bytes())
+    };
+
+    // Channel order, at the scale of the neutral exponent.
+    assert_eq!(rgb9(24, 1, 2, 3), [1.0, 2.0, 3.0]);
+    // The exponent ends: 2^-24 at 0, 511 * 2^7 at 31.
+    assert_eq!(rgb9(0, 1, 0, 0), [2f32.powi(-24), 0.0, 0.0]);
+    assert_eq!(rgb9(31, 0, 0, 511), [0.0, 0.0, 65408.0]);
+    assert_eq!(rgb9(24, 0, 0, 0), [0.0, 0.0, 0.0]);
 }
 
 /// A texture operation the native host does not do (copies, resolves), counted by the trace.
@@ -2952,7 +2972,7 @@ fn pass_present(resource: This) {
             let mut out = format!("P6\n{w} {}\n255\n", h * d).into_bytes();
             let mut extra = String::new();
             match info.format {
-                2 | 10 | 24 | 26 => {
+                2 | 10 | 24 | 26 | 67 => {
                     let rgb: Vec<[f32; 3]> = raw.chunks_exact(bpp).map(|p| decode_hdr(info.format, p)).collect();
                     // Keep the existing raw half-component count, including alpha.
                     let infnan16 = if info.format == 10 {
