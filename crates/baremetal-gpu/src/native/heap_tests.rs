@@ -3684,3 +3684,91 @@ fn a_64_bit_image_atomic_makes_a_pipeline_on_this_gpu() {
         assert!(all.iter().all(|&b| b == 0), "the lock words start free");
     }
 }
+
+/// An `own_buffer` released while a Metal command buffer reading it (both via a heap descriptor
+/// and via direct buffer copy) is still in flight on the GPU:
+/// 1. `release_resource` clears the heap entry immediately (`cleared() == 1`).
+/// 2. `defer_or_return_memory` keeps the backing pages mapped while the command buffer waits on
+///    its gate fence (`!freed`).
+/// 3. Once the gate fence is signalled, the GPU reads the exact magic words without faulting, and
+///    `take_ready_memory` returns the `RawMemory` to be freed on the host thread after Metal's
+///    no-copy deallocator fires (`freed`).
+#[test]
+fn own_buffer_released_while_metal_cb_is_in_flight_stays_mapped_and_clears_heap() {
+    use baremetal_backend::backend::ComputeBackend;
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    let Some(t) = title() else { return };
+    let f = super::addr_tests::Fixture::new(&t);
+    f.put(0x2_1000, &[0u32; 4]);
+
+    let freed = Arc::new(AtomicBool::new(false));
+    let raw = {
+        let flag = freed.clone();
+        crate::resource::RawMemory::zeroed_with_drop(65536, 65536, move || {
+            flag.store(true, Ordering::Release);
+        })
+    };
+    let magic = [0xDEAD_BEEFu32, 0xCAFE_BABE, 0x1357_9BDF, 0x2468_ACE0];
+    // SAFETY: `raw` is a live 64 KiB page-aligned zeroed allocation; GPU work has not started.
+    unsafe {
+        std::ptr::copy_nonoverlapping(magic.as_ptr(), raw.as_ptr().cast::<u32>(), magic.len());
+    }
+    let own_addr = raw.address();
+    const OWN_KEY: usize = 0x7000_BEEF;
+    t.host.register_own_buffer(OWN_KEY, own_addr, 65536);
+
+    // Mirror the own_buffer into a descriptor heap slot as well, so both heap residency and
+    // direct command-buffer retention are exercised on real Metal hardware.
+    let records = vec![0u32; 8 * 2];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 2).unwrap();
+    crate::descriptor::record(start, crate::descriptor::View::Constant(own_addr, 64));
+    assert!(t.host.mirror(start).unwrap());
+
+    let queue = t.host.backend.create_queue().unwrap();
+    let gate = t.host.backend.create_fence(0).unwrap();
+    let done = t.host.backend.create_fence(0).unwrap();
+
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.copy_buffer_region(super::addr_tests::VA_A + 0x1000, own_addr, 16);
+    t.host
+        .execute(&queue, &[&list], &[(&gate, 1)], &[(&done, 1)])
+        .unwrap();
+
+    // Release the own_buffer and hand its backing RawMemory over while the Metal CB is blocked on `gate`.
+    t.host.release_resource(OWN_KEY);
+    assert_eq!(t.host.cleared(), 1, "own_buffer heap entry must clear on resource release");
+    assert!(
+        t.host.defer_or_return_memory(raw).is_none(),
+        "backing memory must be deferred while the Metal command buffer is in flight"
+    );
+    assert!(t.host.take_ready_memory().is_empty());
+    assert!(!freed.load(Ordering::Acquire), "pages must stay mapped while GPU work is in flight");
+
+    // Let the in-flight Metal CB run and wait for completion.
+    t.host.backend.signal(&gate, 1);
+    assert!(t.host.backend.wait(&done, 1, 10_000), "Metal command buffer did not finish");
+    assert_eq!(
+        f.get(0x2_1000, 4),
+        magic,
+        "GPU copy from deferred own_buffer must read the exact bytes without faulting"
+    );
+
+    // Metal tears down the finished command buffer asynchronously on GCD; poll briefly for its
+    // no-copy deallocator block to flip `released` and let `take_ready_memory` reclaim `raw`.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut reclaimed = Vec::new();
+    while std::time::Instant::now() < deadline {
+        reclaimed = t.host.take_ready_memory();
+        if !reclaimed.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(reclaimed.len(), 1, "deferred RawMemory must become ready after Metal releases the buffer");
+    drop(reclaimed);
+    assert!(freed.load(Ordering::Acquire), "RawMemory::drop must run once reclaimed");
+    drop(records);
+}

@@ -15,6 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use baremetal_backend::backend::{
     Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
 };
@@ -48,8 +49,99 @@ thread_local! {
 /// last used, and the buffer.
 type TitleAliases<Buf> = RefCell<HashMap<(u64, u64), (u64, u64, u64, Rc<Buf>)>>;
 
+/// Count of live or pending tracked no-copy `own_buffer` wraps across hosts: lets `Memory::drop`
+/// skip locking `TITLE` when no host-memory buffer has been wrapped for the GPU.
+static OWN_WRAPS_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn has_live_own_wraps() -> bool {
+    OWN_WRAPS_LIVE.load(Ordering::Acquire) != 0
+}
+
+/// RAII balance token for [`OWN_WRAPS_LIVE`].
+struct OwnWrapGuard;
+
+impl OwnWrapGuard {
+    fn new() -> Self {
+        OWN_WRAPS_LIVE.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for OwnWrapGuard {
+    fn drop(&mut self) {
+        OWN_WRAPS_LIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A tracked no-copy wrap of a host-memory buffer (`own_buffer`).
+struct OwnWrap<Buf> {
+    buf: Rc<Buf>,
+    /// Flips to `true` once the backend and all command buffers, views, and heaps have dropped `buf`.
+    released: Arc<AtomicBool>,
+    guard: OwnWrapGuard,
+}
+
+/// A registered host-memory buffer (`register_own_buffer`): its exclusive end and lazy wrap.
+struct OwnBuffer<Buf> {
+    stop: u64,
+    wrap: Option<OwnWrap<Buf>>,
+}
+
+/// A released host-memory buffer wrap whose backing pages must stay mapped until the backend sets
+/// `released` and all work submitted before `mark` has finished.
+struct PendingOwnWrap {
+    #[cfg(target_os = "macos")]
+    start: u64,
+    #[cfg(target_os = "macos")]
+    stop: u64,
+    released: Arc<AtomicBool>,
+    mark: Option<u64>,
+    _guard: OwnWrapGuard,
+}
+
+/// A dropping host-memory allocation held until every overlapping no-copy wrap has finished.
+#[cfg(target_os = "macos")]
+struct HeldMemory {
+    memory: crate::resource::RawMemory,
+    waits: Vec<(Arc<AtomicBool>, Option<u64>)>,
+}
+
+#[cfg(target_os = "macos")]
+impl HeldMemory {
+    fn is_ready<B: DescriptorBackend>(&self, backend: &B) -> bool {
+        self.waits
+            .iter()
+            .all(|(rel, mark)| rel.load(Ordering::Acquire) && pool_may_go(*mark, |m| backend.work_done(m)))
+    }
+}
+
+/// Deferred host-memory allocations held as the last field of [`NativeHost`] so every buffer,
+/// cache, heap, and `kept_until_done` queue drops before this [`Drop`] runs.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct HeldMemories(Vec<HeldMemory>);
+
+#[cfg(target_os = "macos")]
+impl Drop for HeldMemories {
+    fn drop(&mut self) {
+        for entry in self.0.drain(..) {
+            if entry.waits.iter().all(|(rel, _)| rel.load(Ordering::Acquire)) {
+                drop(entry.memory);
+            } else {
+                tracing::warn!(
+                    at = format_args!("{:#x}", entry.memory.address()),
+                    len = entry.memory.len(),
+                    "native host dropped while GPU still holds a no-copy buffer wrap; keeping pages mapped"
+                );
+                std::mem::forget(entry.memory);
+            }
+        }
+    }
+}
+
 /// Buffers in the host's own memory by `(start, key)`: their end and their wrap once made.
-type OwnBuffers<Buf> = RefCell<std::collections::BTreeMap<(u64, usize), (u64, Option<Rc<Buf>>)>>;
+type OwnBuffers<Buf> = RefCell<std::collections::BTreeMap<(u64, usize), OwnBuffer<Buf>>>;
 
 type DepthTextures<T> = RefCell<HashMap<usize, (Rc<T>, TextureDesc)>>;
 /// A pool mapping resolved, its buffer, and the mapping's signature if asked for.
@@ -100,7 +192,12 @@ enum Nothing {
 type ResolvedBuffer<B> = (Rc<B>, *const u8);
 /// A [`ResolvedBuffer`] with the signature of the title's mappings under it, if followed.
 type FollowedBuffer<B> = (Rc<B>, *const u8, Option<u64>);
-type ResolvedView<B> = (Rc<B>, *const u8, Option<SpanRef>);
+struct ResolvedView<B> {
+    buf: Rc<B>,
+    ptr: *const u8,
+    span: Option<SpanRef>,
+    own: Option<usize>,
+}
 #[cfg(target_os = "macos")]
 type TwinPlane<T> = (usize, usize, Rc<T>, [usize; 3]);
 #[cfg(target_os = "macos")]
@@ -165,6 +262,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Buffers in the host's own memory (committed, or placed in a heap), which no pool holds
     /// ([`Self::own_buffer`]).
     own: OwnBuffers<B::Buffer>,
+    /// Released `own_buffer` wraps still waiting for the backend and in-flight GPU work to let go.
+    pending_own: RefCell<Vec<PendingOwnWrap>>,
     /// Buffers registered in the host's own memory so far ([`Self::register_own_buffer`]), and
     /// that count when [`Self::refresh_spans`] last tried the null-view entries again.
     own_made: Cell<u64>,
@@ -243,6 +342,11 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// The colour textures that can be render pass attachments ([`Self::register_attachable`]):
     /// what an unordered access clear can clear.
     clearable: RefCell<std::collections::HashSet<usize>>,
+    /// Host-memory allocations whose `Memory::drop` arrived while overlapping `own_buffer` wraps
+    /// were still live in Metal. Declared last so all host-held buffers, caches, and heaps drop
+    /// before [`HeldMemories::drop`] frees any backing memory.
+    #[cfg(target_os = "macos")]
+    held_memory: RefCell<HeldMemories>,
 }
 
 /// Warns that a dropped command was a fill: a bottom-of-pipe value write, which another queue's
@@ -603,6 +707,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             maps: RefCell::default(),
             resources: RefCell::default(),
             own: RefCell::default(),
+            pending_own: RefCell::default(),
             own_made: Cell::new(0),
             own_seen: Cell::new(0),
             resources_epoch: std::cell::Cell::new(0),
@@ -637,6 +742,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_remirror: RefCell::default(),
             twin_copies: std::cell::Cell::new(0),
             clearable: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            held_memory: RefCell::default(),
         }
     }
 
@@ -918,16 +1025,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// [`Self::resolve`] for a heap entry: also the span the view is shown through, if it is
-    /// (its key and the buffer's version), for [`Self::refresh_spans`].
+    /// (its key and the buffer's version), for [`Self::refresh_spans`], and the host-memory buffer
+    /// key if it resolved through [`Self::own_buffer`].
     fn resolve_view(&self, addr: u64, len: u64) -> Result<ResolvedView<B::Buffer>, String> {
         self.forget_released();
         if self.fast_buffers && let Some((buf, ptr)) = self.resolve_pool_cached(addr, len)? {
-            return Ok((buf, ptr, None));
+            return Ok(ResolvedView { buf, ptr, span: None, own: None });
         }
         match self.memory.resolve(addr, len) {
-            Some((pool, ptr)) => Ok((self.pool_buffer(pool.id, pool.base, pool.len)?, ptr, None)),
-            None => self.own_buffer(addr, len)
-                .map_or_else(|| self.span(addr, len).map(|(buf, ptr, at)| (buf, ptr, Some(at))), |(buf, ptr)| Ok((buf, ptr, None))),
+            Some((pool, ptr)) => Ok(ResolvedView {
+                buf: self.pool_buffer(pool.id, pool.base, pool.len)?,
+                ptr,
+                span: None,
+                own: None,
+            }),
+            None => match self.own_buffer_key(addr, len) {
+                Some((buf, ptr, key)) => Ok(ResolvedView { buf, ptr, span: None, own: Some(key) }),
+                None => self.span(addr, len).map(|(buf, ptr, at)| ResolvedView {
+                    buf,
+                    ptr,
+                    span: Some(at),
+                    own: None,
+                }),
+            },
         }
     }
 
@@ -1269,23 +1389,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
     // over one another in a heap an outer one is missed (the command stays refused); look
     // further back if a title roots views in such a buffer.
     fn own_buffer(&self, addr: u64, len: u64) -> Option<(Rc<B::Buffer>, *const u8)> {
+        self.own_buffer_key(addr, len).map(|(buf, ptr, _)| (buf, ptr))
+    }
+
+    fn own_buffer_key(&self, addr: u64, len: u64) -> Option<(Rc<B::Buffer>, *const u8, usize)> {
         let end = addr.checked_add(len.max(1))?;
         let mut own = self.own.borrow_mut();
-        let (&(start, _), (stop, wrap)) = own.range_mut(..=(addr, usize::MAX)).next_back()?;
-        if end > *stop {
+        let (&(start, key), entry) = own.range_mut(..=(addr, usize::MAX)).next_back()?;
+        if end > entry.stop {
             return None;
         }
-        if wrap.is_none() {
-            let (base, top) = Self::alias_range(start, *stop - start)?;
-            *wrap = Some(Rc::new(self.backend.wrap_title_memory(base as *mut u8, (top - base) as usize).ok()?));
+        if entry.wrap.is_none() {
+            let (base, top) = Self::alias_range(start, entry.stop - start)?;
+            let released = Arc::new(AtomicBool::new(false));
+            let buf = Rc::new(
+                self.backend
+                    .wrap_title_memory_tracked(base as *mut u8, (top - base) as usize, released.clone())
+                    .ok()?,
+            );
+            entry.wrap = Some(OwnWrap { buf, released, guard: OwnWrapGuard::new() });
         }
-        Some((wrap.clone()?, addr as *const u8))
+        Some((entry.wrap.as_ref()?.buf.clone(), addr as *const u8, key))
     }
 
     /// Whether a host-memory buffer holds `addr`: [`Self::own_buffer`]'s lookup without making
     /// or caching its wrap (`BAREMETAL_TRACE_SILENT` only asks).
     fn has_own_buffer(&self, addr: u64) -> bool {
-        self.own.borrow().range(..=(addr, usize::MAX)).next_back().is_some_and(|(_, (stop, _))| addr < *stop)
+        self.own.borrow().range(..=(addr, usize::MAX)).next_back().is_some_and(|(_, entry)| addr < entry.stop)
     }
 
     /// Drops what the host keeps of pools released since the last call: their buffers, and their
@@ -1597,8 +1727,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let aliases = self.aliases.borrow();
         let alias_bytes: u64 = aliases.keys().map(|&(b, e)| e - b).sum();
         let own = self.own.borrow();
-        let own_bytes: u64 = own.iter().map(|(&(start, _), &(stop, _))| stop - start).sum();
-        let own_wrapped = own.values().filter(|(_, w)| w.is_some()).count();
+        let own_bytes: u64 = own.iter().map(|(&(start, _), entry)| entry.stop - start).sum();
+        let own_wrapped = own.values().filter(|entry| entry.wrap.is_some()).count();
         let held = self.held_pools.borrow();
         let held_pools: usize = held.iter().map(|(_, _, ids)| ids.len()).sum();
         let depths = self.depths.borrow();
@@ -1709,7 +1839,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// root views, copies and buffer views into it reach it ([`Self::resolve`]) until it is released.
     pub fn register_own_buffer(&self, key: usize, addr: u64, len: u64) {
         self.register_buffer(key, addr, len);
-        self.own.borrow_mut().insert((addr, key), (addr.saturating_add(len), None));
+        let old = self.own.borrow_mut().insert(
+            (addr, key),
+            OwnBuffer { stop: addr.saturating_add(len), wrap: None },
+        );
+        if let Some(OwnBuffer { stop, wrap: Some(OwnWrap { buf, released, guard }) }) = old {
+            #[cfg(not(target_os = "macos"))]
+            let _ = stop;
+            drop(buf);
+            self.pending_own.borrow_mut().push(PendingOwnWrap {
+                #[cfg(target_os = "macos")]
+                start: addr,
+                #[cfg(target_os = "macos")]
+                stop,
+                released,
+                mark: self.backend.work_mark(),
+                _guard: guard,
+            });
+        }
         self.own_made.set(self.own_made.get() + 1);
     }
 
@@ -1943,6 +2090,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             pending_mirror: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             title_views: RefCell::new(super::list::TitleViews::new(count, self.dense_entries)),
             images: RefCell::new(super::list::Shown::new(count, self.dense_entries)),
+            own_buffers: RefCell::new(super::list::OwnShown::new(count, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             unmapped: Default::default(),
             twin_uavs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
@@ -2135,14 +2283,57 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if removed.is_some() {
             self.resources_changed(key);
         }
-        if let Some(Res::Buffer(addr, _)) = removed {
-            self.own.borrow_mut().remove(&(addr, key));
-        }
+        let retired_own = if let Some(Res::Buffer(addr, _)) = removed {
+            self.own
+                .borrow_mut()
+                .remove(&(addr, key))
+                .and_then(|entry| entry.wrap.map(|wrap| (addr, entry.stop, wrap)))
+        } else {
+            None
+        };
         let texture = matches!(removed, Some(Res::Texture(_)));
+        let buffer = matches!(removed, Some(Res::Buffer(..)));
         self.depths.borrow_mut().remove(&key);
         self.twins.borrow_mut().remove(&key);
         self.twin_remirror.borrow_mut().retain(|&k| k != key);
         self.clearable.borrow_mut().remove(&key);
+        if buffer {
+            for heap in self.heaps.borrow().iter() {
+                let entries = heap.take_own_entries(key);
+                if entries.is_empty() {
+                    continue;
+                }
+                for index in entries {
+                    heap.mirrored.borrow_mut().remove(&index);
+                    heap.pending_mirror.borrow_mut().remove(&index);
+                    heap.title_views.borrow_mut().remove(&index);
+                    heap.typed_pending.borrow_mut().set(index, false, false);
+                    self.clean_tables.invalidate(heap.start, index, index + 1);
+                    self.backend.clear_entry(&heap.heap, index);
+                    self.cleared.set(self.cleared.get() + 1);
+                }
+                // Reconcile the cleared slots into the backend's completion queue now so an idle
+                // heap cannot pin the buffer's backing memory after GPU work finishes.
+                self.backend.flush_heap(&heap.heap);
+            }
+            if let Some((start, stop, wrap)) = retired_own {
+                #[cfg(not(target_os = "macos"))]
+                let _ = (start, stop);
+                let OwnWrap { buf, released, guard } = wrap;
+                drop(buf);
+                self.pending_own.borrow_mut().push(PendingOwnWrap {
+                    #[cfg(target_os = "macos")]
+                    start,
+                    #[cfg(target_os = "macos")]
+                    stop,
+                    released,
+                    mark: self.backend.work_mark(),
+                    _guard: guard,
+                });
+                self.refresh_pending_own();
+            }
+            return;
+        }
         if !texture {
             return;
         }
@@ -2157,6 +2348,98 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.cleared.set(self.cleared.get() + 1);
             }
         }
+    }
+
+    /// Reclaims backend objects whose GPU work has completed and prunes released `own_buffer`
+    /// wraps once both their work mark has landed and the backend has dropped the buffer.
+    fn refresh_pending_own(&self) {
+        #[cfg(target_os = "macos")]
+        let any_held = !self.held_memory.borrow().0.is_empty();
+        #[cfg(not(target_os = "macos"))]
+        let any_held = false;
+        if self.pending_own.borrow().is_empty() && !any_held {
+            return;
+        }
+        self.backend.reclaim_completed();
+        let need_flush = self.pending_own.borrow().iter().any(|w| {
+            !w.released.load(Ordering::Acquire)
+                && pool_may_go(w.mark, |m| self.backend.work_done(m))
+        });
+        if need_flush {
+            for heap in self.heaps.borrow().iter() {
+                self.backend.flush_heap(&heap.heap);
+            }
+            self.backend.reclaim_completed();
+        }
+        self.pending_own.borrow_mut().retain(|w| {
+            !w.released.load(Ordering::Acquire)
+                || !pool_may_go(w.mark, |m| self.backend.work_done(m))
+        });
+    }
+
+    /// Keeps `raw` alive until every overlapping `own_buffer` wrap has been released by the
+    /// backend and its submitted GPU work has finished; returns `Some(raw)` immediately if no
+    /// wrap overlaps it (the caller drops `raw` outside any host lock).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn defer_or_return_memory(
+        &self,
+        raw: crate::resource::RawMemory,
+    ) -> Option<crate::resource::RawMemory> {
+        self.refresh_pending_own();
+        let mem_start = raw.address();
+        let mem_end = mem_start.saturating_add(raw.len());
+        let mut waits = Vec::new();
+        for (&(start, _), entry) in self.own.borrow().iter() {
+            if mem_start < entry.stop
+                && start < mem_end
+                && let Some(wrap) = &entry.wrap
+            {
+                waits.push((wrap.released.clone(), None));
+            }
+        }
+        for w in self.pending_own.borrow().iter() {
+            if mem_start < w.stop && w.start < mem_end {
+                waits.push((w.released.clone(), w.mark));
+            }
+        }
+        if waits.is_empty() {
+            return Some(raw);
+        }
+        let entry = HeldMemory { memory: raw, waits };
+        if entry.is_ready(&self.backend) {
+            return Some(entry.memory);
+        }
+        self.held_memory.borrow_mut().0.push(entry);
+        None
+    }
+
+    /// Returns deferred host-memory allocations whose overlapping no-copy wraps have all been
+    /// released by the backend and whose GPU work has finished. Callers drop the returned
+    /// allocations on a title thread outside `TITLE`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn take_ready_memory(&self) -> Vec<crate::resource::RawMemory> {
+        self.refresh_pending_own();
+        let mut held = self.held_memory.borrow_mut();
+        if held.0.is_empty() {
+            return Vec::new();
+        }
+        let mut ready = Vec::new();
+        let mut keep = Vec::with_capacity(held.0.len());
+        for entry in held.0.drain(..) {
+            if entry.is_ready(&self.backend) {
+                ready.push(entry.memory);
+            } else {
+                keep.push(entry);
+            }
+        }
+        held.0 = keep;
+        ready
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn has_ready_memory_for_test(&self) -> bool {
+        self.refresh_pending_own();
+        self.held_memory.borrow().0.iter().any(|e| e.is_ready(&self.backend))
     }
 
     /// What the host noted of texture `key`, which is gone for good (the next object at its
@@ -2385,6 +2668,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut unmapped = heap.unmapped.borrow_mut();
             if !unmapped.is_empty() { unmapped.remove(&index); }
         }
+        heap.shows_own(index, None);
         heap.twin_uavs.borrow_mut().remove(&index);
         heap.twin_srvs.borrow_mut().remove(&index);
         heap.depth_srvs.borrow_mut().remove(&index);
@@ -2590,12 +2874,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // pre-merge host: a title VA in the pool table need not be mapped in this
                 // process. Only a range the span contract cannot serve tries a direct wrap.
                 // Keep the wrap's own signature instead of walking again to infer its origin.
-                let alias = || self.title_alias(addr, u64::from(size)).map(|(b, p, sig)| (b, p, None, Some(sig)));
-                let found = self.resolve_view(addr, u64::from(size)).map(|(b, p, span)| (b, p, span, None));
-                let (buf, ptr) = match found.map_or_else(|e| alias().ok_or(e), Ok) {
-                    Ok((buf, ptr, span, wrapped)) => {
-                        // Cross-mapping views benefit from caching their expensive validation.
-                        cacheable |= span.is_some() || wrapped.is_some();
+                let alias = || self.title_alias(addr, u64::from(size)).map(|(b, p, sig)| (b, p, None, None, Some(sig)));
+                let found = self.resolve_view(addr, u64::from(size)).map(|v| (v.buf, v.ptr, v.span, v.own, None));
+                let (buf, ptr, own_key) = match found.map_or_else(|e| alias().ok_or(e), Ok) {
+                    Ok((buf, ptr, span, own_key, wrapped)) => {
+                        if own_key.is_some() {
+                            // Short-lived host-memory wraps must never be retained in `mirror_cache`.
+                            cacheable = false;
+                        } else {
+                            // Cross-mapping views benefit from caching their expensive validation.
+                            cacheable |= span.is_some() || wrapped.is_some();
+                        }
                         if let Some(span) = span {
                             heap.spanned.borrow_mut().insert(index, span);
                         }
@@ -2605,14 +2894,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         // where no bound table shows it. Memory outside the pool table (the
                         // host's own) has no signature; a span is followed by `refresh_spans`.
                         let sig = wrapped.or_else(|| {
-                            (span.is_none() && self.follow_pool_views).then(|| self.alias_signature(addr, u64::from(size))).flatten()
+                            (span.is_none() && own_key.is_none() && self.follow_pool_views)
+                                .then(|| self.alias_signature(addr, u64::from(size)))
+                                .flatten()
                         });
                         if let Some(sig) = sig {
                             heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig)));
                         } else {
                             heap.title_views.borrow_mut().remove(&index);
                         }
-                        (buf, ptr)
+                        (buf, ptr, own_key)
                     }
                     Err(e) => {
                         // Tried again when the title maps memory (a null record is not a view).
@@ -2663,6 +2954,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     .borrow_mut()
                     .set(index, is_typed, is_explicit);
                 heap.shows(index, None);
+                heap.shows_own(index, own_key);
             }
             Decoded::Image {
                 resource,
@@ -3201,10 +3493,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             drop(resources);
             let resolved = self
-                .resolve(addr, u64::from(size))
+                .resolve_view(addr, u64::from(size))
                 .ok()
-                .or_else(|| self.title_alias(addr, u64::from(size)).map(|(b, p, _)| (b, p)));
-            if let Some((buf, ptr)) = resolved {
+                .map(|v| (v.buf, v.ptr, v.own))
+                .or_else(|| self.title_alias(addr, u64::from(size)).map(|(b, p, _)| (b, p, None)));
+            if let Some((buf, ptr, own_key)) = resolved {
                 let typed = self.backend.write_typed_buffer(
                     &h.heap,
                     index,
@@ -3214,8 +3507,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     format,
                     writable,
                 );
+                h.shows_own(index, own_key);
                 self.typed_views.set(self.typed_views.get() + u64::from(typed));
-                self.cache_typed(h, index, record, typed);
+                if own_key.is_none() {
+                    self.cache_typed(h, index, record, typed);
+                }
             }
         };
         let mut indices = Vec::new();
@@ -3628,6 +3924,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             pending_mirror: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             title_views: RefCell::new(super::list::TitleViews::new(0, self.dense_entries)),
             images: RefCell::new(super::list::Shown::new(0, self.dense_entries)),
+            own_buffers: RefCell::new(super::list::OwnShown::new(0, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             unmapped: Default::default(),
             twin_uavs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
@@ -4576,6 +4873,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Pools released since the last look are held from here (`forget_released`).
         self.forget_released();
         self.let_go_of_pools();
+        self.refresh_pending_own();
         #[cfg(target_os = "macos")]
         drop(released);
         // `BAREMETAL_SUBMIT_TIMING=1`: this submission's CPU time, entry to commit, split into

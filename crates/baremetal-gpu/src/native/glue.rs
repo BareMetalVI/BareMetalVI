@@ -62,7 +62,7 @@ pub(crate) fn signal_event(event: usize) {
 }
 
 struct TitleGuard {
-    guard: std::sync::MutexGuard<'static, Option<Shared>>,
+    guard: Option<std::sync::MutexGuard<'static, Option<Shared>>>,
     held: Option<std::time::Instant>,
     kind: Metric,
 }
@@ -72,40 +72,67 @@ impl TitleGuard {
         self.kind = kind;
         self
     }
+
+    fn may_reclaim_memory(&self) -> bool {
+        // Only genuine title D3D12 threads may drop deferred `RawMemory`, since `XMemFree` can
+        // invoke a title hook (never run on the background timer thread or the Cocoa UI thread).
+        matches!(
+            self.kind,
+            Metric::HoldSubmit
+                | Metric::HoldResource
+                | Metric::HoldList
+                | Metric::HoldFence
+                | Metric::HoldMirror
+                | Metric::HoldSync
+        )
+    }
 }
 
 impl std::ops::Deref for TitleGuard {
     type Target = Option<Shared>;
 
     fn deref(&self) -> &Self::Target {
-        &self.guard
+        self.guard.as_ref().expect("live TITLE guard")
     }
 }
 
 impl std::ops::DerefMut for TitleGuard {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.guard
+        self.guard.as_mut().expect("live TITLE guard")
     }
 }
 
 impl Drop for TitleGuard {
     fn drop(&mut self) {
         super::list_local::drain_retired();
-        if !std::thread::panicking()
-            && REFRESH_DUE.swap(false, Ordering::AcqRel)
-            && let Some(t) = self.guard.as_mut()
-        {
-            frame_time::count(Metric::TimerTicks, 1);
-            refresh(&mut t.0);
+        let may_reclaim = self.may_reclaim_memory();
+        let mut ready_memory = Vec::new();
+        if let Some(guard) = self.guard.as_mut() {
+            if !std::thread::panicking()
+                && REFRESH_DUE.swap(false, Ordering::AcqRel)
+                && let Some(t) = guard.as_mut()
+            {
+                frame_time::count(Metric::TimerTicks, 1);
+                refresh(&mut t.0);
+            }
+            if !std::thread::panicking()
+                && may_reclaim
+                && let Some(t) = guard.as_mut()
+            {
+                ready_memory = t.0.host.take_ready_memory();
+            }
+            TIMER_PENDING.store(
+                guard.as_ref().is_some_and(|t| t.0.timer_needed()),
+                Ordering::Release,
+            );
         }
-        TIMER_PENDING.store(
-            self.guard.as_ref().is_some_and(|t| t.0.timer_needed()),
-            Ordering::Release,
-        );
         if let Some(held) = self.held {
             frame_time::lock_released(held, self.kind);
         }
-        // The original mutex guard unlocks after this accounting, at the same scope boundary.
+        // Unlock `TITLE` before dropping deferred host memory (`XMemFree` must never run under
+        // `TITLE`).
+        drop(self.guard.take());
+        drop(ready_memory);
     }
 }
 
@@ -113,7 +140,7 @@ fn lock() -> TitleGuard {
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     let held = waiting.map(frame_time::lock_acquired);
-    let mut guard = TitleGuard { guard, held, kind: Metric::HoldOther };
+    let mut guard = TitleGuard { guard: Some(guard), held, kind: Metric::HoldOther };
     super::list_local::drain_retired();
     drain_deferred(&mut guard);
     guard
@@ -273,7 +300,7 @@ fn drain_deferred(guard: &mut TitleGuard) {
     if queued.is_empty() {
         return;
     }
-    if let Some(t) = guard.guard.as_mut() {
+    if let Some(t) = guard.as_mut() {
         apply_deferred(&mut t.0, queued);
     }
 }
@@ -287,7 +314,7 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
     let held = waiting.map(frame_time::lock_acquired);
-    let mut guard = TitleGuard { guard, held, kind };
+    let mut guard = TitleGuard { guard: Some(guard), held, kind };
     super::list_local::drain_retired();
     drain_deferred(&mut guard);
     Some(guard)
@@ -1963,6 +1990,26 @@ pub(crate) fn resource_released(res: This) {
         t.host.release_resource(key);
         t.texture_released(key);
     });
+}
+
+/// Hands a dropping host-memory allocation to the native host if any live or pending `own_buffer`
+/// wrap overlaps its range; otherwise drops it immediately on the caller's thread.
+///
+/// Never initializes `TITLE` and never holds `TITLE` across `RawMemory::drop` (which may call
+/// the title's `XMemFree` hook).
+pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
+    if !TITLE_READY.load(Ordering::Acquire) || !super::host::has_live_own_wraps() {
+        drop(raw);
+        return;
+    }
+    let returned = {
+        let mut guard = lock().kind(Metric::HoldResource);
+        match guard.as_mut() {
+            Some(t) => t.0.host.defer_or_return_memory(raw),
+            None => Some(raw),
+        }
+    };
+    drop(returned);
 }
 
 /// A title texture object: its host texture is made, and filled from title memory when work is
@@ -6442,4 +6489,86 @@ fn a_depth_plane_is_counted_by_its_depth() {
     assert_eq!(depth_stats(&f32s, 4), " depth_nonzero=0.500 depth_min=0 depth_max=0.5");
     let u16s: Vec<u8> = [0u16, 65535].iter().flat_map(|d| d.to_le_bytes()).collect();
     assert_eq!(depth_stats(&u16s, 2), " depth_nonzero=0.500 depth_min=0 depth_max=1");
+}
+
+/// Deferred host-memory reclamation through `glue::release_memory` and `TitleGuard::drop` must
+/// keep `RawMemory` alive while a Metal command buffer is in flight, and drop it on a title
+/// thread strictly *outside* `TITLE` (so `XMemFree` hooks never deadlock on `TITLE`).
+#[cfg(test)]
+#[test]
+fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
+    use baremetal_backend::backend::ComputeBackend;
+    use std::sync::atomic::AtomicU8;
+
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((queue, gate, done)) = with_title(|t| {
+        (
+            t.host.backend.create_queue().unwrap(),
+            t.host.backend.create_fence(0).unwrap(),
+            t.host.backend.create_fence(0).unwrap(),
+        )
+    }) else {
+        return;
+    };
+
+    let drop_state = Arc::new(AtomicU8::new(0));
+    let raw = {
+        let state = drop_state.clone();
+        crate::resource::RawMemory::zeroed_with_drop(65536, 65536, move || {
+            // `TITLE.try_lock()` succeeds iff `TITLE` is NOT held during `RawMemory::drop`.
+            let unlocked = TITLE.try_lock().is_ok();
+            state.store(if unlocked { 1 } else { 2 }, Ordering::Release);
+        })
+    };
+    let own_addr = raw.address();
+    const OWN_KEY: usize = 0x7100_BEEF;
+
+    with_title_kind(Metric::HoldResource, |t| {
+        t.host.register_own_buffer(OWN_KEY, own_addr, 65536);
+        let mut list = super::list::NativeList::default();
+        list.copy_buffer_region(own_addr + 64, own_addr, 16);
+        t.host
+            .execute(&queue, &[&list], &[(&gate, 1)], &[(&done, 1)])
+            .unwrap();
+        t.host.release_resource(OWN_KEY);
+    });
+
+    // `release_memory` sees the in-flight wrap and defers `raw` without dropping it.
+    release_memory(raw);
+    assert_eq!(drop_state.load(Ordering::Acquire), 0, "RawMemory must stay alive while Metal CB is in flight");
+
+    // Signal the gate fence and wait for completion under `HoldOther` (which never reclaims
+    // deferred memory) so we can verify that `HoldTimer` never drops `RawMemory` even once GPU
+    // work has finished.
+    with_title(|t| {
+        t.host.backend.signal(&gate, 1);
+        assert!(t.host.backend.wait(&done, 1, 10_000), "Metal CB did not finish");
+    });
+
+    // Wait briefly for Metal's GCD command-buffer deallocator to finish while polling under
+    // `HoldTimer`: a timer-kind lock must NEVER drop `RawMemory`.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let mut timer_guard = lock().kind(Metric::HoldTimer);
+        let ready = timer_guard
+            .as_mut()
+            .is_some_and(|t| !super::host::has_live_own_wraps() || t.0.host.has_ready_memory_for_test());
+        drop(timer_guard);
+        assert_eq!(drop_state.load(Ordering::Acquire), 0, "HoldTimer must never drop deferred RawMemory");
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    // Now a title-thread lock (`HoldResource`) must reclaim and drop `raw` strictly after
+    // releasing `TITLE`.
+    {
+        let _title_guard = lock().kind(Metric::HoldResource);
+    }
+    assert_eq!(
+        drop_state.load(Ordering::Acquire),
+        1,
+        "RawMemory::drop must run on a title thread strictly after releasing TITLE (2 = ran under TITLE!)"
+    );
 }

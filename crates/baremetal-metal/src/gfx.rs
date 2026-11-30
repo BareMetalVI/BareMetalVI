@@ -1784,6 +1784,12 @@ impl ResourceBackend for Metal {
         self.heap_entry(heap, index, [0; 3], None, Metric::MirrorNull, true);
     }
 
+    fn flush_heap(&self, heap: &Heap) {
+        if heap.dirty.get() {
+            heap.commit_set(self);
+        }
+    }
+
     fn heap_typed_views(&self, heap: &Heap) -> usize {
         heap.typed_views.get()
     }
@@ -7369,6 +7375,44 @@ mod heap_set_tests {
         assert!(heap.committed().is_empty());
         assert_eq!(set_calls(&m), (0, 0));
         assert_eq!(heap.set_commits.get(), 0);
+    }
+
+    #[test]
+    fn tracked_title_wrap_stays_off_pool_set_and_signals_deallocator_after_heap_and_gpu_finish() {
+        let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap().with_residency_sets(true);
+        let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
+        if heap.set.is_none() { return }
+        let q = m.create_queue().unwrap();
+        let layout = std::alloc::Layout::from_size_align(65536, 65536).unwrap();
+        // SAFETY: non-zero page-aligned size; freed only after `released` becomes true.
+        let mem = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!mem.is_null());
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let buf = m.wrap_title_memory_tracked(mem, layout.size(), released.clone()).unwrap();
+        assert!(!buf.pool, "tracked short-lived wraps must stay encoder-named");
+        m.make_resident(&q, &[&buf]).unwrap();
+        assert!(!buf.is_resident(), "tracked wrap must never join the queue pool set");
+        m.write_typed_buffer(&heap, 0, &buf, mem, 1024, Format::Rgba32Uint, true);
+        m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
+        flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed });
+        drop(buf);
+        m.clear_entry(&heap, 0);
+        m.flush_heap(&heap);
+        m.reclaim_completed();
+        assert!(
+            !released.load(std::sync::atomic::Ordering::Acquire),
+            "deallocator must not fire while the prior command buffer is still in flight"
+        );
+        landed(serial, 0, false);
+        assert!(
+            let_go(&m, || released.load(std::sync::atomic::Ordering::Acquire)),
+            "deallocator must fire once the command buffer finishes and kept_until_done drains"
+        );
+        // SAFETY: Metal's no-copy deallocator has run; no GPU reference remains.
+        unsafe { std::alloc::dealloc(mem, layout) };
     }
 
     #[test]

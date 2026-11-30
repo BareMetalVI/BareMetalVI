@@ -324,6 +324,10 @@ pub trait ResourceBackend: ComputeBackend {
     /// Entry `index` names nothing any more: it reads as one never written, and what it kept
     /// alive and resident is let go.
     fn clear_entry(&self, heap: &Self::Heap, index: usize);
+    /// Reconciles any pending retired allocations on `heap` now (without waiting for the heap to
+    /// be bound in another submission), so cleared entries can be released once in-flight work
+    /// completes.
+    fn flush_heap(&self, _heap: &Self::Heap) {}
     /// Entries in `heap` that currently hold a live `texture_buffer` view.
     fn heap_typed_views(&self, _heap: &Self::Heap) -> usize {
         0
