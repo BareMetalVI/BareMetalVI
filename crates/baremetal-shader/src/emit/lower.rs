@@ -19139,11 +19139,11 @@ impl<'a> Lower<'a> {
         r
     }
 
-    /// `s_and` of EXEC and a compare of SGPRs and constants made under the same EXEC (the
-    /// console compiler's form of a wave-uniform boolean, `v_cmp_* vcc, s, k` then
-    /// `s_and_b64 sN, vcc, exec`): the compare's result. The compare holds the same bit in every
-    /// lane, so SCC (some lane set) is that bit, in every lane, those outside EXEC included, as
-    /// the console's wave holds it.
+    /// `s_and` of EXEC and a compare of wave-uniform values (SGPRs, constants, or VGPRs proved
+    /// wave-uniform across every lane reaching the block) made under the same EXEC (the console
+    /// compiler's form of a wave-uniform boolean, `v_cmp_* vcc, ...` then `s_and_b64 sN, vcc, exec`):
+    /// the compare's result. The compare holds the same bit in every lane reaching the block
+    /// (every lane when unnarrowed), so SCC (some lane set) is that bit.
     // Guess: EXEC is not empty where the title's programs do this (they branch around their
     // EXEC regions with `s_cbranch_execz`); with an empty EXEC the console's SCC is 0.
     fn uniform_and_exec(&self, inst: &Inst) -> Option<Value> {
@@ -19164,16 +19164,19 @@ impl<'a> Lower<'a> {
         let cmp = self.def_inst(u)?;
         let same_exec = (EXEC..=EXEC + u8::from(self.x.native.wave64))
             .all(|r| cmp.read(Reg::S(r)).is_some() && cmp.read(Reg::S(r)) == inst.read(Reg::S(r)));
-        (matches!(cmp.fields, Fields::Valu(_)) && same_exec && self.uniform_atom(Atom::Lane(u)))
-            .then_some(u)
+        (matches!(cmp.fields, Fields::Valu(_))
+            && same_exec
+            && self.uniform_atom_on(Atom::Lane(u), self.cur_ir))
+        .then_some(u)
     }
 
     /// Mesh: SCC of `s_and` of EXEC and a mask, or `s_andn2` of EXEC by one, where the mask is
-    /// a function of atoms [`Self::uniform_atom`] takes on every active lane of EXEC (the title's
-    /// NGG vertex/mesh programs test such masks so: compares of SGPRs, which hold 0 outside the
-    /// compare's EXEC, and `s_cselect` by SCC): the same bit in every active lane, so SCC is the
-    /// function's bit, or its complement for `s_andn2`, with non-uniform atoms fixed so `m[fixed]`
-    /// agrees with `m` everywhere `EXEC` holds (`Bools::agrees_on`).
+    /// a function of atoms [`Self::uniform_atom_on`] takes on every active lane of EXEC (the
+    /// title's NGG vertex/mesh programs test such masks so: compares of SGPRs or wave-uniform
+    /// VGPRs, which hold 0 outside the compare's EXEC, and `s_cselect` by SCC): the same bit in
+    /// every active lane, so SCC is the function's bit, or its complement for `s_andn2`, with
+    /// non-uniform atoms fixed so `m[fixed]` agrees with `m` everywhere `EXEC` holds
+    /// (`Bools::agrees_on`).
     // Guess: EXEC is not empty there, as for `uniform_and_exec`.
     fn uniform_with_exec(&self, inst: &Inst) -> Option<UniformBit> {
         let width = if self.x.native.wave64 { "_b64" } else { "_b32" };
@@ -19198,7 +19201,7 @@ impl<'a> Lower<'a> {
         let mut fixed = Vec::new();
         let mut undecided = Vec::new();
         for a in st.bools.support(m) {
-            if !self.uniform_atom(a) {
+            if !self.uniform_atom_on(a, self.cur_ir) {
                 let ex = *exec?;
                 if let Some(val) = st.bools.decides(&[(ex, true)], a) {
                     fixed.push((a, val));
@@ -19244,6 +19247,217 @@ impl<'a> Lower<'a> {
                     Reg::Scc => true,
                 })
             }),
+            _ => false,
+        }
+    }
+
+    /// Like [`Self::uniform_atom`], but for a compare evaluated in block `use_b` also accepts VGPR
+    /// operands proved wave-uniform across every lane that can reach `use_b` (`st.reach[use_b]`,
+    /// without narrowing to EXEC, because the lowered compare runs in every lane of `use_b`).
+    /// GFX10 has no scalar FPU or scalar image gather, so uniform float math and explicit-LOD
+    /// gathers run in VGPRs before `v_cmp_*` + `s_and_b64 ..., exec` recovers a scalar boolean.
+    fn uniform_atom_on(&self, a: Atom, use_b: usize) -> bool {
+        if self.uniform_atom(a) {
+            return true;
+        }
+        let Atom::Lane(v) = a else {
+            return false;
+        };
+        let reach = self.x.st.reach[use_b];
+        if reach == Bool::FALSE {
+            return false;
+        }
+        let Some((b, idx)) = self.def_site(v) else {
+            return false;
+        };
+        let inst = &self.x.p.blocks[b].insts[idx];
+        let Fields::Valu(u) = &inst.fields else {
+            return false;
+        };
+        if u.dpp.is_some()
+            || u.carry.is_some()
+            || !(inst.name().starts_with("v_cmp_") || inst.name().starts_with("v_cmpx_"))
+        {
+            return false;
+        }
+        let mut seen = Set::default();
+        u.src
+            .iter()
+            .all(|op| self.uniform_operand(inst, *op, reach, &mut seen))
+    }
+
+    /// Whether scalar value `v` holds wave-wide data (not a lane mask or a cross-lane read that
+    /// could split across host halves), unwrapping `s_mov`, three-XOR swaps, and SGPR spill restores.
+    fn uniform_scalar(&self, mut v: Value) -> bool {
+        let st = &self.x.st;
+        for _ in 0..16 {
+            let Some(next) = self.copy_of(v) else { break };
+            v = next;
+        }
+        !st.masks.contains_key(&v)
+            && !st.highs.contains_key(&v)
+            && !self.def_inst(v).is_some_and(|i| {
+                matches!(i.name(), "v_readfirstlane_b32" | "v_readlane_b32")
+            })
+    }
+
+    /// Whether source operand `op` of `inst` holds the same bits in every lane satisfying `reach`.
+    fn uniform_operand(
+        &self,
+        inst: &Inst,
+        op: Operand,
+        reach: Bool,
+        seen: &mut Set<Value>,
+    ) -> bool {
+        match op {
+            Operand::Const(_) | Operand::Literal(_) => true,
+            Operand::Scalar { code, dwords } => (0..dwords).all(|k| {
+                let c = code + k;
+                c == EXEC
+                    || c == EXEC + 1
+                    || inst.read(Reg::S(c)).is_some_and(|x| self.uniform_scalar(x))
+            }),
+            Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
+                inst.read(Reg::V(reg + k))
+                    .is_some_and(|x| self.uniform_vgpr(x, reach, seen))
+            }),
+            Operand::Attr { .. } => false,
+        }
+    }
+
+    /// Whether VGPR SSA value `v` holds the same 32-bit value in every lane satisfying `reach`:
+    /// a non-phi chain of allowlisted pure full-width VALU ops and explicit-LOD read-only image
+    /// samples/gathers whose execution mask, block reach, and guard all cover `reach` (so every
+    /// lane reaching the compare writes the uniform value without retaining a prior VGPR value).
+    fn uniform_vgpr(&self, v: Value, reach: Bool, seen: &mut Set<Value>) -> bool {
+        if !seen.insert(v) {
+            return true;
+        }
+        if seen.len() > 128 || self.phi_at.contains_key(&v) {
+            return false;
+        }
+        let Some((b, idx)) = self.def_site(v) else {
+            return false;
+        };
+        let st = &self.x.st;
+        let inst = &self.x.p.blocks[b].insts[idx];
+        // Every lane that can reach the compare must execute `inst` unguarded.
+        let Some(&def_exec) = inst.read(Reg::S(EXEC)).and_then(|e| st.masks.get(&e)) else {
+            return false;
+        };
+        let covers = |cond: Bool| !st.bools.meet(&[(reach, true), (cond, false)]);
+        if !covers(def_exec)
+            || !covers(st.reach[b])
+            || st.guards[b][idx].is_some_and(|g| !covers(g))
+        {
+            return false;
+        }
+        match &inst.fields {
+            Fields::Valu(u) => {
+                if u.dpp.is_some()
+                    || u.carry.is_some()
+                    || u.sdwa.as_ref().is_some_and(|s| s.dst_sel != 6)
+                {
+                    return false;
+                }
+                let name = inst.name();
+                let pure_full = matches!(
+                    name,
+                    "v_mov_b32"
+                        | "v_add_f32"
+                        | "v_sub_f32"
+                        | "v_subrev_f32"
+                        | "v_mul_f32"
+                        | "v_mul_legacy_f32"
+                        | "v_fma_f32"
+                        | "v_fmac_f32"
+                        | "v_fma_mix_f32"
+                        | "v_mad_f32"
+                        | "v_madak_f32"
+                        | "v_madmk_f32"
+                        | "v_min_f32"
+                        | "v_max_f32"
+                        | "v_min3_f32"
+                        | "v_max3_f32"
+                        | "v_med3_f32"
+                        | "v_fract_f32"
+                        | "v_floor_f32"
+                        | "v_ceil_f32"
+                        | "v_trunc_f32"
+                        | "v_rndne_f32"
+                        | "v_rcp_f32"
+                        | "v_rsq_f32"
+                        | "v_sqrt_f32"
+                        | "v_exp_f32"
+                        | "v_log_f32"
+                        | "v_sin_f32"
+                        | "v_cos_f32"
+                        | "v_cvt_f32_i32"
+                        | "v_cvt_f32_u32"
+                        | "v_cvt_f32_f16"
+                        | "v_cvt_f32_ubyte0"
+                        | "v_cvt_f32_ubyte1"
+                        | "v_cvt_f32_ubyte2"
+                        | "v_cvt_f32_ubyte3"
+                        | "v_cvt_i32_f32"
+                        | "v_cvt_u32_f32"
+                        | "v_cvt_flr_i32_f32"
+                        | "v_cvt_rpi_i32_f32"
+                        | "v_add_nc_u32"
+                        | "v_sub_nc_u32"
+                        | "v_subrev_nc_u32"
+                        | "v_mul_lo_u32"
+                        | "v_mul_u32_u24"
+                        | "v_mul_i32_i24"
+                        | "v_and_b32"
+                        | "v_or_b32"
+                        | "v_xor_b32"
+                        | "v_lshlrev_b32"
+                        | "v_lshrrev_b32"
+                        | "v_ashrrev_i32"
+                        | "v_bfe_u32"
+                        | "v_bfe_i32"
+                        | "v_bfi_b32"
+                        | "v_min_u32"
+                        | "v_max_u32"
+                        | "v_min_i32"
+                        | "v_max_i32"
+                );
+                if !pure_full {
+                    return false;
+                }
+                let srcs_ok = u
+                    .src
+                    .iter()
+                    .all(|&op| self.uniform_operand(inst, op, reach, seen));
+                let acc_ok = name != "v_fmac_f32"
+                    || u.dst
+                        .is_some_and(|op| self.uniform_operand(inst, op, reach, seen));
+                srcs_ok && acc_ok
+            }
+            Fields::Image { addr, rsrc, sampler, d16, tfe, lwe, cache, .. } => {
+                // Explicit-LOD read-only image samples/gathers return identical texels when every
+                // lane passes the same SRV descriptor, sampler, and coordinates.
+                if *d16
+                    || *tfe
+                    || *lwe
+                    || cache.glc
+                    || !matches!(
+                        inst.name(),
+                        "image_gather4_lz"
+                            | "image_gather4_l"
+                            | "image_sample_lz"
+                            | "image_sample_l"
+                    )
+                {
+                    return false;
+                }
+                addr.iter()
+                    .all(|&op| self.uniform_operand(inst, op, reach, seen))
+                    && self.uniform_operand(inst, *rsrc, reach, seen)
+                    && sampler
+                        .is_none_or(|op| self.uniform_operand(inst, op, reach, seen))
+            }
             _ => false,
         }
     }
