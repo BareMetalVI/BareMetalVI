@@ -1168,7 +1168,9 @@ Notes:
   helper lane inside the read's guard now takes its own value there, as on the plain path
   (`helper_reads_own`): the host's ballot leaves helper lanes out, so with only helpers left in
   EXEC no lane matched and a waterfall loop ran to its limit. A helper outside the guard keeps
-  the first lane's value, as the console's wave-wide SGPR has it. Test:
+  the first lane's value, as the console's wave-wide SGPR has it. The guard is lowered only on
+  this route, and one with no per-lane form (a constant or opaque mask) leaves every lane the
+  first lane's value, as before. Test:
   `emit::tests::a_helper_lane_reads_its_own_value_under_a_narrowed_first_lane_read`. No program
   in the 21,579-shader world corpus reaches this path today.
 
