@@ -20,12 +20,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use anyhow::{Context, Result, bail};
-use baremetal_recomp::image::Image;
+use baremetal_recomp::image::{Image, ImageId};
 
 unsafe extern "C" {
     fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     fn dlerror() -> *const c_char;
+    fn dlclose(handle: *mut c_void) -> i32;
 }
 
 /// Mirror of the runtime's `Cpu` (rt.h): the architectural state lifted functions share.
@@ -331,9 +332,11 @@ pub unsafe fn attach_image(base: *mut u8, len: usize) -> Result<()> {
 /// Attaches one more lifted image, built as a dylib of its own (`rt_unit.c`, the runtime built with `-DRT_MULTI`):
 /// loads `unit`, registers its dispatch table for the image mapped at `base`, and from then on a call or a jump to
 /// any of its functions, from any image, finds it. Once per image, in any order; the first is the main image.
+/// Fails, attaching nothing, if the unit was lifted from another build of the image (its `rt_image_id` does not match
+/// the headers at `base`) or by a lifter that did not record one: a stale lift would run the wrong code.
 ///
 /// # Safety
-/// `base..base+len` is the mapped image the unit was lifted from (relocations applied), and stays mapped.
+/// `base..base+len` is a mapped PE image (headers at `base`, relocations applied), and stays mapped.
 pub unsafe fn attach_unit(unit: &Path, base: *mut u8, len: usize) -> Result<()> {
     let rt = RT.get().context("no host loaded")?;
     let path = CString::new(unit.to_str().context("unit path")?)?;
@@ -343,6 +346,12 @@ pub unsafe fn attach_unit(unit: &Path, base: *mut u8, len: usize) -> Result<()> 
         // SAFETY: dlerror returns a NUL-terminated string after a failed dlopen.
         let e = unsafe { std::ffi::CStr::from_ptr(dlerror()) };
         bail!("dlopen {}: {}", unit.display(), e.to_string_lossy());
+    }
+    // SAFETY: lib is a live handle; base..base+len is a mapped image.
+    if let Err(e) = unsafe { check_image_id(lib, base, len) } {
+        // SAFETY: lib is a live handle, and nothing of the unit has been used.
+        unsafe { dlclose(lib) };
+        return Err(e.context(format!("cannot attach {}", unit.display())));
     }
     // SAFETY: lib is a live handle.
     let record = unsafe { dlsym(lib, c"rt_unit".as_ptr()) };
@@ -355,6 +364,42 @@ pub unsafe fn attach_unit(unit: &Path, base: *mut u8, len: usize) -> Result<()> 
     // SAFETY: `rt_unit` is the RtUnit record of rt_unit.c.
     unsafe { (rt.image_add)(base, len as u64, record) };
     note_image(base as usize, len);
+    Ok(())
+}
+
+/// Checks that the unit `lib` was lifted from the image mapped at `base`: its `rt_image_id` against
+/// the image's headers.
+///
+/// # Safety
+/// `lib` is a live dlopen handle; `base..base+len` is a mapped image, readable.
+unsafe fn check_image_id(lib: *mut c_void, base: *const u8, len: usize) -> Result<()> {
+    // SAFETY: lib is a live handle.
+    let id = unsafe { dlsym(lib, c"rt_image_id".as_ptr()) };
+    if id.is_null() {
+        bail!("the unit has no rt_image_id: it was lifted before units recorded their image; lift it again");
+    }
+    // SAFETY: `rt_image_id` is an RtImageId, the C layout of ImageId.
+    let lifted = unsafe { id.cast::<ImageId>().read() };
+    // The headers: the start, for `SizeOfHeaders`, then all of them, within the mapping.
+    // SAFETY: the caller's mapping holds `len` readable bytes at base.
+    let start = unsafe { std::slice::from_raw_parts(base, len.min(0x1000)) };
+    let mapped = ImageId::size_of_headers(start)
+        .filter(|&n| n <= len)
+        // SAFETY: as above, `n <= len`.
+        .and_then(|n| ImageId::of_headers(unsafe { std::slice::from_raw_parts(base, n) }))
+        .context("the mapped image has no PE32+ headers")?;
+    if lifted != mapped {
+        bail!(
+            "the unit was lifted from another build of the image (lifted: timestamp {:#x}, size {:#x}, header hash \
+             {:#x}; mapped: {:#x}, {:#x}, {:#x}); lift it again",
+            lifted.timestamp,
+            lifted.size_of_image,
+            lifted.header_hash,
+            mapped.timestamp,
+            mapped.size_of_image,
+            mapped.header_hash
+        );
+    }
     Ok(())
 }
 

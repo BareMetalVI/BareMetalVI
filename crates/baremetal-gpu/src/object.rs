@@ -156,6 +156,12 @@ pub fn method_sigs() -> Vec<(usize, &'static str)> {
     crate::list::method_sigs()
 }
 
+/// The command list's methods as `(slot, address)`, in the older titles' layout: for a host that checks
+/// what it calls them with.
+pub fn list_slots() -> Vec<(usize, usize)> {
+    crate::list::list_slots()
+}
+
 /// Whether `word`, the first word of something in title memory, is `table` or its bridged copy:
 /// the test for "one of our objects".
 pub(crate) fn is_table(word: usize, table: *const *const ()) -> bool {

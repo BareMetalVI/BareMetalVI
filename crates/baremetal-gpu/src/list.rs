@@ -1276,10 +1276,15 @@ pub(crate) fn win64_methods() -> Vec<usize> {
     Vec::new()
 }
 
+/// See [`crate::object::list_slots`].
+pub(crate) fn list_slots() -> Vec<(usize, usize)> {
+    METHODS.iter().chain(&MORE_METHODS).map(|&(slot, f)| (slot, f as usize)).collect()
+}
+
 /// See [`crate::object::method_sigs`].
 pub(crate) fn method_sigs() -> Vec<(usize, &'static str)> {
     // `clear_dsv(this, handle, flags, depth, stencil, count, rects)`.
-    vec![(clear_dsv as *const () as usize, "iiifiii>v")]
+    vec![(clear_dsv as *const () as usize, "iiifbii>v")]
 }
 
 fn clear_dsv_impl(

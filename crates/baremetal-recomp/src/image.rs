@@ -9,6 +9,63 @@ use baremetal_pe::{ImageInfo, SectionInfo};
 pub const SCN_EXEC: u32 = 0x2000_0000;
 pub const SCN_WRITE: u32 = 0x8000_0000;
 
+/// Which build of a PE image this is, from its headers: the COFF timestamp, `SizeOfImage`, and an FNV-1a hash of
+/// the first `SizeOfHeaders` bytes without `ImageBase`. A mapped image keeps its headers unchanged at its base, so
+/// the host can compare a mapped image with the one a unit was lifted from (`rt_image_id`, `RtImageId` in rt.h).
+/// `lift_input`'s patched copies keep the original headers, so they match the original file. Limit: the code is
+/// not covered, so changed code under unchanged headers (a copy patched for other switches) matches too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct ImageId {
+    pub timestamp: u32,
+    pub size_of_image: u32,
+    pub header_hash: u64,
+}
+
+impl ImageId {
+    /// The id of the image whose headers start `headers`, which must hold at least `SizeOfHeaders` bytes. `None`
+    /// if they are not PE32+ headers.
+    pub fn of_headers(headers: &[u8]) -> Option<ImageId> {
+        let u32_at = |at: usize| Some(u32::from_le_bytes(headers.get(at..at + 4)?.try_into().ok()?));
+        let pe = u32_at(0x3c)? as usize;
+        if headers.get(pe..pe + 4)? != b"PE\0\0" {
+            return None;
+        }
+        let opt = pe + 24;
+        if headers.get(opt..opt + 2)? != 0x20bu16.to_le_bytes() {
+            return None;
+        }
+        let size_of_headers = Self::size_of_headers(headers)?;
+        let image_base = opt + 24..opt + 32;
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for (i, &b) in headers.get(..size_of_headers)?.iter().enumerate() {
+            if !image_base.contains(&i) {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        Some(ImageId {
+            timestamp: u32_at(pe + 8)?,
+            size_of_image: u32_at(opt + 56)?,
+            header_hash: hash,
+        })
+    }
+
+    /// `SizeOfHeaders` of the headers that start `start` (which need only reach that field).
+    pub fn size_of_headers(start: &[u8]) -> Option<usize> {
+        let u32_at = |at: usize| Some(u32::from_le_bytes(start.get(at..at + 4)?.try_into().ok()?));
+        let pe = u32_at(0x3c)? as usize;
+        Some(u32_at(pe + 24 + 60)? as usize)
+    }
+
+    /// The C definition of `rt_image_id` for a lifted unit of this image.
+    pub fn c_definition(&self) -> String {
+        format!(
+            "const RtImageId rt_image_id = {{ {:#x}, {:#x}, {:#x}ull }};\n",
+            self.timestamp, self.size_of_image, self.header_hash
+        )
+    }
+}
+
 /// One `RUNTIME_FUNCTION` from the exception directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Func {
