@@ -1,8 +1,8 @@
 //! The switch registry's tools: `docs/switches.md` from the table in
 //! `crates/baremetal-core/src/switches/list.rs`, and a check that code and docs agree with it.
 //!
-//! The check only warns for now (#513): open pull requests add switches the table does not have
-//! yet, and reads move to the registry crate by crate.
+//! The check fails on code that reads a switch outside the registry (#513), so a new switch is
+//! added to the table in the same pull request that reads it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -152,6 +152,34 @@ const RETIRED: &[(&str, &str)] = &[
         "BAREMETAL_TRACE_SHADERS",
         "read only by the Windows D3D12 host, removed (#516)",
     ),
+    (
+        "BAREMETAL_COPIES_IN_VIDEO_MEMORY",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_D3D12_DEBUG",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_D3D12_DRED",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_D3D12_GBV",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_D3D12_WARP",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_GPU_TIMING",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_PRESENT_COMPOSITE",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
 ];
 
 /// `cargo xtask switches`: writes `docs/switches.md`.
@@ -162,19 +190,23 @@ pub fn write(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `cargo xtask switches --check`: prints a warning for each disagreement. Returns how many.
+/// `cargo xtask switches --check`: prints each disagreement. Code that reads a switch outside the
+/// registry, a registry entry nothing reads, a stale `docs/switches.md` and a profile that does
+/// not load are errors; a `BAREMETAL_*` name in docs that is not a switch is a warning. Returns
+/// the number of errors.
 pub fn check(root: &Path, verbose: bool) -> Result<usize> {
+    let mut errors = 0;
     let mut warnings = 0;
-    let mut warn = |text: String| {
-        println!("warning: {text}");
-        warnings += 1;
+    let mut error = |text: String| {
+        println!("error: {text}");
+        errors += 1;
     };
 
     let expected = page(root)?;
     match std::fs::read_to_string(root.join(DOC)) {
         Ok(text) if text == expected => {}
-        Ok(_) => warn(format!("{DOC} is out of date: run `cargo xtask switches`")),
-        Err(_) => warn(format!("{DOC} is missing: run `cargo xtask switches`")),
+        Ok(_) => error(format!("{DOC} is out of date: run `cargo xtask switches`")),
+        Err(_) => error(format!("{DOC} is missing: run `cargo xtask switches`")),
     }
 
     let known: BTreeSet<&str> = switches::ALL.iter().map(|s| s.name).collect();
@@ -184,11 +216,25 @@ pub fn check(root: &Path, verbose: bool) -> Result<usize> {
     // Names code reads that the table lacks.
     for (name, sites) in code.literals.iter().chain(&code.native) {
         if !known.contains(name.as_str()) && !not_switches.contains(name.as_str()) {
-            warn(format!(
-                "{name} is read but not in the registry ({})",
+            error(format!(
+                "{name} is read but not in the registry ({}): add it to \
+                 crates/baremetal-core/src/switches/list.rs",
                 sites.join(", ")
             ));
         }
+    }
+    // Rust code that names a switch as a string instead of reading it through the registry.
+    let direct: Vec<&String> = code
+        .literals
+        .iter()
+        .filter(|(name, _)| known.contains(name.as_str()))
+        .flat_map(|(_, sites)| sites)
+        .collect();
+    for site in &direct {
+        error(format!(
+            "{site} names a switch as a string: use `baremetal_core::switches::<NAME>` \
+             (`.on()`, `.var()`, `.var_os()`, `.name`)"
+        ));
     }
     // Entries nothing reads.
     for s in switches::ALL {
@@ -197,63 +243,53 @@ pub fn check(root: &Path, verbose: bool) -> Result<usize> {
             && !code.native.contains_key(s.name)
             && !code.registry_uses.contains(short)
         {
-            warn(format!(
-                "{} is in the registry but no code reads it",
+            error(format!(
+                "{} is in the registry but no code reads it: remove the entry",
                 s.name
             ));
         }
     }
-    // Names in docs and scripts that are neither switches, nor known non-switches, nor retired.
-    let retired: BTreeSet<&str> = RETIRED.iter().map(|(n, _)| *n).collect();
-    for (name, sites) in scan_text(root)? {
-        if !known.contains(name.as_str())
-            && !not_switches.contains(name.as_str())
-            && !retired.contains(name.as_str())
-        {
-            warn(format!(
-                "{name} is named in {} but is not a switch",
-                sites.join(", ")
-            ));
-        }
-    }
-
     // Every profile file loads (names only switches, gives on/off switches on/off values).
     for file in tracked(root, &["profiles/*.toml"])? {
         let shipped = profile::SHIPPED
             .iter()
             .any(|(n, _)| format!("profiles/{n}.toml") == file);
         if let Err(e) = profile::load(&root.join(&file).to_string_lossy()) {
-            warn(format!("{file}: {e:#}"));
+            error(format!("{file}: {e:#}"));
         } else if !shipped {
-            warn(format!(
+            error(format!(
                 "{file} is not built in: add it to profile::SHIPPED"
             ));
         }
     }
 
-    // Reads that do not go through the registry yet.
-    let direct: Vec<_> = code
-        .literals
-        .iter()
-        .filter(|(name, _)| known.contains(name.as_str()))
-        .flat_map(|(_, sites)| sites)
-        .collect();
-    if !direct.is_empty() {
-        println!(
-            "note: {} lines name a switch as a string instead of `switches::<NAME>` (--verbose lists them)",
-            direct.len()
-        );
-        if verbose {
-            for site in direct {
-                println!("  {site}");
-            }
+    // Names in docs and scripts that are neither switches, nor known non-switches, nor retired:
+    // a warning, since a doc may name a switch an open pull request adds.
+    let retired: BTreeSet<&str> = RETIRED.iter().map(|(n, _)| *n).collect();
+    for (name, sites) in scan_text(root)? {
+        if !known.contains(name.as_str())
+            && !not_switches.contains(name.as_str())
+            && !retired.contains(name.as_str())
+        {
+            println!(
+                "warning: {name} is named in {} but is not a switch",
+                sites.join(", ")
+            );
+            warnings += 1;
         }
     }
+
+    if verbose {
+        println!(
+            "{} lines read switches through the registry's names",
+            code.registry_uses.len()
+        );
+    }
     println!(
-        "switch check: {warnings} warning(s), {} switches in the registry",
+        "switch check: {errors} error(s), {warnings} warning(s), {} switches in the registry",
         switches::ALL.len()
     );
-    Ok(warnings)
+    Ok(errors)
 }
 
 /// What the `.rs` files say about switches.
@@ -324,13 +360,19 @@ fn scan_text(root: &Path) -> Result<BTreeMap<String, Vec<String>>> {
             here.insert(name);
         }
         for name in here {
-            names.entry(name).or_default().push(file.clone());
+            let sites = names.entry(name).or_default();
+            if !sites.contains(&file) {
+                sites.push(file.clone());
+            }
         }
     }
     // A file name under docs/switches/ names its switch too.
     for file in tracked(root, &["docs/switches/*.md"])? {
         if let Some(name) = note_switch(&file) {
-            names.entry(name).or_default().push(file);
+            let sites = names.entry(name).or_default();
+            if !sites.contains(&file) {
+                sites.push(file);
+            }
         }
     }
     Ok(names)

@@ -29,8 +29,8 @@ enum Cmd {
     InstallHooks,
     /// Write docs/switches.md from the switch registry (crates/baremetal-core/src/switches).
     Switches {
-        /// Instead, check that the page, the code and the docs agree with the registry. Only
-        /// warns for now (#513).
+        /// Instead, check that the page, the code and the docs agree with the registry; fails
+        /// on code that reads a switch outside it (#513).
         #[arg(long)]
         check: bool,
         /// With --check, also list every line that names a switch as a string.
@@ -44,7 +44,11 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
         Cmd::Switches { check: false, .. } => switches::write(&root),
-        Cmd::Switches { check: true, verbose } => switches::check(&root, verbose).map(|_| ()),
+        Cmd::Switches { check: true, verbose } => {
+            let errors = switches::check(&root, verbose)?;
+            anyhow::ensure!(errors == 0, "switch check failed: {errors} error(s)");
+            Ok(())
+        }
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])

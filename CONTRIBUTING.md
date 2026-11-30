@@ -61,7 +61,7 @@ One issue is one task. If an issue covers several pieces of work (a tracking iss
 
 | Job | What it checks |
 | --- | --- |
-| Lint | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, the switch registry check (advisory, `cargo xtask switches --check`), the Bash 3.2 self-tests of the scripts in `tools/`, and the merge gate: `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings` and `cargo clippy --workspace --all-targets --locked -- -D warnings` (the runner's arm64 macOS target) |
+| Lint | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, the switch registry check (`cargo xtask switches --check`: a switch read outside the registry fails), the Bash 3.2 self-tests of the scripts in `tools/`, and the merge gate: `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings` and `cargo clippy --workspace --all-targets --locked -- -D warnings` (the runner's arm64 macOS target) |
 | Tests | `cargo test` for the crates that need no Metal device and no Metal Shader Converter, the unit tests of `baremetal-recomp`, `cargo test` for `baremetal-gpu`, `baremetal-metal` and `baremetal-rt`, and `baremetal-hle --lib`. The tests that need a GPU or the converter show as ignored (the lists are in `ci-macos.yml`) |
 
 CI does not cover:

@@ -5,6 +5,7 @@ use super::glue::MetalList;
 use super::list::ComputePso;
 use baremetal_backend::resources::{AmbientConstants, AmbientStage};
 use baremetal_metal::metal::Metal;
+use baremetal_core::switches::{self, Switch};
 use std::sync::OnceLock;
 
 type Entry = (usize, usize);
@@ -101,55 +102,55 @@ fn numbers<const N: usize>(value: Option<&str>, mut defaults: [f32; N]) -> [f32;
 }
 
 impl Settings {
-    fn read(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
-        let mode = get("BAREMETAL_AMBIENT")?;
+    fn read(get: impl Fn(Switch) -> Option<String>) -> Option<Self> {
+        let mode = get(switches::AMBIENT)?;
         if !matches!(mode.trim(), "1" | "estimate") {
             return None;
         }
-        let scalar = |key: &str, fallback| {
+        let scalar = |key: Switch, fallback| {
             get(key)
                 .as_deref()
                 .and_then(nonnegative)
                 .unwrap_or(fallback)
         };
-        let selector = |key: &str| {
+        let selector = |key: Switch| {
             let value = get(key)?;
             let selected = Binding::parse(&value);
             if selected.is_none() {
                 tracing::warn!(
-                    key,
+                    key = key.name,
                     "invalid ambient pass selector, expected a full hash and table entry"
                 );
             }
             selected
         };
         let shade = numbers(
-            get("BAREMETAL_AMBIENT_SHADE").as_deref(),
+            get(switches::AMBIENT_SHADE).as_deref(),
             [1.0, 0.6, 0.1, 0.45],
         );
-        let sky = get("BAREMETAL_AMBIENT_SKY");
+        let sky = get(switches::AMBIENT_SKY);
         let sky = if sky.as_deref() == Some("off") {
             [0.0, 0.0, 1.0]
         } else {
             numbers(sky.as_deref(), [0.36, 0.05, 0.4])
         };
-        let hold = scalar("BAREMETAL_AMBIENT_REFLECT", 0.5);
-        let sky_hash = get("BAREMETAL_AMBIENT_SKY_PASS").filter(|hash| valid_hash(hash));
+        let hold = scalar(switches::AMBIENT_REFLECT, 0.5);
+        let sky_hash = get(switches::AMBIENT_SKY_PASS).filter(|hash| valid_hash(hash));
         Some(Self {
-            level: scalar("BAREMETAL_AMBIENT_LEVEL", 0.6),
+            level: scalar(switches::AMBIENT_LEVEL, 0.6),
             shade: [shade[0], shade[1], shade[2].max(0.001), shade[3].max(0.001)],
             sky,
             hold,
-            reflect_floor: scalar("BAREMETAL_AMBIENT_REFLECT_FLOOR", 0.15).min(hold),
-            keep: get("BAREMETAL_AMBIENT_KEEP").as_deref() == Some("1"),
-            keep_cap: scalar("BAREMETAL_AMBIENT_KEEP_CAP", 0.0),
+            reflect_floor: scalar(switches::AMBIENT_REFLECT_FLOOR, 0.15).min(hold),
+            keep: switches::AMBIENT_KEEP.on_for(get(switches::AMBIENT_KEEP).as_deref().map(std::ffi::OsStr::new)),
+            keep_cap: scalar(switches::AMBIENT_KEEP_CAP, 0.0),
             estimate: mode.trim() == "estimate",
-            floor: scalar("BAREMETAL_AMBIENT_FLOOR", 0.1),
-            air: scalar("BAREMETAL_AMBIENT_AIR", 1.5),
-            resolve: selector("BAREMETAL_AMBIENT_PASS"),
-            reflect: selector("BAREMETAL_AMBIENT_REFLECT_PASS"),
-            radiance: selector("BAREMETAL_AMBIENT_RADIANCE_PASS"),
-            air_pass: selector("BAREMETAL_AMBIENT_AIR_PASS"),
+            floor: scalar(switches::AMBIENT_FLOOR, 0.1),
+            air: scalar(switches::AMBIENT_AIR, 1.5),
+            resolve: selector(switches::AMBIENT_PASS),
+            reflect: selector(switches::AMBIENT_REFLECT_PASS),
+            radiance: selector(switches::AMBIENT_RADIANCE_PASS),
+            air_pass: selector(switches::AMBIENT_AIR_PASS),
             sky_hash,
         })
     }
@@ -257,7 +258,7 @@ fn settings() -> Option<&'static Settings> {
     static SETTINGS: OnceLock<Option<Settings>> = OnceLock::new();
     SETTINGS
         .get_or_init(|| {
-            let settings = Settings::read(|key| std::env::var(key).ok());
+            let settings = Settings::read(|key| key.var().ok());
             if let Some(settings) = &settings {
                 tracing::info!(
                     level = settings.level,
@@ -362,12 +363,17 @@ mod tests {
     #[test]
     fn settings_are_opt_in_and_reject_nonfinite_values() {
         assert!(Settings::read(|_| None).is_none());
-        let settings = Settings::read(|key| match key {
-            "BAREMETAL_AMBIENT" => Some("1".into()),
-            "BAREMETAL_AMBIENT_LEVEL" => Some("NaN".into()),
-            "BAREMETAL_AMBIENT_REFLECT_FLOOR" => Some("9".into()),
-            _ => None,
-        })
+        let settings = Settings::read(|key| {
+        if key == switches::AMBIENT {
+            Some("1".into())
+        } else if key == switches::AMBIENT_LEVEL {
+            Some("NaN".into())
+        } else if key == switches::AMBIENT_REFLECT_FLOOR {
+            Some("9".into())
+        } else {
+            None
+        }
+    })
         .unwrap();
         assert_eq!(settings.level, 0.6);
         assert_eq!(settings.reflect_floor, settings.hold);
@@ -377,11 +383,15 @@ mod tests {
 
     #[test]
     fn exact_selectors_take_precedence_over_names() {
-        let settings = Settings::read(|key| match key {
-            "BAREMETAL_AMBIENT" => Some("1".into()),
-            "BAREMETAL_AMBIENT_PASS" => Some("0123456789abcdef:r1.22".into()),
-            _ => None,
-        })
+        let settings = Settings::read(|key| {
+        if key == switches::AMBIENT {
+            Some("1".into())
+        } else if key == switches::AMBIENT_PASS {
+            Some("0123456789abcdef:r1.22".into())
+        } else {
+            None
+        }
+    })
         .unwrap();
         assert_eq!(
             settings.role("compute", b"", "0123456789abcdef"),
