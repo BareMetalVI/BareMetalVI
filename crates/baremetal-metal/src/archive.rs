@@ -3,7 +3,8 @@
 //! caps keep ([`keep_files`]) and looks a pipeline up in all of them first (failing on a miss); a
 //! miss is compiled as before and queued. The `pipeline-archive` thread adds what is queued to a
 //! new archive and, every [`WRITE_EVERY`] while there are new ones, writes that archive to a file
-//! of its own and begins another (no lookup or compile waits for a write). The exit paths
+//! of its own and begins another (no lookup or compile waits for a write or an add; a lookup
+//! during an add searches all but the archive being added to, `Archive::settled`). The exit paths
 //! ([`save_pipeline_archives`]) and a dropped backend add and write what is left.
 //!
 //! **An archive is written once, and only looked in from then on.** Metal loses pipelines of one
@@ -227,18 +228,25 @@ impl Part {
 
 pub(crate) struct Archive {
     dev: Dev,
-    /// The files loaded alone: what a lookup searches while the run's own archive is added to.
+    /// The files loaded at start-up.
     loaded: Retained<List>,
+    /// What a lookup searches while the writer holds `changing`: the run's own archives no longer
+    /// added to (written, or being written), newest first, then the files loaded. Until #108 it
+    /// searched `loaded` alone, so while a backlog lasted (the writer holds `changing` nearly all
+    /// the time) everything this run had made was missed, compiled again and queued twice. Only
+    /// held to take or swap the list, never across a Metal call.
+    settled: Mutex<Retained<List>>,
     /// The run's first file; the later ones have the number of their write after its name.
     path: std::path::PathBuf,
     /// Pipelines to add in the writer's next round, added by the writer alone: a compile never
     /// waits for a write (an add waited 4.5 s behind one, and the lookups behind the add with it).
     pending: Mutex<Vec<(&'static str, Add)>>,
     /// Held for writing while the writer adds or begins another archive, for reading by a lookup
-    /// that searches the run's own archives; a lookup that finds it taken searches `loaded`
-    /// instead, so none waits for an add (a cold one can take as long as a compile, b538852f about
-    /// 51 s). Guess: Apple does not say an archive may be added to while another thread uses it.
-    /// The write does not take it: its archive is only looked in by then.
+    /// that searches the run's own archives; a lookup that finds it taken searches `settled`
+    /// instead (all but the one being added to), so none waits for an add (a cold one can take as
+    /// long as a compile, b538852f about 51 s; one took 44.6 s, #108). Guess: Apple does not say an
+    /// archive may be added to while another thread uses it. The write does not take it: its
+    /// archive is only looked in by then.
     changing: RwLock<Own>,
     /// Most pipelines of one write ([`MAX_WRITE`]).
     most: usize,
@@ -248,6 +256,8 @@ pub(crate) struct Archive {
     parts: Mutex<Vec<Part>>,
     /// Lookups that found their pipeline, and those that did not.
     looked: [AtomicU32; 2],
+    /// Of those, the lookups that found `changing` taken and searched `settled` (#108).
+    looked_aside: [AtomicU32; 2],
     #[cfg(test)]
     fault: Mutex<Option<Fault>>,
 }
@@ -261,7 +271,8 @@ struct Own {
     since: Option<Instant>,
     /// The timed writes so far ([`DOUBLE_AFTER`]).
     timed: u32,
-    /// What a lookup searches: `adding` first, those written before, then the files loaded.
+    /// What a lookup searches: `adding` first, then `Archive::settled`'s (those written before,
+    /// then the files loaded).
     list: Retained<List>,
 }
 
@@ -347,6 +358,7 @@ impl Archive {
         let own = Own { adding, added: Vec::new(), since: None, timed: 0, list };
         let archive = Arc::new(Archive {
             dev: dev.clone(),
+            settled: Mutex::new(loaded.clone()),
             loaded,
             path,
             pending: Mutex::default(),
@@ -355,6 +367,7 @@ impl Archive {
             writes: AtomicU32::new(0),
             parts: Mutex::default(),
             looked: Default::default(),
+            looked_aside: Default::default(),
             #[cfg(test)]
             fault: Mutex::default(),
         });
@@ -367,15 +380,22 @@ impl Archive {
         }
         let _ = std::thread::Builder::new().name("pipeline-archive".into()).spawn(move || {
             let mut left = 0;
-            let mut logged = [0; 2];
+            let mut logged = [0; 4];
             loop {
                 // A round that left pipelines queued goes again at once, nearly (#217).
                 std::thread::sleep(if left > 0 { BACKLOG_PAUSE } else { SAVE_EVERY });
                 let Some(a) = weak.upgrade() else { return };
                 left = a.round(SAVE_EVERY, WRITE_EVERY);
-                let looked = [0, 1].map(|k| a.looked[k].load(Ordering::Relaxed));
+                let looked = a.looked_counts();
                 if trace_archive() && looked != logged {
-                    eprintln!("metal: pipeline archive lookups so far: {} found, {} not, {} files loaded", looked[0], looked[1], a.loaded.count());
+                    eprintln!(
+                        "metal: pipeline archive lookups so far: {} found, {} not, {} files loaded; while the writer added: {} found, {} not",
+                        looked[0],
+                        looked[1],
+                        a.loaded.count(),
+                        looked[2],
+                        looked[3],
+                    );
                     logged = looked;
                 }
             }
@@ -386,26 +406,46 @@ impl Archive {
     /// What `make` makes once `archives` has named the archives to search: the run's own one too,
     /// unless the writer is adding to it just then.
     fn lookup<P>(&self, archives: impl FnOnce(&List), make: impl FnOnce() -> Option<P>) -> Option<P> {
-        let found = self.search(archives, make);
-        self.looked[usize::from(found.is_none())].fetch_add(1, Ordering::Relaxed);
+        let (found, aside) = self.search(archives, make);
+        let k = usize::from(found.is_none());
+        self.looked[k].fetch_add(1, Ordering::Relaxed);
+        if aside {
+            self.looked_aside[k].fetch_add(1, Ordering::Relaxed);
+        }
         (if found.is_some() { &HITS } else { &MISSES }).fetch_add(1, Ordering::Relaxed);
         found
     }
 
-    fn search<P>(&self, archives: impl FnOnce(&List), make: impl FnOnce() -> Option<P>) -> Option<P> {
+    /// Lookups found and not, then those of them made while the writer held `changing`.
+    fn looked_counts(&self) -> [u32; 4] {
+        [&self.looked[0], &self.looked[1], &self.looked_aside[0], &self.looked_aside[1]].map(|n| n.load(Ordering::Relaxed))
+    }
+
+    /// What `make` makes, and whether the writer held `changing`, so that the archive being added
+    /// to was left out.
+    fn search<P>(&self, archives: impl FnOnce(&List), make: impl FnOnce() -> Option<P>) -> (Option<P>, bool) {
         let reading = match self.changing.try_read() {
             Ok(g) => Some(g),
             Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => None,
         };
-        // No files loaded and the run's own archive being added to: nothing to search, so the miss
-        // is known. Apple doesn't say what `FailOnBinaryArchiveMiss` does with an empty list; if
-        // it compiled, the caller would take the result for a hit and never queue it (#217).
-        if reading.is_none() && self.loaded.count() == 0 {
-            return None;
+        let settled;
+        let list = match &reading {
+            Some(own) => &own.list,
+            None => {
+                settled = self.settled.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                &settled
+            }
+        };
+        // No files loaded, nothing written yet and the run's own archive being added to: nothing
+        // to search, so the miss is known. Apple doesn't say what `FailOnBinaryArchiveMiss` does
+        // with an empty list; if it compiled, the caller would take the result for a hit and never
+        // queue it (#217).
+        if list.count() == 0 {
+            return (None, reading.is_none());
         }
-        archives(reading.as_ref().map_or(&self.loaded, |own| &own.list));
-        make()
+        archives(list);
+        (make(), reading.is_none())
     }
 
     /// Queues the pipeline of `d` for the next write; `add` puts it in the archive.
@@ -598,6 +638,9 @@ impl Archive {
             }
         };
         let mut list = own.list.to_vec();
+        // The one added to so far is only looked in from here on, so a lookup searches it while
+        // the writer adds to the next one too (#108).
+        *self.settled.lock().unwrap_or_else(|e| e.into_inner()) = NSArray::from_retained_slice(&list);
         list.insert(0, next.clone());
         own.list = NSArray::from_retained_slice(&list);
         let full = std::mem::replace(&mut own.adding, next);
@@ -1479,7 +1522,7 @@ mod tests {
     }
 
     /// A lookup is not held up by an add (a cold one can take as long as a compile): it searches
-    /// the files loaded without the run's own archive meanwhile.
+    /// all but the archive being added to meanwhile.
     #[test]
     fn a_lookup_does_not_wait_for_an_add() {
         let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
@@ -1501,6 +1544,43 @@ mod tests {
         // Found in the loaded file, not compiled: nothing to write.
         a.save();
         assert!(!a.path.exists());
+    }
+
+    /// While the writer adds, a lookup still finds what this run has already written, beside the
+    /// files loaded: only the archive being added to is left out (#108). Before, it searched the
+    /// files loaded alone, so during a backlog (the writer holds `changing` nearly all the time)
+    /// every pipeline the run had made was a miss, compiled again and queued twice.
+    #[test]
+    fn a_lookup_during_an_add_finds_what_this_run_wrote() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let first = Archive::open_in(&dev, dir.path()).unwrap();
+        first.compute(&dev, &compute_descriptor(&dev, "from_an_earlier_run"), "e").unwrap();
+        first.save();
+        drop(first);
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        assert_eq!(a.loaded.count(), 1);
+        a.compute(&dev, &compute_descriptor(&dev, "written_by_this_run"), "w").unwrap();
+        assert_eq!(a.save_within(Duration::ZERO), 0, "added and written");
+        a.compute(&dev, &compute_descriptor(&dev, "added_not_written"), "n").unwrap();
+        assert_eq!(a.round(Duration::MAX, WRITE_EVERY), 0, "added, not written yet");
+        assert_eq!(a.looked_counts(), [0, 2, 0, 0], "both new to this run");
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            // What the writer holds while it adds, for as long as a slow add takes.
+            let adding = a.changing.write().unwrap();
+            s.spawn(|| {
+                for name in ["written_by_this_run", "from_an_earlier_run", "added_not_written"] {
+                    tx.send(a.compute(&dev, &compute_descriptor(&dev, name), name).is_ok()).unwrap();
+                }
+            });
+            let made: Vec<_> = (0..3).map(|_| rx.recv_timeout(Duration::from_secs(30))).collect();
+            drop(adding);
+            assert_eq!(made, [Ok(true); 3], "a lookup waited for the add");
+        });
+        // Only the one in the archive being added to was missed, compiled again and queued (the
+        // shortcut). The queue itself is not checked: the archive's writer thread may take it.
+        assert_eq!(a.looked_counts(), [2, 3, 2, 1], "both written found during the add; the one added to is left out");
     }
 
     /// A write adds queued pipelines for about its budget only; the rest stay queued, in order,
