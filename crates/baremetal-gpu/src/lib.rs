@@ -91,6 +91,10 @@ pub use host::on_failure;
 /// Wakes and drains the GPU's queued work before the process exits (`baremetal_metal::gfx::stop_gpu`).
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::gfx::stop_gpu;
+/// Refuses every later submission, so no command buffer arrives after the drain
+/// (`baremetal_metal::gfx::stop_accepting_work`).
+#[cfg(target_os = "macos")]
+pub use baremetal_metal::gfx::stop_accepting_work;
 /// Writes the pipelines still queued for the archives before the process exits
 /// (`baremetal_metal::save_pipeline_archives`, #217).
 #[cfg(target_os = "macos")]

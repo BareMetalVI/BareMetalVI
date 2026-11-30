@@ -500,6 +500,7 @@ impl Metal {
     /// shader pipeline creation returns the load error instead of panicking.
     pub fn new() -> Result<Metal, String> {
         let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
+        crate::gfx::track_device(&dev);
         let pass_timing = crate::pass_timing::PassTiming::new(&dev);
         let asked = std::env::var("BAREMETAL_METAL_RESIDENCY_SETS").ok();
         let memory = physical_memory();

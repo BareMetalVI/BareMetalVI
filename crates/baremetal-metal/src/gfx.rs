@@ -2443,6 +2443,10 @@ impl GraphicsBackend for Metal {
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
+        // A stop has drained what was in flight; nothing may arrive after it ([`stop_accepting_work`]).
+        if stopping() {
+            return Err(SubmitFailure::uncommitted("the process is stopping"));
+        }
         self.let_go_of_done();
         self.log_gate_stats();
         if self.trace_fails {
@@ -2627,7 +2631,18 @@ impl GraphicsBackend for Metal {
                     let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
                     (format!("{label} piece {piece} | {enc}"), std::mem::take(&mut *self.trace_args.borrow_mut()))
                 });
-                let piece_owed = self.commit_piece(queue, &cb, owed, piece, tinfo);
+                let Some(piece_owed) = self.commit_piece(queue, &cb, owed, piece, tinfo) else {
+                    // The stop began while this piece encoded: nothing more may commit. The
+                    // passes from `first` on are lost; earlier pieces are in flight and pay
+                    // their own fills, so this reports as committed with the rest refused.
+                    let mut lost: Vec<usize> = refused.iter().copied().collect();
+                    lost.extend(first..work.passes.len());
+                    return Err(SubmitFailure {
+                        committed: true,
+                        refused: lost,
+                        error: "the process is stopping".into(),
+                    });
+                };
                 first = n + 1;
                 cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
                     Ok(cb) => {
@@ -2817,6 +2832,14 @@ impl GraphicsBackend for Metal {
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+        // A stop that began while this submission encoded may not reach the drain: the drain
+        // already ran. Refuse the commit here, take the flight back and pay what it owed, so
+        // nothing of this submission runs after the drain (a title thread can be here when the
+        // signal lands).
+        if stopping() {
+            refuse_flight(serial);
+            return Err(SubmitFailure::uncommitted("the process is stopping"));
+        }
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(started);
@@ -3006,7 +3029,7 @@ impl Metal {
         owed: Owed,
         piece: u64,
         tinfo: Option<(String, Vec<(String, usize, usize)>)>,
-    ) -> std::sync::Arc<Owed> {
+    ) -> Option<std::sync::Arc<Owed>> {
         let owed = std::sync::Arc::new(owed);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
@@ -3093,6 +3116,10 @@ impl Metal {
         };
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+        if stopping() {
+            refuse_flight(serial);
+            return None;
+        }
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(started);
@@ -3100,7 +3127,7 @@ impl Metal {
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
         self.committed.set(self.committed.get() + 1);
-        owed
+        Some(owed)
     }
 
     /// The pipeline of a compiled state `pso`: what the passes set beside it.
@@ -3604,6 +3631,17 @@ fn flights() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Flight
     FLIGHTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Takes back the flight of a command buffer the stop refused at its commit point, before the
+/// GPU saw it, and pays what it owed: nothing of it will run.
+fn refuse_flight(serial: u64) {
+    let mut flying = flights();
+    if let Some(i) = flying.iter().position(|f| f.serial == serial) {
+        let refused = flying.remove(i).expect("found by position");
+        drop(flying);
+        refused.owed.recover();
+    }
+}
+
 impl Metal {
     /// Keeps `resources` and `views` that a heap let go until every command buffer made before
     /// now has finished ([`Self::let_go_of_done`]). Without that, a texture view or a span buffer
@@ -3819,6 +3857,26 @@ pub(crate) fn track_residency_set(
     set
 }
 
+/// The process's device, weakly, so a stop can report what it still holds ([`stop_gpu`]): its
+/// `currentAllocatedSize` is what `ioreg`'s "in use system memory" tracks closely enough to say
+/// whether emptying the sets gave anything back.
+struct TrackedDevice(Option<objc2::rc::Weak<ProtocolObject<dyn MTLDevice>>>);
+// SAFETY: the device may be used from any thread; it is only read under its lock.
+unsafe impl Send for TrackedDevice {}
+static DEVICE: std::sync::Mutex<TrackedDevice> = std::sync::Mutex::new(TrackedDevice(None));
+
+/// Remembers `dev` for [`stop_gpu`].
+pub(crate) fn track_device(dev: &Retained<ProtocolObject<dyn MTLDevice>>) {
+    let mut device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    *device = TrackedDevice(Some(objc2::rc::Weak::from_retained(dev)));
+}
+
+/// The tracked device's allocated bytes in MiB (`None` when no `Metal` has been made).
+fn device_mb() -> Option<u64> {
+    let weak = DEVICE.lock().unwrap_or_else(|e| e.into_inner()).0.clone()?;
+    weak.load().map(|dev| (dev.currentAllocatedSize() >> 20) as u64)
+}
+
 /// Empties and commits `sets`: what they held is no longer kept resident. Returns the bytes they
 /// held.
 fn release_sets(sets: &[Retained<ProtocolObject<dyn MTLResidencySet>>]) -> u64 {
@@ -3833,6 +3891,26 @@ fn release_sets(sets: &[Retained<ProtocolObject<dyn MTLResidencySet>>]) -> u64 {
 
 /// A value above any a command buffer waits for: an event raised to it lets every wait on it pass.
 const STOP_VALUE: u64 = 1 << 62;
+
+/// Set by the app just before [`stop_gpu`]: from then on [`Metal::submit_passes`] refuses every
+/// submission, so no command buffer is made or committed after the drain and before the exit
+/// (a title's threads keep running until `process::exit`).
+static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes every later submission return before it makes or commits a command buffer.
+pub fn stop_accepting_work() {
+    STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn stopping() -> bool {
+    STOPPING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Tests: accepts work again (the flag is the process's, so a test must put it back).
+#[cfg(test)]
+pub fn accept_work_again() {
+    STOPPING.store(false, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// Stops the process's GPU work cleanly before it exits: raises every shared event a command
 /// buffer may wait on ([`track_event`]), waits up to `wait` for the command buffers in flight to
@@ -3868,8 +3946,16 @@ pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usi
         .iter()
         .filter_map(objc2::rc::Weak::load)
         .collect();
+    let device_mb_before = device_mb();
     let bytes = release_sets(&sets);
-    tracing::warn!(sets = sets.len(), mb = bytes >> 20, "stop: residency sets emptied");
+    let device_mb_after = device_mb();
+    tracing::warn!(
+        sets = sets.len(),
+        mb = bytes >> 20,
+        device_mb_before = ?device_mb_before,
+        device_mb_after = ?device_mb_after,
+        "stop: residency sets emptied"
+    );
     drained
 }
 
@@ -6388,6 +6474,15 @@ mod owed_tests {
     use crate::backend::ComputeBackend;
     use crate::mem::{Region, page_size};
 
+    /// Puts the stop flag back even if an assertion fails: it is the process's, and the tests run
+    /// one at a time, but every later submission would be refused.
+    struct AcceptWork;
+    impl Drop for AcceptWork {
+        fn drop(&mut self) {
+            accept_work_again();
+        }
+    }
+
     /// `BAREMETAL_PASS_TIMING`: each pass of a submission is timed on the GPU and kept under its key;
     /// a pass that writes 64 MiB takes longer than ones of a few bytes.
     #[test]
@@ -6759,6 +6854,79 @@ mod owed_tests {
     }
 
 
+    /// A stop refuses a submission before it makes anything: no command buffer, no commitment, no
+    /// flight. The flag is the process's, so it is cleared at the start and on the way out.
+    #[test]
+    fn a_stop_refuses_a_submission_before_it_makes_a_command_buffer() {
+        let _accept = AcceptWork;
+        accept_work_again();
+        let _alone = FLIGHTS_IN_TESTS.write().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap();
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        let passes = [Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(0)), len: 8, value: 0x7E }])];
+        let signals = [(&fence, 1)];
+        // SAFETY: inside the region; the GPU is idle.
+        unsafe { std::ptr::write_bytes(region.ptr, 0xEE, 8) };
+        let (in_flight, committed) = (flights().len(), m.command_buffers());
+        stop_accepting_work();
+        let refused = m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &signals });
+        let refused = refused.unwrap_err();
+        assert!(!refused.committed, "nothing was committed: {refused}");
+        assert_eq!(flights().len(), in_flight, "nothing went in flight");
+        assert_eq!(m.command_buffers(), committed, "no command buffer was made");
+        // SAFETY: inside the region; the GPU never ran the refused pass.
+        assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr, 8) }, [0xEE; 8], "the pass was not run");
+        accept_work_again();
+        // The flag was the only thing that refused it: the same submission goes now.
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &signals }).unwrap();
+        assert!(m.wait(&fence, 1, 5000));
+        // SAFETY: inside the region; the GPU is done with it.
+        assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr, 8) }, [0x7E; 8], "the next submission ran");
+    }
+
+    /// The stop's report of the device's bytes: a live device says what it holds, and gives back
+    /// what is dropped. The system's default device is one object for the process's life
+    /// (`MTLCreateSystemDefaultDevice` returns the same, retained by the framework), so the tracker
+    /// is only empty for a process that never made a `Metal`: that branch is checked last.
+    /// A stop that lands after a submission's entry check still refuses its commit: the flight it
+    /// registered is taken back and its owed work paid, so `in_flight` never names work the GPU
+    /// never saw.
+    #[test]
+    fn a_stop_at_the_commit_point_takes_the_flight_back() {
+        let _accept = AcceptWork;
+        accept_work_again();
+        let _alone = FLIGHTS_IN_TESTS.write().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap();
+        let q = m.create_queue().unwrap();
+        let cb = m.new_command_buffer(&q).unwrap();
+        let in_flight = flights().len();
+        stop_accepting_work();
+        let piece = m.commit_piece(&q, &cb, Owed::of(Vec::new(), &[], 0), 1, None);
+        assert!(piece.is_none(), "the piece did not commit");
+        assert_eq!(flights().len(), in_flight, "the refused flight was taken back");
+    }
+
+    #[test]
+    fn the_tracked_device_reports_its_bytes() {
+        let m = Metal::new().unwrap();
+        let before = device_mb().expect("the device it made is tracked");
+        let buf = m.dev.newBufferWithLength_options(4 << 20, MTLResourceOptions::StorageModePrivate).unwrap();
+        let grown = device_mb().expect("the device it made is tracked");
+        assert!(grown >= before + 4, "the buffer's bytes are counted: {before} -> {grown} MiB");
+        drop(buf);
+        drop(m);
+        let after = device_mb().expect("the framework keeps the device");
+        assert!(after + 4 <= grown + 1, "the bytes came back: {grown} -> {after} MiB");
+        // Nothing remembered: what a stop reports before any `Metal` was made.
+        *DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = TrackedDevice(None);
+        assert_eq!(device_mb(), None, "no device to ask");
+    }
+
     /// A stop empties the residency sets it tracks, so nothing it made stays resident.
     #[test]
     fn a_stop_empties_the_residency_sets() {
@@ -6880,7 +7048,7 @@ mod owed_tests {
         unsafe { std::ptr::write_bytes(region.ptr, 0xEE, 16) };
         let q = m.create_queue().unwrap();
         let cb = m.new_command_buffer(&q).unwrap();
-        let owed = m.commit_piece(&q, &cb, Owed::of(vec![], &[], 0), 1, None);
+        let owed = m.commit_piece(&q, &cb, Owed::of(vec![], &[], 0), 1, None).expect("no stop in this test");
         owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }], Vec::new());
         cb.waitUntilCompleted();
         // The handler raises the flag before it pays: wait for the bytes.

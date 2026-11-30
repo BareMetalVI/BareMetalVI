@@ -374,6 +374,11 @@ impl PresentBackend for Metal {
     }
 
     fn try_present(&self, queue: &Queue, surface: &Surface, sources: &[&Texture]) -> Result<bool, String> {
+        // A stop has drained the queue's work; a present committed after it is in flight at the
+        // exit, untracked by the drain ([`crate::gfx::stop_accepting_work`]).
+        if crate::gfx::stopping() {
+            return Err("the process is stopping".into());
+        }
         let Some(first) = sources.first() else { return Err("nothing to present".into()) };
         // A hidden window shows nothing; a drawable asked for already is still taken below.
         if HIDDEN.load(std::sync::atomic::Ordering::Relaxed) && !surface.acquiring.get() {
@@ -545,6 +550,33 @@ mod tests {
 
     /// [`HIDDEN`] is the process's: the tests that present take turns.
     static PRESENTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The stop flag is the process's too; put it back however the test ends.
+    struct AcceptWork;
+    impl Drop for AcceptWork {
+        fn drop(&mut self) {
+            crate::gfx::accept_work_again();
+        }
+    }
+
+    #[test]
+    fn a_stop_refuses_a_present() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _accept = AcceptWork;
+        crate::gfx::accept_work_again();
+        let Ok(metal) = Metal::new() else { return };
+        let layer = metal.create_layer(4, 4);
+        let surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let queue = metal.create_queue().unwrap();
+        let source = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        crate::gfx::stop_accepting_work();
+        let refused = metal.try_present(&queue, &surface, &[&source]);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("stopping")),
+            "a stopped process presents nothing: {refused:?}"
+        );
+        assert_eq!(surface.frames(), 0, "no frame was shown");
+    }
 
     #[test]
     fn a_hidden_window_presents_without_a_drawable() {

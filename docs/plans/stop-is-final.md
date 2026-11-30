@@ -26,14 +26,14 @@ fix, and both are prerequisites for closing it:
 ## What changes
 
 - `crates/baremetal-metal/src/gfx.rs`: a process-wide `STOPPING` flag. The app sets it
-  before `stop_gpu` on both paths. `Metal::submit_passes` checks it first and returns
-  `SubmitFailure::uncommitted` without creating or committing a command buffer, so no
-  work can arrive after the drain and before the exit.
+  before `stop_gpu` on both paths. `Metal::submit_passes` checks it at entry and again
+  immediately before each command buffer commits, and `try_present` refuses likewise, so
+  a submission that was already encoding when the stop began never commits.
 - `crates/baremetal-metal/src/gfx.rs`: remember the `MTLDevice` weakly, as the events
   and sets already are. At stop, log `device_mb_before` and `device_mb_after` from
-  `currentAllocatedSize`, next to the sets and bytes already logged. That number is
-  what `ioreg`'s "In use system memory" tracks closely enough to tell whether the
-  stop refunded anything.
+  `currentAllocatedSize`, next to the sets and bytes already logged. That is the
+  device's own count: it says what the device still holds when the stop runs, not what
+  the kernel keeps after the process exits (`ioreg`'s number, from outside).
 - `apps/baremetal/src/main.rs`: set the flag before `stop_gpu` in the signal thread and
   in the fatal-fault hook.
 - Tests: the flag refuses a submission and can be cleared between tests (the flag is
@@ -65,6 +65,9 @@ fix, and both are prerequisites for closing it:
   issue with a measurement plan; a blind change to the 17 GB world set on a P0 is not.
 - A CPU cap on `ExecuteIndirect`'s `MaxCommandCount`. Found while reading: `max` is used
   directly in a loop, so a corrupt count hangs the host. Separate issue, not #530.
+- `debug_read_depth`'s synchronous diagnostic blit, which commits and waits inside its
+  own call and registers no flight. It is reachable only through the passtex and
+  flow-texture trace switches.
 
 ## Risks
 
