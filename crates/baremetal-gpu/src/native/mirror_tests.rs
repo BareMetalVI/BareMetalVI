@@ -2575,7 +2575,7 @@ fn consistent(p: &super::super::descriptor_trace::Past) -> bool {
 /// known may read any entry, so the attempts on its heap are undetermined.
 #[test]
 fn entries_past_the_shaders_bound_are_counted_with_what_else_needs_them() {
-    use super::super::descriptor_trace::{Past, Submission, capture};
+    use super::super::descriptor_trace::{ByStages, Past, Stages, Submission, capture};
     // Alone: 14 of the 16 entries checked lie past the 2 the shader reads, each mirrored a first
     // time, and nothing else needs them.
     let h = NativeHost::new(Recording::default());
@@ -2587,6 +2587,8 @@ fn entries_past_the_shaders_bound_are_counted_with_what_else_needs_them() {
     });
     assert_eq!(c.past, Past { tables: 1, entries: 14, attempts: 14, unneeded: 14, undetermined: 0, as_data: 0 });
     assert_eq!(c.causes.total(), 16);
+    // The same table by its stages (#537): known, and 14 of its 16 attempts past what they place.
+    assert_eq!(c.by_stages[Stages::Known as usize], ByStages { tables: 1, checked: 16, attempts: 16, past_placed: 14 });
 
     // A table at entry 12 whose shader reads its 16 entries, after A in the same submission,
     // needs A's last four: their attempts are not saved, only moved. B checks nothing past its
@@ -2628,6 +2630,11 @@ fn entries_past_the_shaders_bound_are_counted_with_what_else_needs_them() {
     assert_eq!(c.past, Past { tables: 1, entries: 14, attempts: 14, unneeded: 0, undetermined: 6, as_data: 0 });
     assert_eq!(c.causes.total(), 24);
     assert!(consistent(&c.past));
+    // By stages (#537): the second table's shader computes its index and places no entry, so
+    // the 8 entries it mirrors itself (16 to 23) all count as past the placed ones.
+    assert_eq!(c.by_stages[Stages::Known as usize], ByStages { tables: 1, checked: 16, attempts: 16, past_placed: 14 });
+    assert_eq!(c.by_stages[Stages::Computed as usize], ByStages { tables: 1, checked: 16, attempts: 8, past_placed: 8 });
+    assert_eq!(c.by_stages.iter().map(|b| b.attempts).sum::<u64>(), c.causes.total());
 
     // A known table covers A's last four, and a draw at entry 24 reads descriptors as data, at
     // entries its metadata doesn't place: the covered attempts are needed, the 10 others are

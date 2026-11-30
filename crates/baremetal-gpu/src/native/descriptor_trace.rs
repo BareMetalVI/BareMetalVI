@@ -318,6 +318,14 @@ pub(crate) fn known_reach(resource: bool, binding: Option<&Binding>, slot: usize
     if !resource || !stages_known(b) {
         return None;
     }
+    Some(placed_reach(b, slot))
+}
+
+/// How many entries of the table bound at root `slot`, from its first, the metadata of `b`'s
+/// shader stages places: one past the furthest a stage takes a view from at a fixed offset or
+/// the translator counted (`table_entries`), 0 when it places none. A bound on what the stages
+/// read only when they are all known ([`stages_known`]).
+pub(crate) fn placed_reach(b: &Binding, slot: usize) -> usize {
     let pixel = pixel_access(b);
     let mut reach = 0;
     for access in [Some(&b.heap_access), pixel].into_iter().flatten() {
@@ -336,7 +344,70 @@ pub(crate) fn known_reach(resource: bool, binding: Option<&Binding>, slot: usize
             }
         }
     }
-    Some(reach)
+    reach
+}
+
+/// What is known of the shader stages that read a bound table (#537): the first that holds, in
+/// this order. Only [`Stages::Known`] bounds what they read by [`placed_reach`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stages {
+    /// A draw or dispatch without shader metadata.
+    NoBinding,
+    /// A sampler heap's table.
+    Sampler,
+    /// A mesh program run as more than one pass: the binding describes its first pass only.
+    SplitMesh,
+    /// A stage reads the heap or a table at an index it computes.
+    Computed,
+    /// Every read is placed, but a stage reads descriptors as data (the view addresses).
+    Data,
+    /// Every stage is known ([`stages_known`]).
+    Known,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Stages {
+    const ALL: [Stages; 6] =
+        [Stages::Known, Stages::Computed, Stages::Data, Stages::SplitMesh, Stages::NoBinding, Stages::Sampler];
+
+    fn name(self) -> &'static str {
+        match self {
+            Stages::Known => "known",
+            Stages::Computed => "computed index",
+            Stages::Data => "as data",
+            Stages::SplitMesh => "split mesh",
+            Stages::NoBinding => "no binding",
+            Stages::Sampler => "sampler",
+        }
+    }
+}
+
+/// The [`Stages`] of a table of a resource heap (`resource`) or a sampler heap, bound with
+/// `binding`.
+pub(crate) fn stages(resource: bool, binding: Option<&Binding>) -> Stages {
+    match binding {
+        None => Stages::NoBinding,
+        Some(_) if !resource => Stages::Sampler,
+        Some(b) if b.split_mesh => Stages::SplitMesh,
+        Some(b) if !reads_bounded(b) => Stages::Computed,
+        Some(b) if reads_data(b) => Stages::Data,
+        Some(_) => Stages::Known,
+    }
+}
+
+/// The tables checked (not skipped as clean) whose shader stages are of one kind ([`Stages`],
+/// #537): how much of the mirroring a check of each table only as far as its shaders' metadata
+/// places entries could leave out at most, and for which shaders that bound holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ByStages {
+    pub tables: u64,
+    /// Their entries checked.
+    pub checked: u64,
+    /// Mirror attempts among those entries (made, put off or failed).
+    pub attempts: u64,
+    /// Of those attempts, the ones past the entries the stages' metadata places
+    /// ([`placed_reach`]; all of them without a binding). Another table may still need them.
+    pub past_placed: u64,
 }
 
 /// Remirror counts since the last summary.
@@ -356,6 +427,8 @@ pub(crate) struct Counts {
     seen: HashSet<(u64, usize, usize)>,
     /// Past the shaders' bound, over the submissions ended.
     pub past: Past,
+    /// The tables checked, by what is known of their shader stages (indexed by [`Stages`]).
+    pub by_stages: [ByStages; 6],
     /// What the submission under way needs, once a hook asked.
     needs: Option<Box<Needs>>,
 }
@@ -440,13 +513,21 @@ impl Counts {
             )
         };
         let p = &self.past;
+        let by_stages: Vec<String> = Stages::ALL
+            .iter()
+            .map(|&k| {
+                let b = &self.by_stages[k as usize];
+                format!("{} {}/{}/{}/{}", k.name(), b.tables, b.checked, b.attempts, b.past_placed)
+            })
+            .collect();
         format!(
             "{changed} records changed of {checked} checked over {frames} frames ({} a frame), \
              {} submissions, most in one {}; why: {}; mirrors: {}; reads failed: {}; checked again \
              in the same submission: slot 0 {}, other slots {}; past the shaders' bound: {} \
              tables, {} entries checked, {} mirror attempts, {} needed by nothing else in their \
-             submission, {} undetermined ({} of them only for descriptors read as data); by heap \
-             (changed of checked): {}",
+             submission, {} undetermined ({} of them only for descriptors read as data); by shader \
+             stages (tables/entries checked/mirror attempts/attempts past the placed entries): {}; \
+             by heap (changed of checked): {}",
             changed / frames.max(1),
             self.submissions,
             self.most,
@@ -461,6 +542,7 @@ impl Counts {
             p.unneeded,
             p.undetermined,
             p.as_data,
+            by_stages.join(", "),
             by_heap.join(", ")
         )
     }
@@ -524,6 +606,20 @@ pub(crate) fn past_bound(heap: u64, entries: u64, attempted: &[usize]) {
             needs.past.entries += entries;
             needs.past.attempts += attempted.len() as u64;
             needs.attempted.extend(attempted.iter().map(|&index| (heap, index)));
+        });
+    }
+}
+
+/// A table whose shader stages are `stages` was checked: `checked` entries, `attempts` of them
+/// mirrored again, `past_placed` of those past the entries the stages' metadata places (#537).
+pub(crate) fn by_stages(stages: Stages, checked: u64, attempts: u64, past_placed: u64) {
+    if on() {
+        with_counts(|c| {
+            let b = &mut c.by_stages[stages as usize];
+            b.tables += 1;
+            b.checked += checked;
+            b.attempts += attempts;
+            b.past_placed += past_placed;
         });
     }
 }
@@ -711,8 +807,10 @@ mod tests {
              0, retry 0, mapping 0, resource 0, epoch 0, unreadable 0, after unreadable 0, unknown \
              0; 0 made, 0 put off, 0 failed); past the shaders' bound: 0 tables, 0 entries \
              checked, 0 mirror attempts, 0 needed by nothing else in their submission, 0 \
-             undetermined (0 of them only for descriptors read as data); by heap (changed of \
-             checked): 0x2000 8 of 24, 0x1000 4 of 32"
+             undetermined (0 of them only for descriptors read as data); by shader stages \
+             (tables/entries checked/mirror attempts/attempts past the placed entries): known \
+             0/0/0/0, computed index 0/0/0/0, as data 0/0/0/0, split mesh 0/0/0/0, no binding \
+             0/0/0/0, sampler 0/0/0/0; by heap (changed of checked): 0x2000 8 of 24, 0x1000 4 of 32"
         );
         assert!(
             Counts::default()
@@ -903,6 +1001,45 @@ mod tests {
         ] {
             assert_eq!(known_reach(true, Some(&unknown), 0), None, "{unknown:?}");
         }
+    }
+
+    /// Checked tables are counted by what is known of their shader stages, the first kind that
+    /// holds, with the attempts past the entries the stages' metadata places (#537).
+    #[test]
+    fn checked_tables_count_by_what_is_known_of_their_stages() {
+        let known = Binding { heap_access: reads(0, &[1, 5]), table_entries: vec![(0, 3)], ..Binding::default() };
+        assert_eq!(stages(true, Some(&known)), Stages::Known);
+        assert_eq!(placed_reach(&known, 0), 6, "a fixed offset reaches past the translator's count");
+        assert_eq!(placed_reach(&known, 1), 0, "a table the stages place nothing in");
+        let computed = Binding { ps_heap_access: Some(StageHeapAccess::default()), ..known.clone() };
+        let data = Binding { view_addresses: true, ..known.clone() };
+        let split = Binding { split_mesh: true, view_addresses: true, ..computed.clone() };
+        assert_eq!(stages(true, Some(&computed)), Stages::Computed);
+        assert_eq!(placed_reach(&computed, 0), 6, "placed entries are counted whatever else it reads");
+        assert_eq!(stages(true, Some(&Binding { view_addresses: true, ..computed.clone() })), Stages::Computed);
+        assert_eq!(stages(true, Some(&data)), Stages::Data);
+        assert_eq!(stages(true, Some(&split)), Stages::SplitMesh);
+        assert_eq!(stages(false, Some(&known)), Stages::Sampler);
+        assert_eq!(stages(true, None), Stages::NoBinding);
+        assert_eq!(stages(false, None), Stages::NoBinding);
+        let c = capture(|| {
+            by_stages(Stages::Known, 16, 9, 4);
+            by_stages(Stages::Known, 16, 0, 0);
+            by_stages(Stages::Computed, 24, 20, 14);
+            by_stages(Stages::NoBinding, 16, 2, 2);
+        });
+        assert_eq!(c.by_stages[Stages::Known as usize], ByStages { tables: 2, checked: 32, attempts: 9, past_placed: 4 });
+        assert_eq!(c.by_stages[Stages::Computed as usize], ByStages { tables: 1, checked: 24, attempts: 20, past_placed: 14 });
+        assert!(c.by_stages.iter().all(|b| b.past_placed <= b.attempts && b.attempts <= b.checked));
+        assert!(c.summary(1).contains(
+            "by shader stages (tables/entries checked/mirror attempts/attempts past the placed \
+             entries): known 2/32/9/4, computed index 1/24/20/14, as data 0/0/0/0, split mesh \
+             0/0/0/0, no binding 1/16/2/2, sampler 0/0/0/0; by heap"
+        ));
+        // A window's counts leave with it.
+        let mut counts = c;
+        assert_eq!(counts.take_window().by_stages[Stages::Known as usize].tables, 2);
+        assert_eq!(counts.by_stages, [ByStages::default(); 6]);
     }
 
     /// At the end of a submission, an attempt past a bound is unneeded unless a table or a view at

@@ -3309,6 +3309,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 super::descriptor_trace::needed(h.start, (*at, needed_end));
             }
             let mut past = Vec::new();
+            // The trace (#537): what is known of the stages that read this table, and where the
+            // entries their metadata places end; the attempts past that are counted below.
+            let staged = trace.then(|| {
+                let stages = super::descriptor_trace::stages(h.kind == HeapKind::Resource, binding);
+                let placed = binding.map_or(0, |b| super::descriptor_trace::placed_reach(b, slot));
+                (stages, at.saturating_add(placed))
+            });
+            let mut past_placed = 0u64;
             if heap_set_trace().is_some() {
                 let frame = (crate::frame::current() as u32).saturating_add(1);
                 let mut used = h.used.borrow_mut();
@@ -3368,6 +3376,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if past_from.is_some_and(|from| index >= from) {
                         past.push(index);
                     }
+                    past_placed += u64::from(staged.is_some_and(|(_, from)| index >= from));
                 }
                 if super::silent::on() {
                     super::silent::used("table-view", program, slot as u32);
@@ -3477,6 +3486,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }) { self.clean_tables.mark(table, dependencies); }
             causes.reads_failed = reads_failed;
             super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
+            if let Some((stages, _)) = staged {
+                super::descriptor_trace::by_stages(stages, checked, causes.total(), past_placed);
+            }
             if let Some(from) = past_from {
                 super::descriptor_trace::past_bound(h.start, (end - from) as u64, &past);
             }
