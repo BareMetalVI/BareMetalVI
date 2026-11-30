@@ -981,7 +981,7 @@ pub(crate) fn console_pipelines() -> bool {
 /// screen-probe tracing (#54, #1). Graphics stay on stream pipelines.
 pub(crate) fn console_compute() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| console_pipelines() || std::env::var_os("BAREMETAL_CONSOLE_COMPUTE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| console_pipelines() || baremetal_core::env_on("BAREMETAL_CONSOLE_COMPUTE"))
 }
 
 /// Device methods 0x1c8 and 0x218, the GDK reference's DeserializeGraphicsPipelineStateX and

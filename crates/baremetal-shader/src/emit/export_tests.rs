@@ -369,6 +369,92 @@ fn a_wave64_mesh_programs_first_lane_read_is_its_console_waves() {
     assert!(!narrow.exchanges, "one host wave per console wave reads its own");
 }
 
+#[test]
+fn guarded_post_barrier_lds_first_lane_read_in_wave_divergent_mesh_block_needs_no_wave_op() {
+    // Two-wave wave64 mesh epilogue: wave 0 writes a count to LDS[0] and hits a barrier; wave 1
+    // hits the barrier, sets `exec` from saved `s[8:9]` (= 1), branches on `s_cbranch_execz`,
+    // loads LDS[0] into `v2` under that lane-0 guard, and broadcasts it into `s8` (overwriting
+    // the saved EXEC mask) via `v_readfirstlane_b32`.
+    // - Without `nonzero_const_exec`, `s_cbranch_execz` skips `v_readfirstlane_b32` on lanes 1..63
+    //   and refuses `s8` as "a lane mask read as data".
+    // - Without `guarded_uniform`, `v_readfirstlane_b32` in the non-`once` wave-1 block falls back
+    //   to `waveReadLaneFirst` (`wave_ops = true`), reading unwritten lane 32 on 32-lane hosts.
+    let words = [
+        0xBEFE_0481u32, // s_mov_b64 exec, 1
+        0xBE88_047E,    // s_mov_b64 s[8:9], exec
+        0xBEFE_04C1,    // s_mov_b64 exec, -1
+        0xBF06_8003,    // s_cmp_eq_i32 s3, 0 (wave 0 vs wave 1)
+        0xBF84_000A,    // s_cbranch_scc0 W1 (+10 dwords)
+        0xBEFE_0408,    // W0: s_mov_b64 exec, s[8:9]
+        0xBF88_0004,    // s_cbranch_execz W0X (+4 dwords)
+        0x7E00_0280,    // v_mov_b32 v0, 0
+        0x7E02_0287,    // v_mov_b32 v1, 7
+        0xD834_0000,
+        0x0000_0100,    // ds_write_b32 v0, v1
+        0xBEFE_04C1,    // W0X: s_mov_b64 exec, -1
+        0xBF8A_0000,    // s_barrier
+        0xBE88_0387,    // s_mov_b32 s8, 7
+        0xBF82_0007,    // s_branch JOIN (+7 dwords)
+        0xBF8A_0000,    // W1: s_barrier
+        0xBEFE_0408,    // s_mov_b64 exec, s[8:9]
+        0xBF88_0004,    // s_cbranch_execz W1X (+4 dwords)
+        0x7E00_0280,    // v_mov_b32 v0, 0
+        0xD8D8_0000,
+        0x0200_0000,    // ds_read_b32 v2, v0
+        0x7E10_0502,    // v_readfirstlane_b32 s8, v2
+        0xBEFE_04C1,    // W1X: s_mov_b64 exec, -1
+        0x7E0C_0208,    // JOIN: v_mov_b32 v6, s8
+        0x7E0E_02F2,    // v_mov_b32 v7, 1.0
+        0xF800_020F,
+        0x0707_0706,    // exp param0 v6, v7, v7, v7
+        0x7E12_02FF,
+        0x0020_0400,    // v_mov_b32 v9, 0x200400
+        0xF800_0941,
+        0x0000_0009,    // exp prim v9, off, off, off done
+        0xF800_08CF,
+        0x0707_0707,    // exp pos0 v7, v7, v7, v7 done
+        0xBF81_0000,    // s_endpgm
+    ];
+    let io = StageIo::Ms(MeshIo {
+        outputs: vec![VsOutput {
+            usage: Usage::Generic,
+            row: 1,
+            param: 0,
+            fp16: false,
+            pack2: false,
+        }],
+        clip_cntl: 0,
+        threads: 128,
+        max_vertices: 128,
+        max_primitives: 128,
+        topology: 2,
+        lds_bytes: 16,
+    });
+    let outputs = vec![
+        element("SV_Position", 0, 3, 0, 4, false),
+        element("TEXCOORD", 0, 0, 1, 4, false),
+    ];
+    let lowered = lowered_waves(HwStage::Ms, io.clone(), &words, outputs.clone(), vec![], true).unwrap();
+    assert!(
+        !lowered.wave_ops,
+        "post-barrier guarded LDS v_readfirstlane_b32 must lower directly without host waveReadLaneFirst"
+    );
+
+    // Without the separating barrier, LDS[0] is written in the same barrier phase as the read,
+    // so `lds_read_phase_clean` stays false and `v_readfirstlane_b32` does not assume uniformity.
+    let mut no_barrier_words = words;
+    for w in &mut no_barrier_words {
+        if *w == 0xBF8A_0000 {
+            *w = 0xBF80_0000; // s_nop 0
+        }
+    }
+    let unsync = lowered_waves(HwStage::Ms, io, &no_barrier_words, outputs, vec![], true).unwrap();
+    assert!(
+        unsync.wave_ops,
+        "same-phase LDS read must not bypass waveReadLaneFirst"
+    );
+}
+
 fn lowered_ps(
     words: &[u32],
     inputs: Vec<SigElement>,
@@ -798,4 +884,120 @@ fn compressed_export_to_integer_targets_unpacks_16bit_integer_halves() {
     let bad = SigElement { comp: 1, ..element("SV_Target", 0, 16, 0, 2, false) };
     let err = lowered(HwStage::Ps, io(), &int_only, vec![bad, sint], vec![]).err().expect("refused");
     assert!(err.to_string().contains("compressed export to an integer target"), "{err}");
+}
+
+/// Pixel discard followed by `s_cselect_b64 exec, exec, 0; s_cbranch_scc0 .kill_exit`:
+/// `s_andn2_b64` lowers to a host `discard` and `s_cselect_b64` uses its surviving+helper
+/// lane mask instead of forcing lowering of the raw mask-op SCC (which would read the live
+/// mask as data and refuse on wave64 pixel shaders).
+#[test]
+fn pixel_discard_cselect_exec_translates_without_reading_live_mask_as_data() {
+    // Discard inside a narrowed branch where `s[4:5]` (the live-lane mask) is joined at a phi
+    // and holds lanes outside the branch's EXEC: without `select_scc`, `s_cselect_b64 exec, exec, 0`
+    // keeps `Atom::Uniform(scc)` of `s_andn2_b64 s[4:5], s[4:5], exec`, forcing lowering to read
+    // `s[4:5]` as data and refuse ("a lane mask holding lanes elsewhere read as data").
+    let words: [u32; 22] = [
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xBE84_047E, // s_mov_b64 s[4:5], exec
+        0xBEFE_0A7E, // s_wqm_b64 exec, exec
+        0x7C02_00F0, // v_cmp_lt_f32 vcc, 0.5, v0 (v0 = SV_Position.x)
+        0xBE88_246A, // s_and_saveexec_b64 s[8:9], vcc
+        0xBF88_0001, // s_cbranch_execz +1
+        0x8A84_7E04, // s_andn2_b64 s[4:5], s[4:5], exec (creates phi for s[4:5])
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        0x7C02_00F2, // v_cmp_lt_f32 vcc, 1.0, v0
+        0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+        0xBF88_0004, // s_cbranch_execz -> join (skip 4 dwords)
+        0x8A84_7E04, // s_andn2_b64 s[4:5], s[4:5], exec (discard)
+        0x85FE_807E, // s_cselect_b64 exec, exec, 0
+        0xBF84_0005, // s_cbranch_scc0 -> kill_exit (skip 5 dwords)
+        0x7E04_02F2, // v_mov_b32 v2, 1.0
+        0xBEFE_0404, // join: s_mov_b64 exec, s[4:5]
+        0xF800_180F,
+        0x0202_0202, // exp mrt0 v2, v2, v2, v2 done vm
+        0xBF81_0000, // s_endpgm
+        0xF800_1890,
+        0x0000_0000, // kill_exit: exp null off, off, off, off done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 1 << 8,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let l = lower::lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![element("SV_Position", 0, 3, 0, 4, false)],
+        outputs: vec![element("SV_Target", 0, 16, 0, 4, false)],
+        prims: vec![],
+        mesh_stride: 32,
+        mesh_fit: Default::default(),
+        atomic_locks: false,
+        bvh_no_hit: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        wave32_host: false,
+        zero_copy_memory: false,
+        view_marks: false,
+        rect_list: false,
+        copy_params: [0; 32],
+    });
+    assert_eq!(st.discards.len(), 1);
+    assert!(l.is_ok(), "{:?}", l.err());
+    let l = l.unwrap();
+    assert_eq!(
+        l.output_stores
+            .iter()
+            .filter(|s| s.name == "dx.op.storeOutput.f32")
+            .count(),
+        4
+    );
+}
+
+/// A first interpolation half (`v_interp_p1_f32`) written on one branch arm, skipped by
+/// `v_cndmask_b32` for that arm's lanes, and overwritten by a full 32-bit `v_cvt_f32_f16` is
+/// dead on that incoming phi edge and must translate instead of refusing as
+/// `"the first half of an interpolation"`.
+#[test]
+fn first_half_of_interpolation_skipped_by_cndmask_and_overwritten_translates() {
+    let mut attr0 = element("TEXCOORD", 0, 0, 0, 4, false);
+    attr0.interp = 2;
+    let ops = [
+        0x7E04_0280u32, // v_mov_b32 v2, 0
+        0x7E08_02F2,    // v_mov_b32 v4, 1.0
+        0x7C02_00F0,    // v_cmp_lt_f32 vcc_lo, 0.5, v0
+        0xBE84_3C6A,    // s_and_saveexec_b32 s4, vcc_lo
+        0xBF88_0001,    // s_cbranch_execz +1
+        0xC808_0000,    // v_interp_p1_f32 v2, v0, attr0.x
+        0x887E_047E,    // s_or_b32 exec_lo, exec_lo, s4
+        0x0206_0902,    // v_cndmask_b32 v3, v2, v4, vcc_lo (reads v2 only where !vcc_lo)
+        0x7E04_1704,    // v_cvt_f32_f16 v2, v4 (full 32-bit overwrite of v2)
+        0xF800_180F,
+        0x0202_0303,    // exp mrt0 v3, v3, v2, v2 done vm
+        0xBF81_0000,    // s_endpgm
+    ];
+    let l = lowered_ps(
+        &ops,
+        vec![attr0],
+        vec![element("SV_Target", 0, 16, 0, 4, false)],
+        false,
+    );
+    assert!(l.is_ok(), "{:?}", l.err());
 }

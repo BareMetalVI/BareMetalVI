@@ -130,6 +130,53 @@ fn a_mesh_draw_colours_the_target() {
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
 
+/// [`TRIANGLE`] with its corners scaled by half the first lane read of each lane's index under EXEC
+/// = lane 2 (#147). Each console wave of the group reads 2, so the scale is 1.0 and the triangle
+/// covers the target. A wave64 mesh program's first lane read is exchanged between the two host
+/// waves (`mesh_first_lane`); its ballot of the lanes on counted every thread, so lane 0 was read,
+/// the scale was 0 and nothing was drawn.
+#[test]
+fn a_mesh_first_lane_read_under_a_narrowed_exec_reads_the_first_lane_on() {
+    const WORDS: &[u32] = &[
+        0xBEFE_0481, // s_mov_b64 exec, 1
+        0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xD765_0001, 0x0201_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001, 0x0202_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0xBEFE_0484, // s_mov_b64 exec, 4
+        0x7E24_0501, // v_readfirstlane_b32 s18, v1
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x7E18_0C12, // v_cvt_f32_u32 v12, s18
+        0x1018_18F0, // v_mul_f32 v12, 0.5, v12
+        0x7E14_02F3, // v_mov_b32 v10, -1.0
+        0x7E16_02FF, 0x4040_0000, // v_mov_b32 v11, 3.0
+        0x7D84_0281, // v_cmp_eq_u32 vcc, 1, v1
+        0x0204_170A, // v_cndmask_b32 v2, v10, v11, vcc
+        0x7D84_0282, // v_cmp_eq_u32 vcc, 2, v1
+        0x0206_170A, // v_cndmask_b32 v3, v10, v11, vcc
+        0x1004_1902, // v_mul_f32 v2, v2, v12
+        0x1006_1903, // v_mul_f32 v3, v3, v12
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0C_02F2, // v_mov_b32 v6, 1.0
+        0xF800_08CF, 0x0604_0302, // exp pos0 v2, v3, v4, v6 done
+        0x7E0E_02FF, 0x0020_0400, // v_mov_b32 v7, 0x200400 (corners 0, 1, 2)
+        0x7DA4_0280, // v_cmpx_eq_u32 0, v1
+        0xF800_0941, 0x0000_0007, // exp prim v7 done
+        0xBF81_0000, // s_endpgm
+    ];
+    let (ms, ps) = (translate(HwStage::Vs, WORDS), translate(HwStage::Ps, RED));
+    let Some(mut t) = title() else { return };
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "mesh") else {
+        panic!("{:?}", t.shaders);
+    };
+    let (color, mut list) = list_into(&t, &pso, binding);
+    list.dispatch_mesh(1, 1, 1).unwrap();
+    super::run(&t.host, &[&list]);
+    assert!(pixels(&t, &color).iter().all(|p| *p == [255, 128, 128, 255]), "{:?}", pixels(&t, &color));
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
 /// The mesh stage gets its root arguments: the triangle program with its corners scaled by the
 /// root constant in user data dword 0 (s8 of a mesh program), 1.0. Without them it reads 0 and
 /// draws nothing.
@@ -1223,6 +1270,9 @@ mod over_limit {
             Pipe::Render(pso, binding) => (pso, binding),
             other => return Err(other),
         };
+        // The descriptor trace (#15) takes a pipeline of more than one pass for one its binding
+        // doesn't describe whole.
+        assert_eq!(binding.as_ref().map(|b| b.split_mesh), Some(passes.len() > 1));
         let mut desc = TextureDesc::d2(Format::Rgba32Float, SIDE, SIDE);
         desc.render_target = true;
         let color = t.host.texture(&desc).unwrap();
@@ -1572,6 +1622,7 @@ fn a_two_wave_meshlet_draws_each_primitive_below_its_count_not_culled() {
     }
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
+
 /// The title's own mesh programs over Metal's mesh output limit, linked and fitted as the host
 /// does (`crate::pipeline::link`), then made into pipelines by the converter and Metal: the
 /// measure of Metal's count (`baremetal_shader::emit::mesh_footprint`) is checked on the title's
@@ -1752,4 +1803,273 @@ mod title_pairs {
         );
         assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
     }
+}
+
+#[test]
+fn a_two_wave_meshlet_reads_wave0_counts_behind_const_execz() {
+    // Same two-wave 128-lane meshlet as `a_two_wave_meshlet_draws_each_primitive_below_its_count_not_culled`,
+    // except wave 1 does NOT start with `s38`/`s39` preloaded (and reuses `s8` — the saved lane-0
+    // EXEC mask — for the primitive count, matching the title's NGG epilogue in `f89a0ef85ac9fbda`):
+    // wave 0 writes the vertex (81) and primitive (100) counts to LDS and wave 1 reads them back
+    // under `s_mov_b64 exec, s[8:9]; s_cbranch_execz` via `ds_read_b32` + `v_readfirstlane_b32`.
+    const MESHLET: &[u32] = &[
+        0xBEFE_0481, // s_mov_b64 exec, 1
+        0xBE88_047E, // s_mov_b64 s[8:9], exec
+        0x870A_FF03, 0x0F00_0000, // s_and_b32 s10, s3, 0xf000000
+        0xBF85_0007, // s_cbranch_scc1 HW1
+        0x2C0A_0A87, // v_lshrrev_b32_e32 v5, 7, v5
+        0x7E00_0280, // v_mov_b32_e32 v0, 0
+        0xD834_0008, 0x0000_0500, // ds_write_b32 v0, v5 offset:8
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0xBF82_0004, // s_branch HJOIN
+        0xBF8A_0000, // s_barrier
+        0x7E00_0280, // v_mov_b32_e32 v0, 0
+        0xD8D8_0008, 0x0500_0000, // ds_read_b32 v5, v0 offset:8
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xB026_0000, // s_movk_i32 s38, 0 (wave 1 must read real vertex count from LDS)
+        0x7E3A_0280, // v_mov_b32_e32 v29, 0 (initialize v29=0 so stale upper-half read is deterministic)
+        0x7E38_0280, // v_mov_b32_e32 v28, 0
+        0x9396_FF03, 0x0004_0018, // s_bfe_u32 s22, s3, 0x40018
+        0x8F1C_8616, // s_lshl_b32 s28, s22, 6
+        0xD765_0000, 0x0200_38C1, // v_mbcnt_lo_u32_b32 v0, -1, s28
+        0xD766_0000, 0x0202_00C1, // v_mbcnt_hi_u32_b32 v0, -1, v0
+        0x7E10_0D00, // v_cvt_f32_u32_e32 v8, v0
+        0x0610_10F0, // v_add_f32_e32 v8, 0.5, v8
+        0x1010_10FF, 0x3DE3_8E39, // v_mul_f32_e32 v8, 0x3de38e39, v8
+        0x7E10_4908, // v_floor_f32_e32 v8, v8
+        0x7E12_0F08, // v_cvt_u32_f32_e32 v9, v8
+        0x1614_1289, // v_mul_u32_u24_e32 v10, 9, v9
+        0x4C14_1500, // v_sub_nc_u32_e32 v10, v0, v10
+        0x7E16_0D0A, // v_cvt_f32_u32_e32 v11, v10
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E24_0505, // v_readfirstlane_b32 s18, v5
+        0x7E3E_0C12, // v_cvt_f32_u32_e32 v31, s18
+        0xD54B_0002, 0x047D_FF0B, 0x3E00_0000, // v_fma_f32 v2, v11, 0x3e000000, v31
+        0x0604_04F3, // v_add_f32_e32 v2, -1.0, v2
+        0xD54B_0003, 0x03CD_FF08, 0x3E80_0000, // v_fma_f32 v3, v8, 0x3e800000, -1.0
+        0x7E08_0280, // v_mov_b32_e32 v4, 0
+        0x7E0C_02F2, // v_mov_b32_e32 v6, 1.0
+        0x2C18_0081, // v_lshrrev_b32_e32 v12, 1, v0
+        0x361A_1887, // v_and_b32_e32 v13, 7, v12
+        0x2C1C_1883, // v_lshrrev_b32_e32 v14, 3, v12
+        0xD543_000F, 0x0435_130E, // v_mad_u32_u24 v15, v14, 9, v13
+        0x4A20_1E81, // v_add_nc_u32_e32 v16, 1, v15
+        0x4A22_1E89, // v_add_nc_u32_e32 v17, 9, v15
+        0x4A24_1E8A, // v_add_nc_u32_e32 v18, 10, v15
+        0x3626_0081, // v_and_b32_e32 v19, 1, v0
+        0x7D84_2680, // v_cmp_eq_u32_e32 vcc, 0, v19
+        0x0228_1F10, // v_cndmask_b32_e32 v20, v16, v15, vcc
+        0x022A_2112, // v_cndmask_b32_e32 v21, v18, v16, vcc
+        0x342A_2A8A, // v_lshlrev_b32_e32 v21, 10, v21
+        0x342C_2294, // v_lshlrev_b32_e32 v22, 20, v17
+        0xD772_0007, 0x045A_2B14, // v_or3_b32 v7, v20, v21, v22
+        0x7E2E_0D00, // v_cvt_f32_u32_e32 v23, v0
+        0x062E_2EF0, // v_add_f32_e32 v23, 0.5, v23
+        0x102E_2EFF, 0x3E12_4925, // v_mul_f32_e32 v23, 0x3e124925, v23
+        0x7E2E_4917, // v_floor_f32_e32 v23, v23
+        0x7E2E_0F17, // v_cvt_u32_f32_e32 v23, v23
+        0x1630_2E87, // v_mul_u32_u24_e32 v24, 7, v23
+        0x4C30_3100, // v_sub_nc_u32_e32 v24, v0, v24
+        0x7D84_3083, // v_cmp_eq_u32_e32 vcc, 3, v24
+        0xD501_0007, 0x01A9_FF07, 0x8000_0000, // v_cndmask_b32_e64 v7, v7, 0x80000000, vcc
+        0xBF06_8016, // s_cmp_eq_u32 s22, 0
+        0xBF84_0013, // s_cbranch_scc0 BB_W1 (+19 dwords)
+        0xB027_0064, // s_movk_i32 s39, 0x64
+        0xB026_0051, // s_movk_i32 s38, 0x51
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        0xBF88_0007, // s_cbranch_execz BB_W0X
+        0x7E38_0227, // v_mov_b32_e32 v28, s39
+        0x7E3A_0280, // v_mov_b32_e32 v29, 0
+        0x7E3C_0226, // v_mov_b32_e32 v30, s38
+        0xD834_0000, 0x0000_1C1D, // ds_write_b32 v29, v28
+        0xD834_0004, 0x0000_1E1D, // ds_write_b32 v29, v30 offset:4
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x8F08_8C27, // s_lshl_b32 s8, s39, 12
+        0x887C_2608, // s_or_b32 m0, s8, s38
+        0xBF90_0009, // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+        0xBE88_0327, // s_mov_b32 s8, s39
+        0xBF82_000C, // s_branch BB_EXP (+12 dwords)
+        // BB_W1:
+        0xBF8A_0000, // s_barrier
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        0xBF88_0008, // s_cbranch_execz BB_W1X (+8 dwords)
+        0x7E38_0280, // v_mov_b32_e32 v28, 0
+        0xD8D8_0000, 0x1D00_001C, // ds_read_b32 v29, v28
+        0xD8D8_0004, 0x1C00_001C, // ds_read_b32 v28, v28 offset:4
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E10_051D, // v_readfirstlane_b32 s8, v29 (overwrites saved EXEC mask s8!)
+        0x7E4C_051C, // v_readfirstlane_b32 s38, v28
+        // BB_W1X:
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        // BB_EXP:
+        0x7D28_0026, // v_cmpx_gt_i32_e32 s38, v0
+        0xF800_08CF, 0x0604_0302, // exp pos0, v2, v3, v4, v6 done
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x7D28_0008, // v_cmpx_gt_i32_e32 s8, v0
+        0xF800_0941, 0x0000_0007, // exp prim, v7, off, off, off done
+        0xBF81_0000, // s_endpgm
+    ];
+    let (ms, ps) = (translate(HwStage::Vs, MESHLET), translate(HwStage::Ps, RED));
+    let Some(mut t) = title() else { return };
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "meshlet-const-execz") else {
+        panic!("{:?}", t.shaders);
+    };
+    for i in 0..8 {
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 32, 16);
+        desc.render_target = true;
+        let color = t.host.texture(&desc).unwrap();
+        let mut list = NativeList::default();
+        list.set_render_targets(std::slice::from_ref(&color), None);
+        list.clear_render_target(&color, [0.0; 4]);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(binding.clone());
+        list.dispatch_mesh(2, 1, 1).unwrap();
+        super::run(&t.host, &[&list]);
+        let mut p = [0; 32 * 16 * 4];
+        t.host.backend.read_texture(&color, 0, 0, &mut p, 32 * 4, 0);
+        let lit = p.chunks(4).filter(|c| c[0] != 0).count();
+        assert_eq!(lit, 344, "iteration {i}");
+    }
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
+/// Mesh uniform float computation in VGPRs (`v12 = max(0.0, (s8 - 0.5) * 2.0)`) compared via
+/// `v_cmp_gt_f32 s[22:23], 1.0, v12; s_and_b64 s[22:23], s[22:23], exec; s_mul_i32 s20, 1.0, src_scc`
+/// (the `0417ed059965af63` idiom): `uniform_atom_on` + `uniform_vgpr` prove `v12` wave-uniform on
+/// every active lane so `s20` evaluates to `1.0f` when `s8 < 1.0` and `0.0f` when `s8 >= 1.0`.
+#[test]
+fn a_mesh_uniform_vgpr_compare_scales_output_via_src_scc_on_metal() {
+    let words: &[u32] = &[
+        0xBEFE_0481, // s_mov_b64 exec, 1
+        0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xD765_0001, 0x0201_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001, 0x0202_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0x7E1A_0280, // v_mov_b32 v13, 0.0
+        0xBE89_03F0, // s_mov_b32 s9, 0.5
+        0x7DA8_0290, // v_cmpx_gt_u32 16, v1 (exec = v1 < 16)
+        0xBF88_0009, // s_cbranch_execz +9
+        0xD504_000C, 0x0000_1208, // v_sub_f32_e64 v12, s8, s9
+        0x1018_18F4, // v_mul_f32 v12, 2.0, v12
+        0x2018_1880, // v_max_f32 v12, 0.0, v12
+        0xD404_0016, 0x0002_18F2, // v_cmp_gt_f32 s[22:23], 1.0, v12
+        0x8796_7E16, // s_and_b64 s[22:23], s[22:23], exec
+        0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+        0x7E1A_0214, // v_mov_b32 v13, s20
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x7E14_02F3, // v_mov_b32 v10, -1.0
+        0x7E16_02FF, 0x4040_0000, // v_mov_b32 v11, 3.0
+        0x7D84_0281, // v_cmp_eq_u32 vcc, 1, v1
+        0x0204_170A, // v_cndmask_b32 v2, v10, v11, vcc
+        0x7D84_0282, // v_cmp_eq_u32 vcc, 2, v1
+        0x0206_170A, // v_cndmask_b32 v3, v10, v11, vcc
+        0x1004_1B02, // v_mul_f32 v2, v2, v13
+        0x1006_1B03, // v_mul_f32 v3, v3, v13
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0C_02F2, // v_mov_b32 v6, 1.0
+        0xF800_08CF, 0x0604_0302, // exp pos0 v2, v3, v4, v6 done
+        0x7E0E_02FF, 0x0020_0400, // v_mov_b32 v7, 0x200400 (corners 0, 1, 2)
+        0x7DA4_0280, // v_cmpx_eq_u32 0, v1
+        0xF800_0941, 0x0000_0007, // exp prim v7 done
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut meta = [0; 0x30];
+    meta[12..15].copy_from_slice(&[0x40, 0, 1]);
+    meta[0x10] = 0x41;
+    meta[0x14] = 2; // Root constant in slot 0 -> s8.
+    let (ms, ps) = (translate_with(HwStage::Vs, words, &meta), translate(HwStage::Ps, RED));
+    let Some(mut t) = title() else { return };
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "mesh-uniform-vgpr") else {
+        panic!("{:?}", t.shaders);
+    };
+    for (s8, expect_red) in [
+        (0.25f32, true),  // max(0, -0.5) = 0.0 < 1.0
+        (0.75f32, true),  // max(0,  0.5) = 0.5 < 1.0
+        (1.00f32, false), // max(0,  1.0) = 1.0 >= 1.0
+        (1.50f32, false), // max(0,  2.0) = 2.0 >= 1.0
+    ] {
+        let (color, mut list) = list_into(&t, &pso, binding.clone());
+        list.set_graphics_root_constants(0, &[s8.to_bits()]);
+        list.dispatch_mesh(1, 1, 1).unwrap();
+        super::run(&t.host, &[&list]);
+        let want = if expect_red { [255, 128, 128, 255] } else { [0, 0, 0, 0] };
+        let got = pixels(&t, &color);
+        assert!(got.iter().all(|p| *p == want), "s8={s8}: expected {want:?}, got {:?}", got[0]);
+    }
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
+/// Mesh `s_andn2_b64` + `s_mov_b32 ..., src_scc` under a disjunctive EXEC
+/// (`exec = (v1 < 16) & (!(v1 > 2) | !bit0(s8))`): `uniform_with_exec` proves the mask equals
+/// `s8 < 0.0` on every active lane via `Bools::agrees_on` regardless of `bit0(s8)`. Verifies all
+/// four combinations of `(sign(s8), bit0(s8))` on real Metal GPU hardware.
+#[test]
+fn a_mesh_uniform_mask_under_disjunctive_exec_branches_cleanly_on_metal() {
+    let words: &[u32] = &[
+        0xBEFE_0481, // s_mov_b64 exec, 1
+        0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xD765_0001, 0x0201_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001, 0x0202_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0x7E18_0280, // v_mov_b32 v12, 0.0
+        0x7DA8_0290, // v_cmpx_gt_u32 16, v1 (exec = v1 < 16)
+        0xBF0D_8008, // s_bitcmp1_b32 s8, 0 (uniform bit0)
+        0x8598_80C1, // s_cselect_b64 s[24:25], -1, 0
+        0x7D82_0282, // v_cmp_lt_u32 vcc, 2, v1 (per-lane: v1 > 2; lanes 0..2 stay active)
+        0x87EA_186A, // s_and_b64 vcc, vcc, s[24:25]
+        0x8AFE_6A7E, // s_andn2_b64 exec, exec, vcc (disjunctive EXEC)
+        0xBF88_0007, // s_cbranch_execz +7
+        0xD401_006A, 0x0001_0008, // v_cmp_lt_f32 vcc, s8, 0.0 (uniform)
+        0x8A96_6A7E, // s_andn2_b64 s[22:23], exec, vcc (SCC = 1 iff s8 >= 0.0)
+        0xBE94_03FD, // s_mov_b32 s20, src_scc
+        0xBF01_8014, // s_cmp_lg_i32 s20, 0
+        0xBF84_0001, // s_cbranch_scc0 +1
+        0x7E18_02F2, // v_mov_b32 v12, 1.0
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x7E14_02F3, // v_mov_b32 v10, -1.0
+        0x7E16_02FF, 0x4040_0000, // v_mov_b32 v11, 3.0
+        0x7D84_0281, // v_cmp_eq_u32 vcc, 1, v1
+        0x0204_170A, // v_cndmask_b32 v2, v10, v11, vcc
+        0x7D84_0282, // v_cmp_eq_u32 vcc, 2, v1
+        0x0206_170A, // v_cndmask_b32 v3, v10, v11, vcc
+        0x1004_1902, // v_mul_f32 v2, v2, v12
+        0x1006_1903, // v_mul_f32 v3, v3, v12
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0C_02F2, // v_mov_b32 v6, 1.0
+        0xF800_08CF, 0x0604_0302, // exp pos0 v2, v3, v4, v6 done
+        0x7E0E_02FF, 0x0020_0400, // v_mov_b32 v7, 0x200400 (corners 0, 1, 2)
+        0x7DA4_0280, // v_cmpx_eq_u32 0, v1
+        0xF800_0941, 0x0000_0007, // exp prim v7 done
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut meta = [0; 0x30];
+    meta[12..15].copy_from_slice(&[0x40, 0, 1]);
+    meta[0x10] = 0x41;
+    meta[0x14] = 2; // Root constant in slot 0 -> s8.
+    let (ms, ps) = (translate_with(HwStage::Vs, words, &meta), translate(HwStage::Ps, RED));
+    let Some(mut t) = title() else { return };
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "mesh-disj-exec") else {
+        panic!("{:?}", t.shaders);
+    };
+    for (bits, expect_red) in [
+        (0x3F80_0000u32, true),  // +1.0f, bit0 = 0
+        (0x3F80_0001u32, true),  // +1.0f+ulp, bit0 = 1
+        (0xBF80_0000u32, false), // -1.0f, bit0 = 0
+        (0xBF80_0001u32, false), // -1.0f-ulp, bit0 = 1
+    ] {
+        let (color, mut list) = list_into(&t, &pso, binding.clone());
+        list.set_graphics_root_constants(0, &[bits]);
+        list.dispatch_mesh(1, 1, 1).unwrap();
+        super::run(&t.host, &[&list]);
+        let want = if expect_red { [255, 128, 128, 255] } else { [0, 0, 0, 0] };
+        let got = pixels(&t, &color);
+        assert!(got.iter().all(|p| *p == want), "s8=0x{bits:08x}: expected {want:?}, got {:?}", got[0]);
+    }
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }

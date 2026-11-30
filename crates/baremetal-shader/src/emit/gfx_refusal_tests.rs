@@ -913,6 +913,67 @@ fn refusal1_console_layout_dependent_masks_remain_refused() {
 // Refusal #2: "a pixel system input the signature lacks"
 // =========================================================================
 
+/// A 32-lane pixel program moving two SGPRs at once, as the title's do (issue #12): `s_mov_b64`
+/// moving a compare's mask beside a float, either way round. Each dword is its own register: the
+/// mask dword is that mask, the data dword data. Both were refused ("an opaque lane mask", then
+/// "a lane mask read as data" for the float beside a mask in the low dword). The Metal value test is
+/// `baremetal-gpu`'s `addr_tests::a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn`.
+#[test]
+fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_translates() {
+    let code = [
+        0xBE89_037E, // s_mov_b32 s9, exec_lo
+        0x7E00_0289, // v_mov_b32_e32 v0, 9
+        0xD4C1_0004, 0x0002_0085, // v_cmp_lt_u32_e64 s4, 5, v0
+        0xBE85_03F0, // s_mov_b32 s5, 0.5
+        0xBE86_0404, // s_mov_b64 s[6:7], s[4:5]: mask low, data high
+        0xD4C4_000B, 0x0002_0085, // v_cmp_gt_u32_e64 s11, 5, v0
+        0xBE8A_03FF, 0x3E80_0000, // s_mov_b32 s10, 0.25
+        0xBE8C_040A, // s_mov_b64 s[12:13], s[10:11]: data low, mask high
+        0xD501_0001, 0x0019_E480, // v_cndmask_b32_e64 v1, 0, 1.0, s6
+        0x1004_0207, // v_mul_f32_e32 v2, s7, v1
+        0xD501_0003, 0x0035_E480, // v_cndmask_b32_e64 v3, 0, 1.0, s13
+        0x0606_060C, // v_add_f32_e32 v3, s12, v3
+        0x7E08_02F2, // v_mov_b32_e32 v4, 1.0
+        0xF800_180F, 0x0403_0201, // exp mrt0 v1, v2, v3, v4 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    // Without `Lanes::pair_dword` s13 is opaque; without the per-dword move in `Lower::sop`
+    // the float in s7 is "a lane mask read as data".
+    for wave32_host in [false, true] {
+        lower_ps(&code, false, vec![], vec![], 0, 0, vec![], wave32_host)
+            .unwrap_or_else(|e| panic!("wave32_host={wave32_host}: {e}"));
+    }
+}
+
+/// The pixel program's swap of a wave64 compare mask's high dword into `vcc_hi` by three
+/// `s_xor_b32`, its low dword moved by `s_mov_b32` (issue #12): VCC is that compare's mask, half
+/// by half (`Lanes::unwrap_half_step` follows the swap's last XOR). It was "an opaque lane
+/// mask". The Metal value test is `baremetal-gpu`'s
+/// `addr_tests::a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn`.
+const MASK_SWAPPED_INTO_VCC: [u32; 15] = [
+    0xBE8A_047E, // s_mov_b64 s[10:11], exec
+    0x7E00_0289, // v_mov_b32_e32 v0, 9
+    0xD4C1_0004, 0x0002_0085, // v_cmp_lt_u32_e64 s[4:5], 5, v0
+    0xBEEB_0380, // s_mov_b32 vcc_hi, 0
+    0x896B_056B, // s_xor_b32 vcc_hi, vcc_hi, s5
+    0x8905_056B, // s_xor_b32 s5, vcc_hi, s5
+    0x896B_056B, // s_xor_b32 vcc_hi, vcc_hi, s5
+    0xBEEA_0304, // s_mov_b32 vcc_lo, s4
+    0x7E04_02F2, // v_mov_b32_e32 v2, 1.0
+    0x0202_0480, // v_cndmask_b32_e32 v1, 0, v2, vcc
+    0x7E06_02F0, // v_mov_b32_e32 v3, 0.5
+    0xF800_180F, 0x0103_0301, // exp mrt0 v1, v3, v3, v1 done vm
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_translates() {
+    for wave32_host in [false, true] {
+        lower_ps(&MASK_SWAPPED_INTO_VCC, true, vec![], vec![], 0, 0, vec![], wave32_host)
+            .unwrap_or_else(|e| panic!("wave32_host={wave32_host}: {e}"));
+    }
+}
+
 /// A buffer descriptor's dwords read as data are served: dword 0 and 1 from the view's address
 /// and stride, dword 3 as the host's nominal format and type word.
 #[test]
@@ -946,6 +1007,222 @@ fn descriptor_dwords_read_as_data_are_served() {
     for read in [0x7E04_020C, 0x7E04_020D, 0x7E04_020F] {
         let ok = translate_with(&program(read), Options::default());
         assert!(ok.as_ref().is_ok_and(|s| s.view_addresses), "{read:x}: {:?}", ok.err());
+    }
+}
+
+/// A register that holds a descriptor dword with no host value on one path and data on another,
+/// read after the join under the condition that guarded the write (the console compiler reuses
+/// the register; the condition is a run-time value, so no constant proves the other edge dead):
+/// refused by default, naming the dword, and translated with `BAREMETAL_STALE_JOINS=1`, which
+/// takes the join as two variables sharing a register. The dword is dword 7 of an eight-dword
+/// load of a buffer's descriptor (a buffer's dword 3 has the host's nominal word now). Only the
+/// outcome is checked: these helpers do not run the program, so the 0 the edge brings is not.
+#[test]
+fn a_join_of_data_with_a_stale_descriptor_dword_translates_with_stale_joins() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xF40C_0302,
+        0xFA00_0020, // s_load_dwordx8 s[12:19], s[4:5], 0x20 (the buffer is s[12:15])
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 offen
+        0xBF06_800C, // s_cmp_eq_u32 s12, 0
+        0xBF85_0001, // s_cbranch_scc1 past the write
+        0xBE93_0387, // s_mov_b32 s19, 7 (the register of the load's dword 7, reused)
+        0xBF06_800C, // s_cmp_eq_u32 s12, 0
+        0xBF85_0001, // s_cbranch_scc1 past the read
+        0x7E04_0213, // v_mov_b32 v2, s19
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    // A raw UAV at table dword 0, the buffer read at dword 8.
+    let resources = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0)];
+    let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+    let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    lower::STALE_JOINS.set(Some(false));
+    let err = translate_with(&container, Options::default()).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
+        "{err:?}"
+    );
+    lower::STALE_JOINS.set(Some(true));
+    let made = translate_with(&container, Options::default());
+    lower::STALE_JOINS.set(None);
+    assert!(made.is_ok(), "{:?}", made.err());
+}
+
+/// `BAREMETAL_STALE_JOINS` at a spill join: a lane one path fills with a descriptor dword that has
+/// no host value (dword 7 of an eight-dword load of buffer A) and the other with a constant
+/// translates with the switch (two variables sharing the lane). Where the other path fills it
+/// with such a dword too (dword 7 of buffer B), no edge brings a value and it stays refused.
+#[test]
+fn a_spill_join_of_two_stale_descriptor_dwords_stays_refused_with_stale_joins() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let program = |other: u32| {
+        [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xF40C_0302,
+            0xFA00_0020, // s_load_dwordx8 s[12:19], s[4:5], 0x20 (buffer A is s[12:15])
+            0xF40C_0502,
+            0xFA00_0040, // s_load_dwordx8 s[20:27], s[4:5], 0x40 (buffer B is s[20:23])
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE030_1000,
+            0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 offen
+            0xE030_1000,
+            0x8005_0300, // buffer_load_dword v3, v0, s[20:23], 0 offen
+            0xBF06_800C, // s_cmp_eq_u32 s12, 0
+            0xBF85_0003, // s_cbranch_scc1 else
+            0xD761_0004,
+            0x0001_0013, // v_writelane_b32 v4, s19, 0
+            0xBF82_0002, // s_branch join
+            0xD761_0004, // else:
+            other,       // v_writelane_b32 v4, <other>, 0
+            0xD760_001C, // join:
+            0x0001_0104, // v_readlane_b32 s28, v4, 0
+            0x7E04_021C, // v_mov_b32 v2, s28
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+            0x4A02_0701, // v_add_nc_u32 v1, v1, v3
+            0xE070_0000,
+            0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    let resources =
+        [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0), fspx_resource(0, 3, 16, 1, 4, 0)];
+    let translate = |other: u32, on: bool| {
+        let part = fspx(&bytes_of(&program(other)), 5 << 1, [32, 1, 1], true, &resources);
+        let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+        lower::STALE_JOINS.set(Some(on));
+        let made = translate_with(&container, Options::default());
+        lower::STALE_JOINS.set(None);
+        made
+    };
+    const SEVEN: u32 = 0x0001_0087; // the constant 7
+    const B7: u32 = 0x0001_001B; // s27, buffer B's dword 7
+    assert!(translate(SEVEN, false).is_err());
+    let made = translate(SEVEN, true);
+    assert!(made.is_ok(), "{:?}", made.err());
+    let err = translate(B7, true).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
+        "{err:?}"
+    );
+}
+
+/// `BAREMETAL_STALE_JOINS` needs a path that brings the lane a value from outside the joins'
+/// cycle. In two nested loops (outer phi x = (A's dword 7, y), inner phi y = (x, B's dword 7
+/// written at the inner latch)), every path fills lane 0 with a dword with no host value: x and
+/// y each see the other as an edge, but neither brings a value, and it stays refused (the two
+/// dwords are different values, so the structure does not take the reload for one of them). So
+/// does a join of A's dword 7 with the register as the program found it (undefined), on the path
+/// that skips the write. So does a lane written round a back edge from an SGPR not made yet when
+/// the lane's join is filled, whose own joins bring A's and B's dwords 7 (with a constant there,
+/// it translates).
+#[test]
+fn a_stale_descriptor_dword_round_nested_loops_or_with_an_undefined_lane_stays_refused() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let head = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xF40C_0302,
+        0xFA00_0020, // s_load_dwordx8 s[12:19], s[4:5], 0x20 (buffer A is s[12:15])
+        0xF40C_0502,
+        0xFA00_0040, // s_load_dwordx8 s[20:27], s[4:5], 0x40 (buffer B is s[20:23])
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 offen
+        0xE030_1000,
+        0x8005_0300, // buffer_load_dword v3, v0, s[20:23], 0 offen
+    ];
+    let nested = [
+        0xD761_0004,
+        0x0001_0013, // v_writelane_b32 v4, s19, 0
+        0xBF80_0000, // outer: s_nop 0
+        0xBF06_800E, // inner: s_cmp_eq_u32 s14, 0
+        0xBF85_0002, // s_cbranch_scc1 skip
+        0xD761_0004,
+        0x0001_001B, // v_writelane_b32 v4, s27, 0
+        0xD761_0004, // skip:
+        0x0001_0205, // v_writelane_b32 v4, s5, 1
+        0xD760_001C,
+        0x0001_0104, // v_readlane_b32 s28, v4, 0
+        0xBF06_800C, // s_cmp_eq_u32 s12, 0
+        0xBF85_FFF6, // s_cbranch_scc1 inner
+        0xBF06_800D, // s_cmp_eq_u32 s13, 0
+        0xBF85_FFF3, // s_cbranch_scc1 outer
+    ];
+    let undefined = [
+        0xBF06_800C, // s_cmp_eq_u32 s12, 0
+        0xBF85_0002, // s_cbranch_scc1 join
+        0xD761_0004,
+        0x0001_0013, // v_writelane_b32 v4, s19, 0
+        0xD760_001C, // join:
+        0x0001_0104, // v_readlane_b32 s28, v4, 0
+    ];
+    // The loop header's spill join takes A's dword 7 on entry and, round the back edge, s19 as
+    // the inner join leaves it: A's dword 7 or (`other`) a copy of B's. When the spill join is
+    // filled, that s19 is not made yet, so it counts as a value and the entry edge brings 0; the
+    // filling of s19's own joins then decides.
+    let unmade = |other: u32| {
+        [
+            0xD761_0004,
+            0x0001_0013, // v_writelane_b32 v4, s19, 0
+            0xD760_001C, // loop:
+            0x0001_0104, // v_readlane_b32 s28, v4, 0
+            0xBF06_800C, // s_cmp_eq_u32 s12, 0
+            0xBF85_0001, // s_cbranch_scc1 skip
+            other,       // s_mov_b32 s19, <other>
+            0xD761_0004, // skip:
+            0x0001_0013, // v_writelane_b32 v4, s19, 0
+            0xBF06_800D, // s_cmp_eq_u32 s13, 0
+            0xBF85_FFF7, // s_cbranch_scc1 loop
+        ]
+    };
+    let tail = [
+        0x7E04_021C, // v_mov_b32 v2, s28
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+        0x4A02_0701, // v_add_nc_u32 v1, v1, v3
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    let resources =
+        [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0), fspx_resource(0, 3, 16, 1, 4, 0)];
+    let translate = |body: &[u32]| {
+        let code: Vec<u32> = [&head[..], body, &tail[..]].concat();
+        let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+        let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+        lower::STALE_JOINS.set(Some(true));
+        let made = translate_with(&container, Options::default());
+        lower::STALE_JOINS.set(None);
+        made
+    };
+    // With a constant on the inner path, s19's joins bring a value: it translates.
+    let made = translate(&unmade(0xBE93_0387)); // s_mov_b32 s19, 7
+    assert!(made.is_ok(), "{:?}", made.err());
+    let unmade_b7 = unmade(0xBE93_031B); // s_mov_b32 s19, s27 (B's dword 7)
+    for (name, body) in
+        [("nested loops", &nested[..]), ("undefined lane", &undefined[..]), ("an SGPR not made yet", &unmade_b7[..])]
+    {
+        let err = translate(body).err();
+        assert!(
+            matches!(err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
+            "{name}: {err:?}"
+        );
     }
 }
 
@@ -3861,10 +4138,13 @@ fn a_barrier_behind_a_branch_the_whole_group_takes_alike_runs_in_lockstep() {
 /// `7675b795738af176`, issues #1 and #145). The loop's counter is a join of different values,
 /// but every wave leaves the loop at the same pass, so the waves reach the barrier alike: the
 /// branch that splits them comes later and decides no edge into the loop. With the bound a first
-/// lane read of a VGPR, each wave counts to its own: refused.
+/// lane read of a VGPR, each wave counts to its own, but every wave leaves the loop for the block
+/// after it, which each runs once, before it meets either barrier: taken too (#273, where reaching
+/// a block beyond one every wave runs once is decided only by what follows that block). With the
+/// branch over the first barrier on that first lane read as well: refused.
 #[test]
 fn a_barrier_after_a_scalar_loop_to_a_uniform_bound_runs_in_lockstep() {
-    let program = |own_bound: bool, cbv_bound: bool| {
+    let program_by = |own_bound: bool, cbv_bound: bool, own_branch: bool| {
         let mut w = SPILLED_JOIN_32.to_vec();
         let end = w.len() - 1;
         let mut tail = Vec::new();
@@ -3891,7 +4171,7 @@ fn a_barrier_after_a_scalar_loop_to_a_uniform_bound_runs_in_lockstep() {
                 0xBF09_040D // s_cmp_ge_u32 s13, s4
             },
             0xBF84_FFFD, // s_cbranch_scc0 LOOP
-            0xBF06_8004, // s_cmp_eq_u32 s4, 0
+            if own_branch { 0xBF06_800C } else { 0xBF06_8004 }, // s_cmp_eq_u32 s12 | s4, 0
             0xBF85_0001, // s_cbranch_scc1 +1
             0xBF8A_0000, // s_barrier
             0xBF8A_0000, // s_barrier
@@ -3902,10 +4182,13 @@ fn a_barrier_after_a_scalar_loop_to_a_uniform_bound_runs_in_lockstep() {
         w.splice(end..end, tail);
         w
     };
-    if let Err(e) = emit_cs(&program(false, false), false, 64, false) {
-        panic!("{e}");
+    let program = |own_bound: bool, cbv_bound: bool| program_by(own_bound, cbv_bound, false);
+    for own_bound in [false, true] {
+        if let Err(e) = emit_cs(&program(own_bound, false), false, 64, false) {
+            panic!("own bound {own_bound}: {e}");
+        }
     }
-    let err = emit_cs(&program(true, false), false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    let err = emit_cs(&program_by(true, false, true), false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
 
     // Bound loaded via `s_buffer_load_dword` from a root CBV at `s[0:1]` (`7675b795738af176`'s
@@ -3951,6 +4234,150 @@ fn a_barrier_after_a_scalar_loop_to_a_uniform_bound_runs_in_lockstep() {
     let c = Container::parse(&empty).unwrap();
     super::emit_with(&c, &native, &p, &st, &io, &res, Options { wave32_host: true, ..Options::default() })
         .expect("s_buffer_load_dword loop bound runs in lockstep");
+}
+
+/// A title barrier inside a scalar loop (#273). Counted to a user SGPR, every wave of the group
+/// makes the same passes and reaches the barrier on each, as on the console, so lockstep takes
+/// it in a group of several waves. A constant count is not used: the loop would be unrolled,
+/// which hides the cycle. Refused: counted to a first lane read of a VGPR (each wave counts to
+/// its own), also when the loop's exit runs straight to the end (no early-exit allowance inside
+/// a cycle), and a barrier behind a branch on EXEC inside the loop (a wave with no lane there
+/// skips it on that pass).
+#[test]
+fn a_barrier_in_a_scalar_loop_to_a_uniform_bound_runs_in_lockstep() {
+    let program_by = |own_bound: bool, skip_barrier: bool, store_after: bool| {
+        let mut w = SPILLED_JOIN_32.to_vec();
+        let end = w.len() - 1;
+        let mut tail = vec![
+            0x7E18_0500, // v_readfirstlane_b32 s12, v0
+            0xBE8D_0380, // s_mov_b32 s13, 0
+        ];
+        let body: &[u32] = if skip_barrier {
+            &[
+                0xD4C4_0008,
+                0x0202_0094, // LOOP: v_cmp_gt_u32 s8, 20, v0
+                0xBE87_3C08, // s_and_saveexec_b32 s7, s8
+                0xBF88_0001, // s_cbranch_execz +1
+                0xBF8A_0000, // s_barrier
+                0xBEFE_0307, // s_mov_b32 exec_lo, s7
+            ]
+        } else {
+            &[0xBF8A_0000] // LOOP: s_barrier
+        };
+        tail.extend(body);
+        tail.extend([
+            0x808D_810D, // s_add_u32 s13, s13, 1
+            if own_bound { 0xBF09_0C0D } else { 0xBF09_040D }, // s_cmp_ge_u32 s13, s12 | s4
+        ]);
+        let back = -(body.len() as i32 + 3);
+        tail.push(0xBF84_0000 | (back as u32 & 0xFFFF)); // s_cbranch_scc0 LOOP
+        // A store after the loop: a wave that leaves the loop early does not just end.
+        if store_after {
+            tail.extend([0xDC70_8000, 0x0002_0201]); // global_store_dword v1, v2, s[2:3]
+        }
+        w.splice(end..end, tail);
+        w
+    };
+    let program = |own_bound: bool, skip_barrier: bool| program_by(own_bound, skip_barrier, true);
+    for threads in [64, 256] {
+        if let Err(e) = emit_cs(&program(false, false), false, threads, false) {
+            panic!("{threads}: {e}");
+        }
+    }
+    for (label, own, skip, store) in [
+        ("own bound", true, false, true),
+        ("barrier behind EXEC", false, true, true),
+        // A wave leaving at its own pass straight to the end: no early-exit allowance in a cycle.
+        ("own bound, then the end", true, false, false),
+    ] {
+        let err = emit_cs(&program_by(own, skip, store), false, 64, false)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{label}: {err:?}");
+    }
+}
+
+/// A loop shaped like `fb9c7f430da14c4c`'s, but from a user SGPR, not a constant (#273; the
+/// constant one is unrolled, #291): a counter halved each pass, an LDS
+/// read and write that only the lanes below the counter make (a branch on EXEC inside the loop,
+/// which each wave takes its own way but which joins before the barrier), then the barrier and
+/// the back branch on the counter. Every wave makes the same passes, so lockstep takes the
+/// barrier in a group of several waves, also after a loop on EXEC and a barrier (the waterfall
+/// loop before `30bfa2f7a5230ba7`'s barrier loop). With the back branch on EXEC (a wave leaves
+/// the loop when none of its lanes is below the counter) the waves make their own passes: refused.
+#[test]
+fn a_barrier_after_a_join_in_a_halving_scalar_loop_runs_in_lockstep() {
+    let program = |back_on_exec: bool, lane_loop_first: bool| {
+        let mut w = SPILLED_JOIN_32.to_vec();
+        let end = w.len() - 1;
+        let mut tail = Vec::new();
+        if lane_loop_first {
+            // A loop each wave leaves at its own pass (on EXEC), then a barrier every thread
+            // reaches once: what the barrier loop's blocks are reached under still names the
+            // first loop's exit, which every wave has passed by then.
+            tail.extend([
+                0xBE94_037E, // s_mov_b32 s20, exec_lo
+                0x7E06_0300, // v_mov_b32 v3, v0
+                0x4A06_06C1, // LANES: v_add_nc_u32 v3, -1, v3
+                0x7D8A_0680, // v_cmp_ne_u32 vcc_lo, 0, v3
+                0x877E_6A7E, // s_and_b32 exec_lo, exec_lo, vcc_lo
+                0xBF89_FFFC, // s_cbranch_execnz LANES
+                0xBEFE_0314, // s_mov_b32 exec_lo, s20
+                0xBF8A_0000, // s_barrier
+            ]);
+        }
+        tail.extend([
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xBE8D_0304, // s_mov_b32 s13, s4
+            0xBE89_037E, // s_mov_b32 s9, exec_lo
+        ]);
+        let top = tail.len();
+        tail.extend([
+            0xD4C4_0008,
+            0x0202_000D, // LOOP: v_cmp_gt_u32 s8, s13, v0
+            0xBE87_3C08, // s_and_saveexec_b32 s7, s8
+            0xBF88_0006, // s_cbranch_execz SKIP
+            0xD8D8_0000,
+            0x0200_0001, // ds_read_b32 v2, v1
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+            0xD834_0000,
+            0x0000_0201, // ds_write_b32 v1, v2
+            0xBEFE_0307, // SKIP: s_mov_b32 exec_lo, s7
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBF8A_0000, // s_barrier
+            0x900D_810D, // s_lshr_b32 s13, s13, 1
+        ]);
+        let back = |tail: &Vec<u32>| (top as i32 - tail.len() as i32 - 1) as u32 & 0xFFFF;
+        if back_on_exec {
+            tail.extend([
+                0xD4C4_0008,
+                0x0202_000D, // v_cmp_gt_u32 s8, s13, v0
+                0xBEFE_0308, // s_mov_b32 exec_lo, s8
+            ]);
+            tail.push(0xBF89_0000 | back(&tail)); // s_cbranch_execnz LOOP
+        } else {
+            tail.push(0xBF06_800D); // s_cmp_eq_u32 s13, 0
+            tail.push(0xBF84_0000 | back(&tail)); // s_cbranch_scc0 LOOP
+        }
+        tail.push(0xBEFE_0309); // s_mov_b32 exec_lo, s9
+        tail.extend([0xDC70_8000, 0x0002_0201]); // global_store_dword v1, v2, s[2:3]
+        w.splice(end..end, tail);
+        w
+    };
+    for (threads, lane_loop_first) in [(64, false), (256, false), (64, true)] {
+        if let Err(e) = emit_cs(&program(false, lane_loop_first), false, threads, true) {
+            panic!("{threads}, lane loop first {lane_loop_first}: {e}");
+        }
+    }
+    for lane_loop_first in [false, true] {
+        let err = emit_cs(&program(true, lane_loop_first), false, 64, true)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{lane_loop_first}: {err:?}");
+    }
 }
 
 #[test]
@@ -4175,9 +4602,10 @@ fn a_select_and_a_carry_in_on_constant_lane_sets_take_each_lanes_bit() {
 }
 
 /// A 64-lane program reads the pair s[10:11] as a mask twice, with the same low dword (lanes 2-31)
-/// and two high dwords: 0, then all lanes. The masks are held by low dword for the lowering, so
-/// both selects took the same one and lanes 32-63 of one of them were wrong; such a dword is now
-/// left out and its selects refused.
+/// and two high dwords: 0, then all lanes. `Structured::mask_or_other` keeps exact `(lo, hi)`
+/// pairs in `paired_masks` / `paired_other` so both selects get their own 64-bit constant masks
+/// without being confused for each other; meanwhile a re-paired `Atom::Opaque` of an ambiguous low
+/// dword stays refused because lowering `Atom::Opaque` looks up `pair_high(lo)` by low dword alone.
 const PAIRS_SHARING_A_LOW_DWORD: &[u32] = &[
     0xBE8A_03C4, // s_mov_b32 s10, -4
     0xBE8B_0380, // s_mov_b32 s11, 0
@@ -4195,7 +4623,65 @@ const PAIRS_SHARING_A_LOW_DWORD: &[u32] = &[
 
 #[test]
 fn two_wave64_masks_sharing_a_low_dword_are_not_taken_for_each_other() {
-    let err = emit_cs(PAIRS_SHARING_A_LOW_DWORD, true, 64, false)
+    // 1. Two constant Wave64 pairs sharing s10 resolve to distinct `Atom::Constant` masks on the
+    //    first pass (`selects_by_lane_set` + `v_cndmask_b32` via `mask_or_other`).
+    let code: Vec<u8> = PAIRS_SHARING_A_LOW_DWORD
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let p = ir::build(&code, true, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let selects: Vec<_> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| i.name() == "v_cndmask_b32")
+        .map(|i| {
+            let lo = i.read(ir::Reg::S(10)).unwrap();
+            let hi = i.read(ir::Reg::S(11));
+            assert!(!st.masks.contains_key(&lo) && !st.other.contains_key(&lo));
+            st.mask_or_other(lo, hi).unwrap()
+        })
+        .collect();
+    assert_eq!(selects.len(), 2);
+    assert_ne!(selects[0], selects[1]);
+    emit_cs(PAIRS_SHARING_A_LOW_DWORD, true, 64, false).unwrap();
+
+    // 2. A Wave64 compare pair `s[10:11]` used in both `v_cndmask_b32` and `v_add_co_ci_u32`
+    //    still translates when `s11` is later overwritten and re-paired (`0f2e7d54`, `2e847f25`).
+    let cmp_repaired_unused = [
+        0xD4C4_000A,
+        0x0002_00A8, // v_cmp_gt_u32_e64 s[10:11], 40, v0
+        0xD501_0001,
+        0x0029_1480, // v_cndmask_b32_e64 v1, 0, 10, s[10:11]
+        0xD528_0C02,
+        0x002A_0280, // v_add_co_ci_u32 v2, s[12:13], 0, v1, s[10:11]
+        0xBE8B_0380, // s_mov_b32 s11, 0 (re-pairs s10 with a new high dword)
+        0x870E_7E0A, // s_and_b64 s[14:15], s[10:11], exec (makes s10 ambiguous in st.masks)
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xDC70_8000,
+        0x0002_0203, // global_store_dword v3, v2, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    emit_cs(&cmp_repaired_unused, true, 64, false).unwrap();
+
+    // 3. Reading the re-paired `(s10, new_s11)` (`Atom::Split(s10)` on an ambiguous low dword) in
+    //    `v_cndmask_b32` stays refused so lowering cannot borrow `v_cmp`'s high dword via `pair_high`.
+    let cmp_repaired_selected = [
+        0xD4C4_000A,
+        0x0002_00A8, // v_cmp_gt_u32_e64 s[10:11], 40, v0
+        0xD501_0001,
+        0x0029_1480, // v_cndmask_b32_e64 v1, 0, 10, s[10:11]
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xD501_0002,
+        0x0029_0280, // v_cndmask_b32_e64 v2, 0, 1, s[10:11] (re-paired Atom::Opaque)
+        0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xDC70_8000,
+        0x0002_0103, // global_store_dword v3, v1, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    let err = emit_cs(&cmp_repaired_selected, true, 64, false)
         .err()
         .map(|e| e.to_string())
         .unwrap_or_default();
@@ -4529,5 +5015,144 @@ fn code_table_buffer_rejects_swizzled_add_tid_non_buffer_and_stores() {
             ),
             "op={op:#x}: {err:?}"
         );
+    }
+}
+
+/// Data passed through a lane mask's register by swaps of three `s_xor_b32`, as the console
+/// compiler shuffles SGPRs: a mask (`s21`) and dword 7 of an eight-dword load of a buffer's
+/// descriptor (`s19`, a dword outside the descriptor: no host value) trade registers, then data
+/// (`s20`) and another mask (`s22`), then `s22` and `s19`, so `s19` ends with the data, read as
+/// data. The swaps' last XORs are copies, but the structure took any XOR with a mask for a mask,
+/// so the copy of the data in `s22`, and its copy in `s19`, were lane masks whose number was
+/// worked out through the XORs, the descriptor dword among them: refused, naming that dword
+/// (three world lighting programs, there through a join, as "a descriptor read only as data").
+/// The fast path still refuses it (the per-lane form keeps such copies masks): without the
+/// 32-lane host option, lockstep's condition, it stays refused. The value: the wave64 paired form
+/// below, which the test executor runs.
+#[test]
+fn data_swapped_through_a_mask_register_comes_back_as_data() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xF40C_0302,
+        0xFA00_0020, // s_load_dwordx8 s[12:19], s[4:5], 0x20 (the buffer is s[12:15])
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 offen
+        0xD4C4_0015,
+        0x0002_0090, // v_cmp_gt_u32 s21, 16, v0
+        0xD4C4_0016,
+        0x0002_0088, // v_cmp_gt_u32 s22, 8, v0
+        0x7E28_0500, // v_readfirstlane_b32 s20, v0 (the data)
+        0x7D88_0094, // v_cmp_gt_u32 vcc_lo, 20, v0
+        0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+        0x8913_1513, // s_xor_b32 s19, s19, s21
+        0x8915_1513, // s_xor_b32 s21, s19, s21 (s21: the load's dword 7)
+        0x8913_1513, // s_xor_b32 s19, s19, s21 (s19: the first mask)
+        0x8916_1416, // s_xor_b32 s22, s22, s20
+        0x8914_1416, // s_xor_b32 s20, s22, s20 (s20: the second mask)
+        0x8916_1416, // s_xor_b32 s22, s22, s20 (s22: the data)
+        0x8916_1316, // s_xor_b32 s22, s22, s19
+        0x8913_1316, // s_xor_b32 s19, s22, s19 (s19: the data)
+        0x8916_1316, // s_xor_b32 s22, s22, s19 (s22: the first mask)
+        0x7E04_0213, // v_mov_b32 v2, s19
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    // A raw UAV at table dword 0, the buffer read at dword 8.
+    let resources = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0)];
+    let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+    let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    // Without the native host's 32-lane option a refused 32-lane program does not run in lockstep.
+    let fast = translate_with(&container, Options::default()).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(fast.contains("a dword outside the descriptor"), "{fast:?}");
+    let made = translate_with(&container, Options { wave32_host: true, ..Options::default() });
+    assert!(made.is_ok(), "{:?}", made.err());
+}
+
+/// [`data_swapped_through_a_mask_register_comes_back_as_data`] in a wave64 program, swapped by
+/// `s_xor_b64` (dwords 6 and 7 of an eight-dword load of the output buffer's descriptor through two
+/// masks' registers), run in lockstep's paired form by the test executor: every lane stores the
+/// data, 1000 plus the first lane's thread id (`v5`, read by `v_readfirstlane_b32`) plus the 5 of
+/// its high dword: 1005 in the first console wave, 1069 in the second. Before,
+/// refused for the descriptor dword the copies' numbers were worked out through.
+#[test]
+fn data_swapped_through_mask_registers_holds_the_data_in_paired_lockstep() {
+    let body = [
+        0xF40C_0301,
+        0xFA00_0000, // s_load_dwordx8 s[12:19], s[2:3], 0 (s[18:19] outside the descriptor)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xD4C4_0016,
+        0x0002_0090, // v_cmp_gt_u32 s[22:23], 16, v0
+        0xD4C4_0018,
+        0x0002_0088, // v_cmp_gt_u32 s[24:25], 8, v0
+        0x4A0A_00FF,
+        0x0000_03E8, // v_add_nc_u32 v5, 1000, v0
+        0x7E28_0505, // v_readfirstlane_b32 s20, v5
+        0xBE95_0385, // s_mov_b32 s21, 5 (s[20:21]: the data)
+        0x3608_00BF, // v_and_b32 v4, 63, v0 (the lane in its console wave)
+        0x7D88_0894, // v_cmp_gt_u32 vcc, 20, v4
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        0x8992_1612, // s_xor_b64 s[18:19], s[18:19], s[22:23]
+        0x8996_1612, // s_xor_b64 s[22:23], s[18:19], s[22:23]
+        0x8992_1612, // s_xor_b64 s[18:19], s[18:19], s[22:23] (s[18:19]: the first mask)
+        0x8998_1418, // s_xor_b64 s[24:25], s[24:25], s[20:21]
+        0x8994_1418, // s_xor_b64 s[20:21], s[24:25], s[20:21]
+        0x8998_1418, // s_xor_b64 s[24:25], s[24:25], s[20:21] (s[24:25]: the data)
+        0x8998_1218, // s_xor_b64 s[24:25], s[24:25], s[18:19]
+        0x8992_1218, // s_xor_b64 s[18:19], s[24:25], s[18:19] (s[18:19]: the data)
+        0x8998_1218, // s_xor_b64 s[24:25], s[24:25], s[18:19]
+        0x7E04_0212, // v_mov_b32 v2, s18
+        0x4A04_0413, // v_add_nc_u32 v2, s19, v2
+    ];
+    let options = Options { wave32_host: true, paired_waves: true, ..Default::default() };
+    let l = super::console_tests::lower_body_options(&body, 128, 0, options).unwrap();
+    for reverse in [false, true] {
+        let got = l.values.as_ref().unwrap().run_paired(64, reverse);
+        // Each console wave's first lane: thread 0, then thread 64; lanes 20 and up store nothing.
+        for (id, &x) in got.output.iter().enumerate() {
+            let want = if id % 64 < 20 { 1005 + id as u32 / 64 * 64 } else { 0xcccc_cccc };
+            assert_eq!(x, want, "thread {id}, reverse {reverse}");
+        }
+    }
+}
+
+/// [`structure`]'s `a_swap_copy_of_a_loop_join_stays_a_mask_in_lockstep` in a wave64 program run
+/// in lockstep's paired form: `s[12:13]`, a swap's copy of `s[10:11]` joined at the loop header
+/// (0 before the loop, the compare of the lanes below 16 round the back edge), is that compare
+/// after the loop's four trips, and EXEC from it keeps the lanes below 16 of each console wave.
+/// The value only: it is the same with the copy taken for data (lockstep gives a join the number
+/// its edge brought, here the compare's ballot), so this passes without `loop_judged` too.
+#[test]
+fn a_swap_copy_of_a_loop_join_is_the_mask_the_back_edge_brings_in_paired_lockstep() {
+    let body = [
+        0xBE8A_0480, // s_mov_b64 s[10:11], 0
+        0xBE8E_0380, // s_mov_b32 s14, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x3608_00BF, // v_and_b32 v4, 63, v0 (the lane in its console wave)
+        0xD4C4_000C,
+        0x0002_0890, // LOOP: v_cmp_gt_u32 s[12:13], 16, v4
+        0x898A_0C0A, // s_xor_b64 s[10:11], s[10:11], s[12:13]
+        0x898C_0C0A, // s_xor_b64 s[12:13], s[10:11], s[12:13] (s[12:13]: the join of s[10:11])
+        0x898A_0C0A, // s_xor_b64 s[10:11], s[10:11], s[12:13] (s[10:11]: the compare)
+        0x800E_810E, // s_add_u32 s14, s14, 1
+        0xBF0A_840E, // s_cmp_lt_u32 s14, 4
+        0xBF85_FFF8, // s_cbranch_scc1 LOOP
+        0xBE90_240C, // s_and_saveexec_b64 s[16:17], s[12:13]
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+    ];
+    let options = Options { wave32_host: true, paired_waves: true, ..Default::default() };
+    let l = super::console_tests::lower_body_options(&body, 128, 0, options).unwrap();
+    for reverse in [false, true] {
+        let got = l.values.as_ref().unwrap().run_paired(64, reverse);
+        for (id, &x) in got.output.iter().enumerate() {
+            assert_eq!(x, u32::from(id % 64 < 16), "thread {id}, reverse {reverse}");
+        }
     }
 }

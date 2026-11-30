@@ -33,6 +33,9 @@ fn main() {
     let mut options = Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
     // BAREMETAL_PAIRED_WAVES as the game reads it (`native::shaders::paired_waves`): on unless 0.
     options.paired_waves = std::env::var("BAREMETAL_PAIRED_WAVES").ok().is_none_or(|v| v.trim() != "0");
+    // BAREMETAL_BARRIER_FENCE as the game reads it (`native::shaders::barrier_fence`).
+    options.barrier_fence = baremetal_shader::emit::BarrierFence::from_switch(std::env::var("BAREMETAL_BARRIER_FENCE").ok().as_deref())
+        .unwrap_or_else(|e| panic!("BAREMETAL_BARRIER_FENCE: {e}"));
     while let Some(a) = args.next() {
         let mut number = || args.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| usage());
         match a.as_str() {

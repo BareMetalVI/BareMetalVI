@@ -136,6 +136,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "baremetal-backend",
+ "baremetal-core",
  "baremetal-formats",
  "baremetal-metal",
  "baremetal-pipeline",
@@ -190,6 +191,7 @@ name = "baremetal-metal"
 version = "0.1.0"
 dependencies = [
  "baremetal-backend",
+ "baremetal-core",
  "baremetal-shader",
  "blake3",
  "block2",
@@ -254,6 +256,7 @@ dependencies = [
 name = "baremetal-shader"
 version = "0.1.0"
 dependencies = [
+ "baremetal-core",
  "miniz_oxide",
  "thiserror",
  "windows",

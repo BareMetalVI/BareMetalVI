@@ -21,22 +21,6 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-static COUNT_DISPLAYED: AtomicBool = AtomicBool::new(false);
-static HAS_DRAWABLE: AtomicBool = AtomicBool::new(false);
-static DISPLAYED: AtomicU64 = AtomicU64::new(0);
-
-/// Enable presentation feedback for the optional window HUD.
-pub fn enable_display_stats() {
-    COUNT_DISPLAYED.store(true, Ordering::Relaxed);
-}
-
-/// None until Metal has received a drawable for presentation.
-pub fn displayed_frames() -> Option<u64> {
-    HAS_DRAWABLE.load(Ordering::Relaxed).then(|| DISPLAYED.load(Ordering::Relaxed))
-}
-
 /// Draws a texture over the whole target. Compiled by Metal's own compiler at run time (this is
 /// the one shader of the backend that is not converted DXIL).
 const SHADER: &str = r#"
@@ -445,17 +429,6 @@ impl PresentBackend for Metal {
             }
             e.endEncoding();
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
-            if COUNT_DISPLAYED.load(Ordering::Relaxed) {
-                let presented = block2::RcBlock::new(|item: std::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
-                    // SAFETY: Metal supplies the live drawable to its presentation callback.
-                    if unsafe { item.as_ref() }.presentedTime() > 0.0 {
-                        DISPLAYED.fetch_add(1, Ordering::Relaxed);
-                    }
-                });
-                // SAFETY: Metal copies the block until it delivers presentation feedback.
-                unsafe { drawable.addPresentedHandler(&*presented as *const _ as *mut _) };
-                HAS_DRAWABLE.store(true, Ordering::Relaxed);
-            }
             cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
             cb.commit();
             if counting_green() {

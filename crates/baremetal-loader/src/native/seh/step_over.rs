@@ -72,6 +72,9 @@ unsafe fn step_over_pool(ctx: &mut Context, rec: &ExceptionRecord) -> bool {
             "stepped over the title's pool breakpoint (BAREMETAL_STEP_OVER=pool)"
         );
     }
+    // #28: which pool is empty, from the first trap's registers and stack.
+    #[cfg(target_arch = "x86_64")]
+    super::super::pool_trace::at_trap(ctx, at);
     true
 }
 

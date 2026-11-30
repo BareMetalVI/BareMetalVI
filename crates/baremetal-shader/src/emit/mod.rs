@@ -333,6 +333,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_NO_LOCKSTEP",
     "BAREMETAL_NO_CONSOLE_FLOW",
     "BAREMETAL_EXPORT_INTERLEAVED",
+    "BAREMETAL_STALE_JOINS",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -464,12 +465,49 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// The `dx.op.barrier` form of a group barrier that orders both LDS and UAV memory (an `s_barrier`
+/// in a program that writes UAVs, and the barriers the translator adds there). Apple's Metal Shader
+/// Converter lowers the combined mode `1|2|8` to an atomic fence on device, thread-group and
+/// texture memory, then an execution-only rendezvous; `1|8` to a rendezvous with the thread-group
+/// memory flag (#323, `docs/native-host-2.md`). An A/B switch: the native host sets it from
+/// `BAREMETAL_BARRIER_FENCE`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BarrierFence {
+    /// `1|2|8`, except LDS-only `1|8` for the barriers of the console schedule reached by the
+    /// split-LDS retry (#313).
+    #[default]
+    Translator,
+    /// `1|2|8` at every such barrier, the split-LDS retry's included (as before #313).
+    Combined,
+    /// `1|8` at every such barrier: no UAV fence.
+    LdsOnly,
+    /// A UAV fence alone (`2`), then `1|8`: the device fence before a rendezvous that keeps the
+    /// thread-group memory flag, with no second rendezvous.
+    Split,
+}
+
+impl BarrierFence {
+    /// The form a switch value names: unset or empty is [`Self::Translator`]; `combined`, `lds`
+    /// and `split` the others. Another value is an error naming it.
+    pub fn from_switch(value: Option<&str>) -> Result<BarrierFence, String> {
+        match value.map(str::trim) {
+            None | Some("") => Ok(BarrierFence::Translator),
+            Some("combined") => Ok(BarrierFence::Combined),
+            Some("lds") => Ok(BarrierFence::LdsOnly),
+            Some("split") => Ok(BarrierFence::Split),
+            Some(other) => Err(format!("{other:?} is not combined, lds or split")),
+        }
+    }
+}
+
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
     /// Disable the acyclic multi-console-wave if-conversion fallback (round 1).
     /// Kept in Options so a cached success cannot bypass the refusal switch.
     pub no_if_convert: bool,
+    /// The form of group barriers that fence both LDS and UAVs ([`BarrierFence`]).
+    pub barrier_fence: BarrierFence,
     /// Disable the noncommunicating multi-wave loop fallback (round 2).
     pub no_sync_loops: bool,
     /// Disable the LDS/extended-atomic/large-group fallback (round 3).
@@ -734,9 +772,79 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, ShaderError> {
+    if paired_first(native, p, st, &options) {
+        // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
+        // Only the fast translation or the paired form itself is taken here, never the rest of
+        // `emit_retried`'s chain (the per-lane scalar join shortcut, unrolled loops, lockstep with
+        // barriers in group loops): for anything else the options as given decide, as before.
+        let paired = Options { no_comm_waves: true, ..options };
+        match emit_fast(c, native, p, st, io, res, paired, keep, fit) {
+            Ok(s) => return Ok(s),
+            Err(ShaderError::Unsupported { .. }) => {
+                if let Ok(s) = lockstep::retry(c, native, p, io, res, paired, false) {
+                    return Ok(s);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    emit_retried(c, native, p, st, io, res, options, keep, fit)
+}
+
+/// Whether a program the communicating schedule may take (round 3: LDS, title barriers or
+/// atomics in a wave64 group of several console waves on a 32-lane host) tries lockstep's paired
+/// form first. Both run every console wave's branches alike, but the schedule makes each
+/// exchange between the two host halves of a console wave a group rendezvous (two barriers and a
+/// slot store and load per thread), while the paired form holds both halves in one host thread
+/// and needs no barrier of its own: one 16x16 world reduction with 22 first-lane reads took
+/// 10.86 ms a dispatch through the schedule (#334; docs/native-host-2.md, "Paired form before the
+/// communicating schedule"). The schedule stays the fallback for what the paired form refuses
+/// (a title barrier its waves may reach unevenly, for one).
+///
+/// Programs with an atomic keep the schedule (`lower::atomic`: buffer, global and image atomics,
+/// and every LDS instruction other than a plain read, write, swizzle or permute, so LDS atomics
+/// such as `ds_add_u32`, `ds_append`/`ds_consume`, GWS and ordered count): no Metal test covers
+/// the paired form's atomics in a group of several console waves yet, and none of them was
+/// measured slow.
+fn paired_first(native: &NativeProgram, p: &ir::Program, st: &structure::Structured, options: &Options) -> bool {
+    let crate::native::StageIo::Cs(cs) = &native.io else { return false };
+    let lanes = cs.threads.iter().product::<u32>();
+    !options.no_comm_waves
+        && options.paired_waves
+        && native.wave64
+        && lanes > 64
+        && lockstep::fits(native, st, options)
+        && lower::communicates(native, p)
+        && !p.blocks.iter().flat_map(|b| &b.insts).any(lower::atomic)
+}
+
+/// [`emit_kept`] with `options` as they are: [`emit_plain`], then lockstep's swap retry.
+#[allow(clippy::too_many_arguments)]
+fn emit_retried(
+    c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
+    io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
+) -> Result<HostShader, ShaderError> {
+    let r = emit_plain(c, native, p, st, io, res, options, keep, fit);
+    // Last, swaps judged by what they give back (`structure::lockstep_swaps`), only where every
+    // other way refuses, so what translated without it keeps its output (#221's review). Still
+    // refused: the earlier reason.
+    match r {
+        Err(e @ ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
+            lockstep::retry(c, native, p, io, res, options, true).map_err(|_| e)
+        }
+        r => r,
+    }
+}
+
+/// [`emit_retried`] without its swap retry: the fast path, lockstep, and the barrier fallbacks.
+#[allow(clippy::too_many_arguments)]
+fn emit_plain(
+    c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
+    io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
+) -> Result<HostShader, ShaderError> {
     let r = match emit_fast(c, native, p, st, io, res, options, keep, fit) {
         Err(ShaderError::Unsupported { what, .. }) if lockstep::fits(native, st, &options) => {
-            let r = lockstep::retry(c, native, p, io, res, options);
+            let r = lockstep::retry(c, native, p, io, res, options, false);
             if r.is_err() && what == lower::SCALAR_LANE_JOIN {
                 // shortcut: lanes that skipped an arm keep their own edge's scalar there, which
                 // is not the console's; until lockstep takes these programs it is what they had.
@@ -756,7 +864,26 @@ fn emit_kept(
             if native.stage == HwStage::Cs
                 && (what == lower::UNPROVED_TITLE_BARRIER || what == lockstep::UNEVEN_BARRIER) =>
         {
-            unrolled(c, native, options, keep, fit).map_or(r, Ok)
+            // Last, when the unroller cannot take the loop (a trip count that is not made of
+            // constants): lockstep with barriers in loops the whole group runs alike (#273). The
+            // first unproved barrier stays the diagnostic if this retry also refuses a barrier.
+            unrolled(c, native, options, keep, fit).map_or_else(
+                || {
+                    if what != lockstep::UNEVEN_BARRIER || lockstep::GROUP_LOOPS.get() {
+                        return r;
+                    }
+                    lockstep::GROUP_LOOPS.set(true);
+                    let looped = lockstep::retry(c, native, p, io, res, options, false);
+                    lockstep::GROUP_LOOPS.set(false);
+                    // Once all the barriers are proved, report any remaining lowering
+                    // failure at its own instruction. Keep the first unproved barrier otherwise.
+                    match looped {
+                        Err(ShaderError::Unsupported { what: lockstep::UNEVEN_BARRIER, .. }) => r,
+                        result => result,
+                    }
+                },
+                Ok,
+            )
         }
         r => r,
     }
@@ -775,7 +902,8 @@ fn unrolled(
     let st = st.ok()?;
     let res = resource::track_graphics(&p, &native.layout, native.stage, Some(&st), options.zero_copy_memory).ok()?;
     let io = io::raise_graphics(&p, &native, graphics::is_guessed(c)).ok()?;
-    emit_kept(c, &native, &p, &st, &io, &res, options, keep, fit).ok()
+    // The swap retry stays `emit_kept`'s last step, after this and #273's loop rule.
+    emit_plain(c, &native, &p, &st, &io, &res, options, keep, fit).ok()
 }
 
 /// [`emit_with`] without the lockstep fallback, preserving linked signatures.
@@ -2230,6 +2358,93 @@ mod tests {
         program(&[]).unwrap();
         let e = program(&[0xBEFE_0300]).unwrap_err(); // s_mov_b32 exec_lo, s0
         assert!(e.to_string().contains("a conditional export"), "{e}");
+    }
+
+    /// A wave32 pixel program of `words` (its `v0` is the pixel's position X), lowered.
+    fn lower_pixel_words(words: &[u32]) -> lower::Lowered {
+        let native = super::NativeProgram {
+            stage: super::HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: crate::native::StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 1 << 8, // v0 = Position.x
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let target = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![position],
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+            mesh_fit: Default::default(),
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: false,
+            zero_copy_memory: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            bvh_no_hit: false,
+            view_marks: false,
+        })
+        .expect("lower")
+    }
+
+    /// `v_readfirstlane_b32` of a non-uniform VGPR (`v0`) under a narrowed EXEC with no branch
+    /// around it (a `v_cmpx` guard): `Lower::split_first_lane` takes it, so a helper lane inside
+    /// the guard takes its own value instead of EXEC's first lane's, which the host's ballot never
+    /// names, and one outside keeps the first lane's (#147). Before, this arm returned the first
+    /// lane's value in every lane.
+    #[test]
+    fn a_helper_lane_reads_its_own_value_under_a_narrowed_first_lane_read() {
+        let l = lower_pixel_words(&[
+            0x7C22_0080, // v_cmpx_lt_f32 exec, 0, v0 (narrows EXEC, no branch)
+            0x7E02_0500, // v_readfirstlane_b32 s1, v0
+            0x7E08_0201, // v_mov_b32 v4, s1
+            0xF800_180F,
+            0x0404_0404, // exp mrt0, v4, v4, v4, v4 done vm
+            0xBF81_0000, // s_endpgm
+        ]);
+        assert_eq!(l.helper_lane_calls, 1, "a helper lane must read its own value, not EXEC's first lane's");
+        assert_eq!(l.helper_lane_inside, 1, "only inside the read's guard");
     }
 
     /// The compiler reuses the j register (`v_mov` under a kill's EXEC) and

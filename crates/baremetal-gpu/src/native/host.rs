@@ -152,6 +152,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     buffers: RefCell<HashMap<usize, Rc<B::Buffer>>>,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
     aliases: TitleAliases<B::Buffer>,
+    /// New small and large wraps since the alias cache was last trimmed.
+    new_aliases: Cell<[usize; 2]>,
     /// The pool table's mappings as [`Self::mapping_list`] last read them, and their generation.
     maps: RefCell<Option<(u64, Rc<[Mapping]>)>>,
     /// Pools released whose buffers went, not yet taken by [`Self::released_pools`].
@@ -589,6 +591,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             memory,
             buffers: RefCell::default(),
             aliases: RefCell::default(),
+            new_aliases: Cell::default(),
             released: RefCell::default(),
             held_pools: RefCell::default(),
             followed: Cell::new(0),
@@ -1345,9 +1348,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
     // resource reads zeros only at its unmapped tiles (D3D12 tier 2); give such a range a wrap of
     // its own with zero pages in the holes if a title reads a view it maps sparsely.
     fn title_alias(&self, addr: u64, len: u64) -> Option<(Rc<B::Buffer>, *const u8, u64)> {
-        // Wraps kept for reuse: the heap entries that show one keep it alive themselves.
-        const KEPT_SMALL: usize = 1024;
-        const KEPT_LARGE: usize = 64;
         const LARGE_BYTES: u64 = 16 << 20;
         static USE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let (base, end) = Self::alias_range(addr, len)?;
@@ -1396,45 +1396,54 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         let large = end - base >= LARGE_BYTES;
-        let mut aliases = self.aliases.borrow_mut();
-        let over = if large {
-            aliases.keys().filter(|&&(b, e)| e - b >= LARGE_BYTES).count() >= KEPT_LARGE
-        } else {
-            aliases.len() >= KEPT_SMALL
-        };
-        if over {
-            // Only a wrap no heap entry shows goes: one that is shown would be made again, and the
-            // entry's copy would stay alive beside it.
-            let shown: std::collections::HashSet<(u64, u64, u64)> = self
-                .heaps
-                .borrow()
-                .iter()
-                .flat_map(|h| {
-                    h.title_views
-                        .borrow()
-                        .values()
-                        .filter_map(|&(a, l, s)| Some((Self::alias_range(a, l)?, s?)))
-                        .map(|((b, e), s)| (b, e, s))
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            if let Some(&oldest) = aliases
-                .iter()
-                .filter(|&(&(b, e), &(s, _, _, _))| {
-                    (e - b >= LARGE_BYTES) == large && !shown.contains(&(b, e, s))
-                })
-                .min_by_key(|(_, (_, _, used, _))| *used)
-                .map(|(k, _)| k)
-            {
-                aliases.remove(&oldest);
-            }
-        }
-        aliases.insert((base, end), (sig, generation, now, buf.clone()));
+        self.prune_aliases(large);
+        self.aliases.borrow_mut().insert((base, end), (sig, generation, now, buf.clone()));
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::info!(addr = format!("{addr:#x}"), len, "a buffer view not linear in its pool reads the title's own mapping (first time)");
         });
         Some((buf, addr as *const u8, sig))
+    }
+
+    fn prune_aliases(&self, large: bool) {
+        const LIMITS: [usize; 2] = [1024, 64];
+        const LARGE_BYTES: u64 = 16 << 20;
+        const BATCH: [usize; 2] = [128, 4];
+        let mut new = self.new_aliases.get();
+        new[usize::from(large)] += 1;
+        if new[0] < BATCH[0] && new[1] < BATCH[1] {
+            self.new_aliases.set(new);
+            return;
+        }
+        self.new_aliases.set([0; 2]);
+        let mut aliases = self.aliases.borrow_mut();
+        let mut counts = [0usize; 2];
+        for &(base, end) in aliases.keys() {
+            counts[usize::from(end - base >= LARGE_BYTES)] += 1;
+        }
+        if counts[0] < LIMITS[0] && counts[1] < LIMITS[1] {
+            return;
+        }
+        // Keep any wrap already named by a descriptor so other descriptors can reuse it.
+        let mut shown = std::collections::HashSet::new();
+        for heap in self.heaps.borrow().iter() {
+            shown.extend(heap.title_views.borrow().values().filter_map(|&(addr, len, sig)| {
+                Some((Self::alias_range(addr, len)?, sig?))
+            }));
+        }
+        let mut unused = [Vec::new(), Vec::new()];
+        for (&range, &(sig, _, used, _)) in aliases.iter() {
+            if !shown.contains(&(range, sig)) {
+                unused[usize::from(range.1 - range.0 >= LARGE_BYTES)].push((used, range));
+            }
+        }
+        for (class, unused) in unused.iter_mut().enumerate() {
+            unused.sort_unstable();
+            let excess = counts[class].saturating_sub(LIMITS[class] - 1);
+            for (_, range) in unused.iter().take(excess) {
+                aliases.remove(range);
+            }
+        }
     }
 
     /// The whole 16 KiB host pages a wrap of `[addr, addr + len)` covers (the alignment the
@@ -1702,6 +1711,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.dropped.borrow().get(&key).map_or(0, |&(d, _)| d)
     }
 
+    /// `key`'s host level 0 for a readback, the title's level 0 being `w` x `h`: the title level it
+    /// holds ([`Self::dropped_count`]) and that level's size. Reading the title's size from a
+    /// texture made without its top level filled only a quarter of the image.
+    ///
+    /// This and [`Self::host_level`] are the only places a readback maps the title's levels to
+    /// the host texture's. Pass the title's size (`Title::title_desc`), never a host size: halving
+    /// a host size again read a quarter of the level.
+    pub(crate) fn top_level(&self, key: usize, w: usize, h: usize) -> (usize, usize, usize) {
+        let top = self.dropped_count(key);
+        (top, (w >> top).max(1), (h >> top).max(1))
+    }
+
+    /// The host level of `key` that holds title level `mip`: `mip` less [`Self::dropped_count`],
+    /// `None` for a level the host texture lacks. Read by the title's index, a texture made without
+    /// its top level gave the next smaller level, and past its last level Metal asserted
+    /// ("Specified mipmap level OOB").
+    #[cfg(target_os = "macos")]
+    pub(crate) fn host_level(&self, key: usize, mip: usize) -> Option<usize> {
+        mip.checked_sub(self.dropped_count(key))
+    }
+
     /// Writes again every heap entry that shows texture `key`, and every entry cleared when the
     /// texture last at that key was given up, from the record the title has there now. Entries
     /// are otherwise written only when the title writes their record or a bound table spans
@@ -1747,7 +1777,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return None;
         }
         match crate::descriptor::view_record(record)? {
-            View::Shader(r, _) => texture_info_of(r).map(|_| (r, None)),
+            // What `texture_info_of` would answer, without building the layout each time (#345).
+            View::Shader(r, _) => {
+                let r_obj = r as crate::object::This;
+                (crate::resource::is_resource(r_obj) && crate::resource::is_texture_described(r_obj)).then_some((r, None))
+            }
             View::Placed(false, res, d) if res[0] > 1 => {
                 let address = u64::from(d[10]) | u64::from(d[11]) << 32;
                 Some((super::textures::placed_key(address, &res), Some((address, res))))
@@ -1777,13 +1811,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if index >= heap.count {
             return ([0; 12], "out");
         }
-        let handle = heap.start + index as u64 * Self::step(heap.kind);
-        let rec = if self.records_readable(heap) {
-            // SAFETY: the heap's whole range is readable, and `index` is inside it.
-            unsafe { record_loaded(handle) }
-        } else {
-            record_at(handle)
-        };
+        let rec = self.entry_record(heap, index);
         let status = match heap.mirrored.borrow().get(&index) {
             None if heap.pending_mirror.borrow().contains_key(&index) => "mir=pending",
             None => "mir=none",
@@ -1800,15 +1828,37 @@ impl<B: DescriptorBackend> NativeHost<B> {
         (rec, status)
     }
 
+    /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or past
+    /// the heap): what [`Self::entry_mirror_status`] reads, without looking up the mirror.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn entry_record(&self, heap: &NativeHeap<B>, index: usize) -> [u8; 12] {
+        if index >= heap.count {
+            return [0; 12];
+        }
+        let handle = heap.start + index as u64 * Self::step(heap.kind);
+        if self.records_readable(heap) {
+            // SAFETY: the heap's whole range is readable, and `index` is inside it.
+            unsafe { record_loaded(handle) }
+        } else {
+            record_at(handle)
+        }
+    }
+
     /// Title address and byte length of a buffer view in entry `index` of `heap`.
     #[cfg(target_os = "macos")]
     pub(crate) fn entry_buffer(&self, heap: &NativeHeap<B>, index: usize) -> Option<(u64, u32)> {
-        let (rec, _) = self.entry_mirror_status(heap, index, None);
+        let rec = self.entry_record(heap, index);
         if &rec[..4] != b"vVIE" {
             return None;
         }
-        let view = crate::descriptor::view_record(rec)?;
-        match decode(&view, &self.resources.borrow())? {
+        self.view_buffer(&crate::descriptor::view_record(rec)?)
+    }
+
+    /// Title address and byte length of the buffer `view` shows ([`Self::entry_buffer`] for a
+    /// view already decoded from the entry's record).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn view_buffer(&self, view: &crate::descriptor::View) -> Option<(u64, u32)> {
+        match decode(view, &self.resources.borrow())? {
             Decoded::Buffer { addr, size } if addr != 0 && size != 0 => Some((addr, size)),
             _ => None,
         }
@@ -2792,7 +2842,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         B: 'a,
     {
         use crate::descriptor::View;
-        let (mut tables, mut named) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        let mut tables = Vec::new();
         for cmd in lists.flat_map(|l| &l.cmds) {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
@@ -2801,28 +2851,63 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             for (slot, r) in root.iter().enumerate() {
                 let Some(Root::Table(h, at)) = r else { continue };
-                let span = Self::table_span(h, slot, *at, binding);
-                if h.kind != HeapKind::Resource || !tables.insert((h.start, span.clone())) {
-                    continue;
-                }
-                let step = Self::step(h.kind) as usize;
-                let mut records = vec![0u8; span.len() * step];
-                if !super::safe_read((h.start + (span.start * step) as u64) as *const u8, &mut records) {
-                    continue;
-                }
-                for (i, record) in records.chunks(step).enumerate() {
-                    if record[..12] == [0; 12] {
-                        continue;
+                if h.kind == HeapKind::Resource {
+                    let span = Self::table_span(h, slot, *at, binding);
+                    if !span.is_empty() {
+                        tables.push((h.start, span.start, span.end));
                     }
-                    match crate::descriptor::view(h.start + ((span.start + i) * step) as u64) {
-                        Some(View::Shader(r, _) | View::Unordered(r, ..)) => named.insert(r),
-                        Some(View::Placed(_, res, d)) => {
-                            named.insert(super::textures::placed_key(u64::from(d[10]) | u64::from(d[11]) << 32, &res))
-                        }
-                        _ => continue,
-                    };
                 }
             }
+        }
+        tables.sort_unstable();
+        tables.dedup();
+        let mut named = std::collections::HashSet::new();
+        let mut records = Vec::new();
+        let mut views = None;
+        let step = Self::step(HeapKind::Resource) as usize;
+        let mut scan = |heap: u64, start: usize, end: usize| {
+            records.resize((end - start) * step, 0);
+            if !super::safe_read((heap + (start * step) as u64) as *const u8, &mut records) {
+                return false;
+            }
+            for record in records.chunks_exact(step).filter(|r| r[..12] != [0; 12]) {
+                let record: [u8; 12] = record[..12].try_into().expect("12 bytes");
+                let views = views.get_or_insert_with(crate::descriptor::view_records);
+                if let Ok(v) = views.get(record) {
+                    match v {
+                        View::Shader(r, _) | View::Unordered(r, ..) => {
+                            named.insert(*r);
+                        }
+                        View::Placed(_, res, d) => {
+                            named.insert(super::textures::placed_key(
+                                u64::from(d[10]) | u64::from(d[11]) << 32,
+                                res,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            true
+        };
+        let mut first = 0;
+        while let Some(&(heap, start, mut end)) = tables.get(first) {
+            let mut next = first + 1;
+            // Overlapping tables across shaders may have different lengths but name the same
+            // entries. Read their union once, falling back to each table if a page is unmapped.
+            while let Some(&(next_heap, next_start, next_end)) = tables.get(next) {
+                if next_heap != heap || next_start > end {
+                    break;
+                }
+                end = end.max(next_end);
+                next += 1;
+            }
+            if !scan(heap, start, end) && next - first > 1 {
+                for &(heap, start, end) in &tables[first..next] {
+                    scan(heap, start, end);
+                }
+            }
+            first = next;
         }
         named
     }
@@ -2850,6 +2935,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut causes = super::descriptor_trace::Causes::default();
             let step = Self::step(h.kind) as usize;
             let end = Self::table_span(h, slot, *at, binding).end;
+            // The trace (#15): how far the shaders can read this table when they are all known,
+            // what the draw needs of it (as far as they read, even past what is checked), and the
+            // attempts past that bound.
+            let reach = if trace {
+                super::descriptor_trace::known_reach(h.kind == HeapKind::Resource, binding, slot)
+            } else {
+                None
+            };
+            let past_from = reach.map(|n| at.saturating_add(n).min(end));
+            if trace {
+                let needed_end = reach.map_or(end, |n| at.saturating_add(n).min(h.count));
+                super::descriptor_trace::needed(h.start, (*at, needed_end));
+            }
+            let mut past = Vec::new();
             if heap_set_trace().is_some() {
                 let frame = (crate::frame::current() as u32).saturating_add(1);
                 let mut used = h.used.borrow_mut();
@@ -2906,6 +3005,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // Asked before the mirror below replaces the stamp or the pending attempt.
                 if trace {
                     causes.add(self.remirror_cause(h, index, read.then_some(record), pool_gen, res_gen));
+                    if past_from.is_some_and(|from| index >= from) {
+                        past.push(index);
+                    }
                 }
                 if super::silent::on() {
                     super::silent::used("table-view", program, slot as u32);
@@ -3015,6 +3117,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }) { self.clean_tables.mark(table, dependencies); }
             causes.reads_failed = reads_failed;
             super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
+            if let Some(from) = past_from {
+                super::descriptor_trace::past_bound(h.start, (end - from) as u64, &past);
+            }
         }
     }
 
@@ -3750,7 +3855,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// how many of the entries hold no view at all. `limits`: entries per table slot (else 24).
     /// `binding`: the shader's, for which entries a submission mirrors ([`Self::table_span`]).
     #[cfg(target_os = "macos")]
-    pub(super) fn pass_views(&self, root: &[Option<Root<B>>], limits: &[(u8, usize)], binding: Option<&Binding>) -> (Vec<String>, Vec<String>, usize, Vec<usize>) {
+    /// The views of each resource table at `root`: as many entries as `limits` gives its slot (24 when
+    /// `limits` is empty). Past entry `reads_past`, only views the shader can write are listed.
+    pub(super) fn pass_views(&self, root: &[Option<Root<B>>], limits: &[(u8, usize)], binding: Option<&Binding>, reads_past: usize) -> (Vec<String>, Vec<String>, usize, Vec<usize>) {
         use crate::descriptor::View;
         let (mut reads, mut writes, mut none, mut keys) = (Vec::new(), Vec::new(), 0usize, Vec::new());
         let d = |r: usize, i: Option<super::textures::TextureInfo>| match i {
@@ -3771,7 +3878,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if h.kind != HeapKind::Resource {
                 continue;
             }
-            let n = limits.iter().filter(|(s, _)| *s as usize == slot).map(|(_, n)| *n).max().unwrap_or(if limits.is_empty() { 24 } else { 0 });
+            let n = listed_entries(limits, slot);
             // Not past the heap's end; entries the shader names beyond it are counted.
             let past = n.saturating_sub(h.count.saturating_sub(*at));
             if past > 0 {
@@ -3779,7 +3886,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             for k in 0..n.min(h.count.saturating_sub(*at)) as u64 {
                 let handle = h.start + (*at as u64 + k) * Self::step(HeapKind::Resource);
-                let (r0, w0) = (reads.len(), writes.len());
+                let (r0, w0, k0) = (reads.len(), writes.len(), keys.len());
                 match crate::descriptor::view(handle) {
                     Some(View::Shader(r, desc)) => match texture_info_of(r) {
                         Some(i) => { keys.push(r); reads.push(format!("{slot}.{k}={}{}", d(r, Some(i)), desc.as_ref().map(clamp).unwrap_or_default())); }
@@ -3829,6 +3936,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(_) => {}
                     None => none += 1,
                 }
+                if !listed_read(k, reads_past) && reads.len() > r0 {
+                    reads.truncate(r0);
+                    keys.truncate(k0);
+                    continue;
+                }
                 // Whether the host's mirror of the entry (what the GPU reads) was made from the
                 // record title memory holds now (#43: the title copies records with plain stores).
                 // A null view reads zeros whatever the mirror holds, so it gets no note; nor does an
@@ -3875,7 +3987,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Cmd::Dispatch { root, pso, .. } => (root, Vec::new(), pso.binding.as_ref()),
             _ => return,
         };
-        let (reads, writes, _, _) = self.pass_views(root, &limits, binding);
+        let (reads, writes, _, _) = self.pass_views(root, &limits, binding, usize::MAX);
         let changed = changed_entries(note, reads.iter().chain(&writes));
         if !changed.is_empty() {
             eprintln!("PASSSUB exec={exec} li={li} ci={ci} changed={changed:?}");
@@ -4065,6 +4177,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     }
                     if let Some(Res::Texture(t)) = self.resources.borrow().get(&key) {
+                        let (_, w, hh) = self.top_level(key, w, hh);
+                        let mut px = vec![0u8; w * hh];
                         self.backend.read_texture(t, 0, 0, &mut px, w, w * hh);
                         ppm(format!("{key:x}_host.ppm"), w, hh, &grey(&px), false);
                     }
@@ -4085,6 +4199,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     ppm(format!("c{n}_{k}_title.ppm"), w, hh, &px, bgra);
                 }
                 if let Some(Res::Texture(t)) = self.resources.borrow().get(&key) {
+                    let (_, w, hh) = self.top_level(key, w, hh);
+                    let mut px = vec![0u8; w * hh * 4];
                     self.backend.read_texture(t, 0, 0, &mut px, w * 4, w * hh * 4);
                     ppm(format!("c{n}_{k}_host.ppm"), w, hh, &px, bgra);
                 }
@@ -4375,6 +4491,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.trace_draw(root, pso.binding.as_ref(), true);
                 self.trace_root_span(root, pso.binding.as_ref(), groups);
                 self.remirror_tables(root, pso.binding.as_ref());
+                super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
                 self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 match &pso.binding {
                 Some(b) => {
@@ -4431,6 +4548,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.trace_draw(root, binding.as_deref(), false);
                 }
                 self.remirror_tables(root, binding.as_deref());
+                super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), binding.as_deref());
                 self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
                 self.trace_root_span(root, binding.as_deref(), &[0; 3]);
                 self.trace_content(root, vertex, call, binding.as_deref(), targets);
@@ -5227,6 +5345,50 @@ fn mirror_note(mirrored: Option<[u8; 12]>, now: Option<[u8; 12]>) -> Option<&'st
     }
 }
 
+
+/// Entries of a dispatch's tables the pass trace lists at most (`compute_pass_limits`).
+#[cfg(any(test, target_os = "macos"))]
+pub(super) const PASS_TABLE_CAP: usize = 4096;
+/// Entries of a dispatch's tables past which the pass trace lists only views the shader can write.
+#[cfg(any(test, target_os = "macos"))]
+pub(super) const PASS_READS_LISTED: usize = 24;
+
+/// What the pass trace lists of a dispatch's tables: every entry its shader declares
+/// (`Binding::table_entries`), up to `PASS_TABLE_CAP` a table. Empty without a binding, which
+/// lists 24 of each table as before (`listed_entries`).
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn compute_pass_limits(binding: Option<&Binding>) -> Vec<(u8, usize)> {
+    binding.map(|b| b.table_entries.iter().map(|&(s, n)| (s, n.min(PASS_TABLE_CAP))).collect()).unwrap_or_default()
+}
+
+/// How many entries of the table at root `slot` the pass trace lists: the most `limits` gives that
+/// slot, none for a slot it does not name, 24 when it names none.
+#[cfg(any(test, target_os = "macos"))]
+fn listed_entries(limits: &[(u8, usize)], slot: usize) -> usize {
+    limits.iter().filter(|(s, _)| *s as usize == slot).map(|(_, n)| *n).max().unwrap_or(if limits.is_empty() { 24 } else { 0 })
+}
+
+/// Whether the pass trace lists entry `k` when the shader only reads it: below `reads_past`.
+#[cfg(any(test, target_os = "macos"))]
+fn listed_read(k: u64, reads_past: usize) -> bool {
+    k < reads_past as u64
+}
+
+#[cfg(test)]
+#[test]
+fn a_dispatch_lists_every_table_entry_its_shader_declares_and_only_writes_past_24() {
+    // Before, a dispatch listed 24 entries of each table: a view at entry 81 never showed.
+    let b = Binding { table_entries: vec![(0, 179), (1, 9), (2, 1 << 20)], ..Binding::default() };
+    let limits = compute_pass_limits(Some(&b));
+    assert_eq!(listed_entries(&limits, 0), 179);
+    assert_eq!(listed_entries(&limits, 1), 9);
+    assert_eq!(listed_entries(&limits, 2), PASS_TABLE_CAP, "an unbounded range is capped, so the window does not stall");
+    assert_eq!(listed_entries(&limits, 3), 0, "a table the shader declares nothing of");
+    assert_eq!(listed_entries(&compute_pass_limits(None), 0), 24);
+    assert!(listed_read(23, PASS_READS_LISTED));
+    assert!(!listed_read(24, PASS_READS_LISTED), "past 24 only views the shader can write");
+    assert!(listed_read(1 << 30, usize::MAX), "draws list reads as far as their limits go");
+}
 
 /// Whether the pass trace notes the mirror of entry `k` of the table at root `slot`: only entries
 /// a submission mirrors (`NativeHost::table_span`, at least `floor`) are.

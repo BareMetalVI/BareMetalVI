@@ -735,6 +735,121 @@ fn a_pixel_wave_maximum_read_at_its_last_lane_is_drawn() {
     assert!(pixels.chunks(4).all(|p| p == [19, 39, 0, 255]), "{pixels:?}");
 }
 
+/// A 32-lane pixel program moving a compare's mask and a float in one `s_mov_b64`, either way
+/// round (issue #12): each dword is its own register, so the masks select and the floats scale
+/// as on the console. Drawn (1.0, 0.5, 0.25, 1.0); the
+/// program was refused before. Lowering test:
+/// `baremetal-shader`'s `gfx_refusal_tests::a_32_lane_pixel_program_moving_a_mask_and_data_at_once_translates`.
+#[test]
+fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn() {
+    let pixel = [
+        0xBE89_037E, // s_mov_b32 s9, exec_lo (a 32-lane program)
+        0x7E00_0289, // v_mov_b32_e32 v0, 9
+        0xD4C1_0004, 0x0002_0085, // v_cmp_lt_u32_e64 s4, 5, v0 (every lane)
+        0xBE85_03F0, // s_mov_b32 s5, 0.5
+        0xBE86_0404, // s_mov_b64 s[6:7], s[4:5]: mask low, data high
+        0xD4C4_000B, 0x0002_0085, // v_cmp_gt_u32_e64 s11, 5, v0 (no lane)
+        0xBE8A_03FF, 0x3E80_0000, // s_mov_b32 s10, 0.25
+        0xBE8C_040A, // s_mov_b64 s[12:13], s[10:11]: data low, mask high
+        0xD501_0001, 0x0019_E480, // v_cndmask_b32_e64 v1, 0, 1.0, s6: 1.0
+        0x1004_0207, // v_mul_f32_e32 v2, s7, v1: 0.5
+        0xD501_0003, 0x0035_E480, // v_cndmask_b32_e64 v3, 0, 1.0, s13: 0
+        0x0606_060C, // v_add_f32_e32 v3, s12, v3: 0.25
+        0x7E08_02F2, // v_mov_b32_e32 v4, 1.0
+        0xF800_180F, 0x0403_0201, // exp mrt0 v1, v2, v3, v4 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let translate = |stage, words: &[u32]| {
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let c = baremetal_shader::emit::graphics::container(stage, &bytes, &[0; 0x10]).unwrap();
+        shaders::translate(&c).unwrap()
+    };
+    let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
+    use baremetal_metal::msc::DEFAULT_DYLIB;
+    if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
+        eprintln!("skipped: Metal Shader Converter not installed");
+        return;
+    }
+    let Ok(metal) = Metal::new() else {
+        eprintln!("skipped the draw: no Metal device");
+        return;
+    };
+    let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "mask and data") else {
+        panic!("{:?}", t.shaders);
+    };
+    let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+    desc.render_target = true;
+    let color = t.host.texture(&desc).unwrap();
+    let mut list = NativeList::default();
+    list.set_render_targets(std::slice::from_ref(&color), None);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(binding);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    super::run(&t.host, &[&list]);
+    let mut pixels = [0; 8 * 8 * 4];
+    t.host.backend.read_texture(&color, 0, 0, &mut pixels, 8 * 4, 0);
+    assert!(pixels.chunks(4).all(|p| p == [255, 128, 64, 255]), "{pixels:?}");
+}
+
+/// A wave64 pixel program's compare mask copied into VCC half by half, the high dword swapped in
+/// by three `s_xor_b32` and the low one moved (issue #12): VCC is the compare's mask and selects
+/// in every lane. Drawn (1.0, 0.5, 0.5, 1.0); the program was refused as "an opaque lane mask"
+/// before. (Pixel programs run as 32-lane host waves whatever the console's wave size, so this
+/// checks that VCC is the compare's mask, not how a console wave's upper 32 lanes read it.) Lowering test:
+/// `baremetal-shader`'s `gfx_refusal_tests::a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_translates`.
+#[test]
+fn a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn() {
+    let pixel = [
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec (a wave64 program)
+        0x7E00_0289, // v_mov_b32_e32 v0, 9
+        0xD4C1_0004, 0x0002_0085, // v_cmp_lt_u32_e64 s[4:5], 5, v0 (every lane)
+        0xBEEB_0380, // s_mov_b32 vcc_hi, 0
+        0x896B_056B, // s_xor_b32 vcc_hi, vcc_hi, s5
+        0x8905_056B, // s_xor_b32 s5, vcc_hi, s5
+        0x896B_056B, // s_xor_b32 vcc_hi, vcc_hi, s5
+        0xBEEA_0304, // s_mov_b32 vcc_lo, s4
+        0x7E04_02F2, // v_mov_b32_e32 v2, 1.0
+        0x0202_0480, // v_cndmask_b32_e32 v1, 0, v2, vcc: 1.0
+        0x7E06_02F0, // v_mov_b32_e32 v3, 0.5
+        0xF800_180F, 0x0103_0301, // exp mrt0 v1, v3, v3, v1 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let translate = |stage, words: &[u32]| {
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let c = baremetal_shader::emit::graphics::container(stage, &bytes, &[0; 0x10]).unwrap();
+        shaders::translate(&c).unwrap()
+    };
+    let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
+    use baremetal_metal::msc::DEFAULT_DYLIB;
+    if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
+        eprintln!("skipped: Metal Shader Converter not installed");
+        return;
+    }
+    let Ok(metal) = Metal::new() else {
+        eprintln!("skipped the draw: no Metal device");
+        return;
+    };
+    let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "mask swapped into vcc") else {
+        panic!("{:?}", t.shaders);
+    };
+    let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+    desc.render_target = true;
+    let color = t.host.texture(&desc).unwrap();
+    let mut list = NativeList::default();
+    list.set_render_targets(std::slice::from_ref(&color), None);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(binding);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    super::run(&t.host, &[&list]);
+    let mut pixels = [0; 8 * 8 * 4];
+    t.host.backend.read_texture(&color, 0, 0, &mut pixels, 8 * 4, 0);
+    assert!(pixels.chunks(4).all(|p| p == [255, 128, 128, 255]), "{pixels:?}");
+}
+
 /// A guessed vertex shader reads its positions through a buffer descriptor built around the address
 /// in its root constants: the page table is bound for the vertex stage. Read as zeros (no table),
 /// the triangle would have no area and nothing would be drawn.
@@ -936,6 +1051,72 @@ fn a_vertex_fetch_straddling_title_pages_apart_in_the_pool_reads_each_dword_wher
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
 
+/// `buffer_load_dwordx2` through a root view whose second 64 KiB title page sits at pool offset 0:
+/// `o2 < 4 * (count - 1)` used to underflow `base = o2 - last` to `0xFFFF_FFFC`, which Metal's
+/// 64-bit bounds check rejected as out of range so the dwords on the second page read as 0.
+#[test]
+fn a_vertex_fetch_straddling_into_pool_offset_zero_reads_each_dword_where_the_title_has_it() {
+    let vertex = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0301, // s_mov_b32 s5, s1
+        0xBE86_03FF, 0xFFFF_FFFF, // s_mov_b32 s6, 0xffffffff
+        0xBE87_03FF, 0x0001_4FAC, // s_mov_b32 s7, 0x14fac
+        0x3400_0083, // v_lshlrev_b32 v0, 3, v0 (the vertex's byte offset)
+        0xE034_1000, 0x8001_0100, // buffer_load_dwordx2 v[1:2], v0, s[4:7], 0 offen
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E08_02F2, // v_mov_b32 v4, 1.0
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xF800_08CF, 0x0403_0201, // exp pos0 v1, v2, v3, v4 done
+        0xBF81_0000, // s_endpgm
+    ];
+    let pixel = [
+        0x7E00_02F2, // v_mov_b32 v0, 1.0
+        0x7E02_02F0, // v_mov_b32 v1, 0.5
+        0xF800_180F, 0x0001_0100, // exp mrt0 v0, v1, v1, v0 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let translate = |stage, words: &[u32], meta: &[u8]| {
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let c = baremetal_shader::emit::graphics::container(stage, &bytes, meta).unwrap();
+        shaders::translate(&c).unwrap()
+    };
+    let mut meta = [0; 0x30];
+    meta[12..15].copy_from_slice(&[0x40, 0, 1]);
+    meta[0x10] = 0x41;
+    meta[0x15] = 1;
+    let vs = translate(HwStage::Vs, &vertex, &meta);
+    let ps = translate(HwStage::Ps, &pixel, &[0; 0x10]);
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    const VA_C: u64 = 0x7100_0000;
+    t.host.memory().mapped(VA_C as usize, 0x1_0000, &f.info, 0x4_0000);
+    t.host.memory().mapped(VA_C as usize + 0x1_0000, 0x1_0000, &f.info, 0);
+    f.put(0x4_FFF4, &[-1.0f32, -1.0, 3.0]);
+    f.put(0, &[-1.0f32, -1.0, 3.0]);
+
+    let state = Graphics::guess_base()
+        .for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "straddling vertex zero") else {
+        panic!("{:?}", t.shaders);
+    };
+    let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+    desc.render_target = true;
+    let color = t.host.texture(&desc).unwrap();
+    let mut list = NativeList::default();
+    list.set_render_targets(std::slice::from_ref(&color), None);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(binding);
+    list.set_graphics_root_view(0, VA_C + 0xFFF4);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    super::run(&t.host, &[&list]);
+    let mut pixels = [0; 8 * 8 * 4];
+    t.host.backend.read_texture(&color, 0, 0, &mut pixels, 8 * 4, 0);
+    for p in pixels.chunks(4) {
+        assert_eq!(p, [255, 128, 128, 255]);
+    }
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
 /// Title pages at `SPLIT` and the next, mapped at pool offsets 0x4_0000 and 0x8_0000 (apart, as
 /// the title maps them); an access of 4 dwords at `SPLIT + 0xFFF8` has 2 in each.
 const SPLIT: u64 = 0x7100_0000;
@@ -1090,6 +1271,50 @@ fn a_typed_format_load_straddling_title_pages_apart_in_the_pool_reads_each_dword
     ]
     .concat();
     check_straddling_load(&translate_root_view(&load, ResourceType::Srv), true);
+}
+
+/// `buffer_load_dwordx4` through a root SRV straddling onto pool offset 0 at every split (1, 2 or
+/// 3 dwords on the second page).
+#[test]
+fn a_root_buffer_load_dwordx4_straddling_into_pool_offset_zero_reads_each_dword() {
+    let load = [
+        &[
+            0x3402_0084, // v_lshlrev_b32 v1, 4, v0
+            0x7E0C_0280, // v_mov_b32 v6, 0
+        ][..],
+        &root_descriptor!(),
+        &[
+            0xE038_1000, 0x8002_0206, // buffer_load_dwordx4 v[2:5], v6, s[8:11], 0 offen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xDC78_8000, 0x0000_0201, // global_store_dwordx4 v1, v[2:5], s[0:1]
+            0xBF81_0000, // s_endpgm
+        ],
+    ]
+    .concat();
+    let cs = translate_root_view(&load, ResourceType::Srv);
+    for on_first in [1usize, 2, 3] {
+        let Some(mut t) = title() else { return };
+        let f = Fixture::new(&t);
+        t.host.memory().mapped(SPLIT as usize, 0x1_0000, &f.info, 0x4_0000);
+        t.host.memory().mapped(SPLIT as usize + 0x1_0000, 0x1_0000, &f.info, 0);
+        let at = SPLIT + 0x1_0000 - (on_first as u64) * 4;
+        f.put(0x5_0000 - on_first * 4, &FOUR[..on_first]);
+        f.put(0, &FOUR[on_first..]);
+        let Pipe::Compute(pso) = t.compute_pipe(&cs, "straddle zero") else {
+            panic!("not made: {:?}", t.shaders)
+        };
+        let [a, b] = halves(VA_A);
+        let [c, d] = halves(at);
+        let mut l = NativeList::default();
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_constants(0, &[a, b, c, d]);
+        l.set_compute_root_view(1, at);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        let want: Vec<u32> = FOUR.map(f32::to_bits).repeat(64);
+        assert_eq!(f.get(0x2_0000, 256), want, "on_first={on_first}");
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    }
 }
 
 /// `buffer_store_dwordx4` through a root UAV, straddling two title pages apart in the pool.

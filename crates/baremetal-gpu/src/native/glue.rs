@@ -146,6 +146,12 @@ thread_local! {
     static TEST_DEFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Serializes `glue.rs` unit tests that share process-global [`TITLE`], [`DEFERRED`],
+/// [`REFRESH_DUE`], or [`Title::covered_history`] across unlocked `TITLE` boundaries.
+/// Never held by background `holder` threads that only acquire [`TITLE`].
+#[cfg(test)]
+static TITLE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Clone, Copy)]
 enum DeferredOp {
     Created {
@@ -221,44 +227,53 @@ fn enqueue_deferred_many(ops: Vec<DeferredOp>) {
     }
 }
 
-fn drain_deferred(guard: &mut TitleGuard) {
+fn take_deferred() -> Vec<DeferredOp> {
     if !DEFERRED_ANY.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    DEFERRED_ANY.store(false, Ordering::Release);
+    std::mem::take(&mut *q)
+}
+
+fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
+    if queued.is_empty() {
         return;
     }
-    let queued = {
-        let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
-        DEFERRED_ANY.store(false, Ordering::Release);
-        std::mem::take(&mut *q)
-    };
+    t.host.begin_mirror_scope();
+    for op in queued {
+        match op {
+            DeferredOp::Created { handle, record, realize, in_heap } => {
+                apply_realize(t, realize, true);
+                if in_heap {
+                    mirror_slot_expected(t, handle, Some(record));
+                }
+            }
+            DeferredOp::Copied { handle, record, in_heap } => {
+                if in_heap && !t.host.slot_matches(handle, record) {
+                    continue;
+                }
+                let realize = crate::descriptor::view_records()
+                    .get(record)
+                    .ok()
+                    .map(crate::descriptor::view_realize)
+                    .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
+                apply_realize(t, realize, false);
+                if in_heap {
+                    mirror_slot_expected(t, handle, Some(record));
+                }
+            }
+        }
+    }
+}
+
+fn drain_deferred(guard: &mut TitleGuard) {
+    let queued = take_deferred();
     if queued.is_empty() {
         return;
     }
     if let Some(t) = guard.guard.as_mut() {
-        t.0.host.begin_mirror_scope();
-        for op in queued {
-            match op {
-                DeferredOp::Created { handle, record, realize, in_heap } => {
-                    apply_realize(&mut t.0, realize, true);
-                    if in_heap {
-                        mirror_slot_expected(&mut t.0, handle, Some(record));
-                    }
-                }
-                DeferredOp::Copied { handle, record, in_heap } => {
-                    if in_heap && !t.0.host.slot_matches(handle, record) {
-                        continue;
-                    }
-                    let realize = crate::descriptor::view_records()
-                        .get(record)
-                        .ok()
-                        .map(crate::descriptor::view_realize)
-                        .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
-                    apply_realize(&mut t.0, realize, false);
-                    if in_heap {
-                        mirror_slot_expected(&mut t.0, handle, Some(record));
-                    }
-                }
-            }
-        }
+        apply_deferred(&mut t.0, queued);
     }
 }
 
@@ -1248,10 +1263,67 @@ fn records_in(buffers: &std::collections::BTreeSet<(u64, u64)>, executions: &std
 }
 
 #[cfg(test)]
+struct TestDeferGuard;
+
+#[cfg(test)]
+impl TestDeferGuard {
+    fn enter() -> Self {
+        TEST_DEFER.with(|d| d.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDeferGuard {
+    fn drop(&mut self) {
+        TEST_DEFER.with(|d| d.set(false));
+    }
+}
+
+#[cfg(test)]
+struct DeferredTitleCleanup {
+    holder: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+    keys: Vec<usize>,
+    heap_start: Option<u64>,
+    pool_info: Option<super::memory::PoolInfo>,
+}
+
+#[cfg(test)]
+impl Drop for DeferredTitleCleanup {
+    fn drop(&mut self) {
+        use super::memory::PoolObserver;
+
+        TEST_DEFER.with(|d| d.set(false));
+        if let Some((done_tx, holder)) = self.holder.take() {
+            let _ = done_tx.send(());
+            let _ = holder.join();
+        }
+        let _ = take_deferred();
+        if !self.keys.is_empty() {
+            with_title(|t| {
+                for &key in &self.keys {
+                    t.host.release_resource(key);
+                    t.texture_released(key);
+                    crate::descriptor::forget(key);
+                }
+            });
+        }
+        if let Some(start) = self.heap_start.take() {
+            heap_released(start);
+        }
+        if let Some(info) = self.pool_info.take() {
+            pools().pool_released(&info);
+        }
+        with_title(|t| t.sync_dirty());
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_survive_staging_reuse() {
     use super::memory::{PoolInfo, PoolObserver};
 
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if with_title(|_| ()).is_none() {
         return;
     }
@@ -1261,8 +1333,6 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
     let base = region.ptr as usize;
     let pool_id = usize::MAX - 0x182;
     let pool_info = PoolInfo { id: pool_id, base, len: 0x10000, memory_entry: None };
-    pools().pool_created(&pool_info);
-    pools().mapped(base, 0x10000, &pool_info, 0);
 
     // Shader-visible view heap of four slots (`d0`, `d1`, `s_vis`, unused) plus a CPU-only staging
     // slot (`s_cpu` outside `HEAPS`) to cover both shader-visible and staging-only reuse.
@@ -1270,7 +1340,16 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
     let cpu_staging = Box::new([0u32; 8]);
     let start = slots.as_ptr() as u64;
     let s_cpu = cpu_staging.as_ptr() as u64;
+
+    pools().pool_created(&pool_info);
+    pools().mapped(base, 0x10000, &pool_info, 0);
     heap_created(start, false, 4, false);
+    let mut cleanup = DeferredTitleCleanup {
+        holder: None,
+        keys: Vec::new(),
+        heap_start: Some(start),
+        pool_info: Some(pool_info),
+    };
     with_title(|t| heap_of(t, start)).flatten().expect("a host heap");
     let (s_vis, d0, d1) = (start, start + 32, start + 64);
     let record = |h: u64| -> [u8; 12] {
@@ -1292,6 +1371,7 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
     (placed_srv[0], placed_srv[1], placed_srv[5], placed_srv[10], placed_srv[11]) =
         (28, 4, 1, base as u32, (base >> 32) as u32);
     let placed_key = super::textures::placed_key(base as u64, &placed_res);
+    cleanup.keys.push(placed_key);
 
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
@@ -1301,53 +1381,53 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
             let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
         });
     });
+    cleanup.holder = Some((done_tx, holder));
     held_rx.recv().unwrap();
 
-    TEST_DEFER.with(|d| d.set(true));
-    let asked = std::time::Instant::now();
-    // 1. Create CBV A in `s_vis`, copy `s_vis -> d0`, then overwrite `s_vis` with CBV B: neither
-    // creation nor copy waits for `TITLE`.
-    crate::descriptor::create_cbv(std::ptr::null_mut(), &[(base as u32), (base >> 32) as u32, 256, 0], s_vis);
-    let a = record(s_vis);
-    crate::descriptor::copy_simple(std::ptr::null_mut(), 1, d0, s_vis, 0);
-    crate::descriptor::create_cbv(std::ptr::null_mut(), &[((base + 256) as u32), ((base + 256) >> 32) as u32, 256, 0], s_vis);
-    let b = record(s_vis);
-    assert_ne!(a, b);
+    {
+        let _defer = TestDeferGuard::enter();
+        let asked = std::time::Instant::now();
+        // 1. Create CBV A in `s_vis`, copy `s_vis -> d0`, then overwrite `s_vis` with CBV B: neither
+        // creation nor copy waits for `TITLE`.
+        crate::descriptor::create_cbv(std::ptr::null_mut(), &[(base as u32), (base >> 32) as u32, 256, 0], s_vis);
+        let a = record(s_vis);
+        crate::descriptor::copy_simple(std::ptr::null_mut(), 1, d0, s_vis, 0);
+        crate::descriptor::create_cbv(std::ptr::null_mut(), &[((base + 256) as u32), ((base + 256) >> 32) as u32, 256, 0], s_vis);
+        let b = record(s_vis);
+        assert_ne!(a, b);
 
-    // 2. Create a placed texture SRV in CPU-only staging slot `s_cpu`, copy `s_cpu -> d1`, and
-    // immediately overwrite `s_cpu` with a CBV while `TITLE` is still held: the non-heap CBV needs
-    // no queue entry, while the placed texture's captured `CreatedRealize::Placed` stays queued!
-    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &placed_res, &placed_srv, s_cpu);
-    let tex_rec = record(s_cpu);
-    crate::descriptor::copy_simple(std::ptr::null_mut(), 1, d1, s_cpu, 0);
-    let queued_before_noop = DEFERRED.lock().unwrap().len();
-    crate::descriptor::create_cbv(std::ptr::null_mut(), &[(base as u32), (base >> 32) as u32, 256, 0], s_cpu);
-    let queued_after_noop = DEFERRED.lock().unwrap().len();
-    assert_eq!(queued_after_noop, queued_before_noop, "non-heap CBV creation should not enqueue work");
-    assert!(asked.elapsed() < std::time::Duration::from_secs(2), "creations or copies waited for TITLE");
-    assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d0 && op.record() == a));
-    assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == s_vis && op.record() == b));
-    assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d1 && op.record() == tex_rec));
-    TEST_DEFER.with(|d| d.set(false));
+        // 2. Create a placed texture SRV in CPU-only staging slot `s_cpu`, copy `s_cpu -> d1`, and
+        // immediately overwrite `s_cpu` with a CBV while `TITLE` is still held: the non-heap CBV needs
+        // no queue entry, while the placed texture's captured `CreatedRealize::Placed` stays queued!
+        crate::descriptor::create_placed_srv(std::ptr::null_mut(), &placed_res, &placed_srv, s_cpu);
+        let tex_rec = record(s_cpu);
+        crate::descriptor::copy_simple(std::ptr::null_mut(), 1, d1, s_cpu, 0);
+        let queued_before_noop = DEFERRED.lock().unwrap().len();
+        crate::descriptor::create_cbv(std::ptr::null_mut(), &[(base as u32), (base >> 32) as u32, 256, 0], s_cpu);
+        let queued_after_noop = DEFERRED.lock().unwrap().len();
+        assert_eq!(queued_after_noop, queued_before_noop, "non-heap CBV creation should not enqueue work");
+        assert!(asked.elapsed() < std::time::Duration::from_secs(2), "creations or copies waited for TITLE");
+        assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d0 && op.record() == a));
+        assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == s_vis && op.record() == b));
+        assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d1 && op.record() == tex_rec));
+        drop(_defer);
 
-    done_tx.send(()).unwrap();
-    holder.join().unwrap();
+        if let Some((done_tx, holder)) = cleanup.holder.take() {
+            done_tx.send(()).unwrap();
+            holder.join().unwrap();
+        }
 
-    // The next holder drains `DEFERRED` in order: `d0` shows A, `s_vis` shows B, the placed
-    // texture from reused `s_cpu` is registered, and `d1` shows that placed texture.
-    with_title(|t| {
-        assert_eq!(t.host.mirrored_record(d0), Some(a), "d0 shows view A");
-        assert_eq!(t.host.mirrored_record(s_vis), Some(b), "s_vis shows view B");
-        assert!(t.host.knows(placed_key), "placed texture from reused staging slot was realized");
-        assert_eq!(t.host.mirrored_record(d1), Some(tex_rec), "d1 shows the placed texture SRV");
-        t.host.release_resource(placed_key);
-        t.texture_released(placed_key);
-        crate::descriptor::forget(placed_key);
-    });
+        // The next holder drains `DEFERRED` in order: `d0` shows A, `s_vis` shows B, the placed
+        // texture from reused `s_cpu` is registered, and `d1` shows that placed texture.
+        with_title(|t| {
+            assert_eq!(t.host.mirrored_record(d0), Some(a), "d0 shows view A");
+            assert_eq!(t.host.mirrored_record(s_vis), Some(b), "s_vis shows view B");
+            assert!(t.host.knows(placed_key), "placed texture from reused staging slot was realized");
+            assert_eq!(t.host.mirrored_record(d1), Some(tex_rec), "d1 shows the placed texture SRV");
+        });
+    }
     assert!(DEFERRED.lock().unwrap().is_empty(), "the queue was drained");
-    heap_released(start);
-    pools().pool_released(&pool_info);
-    with_title(|t| t.sync_dirty());
+    drop(cleanup);
     drop(cpu_staging);
     drop(slots);
     drop(region);
@@ -1356,9 +1436,17 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
 #[cfg(test)]
 #[test]
 fn a_contended_timer_refresh_runs_when_the_current_holder_unlocks() {
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if with_title(|_| ()).is_none() {
         return;
     }
+    struct ResetRefresh;
+    impl Drop for ResetRefresh {
+        fn drop(&mut self) {
+            REFRESH_DUE.store(false, Ordering::Release);
+        }
+    }
+    let _reset = ResetRefresh;
     let iid = crate::object::guid(
         0x0a753dcf,
         0xc4d8,
@@ -1394,6 +1482,7 @@ fn a_contended_timer_refresh_runs_when_the_current_holder_unlocks() {
 fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_drain() {
     use super::memory::{PoolInfo, PoolObserver};
 
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if with_title(|_| ()).is_none() {
         return;
     }
@@ -1403,13 +1492,18 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
     let base = region.ptr as usize;
     let pool_id = usize::MAX - 0x149;
     let pool_info = PoolInfo { id: pool_id, base, len: 0x10000, memory_entry: None };
-    pools().pool_created(&pool_info);
-    pools().mapped(base, 0x10000, &pool_info, 0);
 
     let slots = Box::new([0u32; 8 * 4]);
     let start = slots.as_ptr() as u64;
+    pools().pool_created(&pool_info);
+    pools().mapped(base, 0x10000, &pool_info, 0);
     heap_created(start, false, 4, false);
-    with_title(|t| heap_of(t, start)).flatten().expect("a host heap");
+    let mut cleanup = DeferredTitleCleanup {
+        holder: None,
+        keys: Vec::new(),
+        heap_start: Some(start),
+        pool_info: Some(pool_info),
+    };
     let (s, d, cover_slot) = (start, start + 32, start + 64);
 
     let placed_desc = |addr: u64, size: u32| -> ([u32; 14], [u32; 16]) {
@@ -1425,14 +1519,21 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
     let (cov_res, cov_srv) = placed_desc((base + 0x800) as u64, 16);
     let old_key = super::textures::placed_key(base as u64, &old_res);
     let cov_key = super::textures::placed_key((base + 0x800) as u64, &cov_res);
+    cleanup.keys.extend([old_key, cov_key]);
 
-    // Place `old`, cover it with `cov`, and let `give_up_covered` release `old` as covered so
-    // `t.host.is_covered(old_key)` is true and `(cov_key, old_key)` is recorded in `released`.
-    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
-    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &cov_res, &cov_srv, cover_slot);
-    // Overwrite `d` before sweeping so `old_key` is no longer shown by any live heap entry.
-    crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 256, 0], d);
+    // Place `old`, cover it with `cov`, overwrite `d`, and sweep `old` inside one `TITLE` lock
+    // via `TEST_DEFER` so no concurrent `sync_dirty()` can call `give_up_covered()` in between.
     let copied_before = with_title(|t| {
+        heap_of(t, start).expect("a host heap");
+        {
+            let _defer = TestDeferGuard::enter();
+            crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
+            crate::descriptor::create_placed_srv(std::ptr::null_mut(), &cov_res, &cov_srv, cover_slot);
+            // Overwrite `d` before sweeping so `old_key` is no longer shown by any live heap entry.
+            crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 256, 0], d);
+        }
+        apply_deferred(t, take_deferred());
+
         assert!(t.covered.contains_key(&old_key), "cov must cover old before the sweep");
         for _ in 0..32 {
             t.give_up_covered();
@@ -1456,23 +1557,27 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
             let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
         });
     });
+    cleanup.holder = Some((done_tx, holder));
     held_rx.recv().unwrap();
 
-    // Copy `s` -> `d` while `TITLE` is held: queues `(d, cbv_record)`.
-    TEST_DEFER.with(|flag| flag.set(true));
-    unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, 32) };
-    mirror_ranges(&[(d, 1, 32)]);
-    assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d));
+    {
+        // Copy `s` -> `d` while `TITLE` is held: queues `(d, cbv_record)`.
+        let _defer = TestDeferGuard::enter();
+        unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, 32) };
+        mirror_ranges(&[(d, 1, 32)]);
+        assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d));
 
-    // Create placed view `old` directly in `d` while `TITLE` is still held: writes `old`'s record
-    // into `d` immediately and queues the creation without waiting for `TITLE`.
-    let create_asked = std::time::Instant::now();
-    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
-    assert!(create_asked.elapsed() < std::time::Duration::from_secs(2), "placed creation waited for TITLE");
-    TEST_DEFER.with(|flag| flag.set(false));
+        // Create placed view `old` directly in `d` while `TITLE` is still held: writes `old`'s record
+        // into `d` immediately and queues the creation without waiting for `TITLE`.
+        let create_asked = std::time::Instant::now();
+        crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
+        assert!(create_asked.elapsed() < std::time::Duration::from_secs(2), "placed creation waited for TITLE");
+    }
 
-    done_tx.send(()).unwrap();
-    holder.join().unwrap();
+    if let Some((done_tx, holder)) = cleanup.holder.take() {
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
+    }
 
     let old_record = unsafe { std::ptr::read_unaligned(d as *const [u8; 12]) };
     with_title(|t| {
@@ -1485,15 +1590,135 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
             t.covered_history.copied, copied_before,
             "overwritten deferred copy must not run placed_view(.., false) -> revived on the new view"
         );
-        for key in [old_key, cov_key] {
-            t.host.release_resource(key);
-            t.texture_released(key);
-            crate::descriptor::forget(key);
-        }
     });
-    heap_released(start);
-    pools().pool_released(&pool_info);
-    with_title(|t| t.sync_dirty());
+    drop(cleanup);
+    drop(slots);
+    drop(region);
+}
+
+#[cfg(test)]
+#[test]
+fn placed_cover_survives_concurrent_sync_dirty_until_sweep_and_skips_overwritten_copy() {
+    use super::memory::{PoolInfo, PoolObserver};
+
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+    let Some(region) = baremetal_metal::mem::Region::new(0x10000, None) else {
+        return;
+    };
+    let base = region.ptr as usize;
+    let pool_id = usize::MAX - 0x14a;
+    let pool_info = PoolInfo { id: pool_id, base, len: 0x10000, memory_entry: None };
+
+    let slots = Box::new([0u32; 8 * 4]);
+    let start = slots.as_ptr() as u64;
+    pools().pool_created(&pool_info);
+    pools().mapped(base, 0x10000, &pool_info, 0);
+    heap_created(start, false, 4, false);
+    let mut cleanup = DeferredTitleCleanup {
+        holder: None,
+        keys: Vec::new(),
+        heap_start: Some(start),
+        pool_info: Some(pool_info),
+    };
+    let (s, d, cover_slot) = (start, start + 32, start + 64);
+
+    let placed_desc = |addr: u64, size: u32| -> ([u32; 14], [u32; 16]) {
+        let mut res = [0u32; 14];
+        (res[0], res[4], res[6], res[7], res[8], res[9], res[11]) =
+            (3, size, size, 1 | (1 << 16), 28, 1, 1);
+        let mut srv = [0u32; 16];
+        (srv[0], srv[1], srv[5], srv[10], srv[11]) =
+            (28, 4, 1, addr as u32, (addr >> 32) as u32);
+        (res, srv)
+    };
+    let (old_res, old_srv) = placed_desc(base as u64, 32);
+    let (cov_res, cov_srv) = placed_desc((base + 0x800) as u64, 16);
+    let old_key = super::textures::placed_key(base as u64, &old_res);
+    let cov_key = super::textures::placed_key((base + 0x800) as u64, &cov_res);
+    cleanup.keys.extend([old_key, cov_key]);
+
+    // Stress `TITLE` with concurrent `sync_dirty()` calls throughout the test to verify no
+    // `begin_sync()` -> `give_up_covered()` can race between placement and sweep or drain.
+    let stop_sync = Arc::new(AtomicBool::new(false));
+    struct StopSync(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for StopSync {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            if let Some(h) = self.1.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let stop_flag = Arc::clone(&stop_sync);
+    let _sync_hammer = StopSync(
+        stop_sync,
+        Some(std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                with_title(|t| t.sync_dirty());
+                std::thread::yield_now();
+            }
+        })),
+    );
+
+    let copied_before = with_title(|t| {
+        heap_of(t, start).expect("a host heap");
+        {
+            let _defer = TestDeferGuard::enter();
+            crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
+            crate::descriptor::create_placed_srv(std::ptr::null_mut(), &cov_res, &cov_srv, cover_slot);
+            crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 256, 0], d);
+        }
+        apply_deferred(t, take_deferred());
+
+        assert!(t.covered.contains_key(&old_key), "old must stay covered until give_up_covered()");
+        assert!(!t.host.is_covered(old_key));
+        for _ in 0..32 {
+            t.give_up_covered();
+            if t.host.is_covered(old_key) {
+                break;
+            }
+        }
+        assert!(t.host.is_covered(old_key));
+        assert!(!t.covered.contains_key(&old_key));
+        t.covered_history.copied
+    })
+    .unwrap();
+
+    crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 512, 0], s);
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        with_title(|_| {
+            held_tx.send(()).unwrap();
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+    });
+    cleanup.holder = Some((done_tx, holder));
+    held_rx.recv().unwrap();
+
+    {
+        let _defer = TestDeferGuard::enter();
+        unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, 32) };
+        mirror_ranges(&[(d, 1, 32)]);
+        crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
+    }
+
+    if let Some((done_tx, holder)) = cleanup.holder.take() {
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
+    }
+
+    let old_record = unsafe { std::ptr::read_unaligned(d as *const [u8; 12]) };
+    with_title(|t| {
+        assert_eq!(t.host.mirrored_record(d), Some(old_record));
+        assert_eq!(t.covered_history.copied, copied_before);
+    });
+    drop(_sync_hammer);
+    drop(cleanup);
     drop(slots);
     drop(region);
 }
@@ -2310,6 +2535,7 @@ pub(crate) fn compile_failed(name: &str, error: &str) {
 #[cfg(test)]
 #[test]
 fn a_compiler_crash_spends_the_frame_budget() {
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fn whole_frame() {
         *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
     }
@@ -2418,6 +2644,41 @@ fn pass_config(v: &str) -> (String, u64, i64) {
     (dir, skip, presents)
 }
 
+/// Whether the pass trace's window opens at this present: `skip` world presents have gone by
+/// and, with `BAREMETAL_TRACE_PASSES_WHEN=<file>`, that file exists, or with
+/// `BAREMETAL_TRACE_PASSES_EVERY=<seconds>`, that long has passed since the last window opened
+/// (`since`, `None` before the first). A person playing can then open a window at a moment of
+/// play (`touch <file>`; the window removes the file, so touch it again for another), or leave
+/// windows to open on their own through a long run, without guessing a present count.
+fn pass_due(world: u64, skip: u64, when: Option<&std::path::Path>, every: Option<u64>, since: Option<u64>) -> bool {
+    let timed = every.map(|e| since.is_none_or(|s| s >= e));
+    world >= skip
+        && match (when, timed) {
+            (None, None) => true,
+            (when, timed) => when.is_some_and(std::path::Path::exists) || timed == Some(true),
+        }
+}
+#[cfg(test)]
+#[test]
+fn pass_trace_waits_for_its_file_when_given_one() {
+    let file = std::env::temp_dir().join(format!("baremetal-pass-when-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    assert!(!pass_due(3, 4, None, None, None));
+    assert!(pass_due(4, 4, None, None, None));
+    assert!(!pass_due(9, 4, Some(&file), None, None));
+    // On a timer: the first window after `skip`, then one each `every` seconds.
+    assert!(pass_due(9, 4, None, Some(90), None));
+    assert!(!pass_due(9, 4, None, Some(90), Some(89)));
+    assert!(pass_due(9, 4, None, Some(90), Some(90)));
+    assert!(!pass_due(3, 4, None, Some(90), None));
+    std::fs::write(&file, b"").unwrap();
+    assert!(!pass_due(3, 4, Some(&file), None, None));
+    assert!(pass_due(9, 4, Some(&file), None, None));
+    // Both: the file opens one before the timer is due.
+    assert!(pass_due(9, 4, Some(&file), Some(90), Some(10)));
+    let _ = std::fs::remove_file(&file);
+    assert!(!pass_due(9, 4, Some(&file), Some(90), Some(10)));
+}
 #[cfg(test)]
 #[test]
 fn skip_draws_takes_full_hashes_only() {
@@ -2455,7 +2716,10 @@ fn pass_tex(k: usize) -> String {
 fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compute: bool, n: u32) {
     let sh = stage_hashes(l.pipeline);
     let (reads, writes, none, keys) = if compute {
-        t.host.pass_views(l.list.compute_args(), &[], l.list.compute_binding())
+        // Every entry the shader declares (#54: a writer at entry 81 was hidden); past 24, only
+        // views it can write, so a window over thousands of dispatches still finishes.
+        let limits = super::host::compute_pass_limits(l.list.compute_binding());
+        t.host.pass_views(l.list.compute_args(), &limits, l.list.compute_binding(), super::host::PASS_READS_LISTED)
     } else {
         let (root, binding) = l.list.graphics_args();
         let mut limits: Vec<(u8, usize)> = Vec::new();
@@ -2466,7 +2730,7 @@ fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compu
             }
             if limits.is_empty() { limits.push((255, 0)); }
         }
-        t.host.pass_views(root, &limits, binding)
+        t.host.pass_views(root, &limits, binding, usize::MAX)
     };
     let tg: Vec<String> = if compute { Vec::new() } else { l.target_keys.iter().map(|&k| pass_tex(k)).collect() };
     {
@@ -2582,9 +2846,29 @@ fn pass_present(resource: This) {
         WORLD.fetch_add(1, Ordering::Relaxed);
     }
     static KEY_MODE: OnceLock<bool> = OnceLock::new();
-    let key_mode = *KEY_MODE.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES_KEY").is_ok_and(|v| v.trim() == "1"));
+    let key_mode = *KEY_MODE.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_PASSES_KEY"));
     let pressed = key_mode && PASS_KEY.swap(false, Ordering::Relaxed);
-    if window_opens(key_mode, pressed, WORLD.load(Ordering::Relaxed), skip, left) {
+    static WHEN: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let when = WHEN.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_PASSES_WHEN").map(Into::into)).as_deref();
+    static EVERY: OnceLock<Option<u64>> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES_EVERY").ok().and_then(|v| v.trim().parse().ok()));
+    // When the last window opened (seconds from the first present), `u64::MAX` before the first.
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let opened = OPENED.load(Ordering::Relaxed);
+    let since = (opened != u64::MAX).then(|| now.saturating_sub(opened));
+    let world = WORLD.load(Ordering::Relaxed);
+    // With a file or a timer, those open windows (and the key too) whenever none is open.
+    let opens = if when.is_some() || every.is_some() {
+        left < 0 && (pressed || pass_due(world, skip, when, every, since))
+    } else {
+        window_opens(key_mode, pressed, world, skip, left)
+    };
+    if opens {
+        OPENED.store(now, Ordering::Relaxed);
+        // The file is used up: `touch` it again for another window.
+        if let Some(file) = when {
+            let _ = std::fs::remove_file(file);
+        }
         LEFT.store(presents, Ordering::Relaxed);
         // Only textures this window's work names are dumped at its end.
         PASS_KEYS.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -2625,14 +2909,9 @@ fn pass_present(resource: This) {
                 eprintln!("PASSTEX present={num} key={key:#x} fmt={} {w}x{h} no host texture", info.format);
                 continue;
             };
-            let mut raw = vec![0u8; w * h * d * bpp];
-            if array {
-                for (layer, out) in raw.chunks_exact_mut(w * h * bpp).enumerate() {
-                    baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, layer, out, w * bpp, w * h * bpp);
-                }
-            } else {
-                baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
-            }
+            // The line keeps the title's size; the image is of what the host texture has.
+            let (tw, th) = (w, h);
+            let (top, w, h, raw) = pass_read(t, key, &tex, [w, h, d], array, bpp);
             let nonzero = raw.chunks_exact(bpp).filter(|p| p.iter().any(|&b| b != 0)).count() as f64 / (w * h * d) as f64;
             let mut slices = String::new();
             if d > 1 {
@@ -2671,7 +2950,8 @@ fn pass_present(resource: This) {
                 }
             }
             write_dump(dir, &name, &out);
-            eprintln!("PASSTEX present={num} key={key:#x} fmt={} {w}x{h} at={:#x} nonzero={nonzero:.4}{slices}{extra} file={name}", info.format, info.memory as usize);
+            let dropped = if top > 0 { format!(" dropped={top} image={w}x{h}") } else { String::new() };
+            eprintln!("PASSTEX present={num} key={key:#x} fmt={} {tw}x{th}{dropped} at={:#x} nonzero={nonzero:.4}{slices}{extra} file={name}", info.format, info.memory as usize);
         }
     });
 }
@@ -2722,11 +3002,35 @@ fn pass_hdr_coverage_excludes_nonfinite_texels_and_ignores_alpha() {
     assert!(stats.ends_with(" finite_nonzero_texels=1 nonfinite_texels=0"));
 }
 
+/// What `PASSTEX` reads for the image of title texture `key` (`w` x `h`, `d` slices, `bpp` bytes
+/// a texel): the host texture's level 0, each layer of an array in turn (a 3D texture whole).
+/// Returns the title level that is (`NativeHost::top_level`), its size and its texels.
+pub(super) fn pass_read(
+    t: &MetalTitle,
+    key: usize,
+    tex: &<Metal as baremetal_backend::resources::ResourceBackend>::Texture,
+    [w, h, d]: [usize; 3],
+    array: bool,
+    bpp: usize,
+) -> (usize, usize, usize, Vec<u8>) {
+    let (top, w, h) = t.host.top_level(key, w, h);
+    let mut raw = vec![0u8; w * h * d * bpp];
+    if array {
+        for (layer, out) in raw.chunks_exact_mut(w * h * bpp).enumerate() {
+            baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, tex, 0, layer, out, w * bpp, w * h * bpp);
+        }
+    } else {
+        baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
+    }
+    (top, w, h, raw)
+}
+
 /// For a single 2D texture `PASSTEX` decodes no image of (block-compressed ones): the share of
-/// non-zero elements (blocks) in each mip of the host texture, and in the title memory the
-/// host read it from (mips in the tail, which share a block, are left out), so a trace shows
-/// which mips the title had not filled and which the host had not uploaded.
-fn pass_mips(t: &mut MetalTitle, key: usize, info: &super::textures::TextureInfo) -> String {
+/// non-zero elements (blocks) in each mip of the host texture (`-` for a level it was made
+/// without, `NativeHost::host_level`), and in the title memory the host read it from (mips in the tail,
+/// which share a block, are left out), so a trace shows which mips the title had not filled and
+/// which the host had not uploaded.
+pub(super) fn pass_mips(t: &mut MetalTitle, key: usize, info: &super::textures::TextureInfo) -> String {
     let l = &info.layout;
     let n = l.desc.element_bytes as usize;
     if info.depth_or_layers > 1 || info.dimension != baremetal_formats::texture::Dimension::Tex2d || n == 0 {
@@ -2740,9 +3044,14 @@ fn pass_mips(t: &mut MetalTitle, key: usize, info: &super::textures::TextureInfo
     let (mut host, mut title) = (Vec::new(), Vec::new());
     for (mip, m) in l.mips.iter().enumerate() {
         let (w, h) = (m.width as usize, m.height as usize);
-        let mut out = vec![0u8; w * h * n];
-        baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, mip, 0, &mut out, w * n, w * h * n);
-        host.push(format!("{:.3}", share(&out)));
+        host.push(t.host.host_level(key, mip).map_or_else(
+            || "-".to_owned(),
+            |level| {
+                let mut out = vec![0u8; w * h * n];
+                baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, level, 0, &mut out, w * n, w * h * n);
+                format!("{:.3}", share(&out))
+            },
+        ));
         if (mip as u32) < l.first_tail_mip {
             let bytes = super::textures::read_memory(info.memory.wrapping_add(m.offset as usize), (m.pitch * m.rows) as usize * n);
             title.push(format!("{:.3}", share(&bytes)));
@@ -3423,6 +3732,7 @@ fn with_compute_dispatch(
 fn indirect_compute_translation_releases_title_and_list_locks() {
     use std::cell::Cell;
 
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let pipeline = crate::pipeline::test_compute(b"off-lock indirect test: refused synthetic shader");
     let list = crate::list::test_list(false, pipeline);
     let shader = crate::pipeline::compute_shader(pipeline).unwrap();
@@ -3798,16 +4108,19 @@ fn flow_dxgi_format(format: baremetal_backend::resources::Format) -> u32 {
 }
 
 /// Called after realization or registry lookup. Shared placed views keep their named format.
-fn flow_texture_info(t: &MetalTitle, named: FlowTexture) -> Option<FlowTexture> {
-    let desc = t.texture_desc(named.key)?;
-    Some(FlowTexture {
+/// Returns the title level the host texture's level 0 is (`NativeHost::top_level`), and the
+/// texture with that level's size: what the late readbacks and the snapshots read.
+fn flow_texture_info(t: &MetalTitle, named: FlowTexture) -> Option<(usize, FlowTexture)> {
+    let desc = t.title_desc(named.key)?;
+    let (top, width, height) = t.host.top_level(named.key, desc.width, desc.height);
+    Some((top, FlowTexture {
         format: t.format_of(named.key).map_or(named.format, flow_dxgi_format),
-        width: desc.width,
-        height: desc.height,
+        width,
+        height,
         depth: if desc.dim == baremetal_backend::resources::TexDim::D3 { desc.depth_or_layers } else { 1 },
         dim: desc.dim,
         ..flow_resource_texture(named.key).unwrap_or(named)
-    })
+    }))
 }
 
 fn flow_note_textures(views: &[String]) {
@@ -3830,7 +4143,7 @@ fn flow_late_textures(after: u32) {
         for named in keys {
             let key = named.key;
             let Some(tex) = t.texture_of(key).or_else(|| t.host.texture_at(key)) else { continue };
-            let Some(info) = flow_texture_info(t, named) else { continue };
+            let Some((top, info)) = flow_texture_info(t, named) else { continue };
             let (w, h, depth) = (info.width, info.height, info.depth);
             if info.format != 41 || flow_texels([w, h, depth]).is_none() {
                 continue;
@@ -3866,17 +4179,20 @@ fn flow_late_textures(after: u32) {
                 })
                 .collect();
             let n = (w * h * depth) as f64;
-            tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), w, h, depth = format!("depth {depth}"), min, max, zero = zero as f64 / n, one_or_more = one as f64 / n, ?grid, "flow: late texture");
+            tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), w, h, depth = format!("depth {depth}"), dropped = top, min, max, zero = zero as f64 / n, one_or_more = one as f64 / n, ?grid, "flow: late texture");
             // The other levels (a depth pyramid's coarse levels are what large objects are tested
-            // against): each level's range, and its texels where there are 32 or fewer.
+            // against): each level's range, and its texels where there are 32 or fewer. Named by
+            // the title's level and read from the host's (`NativeHost::host_level`). Host level 0
+            // is the line above.
             let levels = crate::resource::is_resource(key as This)
                 .then(|| crate::resource::texture_info(key as This)).flatten()
                 .map_or(1, |i| i.layout.mips.len().min(12));
             let mut ranges = Vec::new();
             for mip in 1..levels {
-                let (mw, mh, md) = ((w >> mip).max(1), (h >> mip).max(1), (depth >> mip).max(1));
+                let Some(level) = t.host.host_level(key, mip).filter(|&level| level > 0) else { continue };
+                let (mw, mh, md) = ((w >> level).max(1), (h >> level).max(1), (depth >> level).max(1));
                 let mut raw = vec![0u8; mw * mh * md * 4];
-                baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, mip, 0, &mut raw, mw * 4, mw * mh * 4);
+                baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, level, 0, &mut raw, mw * 4, mw * mh * 4);
                 let px: Vec<f32> = raw.chunks_exact(4).map(|p| f32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
                 let lo = px.iter().copied().fold(f32::INFINITY, f32::min);
                 let hi = px.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -4087,18 +4403,24 @@ fn half(lo: u8, hi: u8) -> f32 {
 
 /// Level 0 of each texture the captured HDR draws name (and the compute shaders of
 /// `BAREMETAL_TRACE_FLOW_TEXTURES=<hash>,...`), of every depth twin plane, and of the copies
-/// `BAREMETAL_TRACE_FLOW_SNAP` made: [`texel_stats`], and the largest finite channel of the HDR
-/// formats (DXGI 10, 26).
+/// `BAREMETAL_TRACE_FLOW_SNAP` made: [`texel_stats`], and for the HDR formats (DXGI 10, 26) the
+/// largest finite channel and how many channels are not finite (NaN or infinity: #133).
 fn flow_late_draw_textures(after: u32) {
     let keys = FLOW_DRAW_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     with_title(|t| {
         let hdr_max = |format: u32, raw: &[u8], bpp: usize| {
             matches!(format, 10 | 26).then(|| raw.chunks_exact(bpp).flat_map(|p| decode_hdr(format, p)).filter(|v| v.is_finite()).fold(0f32, f32::max))
         };
+        let not_finite = |format: u32, raw: &[u8], bpp: usize| match format {
+            // Half floats by their bits: `decode_hdr` folds infinities.
+            10 => Some(raw.chunks_exact(2).filter(|p| u16::from_le_bytes([p[0], p[1]]) & 0x7c00 == 0x7c00).count()),
+            26 => Some(raw.chunks_exact(bpp).flat_map(|p| decode_hdr(format, p)).filter(|v| !v.is_finite()).count()),
+            _ => None,
+        };
         for named in keys {
             let key = named.key;
             let Some(tex) = t.texture_of(key).or_else(|| t.host.texture_at(key)) else { continue };
-            let Some(info) = flow_texture_info(t, named) else { continue };
+            let Some((top, info)) = flow_texture_info(t, named) else { continue };
             let (w, h, depth) = (info.width, info.height, info.depth);
             let Some((bytes, block)) = crate::resource::element(info.format) else { continue };
             // Depth cannot be read back this way; block formats are source art.
@@ -4108,7 +4430,7 @@ fn flow_late_draw_textures(after: u32) {
             let bpp = bytes as usize;
             let mut raw = vec![0u8; w * h * depth * bpp];
             baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
-            tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), format = info.format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(info.format, &raw, bpp), "flow: late draw texture");
+            tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), format = info.format, w, h, depth = format!("depth {depth}"), dropped = top, stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(info.format, &raw, bpp), not_finite = ?not_finite(info.format, &raw, bpp), "flow: late draw texture");
             if after == 1 {
                 flow_image(info.address as usize, info.format, [w, h, depth], &raw, bpp);
             }
@@ -4162,10 +4484,20 @@ fn flow_late_draw_textures(after: u32) {
                 let bpp = bytes as usize;
                 let mut raw = vec![0u8; texels * bpp];
                 baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
-                tracing::info!(seq, what, format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(format, &raw, bpp), grid = ?(depth == 1).then(|| texel_grid(w, h, |i| raw[i * bpp..][..bpp].iter().any(|&b| b != 0))), "flow: target as the GPU had it");
+                tracing::info!(seq, what, format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(format, &raw, bpp), not_finite = ?not_finite(format, &raw, bpp), grid = ?(depth == 1).then(|| texel_grid(w, h, |i| raw[i * bpp..][..bpp].iter().any(|&b| b != 0))), "flow: target as the GPU had it");
             }
         }
     });
+}
+
+/// Reads back title texture `key` as the flow trace's late records do ("flow: late draw texture"),
+/// as if a captured draw had named it.
+#[cfg(test)]
+pub(super) fn flow_read_back_late(key: usize) {
+    let Some(texture) = flow_resource_texture(key) else { return };
+    *FLOW_DRAW_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = vec![texture];
+    flow_late_draw_textures(2);
+    FLOW_DRAW_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// `BAREMETAL_TRACE_FLOW_SNAP=<hash>,...`: after the 1st, 30th, 60th, 90th and 120th captured
@@ -4286,7 +4618,7 @@ fn flow_snap_compute(
     let mut sources = Vec::new();
     let textures: Vec<_> = flow_uav_textures(&views).into_iter().filter_map(|(name, named)| {
         let src = t.texture_of(named.key).or_else(|| t.host.texture_at(named.key))?;
-        let info = flow_texture_info(t, named)?;
+        let (_, info) = flow_texture_info(t, named)?;
         let format = super::descriptors::format(info.format)?;
         if !flow_snap_copyable(format, [info.width, info.height, info.depth]) || sources.iter().any(|s| Rc::ptr_eq(s, &src)) {
             return None;
@@ -4363,6 +4695,24 @@ fn flow_late(after: u32) {
     tracing::info!(after, none, some = some.len(), unread, persistent_none = persistent.0, persistent_some = persistent.1, groups, with_groups = ?some, "flow: late mesh records");
 }
 
+/// Whether the flow capture may start, its seconds gone by: with `BAREMETAL_TRACE_FLOW_WHEN=<file>`,
+/// once that file exists, so a person playing can start it at a moment of play (#133's dark
+/// picture comes after minutes of play, at no fixed time).
+fn flow_due(when: Option<&std::path::Path>) -> bool {
+    when.is_none_or(std::path::Path::exists)
+}
+#[cfg(test)]
+#[test]
+fn flow_capture_waits_for_its_file_when_given_one() {
+    let file = std::env::temp_dir().join(format!("baremetal-flow-when-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    assert!(flow_due(None));
+    assert!(!flow_due(Some(&file)));
+    std::fs::write(&file, b"").unwrap();
+    assert!(flow_due(Some(&file)));
+    let _ = std::fs::remove_file(&file);
+}
+
 /// At a present: starts and stops the capture.
 fn flow_present() {
     use std::sync::atomic::AtomicU32;
@@ -4380,8 +4730,15 @@ fn flow_present() {
     if START.get_or_init(std::time::Instant::now).elapsed().as_secs() < after {
         return;
     }
+    // `BAREMETAL_TRACE_FLOW_WHEN=<file>`: the capture also waits for that file (removed as it starts).
+    static WHEN: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let when = WHEN.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_FLOW_WHEN").map(Into::into)).as_deref();
     match LEFT.load(Ordering::Relaxed) {
+        u32::MAX if !flow_due(when) => {}
         u32::MAX => {
+            if let Some(file) = when {
+                let _ = std::fs::remove_file(file);
+            }
             LEFT.store(frames, Ordering::Relaxed);
             FLOW_ON.store(true, Ordering::Relaxed);
             tracing::info!("flow: capture starts");

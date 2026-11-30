@@ -92,6 +92,14 @@ pub fn image_base_of(pc: usize) -> Option<usize> {
         .map(|t| t.base)
 }
 
+/// The base and length of the image holding `pc`, mapped by us.
+pub fn image_of(pc: usize) -> Option<(usize, usize)> {
+    tables()
+        .iter()
+        .find(|t| t.image_len != 0 && (t.base..t.base + t.image_len).contains(&pc))
+        .map(|t| (t.base, t.image_len))
+}
+
 /// The function table entry covering `pc` and its image base.
 pub fn lookup(pc: usize) -> Option<(usize, *const RuntimeFunction)> {
     for t in tables().iter() {

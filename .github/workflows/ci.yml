@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+    # ready_for_review: a draft gets its first run when it is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main, dev]
 
@@ -24,6 +26,10 @@ env:
 
 jobs:
   macos-scripts:
+    # Drafts don't run CI: one runner serves every pull request, and most open ones are drafts
+    # pushed to many times (29/11: 36 of 40 open, jobs waiting 36 min on median for 3 min of work).
+    # Run `tools/macos/verify.sh full` locally while it is a draft; mark it ready for the CI run.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: [self-hosted, macOS, ARM64]
     steps:
       - uses: actions/checkout@v5
@@ -53,6 +59,7 @@ jobs:
         run: /bin/bash tools/corpus/compare.sh --self-test
 
   check:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 60
     steps:
@@ -63,7 +70,8 @@ jobs:
       - name: Build settings
         run: |
           # Outside the checkout, which is wiped each run, so builds stay cached.
-          echo "CARGO_TARGET_DIR=$HOME/ci-target" >> "$GITHUB_ENV"
+          # One folder per runner, or two runners on one machine wait on Cargo's lock.
+          echo "CARGO_TARGET_DIR=$HOME/ci-target/${{ runner.name }}" >> "$GITHUB_ENV"
           echo "CARGO_BUILD_JOBS=6" >> "$GITHUB_ENV"
           # The pinned toolchain's bin first, or a Homebrew rustc breaks the build.
           echo "$(rustup run 1.98.1 rustc --print sysroot)/bin" >> "$GITHUB_PATH"
