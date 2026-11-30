@@ -8,7 +8,7 @@
 //! for them and the read gave the stale 0.25.
 
 use super::addr_tests::{CANARY, Fixture, VA_A, halves, title};
-use crate::native::list::{LAYOUT_READS, LAYOUT_WRITES, NativeList};
+use crate::native::list::{LAYOUT_READS, LAYOUT_WRITES, NativeList, PLANES};
 use crate::native::shaders;
 use crate::native::state::Graphics;
 use crate::native::title::{Pipe, Title};
@@ -284,7 +284,7 @@ fn write_through_a_computed_index_from(layout: u8, at_creation: bool) -> Option<
     // The title's barrier before the dispatch: the depth texture to `UNORDERED_ACCESS`, or to a
     // shader resource layout.
     if !at_creation {
-        l.layouts(&[(d.object as usize, layout)], true);
+        l.layouts(&[(d.object as usize, PLANES, layout)], true);
         l.barrier();
     }
     l.set_heaps(Some(&d.heap), None);
@@ -392,4 +392,146 @@ fn a_computed_heap_index_buffer_write_leaves_the_twins_alone() {
     assert_eq!(t.host.twin_copies() - copies, 1, "depth to twin before the dispatch (it may read the plane), none back");
     assert_eq!(t.host.twin_heap_write_copies() - back, 0);
     drop(d);
+}
+
+/// What one test of a depth-stencil texture's planes read back ([`write_a_plane_after`]): the
+/// stencil a stencil view reads, the depth a copy reads, and the twin copies and copies back.
+struct PlaneReads {
+    stencil: Vec<u32>,
+    depth: Vec<u32>,
+    copies: u64,
+    back: u64,
+}
+
+/// A 16 x 16 `D32_FLOAT_S8X24_UINT` texture cleared to depth 0.5 and stencil 3, then moved by
+/// the title's transitions `moves` (subresource, state before, state after; subresource 1 is the
+/// stencil's level 0 of slice 0), as `crate::list::barrier` reads them. Heap entry 0 is the
+/// unordered view of twin plane `plane` (`R32_FLOAT` for the depth, `R8_UINT` for the stencil),
+/// which makes the twin, and a compute program stores `value` to its texel (0, 0) through an
+/// index it takes from memory ([`CS_WRITE_COMPUTED`]). Then the stencil is read through a
+/// stencil view of the texture (entry 3, in a table: a use of its depth side), by the program of
+/// `stencil_view_tests`, and the depth texture is copied to memory.
+fn write_a_plane_after(moves: &[(u32, u32, u32)], plane: u32, value: u32) -> Option<PlaneReads> {
+    use super::stencil_view_tests::{OUTPUT, W as SW};
+    let mut uav = [0u8; 32];
+    uav[0] = 0x41;
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[16] = 1;
+    uav[20..23].copy_from_slice(&[4, 4, 0]);
+    let mut words = CS_WRITE_COMPUTED.to_vec();
+    let at = words.iter().position(|&w| w == 0x3F40_0000).expect("the stored value");
+    words[at] = value;
+    let cs = shaders::translate(&crate::pipeline::test_compute_container(&words, &[uav], 7)).unwrap();
+    let reader = super::stencil_view_tests::translate();
+    let mut t = title()?;
+    let f = Fixture::new(&t);
+    let records = vec![0u32; 8 * 4];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
+    // DXGI 20 (D32_FLOAT_S8X24_UINT); flags 2 | 4: a depth target that compute also writes.
+    let object = crate::resource::test_texture_at(VA_A + 0x8_0000, (SW as u64, SW as u32), 1, 20, baremetal_formats::texture::Swizzle::LINEAR.0, 2 | 4);
+    let desc = crate::resource::texture_info(object).unwrap().desc().unwrap();
+    assert_eq!(desc.format, Format::D32FloatS8);
+    let depth = t.host.texture(&desc).unwrap();
+    t.host.register_texture(object as usize, &depth);
+    // Entry 0: DXGI 41 (R32_FLOAT) of plane 0 or 62 (R8_UINT) of plane 1, TEXTURE2D, level 0.
+    let format = if plane == 0 { 41 } else { 62 };
+    crate::descriptor::create_uav(std::ptr::null_mut(), object, std::ptr::null_mut(), &[format, 4, 0, plane, 0, 0, 0, 0, 0, 0], start);
+    assert!(t.host.mirror(start).unwrap());
+    assert!(t.host.twin_of(&depth).is_some(), "the unordered view made a twin");
+    // Entry 1: the writer's table, a raw buffer UAV of 64 dwords at `VA_A`; dword 1 names entry 0.
+    let mut buffer = [0u32; 14];
+    buffer[0] = 1;
+    let mut view = [0u32; 16];
+    (view[1], view[4], view[8]) = (1, 64, 1);
+    [view[10], view[11]] = halves(VA_A);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &buffer, &view, start + 32);
+    // Entry 2: the reader's output; entry 3: DXGI 22 (X32_TYPELESS_G8X24_UINT), plane 1.
+    (view[1], view[4], view[8]) = (1, (SW * SW) as u32, 1);
+    [view[10], view[11]] = halves(VA_A + 0x4_0000);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &buffer, &view, start + 64);
+    crate::descriptor::create_srv(std::ptr::null_mut(), object, &[22, 4, 5768, 0, 0, 1, 1, 0, 0, 0], start + 96);
+    for k in 1..4 {
+        assert!(t.host.mirror(start + 32 * k).unwrap());
+    }
+    f.put(0x2_0000, &[0u32, 0]);
+    let Pipe::Compute(writer) = t.compute_pipe(&cs, "twin plane written by computed index") else { panic!("{:?}", t.shaders) };
+    let access = &writer.binding.as_ref().expect("a binding").heap_access;
+    assert!(access.unbounded && access.unbounded_texture_writes, "{access:?}");
+    let Pipe::Compute(reader) = t.compute_pipe(&reader, "stencil view") else { panic!("{:?}", t.shaders) };
+    let (copies, back) = (t.host.twin_copies(), t.host.twin_heap_write_copies());
+    let mut l = NativeList::default();
+    l.clear_depth_stencil(&depth, Some(0.5), Some(3));
+    let moves: Vec<_> = moves.iter().map(|&(sub, before, after)| crate::list::transition(object, sub, before, after)).collect();
+    l.layouts(&crate::list::transition_layouts(&moves), true);
+    l.barrier();
+    l.set_heaps(Some(&heap), None);
+    l.set_compute_pipeline(&writer);
+    l.set_compute_root_table(0, &heap, 1);
+    l.dispatch(1, 1, 1).unwrap();
+    l.barrier();
+    l.set_compute_pipeline(&reader);
+    l.set_compute_root_constants(0, &[0; 4]);
+    l.set_compute_root_table(1, &heap, 2);
+    l.dispatch(2, 2, 1).unwrap();
+    // The depth plane to pool offset 0x2_1000.
+    l.copy_texture_to_buffer(&depth, 0, 0, [0; 3], [SW, SW, 1], VA_A + 0x1000, SW * SW * 4, SW * 4, SW * SW * 4);
+    super::run(&t.host, &[&l]);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let reads = PlaneReads {
+        stencil: f.get(OUTPUT, SW * SW),
+        depth: f.get(0x2_1000, SW * SW),
+        copies: t.host.twin_copies() - copies,
+        back: t.host.twin_heap_write_copies() - back,
+    };
+    t.host.drop_heap(start);
+    crate::native::glue::resource_released(object);
+    drop(records);
+    Some(reads)
+}
+
+/// `D3D12_RESOURCE_STATES`: `DEPTH_WRITE` and `UNORDERED_ACCESS`.
+const DEPTH_WRITE: u32 = 0x10;
+const UNORDERED_ACCESS: u32 = 0x8;
+
+/// The review's case: the depth stays in `DEPTH_WRITE` and only the stencil subresource moves to
+/// `UNORDERED_ACCESS`; compute stores 7 to the stencil through a computed heap index (the
+/// stencil plane's `R8_UINT` view), and a later stencil read sees it. The layouts are followed
+/// per plane, so the write counts: the twin is the newer side and its stencil is copied back
+/// before the read. Before, a stencil-only barrier was dropped and the depth's layout, which
+/// allows nothing, gated both planes: no copy, and the read gave the cleared 3.
+#[test]
+fn a_stencil_only_transition_lets_a_computed_index_write_reach_the_stencil() {
+    let Some(r) = write_a_plane_after(&[(u32::MAX, 0, DEPTH_WRITE), (1, DEPTH_WRITE, UNORDERED_ACCESS)], 1, 7) else { return };
+    let mut want = vec![3; r.stencil.len()];
+    want[0] = 7;
+    assert_eq!(r.stencil, want, "texel (0, 0) as compute wrote it, the rest as cleared");
+    assert_eq!(r.depth, vec![0.5f32.to_bits(); r.depth.len()], "the depth as cleared");
+    assert_eq!((r.copies, r.back), (2, 1), "depth to twin before the write, twin to depth after it");
+}
+
+/// A depth-only transition: the depth to `UNORDERED_ACCESS`, the stencil left in `DEPTH_WRITE`.
+/// A computed-index store of 0.75 to the depth plane reaches the depth texture (the depth path,
+/// as before), and the stencil stays as cleared.
+#[test]
+fn a_depth_only_transition_lets_a_computed_index_write_reach_the_depth() {
+    let Some(r) = write_a_plane_after(&[(u32::MAX, 0, DEPTH_WRITE), (0, DEPTH_WRITE, UNORDERED_ACCESS)], 0, 0.75f32.to_bits()) else { return };
+    let mut want = vec![0.5f32.to_bits(); r.depth.len()];
+    want[0] = 0.75f32.to_bits();
+    assert_eq!(r.depth, want, "texel (0, 0) as compute wrote it, the rest as cleared");
+    assert_eq!(r.stencil, vec![3; r.stencil.len()], "the stencil as cleared");
+    assert_eq!((r.copies, r.back), (2, 1));
+}
+
+/// The same depth-only transition, with only the stencil plane's unordered view in the heap: the
+/// stencil's layout (`DEPTH_WRITE`) allows no unordered access, so the computed-index write is not
+/// taken for one of the twin, and nothing is copied back. (The program does write the stencil
+/// plane here, which a title cannot: the read shows that the host followed the stencil's own
+/// layout.) Before, the depth's layout gated the stencil plane too and the write was taken.
+#[test]
+fn a_depth_only_transition_leaves_the_stencil_plane_s_view_alone() {
+    let Some(r) = write_a_plane_after(&[(u32::MAX, 0, DEPTH_WRITE), (0, DEPTH_WRITE, UNORDERED_ACCESS)], 1, 7) else { return };
+    assert_eq!(r.stencil, vec![3; r.stencil.len()]);
+    assert_eq!(r.depth, vec![0.5f32.to_bits(); r.depth.len()]);
+    assert_eq!((r.copies, r.back), (0, 0), "the twin is not used");
 }

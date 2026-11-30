@@ -865,6 +865,7 @@ mod tests {
         StageHeapAccess {
             unbounded: false,
             unbounded_writes: false,
+            unbounded_texture_writes: false,
             bounded: offsets.iter().map(|&offset| StageHeapElem::Table { slot, offset, writes: false }).collect(),
         }
     }
@@ -917,6 +918,7 @@ mod tests {
             heap_access: StageHeapAccess {
                 unbounded: false,
                 unbounded_writes: false,
+                unbounded_texture_writes: false,
                 bounded: vec![StageHeapElem::Fixed { index: 5, writes: false }],
             },
             ..Binding::default()

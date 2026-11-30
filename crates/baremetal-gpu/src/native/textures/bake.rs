@@ -902,7 +902,7 @@ mod tests {
             StageHeapElem::Pairs { writes: false },
         ];
         let b = Binding {
-            ps_heap_access: Some(crate::native::list::StageHeapAccess { unbounded: true, unbounded_writes: false, bounded }),
+            ps_heap_access: Some(crate::native::list::StageHeapAccess { unbounded: true, unbounded_writes: false, unbounded_texture_writes: false, bounded }),
             ..Default::default()
         };
         for slot in 0..3 {

@@ -2500,6 +2500,7 @@ fn reading(reach: u32) -> Binding {
         heap_access: StageHeapAccess {
             unbounded: false,
             unbounded_writes: false,
+            unbounded_texture_writes: false,
             bounded: (0..reach).map(|offset| StageHeapElem::Table { slot: 0, offset, writes: false }).collect(),
         },
         ..Binding::default()

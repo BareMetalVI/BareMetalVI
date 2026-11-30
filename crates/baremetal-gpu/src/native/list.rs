@@ -1522,17 +1522,29 @@ pub enum Cmd<B: GraphicsBackend> {
     },
     /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title.
     Barrier,
-    /// The layouts the title's barriers give textures from here on: each texture's key, and
-    /// what its new layout (or state) allows ([`LAYOUT_READS`], [`LAYOUT_WRITES`]). Only level
-    /// 0 of slice 0 (what a depth twin holds) is followed. Encodes nothing and orders nothing:
-    /// the depth twin planner reads it (`NativeHost::twin_copies_before`).
-    Layouts(Vec<(usize, u8)>),
+    /// The layouts the title's barriers give textures from here on ([`LayoutChange`]). Only
+    /// level 0 of slice 0 of each plane (what a depth twin holds) is followed. Encodes nothing
+    /// and orders nothing: the depth twin planner reads it (`NativeHost::twin_copies_before`).
+    Layouts(Vec<LayoutChange>),
 }
 
 /// A texture layout (or state) that allows shader resource reads ([`Cmd::Layouts`]).
 pub const LAYOUT_READS: u8 = 1;
 /// A texture layout (or state) that allows unordered access ([`Cmd::Layouts`]).
 pub const LAYOUT_WRITES: u8 = 2;
+/// Plane 0 of a texture: the depth of a depth-stencil texture ([`LayoutChange`]).
+pub const PLANE_DEPTH: u8 = 1;
+/// Plane 1 of a texture: the stencil of a depth-stencil texture ([`LayoutChange`]).
+pub const PLANE_STENCIL: u8 = 2;
+/// Both planes.
+pub const PLANES: u8 = PLANE_DEPTH | PLANE_STENCIL;
+
+/// A layout a barrier gives a texture ([`Cmd::Layouts`]): the texture's key, the planes of its
+/// level 0 of slice 0 that the barrier moves ([`PLANE_DEPTH`], [`PLANE_STENCIL`]), and what the
+/// new layout (or state) allows ([`LAYOUT_READS`], [`LAYOUT_WRITES`]). A barrier can move the
+/// stencil of a depth-stencil texture alone, and a shader can write it through an `R8_UINT`
+/// unordered view while the depth stays a depth target.
+pub type LayoutChange = (usize, u8, u8);
 
 impl<B: GraphicsBackend> Clone for Cmd<B> {
     fn clone(&self) -> Self {
@@ -1929,7 +1941,7 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// Texture layouts a barrier gives (`Cmd::Layouts`), joined to the previous ones if `join`
     /// and nothing was recorded in between.
-    pub fn layouts(&mut self, layouts: &[(usize, u8)], join: bool) {
+    pub fn layouts(&mut self, layouts: &[LayoutChange], join: bool) {
         if layouts.is_empty() {
             return;
         }

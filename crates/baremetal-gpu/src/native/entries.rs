@@ -122,12 +122,14 @@ impl<T> std::ops::Index<&usize> for Entries<T> {
 }
 
 /// Entries that show a depth texture or a plane of its twin, each with the depth texture's key
-/// (`NativeHeap::twin_uavs`, `twin_srvs`, `depth_srvs`), and how many entries show each key. A
-/// shader that takes views from the heap at indices it computes may reach any entry: the keys
-/// say which depth textures without a walk of the heap (`NativeHost::twin_copies_before`).
+/// and the planes it shows (`PLANE_DEPTH`, `PLANE_STENCIL`; both where the host does not follow
+/// which) (`NativeHeap::twin_uavs`, `twin_srvs`, `depth_srvs`), and how many entries show each
+/// key with each planes. A shader that takes views from the heap at indices it computes may
+/// reach any entry: the keys say which depth textures, and which of their planes, without a walk
+/// of the heap (`NativeHost::twin_copies_before`).
 pub struct DepthEntries {
-    entries: Entries<usize>,
-    keys: std::collections::HashMap<usize, u32>,
+    entries: Entries<(usize, u8)>,
+    keys: std::collections::HashMap<(usize, u8), u32>,
 }
 
 impl DepthEntries {
@@ -135,20 +137,25 @@ impl DepthEntries {
         Self { entries: Entries::new(count, dense), keys: Default::default() }
     }
 
+    /// The key of the depth texture entry `index` shows.
     #[inline]
-    pub fn get(&self, index: &usize) -> Option<&usize> { self.entries.get(index) }
+    pub fn get(&self, index: &usize) -> Option<&usize> { self.entries.get(index).map(|(key, _)| key) }
+    /// The key of the depth texture entry `index` shows, and the planes it shows.
+    #[inline]
+    pub fn entry(&self, index: &usize) -> Option<(usize, u8)> { self.entries.get(index).copied() }
     #[inline]
     pub fn contains_key(&self, index: &usize) -> bool { self.entries.contains_key(index) }
     #[inline]
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
 
-    pub fn insert(&mut self, index: usize, key: usize) -> Option<usize> {
-        let old = self.entries.insert(index, key);
+    /// Entry `index` shows planes `planes` of depth texture `key`; the key it showed before.
+    pub fn insert(&mut self, index: usize, key: usize, planes: u8) -> Option<usize> {
+        let old = self.entries.insert(index, (key, planes));
         if let Some(old) = old {
             self.forget_key(old);
         }
-        *self.keys.entry(key).or_default() += 1;
-        old
+        *self.keys.entry((key, planes)).or_default() += 1;
+        old.map(|(key, _)| key)
     }
 
     pub fn remove(&mut self, index: &usize) -> Option<usize> {
@@ -156,45 +163,48 @@ impl DepthEntries {
         if let Some(old) = old {
             self.forget_key(old);
         }
-        old
+        old.map(|(key, _)| key)
     }
 
-    fn forget_key(&mut self, key: usize) {
-        if let Some(n) = self.keys.get_mut(&key) {
+    fn forget_key(&mut self, shown: (usize, u8)) {
+        if let Some(n) = self.keys.get_mut(&shown) {
             *n -= 1;
             if *n == 0 {
-                self.keys.remove(&key);
+                self.keys.remove(&shown);
             }
         }
     }
 
     /// The held entries of `range` in index order.
-    pub fn for_each_in(&self, range: std::ops::Range<usize>, f: impl FnMut(usize, &usize)) { self.entries.for_each_in(range, f) }
+    pub fn for_each_in(&self, range: std::ops::Range<usize>, mut f: impl FnMut(usize, &usize)) { self.entries.for_each_in(range, |i, (key, _)| f(i, key)) }
 
-    /// Every key some entry shows, in no order.
-    pub fn keys(&self) -> impl Iterator<Item = usize> + '_ { self.keys.keys().copied() }
+    /// Every key some entry shows, with the planes those entries show, in no order (a key once
+    /// for each planes).
+    pub fn keys(&self) -> impl Iterator<Item = (usize, u8)> + '_ { self.keys.keys().copied() }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The keys follow inserts that replace another key's entry and removes, in both layouts.
+    /// The keys follow inserts that replace another key's entry and removes, in both layouts,
+    /// each with the planes its entries show.
     #[test]
     fn depth_entries_count_the_entries_of_each_key() {
         for dense in [true, false] {
             let mut e = DepthEntries::new(16, dense);
-            assert_eq!(e.insert(1, 0xA), None);
-            assert_eq!(e.insert(2, 0xA), None);
-            assert_eq!(e.insert(3, 0xB), None);
-            assert_eq!(e.insert(3, 0xA), Some(0xB), "a new view over the entry of another");
+            assert_eq!(e.insert(1, 0xA, 1), None);
+            assert_eq!(e.insert(2, 0xA, 1), None);
+            assert_eq!(e.insert(3, 0xB, 1), None);
+            assert_eq!(e.insert(3, 0xA, 2), Some(0xB), "a new view over the entry of another");
+            assert_eq!(e.entry(&3), Some((0xA, 2)));
             let mut keys: Vec<_> = e.keys().collect();
             keys.sort_unstable();
-            assert_eq!(keys, [0xA], "dense {dense}");
+            assert_eq!(keys, [(0xA, 1), (0xA, 2)], "dense {dense}");
             assert_eq!(e.remove(&1), Some(0xA));
             assert_eq!(e.remove(&1), None);
             assert_eq!(e.remove(&2), Some(0xA));
-            assert_eq!(e.keys().collect::<Vec<_>>(), [0xA], "one entry left");
+            assert_eq!(e.keys().collect::<Vec<_>>(), [(0xA, 2)], "one entry left");
             assert_eq!(e.remove(&3), Some(0xA));
             assert!(e.keys().next().is_none() && e.is_empty());
         }

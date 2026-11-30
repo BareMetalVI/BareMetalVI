@@ -2396,9 +2396,9 @@ pub(crate) fn set_pipeline(this: This, pipeline: This) {
     with_plain_list(this, |l| l.pipeline = pipeline as usize);
 }
 
-/// The texture layouts a barrier gives (`Cmd::Layouts`): each title texture, and what its new
-/// layout allows.
-pub(crate) fn layouts(this: This, layouts: &[(usize, u8)]) {
+/// The texture layouts a barrier gives (`Cmd::Layouts`): each title texture, the planes the
+/// barrier moves, and what their new layout allows.
+pub(crate) fn layouts(this: This, layouts: &[super::list::LayoutChange]) {
     if layouts.is_empty() {
         return;
     }

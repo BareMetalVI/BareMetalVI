@@ -4055,7 +4055,7 @@ fn the_bake_scan_decodes_a_tables_records_under_one_lock() {
     list.set_graphics_pipeline(&pso, Topology::Triangles);
     list.set_graphics_binding(Some(Rc::new(Binding {
         name: "table_records_345".into(),
-        ps_heap_access: Some(StageHeapAccess { unbounded: true, unbounded_writes: false, bounded }),
+        ps_heap_access: Some(StageHeapAccess { unbounded: true, unbounded_writes: false, unbounded_texture_writes: false, bounded }),
         ..Default::default()
     })));
     list.draw_instanced(3, 1, 0, 0).unwrap();

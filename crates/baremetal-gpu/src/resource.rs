@@ -1580,6 +1580,19 @@ pub(crate) fn texture_desc(this: This) -> Option<[u32; 14]> {
     Some(words)
 }
 
+/// How many subresources each plane of texture `this` has (its levels times its array slices):
+/// the subresource index of level 0 of slice 0 of plane 1, the stencil. `None` for a buffer or
+/// a pointer that is no live resource object.
+#[cfg(target_os = "macos")]
+pub(crate) fn plane_subresources(this: This) -> Option<u32> {
+    if !is_resource(this) {
+        return None;
+    }
+    let desc = &resource(this).desc;
+    let slices = if desc.dimension == TEXTURE_3D { 1 } else { u32::from(desc.depth_or_array_size).max(1) };
+    (desc.dimension != BUFFER).then(|| mip_count(desc) * slices)
+}
+
 /// A texture's format as the title gave it.
 pub(crate) fn title_format(this: This) -> Option<u32> {
     (!this.is_null()).then(|| resource(this).desc.format)

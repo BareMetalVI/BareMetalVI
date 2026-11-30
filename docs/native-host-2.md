@@ -2781,16 +2781,28 @@ before. The heap entries that show a depth texture or a twin plane are now count
   cube texture write handle counts (`StageHeapAccess::unbounded_texture_writes`; an unannotated
   handle counts too). A buffer, 1D or 3D handle cannot show a plane, since a view's dimension
   must match the handle's (the image instruction's `dim` gives the translated handle's kind).
-- Each of these computed-index uses counts only while the depth texture's layout allows it
-  (`Twin::layout`): reads through a shader resource view in a layout that allows reads, and
-  unordered access in one that allows it. A view of a texture in another layout cannot be used,
-  on D3D12 as on the console. The title gives the layouts when it makes a texture (its initial
-  layout or state) and in its barriers (an enhanced texture barrier's layout after, or a
-  transition's state after, at level 0 of slice 0). The common layouts count for both, and
-  `UNDEFINED` for neither: a subresource left so has no layout until a later barrier gives it
-  one. The list keeps the barriers' layouts in order as `Cmd::Layouts`, which encodes nothing,
-  and the host keeps each texture's last one (`NativeHost::texture_layouts`), so a twin made
-  later starts from it. A twin whose texture's layout is not known allows both.
+- Each of these computed-index uses counts only while the layout of a plane its entries show
+  allows it (`Twin::layout`, per plane): reads through a shader resource view in a layout that
+  allows reads, and unordered access in one that allows it. A view of a texture in another
+  layout cannot be used, on D3D12 as on the console. The title gives the layouts when it makes a
+  texture (its initial layout or state, for both planes) and in its barriers (an enhanced texture
+  barrier's layout after, or a transition's state after, at level 0 of slice 0 of the planes it
+  names). The common layouts count for both, and `UNDEFINED` for neither: a subresource left so
+  has no layout until a later barrier gives it one. The list keeps the barriers' layouts in order
+  as `Cmd::Layouts`, which encodes nothing, and the host keeps each texture's last ones
+  (`NativeHost::texture_layouts`), so a twin made later starts from them. A plane whose layout is
+  not known allows both.
+- Layouts are followed per plane (depth, then stencil), since a barrier can move one plane
+  alone: a title can leave the depth in `DEPTH_WRITE` and move only the stencil to
+  `UNORDERED_ACCESS`, then write the stencil through its plane's `R8_UINT` view. A transition
+  names a plane by its subresource index: 0 is the depth's level 0 of slice 0, levels times
+  slices (`resource::plane_subresources`) the stencil's, all ones both. An enhanced barrier's
+  range names it by its first plane and plane count, or by the same index. The heap's entries
+  keep the plane they show (`DepthEntries`). An unordered or colour view of a twin plane follows
+  that plane's layout, and a view of the depth texture itself, whose plane the host does not
+  follow, the union of both planes' layouts. Before, a barrier of the stencil alone was dropped
+  and the depth's layout gated both planes: a computed-index stencil write in that case did not
+  make the twin newer, and a later stencil use missed it.
 
 The twins a heap shows are listed once per submission. A shader that reads no twin still waits
 for the copy. Copies a frame, measured:
@@ -2828,6 +2840,17 @@ view at entry 1):
   to a shader resource layout copies nothing back.
 - `a_twin_starts_in_its_texture_s_creation_layout`: the same with the texture made in a shader
   resource layout and no barrier copies nothing back.
-- `list::barrier_layout_tests`: which barrier layouts, states and subresource ranges count.
+- `list::barrier_layout_tests`: which barrier layouts, states and subresource ranges count, and
+  which planes a subresource index or range names (`a_stencil_only_transition_moves_the_stencil_plane`).
+- On a 16x16 `D32_FLOAT_S8X24_UINT` texture cleared to depth 0.5 and stencil 3, with the title's
+  transitions read as `crate::list::barrier` reads them, a computed-index store, and then a read
+  of the stencil through a stencil view and a copy of the depth:
+  - `a_stencil_only_transition_lets_a_computed_index_write_reach_the_stencil`: the depth left in
+    `DEPTH_WRITE`, only the stencil to `UNORDERED_ACCESS`, 7 stored through the stencil plane's
+    `R8_UINT` view: the stencil read gives 7 at texel (0, 0); before, the cleared 3.
+  - `a_depth_only_transition_lets_a_computed_index_write_reach_the_depth`: only the depth to
+    `UNORDERED_ACCESS`, 0.75 stored through the depth plane's view: the depth copy gives 0.75.
+  - `a_depth_only_transition_leaves_the_stencil_plane_s_view_alone`: the same transition with
+    only the stencil plane's view in the heap: no copy; before, the write was taken.
 - `a_computed_heap_index_buffer_write_leaves_the_twins_alone`: the same store through a buffer
   descriptor taken at a computed index copies nothing back.
