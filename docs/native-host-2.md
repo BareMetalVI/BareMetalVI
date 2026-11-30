@@ -2031,6 +2031,43 @@ an entry whose view changed since recording, and every entry still marked `:mir=
 is not current when the GPU runs the work (an entry only mirrored in between is not listed). Test: `host::a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record`.
 Null views get no note: they read zeros whatever the mirror holds (in the first hand-driven run they were three quarters of the notes at submission). Nor do entries past those a submission mirrors (`table_span`: as far as the shader's table ranges reach, at least 16): the shader does not read them, so before this they showed as never mirrored on every `PASSSUB` line. Test: `host::a_mirror_note_covers_only_the_entries_a_submission_mirrors`. Work that fetches views by heap index, not through a table, is not covered.
 
+## Opening traces on a file or a timer, and NaN counts in flow snapshots (#133)
+
+The dark prison cell of #133 comes after minutes of play, at no fixed frame. These switches start the
+traces at a moment of play. All are off unless set.
+
+- `BAREMETAL_TRACE_PASSES_WHEN=<file>` (with `BAREMETAL_TRACE_PASSES`): a window opens at the first
+  world present past `<skip>` at which that file exists. The window removes the file, so touching it
+  again after the window closes opens another. An agent can `touch` the file while a person plays,
+  with no key press in the game window.
+- `BAREMETAL_TRACE_PASSES_EVERY=<seconds>`: windows open on a timer, the first after `<skip>`, then
+  one each time that many seconds have passed since the last opened. With `_WHEN` too, the file
+  still opens one at once. One window of two world frames in the prison cell wrote about 850 MB
+  (456 images and 454 MB of `PASS` lines) and froze the picture while it dumped, so keep the
+  interval long.
+- With either of these set, `BAREMETAL_TRACE_PASSES_KEY` still opens a window on F9, and no window
+  opens on `<skip>` alone.
+- `BAREMETAL_TRACE_FLOW_WHEN=<file>` (with `BAREMETAL_TRACE_FLOW`): the flow capture waits for that
+  file, starts at the first present past `<seconds>` at which it exists, and removes it. One capture
+  a run, as before.
+- Flow snapshot lines ("flow: target as the GPU had it", "flow: late draw texture") give
+  `not_finite` for DXGI 10 and 26: how many channels are NaN or infinite (half floats counted by
+  their bits). With `BAREMETAL_TRACE_FLOW_SNAP=<hash>` around a pass, equal counts before and after
+  mean it neither makes nor overwrites those texels.
+
+Tests: `glue::pass_trace_waits_for_its_file_when_given_one`,
+`glue::flow_capture_waits_for_its_file_when_given_one`.
+
+What it showed in the cell (Series S, M5 Pro, `dev` 7bd46dcc): a 853x480 R11G11B10 target of the
+tiled lighting kept 5,097 non-finite channels at 2.5 minutes and 2,074 at 28 minutes, the same
+before and after both tile writers (`2dc364df5d3278b8`, `940c2635dc1312f4`). In a dark frame both of
+their targets were zero; in a normal one, 36 % and 9 % non-zero. #133 has the cause: the tile
+classifier is refused on the default path, so the tile lists are stale bytes.
+
+`v_max_f32`, `v_min_f32`, `v_med3_f32`, `v_max3_f32` and the output clamp drop NaN operands through
+the Metal Shader Converter as on the console (`nan_tests`, 118 operand pairs, 7 operations, on the
+GPU), so the title's own NaN scrubbing works on the host.
+
 ## Silent zeros: `BAREMETAL_TRACE_SILENT` (#23, #54)
 
 A translated shader reads zeros, without an error, from memory no pool maps. Two places hand it such memory and drop
