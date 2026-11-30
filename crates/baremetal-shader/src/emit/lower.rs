@@ -29,6 +29,7 @@ mod lds_prefix;
 mod halves;
 mod console;
 mod predicate;
+pub(crate) use predicate::{atomic, communicates};
 mod synchronized;
 mod paired;
 mod rect;
