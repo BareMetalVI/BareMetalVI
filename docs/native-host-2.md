@@ -836,6 +836,102 @@ The loop barriers in `0f6e2b2e2dd4b4f8` and `15a505084f355e59` pass this check. 
 then reach the separate refusal “a descriptor outside the heaps”. The four locally checked
 programs whose loop bound comes from a buffer still fail the barrier check.
 
+## Lane masks joined with data
+
+A lane mask joined at a block entry with a register that holds data on one edge (the BVH walks
+pop masks from memory) is, in a lane, that lane's bit of the number the edge brings: bit `i` of a
+mask is lane `i` (RDNA2 ISA, EXEC and VCC). It is taken only where the wave takes one edge (a
+uniform join) and with the console's lanes. Wave64 programs now take it too, the low dword for
+lanes below 32 and the high dword above, from the high register's join on the same edge; they
+were refused as "a lane-mask join of an untracked mask". What stays refused says why, after that
+text and a colon: "data, on the host's lanes", "data, at a join of several edges", "data whose
+high dword is not known", "a value the translation could not make", "an SCC or lane bit" or "no
+value on that edge". `addr_tests::a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`
+(`baremetal-gpu`) runs such a loop on Metal with the host's options (a console wave as two host
+waves): lanes 32 to 35 take their bit from the high dword. The story-load log of issue #110
+(Series S) has three compute programs refused with the old message; whether they are this wave64
+form is not known.
+One kind of data is a lane bit on the host's lanes too: a constant of every lane or none
+(`s_mov_b64 s, -1` or `0`, both dwords in wave64), whose bit is the same in every lane
+(`Lower::all_or_none`). The G-buffer's pixel programs carry such a mask round a loop. It is
+SCC's all-or-nothing (`s_cselect_b64 s, -1, 0`) on entry and -1 on the way round, which the
+structure cannot join because it is no function of fixed lane bits. Of the 9,995 dumped pixel
+programs, 338 more translate (7,172 to 7,510), and none regress. Test:
+`emit::gfx_refusal_tests::a_pixel_program_joins_a_loop_mask_of_all_lanes_or_none_on_the_hosts_lanes`.
+Data an edge brings is not needed at all where no lane of that edge reads its bit
+(`Lower::unneeded_edges`). That now covers the else part of an if that reuses a data register as
+a mask: the then part writes the mask, the lanes that skipped it bring the data to the join, and
+the else part, a block further down, first clears its own lanes' bits (`s_andn2` by EXEC, where
+every lane of the edge is in EXEC). A read in another block counts only where neither block is on
+a cycle. Of the 9,995 dumped pixel programs, 273 more translate (7,606 to 7,879), none regress and
+24 lane-mask joins stay refused (285 before); the vertex corpus is unchanged. Test:
+`emit::gfx_refusal_tests::a_pixel_program_joins_data_an_else_part_clears_with_its_exec`.
+
+A join of SGPR data whose every edge brings copies of one value is that value, whatever edges
+the lanes took (`Lower::copy_leaf`, `copied_number`): the copies followed are `s_mov`, a swap's
+last XOR (`structure::xored_back`) and a spill read back that the structure proved is the same
+value on every path (`restored`). This follows from the instructions alone: a copy keeps every
+bit, so the register holds the one number on each path. With console lanes (compute) a lane mask
+leaf gives its ballot. The 32-lane programs that rotate a value through a mask's register by two
+XOR swaps hit it: the second swap's last XOR gives back the first one's, which the structure
+counts as a mask (it XORed the mask's register), so the copy had no number and the join was
+refused as "a lane mask read as data". Joins of two different values stay refused. On the
+tmi-agent corpus (21,600, `local/pr-stack` 4cd9e726 with the tile-class commits): 9 more
+translate (compute `28a2afab9c479d55`, `825365a94651e7ea`, `9171e6576a99ef14`,
+`b797dd042ea5b43c`, three pixel and two vertex programs), none regress, 3 outputs change (joins
+now numbers: copies of an EXEC mask in `0ef1184e45342d20`, of a constant-buffer dword in two
+vertex programs), and 137 compute programs move on to "a descriptor read only as data". Tests: `gfx_refusal_tests::a_join_of_swapped_copies_of_one_value_is_that_value`,
+`a_join_of_copies_of_two_values_is_refused_on_the_fast_path_and_runs_in_lockstep` (two values stay refused where each lane takes its own edge; a 32-lane program now runs them in lockstep, below).
+
+Three more forms of a per-lane join, ported from VIctory-macOS 6f8fe556 (the ray-traced shadow
+traces' BVH walks, `CS_RTShadowTrace32*`):
+- An edge that brings a join of masks (a loop's back edge carrying what an inner region left in
+  the register: that region's compare for the lanes that ran it, the header's mask for the
+  others), or a mask spilled to VGPR lanes and read back, is that join (`Lower::restored_mask`).
+- An edge whose lanes are in none of the masks the other edges bring, those masks being joins of
+  masks a region made, reads 0 (`no_mask_lane_through_joins`): `no_mask_lane_on_edge` through
+  joins, with the same reasoning (the compiler merges no value for those lanes, so where the
+  whole wave skips the region the data there is a reused register).
+- In compute, wave32, data written along the edge only (a region the other lanes skip reused
+  the register for a constant-buffer or descriptor-table dword) is no mask for that edge's lanes:
+  with the console's lanes, the lane's bit of the number, as at a uniform join, else 0. Only data
+  made from no mask counts (`made_without_masks`: loads, inputs, and scalar work on them); data
+  from before the region (it dominates the join, `dominates_join`) stays refused, and so does a
+  mask XORed with data (`split_wave_tests::a_mask_swapped_into_a_pair_by_64_bit_xors_in_a_32_lane_wave_is_that_mask_at_a_join`).
+Guesses: in the second form, where the whole wave skips the region, the data the skipping lanes
+bring is never read as a mask; in the third, the mask was dead where the compiler reused its
+register, so what the other edges' lanes read from it (their mask here; on the console, where the
+region's write is the whole wave's, the data's bits) changes no result. Neither was checked on the
+GPU against the console.
+On the r81 corpus (19,127 containers, Series S, the native host's options), 22 more compute
+programs translate (19,011 to 19,033): 19 by the first form (`0a5ecfee6b79e13b`,
+`17af15c4015cb4b6`, `a53a7977fe762268`, ...) and 3 of the 7 traces, which need all three
+(`534b3645dd344ab2`, `d50c03da6d935d87`, `ffd9788ba9fec033`); none regress and no output
+changes. Two other traces now stop at a later join. Tests (`emit::lower::tests`):
+`a_loops_mask_its_back_edge_brings_as_a_join_of_masks_lowers`,
+`a_join_of_masks_a_region_made_is_no_mask_for_the_lanes_that_skipped_it`,
+`a_mask_register_reused_for_data_a_region_loads_is_no_mask_for_its_lanes` (each fails without its
+arm), and `a_mask_joined_with_a_reused_registers_data_lowers` (data from before the region stays
+refused).
+
+The resource tracer follows a descriptor spilled to VGPR lanes the same way (`Tracer::restored`,
+`spilled`). When the VGPR is a phi, its edges agree when the values they spilled have one origin
+in the copy propagation, not only when they are one value. The title's compiler restores a
+spilled descriptor inside a loop and spills it again, so the loop's edge spills the restored copy:
+another value with the same dwords. Comparing values refused all of these as "a descriptor
+neither loaded nor built" (#400): 309 shaders of a 21,556-shader corpus (305 compute, 4 vertex).
+With origins, 8 vertex programs translate (4 of these and 4 that were "a descriptor outside the
+heaps"), none regress and no output changes. The 305 compute programs move on to "a view address
+field the table gives as 0: a buffer's stride or swizzle" (290), "a descriptor's address or
+format read as data" (14) and "a register joining a lane mask and data, read as data" (1). Test:
+`resource::tests::a_descriptor_spilled_again_in_a_loop_is_still_the_load`.
+
+In a mesh shader, a uniform branch can skip a block that replaces a scalar mask with a
+vector compare result. At the join each mesh thread uses its group index modulo the console
+wave size to read its bit. Wave64 takes lanes 32–63 from the high dword on the same edge.
+A branch or operand that depends on a first-lane read can differ between the host waves and
+stays refused.
+
 ## Caps on direct draws and dispatches (#20)
 
 A count past what any of the title's calls asks for is a garbage value: a record or argument the title left unfinished, or read at the wrong place. Metal runs whatever it is given, and a command buffer of billions of vertices or groups never ends. Every command behind it on the queue then times out. On a 16 GB Mac, the WindowServer waits on the GPU until its watchdog panics the kernel, and a process stopped in that state can keep about 14 to 20 GB wired.
