@@ -70,7 +70,8 @@ jobs:
       - name: Build settings
         run: |
           # Outside the checkout, which is wiped each run, so builds stay cached.
-          echo "CARGO_TARGET_DIR=$HOME/ci-target" >> "$GITHUB_ENV"
+          # One folder per runner, or two runners on one machine wait on Cargo's lock.
+          echo "CARGO_TARGET_DIR=$HOME/ci-target/${{ runner.name }}" >> "$GITHUB_ENV"
           echo "CARGO_BUILD_JOBS=6" >> "$GITHUB_ENV"
           # The pinned toolchain's bin first, or a Homebrew rustc breaks the build.
           echo "$(rustup run 1.98.1 rustc --print sysroot)/bin" >> "$GITHUB_PATH"
