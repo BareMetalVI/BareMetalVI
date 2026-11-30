@@ -982,6 +982,10 @@ impl<'a> Lanes<'a> {
                 .read(Reg::S(code))
                 .map(|v| Some(Spilled::Value(v)))
                 .ok_or(()),
+            Operand::Const(253) => inst
+                .read(Reg::Scc)
+                .map(|v| Some(Spilled::Value(v)))
+                .ok_or(()),
             Operand::Const(c) => crate::resource::inline(c)
                 .map(|x| Some(Spilled::Const(x)))
                 .ok_or(()),

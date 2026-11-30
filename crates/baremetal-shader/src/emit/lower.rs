@@ -3493,6 +3493,22 @@ impl<'a> Lower<'a> {
                     _ => Err(NOT),
                 };
             }
+            Operand::Const(253) => {
+                let x = inst.read(Reg::Scc).ok_or(NOT)?;
+                return match self.vals.get(&x) {
+                    Some(&Val::I32(x)) => Ok(x),
+                    Some(&Val::Bit(b)) if make => {
+                        let at = match self.def_block.get(&x) {
+                            None => self.s.entry,
+                            Some(&db) => self.tail[db].unwrap_or(self.cur),
+                        };
+                        Ok(self.s.m.cast(at, Cast::ZExt, b, self.s.t.i32))
+                    }
+                    Some(&Val::Bit(_)) => Ok(self.s.m.i32(0)),
+                    None if !make => Ok(self.s.m.i32(0)),
+                    _ => Err(NOT),
+                };
+            }
             Operand::Const(c) => crate::resource::inline(c).ok_or(NOT)?,
             Operand::Literal(x) => x,
             _ => return Err(NOT),
