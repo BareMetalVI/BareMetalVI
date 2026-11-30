@@ -798,7 +798,15 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let prepare = Timer::new(Metric::SyncPrepare);
             let prepared = super::textures::prepare(&batch);
             drop(prepare);
-            with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
+            if super::textures::switch::on(super::textures::switch::TEXTURE_UNLOCK_UPLOAD) {
+                // The texels go into the host textures without the lock; held work waits.
+                if let Some(uploads) = with_title_kind(Metric::HoldSync, |t| t.stage_texture_uploads(prepared)).flatten() {
+                    let _pause = HeldWorkPause;
+                    uploads.run();
+                }
+            } else {
+                with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
+            }
         }
     }
     with_title_kind(Metric::HoldSubmit, |t| {
@@ -833,6 +841,22 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             baremetal_platform::watch::watch(&t.host.heap_ranges());
         }
     });
+}
+
+/// Lets held queue work run again after staged texture uploads (`Title::stage_texture_uploads`),
+/// also when an upload unwinds.
+struct HeldWorkPause;
+
+impl Drop for HeldWorkPause {
+    fn drop(&mut self) {
+        with_title(|t| {
+            t.texture_paths.uploading = false;
+            // A pump that found the work paused runs it now, as one waiting for the lock would.
+            if !std::thread::panicking() {
+                t.pump();
+            }
+        });
+    }
 }
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {

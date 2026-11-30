@@ -16,7 +16,9 @@
 //! A submission's textures are read, hashed and detiled on a few threads without the host's lock
 //! ([`prepare`]). Probe snapshots (`Title::probe_jobs`) and final uploads/metadata updates
 //! (`Title::sync_apply`) hold it; probe reads (`read_probes`) also run outside it. The locked
-//! reference probe path remains available through `BAREMETAL_SYNC_PROBES_OFFLOCK=0`. Under the lock that work stopped every thread of a title that
+//! reference probe path remains available through `BAREMETAL_SYNC_PROBES_OFFLOCK=0`. With
+//! `BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD=1` only the metadata updates hold it: the uploads are
+//! staged (`Title::stage_texture_uploads`) and run after it is let go. Under the lock that work stopped every thread of a title that
 //! streams (hundreds of MiB of textures a second), for most of each second.
 
 use super::descriptors::format;
@@ -68,13 +70,18 @@ pub(super) mod switch {
     /// `BAREMETAL_PROBE_PER_FRAME=1`: the hot and blank texture probes share one budget per
     /// presented frame instead of per submission (`Title::round_probe_budget`).
     pub const PROBE_PER_FRAME: u32 = 32;
-    const NAMES: [(&str, u32); 6] = [
+    /// `BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD=1`: a submission's texture uploads are staged
+    /// under `TITLE` and their `replaceRegion`s run after it is let go, with held queue work
+    /// paused meanwhile (`Title::stage_texture_uploads`, `glue::submit`).
+    pub const TEXTURE_UNLOCK_UPLOAD: u32 = 128;
+    const NAMES: [(&str, u32); 7] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
         ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
         ("BAREMETAL_PROBE_PER_FRAME", PROBE_PER_FRAME),
+        ("BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD", TEXTURE_UNLOCK_UPLOAD),
     ];
 
     #[cfg(test)]
@@ -3734,6 +3741,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Uploads what [`prepare`] detiled, into the textures that are still the ones it read.
     pub(super) fn sync_apply(&mut self, prepared: Prepared) {
+        self.sync_apply_with(prepared, |backend, tex, levels| upload_levels(backend, tex, &levels));
+    }
+
+    /// [`Self::sync_apply`], each texture's detiled levels handed to `upload`.
+    fn sync_apply_with(&mut self, prepared: Prepared, mut upload: impl FnMut(&B, &B::Texture, Vec<Level>)) {
         let Title {
             host,
             textures,
@@ -3824,7 +3836,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 };
                 record_watch_upload(key, &t.info, t.uploads, r.blank, reason);
             }
-            upload_levels(&host.backend, &t.texture, &levels);
+            upload(&host.backend, &t.texture, levels);
             barrier_mapped.remove(&key);
             t.last = Some(r.hash);
             match detiled {
@@ -3876,6 +3888,46 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             cost.log(self.shared.len());
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+impl Title<baremetal_metal::metal::Metal> {
+    /// `BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD`: [`Self::sync_apply`] with the texels kept for
+    /// [`TextureUploads::run`] instead of uploaded. While any are staged, held queue work does not
+    /// run ([`Title::pump`]): it would be encoded before textures it may sample are filled, which
+    /// under the lock could not happen. The caller lets it run again when the uploads are done.
+    pub(super) fn stage_texture_uploads(&mut self, prepared: Prepared) -> Option<TextureUploads> {
+        let mut uploads = Vec::new();
+        self.sync_apply_with(prepared, |_, tex, levels| {
+            if !levels.is_empty() {
+                uploads.push((tex.upload_target(), levels));
+            }
+        });
+        self.texture_paths.uploading = !uploads.is_empty();
+        self.texture_paths.uploading.then_some(TextureUploads(uploads))
+    }
+}
+
+/// Texture uploads staged under `TITLE` ([`Title::stage_texture_uploads`]), run without it.
+#[cfg(target_os = "macos")]
+pub(super) struct TextureUploads(Vec<(baremetal_metal::gfx::UploadTarget, Vec<Level>)>);
+
+#[cfg(target_os = "macos")]
+impl TextureUploads {
+    pub(super) fn run(self) {
+        for (tex, levels) in self.0 {
+            for l in levels {
+                tex.upload(l.mip, l.slice, &l.texels, l.row, l.slice_pitch);
+            }
+        }
+    }
+}
+
+/// State of the texture paths that `switch` turns on, kept on the title.
+#[derive(Default)]
+pub(crate) struct TexturePaths {
+    /// Staged uploads run outside `TITLE`: held queue work waits ([`Title::pump`]).
+    pub(super) uploading: bool,
 }
 
 // Bound the hot/blank working set copied under TITLE, preserving round-robin coverage and
@@ -4917,6 +4969,70 @@ pub type Textures<B> = HashMap<usize, Tracked<B>>;
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    /// A 48x16 RGBA8 linear single-level 2D texture at `memory`.
+    fn linear_sampled_info(memory: *const u8) -> TextureInfo {
+        let layout = Layout::new(&baremetal_formats::texture::Desc {
+            dimension: Dimension::Tex2d,
+            width: 48,
+            height: 16,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: baremetal_formats::texture::Swizzle::LINEAR,
+        })
+        .unwrap();
+        TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 28,
+            width: 48,
+            height: 16,
+            depth_or_layers: 1,
+            flags: 0,
+            size: layout.size as usize,
+            layout,
+            memory,
+        }
+    }
+
+    /// `BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD`: staged texels reach the texture when they are run,
+    /// and held queue work waits for them.
+    #[test]
+    fn staged_uploads_fill_the_texture_and_hold_queue_work_meanwhile() {
+        let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+        let mut title = Title::new(metal, Default::default());
+        let size = linear_sampled_info(std::ptr::null()).size;
+        let bytes = vec![0x45u8; size];
+        let info = linear_sampled_info(bytes.as_ptr());
+        let key = placed_key(bytes.as_ptr() as u64, &[0; 14]);
+        title.texture_created(key, info.clone());
+        assert!(title.realize(key));
+        let jobs = title.sync_jobs();
+        assert_eq!(jobs.len(), 1);
+        let uploads = title.stage_texture_uploads(prepare(&jobs)).expect("staged texels");
+        assert!(title.texture_paths.uploading);
+        assert_eq!(title.uploads_of(key), 1, "the metadata is updated under the lock");
+
+        title.ensure_queue(1).unwrap();
+        title.signal_queue(1, 2, 0, 1);
+        title.pump();
+        assert!(title.held.holds_work(1), "held work is not encoded while uploads are staged");
+        uploads.run();
+        title.texture_paths.uploading = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !title.try_wait(2, 0, 1) {
+            assert!(std::time::Instant::now() < deadline, "held work did not resume");
+            std::thread::yield_now();
+        }
+        let texture = title.texture_of(key).unwrap();
+        let row = 48 * 4;
+        let mut readback = vec![0u8; row * 16];
+        title.host.backend.read_texture(&texture, 0, 0, &mut readback, row, row * 16);
+        assert!(readback.iter().all(|&b| b == 0x45));
+        title.texture_released(key);
+    }
 
 
     #[test]

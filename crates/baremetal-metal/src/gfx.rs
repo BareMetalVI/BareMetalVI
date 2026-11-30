@@ -611,19 +611,84 @@ fn transfer_need(format: Format, [w, h, d]: [usize; 3], row_pitch: usize, slice_
 /// Whether the transfer fits; else logs it (the backtrace once) and says to skip it.
 #[allow(clippy::too_many_arguments)]
 fn transfer_fits(what: &str, t: &Texture, mip: usize, dims: [usize; 3], row_pitch: usize, slice_pitch: usize, len: usize) -> bool {
+    transfer_fits_as(what, t.format, &t.tex, mip, dims, row_pitch, slice_pitch, len)
+}
+
+/// [`transfer_fits`] for a texture known by its Metal object and title format alone.
+#[allow(clippy::too_many_arguments)]
+fn transfer_fits_as(what: &str, format: Format, tex: &ProtocolObject<dyn MTLTexture>, mip: usize, dims: [usize; 3], row_pitch: usize, slice_pitch: usize, len: usize) -> bool {
     static FIRST: std::sync::Once = std::sync::Once::new();
-    let Err((row, total)) = transfer_need(t.format, dims, row_pitch, slice_pitch, len) else {
+    let Err((row, total)) = transfer_need(format, dims, row_pitch, slice_pitch, len) else {
         return true;
     };
     tracing::warn!(
         "{what} skipped: {:?} {:?} mip {mip} region {}x{}x{} row_pitch {row_pitch} slice_pitch {slice_pitch} buffer {len} bytes, needs row {row} total {total}",
-        t.format, t.tex.pixelFormat(), dims[0], dims[1], dims[2]
+        format, tex.pixelFormat(), dims[0], dims[1], dims[2]
     );
     FIRST.call_once(|| tracing::warn!("first refused transfer, called from:\n{}", std::backtrace::Backtrace::force_capture()));
     false
 }
 
+/// `replaceRegion` of a whole mip of one slice: [`ResourceBackend::upload_texture`]'s transfer,
+/// also run through an [`UploadTarget`] without the backend.
+fn replace_region(
+    tex: &ProtocolObject<dyn MTLTexture>,
+    format: Format,
+    mip: usize,
+    slice: usize,
+    data: &[u8],
+    row_pitch: usize,
+    slice_pitch: usize,
+) {
+    let (w, h, d) = (
+        (tex.width() >> mip).max(1),
+        (tex.height() >> mip).max(1),
+        (tex.depth() >> mip).max(1),
+    );
+    if !transfer_fits_as("upload_texture", format, tex, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
+        return;
+    }
+    let region = MTLRegion {
+        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        size: size([w, h, d]),
+    };
+    let is_1d = matches!(
+        tex.textureType(),
+        MTLTextureType::Type1D | MTLTextureType::Type1DArray
+    );
+    // SAFETY: `data` covers the region at the given pitches (callers size it by `Format::row_bytes`).
+    unsafe {
+        tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+            region,
+            mip,
+            slice,
+            NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
+            if is_1d { 0 } else { row_pitch },
+            if is_1d { 0 } else { slice_pitch },
+        )
+    };
+}
+
+/// A texture's Metal object alone, for CPU uploads staged under the title's lock and run after
+/// it is let go (`BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD`): no backend, views or caches.
+pub struct UploadTarget {
+    tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    format: Format,
+}
+
+impl UploadTarget {
+    /// [`ResourceBackend::upload_texture`] into this texture.
+    pub fn upload(&self, mip: usize, slice: usize, data: &[u8], row_pitch: usize, slice_pitch: usize) {
+        replace_region(&self.tex, self.format, mip, slice, data, row_pitch, slice_pitch);
+    }
+}
+
 impl Texture {
+    /// What [`UploadTarget::upload`] needs of this texture.
+    pub fn upload_target(&self) -> UploadTarget {
+        UploadTarget { tex: self.tex.clone(), format: self.format }
+    }
+
     /// The texture as the bytes it holds when it is sRGB (a view in the plain format), else itself.
     pub(crate) fn view_without_srgb(&self, _m: &Metal) -> Retained<ProtocolObject<dyn MTLTexture>> {
         let plain = match self.tex.pixelFormat() {
@@ -2286,34 +2351,7 @@ impl ResourceBackend for Metal {
         row_pitch: usize,
         slice_pitch: usize,
     ) {
-        let (w, h, d) = (
-            (t.tex.width() >> mip).max(1),
-            (t.tex.height() >> mip).max(1),
-            (t.tex.depth() >> mip).max(1),
-        );
-        if !transfer_fits("upload_texture", t, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
-            return;
-        }
-        let region = MTLRegion {
-            origin: MTLOrigin { x: 0, y: 0, z: 0 },
-            size: size([w, h, d]),
-        };
-        let is_1d = matches!(
-            t.tex.textureType(),
-            MTLTextureType::Type1D | MTLTextureType::Type1DArray
-        );
-        // SAFETY: `data` covers the region at the given pitches (callers size it by `Format::row_bytes`).
-        unsafe {
-            t.tex
-                .replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-                    region,
-                    mip,
-                    slice,
-                    NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
-                    if is_1d { 0 } else { row_pitch },
-                    if is_1d { 0 } else { slice_pitch },
-                )
-        };
+        replace_region(&t.tex, t.format, mip, slice, data, row_pitch, slice_pitch);
     }
 
     fn read_texture(
