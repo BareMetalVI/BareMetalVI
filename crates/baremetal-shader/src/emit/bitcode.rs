@@ -623,6 +623,20 @@ impl Module {
             .count()
     }
 
+    /// The modes of the written `dx.op.barrier` calls, in the order they are written.
+    #[cfg(test)]
+    pub(crate) fn written_barrier_modes(&self) -> Vec<i64> {
+        let plan = self.plan();
+        let calls = plan.layout.iter().flat_map(|&b| &self.blocks[b].body);
+        calls
+            .filter(|&&i| plan.live[i as usize])
+            .filter_map(|&i| match &self.insts[i as usize].op {
+                Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.barrier" => self.int_value(args[1]),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The written CFG is acyclic and every call of `name` is unavoidable from entry
     /// to return. If-conversion uses this final check to keep exchanges outside
     /// guarded effects, including guards introduced by instruction lowering.
