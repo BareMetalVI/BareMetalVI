@@ -1948,12 +1948,16 @@ log. Now (`title.rs`):
   `GetCompletedValue` does not undo the title's own Signal; held Waits read it; the fence is made
   at it.
 - `Title::make_unmade`, at the start of a pump, binds held items to a queue or fence made since by
-  another call, and asks the backend again at most every 4 ms (`UNMADE_RETRY`): the title polls
-  fences in a loop, and each poll pumps.
-- The title releasing a fence (`forget_fence`) before it was made drops its held Signals and leaves
-  its Waits at the value it had, for good, as for a fence nobody signals. Without that they would
-  bind to a new fence at the same address (the made path keeps the `Rc` of the fence for the same
-  reason).
+  another call. The pump asks the backend again at most every 4 ms (`UNMADE_RETRY`, set by the
+  first failure and moved only by a retry): the title polls fences in a loop, and each poll pumps.
+  The title's own calls (`fence_value`, `signal_cpu`, `signal_queue`, `wait_queue`) still ask the
+  backend each time, as before.
+- The title releasing a fence (`forget_fence`) while Signals or Waits for it are held unbound:
+  first they take the fence if it was made since; what is left moves to a ghost key (`GHOST`, bit
+  63, which no title address has), with the backend fence if it was made and any kept CPU value.
+  The pump makes one backend fence per ghost, outside the title's fences, and binds both sides to
+  it, so the old Signal still releases the old Waits and a new fence at the same address takes
+  neither. That is what the made path's `Rc` of the fence gives.
 - `ExecuteCommandLists` with no queue still drops its lists: a held piece runs once, so it cannot be
   held for a later try.
 
@@ -1962,9 +1966,11 @@ Wait not made yet shows as `... (fence not made yet)` or `... (fence released be
 made)` in `BAREMETAL_TRACE_HOLD`, the stuck report and the hold-limit error. Tests in
 `title::timer_cpu_tests`: `a_signal_whose_fence_or_queue_was_not_made_is_kept_until_it_can_be`,
 `a_wait_whose_fence_was_not_made_holds_its_queue_until_signalled`,
-`an_unmade_wait_is_not_released_by_a_new_fence_at_its_address`,
-`a_cpu_signal_of_an_unmade_fence_is_kept` (the `Recording` backend's `refuse_queues` /
-`refuse_fences`).
+`an_unmade_signal_and_wait_stay_paired_when_their_fence_is_released`,
+`a_signal_held_for_its_queue_still_signals_its_released_fence`,
+`a_fence_made_before_its_release_keeps_its_waits`, `a_cpu_signal_of_an_unmade_fence_is_kept` (the
+`Recording` backend's `refuse_queues` / `refuse_fences`, and `signals_complete` for a submitted
+signal that completes at once).
 
 #### `BAREMETAL_TRACE_RECORDS`: indirect work as the GPU has it at the dispatch
 

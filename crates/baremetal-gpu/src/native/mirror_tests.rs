@@ -11,6 +11,8 @@ pub(in crate::native) struct Recording {
     pub(in crate::native) refuse_fences: Cell<bool>,
     /// The value of every fence signal submitted, in order.
     pub(in crate::native) signalled: RefCell<Vec<u64>>,
+    /// While set, a submitted fence signal completes at once (as if the GPU had run it).
+    pub(in crate::native) signals_complete: Cell<bool>,
     textures: std::cell::Cell<usize>,
     writes: std::cell::Cell<u64>,
     replays: std::cell::Cell<u64>,
@@ -253,7 +255,12 @@ impl GraphicsBackend for Recording {
         unreachable!()
     }
     fn submit_passes(&self, _: &(), s: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
-        self.signalled.borrow_mut().extend(s.signals.iter().map(|&(_, v)| v));
+        for &(f, v) in s.signals {
+            self.signalled.borrow_mut().push(v);
+            if self.signals_complete.get() {
+                f.set(v);
+            }
+        }
         Ok(())
     }
 }
