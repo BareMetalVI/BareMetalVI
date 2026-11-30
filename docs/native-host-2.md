@@ -2461,3 +2461,23 @@ Verified:
 Verified:
 - Full corpus sweep (40,648 containers, `--no-cache -j 4`, against `dev` `1bdb9cf2`): **+194 newly translated** (`39,731 -> 39,925` ok, `917 -> 723` refused; all 194 are `FSPG` stage 0 vertex-as-mesh programs formerly refused as `"a lane mask read as data"`), **0 regressions**, **0 changed outputs**, **0 refusal changes**. All **194/194** newly translated outputs convert cleanly through Apple's Metal Shader Converter (`msc_fail=0`).
 - Tests: `structure::tests::agrees_on_proves_uniform_equivalence_under_disjunctive_exec`, `emit::graphics::tests::a_mesh_program_tests_a_uniform_mask_under_a_disjunctive_exec` (fails on `dev` with `"a lane mask read as data"`), and real Metal GPU execution `baremetal-gpu` `native::tests::mesh_tests::a_mesh_uniform_mask_under_disjunctive_exec_branches_cleanly_on_metal` (checks all four `(sign(s8), bit0(s8))` combinations).
+
+## Vertex-ID rectangle lists (#360)
+
+When `Options::rect_list` translates a guessed vertex program whose `Reg::V(0)` (`SV_VertexID`)
+input is read outside the ignored vertex-index operand of a `VERTEX_TABLE` stage-in fetch
+(`Lower::rect_vertex_id`, `emit/lower/rect.rs`), the program has no fetched position from which
+`Lower::vertex_fetch` alone can extrapolate the fourth corner, and strip instances past the first
+would otherwise see `SV_VertexID = 0..3` again. `Lower::run_rect_by_id` lowers the program body
+three times in one invocation - with `v0 = 3 * SV_InstanceID + 0..2` and `v3` (`SV_InstanceID`)
+fixed at `0` as on the console's non-instanced rectangle list - finds the right-angle corner
+opposite the longest `SV_Position.xy` side, extrapolates the missing fourth corner `p + q - r`
+across every exported float channel (keeping bitwise-equal shared corner values exact), and emits
+the `storeOutput` calls back to back after all values are computed. Programs with unordered-access
+writes are refused rather than replaying side effects.
+
+Tests: `baremetal-shader` `emit::export_tests::a_vertex_id_rect_list_export_makes_every_value_before_its_first_store`,
+`baremetal-gpu` `native::tests::mesh_tests::a_rectangle_of_a_vertex_id_program_covers_half_its_rectangle`
+(64 of 64 texels) and `vertex_id_rectangle_lists_draw_half_tiles_multiple_rects_and_interpolated_params`
+(32 of 64 half-tile, multi-rectangle direct and indirect draws, and interpolated `TEXCOORD` across
+the fourth corner).
