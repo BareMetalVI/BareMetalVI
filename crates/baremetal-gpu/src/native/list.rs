@@ -507,6 +507,8 @@ pub struct Binding {
     pub heap: bool,
     /// Resource-heap entries this stage may dereference when residency sets are off.
     pub heap_access: StageHeapAccess,
+    /// Texture indices loaded from a table SRV at a draw-constant byte offset.
+    pub texture_indices: Vec<StageTextureIndex>,
     /// Pixel stage's resource-heap access when the render pipeline has a pixel shader (kept even
     /// when `ps` is `None` because the pixel shader had no user-data or root views of its own).
     pub ps_heap_access: Option<StageHeapAccess>,
@@ -519,6 +521,17 @@ pub struct Binding {
     /// attributes (`state::rect_strip`): its draws are four-vertex strip instances, a rectangle
     /// each, as a guessed pipeline's rectangles are.
     pub rect_strip: bool,
+}
+
+/// One raw buffer dword that a translated stage uses as a sampled texture index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StageTextureIndex {
+    pub table: u8,
+    pub entry: u32,
+    pub constants: u8,
+    pub dword: u32,
+    pub mask: u32,
+    pub byte_offset: u32,
 }
 
 /// One statically bounded resource-heap access of a translated shader stage.
@@ -609,6 +622,7 @@ impl Binding {
             heap_typed_buffers: typed_buffers && shader.heap,
             heap: shader.heap,
             heap_access: info.heap_access,
+            texture_indices: info.texture_indices,
             ps_heap_access: None,
             split_mesh: false,
             name: "".into(),
@@ -668,6 +682,7 @@ impl Binding {
 struct DxilInfo {
     typed_buffers: bool,
     heap_access: StageHeapAccess,
+    texture_indices: Vec<StageTextureIndex>,
 }
 
 /// Inspects a DXBC-wrapped DXIL module emitted by `baremetal-shader` for:
@@ -683,6 +698,7 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData]) -> 
         .unwrap_or(DxilInfo {
             typed_buffers: true,
             heap_access: StageHeapAccess::default(),
+            texture_indices: Vec::new(),
         })
 }
 
@@ -732,13 +748,31 @@ fn scan_dxil_info(
         UserRow(u32),
         UserDword(u32),
         MemLoadVec,
+        RawHandle(u32),
+        TextureHandle(u32),
+        RawLoad { index: u32, offset: u32 },
+        RawWord { index: u32, offset: u32 },
+        RawBits { index: u32, offset: u32 },
         MemLoadF32,
         PairIndex,
         Add(u32, u32),
         Sub(u32, u32),
         LShr(u32, u32),
+        Shl(u32, u32),
+        And(u32, u32),
         Select(u32, u32),
         Phi(u32, u16),
+    }
+
+    struct HeapHandle {
+        id: u32,
+        index: u32,
+        annotated: bool,
+        writes: bool,
+        /// Writes a 2D texture (`ResourceKind` 2 `Texture2D`, 5 `TextureCube`, 7
+        /// `Texture2DArray`, 9 `TextureCubeArray`).
+        writes_2d: bool,
+        sampled: bool,
     }
 
     use baremetal_backend::dxil::BitReader;
@@ -775,10 +809,12 @@ fn scan_dxil_info(
     let mut fn_annotate: Option<u64> = None;
     let mut fn_cbuf_load_i32: Option<u64> = None;
     let mut fn_raw_buf_load_f32: Option<u64> = None;
+    let mut texture_reads = Vec::new();
     let mut stage_unbounded = false;
     let mut stage_unbounded_writes = false;
     let mut stage_unbounded_texture_writes = false;
     let mut stage_bounded: Vec<StageHeapElem> = Vec::new();
+    let mut texture_indices = Vec::new();
     let mut scratch = Vec::new();
     let mut ops = Vec::new();
 
@@ -954,6 +990,11 @@ fn scan_dxil_info(
                                             fn_cbuf_load_i32 = Some(val_id);
                                         } else if scratch == b"dx.op.rawBufferLoad.f32" {
                                             fn_raw_buf_load_f32 = Some(val_id);
+                                        } else if scratch.starts_with(b"dx.op.textureLoad.")
+                                            || scratch.starts_with(b"dx.op.textureGather")
+                                            || scratch.starts_with(b"dx.op.sample")
+                                        {
+                                            texture_reads.push(val_id);
                                         }
                                     } else {
                                         for _ in 0..n {
@@ -984,8 +1025,7 @@ fn scan_dxil_info(
                         let mut inst_id = inst_base;
                         let mut nodes: Vec<Node> = Vec::new();
                         let mut phi_args: Vec<u32> = Vec::new();
-                        // `(handle_val_id, raw_index_val_id, annotated, writes, writes a 2D texture)`
-                        let mut heap_handles: Vec<(u32, u32, bool, bool, bool)> = Vec::new();
+                        let mut heap_handles: Vec<HeapHandle> = Vec::new();
 
                         let const_raw = |id: u64| -> Option<u32> {
                             id.checked_sub(value_base)
@@ -1026,7 +1066,9 @@ fn scan_dxil_info(
                                             let node = match ops[2] {
                                                 0 => Node::Add(a, b),
                                                 1 => Node::Sub(a, b),
+                                                7 => Node::Shl(a, b),
                                                 8 => Node::LShr(a, b),
+                                                10 => Node::And(a, b),
                                                 _ => Node::Other,
                                             };
                                             nodes.push(node);
@@ -1037,10 +1079,12 @@ fn scan_dxil_info(
                                                 return None;
                                             }
                                             let v = u32::try_from(inst_id.checked_sub(ops[0])?).ok()?;
-                                            let node = if matches!(node_at(v, &nodes), Some(Node::MemLoadF32)) {
-                                                Node::PairIndex
-                                            } else {
-                                                Node::Other
+                                            let node = match node_at(v, &nodes) {
+                                                Some(Node::MemLoadF32) => Node::PairIndex,
+                                                Some(Node::RawWord { index, offset }) if ops.get(2) == Some(&11) => {
+                                                    Node::RawBits { index, offset }
+                                                }
+                                                _ => Node::Other,
                                             };
                                             nodes.push(node);
                                             inst_id += 1;
@@ -1056,6 +1100,9 @@ fn scan_dxil_info(
                                                     Node::UserDword(row * 4 + idx as u32)
                                                 }
                                                 Some(Node::MemLoadVec) if idx == 0 => Node::MemLoadF32,
+                                                Some(Node::RawLoad { index, offset }) if idx == 0 => {
+                                                    Node::RawWord { index, offset }
+                                                }
                                                 _ => Node::Other,
                                             };
                                             nodes.push(node);
@@ -1112,20 +1159,26 @@ fn scan_dxil_info(
                                                 let p_val = arg(2)?;
                                                 let props = props_raw(p_val);
                                                 let is_uav = props.is_none_or(|p| p & 0x1000 != 0);
+                                                let kind = props.map(|p| p & 0xff);
                                                 // `ResourceKind` 2 `Texture2D`, 5 `TextureCube`, 7
                                                 // `Texture2DArray`, 9 `TextureCubeArray`.
                                                 let is_2d = props.is_none_or(|p| matches!(p & 0xFF, 2 | 5 | 7 | 9));
-                                                for hh in &mut heap_handles {
-                                                    if hh.0 == h_val {
-                                                        hh.2 = true;
-                                                        hh.3 |= is_uav;
-                                                        hh.4 |= is_uav && is_2d;
+                                                let mut raw = None;
+                                                if let Some(handle) = heap_handles.iter_mut().find(|h| h.id == h_val) {
+                                                    handle.annotated = true;
+                                                    handle.writes |= is_uav;
+                                                    handle.writes_2d |= is_uav && is_2d;
+                                                    if !is_uav && kind == Some(11) {
+                                                        raw = Some(handle.index);
                                                     }
                                                 }
                                                 match node_at(h_val, &nodes) {
                                                     Some(Node::UserCbv) => Node::UserCbv,
                                                     Some(Node::MemoryTable) => Node::MemoryTable,
-                                                    _ => Node::Other,
+                                                    _ if !is_uav && matches!(kind, Some(1..=9)) => {
+                                                        Node::TextureHandle(h_val)
+                                                    }
+                                                    _ => raw.map_or(Node::Other, Node::RawHandle),
                                                 }
                                             } else if Some(callee) == fn_cbuf_load_i32 && ops.len() == 7 {
                                                 let cbv_h = u32::try_from(arg(1)?).ok()?;
@@ -1135,10 +1188,12 @@ fn scan_dxil_info(
                                                 }
                                             } else if Some(callee) == fn_raw_buf_load_f32 && ops.len() == 10 {
                                                 let srv_h = u32::try_from(arg(1)?).ok()?;
-                                                if matches!(node_at(srv_h, &nodes), Some(Node::MemoryTable)) {
-                                                    Node::MemLoadVec
-                                                } else {
-                                                    Node::Other
+                                                match node_at(srv_h, &nodes) {
+                                                    Some(Node::MemoryTable) => Node::MemLoadVec,
+                                                    Some(Node::RawHandle(index)) if const_raw(arg(4)?) == Some(1) => {
+                                                        Node::RawLoad { index, offset: u32::try_from(arg(2)?).ok()? }
+                                                    }
+                                                    _ => Node::Other,
                                                 }
                                             } else if Some(callee) == fn_create_from_heap && ops.len() == 8 {
                                                 let idx_val = u32::try_from(arg(1)?).ok()?;
@@ -1146,15 +1201,26 @@ fn scan_dxil_info(
                                                     Some(1) => {}
                                                     Some(0) => {
                                                         let h_id = u32::try_from(inst_id).ok()?;
-                                                        heap_handles.push((h_id, idx_val, false, false, false));
+                                                        heap_handles.push(HeapHandle {
+                                                            id: h_id, index: idx_val, annotated: false, writes: false, writes_2d: false, sampled: false,
+                                                        });
                                                     }
                                                     _ => {
                                                         let h_id = u32::try_from(inst_id).ok()?;
-                                                        heap_handles.push((h_id, idx_val, true, true, true));
+                                                        heap_handles.push(HeapHandle {
+                                                            id: h_id, index: idx_val, annotated: true, writes: true, writes_2d: true, sampled: false,
+                                                        });
                                                     }
                                                 }
                                                 Node::Other
                                             } else {
+                                                if texture_reads.contains(&callee)
+                                                    && let Some(h) = arg(1).and_then(|id| u32::try_from(id).ok())
+                                                    && let Some(Node::TextureHandle(original)) = node_at(h, &nodes)
+                                                    && let Some(handle) = heap_handles.iter_mut().find(|h| h.id == original)
+                                                {
+                                                    handle.sampled = true;
+                                                }
                                                 Node::Other
                                             };
                                             nodes.push(node);
@@ -1201,6 +1267,10 @@ fn scan_dxil_info(
                                 Node::Sub(a, b) => Some(
                                     eval_const(a, depth + 1, value_base, const_int, inst_base, nodes)?
                                         .wrapping_sub(eval_const(b, depth + 1, value_base, const_int, inst_base, nodes)?),
+                                ),
+                                Node::And(a, b) => Some(
+                                    eval_const(a, depth + 1, value_base, const_int, inst_base, nodes)?
+                                        & eval_const(b, depth + 1, value_base, const_int, inst_base, nodes)?,
                                 ),
                                 Node::LShr(a, b) => {
                                     let s = eval_const(b, depth + 1, value_base, const_int, inst_base, nodes)?;
@@ -1357,19 +1427,78 @@ fn scan_dxil_info(
                             ok
                         }
 
+                        let constant = |v| eval_const(v, 0, value_base, &const_int, inst_base, &nodes);
+                        let skip_null_guard = |v| match node_of(v) {
+                            Some(Node::Select(t, f)) if constant(t) == Some(HEAP_VIEWS - 1) => f,
+                            _ => v,
+                        };
+                        fn strip_adds(
+                            mut v: u32,
+                            node: impl Fn(u32) -> Option<Node>,
+                            constant: impl Fn(u32) -> Option<u32>,
+                        ) -> Option<(u32, u32)> {
+                            let mut offset = 0u32;
+                            for _ in 0..16 {
+                                let Some(Node::Add(a, b)) = node(v) else { return Some((v, offset)); };
+                                if let Some(k) = constant(a) {
+                                    offset = offset.wrapping_add(k);
+                                    v = b;
+                                } else {
+                                    offset = offset.wrapping_add(constant(b)?);
+                                    v = a;
+                                }
+                            }
+                            None
+                        }
+                        // Recognize the translated raw dword load and 32-byte resource-heap
+                        // index. Reject offsets that depend on lane values or additional data.
+                        let loaded_texture = |index| -> Option<StageTextureIndex> {
+                            let Node::LShr(address, shift) = node_of(index)? else { return None };
+                            let (shifted, add) = strip_adds(address, node_of, constant)?;
+                            let Node::Shl(word, up) = node_of(shifted)? else { return None };
+                            if add != 0 || constant(shift) != Some(5) || constant(up) != Some(5) {
+                                return None;
+                            }
+                            let Node::RawBits { index, offset } = node_of(word)? else { return None };
+                            let Node::LShr(table_byte, table_shift) = node_of(skip_null_guard(index))? else {
+                                return None;
+                            };
+                            if constant(table_shift) != Some(5) {
+                                return None;
+                            }
+                            let (table, table_offset) = eval_table_bytes(
+                                table_byte, 0, user_data, value_base, &const_int, inst_base, &nodes,
+                            )?;
+                            if !table_offset.is_multiple_of(32) || (table_offset as i32) < 0 {
+                                return None;
+                            }
+                            let (base, byte_offset) = strip_adds(offset, node_of, constant)?;
+                            let (base, mask) = match node_of(base)? {
+                                Node::And(a, b) if constant(b) == Some(!3) => (a, !3),
+                                Node::And(a, b) if constant(a) == Some(!3) => (b, !3),
+                                Node::UserDword(_) => (base, u32::MAX),
+                                _ => return None,
+                            };
+                            let Node::UserDword(ud_idx) = node_of(base)? else { return None };
+                            let data = user_data.iter().find(|u| u.index == ud_idx && u.root == RootType::Constants)?;
+                            Some(StageTextureIndex {
+                                table,
+                                entry: table_offset >> 5,
+                                constants: data.slot,
+                                dword: data.dword,
+                                mask,
+                                byte_offset,
+                            })
+                        };
                         let mut visiting = Vec::new();
                         let mut seen = Vec::new();
                         let mut local = Vec::new();
-                        for &(_h_id, mut idx_id, annotated, mut writes, mut texture_writes) in &heap_handles {
-                            if !annotated {
-                                writes = true;
-                                texture_writes = true;
-                            }
-                            if let Some(Node::Select(t, f)) = node_of(idx_id)
-                                && eval_const(t, 0, value_base, &const_int, inst_base, &nodes)
-                                    == Some(HEAP_VIEWS - 1)
-                            {
-                                idx_id = f;
+                        for handle in heap_handles {
+                            let writes = !handle.annotated || handle.writes;
+                            let texture_writes = !handle.annotated || handle.writes_2d;
+                            let idx_id = skip_null_guard(handle.index);
+                            if handle.sampled && !writes && let Some(source) = loaded_texture(idx_id) {
+                                texture_indices.push(source);
                             }
                             visiting.clear();
                             seen.clear();
@@ -1402,6 +1531,8 @@ fn scan_dxil_info(
         }
     }
     dedup_stage_elems(&mut stage_bounded);
+    texture_indices.sort_unstable();
+    texture_indices.dedup();
     Some(DxilInfo {
         typed_buffers: has_buf_load_store || (has_get_dims && has_typed_props),
         heap_access: StageHeapAccess {
@@ -1410,6 +1541,7 @@ fn scan_dxil_info(
             unbounded_texture_writes: stage_unbounded_texture_writes,
             bounded: stage_bounded,
         },
+        texture_indices,
     })
 }
 

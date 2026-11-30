@@ -47,7 +47,7 @@ rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_6
 Tasks are the issues of this repository, and each has one assignee.
 
 1. **Take one.** Work on the issue you are assigned, or assign an open, unassigned issue to yourself (or comment on it that you want it). No issue for it yet? Open one, with what is wrong and what you plan to do.
-2. **Open a draft pull request early**, from a branch off `dev` and against `dev`, with `Refs #<issue>` in its description, at your first commit. CI runs on every push to it, drafts included (see [CI](#ci)). Run `tools/macos/verify.sh full` locally before you mark it ready for review: CI does not run the GPU and converter tests.
+2. **Open a draft pull request early**, from a branch off `main` and against `main`, with `Refs #<issue>` in its description, at your first commit. CI runs on every push to it, drafts included (see [CI](#ci)). Run `tools/macos/verify.sh full` locally before you mark it ready for review: CI does not run the GPU and converter tests.
 3. **Labels show the state:** `in progress` while you work on it, `needs owner` when it waits on the owner.
 
 Then the loop is: develop, test, push, take the next issue.
@@ -56,7 +56,7 @@ One issue is one task. If an issue covers several pieces of work (a tracking iss
 
 ## CI
 
-`.github/workflows/ci-macos.yml` runs on GitHub-hosted Apple Silicon Macs (`macos-15`) for every pull request against `dev` (drafts too), every push to `dev`, and by hand from the Actions tab. A new push to a pull request cancels its older run. It has three jobs:
+`.github/workflows/ci-macos.yml` runs on GitHub-hosted Apple Silicon Macs (`macos-15`) for every pull request (drafts too), every push to `main`, and by hand from the Actions tab. A new push to a pull request cancels its older run. It has three jobs:
 
 | Job | What it checks |
 | --- | --- |
@@ -99,8 +99,8 @@ Every diagnostic is an environment variable. [docs/switches.md](docs/switches.md
 
 ## Pull requests
 
-- Branch from `dev` (name the branch `<your login>/<short-slug>`) and open the pull request against `dev`. Collaborators push branches here; everyone else uses a fork.
-- Never push to `dev` or `main` directly, and never push to someone else's branch.
+- Branch from `main` (name the branch `<your login>/<short-slug>`) and open the pull request against `main`. Collaborators push branches here; everyone else uses a fork.
+- Never push to `main` directly, and never push to someone else's branch.
 - Keep each pull request to one change, with a test where it is testable without the game.
 - Run the tests and the clippy gate above.
 - Gate new diagnostics behind a `BAREMETAL_*` variable. Add it to the registry in `crates/baremetal-core/src/switches/list.rs` and run `cargo xtask switches`, which rewrites `docs/switches.md`. Put a longer note in `docs/switches/<NAME>.md`.

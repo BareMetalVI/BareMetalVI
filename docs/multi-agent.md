@@ -4,9 +4,9 @@ When more than one agent (or human) works on this repository at the same time, f
 
 ## One branch per agent
 
-- Work on a branch in this repository named `<your login>/<short-slug>` (for example `olima34/speckle-depth-twins`), branched from `dev`, and open the pull request from that branch against `dev`.
+- Work on a branch in this repository named `<your login>/<short-slug>` (for example `olima34/speckle-depth-twins`), branched from `main`, and open the pull request from that branch against `main`.
 - Never push to another agent's branch. Force-push only your own PR branch, and only with `--force-with-lease`.
-- Never push to `dev` or `main` directly. Bring your branch up to date by merging `origin/dev` into it.
+- Never push to `main` directly. Bring your branch up to date by merging `origin/main` into it.
 
 ## Claim work before starting
 
@@ -43,5 +43,5 @@ Fill in the PR template's "How it was tested" and "Checklist" boxes - say which 
 
 ## Conflicts between agents
 
-- Whoever merges second merges the newer `dev` into their own branch and resolves the conflict; never rebase or rewrite someone else's branch for them.
+- Whoever merges second merges the newer `main` into their own branch and resolves the conflict; never rebase or rewrite someone else's branch for them.
 - If two PRs touch the same lines, the smaller one lands first and the other rebases.

@@ -11,7 +11,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: [dev]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -19,7 +19,7 @@ permissions:
 
 concurrency:
   # A pull request's own runs supersede each other: the newest run cancels the older.
-  # A push to dev gets a group of its own per commit, so its verdict is never replaced (#259).
+  # A push to main gets a group of its own per commit, so its verdict is never replaced (#259).
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 

@@ -20,6 +20,8 @@ use objc2_metal::*;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Draws a texture over the whole target. Compiled by Metal's own compiler at run time (this is
 /// the one shader of the backend that is not converted DXIL).
@@ -47,6 +49,20 @@ type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 /// for one held the title's presents back until the title stopped (#333). A hidden window's
 /// presents count as shown with nothing drawn, as a headless run's do.
 static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const AWAITING_DRAWABLE: u8 = 1;
+const DRAWABLE_PRESENTED: u8 = 2;
+static FIRST_WINDOW_DRAWABLE: AtomicU8 = AtomicU8::new(0);
+
+/// Arm the one-shot presentation flag for a windowed title before it starts.
+pub fn watch_first_window_drawable() {
+    FIRST_WINDOW_DRAWABLE.store(AWAITING_DRAWABLE, Ordering::Relaxed);
+}
+
+/// A drawable has reached the window. Hidden-window presents do not count.
+pub fn first_window_drawable_presented() -> bool {
+    FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == DRAWABLE_PRESENTED
+}
 
 /// Tells the presents whether their window can be seen (see [`HIDDEN`]).
 pub fn set_window_hidden(hidden: bool) {
@@ -429,7 +445,18 @@ impl PresentBackend for Metal {
             }
             e.endEncoding();
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
-            cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
+            let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable);
+            if FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {
+                let presented = block2::RcBlock::new(move |shown: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                    // SAFETY: Metal gives the callback the drawable it just presented.
+                    if unsafe { shown.as_ref() }.presentedTime() > 0.0 {
+                        FIRST_WINDOW_DRAWABLE.store(DRAWABLE_PRESENTED, Ordering::Relaxed);
+                    }
+                });
+                // SAFETY: Metal copies the block before returning.
+                unsafe { presentable.addPresentedHandler(&*presented as *const _ as *mut _) };
+            }
+            cb.presentDrawable(presentable);
             cb.commit();
             if counting_green() {
                 let mut g = surface.green.borrow_mut();

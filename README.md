@@ -20,7 +20,7 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 
 The title boots, plays its opening movie, shows its start screen and every setup screen at full speed with sound and controller input, loads the story and runs into the first scene with dialogue playing. The first interior's walls are drawn. Outdoors (sun, sky, water, foliage) looks close to right.
 
-**Indoor lighting.** The title's ray-traced bounced light needs its ray-tracing structure builder (`BAREMETAL_BVH_BUILDER=1`, off by default). #252 gives the probe tracer the structure's address, #255 fills the local-light grid and #213 translates many of the shaders that were refused (switch `BAREMETAL_STALE_JOINS=1`, a marked guess); all three are on `dev`. The builder fix (#244) is still a draft: it stops the world-load crash, but the builder still overwrites geometry, and a scene can render almost white with it on (#329). Without the builder rooms are near black; the draft stand-in light (#246) makes them visible for testing. The lead for #252 and #244 came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him. Current graphics work is tracked in #250.
+**Indoor lighting.** The title's ray-traced bounced light needs its ray-tracing structure builder (`BAREMETAL_BVH_BUILDER=1`, off by default). #252 gives the probe tracer the structure's address, #255 fills the local-light grid and #213 translates many of the shaders that were refused (switch `BAREMETAL_STALE_JOINS=1`, a marked guess); all three are on `main`. The builder fix (#244) is still a draft: it stops the world-load crash, but the builder still overwrites geometry, and a scene can render almost white with it on (#329). Without the builder rooms are near black; the draft stand-in light (#246) makes them visible for testing. The lead for #252 and #244 came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him. Current graphics work is tracked in #250.
 
 ### New since 29 November
 
@@ -144,7 +144,7 @@ A connected Xbox, DualShock 4 or DualSense controller works while the window is 
 - **Tasks are issues.** Every task is one issue in this repository, labelled by area and by priority (P0, P1, P2).
 - **One owner per task.** The assignee owns the issue. You are either handed one, or you assign an open, unassigned issue to yourself.
 - **The board.** [BareMetalVI board](https://github.com/orgs/BareMetalVI/projects/1) shows every task by status, priority and owner.
-- **Branch from `dev`, pull request against `dev`.** Open a draft pull request that says `Refs #<issue>` at your first commit, so others can see the work.
+- **Branch from `main`, pull request against `main`.** Open a draft pull request that says `Refs #<issue>` at your first commit, so others can see the work.
 - **Labels show state.** `in progress` means someone owns it. `needs owner` means it waits on a review or an answer from the maintainer.
 - **Stale tasks are freed.** A task with nothing from its owner for two days gets a nudge. After four days it goes back to the pool.
 

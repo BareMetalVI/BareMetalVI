@@ -85,6 +85,8 @@ function kvnum(s, k,   p) {
   if (line ~ /shaders translated before the title/) {
     w_tr_seen = 1
     w_cont = kvnum(line, "containers"); w_cached = kvnum(line, "cached")
+    w_has_cached_refused = line ~ / cached_refused=[0-9]+/
+    w_cached_refused = kvnum(line, "cached_refused")
     w_tr = kvnum(line, "translated"); w_ref = kvnum(line, "refused"); w_dmg = kvnum(line, "damaged")
     w_tr_s = kvnum(line, "secs")
   }
@@ -278,6 +280,7 @@ END {
     print "-- startup / warm-up"
     if (w_off) print "  prewarm before title:   disabled (BAREMETAL_PREWARM_FIRST=0)"
     if (w_tr_seen) printf "  translate before title: %ds (%d containers: %d cached, %d translated, %d refused, %d damaged)\n", w_tr_s, w_cont, w_cached, w_tr, w_ref, w_dmg
+    if (w_has_cached_refused) printf "  cached shader results:  %d translated, %d refused\n", w_cached - w_cached_refused, w_cached_refused
     if (w_cp_seen) {
       if (w_has_cache) printf "  compute before title:   %ds (%d shaders: %d made, %d failed; conversions %d hit / %d miss, archive %d hit / %d miss)\n", w_cp_s, w_sh, w_made, w_fail, w_ch, w_cm, w_ah, w_am
       else printf "  compute before title:   %ds (%d shaders: %d made, %d failed)\n", w_cp_s, w_sh, w_made, w_fail
@@ -512,14 +515,16 @@ LOG
   out=$(summarise "$f")
   sed "s/@ESC@/${esc}/g" > "$f2" <<'LOG2'
 # fake header
-@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: shaders translated before the title containers=21544 cached=21159 translated=0 refused=385 damaged=0 secs=2
+@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: shaders translated before the title containers=21544 cached=21159 cached_refused=200 translated=0 refused=385 damaged=0 secs=2
 @ESC@[2m2026-01-01T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: compute pipelines made before the title; starting it shaders=871 made=864 failed=7 conversions_hit=864 conversions_miss=0 archive_hit=864 archive_miss=0 secs=5 total_secs=7
 @ESC@[2m2026-01-01T00:00:09.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::capture: the world's first frame (BAREMETAL_CAPTURE_WORLD counts from it) frame=120 draws=2048
 LOG2
+  warm_out=$(summarise "$f2")
   cmp=$(compare "$f" "$f2")
   rm -f "$f" "$f2"
   chk() { printf '%s\n' "$out" | grep -q -- "$1" || { echo "self-test FAIL: missing '$1'"; ok=0; }; }
   chk 'translate before title: 180s (21544 containers: 12607 cached, 8552 translated, 385 refused, 0 damaged)'
+  printf '%s\n' "$warm_out" | grep -q 'cached shader results:  20959 translated, 200 refused' || { echo "self-test FAIL: cached shader results"; ok=0; }
   chk 'compute before title:   131s (871 shaders: 864 made, 7 failed; conversions 800 hit / 64 miss, archive 790 hit / 74 miss)'
   chk 'warm-up total:          311s'
   chk 'first world frame:      +2.5s (frame 120)'

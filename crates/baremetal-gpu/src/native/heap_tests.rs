@@ -173,6 +173,59 @@ const PS_HEAP: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// Follow the image handle back through the translated raw load to the exact draw constant.
+#[test]
+fn a_texture_index_loaded_from_a_table_srv_keeps_its_source() {
+    use crate::native::list::{Binding, StageTextureIndex};
+
+    let mut code = vec![
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0303, 0xFA00_0AC0, // s_load_dwordx4 s[12:15], s[6:7], 2752
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x870A_C404, // s_and_b32 s10, s4, -4
+        0xF420_0406, 0x1400_0018, // s_buffer_load_dword s16, s[12:15], s10 offset:24
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8F10_8510, // s_lshl_b32 s16, s16, 5
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF40C_0101, 0x2000_0000, // s_load_dwordx8 s[4:11], s[2:3], s16
+    ];
+    code.extend_from_slice(&PS_HEAP[3..]);
+    use baremetal_shader::native::{NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    let param = |root, user_data, slot| RootParam {
+        root, user_data, slot, sgprs: 1, table_offset_dwords: 0, base_register: 0,
+    };
+    let program = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            param(RootType::ResourceHeap, 2, 252),
+            param(RootType::Constants, 4, 0),
+            param(RootType::Table, 6, 1),
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 688,
+            lower_bound: 0, stride: 0, dwords: 4, user_data: 6, slot: 1,
+        }],
+        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+        code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    use baremetal_shader::{Container, emit, io, ir, resource, structure};
+    let mut metadata = [0; 0x10];
+    metadata[12] = 0x40;
+    let data = emit::graphics::container(HwStage::Ps, &program.code, &metadata).unwrap();
+    let container = Container::parse(&data).unwrap();
+    let ir = ir::build(&program.code, program.wave64, program.vgprs).unwrap();
+    let structured = structure::structure(&ir).unwrap();
+    let resources = resource::track(&ir, &program.layout, program.stage, Some(&structured)).unwrap();
+    let raised = io::raise(&ir, &program).unwrap();
+    let ps = emit::emit_with(&container, &program, &ir, &structured, &raised, &resources, shaders::options()).unwrap();
+    assert_eq!(
+        Binding::of(&ps).texture_indices,
+        [StageTextureIndex { table: 1, entry: 86, constants: 0, dword: 0, mask: !3, byte_offset: 24 }],
+    );
+}
+
 /// A pixel shader indexing the heap itself is not refused, and reads the entry it names.
 #[test]
 fn a_pixel_shader_loads_a_texture_by_heap_index() {

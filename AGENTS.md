@@ -80,4 +80,4 @@ Before any work, book it (details in `CONTRIBUTING.md`, "Claim it before you sta
 2. Hold one hypothesis at a time and prove it with a trace or dump before changing code.
 3. Fix it in the shared code, with a unit test that fails without the fix.
 4. Update `docs/native-host.md` (what you learned) and, if the status changes, `docs/ROADMAP.md` and the README.
-5. Branch from `dev` and open the pull request against `dev`. Every PR needs a passing CI run and the maintainer's review.
+5. Branch from `main` and open the pull request against `main`. Every PR needs a passing CI run and the maintainer's review.

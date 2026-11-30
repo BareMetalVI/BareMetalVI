@@ -8,6 +8,51 @@ See [switch documentation](switches/) for individual switch entries.
 
 ## macOS setup and launcher paths
 
+Open **baremetal → Settings…** (⌘,) from the macOS menu bar during a windowed
+run. Before starting a game, open the same panel with
+`tools/macos/run-native.sh --settings`. In **Icon**, import a local PNG or ICNS file,
+preview it, then click **Apply**. The launcher centers and clips the image to a
+rounded square with transparent padding for the Dock and Finder.
+**Restore Default** returns to the standard macOS application icon. The
+saved icon is stored in
+`~/Library/Application Support/BareMetalVI/AppIcon.icns` and is reapplied when
+the launcher prepares the signed app bundle. If the host has already been
+built, Apply also updates its Finder icon without starting the game. The
+pre-launch panel updates the standard Rosetta build, and each other build
+picks up the saved icon on its next launch. Scripted runs can set
+`BAREMETAL_APP_ICON` to an ICNS path, or to an empty value to use the default
+for that run.
+
+The game window shows shader preparation progress when available and
+**Starting game…** until the **Account Picker / Player** screen is presented.
+For Series 1.0.2.1, the host checks whether the account-picker handler appears
+in the engagement event's listener list and then waits for a Metal drawable to
+reach the window. Other builds use their first presented drawable. Both
+windowed and headless launches press Enter (the pad's A) every two seconds from
+4 to 80 seconds after input starts, so the picker can accept a press after its
+transition. An explicit `BAREMETAL_KEYS` value takes precedence in either mode.
+
+**Launch** saves the game path, an Automatic, Series S, or Series X console
+profile, and the initial window mode. **Open game in** defaults to **Windowed**
+and can switch the next launch to native macOS **Full Screen**.
+Enable **Remember window size and position** to restore the last windowed
+geometry on the next launch.
+Run `tools/macos/run-native.sh` without a
+game argument to use the saved path. An explicit valid path is remembered,
+and `--console` overrides the profile for that launch. **Diagnostics** opens
+the latest local session log or copies the build, console profile, and exit
+status for an issue. **Controller** shows the active extended gamepad and
+its live buttons, stick positions, and triggers. The key mapping underneath
+lists the keyboard equivalents and highlights them as gamepad inputs arrive.
+
+**Version** shows copyable version and revision details. **Credits** links to
+the project contributors and license. **HUD** shows or hides the performance
+overlay during play and saves the preference for future runs. **Minimal HUD**
+shows only the FPS, CPU, and memory values on a transparent background.
+**Position** selects one of the four corners and updates the HUD during play. The
+overlay defaults to off. `BAREMETAL_STATS_HUD` can set the initial state for a
+single launch.
+
 `native-setup.sh` and `run-native.sh` use Cargo's resolved `target_directory`
 from `cargo metadata --format-version 1 --no-deps --offline`. This honors
 `CARGO_TARGET_DIR` and local/global `build.target-dir` configuration, including
