@@ -700,7 +700,15 @@ pub(crate) enum RecordError {
 }
 
 pub(crate) fn view_records() -> ViewRecords {
+    #[cfg(test)]
+    VIEW_LOCKS.with(|n| n.set(n.get() + 1));
     ViewRecords(VIEWS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Locks of the view table this thread took to decode records ([`view_records`]).
+    pub(crate) static VIEW_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl ViewRecords {

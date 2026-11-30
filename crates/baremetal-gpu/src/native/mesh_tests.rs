@@ -130,6 +130,53 @@ fn a_mesh_draw_colours_the_target() {
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
 
+/// [`TRIANGLE`] with its corners scaled by half the first lane read of each lane's index under EXEC
+/// = lane 2 (#147). Each console wave of the group reads 2, so the scale is 1.0 and the triangle
+/// covers the target. A wave64 mesh program's first lane read is exchanged between the two host
+/// waves (`mesh_first_lane`); its ballot of the lanes on counted every thread, so lane 0 was read,
+/// the scale was 0 and nothing was drawn.
+#[test]
+fn a_mesh_first_lane_read_under_a_narrowed_exec_reads_the_first_lane_on() {
+    const WORDS: &[u32] = &[
+        0xBEFE_0481, // s_mov_b64 exec, 1
+        0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xD765_0001, 0x0201_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001, 0x0202_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0xBEFE_0484, // s_mov_b64 exec, 4
+        0x7E24_0501, // v_readfirstlane_b32 s18, v1
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x7E18_0C12, // v_cvt_f32_u32 v12, s18
+        0x1018_18F0, // v_mul_f32 v12, 0.5, v12
+        0x7E14_02F3, // v_mov_b32 v10, -1.0
+        0x7E16_02FF, 0x4040_0000, // v_mov_b32 v11, 3.0
+        0x7D84_0281, // v_cmp_eq_u32 vcc, 1, v1
+        0x0204_170A, // v_cndmask_b32 v2, v10, v11, vcc
+        0x7D84_0282, // v_cmp_eq_u32 vcc, 2, v1
+        0x0206_170A, // v_cndmask_b32 v3, v10, v11, vcc
+        0x1004_1902, // v_mul_f32 v2, v2, v12
+        0x1006_1903, // v_mul_f32 v3, v3, v12
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0C_02F2, // v_mov_b32 v6, 1.0
+        0xF800_08CF, 0x0604_0302, // exp pos0 v2, v3, v4, v6 done
+        0x7E0E_02FF, 0x0020_0400, // v_mov_b32 v7, 0x200400 (corners 0, 1, 2)
+        0x7DA4_0280, // v_cmpx_eq_u32 0, v1
+        0xF800_0941, 0x0000_0007, // exp prim v7 done
+        0xBF81_0000, // s_endpgm
+    ];
+    let (ms, ps) = (translate(HwStage::Vs, WORDS), translate(HwStage::Ps, RED));
+    let Some(mut t) = title() else { return };
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "mesh") else {
+        panic!("{:?}", t.shaders);
+    };
+    let (color, mut list) = list_into(&t, &pso, binding);
+    list.dispatch_mesh(1, 1, 1).unwrap();
+    super::run(&t.host, &[&list]);
+    assert!(pixels(&t, &color).iter().all(|p| *p == [255, 128, 128, 255]), "{:?}", pixels(&t, &color));
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
 /// The mesh stage gets its root arguments: the triangle program with its corners scaled by the
 /// root constant in user data dword 0 (s8 of a mesh program), 1.0. Without them it reads 0 and
 /// draws nothing.
