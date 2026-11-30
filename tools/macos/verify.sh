@@ -83,6 +83,7 @@ if [ "$GATE" = "full" ]; then
         "$RUNNER cargo xtask policy"
     # The same script and allow list as the macOS step of the CI "Clippy (Windows target)" job.
     run_gate "clippy-mac" sh -c "$RUNNER sh tools/macos/clippy-macos.sh"
+    run_gate "clippy-mac-x86" sh -c "$RUNNER sh tools/macos/clippy-macos.sh --target x86_64-apple-darwin"
 fi
 
 echo "== gate $([ $fail -eq 0 ] && echo PASSED || echo FAILED) =="
