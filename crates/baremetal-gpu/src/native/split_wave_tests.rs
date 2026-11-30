@@ -4728,6 +4728,37 @@ fn wave32_scc_phi_joining_saveexec_and_compare_runs_in_lockstep_on_metal() {
     }
 }
 
+/// Wave64 loop whose lanes leave at different passes (`(lane & 7) + 1`), gathering `v5 == 3` into
+/// `s[8:9]` while swapping `s[8:9]` with unknown scalars `(flag, ~flag)` via three `s_xor_b64`
+/// inside the loop, then reading `s[8:9]` after the loop with `v_cndmask_b32`. Runs `128` threads
+/// (two Wave64 waves) on the fast path (`fast_path()`, where lockstep does not take the program,
+/// so `Lower::left_bit` must unwrap `xored_back`), and verifies all 128 lanes' exact mask bit and
+/// recovered `flag` on Metal.
+#[test]
+fn wave64_xor_swapped_loop_mask_read_after_exit_runs_on_metal() {
+    let w = [
+        0xBE88_0480u32, // s_mov_b64 s[8:9], 0
+        0xBE8C_0380,    // s_mov_b32 s12, 0
+        0x3608_0087,    // v_and_b32 v4, 7, v0
+        0x7E0A_0280,    // v_mov_b32 v5, 0
+        // loop:
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+        0xD4C2_000E,
+        0x0002_0A83, // v_cmp_eq_u32_e64 s[14:15], 3, v5
+        0x7D88_0905, // v_cmp_gt_u32 vcc, v5, v4
+        0xBE8A_0304, // s_mov_b32 s10, s4 (dynamic flag)
+        0xBE8B_0704, // s_not_b32 s11, s4
+        0x8988_0A08, // s_xor_b64 s[8:9], s[8:9], s[10:11]
+        0x898A_0A08, // s_xor_b64 s[10:11], s[8:9], s[10:11] (`xored_back` -> old s[8:9])
+        0x8988_0A08, // s_xor_b64 s[8:9], s[8:9], s[10:11] (`xored_back` -> (flag, ~flag))
+        0xBE8C_0308, // s_mov_b32 s12, s8
+        0x8888_0E0A, // s_or_b64 s[8:9], s[10:11], s[14:15]
+        0x8AFE_6A7E, // s_andn2_b64 exec, exec, vcc
+        0xBF89_FFF3, // s_cbranch_execnz loop
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xD501_0002,
+        0x0021_0280, // v_cndmask_b32_e64 v2, 0, 1, s[8:9]
+        0x4A04_040C, // v_add_nc_u32 v2, s12, v2
 /// Wave32 `WaveIsFirstLane` prologue (`s74 = exec_lo; exec_lo = wqm(exec_lo); s10 = s74 & exec_lo;
 /// s11 = s_ff1_i32_b32(s10); v_cmpx_eq_i32 exec_lo, s11, lane_id; s_cbranch_execz B2`) writing an
 /// otherwise-uninitialized hardware SGPR (`vcc_lo`) in `B1` and reading it in `B2`. Lockstep proves
@@ -4757,6 +4788,21 @@ fn wave32_first_lane_branch_eliminates_uninitialized_sgpr_edge_on_metal() {
         GLOBAL_STORE_V2_AT_V1[1],
         S_ENDPGM,
     ];
+    assert_eq!(refusal(&w), None);
+
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let cs = translate_wave(&w, 5, 0, 128, true, fast_path());
+    let [c, d] = halves(VA_A + 0x4_0000);
+    for flag in [0u32, 0xA5A5_5A50, 0xFFFF_FFF0] {
+        dispatch(&mut t, &cs, &[0, 0, c, d, flag], false);
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+        let got = f.get(DST, 128);
+        // Lanes with `(lane & 7) >= 2` are still active on pass 3 (`v5 == 3`), so `s[8:9][lane]`
+        // becomes 1 (including `(lane & 7) == 2`, which leaves on pass 3 while passes 4..8 keep
+        // swapping `s[8:9]` with `(flag, ~flag)`). Lanes with `(lane & 7) < 2` leave before pass 3.
+        let want: Vec<u32> =
+            (0..128u32).map(|l| flag.wrapping_add(u32::from((l & 7) >= 2))).collect();
     assert_eq!(refusal32(&w), None);
     for flag in [0u32, 100, 0x1234_5600] {
         let got = run32(&w, flag);
