@@ -190,6 +190,13 @@ pub struct TextureInfo {
 }
 
 impl TextureInfo {
+    /// The pool and offset when one pool range covers the entire texture.
+    fn pool_origin(&self, pools: &PoolTable) -> Option<(usize, u64)> {
+        let ranges = pools.pool_ranges(self.memory as u64, self.size as u64);
+        (ranges.len() == 1 && ranges[0].2 >= self.size as u64)
+            .then(|| (ranges[0].0, ranges[0].1))
+    }
+
     pub fn render_target(&self) -> bool {
         self.flags & (RENDER_TARGET | DEPTH_STENCIL) != 0
     }
@@ -2115,9 +2122,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.host.is_evicted(key) {
             BUDGET_TRACE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let pool_ranges = pools.pool_ranges(info.memory as u64, info.size as u64);
-        let pool_origin = (pool_ranges.len() == 1 && pool_ranges[0].2 >= info.size as u64)
-            .then(|| (pool_ranges[0].0, pool_ranges[0].1));
+        let pool_origin = info.pool_origin(&pools);
         let owned = switch::on(switch::BARRIER_OWNERSHIP) && self.barrier_owned.contains(&key);
         if !owned
             && let Some(owner) = self.identical_copy(&info, pool_origin)
@@ -2250,8 +2255,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return None;
         }
         let matches = |k: &usize| -> bool {
-            let o = &self.textures[k].info;
-            (!self.textures[k].gpu_written || switch::on(switch::SHARE))
+            let Some(texture) = self.textures.get(k) else {
+                return false;
+            };
+            let o = &texture.info;
+            (!texture.gpu_written || switch::on(switch::SHARE))
                 && !o.render_target()
                 && o.size == info.size
                 && o.layout == info.layout
@@ -2766,14 +2774,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if self.unloaded.contains(&key) {
                     self.unloaded.insert(first);
                 }
+                let mut t = t;
+                t.info = info;
+                let pools = self.host.memory();
+                t.pool_origin = t.info.pool_origin(&pools);
+                let heir_at = t.info.memory as usize;
                 self.budget.live += t.host_bytes;
-                self.at_memory.entry(at).or_default().push(first);
+                self.at_memory.entry(heir_at).or_default().push(first);
                 if let Some(origin) = t.pool_origin {
                     self.at_pool.entry(origin).or_default().push(first);
                 }
-                watch(|w| w.entries.insert(first, (at, info.size, false, t.serial)));
-                let mut t = t;
-                t.info = info;
+                watch(|w| {
+                    w.entries.insert(first, (heir_at, t.info.size, false, t.serial));
+                    w.pools.insert(first, pools);
+                });
                 if t.dropped > t.info.dropped_levels() {
                     self.trimmed.insert(first);
                 }
@@ -3396,11 +3410,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if changed.as_ref().is_some_and(|c| c.is_empty()) {
             return;
         }
-        let origin_of = |info: &TextureInfo| {
-            let ranges = pools.pool_ranges(info.memory as u64, info.size as u64);
-            (ranges.len() == 1 && ranges[0].2 >= info.size as u64)
-                .then(|| (ranges[0].0, ranges[0].1))
-        };
         let owner_keys: Vec<usize> = self
             .textures
             .iter()
@@ -3409,7 +3418,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for &key in &owner_keys {
             let (old_origin, new_origin) = {
                 let t = &self.textures[&key];
-                (t.pool_origin, origin_of(&t.info))
+                (t.pool_origin, t.info.pool_origin(&pools))
             };
             if old_origin != new_origin {
                 if let Some(old) = old_origin
@@ -3436,11 +3445,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if info.memory == owner_t.info.memory {
                     return None;
                 }
-                if !owners_touched.contains(owner) && !touched(info) {
+                // A promoted owner may already have lost its pool origin before this refresh.
+                let owner_moved = owners_touched.contains(owner)
+                    || (owner_t.pool_origin.is_none() && touched(&owner_t.info));
+                if !owner_moved && !touched(info) {
                     return None;
                 }
                 let still_aliased = owner_t.pool_origin.is_some()
-                    && origin_of(info) == owner_t.pool_origin;
+                    && info.pool_origin(&pools) == owner_t.pool_origin;
                 (!still_aliased).then(|| (key, info.clone()))
             })
             .collect();
@@ -6319,8 +6331,7 @@ mod barrier_ownership_tests {
         assert_eq!(t.host.dropped_count(1), 0);
     }
 
-    #[test]
-    fn identical_copy_deduplicates_across_virtual_aliases_of_same_pool_chunk() {
+    fn aliased_texture_pair() -> (Title<Recording>, TextureInfo, TextureInfo, Vec<u8>) {
         use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
         use baremetal_formats::texture::{Desc, Swizzle};
 
@@ -6351,7 +6362,6 @@ mod barrier_ownership_tests {
         pools.mapped(va1, size, &pool, 0);
         pools.mapped(va2, size, &pool, 0);
 
-        let mut t = Title::new(Recording::default(), pools);
         let make = |va: usize| TextureInfo {
             dimension: Dimension::Tex2d,
             format: 28,
@@ -6363,12 +6373,60 @@ mod barrier_ownership_tests {
             memory: va as *const u8,
             size,
         };
-        t.texture_created(1, make(va1));
-        t.texture_created(2, make(va2));
+        (Title::new(Recording::default(), pools), make(va1), make(va2), pool_mem)
+    }
+
+    #[test]
+    fn inherited_copy_can_be_found_and_original_address_reused() {
+        let (mut t, owner, heir, _pool_memory) = aliased_texture_pair();
+        let owner_at = owner.memory as usize;
+        let heir_at = heir.memory as usize;
+        t.texture_created(1, owner.clone());
+        t.texture_created(2, heir.clone());
         assert!(t.realize(1));
         assert!(t.realize(2));
-        assert_eq!(t.textures.len(), 1, "second VA alias should share the first host texture");
-        assert_eq!(t.copies_of.get(&2).map(|&(o, _)| o), Some(1));
+        assert_eq!(t.owner_of(2), 1);
+
+        t.texture_released(1);
+        let found_heir = t.identical_copy(&heir, None);
+        let watched_at = watch(|w| w.entries.get(&2).map(|entry| entry.0));
+        let heir_pool_keys = t.at_pool.get(&(7, 0)).cloned();
+
+        t.texture_released(2);
+        t.texture_created(3, owner);
+        assert!(t.realize(3));
+        assert_eq!(t.at_memory.get(&owner_at).map(Vec::as_slice), Some(&[3][..]));
+        assert!(!t.at_memory.contains_key(&heir_at));
+        assert_eq!(t.at_pool.get(&(7, 0)).map(Vec::as_slice), Some(&[3][..]));
+        assert_eq!(found_heir, Some(2));
+        assert_eq!(watched_at, Some(heir_at));
+        assert_eq!(heir_pool_keys, Some(vec![2]));
+        t.texture_released(3);
+    }
+
+    #[test]
+    fn unmapped_heir_loses_pool_origin_and_splits_remaining_alias() {
+        use crate::native::memory::PoolObserver;
+
+        let (mut t, owner, heir, _pool_memory) = aliased_texture_pair();
+        t.texture_created(1, owner.clone());
+        t.texture_created(2, heir.clone());
+        t.texture_created(3, owner);
+        assert!(t.realize(1));
+        assert!(t.realize(2));
+        assert!(t.realize(3));
+        assert_eq!(t.owner_of(2), 1);
+        assert_eq!(t.owner_of(3), 1);
+        t.refresh_pool_aliases();
+
+        t.host.memory().unmapped(heir.memory as usize, heir.size);
+        t.texture_released(1);
+        let promoted_origin = t.textures[&2].pool_origin;
+        t.refresh_pool_aliases();
+        assert_eq!(t.owner_of(3), 3, "the old pool alias has its own copy");
+        assert_eq!(promoted_origin, None, "the heir is unmapped at promotion");
+        t.texture_released(2);
+        t.texture_released(3);
     }
 
     #[test]

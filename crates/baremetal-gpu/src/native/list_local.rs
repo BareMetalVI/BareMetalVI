@@ -20,7 +20,9 @@ use baremetal_metal::metal::Metal;
 
 use super::pipeline_trace::{self, Skip, Work};
 use super::glue::{self, MetalList, MetalTitle};
-use super::list::{Binding, Cmd, ComputePso, NativeHeap, Root, Targets};
+use super::list::{
+    Binding, Cmd, ComputePso, NativeHeap, Root, Targets, skip_direct_dispatch, skip_direct_draw,
+};
 use super::title::{why, MeshRefusal, Pipe, TargetFormats, Title};
 use crate::object::This;
 
@@ -906,7 +908,8 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
         };
         match hit {
             PublishedPipe::Compute { pso, .. } => {
-                if ![x, y, z].contains(&0) {
+                let groups = [x as usize, y as usize, z as usize];
+                if !skip_direct_dispatch(groups) {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
                     let scalars = l.list.snapshot_compute_roots();
@@ -920,7 +923,7 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
                             scalars,
                             tables,
                             heaps,
-                            groups: [x as usize, y as usize, z as usize],
+                            groups,
                             threads: [u32::MAX; 3],
                             indirect: None,
                             count: None,
@@ -955,7 +958,7 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
         match hit {
             PublishedPipe::Compute { pso, threads: per } => {
                 let groups = std::array::from_fn(|d| (threads[d] as usize).div_ceil(per[d]));
-                if !groups.contains(&0) {
+                if !skip_direct_dispatch(groups) {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
                     let scalars = l.list.snapshot_compute_roots();
@@ -1013,8 +1016,8 @@ pub(super) fn try_dispatch_mesh(
         };
         let failure = match hit {
             PublishedPipe::Render { pso, binding, is_mesh: true, mesh_split, .. } => {
-                let empty = record.is_none() && groups.contains(&0);
-                if !empty {
+                let call = DrawCall::Mesh { groups };
+                if record.is_some() || !skip_direct_draw(&call) {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
                     let (scalars, vertex, index, state) = l.list.snapshot_draw_state(true);
@@ -1034,7 +1037,7 @@ pub(super) fn try_dispatch_mesh(
                             vertex,
                             index,
                             state,
-                            call: DrawCall::Mesh { groups },
+                            call,
                             indirect: record,
                             count: count.map(|c| (c, 0)),
                             records: (stride, n),
@@ -1154,7 +1157,13 @@ pub(super) fn try_draw_instanced(
             } else {
                 (vertices, instances, first, first_instance)
             };
-            if v != 0 && inst != 0 {
+            let call = DrawCall::Arrays {
+                vertex_count: v,
+                instance_count: inst,
+                first_vertex: fv,
+                first_instance: fi,
+            };
+            if !skip_direct_draw(&call) {
                 let seg = l.done.len();
                 let pos = l.list.cmds_len();
                 let (scalars, vertex, index, state) = l.list.snapshot_draw_state(false);
@@ -1174,12 +1183,7 @@ pub(super) fn try_draw_instanced(
                         vertex,
                         index,
                         state,
-                        call: DrawCall::Arrays {
-                            vertex_count: v,
-                            instance_count: inst,
-                            first_vertex: fv,
-                            first_instance: fi,
-                        },
+                        call,
                         indirect: None,
                         count: None,
                         records: (0, 1),
@@ -1212,7 +1216,13 @@ pub(super) fn try_draw_indexed(
             FastGraphics::Dropped => true,
             FastGraphics::Ready(r) => {
                 if one && r.strip && (3..=5).contains(&indices) && i64::from(first) + i64::from(base) == 0 {
-                    if instances != 0 {
+                    let call = DrawCall::Arrays {
+                        vertex_count: 4,
+                        instance_count: instances,
+                        first_vertex: 0,
+                        first_instance,
+                    };
+                    if !skip_direct_draw(&call) {
                         let seg = l.done.len();
                         let pos = l.list.cmds_len();
                         let (scalars, vertex, index, state) = l.list.snapshot_draw_state(false);
@@ -1232,12 +1242,7 @@ pub(super) fn try_draw_indexed(
                                 vertex,
                                 index,
                                 state,
-                                call: DrawCall::Arrays {
-                                    vertex_count: 4,
-                                    instance_count: instances,
-                                    first_vertex: 0,
-                                    first_instance,
-                                },
+                                call,
                                 indirect: None,
                                 count: None,
                                 records: (0, 1),
@@ -1254,7 +1259,15 @@ pub(super) fn try_draw_indexed(
                 let Some((_, _, wide)) = l.list.index_buffer() else {
                     return false;
                 };
-                if indices != 0 && instances != 0 {
+                let call = DrawCall::Indexed {
+                    index_count: indices,
+                    instance_count: instances,
+                    first_index: first,
+                    base_vertex: base,
+                    first_instance,
+                    wide,
+                };
+                if !skip_direct_draw(&call) {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
                     let (scalars, vertex, index, state) = l.list.snapshot_draw_state(false);
@@ -1274,14 +1287,7 @@ pub(super) fn try_draw_indexed(
                             vertex,
                             index,
                             state,
-                            call: DrawCall::Indexed {
-                                index_count: indices,
-                                instance_count: instances,
-                                first_index: first,
-                                base_vertex: base,
-                                first_instance,
-                                wide,
-                            },
+                            call,
                             indirect: None,
                             count: None,
                             records: (0, 1),
@@ -1434,6 +1440,7 @@ pub(super) fn try_indirect_draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::list::{capped, Capped};
     use crate::native::title::Wait;
     use crate::object::slot;
     use baremetal_formats::texture::Swizzle;
@@ -1502,6 +1509,81 @@ mod tests {
         }
     }
 
+    fn install_recording_pipelines() -> (usize, usize) {
+        let dxil_path =
+            format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
+        let dxil = std::fs::read(&dxil_path).expect("read affine.dxil");
+        let pso_obj = crate::pipeline::test_compute(b"list_local test compute");
+        let pso_key = pso_obj as usize;
+        glue::install_compute_pipeline(pso_key, &dxil, [64, 1, 1])
+            .expect("install compute pipeline on macOS");
+        glue::with_title(|t| publish_thread_pipe(t, pso_key, &t.pipelines[&pso_key]))
+            .expect("publish thread-counted compute pipeline for recording");
+
+        let (vs, ps) = (translate(HwStage::Vs, VS_POINT), translate(HwStage::Ps, PS_SOLID));
+        let gfx_state = crate::native::state::Graphics::guess_base()
+            .for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+        let gfx_pso = match glue::with_title(|t| t.render_pipe(&vs, Some(&ps), &gfx_state, "list_local draw")).unwrap() {
+            Pipe::Render(pso, _) => pso,
+            other => panic!("expected render pipeline, got {}", match other {
+                Pipe::Refused(w) => w,
+                _ => "non-render",
+            }),
+        };
+        let gfx_key = 0xDEAD_BEEF_1270usize;
+        glue::install_test_render_pipeline(gfx_key, gfx_pso);
+
+        (pso_key, gfx_key)
+    }
+
+    #[test]
+    fn fast_path_drops_oversized_direct_dispatches_and_draws() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let (compute, graphics) = install_recording_pipelines();
+        let list = crate::list::new_for_native_test();
+        let before = capped();
+
+        glue::set_pipeline(list, compute as This);
+        assert!(try_dispatch(list, u32::MAX, 1, 1));
+        assert!(try_dispatch_threads(list, [u32::MAX, 1, 1]));
+        assert!(try_dispatch(list, 4, 1, 1));
+        assert!(try_dispatch_threads(list, [65, 1, 1]));
+
+        glue::set_pipeline(list, graphics as This);
+        glue::topology(list, 4);
+        glue::index_buffer(list, Some((0x6000, 64, false)));
+        assert!(try_draw_instanced(list, 3, u32::MAX, 0, 0));
+        assert!(try_draw_indexed(list, u32::MAX, 1, 0, 0, 0));
+        assert!(try_draw_instanced(list, 3, 1, 0, 0));
+        assert!(try_draw_indexed(list, 3, 1, 0, 0, 0));
+
+        let after = capped();
+        let commands = glue::with_title(|t| {
+            glue::with_plain_list_inner(list, |l| {
+                let segments = build_segments(t, l);
+                assert_eq!(segments.len(), 1);
+                segments[0].0.cmds.iter().map(|cmd| match cmd {
+                    Cmd::Dispatch { groups: [4, 1, 1], indirect: None, .. } => "dispatch",
+                    Cmd::Dispatch { threads: [65, 1, 1], groups: [2, 1, 1], indirect: None, .. } => "thread-counted dispatch",
+                    Cmd::Draw { call: DrawCall::Arrays { vertex_count: 3, instance_count: 1, .. }, indirect: None, .. } => "array draw",
+                    Cmd::Draw { call: DrawCall::Indexed { index_count: 3, instance_count: 1, .. }, indirect: None, .. } => "indexed draw",
+                    _ => "unexpected",
+                }).collect::<Vec<_>>()
+            })
+        })
+        .flatten()
+        .expect("submission segments");
+        glue::pipeline_released(compute as This);
+        glue::pipeline_released(graphics as This);
+        crate::list::free_for_native_test(list);
+
+        assert_eq!(after[Capped::Dispatch as usize] - before[Capped::Dispatch as usize], 2);
+        assert_eq!(after[Capped::Draw as usize] - before[Capped::Draw as usize], 2);
+        assert_eq!(commands, ["dispatch", "thread-counted dispatch", "array draw", "indexed draw"]);
+    }
+
     #[test]
     fn root_table_reset_and_interleaved_commands_record_while_title_is_held() {
         let Some(_) = glue::with_title(|_| ()) else {
@@ -1520,26 +1602,7 @@ mod tests {
             "shader-visible sampler heap realized and published"
         );
 
-        let dxil_path =
-            format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
-        let dxil = std::fs::read(&dxil_path).expect("read affine.dxil");
-        let pso_obj = crate::pipeline::test_compute(b"list_local test compute");
-        let pso_key = pso_obj as usize;
-        glue::install_compute_pipeline(pso_key, &dxil, [64, 1, 1])
-            .expect("install compute pipeline on macOS");
-
-        let (vs, ps) = (translate(HwStage::Vs, VS_POINT), translate(HwStage::Ps, PS_SOLID));
-        let gfx_state = crate::native::state::Graphics::guess_base()
-            .for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
-        let gfx_pso = match glue::with_title(|t| t.render_pipe(&vs, Some(&ps), &gfx_state, "list_local draw")).unwrap() {
-            Pipe::Render(pso, _) => pso,
-            other => panic!("expected render pipeline, got {}", match other {
-                Pipe::Refused(w) => w,
-                _ => "non-render",
-            }),
-        };
-        let gfx_key = 0xDEAD_BEEF_1270usize;
-        glue::install_test_render_pipeline(gfx_key, gfx_pso);
+        let (pso_key, gfx_key) = install_recording_pipelines();
 
         let rtv_heap = crate::descriptor::test_heap(false, 4);
         let rtv_handle = slot::<extern "system" fn(This) -> u64>(rtv_heap, 0x48)(rtv_heap);

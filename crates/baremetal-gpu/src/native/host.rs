@@ -573,6 +573,8 @@ fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
 }
 
 enum Group {
+    #[cfg(target_os = "macos")]
+    Ambient(usize),
     Compute(usize, usize),
     Blit(usize, usize),
     Render(usize, usize),
@@ -825,6 +827,53 @@ impl<B: DescriptorBackend> NativeHost<B> {
             crate::descriptor::View::Shader(r, Some(d)) | crate::descriptor::View::Unordered(r, _, Some(d)) if d[1] != 1 => Some(r),
             _ => None,
         }
+    }
+
+    /// Resolves the exact bound image at submission, including trimmed mips and typed views.
+    #[cfg(target_os = "macos")]
+    fn ambient_image(
+        &self, root: &[Option<Root<B>>], (slot, entry): (usize, usize), write: bool,
+    ) -> Option<Rc<B::Texture>> {
+        use crate::descriptor::View;
+        let Some(Some(Root::Table(heap, start))) = root.get(slot) else { return None };
+        let index = start.checked_add(entry)?;
+        if heap.kind != HeapKind::Resource || index >= heap.count {
+            return None;
+        }
+        let view = crate::descriptor::view(heap.start + index as u64 * Self::step(heap.kind))?;
+        match &view {
+            View::Unordered(..) | View::Placed(true, ..) if write => {}
+            View::Shader(..) | View::Placed(false, ..) if !write => {}
+            _ => return None,
+        }
+        let resources = self.resources.borrow();
+        let Decoded::Image { resource, mips, slices, dim, format, swizzle, .. } = decode(&view, &resources)? else {
+            return None;
+        };
+        let Res::Texture(texture) = resources.get(&resource)? else { return None };
+        if let Some((plane, format)) = self.twin_plane(resource, texture, &view) {
+            let desc = ViewDesc { format, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY };
+            return self.backend.create_texture_view(&plane, &desc).ok().map(Rc::new);
+        }
+        let (Some(format), Some((first, count))) = (format.or_else(|| info_format(resource)), mips) else {
+            return Some(texture.clone());
+        };
+        // The resolve can bind the stencil plane of a packed depth-stencil resource.
+        // Ambient shading reads the depth plane of that same resource and subresource.
+        let format = if !write && format == Format::X32Stencil8 {
+            Format::D32FloatS8
+        } else {
+            format
+        };
+        let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
+        let desc = ViewDesc {
+            format,
+            dim,
+            mips: super::textures::host_mip_range(first as usize, count as usize, dropped, host_mips),
+            slices: slices.map_or((0, usize::MAX), |(a, b)| (a as usize, b as usize)),
+            swizzle,
+        };
+        self.backend.create_texture_view(texture, &desc).ok().map(Rc::new)
     }
 
     /// Every twin plane there is: its depth texture's key, the plane's index, its texture, and
@@ -4573,6 +4622,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     (None, None, None)
                 }
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
+                #[cfg(target_os = "macos")]
+                Cmd::Ambient { .. } => (None, None, None),
                 Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
@@ -4848,6 +4899,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Cmd::CopyTextureToBuffer { dst, len, .. } => {
                 p.blit.push(self.resolve_or_alias(*dst, *len as u64)?);
             }
+            #[cfg(target_os = "macos")]
+            Cmd::Ambient { .. } => {}
             Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier => {}
         }
         Ok(p)
@@ -5055,6 +5108,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::CopyBufferToTexture { .. } => "buffer to texture",
                             Cmd::CopyTextureToBuffer { .. } => "texture to buffer",
                             Cmd::Clear { .. } => "clear",
+                            #[cfg(target_os = "macos")]
+                            Cmd::Ambient { .. } => "ambient",
                             Cmd::Barrier => "barrier",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
@@ -5114,6 +5169,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     j = i + 1;
                     Group::Clear(i)
                 }
+                #[cfg(target_os = "macos")]
+                Cmd::Ambient { .. } => Group::Ambient(i),
                 Cmd::Barrier => unreachable!(),
             });
             i = j;
@@ -5179,15 +5236,39 @@ impl<B: DescriptorBackend> NativeHost<B> {
             })
             .collect();
 
+        #[cfg(target_os = "macos")]
+        let ambient: Vec<_> = groups.iter().map(|group| {
+            let Group::Ambient(k) = group else { return None };
+            let Cmd::Ambient { request, root, sky } = cmds[*k] else { unreachable!() };
+            let image = match sky {
+                Some(sky) => sky.clone(),
+                None => {
+                    let Some(texture) = request.output.and_then(|at| self.ambient_image(root, at, true)) else {
+                        super::ambient::warn_missing(request.stage);
+                        return None;
+                    };
+                    texture
+                }
+            };
+            let depth = request.depth.and_then(|at| self.ambient_image(root, at, false));
+            Some(AmbientPass { stage: request.stage, image, depth, constants: request.constants, gather: true })
+        }).collect();
         let mut passes: Vec<Pass<'_, B>> = vec![];
         for (n, g) in groups.iter().enumerate() {
             let first = match g {
+                #[cfg(target_os = "macos")]
+                Group::Ambient(a) => *a,
                 Group::Compute(a, _) | Group::Blit(a, _) | Group::Render(a, _) | Group::Clear(a) => *a,
             };
             if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
                 passes.push(Pass::Blit(copies.iter().flat_map(|(t, to_depth)| t.copy(*to_depth)).collect()));
             }
             passes.push(match g {
+                #[cfg(target_os = "macos")]
+                Group::Ambient(_) => {
+                    let Some(pass) = ambient[n].as_ref() else { continue };
+                    Pass::Ambient(pass)
+                }
                 Group::Compute(..) => Pass::Compute(&compute[n]),
                 Group::Blit(a, b) => Pass::Blit(
                     (*a..*b)
