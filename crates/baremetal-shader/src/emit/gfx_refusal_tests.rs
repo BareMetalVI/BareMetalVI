@@ -4491,6 +4491,16 @@ fn an_else_part_that_rewrites_exec_still_needs_the_data() {
     assert!(err.contains("data whose high dword is not known"), "{err:?}");
 }
 
+/// [`skip_through_else`] with the else part setting only the high half of EXEC
+/// (`s_mov_b32 exec_hi, -1`): the low half the join's readers name is the skip's SSA value still,
+/// but the upper lanes are back in EXEC, so the data is needed and stays refused (the high half
+/// joined at the else part makes the data a mask read as data there).
+#[test]
+fn an_else_part_that_rewrites_only_exec_hi_still_needs_the_data() {
+    let err = emit_wave64_cs(&skip_through_else(0xBEFF_03C1), 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains("a lane mask read as data"), "{err:?}");
+}
+
 /// A 32-lane program rotates a value through a lane mask's register by two swaps of three XORs
 /// each, on the path of the lanes below 20 only, and reads it after the join: `s21` is 7 on both
 /// edges (a copy before the branch, a swap's last XOR giving back what an earlier swap's last XOR
