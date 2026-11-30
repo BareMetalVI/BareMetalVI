@@ -6331,8 +6331,7 @@ mod barrier_ownership_tests {
         assert_eq!(t.host.dropped_count(1), 0);
     }
 
-    #[test]
-    fn pool_alias_sharer_inherits_the_copy_under_its_own_address() {
+    fn aliased_texture_pair() -> (Title<Recording>, TextureInfo, TextureInfo, Vec<u8>) {
         use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
         use baremetal_formats::texture::{Desc, Swizzle};
 
@@ -6363,7 +6362,6 @@ mod barrier_ownership_tests {
         pools.mapped(va1, size, &pool, 0);
         pools.mapped(va2, size, &pool, 0);
 
-        let mut t = Title::new(Recording::default(), pools.clone());
         let make = |va: usize| TextureInfo {
             dimension: Dimension::Tex2d,
             format: 28,
@@ -6375,44 +6373,60 @@ mod barrier_ownership_tests {
             memory: va as *const u8,
             size,
         };
-        t.texture_created(1, make(va1));
-        t.texture_created(2, make(va2));
+        (Title::new(Recording::default(), pools), make(va1), make(va2), pool_mem)
+    }
+
+    #[test]
+    fn inherited_copy_can_be_found_and_original_address_reused() {
+        let (mut t, owner, heir, _pool_memory) = aliased_texture_pair();
+        let owner_at = owner.memory as usize;
+        let heir_at = heir.memory as usize;
+        t.texture_created(1, owner.clone());
+        t.texture_created(2, heir.clone());
         assert!(t.realize(1));
         assert!(t.realize(2));
-        assert_eq!(t.textures.len(), 1, "second VA alias should share the first host texture");
-        assert_eq!(t.copies_of.get(&2).map(|&(o, _)| o), Some(1));
+        assert_eq!(t.owner_of(2), 1);
 
         t.texture_released(1);
-        let heir_address = watch(|w| w.entries.get(&2).map(|entry| entry.0));
-        let heir_memory_keys = t.at_memory.get(&va2).cloned();
-        let heir_pool_keys = t.at_pool.get(&(pool.id, 0)).cloned();
+        let found_heir = t.identical_copy(&heir, None);
+        let watched_at = watch(|w| w.entries.get(&2).map(|entry| entry.0));
+        let heir_pool_keys = t.at_pool.get(&(7, 0)).cloned();
 
         t.texture_released(2);
-        t.texture_created(3, make(va1));
+        t.texture_created(3, owner);
         assert!(t.realize(3));
-        assert_eq!(t.at_memory.get(&va1).map(Vec::as_slice), Some(&[3][..]));
-        assert!(!t.at_memory.contains_key(&va2));
-        assert_eq!(t.at_pool.get(&(pool.id, 0)).map(Vec::as_slice), Some(&[3][..]));
-        assert_eq!(heir_address, Some(va2));
-        assert_eq!(heir_memory_keys, Some(vec![2]));
+        assert_eq!(t.at_memory.get(&owner_at).map(Vec::as_slice), Some(&[3][..]));
+        assert!(!t.at_memory.contains_key(&heir_at));
+        assert_eq!(t.at_pool.get(&(7, 0)).map(Vec::as_slice), Some(&[3][..]));
+        assert_eq!(found_heir, Some(2));
+        assert_eq!(watched_at, Some(heir_at));
         assert_eq!(heir_pool_keys, Some(vec![2]));
-
-        // A later promotion can lose its pool origin before the alias refresh.
-        t.texture_created(4, make(va2));
-        t.texture_created(5, make(va1));
-        assert!(t.realize(4));
-        assert!(t.realize(5));
-        assert_eq!(t.owner_of(4), 3);
-        assert_eq!(t.owner_of(5), 3);
-        t.refresh_pool_aliases();
-
-        pools.unmapped(va2, size);
         t.texture_released(3);
-        assert_eq!(t.textures[&4].pool_origin, None);
+    }
+
+    #[test]
+    fn unmapped_heir_loses_pool_origin_and_splits_remaining_alias() {
+        use crate::native::memory::PoolObserver;
+
+        let (mut t, owner, heir, _pool_memory) = aliased_texture_pair();
+        t.texture_created(1, owner.clone());
+        t.texture_created(2, heir.clone());
+        t.texture_created(3, owner);
+        assert!(t.realize(1));
+        assert!(t.realize(2));
+        assert!(t.realize(3));
+        assert_eq!(t.owner_of(2), 1);
+        assert_eq!(t.owner_of(3), 1);
         t.refresh_pool_aliases();
-        assert_eq!(t.owner_of(5), 5, "the old pool alias has its own copy");
-        t.texture_released(4);
-        t.texture_released(5);
+
+        t.host.memory().unmapped(heir.memory as usize, heir.size);
+        t.texture_released(1);
+        let promoted_origin = t.textures[&2].pool_origin;
+        t.refresh_pool_aliases();
+        assert_eq!(t.owner_of(3), 3, "the old pool alias has its own copy");
+        assert_eq!(promoted_origin, None, "the heir is unmapped at promotion");
+        t.texture_released(2);
+        t.texture_released(3);
     }
 
     #[test]
