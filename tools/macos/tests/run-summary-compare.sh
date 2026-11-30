@@ -61,10 +61,13 @@ LOG
 
 printf '# commit cccc333\n# exit code 139\n' > "$dir/segv.log"
 
-# 1. The plain summary is unchanged: these are the outputs of run-summary.sh before --compare.
+# 1. Preserve the plain summary, including the startup lines when the log has frame counters.
 /bin/bash "$script" "$dir/before.log" | sed 1d > "$dir/out"
 cat > "$dir/expected" <<'OUT'
 lines 14, log span 16.0s, last frame 256
+
+-- startup / warm-up
+  first frame counter:    +0.0s (frame 64)
 
 -- frame rate (per frame block)
   frame    128  +    4.0s    16.0 fps
@@ -90,6 +93,9 @@ lines 14, log span 16.0s, last frame 256
   Timeout        t=+8.0s frame~192
   Timeout        t=+8.0s frame~192
 
+-- host CPU (cpu_watch)
+  no "host CPU is busy" line
+
 -- audio
   no audio lines
 
@@ -103,6 +109,10 @@ diff "$dir/expected" "$dir/out" > "$dir/diff" || { cat "$dir/diff" >&2; fail "pl
 /bin/bash "$script" "$dir/after.log" | sed 1d > "$dir/out"
 cat > "$dir/expected" <<'OUT'
 lines 15, log span 12.0s, last frame 384
+
+-- startup / warm-up
+  first frame counter:    +0.0s (frame 64)
+  first world frame:      +6.5s (frame 300)
 
 -- frame rate (per frame block)
   frame    128  +    2.0s    32.0 fps
@@ -128,6 +138,9 @@ lines 15, log span 12.0s, last frame 384
 
 -- GPU errors
   none
+
+-- host CPU (cpu_watch)
+  no "host CPU is busy" line
 
 -- audio
   no audio lines

@@ -1820,6 +1820,32 @@ mod tests {
         assert!(err.to_string().contains("lane-mask join"), "{err}");
     }
 
+    /// An NGG/mesh epilogue that saves `exec = 1` in `s[8:9]`, restores `exec` from `s[8:9]`
+    /// before `s_cbranch_execz`, and then overwrites `s8` with `v_readfirstlane_b32` (such as
+    /// `f89a0ef85ac9fbda` and `5b54d21b22f3c507`): because `exec` is a non-zero constant,
+    /// `s_cbranch_execz` is never taken and every lane sees the `v_readfirstlane_b32` result in
+    /// `s8` instead of the old lane mask.
+    #[test]
+    fn a_mesh_program_reading_first_lane_behind_a_constant_execz_branch_translates() {
+        let code = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0xBE88_047E, // s_mov_b64 s[8:9], exec
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5 (128 mesh threads)
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+            0xBF88_0002, // s_cbranch_execz join
+            0x7E02_0287, // v_mov_b32 v1, 7
+            0x7E10_0501, // v_readfirstlane_b32 s8, v1
+            0xBEFE_04C1, // join: s_mov_b64 exec, -1
+            0x7E02_0208, // v_mov_b32 v1, s8 (read s8 as data)
+            0xF800_08CF, 0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let shader = mesh(&code).unwrap();
+        assert_eq!(shader.stage, HwStage::Ms);
+    }
+
     /// The title's mesh programs read root constants of two dwords (b500, user data 13 and 14 in
     /// their metadata, which gives one) just below the descriptor heap's SGPR (15, inferred).
     /// The constants reach up to the heap, so the second dword is user data, not a hardware SGPR.
@@ -2054,6 +2080,40 @@ mod tests {
         };
         mesh(&program([0xD406_006A, 0x0001_0008])).unwrap(); // src0 s8: uniform
         let e = mesh(&program([0xD406_006A, 0x0001_0100])).unwrap_err(); // src0 v0
+        assert!(e.to_string().contains("lane mask"), "{e}");
+    }
+
+    /// Same mesh `s_andn2_b64` / `src_scc` test, but under a disjunctive EXEC
+    /// (`exec = (s8 > v0) & (!bit0(s8) | !(v1 > 0))`) where `v1 > 0` is not decided by
+    /// `exec == true` alone yet cancels out of `exec & cmp` on every active lane.
+    #[test]
+    fn a_mesh_program_tests_a_uniform_mask_under_a_disjunctive_exec() {
+        let program = |cmp: [u32; 2]| {
+            [
+                0xBEFE_0481, // s_mov_b64 exec, 1
+                0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+                0xBF0D_8008, // s_bitcmp1_b32 s8, 0
+                0x8598_80C1, // s_cselect_b64 s[24:25], -1, 0
+                0xD404_006A, 0x0001_0101, // v_cmp_gt_f32 vcc, v1, 0 (per-lane)
+                0x87EA_186A, // s_and_b64 vcc, vcc, s[24:25]
+                0x8AFE_6A7E, // s_andn2_b64 exec, exec, vcc (disjunctive EXEC)
+                0xBF88_0008, // s_cbranch_execz 8
+                cmp[0], cmp[1], // v_cmp_ge_f32 vcc, <src0>, 0
+                0x8A96_6A7E, // s_andn2_b64 s[22:23], exec, vcc
+                0xBE94_03FD, // s_mov_b32 s20, src_scc
+                0xBF01_8014, // s_cmp_lg_i32 s20, 0
+                0xBF84_0001, // s_cbranch_scc0 1
+                0x7E00_02F2, // v_mov_b32 v0, 1.0
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+                0xF800_0941, 0x0000_0001, // exp prim v1 done
+                ENDPGM,
+            ]
+        };
+        mesh(&program([0xD406_006A, 0x0001_0008])).unwrap(); // src0 s8: uniform
+        let e = mesh(&program([0xD406_006A, 0x0001_0101])).unwrap_err(); // src0 v1: per-lane
         assert!(e.to_string().contains("lane mask"), "{e}");
     }
 

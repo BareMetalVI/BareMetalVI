@@ -531,6 +531,28 @@ impl View {
     }
 }
 
+/// What [`record`] captured of a newly created view for the native host to realize before
+/// mirroring it, without re-reading the descriptor slot (which the title may reuse as a staging
+/// slot before a deferred queue is drained).
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+pub(crate) enum CreatedRealize {
+    Nothing,
+    Placed(u64, [u32; 14]),
+    Object(usize),
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn view_realize(view: &View) -> CreatedRealize {
+    match view {
+        View::Placed(_, res, d) if res[0] > 1 => {
+            CreatedRealize::Placed(u64::from(d[10]) | u64::from(d[11]) << 32, *res)
+        }
+        View::Shader(r, _) | View::Unordered(r, ..) => CreatedRealize::Object(*r),
+        _ => CreatedRealize::Nothing,
+    }
+}
+
 pub(crate) fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
@@ -538,6 +560,8 @@ pub(crate) fn record(handle: u64, view: View) {
     if crate::kit::on() {
         kit_view(&view);
     }
+    #[cfg(target_os = "macos")]
+    let realize = view_realize(&view);
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match views.index.get(&view) {
         Some(&i) => i,
@@ -560,13 +584,20 @@ pub(crate) fn record(handle: u64, view: View) {
         }
     };
     let generation = views.list[i as usize].1;
+    let words = [VIEW_TAG, i, generation];
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     drop(views);
     #[cfg(windows)]
     mirror(handle);
     #[cfg(target_os = "macos")]
-    crate::native::glue::mirror(handle, true);
+    {
+        let mut record = [0u8; 12];
+        record[..4].copy_from_slice(&words[0].to_ne_bytes());
+        record[4..8].copy_from_slice(&words[1].to_ne_bytes());
+        record[8..12].copy_from_slice(&words[2].to_ne_bytes());
+        crate::native::glue::mirror_created(handle, record, realize);
+    }
 }
 
 /// A shader-visible heap's descriptor memory: its start, whether it holds samplers, and its
@@ -805,7 +836,9 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     if let Some(range) = copy_range(count, dst, src, kind) {
         #[cfg(target_os = "macos")]
-        crate::native::glue::mirror_ranges(&[range]);
+        if matches!(kind, VIEWS_KIND | SAMPLERS) {
+            crate::native::glue::mirror_copied_ranges(&[range]);
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = range;
     }
@@ -878,7 +911,9 @@ pub(crate) extern "system" fn copy(
         }
     }
     #[cfg(target_os = "macos")]
-    crate::native::glue::mirror_ranges(&mirrored);
+    if matches!(kind, VIEWS_KIND | SAMPLERS) {
+        crate::native::glue::mirror_copied_ranges(&mirrored);
+    }
 }
 
 /// The view recorded at `handle`, if one is.
@@ -1025,7 +1060,7 @@ static FUNCTIONS: Table<24> = {
     f[8] = desc as *const (); // 0x40
     f[9] = start as *const (); // 0x48 CPU
     f[10] = start as *const (); // 0x50 GPU
-    Table::new(f)
+    Table::new("descriptor_heap", f)
 };
 
 /// A texture view's console image descriptor dwords 0-3 as far as its size

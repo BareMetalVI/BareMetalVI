@@ -15,7 +15,7 @@ use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use baremetal_backend::resources::{HeapKind};
 use baremetal_metal::frame_time::{self, Metric, Timer};
 use baremetal_metal::metal::Metal;
@@ -28,7 +28,9 @@ struct Shared(MetalTitle);
 unsafe impl Send for Shared {}
 
 static TITLE: Mutex<Option<Shared>> = Mutex::new(None);
+static TITLE_READY: AtomicBool = AtomicBool::new(false);
 static TIMER_PENDING: AtomicBool = AtomicBool::new(true);
+static REFRESH_DUE: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static POOLS: OnceLock<Arc<PoolTable>> = OnceLock::new();
 
@@ -88,7 +90,17 @@ impl std::ops::DerefMut for TitleGuard {
 impl Drop for TitleGuard {
     fn drop(&mut self) {
         super::list_local::drain_retired();
-        TIMER_PENDING.store(self.guard.as_ref().is_some_and(|t| t.0.timer_needed()), Ordering::Release);
+        if !std::thread::panicking()
+            && REFRESH_DUE.swap(false, Ordering::AcqRel)
+            && let Some(t) = self.guard.as_mut()
+        {
+            frame_time::count(Metric::TimerTicks, 1);
+            refresh(&mut t.0);
+        }
+        TIMER_PENDING.store(
+            self.guard.as_ref().is_some_and(|t| t.0.timer_needed()),
+            Ordering::Release,
+        );
         if let Some(held) = self.held {
             frame_time::lock_released(held, self.kind);
         }
@@ -106,30 +118,18 @@ fn lock() -> TitleGuard {
     guard
 }
 
-/// Whether every handle is in a view or sampler heap ([`HEAPS`]): those are released through
-/// `heap_released`, which takes the lock and so drains the queue first. Render target and depth
-/// heaps are not, so their mirrors are never queued.
-fn deferrable(handles: impl IntoIterator<Item = u64>) -> bool {
-    let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-    handles.into_iter().all(|h| heaps.iter().any(|&(start, end, ..)| (start..end).contains(&h)))
-}
-
-/// `BAREMETAL_MIRROR_DEFER=1` (off by default): a title thread that copies descriptors into a
-/// view or sampler heap (`CopyDescriptors`) while another holds `TITLE` (a submission holds it
-/// for most of a world frame) queues the mirrors in [`DEFERRED`] and goes on, instead of
-/// waiting; whoever takes `TITLE` next mirrors the queue first, in order, before anything else it
-/// does under the lock. So every submission, sync and heap release still sees every descriptor
-/// copied before it; only GPU work already submitted could see a slot later than before, which
-/// the title cannot order against its own CPU writes anyway. A view's creation is never queued
-/// (see [`mirror`]), nor a mirror into a heap that is not a view or sampler heap ([`deferrable`]).
-/// Measured on dev, M5 Max (Series S, alternating runs with creations excluded): title threads'
-/// wait in mirrors dropped from ~800-1,580 ms to ~720-960 ms a frame (most of the wait is in
-/// creations), early world from 415/376/405 to 388/368 ms, and settled from 408/374/400 to
-/// 385/350 ms (with one slow 704 ms run).
+/// `BAREMETAL_MIRROR_DEFER=0` disables off-lock queuing of device descriptor creations and copies
+/// (#93, #182). By default, once [`TITLE`] is initialized, `Create*View`, `CreateSampler*` and
+/// `CopyDescriptors*` do not acquire `TITLE`: creations capture their 12-byte record and any
+/// placed/object realization value up front (so staging-slot reuse before drain cannot lose a
+/// placed texture), non-heap creations that realize nothing return immediately, and the rest queue
+/// into [`DEFERRED`] in write order. Whoever acquires `TITLE` next (submission, list fallback,
+/// resource/heap release, fence poll, or the timer) drains [`DEFERRED`] first, skipping any
+/// heap-slot mirror or overwritten copy whose slot no longer holds that 12-byte record.
 fn mirror_defer() -> bool {
     // Tests free their records as soon as they are done, without releasing a heap (which takes the
     // lock, and so drains the queue first): a mirror queued for one could read freed memory. Only
-    // the test of the queue itself defers, on its own thread.
+    // the tests of the queue itself defer, on their own threads.
     #[cfg(test)]
     {
         TEST_DEFER.with(|d| d.get())
@@ -137,7 +137,7 @@ fn mirror_defer() -> bool {
     #[cfg(not(test))]
     {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_DEFER").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_DEFER").as_deref() != Ok("0"))
     }
 }
 
@@ -146,11 +146,40 @@ thread_local! {
     static TEST_DEFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Mirrors of copied descriptors queued by [`mirror_defer`]: `(handle, record)` in the order the
-/// title wrote them. Storing the 12-byte record lets [`drain_deferred`] skip a slot that was
-/// overwritten before the next lock holder drained it (for example by a view created directly in
-/// that slot while waiting on `TITLE`).
-static DEFERRED: Mutex<Vec<(u64, [u8; 12])>> = Mutex::new(Vec::new());
+#[derive(Clone, Copy)]
+enum DeferredOp {
+    Created {
+        handle: u64,
+        record: [u8; 12],
+        realize: crate::descriptor::CreatedRealize,
+        in_heap: bool,
+    },
+    Copied {
+        handle: u64,
+        record: [u8; 12],
+        in_heap: bool,
+    },
+}
+
+#[cfg(test)]
+impl DeferredOp {
+    fn handle(&self) -> u64 {
+        match *self {
+            Self::Created { handle, .. } | Self::Copied { handle, .. } => handle,
+        }
+    }
+
+    fn record(&self) -> [u8; 12] {
+        match *self {
+            Self::Created { record, .. } | Self::Copied { record, .. } => record,
+        }
+    }
+}
+
+/// Device descriptor creations and copies queued by [`mirror_defer`] in the order the title wrote
+/// them. `DEFERRED_ANY` is updated exclusively under `DEFERRED`'s lock so it equals `!q.is_empty()`
+/// outside that lock.
+static DEFERRED: Mutex<Vec<DeferredOp>> = Mutex::new(Vec::new());
 static DEFERRED_ANY: AtomicBool = AtomicBool::new(false);
 
 fn slot_record(handle: u64) -> Option<[u8; 12]> {
@@ -158,37 +187,83 @@ fn slot_record(handle: u64) -> Option<[u8; 12]> {
     (handle != 0 && super::safe_read(handle as *const u8, &mut r)).then_some(r)
 }
 
-fn defer_mirrors(handles: impl IntoIterator<Item = u64>) {
-    let items: Vec<(u64, [u8; 12])> = handles
-        .into_iter()
-        .filter_map(|h| slot_record(h).map(|r| (h, r)))
-        .collect();
-    if items.is_empty() {
+fn enqueue_deferred(op: DeferredOp) {
+    let flush = {
+        let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = q.len();
+        q.push(op);
+        let len = q.len();
+        frame_time::count(Metric::MirrorsDeferred, 1);
+        DEFERRED_ANY.store(true, Ordering::Release);
+        len >= 4096 && (len / 1024 != prev / 1024)
+    };
+    if flush {
+        let _ = try_lock_kind(Metric::HoldMirror);
+    }
+}
+
+fn enqueue_deferred_many(ops: Vec<DeferredOp>) {
+    if ops.is_empty() {
         return;
     }
-    let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
-    let added = items.len() as u64;
-    q.extend(items);
-    frame_time::count(Metric::MirrorsDeferred, added);
-    DEFERRED_ANY.store(true, Ordering::Release);
+    let flush = {
+        let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = q.len();
+        let added = ops.len() as u64;
+        q.extend(ops);
+        let len = q.len();
+        frame_time::count(Metric::MirrorsDeferred, added);
+        DEFERRED_ANY.store(true, Ordering::Release);
+        len >= 4096 && (len / 1024 != prev / 1024)
+    };
+    if flush {
+        let _ = try_lock_kind(Metric::HoldMirror);
+    }
 }
 
 fn drain_deferred(guard: &mut TitleGuard) {
-    if !DEFERRED_ANY.swap(false, Ordering::AcqRel) {
+    if !DEFERRED_ANY.load(Ordering::Acquire) {
         return;
     }
-    let queued = std::mem::take(&mut *DEFERRED.lock().unwrap_or_else(|e| e.into_inner()));
+    let queued = {
+        let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        DEFERRED_ANY.store(false, Ordering::Release);
+        std::mem::take(&mut *q)
+    };
+    if queued.is_empty() {
+        return;
+    }
     if let Some(t) = guard.guard.as_mut() {
-        for (handle, record) in queued {
-            if slot_record(handle) == Some(record) {
-                mirror_in(&mut t.0, handle, false);
+        t.0.host.begin_mirror_scope();
+        for op in queued {
+            match op {
+                DeferredOp::Created { handle, record, realize, in_heap } => {
+                    apply_realize(&mut t.0, realize, true);
+                    if in_heap {
+                        mirror_slot_expected(&mut t.0, handle, Some(record));
+                    }
+                }
+                DeferredOp::Copied { handle, record, in_heap } => {
+                    if in_heap && !t.0.host.slot_matches(handle, record) {
+                        continue;
+                    }
+                    let realize = crate::descriptor::view_records()
+                        .get(record)
+                        .ok()
+                        .map(crate::descriptor::view_realize)
+                        .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
+                    apply_realize(&mut t.0, realize, false);
+                    if in_heap {
+                        mirror_slot_expected(&mut t.0, handle, Some(record));
+                    }
+                }
             }
         }
     }
 }
 
 /// `TITLE` if no other thread holds it (with the deferred mirrors drained), else `None`.
-fn try_lock() -> Option<TitleGuard> {
+fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
     let waiting = frame_time::start();
     let guard = match TITLE.try_lock() {
         Ok(g) => g,
@@ -196,7 +271,7 @@ fn try_lock() -> Option<TitleGuard> {
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
     let held = waiting.map(frame_time::lock_acquired);
-    let mut guard = TitleGuard { guard, held, kind: Metric::HoldMirror };
+    let mut guard = TitleGuard { guard, held, kind };
     super::list_local::drain_retired();
     drain_deferred(&mut guard);
     Some(guard)
@@ -324,6 +399,7 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
                 title.set_texture_budget(budget);
                 super::list_local::reset_all();
                 *guard = Some(Shared(title));
+                TITLE_READY.store(true, Ordering::Release);
                 start_timer();
             }
             Err(e) => {
@@ -338,27 +414,51 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
 
 /// Moves held work along and raises the title's copies of fence values as the GPU signals them
 /// (titles read a fence's value from memory), without a call of the title's to drive it.
+/// Unless `BAREMETAL_TIMER_NONBLOCK=0`, a tick while another thread holds [`TITLE`] marks
+/// [`REFRESH_DUE`] instead of parking in `Mutex::lock`, and [`TitleGuard::drop`] runs [`refresh`]
+/// right before releasing `TITLE`.
 fn start_timer() {
     let _ = std::thread::Builder::new()
         .name("baremetal native host".into())
         .spawn(|| {
             let idle_check = std::env::var("BAREMETAL_TIMER_IDLE").as_deref() != Ok("0");
+            let nonblock = std::env::var("BAREMETAL_TIMER_NONBLOCK").as_deref() != Ok("0");
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(1));
-                if idle_check && !TIMER_PENDING.load(Ordering::Acquire) {
+                let pending = TIMER_PENDING.load(Ordering::Acquire);
+                if idle_check && !pending && !DEFERRED_ANY.load(Ordering::Acquire) {
                     frame_time::count(Metric::TimerSkipped, 1);
                     continue;
                 }
-                let asked = std::time::Instant::now();
-                let mut guard = lock().kind(Metric::HoldTimer);
-                let got = std::time::Instant::now();
-                if let Some(t) = guard.as_mut() {
-                    frame_time::count(Metric::TimerTicks, 1);
-                    refresh(&mut t.0);
-                }
-                drop(guard);
-                if lock_traced() {
-                    note_lock(("timer refresh", 0), got - asked, got.elapsed());
+                if nonblock {
+                    let Some(mut guard) = try_lock_kind(Metric::HoldTimer) else {
+                        if pending && !REFRESH_DUE.load(Ordering::Relaxed) {
+                            REFRESH_DUE.store(true, Ordering::Release);
+                        }
+                        continue;
+                    };
+                    let got = std::time::Instant::now();
+                    REFRESH_DUE.store(false, Ordering::Release);
+                    if let Some(t) = guard.as_mut() {
+                        frame_time::count(Metric::TimerTicks, 1);
+                        refresh(&mut t.0);
+                    }
+                    drop(guard);
+                    if lock_traced() {
+                        note_lock(("timer refresh", 0), std::time::Duration::ZERO, got.elapsed());
+                    }
+                } else {
+                    let asked = std::time::Instant::now();
+                    let mut guard = lock().kind(Metric::HoldTimer);
+                    let got = std::time::Instant::now();
+                    if let Some(t) = guard.as_mut() {
+                        frame_time::count(Metric::TimerTicks, 1);
+                        refresh(&mut t.0);
+                    }
+                    drop(guard);
+                    if lock_traced() {
+                        note_lock(("timer refresh", 0), got - asked, got.elapsed());
+                    }
                 }
             }
         });
@@ -612,7 +712,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 }
             }
             if t.names_wanted() {
-                named = t.keep_named(segments(t).iter().map(|(l, _)| l));
+                let segs = segments(t);
+                named = t.keep_named(segs.iter().map(|(l, _)| l));
+                t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+            } else {
+                super::list_local::keep_heap_draw_sources_for_lists(t, lists);
             }
             if let Some(w) = worker {
                 let mut jobs = Vec::new();
@@ -984,6 +1088,25 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                 tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, first = format!("{first:02x?}"), differ = differ as f64 / (w * h).max(1) as f64, distinct, "single-channel target dumped");
                 continue;
             }
+            // Two-channel half floats (DXGI 34, motion vectors among them): the texels as they
+            // are, with each channel's mean and largest magnitude logged.
+            if info.format == 34 {
+                let Some(tex) = t.texture_of(*key) else { continue };
+                let mut raw = vec![0u8; w * h * 4];
+                baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * 4, w * h * 4);
+                let (mut sum, mut max) = ([0f64; 2], [0f32; 2]);
+                for (i, p) in raw.chunks_exact(2).enumerate() {
+                    let v = half(p[0], p[1]).abs();
+                    if v.is_finite() {
+                        sum[i % 2] += f64::from(v);
+                        max[i % 2] = max[i % 2].max(v);
+                    }
+                }
+                write_dump(&dir, &format!("t{n}_{now}_{:x}_rg{}.bin", info.memory as usize, info.format), &raw);
+                let mean = sum.map(|s| s / (w * h).max(1) as f64);
+                tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, mean_abs = ?mean, max_abs = ?max, "two-channel target dumped");
+                continue;
+            }
             if !matches!(info.format, 28 | 87 | 91 | 29) {
                 tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, draws = ?stats.get(key), "target not dumped (format not read back)");
                 continue;
@@ -1117,26 +1240,50 @@ fn records_in(buffers: &std::collections::BTreeSet<(u64, u64)>, executions: &std
 
 #[cfg(test)]
 #[test]
-fn a_copy_mirrored_while_the_title_is_held_is_made_at_the_next_hold_and_a_creation_is_never_queued() {
+fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_survive_staging_reuse() {
+    use super::memory::{PoolInfo, PoolObserver};
+
     if with_title(|_| ()).is_none() {
         return;
     }
-    TEST_DEFER.with(|d| d.set(true));
-    // A view heap of four slots in memory of our own: slot 0 the staging slot, slot 1 the copy.
+    let Some(region) = baremetal_metal::mem::Region::new(0x10000, None) else {
+        return;
+    };
+    let base = region.ptr as usize;
+    let pool_id = usize::MAX - 0x182;
+    let pool_info = PoolInfo { id: pool_id, base, len: 0x10000, memory_entry: None };
+    pools().pool_created(&pool_info);
+    pools().mapped(base, 0x10000, &pool_info, 0);
+
+    // Shader-visible view heap of four slots (`d0`, `d1`, `s_vis`, unused) plus a CPU-only staging
+    // slot (`s_cpu` outside `HEAPS`) to cover both shader-visible and staging-only reuse.
     let slots = Box::new([0u32; 8 * 4]);
+    let cpu_staging = Box::new([0u32; 8]);
     let start = slots.as_ptr() as u64;
+    let s_cpu = cpu_staging.as_ptr() as u64;
     heap_created(start, false, 4, false);
-    // The host makes its heap when a table first binds it (`heap_of`), as a submission would.
     with_title(|t| heap_of(t, start)).flatten().expect("a host heap");
-    let (s, d) = (start, start + 32);
+    let (s_vis, d0, d1) = (start, start + 32, start + 64);
     let record = |h: u64| -> [u8; 12] {
-        // SAFETY: inside `slots`, alive until the end of the test.
+        // SAFETY: inside `slots` or `cpu_staging`, alive until the end of the test.
         unsafe { std::ptr::read_unaligned(h as *const [u8; 12]) }
     };
-    // View A in the staging slot, made now (nobody holds the lock).
-    crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 256, 0], s);
-    mirror(s, true);
-    let a = record(s);
+
+    let mut placed_res = [0u32; 14];
+    (
+        placed_res[0],
+        placed_res[4],
+        placed_res[6],
+        placed_res[7],
+        placed_res[8],
+        placed_res[9],
+        placed_res[11],
+    ) = (3, 16, 16, 1 | (1 << 16), 28, 1, 1);
+    let mut placed_srv = [0u32; 16];
+    (placed_srv[0], placed_srv[1], placed_srv[5], placed_srv[10], placed_srv[11]) =
+        (28, 4, 1, base as u32, (base >> 32) as u32);
+    let placed_key = super::textures::placed_key(base as u64, &placed_res);
+
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let holder = std::thread::spawn(move || {
@@ -1146,35 +1293,91 @@ fn a_copy_mirrored_while_the_title_is_held_is_made_at_the_next_hold_and_a_creati
         });
     });
     held_rx.recv().unwrap();
-    // CopyDescriptors s -> d: the bytes now, the mirror queued (it returns at once).
-    // SAFETY: two slots of `slots`.
-    unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, 32) };
+
+    TEST_DEFER.with(|d| d.set(true));
     let asked = std::time::Instant::now();
-    mirror_ranges(&[(d, 1, 32)]);
-    assert!(asked.elapsed() < std::time::Duration::from_secs(5), "the copy's mirror waited for the lock");
-    assert!(DEFERRED.lock().unwrap().iter().any(|&(h, r)| h == d && r == a), "the copy's mirror and record were not queued");
-    // The staging slot reused for view B: a creation is not queued, it waits for the lock.
-    let creator = std::thread::spawn(move || {
-        TEST_DEFER.with(|d| d.set(true));
-        crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 512, 0], s);
-        mirror(s, true);
-    });
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    assert!(!DEFERRED.lock().unwrap().iter().any(|&(h, _)| h == s), "a view's creation was queued");
+    // 1. Create CBV A in `s_vis`, copy `s_vis -> d0`, then overwrite `s_vis` with CBV B: neither
+    // creation nor copy waits for `TITLE`.
+    crate::descriptor::create_cbv(std::ptr::null_mut(), &[(base as u32), (base >> 32) as u32, 256, 0], s_vis);
+    let a = record(s_vis);
+    crate::descriptor::copy_simple(std::ptr::null_mut(), 1, d0, s_vis, 0);
+    crate::descriptor::create_cbv(std::ptr::null_mut(), &[((base + 256) as u32), ((base + 256) >> 32) as u32, 256, 0], s_vis);
+    let b = record(s_vis);
+    assert_ne!(a, b);
+
+    // 2. Create a placed texture SRV in CPU-only staging slot `s_cpu`, copy `s_cpu -> d1`, and
+    // immediately overwrite `s_cpu` with a CBV while `TITLE` is still held: the non-heap CBV needs
+    // no queue entry, while the placed texture's captured `CreatedRealize::Placed` stays queued!
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &placed_res, &placed_srv, s_cpu);
+    let tex_rec = record(s_cpu);
+    crate::descriptor::copy_simple(std::ptr::null_mut(), 1, d1, s_cpu, 0);
+    let queued_before_noop = DEFERRED.lock().unwrap().len();
+    crate::descriptor::create_cbv(std::ptr::null_mut(), &[(base as u32), (base >> 32) as u32, 256, 0], s_cpu);
+    let queued_after_noop = DEFERRED.lock().unwrap().len();
+    assert_eq!(queued_after_noop, queued_before_noop, "non-heap CBV creation should not enqueue work");
+    assert!(asked.elapsed() < std::time::Duration::from_secs(2), "creations or copies waited for TITLE");
+    assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d0 && op.record() == a));
+    assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == s_vis && op.record() == b));
+    assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d1 && op.record() == tex_rec));
+    TEST_DEFER.with(|d| d.set(false));
+
     done_tx.send(()).unwrap();
     holder.join().unwrap();
-    creator.join().unwrap();
-    let b = record(s);
-    assert_ne!(a, b);
-    // The next holder made the queued copy first: d shows A, s shows B.
+
+    // The next holder drains `DEFERRED` in order: `d0` shows A, `s_vis` shows B, the placed
+    // texture from reused `s_cpu` is registered, and `d1` shows that placed texture.
     with_title(|t| {
-        assert_eq!(t.host.mirrored_record(d), Some(a), "the copy shows view A");
-        assert_eq!(t.host.mirrored_record(s), Some(b), "the staging slot shows view B");
+        assert_eq!(t.host.mirrored_record(d0), Some(a), "d0 shows view A");
+        assert_eq!(t.host.mirrored_record(s_vis), Some(b), "s_vis shows view B");
+        assert!(t.host.knows(placed_key), "placed texture from reused staging slot was realized");
+        assert_eq!(t.host.mirrored_record(d1), Some(tex_rec), "d1 shows the placed texture SRV");
+        t.host.release_resource(placed_key);
+        t.texture_released(placed_key);
+        crate::descriptor::forget(placed_key);
     });
-    assert!(DEFERRED.lock().unwrap().iter().all(|&(h, _)| h != d), "the queue was not drained");
+    assert!(DEFERRED.lock().unwrap().is_empty(), "the queue was drained");
     heap_released(start);
-    TEST_DEFER.with(|d| d.set(false));
+    pools().pool_released(&pool_info);
+    with_title(|t| t.sync_dirty());
+    drop(cpu_staging);
     drop(slots);
+    drop(region);
+}
+
+#[cfg(test)]
+#[test]
+fn a_contended_timer_refresh_runs_when_the_current_holder_unlocks() {
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+    let iid = crate::object::guid(
+        0x0a753dcf,
+        0xc4d8,
+        0x4b91,
+        [0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76],
+    );
+    let mut fence = std::ptr::null();
+    assert_eq!(
+        crate::fence::create(std::ptr::null(), 0, 0, &iid, &mut fence),
+        crate::object::S_OK
+    );
+    with_title(|t| {
+        // Advance the host side of `fence` without touching its guest value, and mark a timer
+        // refresh due as `start_timer` does when `try_lock_kind` observes contention.
+        t.signal_cpu(fence as usize, 0, 7);
+        assert_eq!(crate::fence::value(fence), 0);
+        REFRESH_DUE.store(true, Ordering::Release);
+    });
+    assert!(
+        !REFRESH_DUE.load(Ordering::Acquire),
+        "TitleGuard::drop must clear REFRESH_DUE before releasing TITLE"
+    );
+    assert_eq!(
+        crate::fence::value(fence),
+        7,
+        "TitleGuard::drop must run refresh() and sync completed fence values when REFRESH_DUE was set"
+    );
+    assert_eq!(crate::object::slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
 }
 
 #[cfg(test)]
@@ -1250,20 +1453,17 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
     TEST_DEFER.with(|flag| flag.set(true));
     unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, 32) };
     mirror_ranges(&[(d, 1, 32)]);
-    TEST_DEFER.with(|flag| flag.set(false));
-    assert!(DEFERRED.lock().unwrap().iter().any(|&(h, _)| h == d));
+    assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d));
 
     // Create placed view `old` directly in `d` while `TITLE` is still held: writes `old`'s record
-    // into `d` immediately, then blocks in `lock()`, which drains `DEFERRED` first.
-    let creator = std::thread::spawn(move || {
-        TEST_DEFER.with(|flag| flag.set(true));
-        crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
-        TEST_DEFER.with(|flag| flag.set(false));
-    });
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    // into `d` immediately and queues the creation without waiting for `TITLE`.
+    let create_asked = std::time::Instant::now();
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
+    assert!(create_asked.elapsed() < std::time::Duration::from_secs(2), "placed creation waited for TITLE");
+    TEST_DEFER.with(|flag| flag.set(false));
+
     done_tx.send(()).unwrap();
     holder.join().unwrap();
-    creator.join().unwrap();
 
     let old_record = unsafe { std::ptr::read_unaligned(d as *const [u8; 12]) };
     with_title(|t| {
@@ -1698,19 +1898,19 @@ pub(crate) fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil
 /// heap is made when a list first names the heap, from what the title wrote by then.
 /// The title's shader-visible heaps: start, end, samplers, count, and whether the heap object
 /// owns the descriptor memory (the title did not place it).
-static HEAPS: Mutex<Vec<(u64, u64, bool, usize, bool)>> = Mutex::new(Vec::new());
+static HEAPS: RwLock<Vec<(u64, u64, bool, usize, bool)>> = RwLock::new(Vec::new());
 
 pub(crate) fn heap_created(start: u64, samplers: bool, count: usize, owned: bool) {
     let step = if samplers { 16 } else { 32 };
     HEAPS
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
         .push((start, start + step * count as u64, samplers, count, owned));
 }
 
 pub(crate) fn heap_released(start: u64) {
     HEAPS
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|h| h.0 != start);
     with_title_kind(Metric::HoldResource, |t| {
@@ -1721,7 +1921,7 @@ pub(crate) fn heap_released(start: u64) {
 
 pub(super) fn heap_defined(handle: u64) -> bool {
     HEAPS
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .any(|h| (h.0..h.1).contains(&handle))
@@ -1739,7 +1939,7 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
         return Some(found);
     }
     let (start, end, samplers, count, owned) = HEAPS
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .copied()
@@ -1771,82 +1971,151 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
     }
 }
 
+/// The title created a view at `handle` with captured `record` and `realize` (`descriptor::record`).
+pub(crate) fn mirror_created(
+    handle: u64,
+    record: [u8; 12],
+    realize: crate::descriptor::CreatedRealize,
+) {
+    if FAILED.load(Ordering::Relaxed) {
+        return;
+    }
+    let _mirror = Timer::counted(Metric::DeviceMirror, Metric::DeviceMirrors);
+    if mirror_defer() && TITLE_READY.load(Ordering::Acquire) {
+        let in_heap = heap_defined(handle);
+        if !in_heap && matches!(realize, crate::descriptor::CreatedRealize::Nothing) {
+            return;
+        }
+        enqueue_deferred(DeferredOp::Created { handle, record, realize, in_heap });
+        return;
+    }
+    with_title_kind(Metric::HoldMirror, |t| {
+        apply_realize(t, realize, true);
+        mirror_slot_expected(t, handle, Some(record));
+    });
+}
+
 /// The title created a view (`placement`) or copied an existing descriptor to `handle`.
 pub(crate) fn mirror(handle: u64, placement: bool) {
+    if FAILED.load(Ordering::Relaxed) {
+        return;
+    }
     let _mirror = Timer::counted(Metric::DeviceMirror, Metric::DeviceMirrors);
-    // A view's creation (`placement`) is never queued: its mirror places the texture it names,
-    // and a queued mirror reads the slot when it is drained, by which time the title may have
-    // reused it for another view.
-    if mirror_defer() && !placement && deferrable([handle]) {
-        match try_lock() {
-            Some(mut guard) if guard.is_some() => {
-                mirror_in(&mut guard.as_mut().expect("checked").0, handle, placement);
+    if mirror_defer() && TITLE_READY.load(Ordering::Acquire) {
+        let Some(record) = slot_record(handle) else {
+            return;
+        };
+        let in_heap = heap_defined(handle);
+        if placement {
+            let realize = crate::descriptor::view_records()
+                .get(record)
+                .ok()
+                .map(crate::descriptor::view_realize)
+                .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
+            if !in_heap && matches!(realize, crate::descriptor::CreatedRealize::Nothing) {
                 return;
             }
-            // Not made yet: the usual path makes it.
-            Some(guard) => drop(guard),
-            None => return defer_mirrors([handle]),
+            enqueue_deferred(DeferredOp::Created { handle, record, realize, in_heap });
+        } else {
+            enqueue_deferred(DeferredOp::Copied { handle, record, in_heap });
         }
+        return;
     }
     with_title_kind(Metric::HoldMirror, |t| mirror_in(t, handle, placement));
 }
 
-/// One acquisition for every destination of one CopyDescriptors call. Byte copies themselves
-/// need no host state. With `BAREMETAL_MIRROR_DEFER=1` the mirrors of copies into view and
-/// sampler heaps may be queued while another thread holds the lock: a heap-indexing shader sees
-/// them all the same, since every submission drains the queue before it reads a heap.
+/// Destinations just written by `CopyDescriptorsSimple` or `CopyDescriptors` on this thread.
+pub(crate) fn mirror_copied_ranges(ranges: &[(u64, u32, u64)]) {
+    mirror_ranges_inner(ranges, true);
+}
+
+/// Destinations of a descriptor copy whose memory was not written by `copy_range` right here.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn mirror_ranges(ranges: &[(u64, u32, u64)]) {
-    if ranges.iter().all(|r| r.1 == 0) { return; }
+    mirror_ranges_inner(ranges, false);
+}
+
+fn mirror_ranges_inner(ranges: &[(u64, u32, u64)], trusted_mapped: bool) {
+    if FAILED.load(Ordering::Relaxed) || ranges.iter().all(|r| r.1 == 0) {
+        return;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_BATCH").as_deref() != Ok("0")) {
         for &(start, count, step) in ranges {
-            for i in 0..u64::from(count) { mirror(start + i * step, false); }
+            for i in 0..u64::from(count) {
+                mirror(start + i * step, false);
+            }
         }
         return;
     }
     let _mirror = Timer::new(Metric::DeviceMirror);
     frame_time::count(Metric::DeviceMirrors, ranges.iter().map(|r| u64::from(r.1)).sum());
     frame_time::count(Metric::MirrorBatches, 1);
-    let each = || ranges.iter().flat_map(|&(start, count, step)| (0..u64::from(count)).map(move |i| start + i * step));
-    if mirror_defer() && deferrable(ranges.iter().map(|&(start, count, step)| start + u64::from(count.saturating_sub(1)) * step).chain(ranges.iter().map(|r| r.0))) {
-        match try_lock() {
-            Some(mut guard) if guard.is_some() => {
-                let t = &mut guard.as_mut().expect("checked").0;
-                for handle in each() {
-                    mirror_in(t, handle, false);
+    if mirror_defer() && TITLE_READY.load(Ordering::Acquire) {
+        let mut ops = Vec::new();
+        {
+            let heaps = HEAPS.read().unwrap_or_else(|e| e.into_inner());
+            for &(start, count, step) in ranges {
+                if count == 0 {
+                    continue;
                 }
-                return;
+                let end_last = start + u64::from(count - 1) * step;
+                let whole_in_heap = heaps
+                    .iter()
+                    .any(|&(hs, he, ..)| start >= hs && end_last < he);
+                let none_in_heap = !whole_in_heap
+                    && heaps
+                        .iter()
+                        .all(|&(hs, he, ..)| end_last < hs || start >= he);
+                if none_in_heap && step == 16 {
+                    continue;
+                }
+                for i in 0..u64::from(count) {
+                    let h = start + i * step;
+                    let in_heap = if whole_in_heap {
+                        true
+                    } else if none_in_heap {
+                        false
+                    } else {
+                        heaps.iter().any(|&(hs, he, ..)| (hs..he).contains(&h))
+                    };
+                    if !in_heap && step == 16 {
+                        continue;
+                    }
+                    let Some(record) = (if trusted_mapped {
+                        // SAFETY: `descriptor::copy_range` just copied `count * step` bytes
+                        // (`step >= 16`) into `start..` on this thread.
+                        (h != 0).then(|| unsafe { (h as *const [u8; 12]).read_unaligned() })
+                    } else {
+                        slot_record(h)
+                    }) else {
+                        continue;
+                    };
+                    ops.push(DeferredOp::Copied { handle: h, record, in_heap });
+                }
             }
-            Some(guard) => drop(guard),
-            None => return defer_mirrors(each()),
         }
+        enqueue_deferred_many(ops);
+        return;
     }
     with_title_kind(Metric::HoldMirror, |t| {
         for &(start, count, step) in ranges {
-            for i in 0..u64::from(count) { mirror_in(t, start + i * step, false); }
+            for i in 0..u64::from(count) {
+                mirror_in(t, start + i * step, false);
+            }
         }
     });
 }
 
-fn mirror_in(t: &mut MetalTitle, handle: u64, placement: bool) {
-    /// What a view needs made before it can be mirrored: decided in place, without a copy of
-    /// the view (a constant buffer view, the usual one, needs nothing).
-    enum Realize {
-        Nothing,
-        Placed(u64, [u32; 14]),
-        Object(usize),
-    }
-    let realize = crate::descriptor::with_view(handle, |view| match view {
-        Some(crate::descriptor::View::Placed(_, res, d)) if res[0] > 1 => {
-            Realize::Placed(u64::from(d[10]) | u64::from(d[11]) << 32, *res)
-        }
-        Some(crate::descriptor::View::Shader(r, _) | crate::descriptor::View::Unordered(r, ..)) => Realize::Object(*r),
-        _ => Realize::Nothing,
-    });
+fn apply_realize(
+    t: &mut MetalTitle,
+    realize: crate::descriptor::CreatedRealize,
+    placement: bool,
+) {
     match realize {
         // A texture the title placed in its own memory has no resource object: the host
         // reuses a GPU-written object's texture there, or makes one at the first view.
-        Realize::Placed(address, res) => {
+        crate::descriptor::CreatedRealize::Placed(address, res) => {
             let key = super::textures::placed_key(address, &res);
             // A copy of the record of a view another placement covers shows the view in use.
             if !placement {
@@ -1861,18 +2130,30 @@ fn mirror_in(t: &mut MetalTitle, handle: u64, placement: bool) {
             }
         }
         // A view of a texture object that no list has used yet.
-        Realize::Object(r) => {
+        crate::descriptor::CreatedRealize::Object(r) => {
             let _realize = Timer::new(Metric::Realize);
             t.realize(r);
         }
-        Realize::Nothing => {}
+        crate::descriptor::CreatedRealize::Nothing => {}
     }
-    if let Err(e) = t.host.mirror(handle) {
+}
+
+fn mirror_slot_expected(t: &mut MetalTitle, handle: u64, expected: Option<[u8; 12]>) {
+    if let Err(e) = t.host.mirror_expected(handle, expected) {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 3000 {
             tracing::info!(error = %e, handle = format!("{handle:#x}"), "a descriptor was not mirrored");
         }
     }
+}
+
+fn mirror_in(t: &mut MetalTitle, handle: u64, placement: bool) {
+    let realize = crate::descriptor::with_view(handle, |view| {
+        view.map(crate::descriptor::view_realize)
+            .unwrap_or(crate::descriptor::CreatedRealize::Nothing)
+    });
+    apply_realize(t, realize, placement);
+    mirror_slot_expected(t, handle, None);
 }
 
 // --- list recording ---
@@ -1893,6 +2174,10 @@ pub(crate) fn barrier(this: This) {
 /// console pipeline's state names no target formats, so it is made again for each set of targets.
 /// `one`: a rectangle list's variant for instances of one rectangle ([`state::Graphics::one_rect`]).
 fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one: bool) -> Pipe<Metal> {
+    pipe_lookup(t, key, targets, rect, one, false)
+}
+
+fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one: bool, resuming_mesh: bool) -> Pipe<Metal> {
     if rect && let Some(p) = t.rect_pipes.get(&(key, targets.clone(), one)) {
         return p.clone();
     }
@@ -1918,26 +2203,20 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one
     // past the title's watchdog. Once the frame has spent its budget, a pipeline whose shaders are
     // not translated yet is put off: its work is dropped this time (not cached, so a later draw
     // makes it), and its shaders go to the front of the prewarm pool.
-    let frame = crate::frame::current();
     let left = frame_left();
-    if left.is_zero()
+    // The first lookup already admitted this pipeline's preparation under the frame's budget.
+    if !resuming_mesh && left.is_zero()
         && let Some((stages, _)) = crate::pipeline::native_stages(key as This)
         && stages.iter().any(|(_, s)| !s.native_ready())
     {
-        for (_, s) in stages.iter().filter(|(_, s)| !s.native_ready()) {
-            crate::pipeline::prewarm_next(s);
-        }
-        let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_power_of_two() {
-            tracing::info!(frame, put_off = n, "pipelines put off for their translations so far");
-        }
+        defer_translations(stages.iter().map(|(_, shader)| shader));
         return Pipe::Refused(why::PUT_OFF_TRANSLATION);
     }
     // A pipeline Metal is still compiling when the budget ends is put off the same way.
     t.compile_wait = compile_wait(t);
     let put_off = t.shaders.put_off;
     let (made, console) = make_pipe(t, key, targets, rect, one);
-    if t.shaders.put_off != put_off {
+    if t.shaders.put_off != put_off || baremetal_metal::metal::render_compile_wait_pending() {
         return made;
     }
     if rect {
@@ -1951,6 +2230,16 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one
         t.pipelines.insert(key, made.clone());
     }
     made
+}
+
+fn defer_translations<'a>(shaders: impl IntoIterator<Item = &'a Arc<crate::pipeline::Shader>>) {
+    for shader in shaders.into_iter().filter(|shader| !shader.native_ready()) {
+        crate::pipeline::prewarm_next(shader);
+    }
+    let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(frame = crate::frame::current(), put_off = n, "pipelines put off for their translations so far");
+    }
 }
 
 /// What the current frame has left of its budget for new pipelines (zero: spent).
@@ -2107,6 +2396,41 @@ fn pass_config(v: &str) -> (String, u64, i64) {
     (dir, skip, presents)
 }
 
+/// Whether the pass trace's window opens at this present: `skip` world presents have gone by
+/// and, with `BAREMETAL_TRACE_PASSES_WHEN=<file>`, that file exists, or with
+/// `BAREMETAL_TRACE_PASSES_EVERY=<seconds>`, that long has passed since the last window opened
+/// (`since`, `None` before the first). A person playing can then open a window at a moment of
+/// play (`touch <file>`; the window removes the file, so touch it again for another), or leave
+/// windows to open on their own through a long run, without guessing a present count.
+fn pass_due(world: u64, skip: u64, when: Option<&std::path::Path>, every: Option<u64>, since: Option<u64>) -> bool {
+    let timed = every.map(|e| since.is_none_or(|s| s >= e));
+    world >= skip
+        && match (when, timed) {
+            (None, None) => true,
+            (when, timed) => when.is_some_and(std::path::Path::exists) || timed == Some(true),
+        }
+}
+#[cfg(test)]
+#[test]
+fn pass_trace_waits_for_its_file_when_given_one() {
+    let file = std::env::temp_dir().join(format!("baremetal-pass-when-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    assert!(!pass_due(3, 4, None, None, None));
+    assert!(pass_due(4, 4, None, None, None));
+    assert!(!pass_due(9, 4, Some(&file), None, None));
+    // On a timer: the first window after `skip`, then one each `every` seconds.
+    assert!(pass_due(9, 4, None, Some(90), None));
+    assert!(!pass_due(9, 4, None, Some(90), Some(89)));
+    assert!(pass_due(9, 4, None, Some(90), Some(90)));
+    assert!(!pass_due(3, 4, None, Some(90), None));
+    std::fs::write(&file, b"").unwrap();
+    assert!(!pass_due(3, 4, Some(&file), None, None));
+    assert!(pass_due(9, 4, Some(&file), None, None));
+    // Both: the file opens one before the timer is due.
+    assert!(pass_due(9, 4, Some(&file), Some(90), Some(10)));
+    let _ = std::fs::remove_file(&file);
+    assert!(!pass_due(9, 4, Some(&file), Some(90), Some(10)));
+}
 #[cfg(test)]
 #[test]
 fn skip_draws_takes_full_hashes_only() {
@@ -2144,7 +2468,7 @@ fn pass_tex(k: usize) -> String {
 fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compute: bool, n: u32) {
     let sh = stage_hashes(l.pipeline);
     let (reads, writes, none, keys) = if compute {
-        t.host.pass_views(l.list.compute_args(), &[])
+        t.host.pass_views(l.list.compute_args(), &[], l.list.compute_binding())
     } else {
         let (root, binding) = l.list.graphics_args();
         let mut limits: Vec<(u8, usize)> = Vec::new();
@@ -2155,7 +2479,7 @@ fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compu
             }
             if limits.is_empty() { limits.push((255, 0)); }
         }
-        t.host.pass_views(root, &limits)
+        t.host.pass_views(root, &limits, binding)
     };
     let tg: Vec<String> = if compute { Vec::new() } else { l.target_keys.iter().map(|&k| pass_tex(k)).collect() };
     {
@@ -2215,6 +2539,38 @@ fn slice_hashes_tell_changed_layers_apart() {
     assert_eq!(h[0].len(), 8);
 }
 
+/// `BAREMETAL_TRACE_PASSES_KEY=1`: F9 in the game window was pressed since the last present.
+static PASS_KEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The window's key (F9 in the game window, `BAREMETAL_TRACE_PASSES_KEY=1`): the next present
+/// opens a pass-trace window, if none is open.
+pub fn pass_key() {
+    PASS_KEY.store(true, Ordering::Relaxed);
+}
+
+/// Whether this present opens a pass-trace window. `left` is the window's presents to go
+/// (`i64::MIN` before the first window, below 0 once one has closed). Without the key, the one
+/// window opens after `skip` world presents; with it, each press opens one when none is open.
+fn window_opens(key_mode: bool, pressed: bool, world: u64, skip: u64, left: i64) -> bool {
+    if key_mode {
+        pressed && left < 0
+    } else {
+        left == i64::MIN && world >= skip
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_key_opens_a_pass_window_only_when_none_is_open() {
+    assert!(window_opens(false, false, 120, 120, i64::MIN));
+    assert!(!window_opens(false, false, 119, 120, i64::MIN));
+    assert!(!window_opens(false, false, 500, 120, -1), "one window without the key");
+    assert!(!window_opens(true, false, 500, 0, i64::MIN), "the key ignores the world count");
+    assert!(window_opens(true, true, 0, 120, i64::MIN));
+    assert!(window_opens(true, true, 0, 0, -1), "again after a window closes");
+    assert!(!window_opens(true, true, 0, 0, 2), "not while one is open");
+}
+
 /// At each present: switch the window on and off, and while on write every texture the window's
 /// work named: its range, how much is non-zero and not finite, and (colour formats) an image.
 fn pass_present(resource: This) {
@@ -2238,12 +2594,35 @@ fn pass_present(resource: This) {
     if rec - LASTREC.swap(rec, Ordering::Relaxed) >= 500 {
         WORLD.fetch_add(1, Ordering::Relaxed);
     }
-    if left == i64::MIN {
-        if WORLD.load(Ordering::Relaxed) >= skip {
-            LEFT.store(presents, Ordering::Relaxed);
-            super::PASS_ON.store(true, Ordering::Relaxed);
-            eprintln!("PASSWINDOW start present={num} t={now}");
+    static KEY_MODE: OnceLock<bool> = OnceLock::new();
+    let key_mode = *KEY_MODE.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_PASSES_KEY"));
+    let pressed = key_mode && PASS_KEY.swap(false, Ordering::Relaxed);
+    static WHEN: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let when = WHEN.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_PASSES_WHEN").map(Into::into)).as_deref();
+    static EVERY: OnceLock<Option<u64>> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES_EVERY").ok().and_then(|v| v.trim().parse().ok()));
+    // When the last window opened (seconds from the first present), `u64::MAX` before the first.
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let opened = OPENED.load(Ordering::Relaxed);
+    let since = (opened != u64::MAX).then(|| now.saturating_sub(opened));
+    let world = WORLD.load(Ordering::Relaxed);
+    // With a file or a timer, those open windows (and the key too) whenever none is open.
+    let opens = if when.is_some() || every.is_some() {
+        left < 0 && (pressed || pass_due(world, skip, when, every, since))
+    } else {
+        window_opens(key_mode, pressed, world, skip, left)
+    };
+    if opens {
+        OPENED.store(now, Ordering::Relaxed);
+        // The file is used up: `touch` it again for another window.
+        if let Some(file) = when {
+            let _ = std::fs::remove_file(file);
         }
+        LEFT.store(presents, Ordering::Relaxed);
+        // Only textures this window's work names are dumped at its end.
+        PASS_KEYS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        super::PASS_ON.store(true, Ordering::Relaxed);
+        eprintln!("PASSWINDOW start present={num} t={now}{}", if pressed { " key" } else { "" });
         return;
     }
     if left < 0 {
@@ -2301,17 +2680,13 @@ fn pass_present(resource: This) {
             match info.format {
                 2 | 10 | 24 | 26 => {
                     let rgb: Vec<[f32; 3]> = raw.chunks_exact(bpp).map(|p| decode_hdr(info.format, p)).collect();
-                    let (mut max, mut min, mut sum, mut bad, mut neg) = (f32::MIN, f32::MAX, 0f64, 0usize, 0usize);
-                    for v in rgb.iter().flatten() {
-                        if !v.is_finite() { bad += 1; continue; }
-                        max = max.max(*v); min = min.min(*v); sum += f64::from(*v); neg += usize::from(*v < 0.0);
-                    }
-                    // format 10: count infinities and NaNs by their bits (decode_hdr folds inf).
-                    let mut nan16 = 0usize;
-                    if info.format == 10 {
-                        nan16 = raw.chunks_exact(2).filter(|p| u16::from_le_bytes([p[0], p[1]]) & 0x7c00 == 0x7c00).count();
-                    }
-                    extra = format!(" max={max} min={min} mean={} notfinite={bad} infnan16={nan16} negative={neg}", sum / (rgb.len() * 3).max(1) as f64);
+                    // Keep the existing raw half-component count, including alpha.
+                    let infnan16 = if info.format == 10 {
+                        raw.chunks_exact(2).filter(|p| u16::from_le_bytes([p[0], p[1]]) & 0x7c00 == 0x7c00).count()
+                    } else {
+                        0
+                    };
+                    extra = pass_hdr_stats(&rgb, infnan16);
                     // A few texels of 32-bit floats (exposure and histogram results): every channel, alpha too.
                     if info.format == 2 && w * h <= 16 {
                         let v: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
@@ -2334,6 +2709,52 @@ fn pass_present(resource: This) {
     });
 }
 
+/// Report finite RGB coverage independently of the legacy raw-byte and channel counts.
+fn pass_hdr_stats(rgb: &[[f32; 3]], infnan16: usize) -> String {
+    let (mut max, mut min, mut sum) = (f32::MIN, f32::MAX, 0f64);
+    let (mut bad, mut negative) = (0, 0);
+    let (mut finite_nonzero_texels, mut nonfinite_texels) = (0, 0);
+    for texel in rgb {
+        let mut nonzero = false;
+        let mut finite = true;
+        for &channel in texel {
+            if !channel.is_finite() {
+                bad += 1;
+                finite = false;
+                continue;
+            }
+            max = max.max(channel);
+            min = min.min(channel);
+            sum += f64::from(channel);
+            negative += usize::from(channel < 0.0);
+            nonzero |= channel != 0.0;
+        }
+        finite_nonzero_texels += usize::from(finite && nonzero);
+        nonfinite_texels += usize::from(!finite);
+    }
+    let mean = sum / (rgb.len() * 3).max(1) as f64;
+    format!(
+        " max={max} min={min} mean={mean} notfinite={bad} infnan16={infnan16} negative={negative} finite_nonzero_texels={finite_nonzero_texels} nonfinite_texels={nonfinite_texels}"
+    )
+}
+
+#[test]
+fn pass_hdr_coverage_excludes_nonfinite_texels_and_ignores_alpha() {
+    // R11G11B10: all zero, finite red, invalid red and green, and finite red with invalid blue.
+    let packed = [0u32, 0x3c0, 0x7c1 | (0x7c0 << 11), 0x3c0 | (0x3e0 << 22)];
+    let rgb = packed.map(|bits| decode_hdr(26, &bits.to_le_bytes()));
+    let stats = pass_hdr_stats(&rgb, 0);
+    assert!(stats.contains(" notfinite=3 "));
+    assert!(stats.ends_with(" finite_nonzero_texels=1 nonfinite_texels=2"));
+
+    // RGBA16F: alpha alone (even infinity) and signed zero do not contribute to RGB coverage.
+    let halves = [0u64, 0x7c00_0000_0000_8000, 0x0000_0000_0000_b800];
+    let rgb = halves.map(|bits| decode_hdr(10, &bits.to_le_bytes()));
+    let stats = pass_hdr_stats(&rgb, 1);
+    assert!(stats.contains(" notfinite=0 infnan16=1 negative=1 "));
+    assert!(stats.ends_with(" finite_nonzero_texels=1 nonfinite_texels=0"));
+}
+
 /// For a single 2D texture `PASSTEX` decodes no image of (block-compressed ones): the share of
 /// non-zero elements (blocks) in each mip of the host texture, and in the title memory the
 /// host read it from (mips in the tail, which share a block, are left out), so a trace shows
@@ -2345,6 +2766,9 @@ fn pass_mips(t: &mut MetalTitle, key: usize, info: &super::textures::TextureInfo
         return String::new();
     }
     let Some(tex) = t.texture_of(key) else { return " no host texture".into() };
+    if let Some(depth) = pass_depth(t, &tex, l.mips[0].width as usize * l.mips[0].height as usize) {
+        return format!(" at={:#x}{depth}", info.memory as usize);
+    }
     let share = |bytes: &[u8]| bytes.chunks_exact(n).filter(|e| e.iter().any(|&b| b != 0)).count() as f64 / (bytes.len() / n).max(1) as f64;
     let (mut host, mut title) = (Vec::new(), Vec::new());
     for (mip, m) in l.mips.iter().enumerate() {
@@ -2360,6 +2784,28 @@ fn pass_mips(t: &mut MetalTitle, key: usize, info: &super::textures::TextureInfo
     format!(" at={:#x} mips_nonzero=[{}] title_mips_nonzero=[{}]", info.memory as usize, host.join(","), title.join(","))
 }
 
+/// A depth texture's level 0 for `PASSTEX`: the share of texels that are not 0 and the lowest
+/// and highest depth. `read_texture` gives a combined depth and stencil texture no bytes, so the
+/// trace read every such target as all zero; this reads the depth plane through a blit
+/// (`debug_read_depth`).
+/// `None` for a texture that is not depth.
+fn pass_depth(t: &MetalTitle, tex: &<Metal as baremetal_backend::resources::ResourceBackend>::Texture, texels: usize) -> Option<String> {
+    let mut raw = vec![0u8; texels * 4];
+    let texel = t.host.backend.debug_read_depth(tex, &mut raw)?;
+    Some(depth_stats(&raw[..texels * texel], texel))
+}
+
+/// [`pass_depth`]'s line from the depth plane's bytes (32-bit floats, or 16-bit normalised).
+fn depth_stats(raw: &[u8], texel: usize) -> String {
+    let v: Vec<f32> = raw
+        .chunks_exact(texel)
+        .map(|b| if texel == 4 { f32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { f32::from(u16::from_le_bytes([b[0], b[1]])) / 65535.0 })
+        .collect();
+    let nonzero = v.iter().filter(|&&d| d != 0.0).count() as f64 / v.len().max(1) as f64;
+    let (min, max) = v.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &d| (lo.min(d), hi.max(d)));
+    format!(" depth_nonzero={nonzero:.3} depth_min={min} depth_max={max}")
+}
+
 /// Work dropped because its pipeline has no host pipeline.
 static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2368,13 +2814,57 @@ fn trace_drop(l: &MetalList) {
     l.target_keys.iter().for_each(|&k| trace_bump(k, 2));
 }
 
-/// A dropped draw or execution, by what it was (its shaders and targets), for the frame trace.
-pub(crate) fn trace_drop_pipe(key: String) {
-    let mut d = DROP_PIPES.lock().unwrap_or_else(|e| e.into_inner());
-    match d.iter_mut().find(|(k, _)| *k == key) {
-        Some((_, n)) => *n += 1,
-        None => d.push((key, 1)),
+/// `n` dropped draws or executions, by what they were (their shaders and targets), for the frame
+/// trace.
+pub(crate) fn trace_drop_pipe(key: String, n: u32) {
+    tally(&mut DROP_PIPES.lock().unwrap_or_else(|e| e.into_inner()), key, n);
+}
+
+/// Adds `n` to `key`'s count in `counts`, a new key last.
+fn tally(counts: &mut Vec<(String, u32)>, key: String, n: u32) {
+    match counts.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, c)) => *c += n,
+        None => counts.push((key, n)),
     }
+}
+
+/// `BAREMETAL_TRACE_TARGETS` (the caller checks): `n` refused mesh dispatches of `l`'s pipeline,
+/// counted by its shaders, why and targets in the frame's "draws dropped" lines (all of
+/// `mesh_refused_*`).
+fn trace_mesh_refused(l: &MetalList, why: &str, n: u32) {
+    trace_drop_pipe(mesh_refused_key(&stage_hashes(l.pipeline), why, &l.targets), n);
+}
+
+/// [`trace_mesh_refused`] for a mesh dispatch refused before it reached the list's pipeline
+/// (`DispatchMeshX` with a payload or unknown flags).
+pub(crate) fn trace_mesh_refused_on(this: This, why: &str) {
+    if tracing_targets() {
+        with_list(this, |_, l| trace_mesh_refused(l, why, 1));
+    }
+}
+
+/// What a refused mesh dispatch is counted as in the "draws dropped" lines: its pipeline's shaders
+/// (mesh and pixel), why it was refused, and the formats of its targets.
+fn mesh_refused_key(shaders: &[String], why: &str, targets: &TargetFormats) -> String {
+    format!("{shaders:?} mesh refused {why} into {targets:?}")
+}
+
+#[cfg(test)]
+#[test]
+fn refused_mesh_dispatches_are_counted_by_pipeline_and_reason() {
+    use baremetal_backend::resources::Format;
+    let gbuffer = TargetFormats { color: vec![Format::Rgba8Unorm, Format::Rgba16Float], depth: None };
+    let pair = ["mesh 6727d4b9c8c84c2f".to_string(), "pixel c1e97a61dd4cb575".to_string()];
+    let key = mesh_refused_key(&pair, "NoPipeline", &gbuffer);
+    assert!(key.contains("mesh 6727d4b9c8c84c2f") && key.contains("pixel c1e97a61dd4cb575"), "{key}");
+    assert!(key.contains("mesh refused NoPipeline into") && key.contains("Rgba16Float"), "{key}");
+    let mut counts = Vec::new();
+    tally(&mut counts, key.clone(), 37);
+    tally(&mut counts, mesh_refused_key(&pair, "OverLimit", &gbuffer), 2);
+    tally(&mut counts, mesh_refused_key(&pair[..1], "NoPipeline (DispatchMeshX payload)", &TargetFormats::default()), 1);
+    tally(&mut counts, key.clone(), 3);
+    assert_eq!(counts.len(), 3, "one entry per pipeline, reason and targets");
+    assert_eq!(counts[0], (key, 40), "an execution of n records counts n");
 }
 
 /// Work dropped since the last present, by reason, for the `BAREMETAL_TRACE_TARGETS` frame line.
@@ -2703,12 +3193,29 @@ pub fn shader_stats() -> Option<super::shaders::ShaderStats> {
     with_title(|t| t.shaders.clone())
 }
 
+/// Outcome and cache hit/miss deltas of [`prepare_compute`] (#19).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreparedCompute {
+    pub made: usize,
+    pub failed: usize,
+    pub conversions_hit: u64,
+    pub conversions_miss: u64,
+    pub archive_hit: u64,
+    pub archive_miss: u64,
+}
+
 /// Makes the compute pipelines of `shaders` (the name a dispatch gives one, its translation) before
 /// the title runs, into the library its dispatches look in, so its first frames compile none of
 /// them (`baremetal`'s prewarm before the title). The compiles run side by side on the
 /// `pipeline-compile` threads; the title lock is taken a round at a time. `done` counts the ones
-/// finished. Returns how many were made and how many failed (the title's own use refuses those).
-pub fn prepare_compute(shaders: &[(String, baremetal_shader::emit::HostShader)], done: &std::sync::atomic::AtomicUsize) -> (usize, usize) {
+/// finished. Returns how many were made, how many failed (the title's own use refuses those), and
+/// how many Metal conversion and pipeline-archive lookups hit or missed during this pass.
+pub fn prepare_compute(
+    shaders: &[(String, baremetal_shader::emit::HostShader)],
+    done: &std::sync::atomic::AtomicUsize,
+) -> PreparedCompute {
+    let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
+    let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
     let (mut left, mut made, mut failed): (Vec<_>, _, _) = (shaders.iter().collect(), 0, 0);
     while !left.is_empty() {
         let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break };
@@ -2718,7 +3225,16 @@ pub fn prepare_compute(shaders: &[(String, baremetal_shader::emit::HostShader)],
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
-    (made, failed)
+    let (conv_h1, conv_m1) = baremetal_metal::disk::counts();
+    let (arch_h1, arch_m1) = baremetal_metal::archive_counts();
+    PreparedCompute {
+        made,
+        failed,
+        conversions_hit: conv_h1.saturating_sub(conv_h0),
+        conversions_miss: conv_m1.saturating_sub(conv_m0),
+        archive_hit: arch_h1.saturating_sub(arch_h0),
+        archive_miss: arch_m1.saturating_sub(arch_m0),
+    }
 }
 
 /// Makes title pipeline `key` the compute pipeline of a pre-translated DXIL container with the
@@ -2851,19 +3367,137 @@ pub(crate) fn install_test_render_pipeline(
     });
 }
 
+#[derive(Clone, Copy)]
+enum ComputeDispatch {
+    Groups,
+    Threads,
+}
+
+impl ComputeDispatch {
+    fn shader_ready(self, shader: &crate::pipeline::Shader) -> bool {
+        match self {
+            Self::Groups => shader.native_ready(),
+            Self::Threads => shader.threads_ready(),
+        }
+    }
+
+    fn translate(self, shader: &crate::pipeline::Shader) {
+        let start = std::time::Instant::now();
+        match self {
+            Self::Groups => { let _ = shader.native(); }
+            Self::Threads => { let _ = shader.native_threads_shader(); }
+        }
+        let ms = start.elapsed().as_millis();
+        if ms >= 1000 {
+            tracing::info!(shader = %shader.hash, ms, "compute shader prepared outside the title lock");
+        }
+    }
+}
+
+/// Prepares a cold compute shader with neither lock held, then checks the list again before
+/// recording. Both ordinary and indirect dispatches use this path so neither can wait on the
+/// other's in-flight translation under TITLE. Pipeline creation and recording still hold TITLE.
+fn with_compute_dispatch(
+    this: This,
+    count: u32,
+    how: &str,
+    kind: ComputeDispatch,
+    translate: impl Fn(ComputeDispatch, &crate::pipeline::Shader),
+    record: impl FnOnce(&mut MetalTitle, &mut MetalList, Pipe<Metal>, Option<std::time::Instant>),
+) {
+    let mut record = Some(record);
+    while let Some(Some(shader)) = with_list(this, |t, l| {
+        if skip_builder_dispatches(l.pipeline, count) {
+            if count != 0 {
+                flow_snap_compute_missed(l, "dropped (builder policy)");
+            }
+            return None;
+        }
+        if has_skipped_pipelines() && skipped_dispatch(t, l, how) {
+            return None;
+        }
+        let lookup_started = (how == "indirect" && lock_traced()).then(std::time::Instant::now);
+        let cached = match kind {
+            ComputeDispatch::Groups => t.pipelines.get(&l.pipeline),
+            ComputeDispatch::Threads => t.thread_pipes.get(&l.pipeline),
+        };
+        let pso = if let Some(pso) = cached {
+            pso.clone()
+        } else if let Some(shader) = crate::pipeline::compute_shader(l.pipeline as This)
+            .filter(|shader| shader.stage == "compute" && !kind.shader_ready(shader))
+        {
+            // The BVH builder must run each stage, including when the frame is out of budget.
+            if crate::pipeline::is_builder(l.pipeline as This) || !frame_left().is_zero() {
+                return Some(shader);
+            }
+            match kind {
+                ComputeDispatch::Groups => defer_translations([&shader]),
+                ComputeDispatch::Threads => {
+                    put_off(format!("{} threads", shader.hash), move || {
+                        let _ = shader.native_threads_shader();
+                    });
+                }
+            }
+            Pipe::Refused(why::PUT_OFF_TRANSLATION)
+        } else {
+            match kind {
+                ComputeDispatch::Groups => pipe(t, l.pipeline, &TargetFormats::default(), false, false),
+                ComputeDispatch::Threads => thread_pipe(t, l.pipeline),
+            }
+        };
+        record.take().unwrap()(t, l, pso, lookup_started);
+        None
+    }) {
+        translate(kind, &shader);
+    }
+}
+
+#[test]
+fn indirect_compute_translation_releases_title_and_list_locks() {
+    use std::cell::Cell;
+
+    let pipeline = crate::pipeline::test_compute(b"off-lock indirect test: refused synthetic shader");
+    let list = crate::list::test_list(false, pipeline);
+    let shader = crate::pipeline::compute_shader(pipeline).unwrap();
+    assert!(!shader.native_ready());
+
+    {
+        let _title = lock();
+        *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
+    }
+    let translated = Cell::new(0);
+    let recorded = Cell::new(0);
+    with_compute_dispatch(list, 1, "indirect", ComputeDispatch::Groups, |kind, shader| {
+        assert!(TITLE.try_lock().is_ok(), "translation must release TITLE");
+        assert!(crate::list::native(list).try_lock().is_ok(), "translation must release the list");
+        translated.set(translated.get() + 1);
+        kind.translate(shader);
+    }, |_, l, pso, _| {
+        assert_eq!(l.pipeline, pipeline as usize);
+        assert!(matches!(pso, Pipe::Refused(why::TRANSLATION)));
+        recorded.set(recorded.get() + 1);
+    });
+    assert_eq!(translated.get(), 1);
+    assert_eq!(recorded.get(), 1);
+    assert!(shader.native_ready());
+
+    with_compute_dispatch(list, 1, "indirect", ComputeDispatch::Groups, |_, _| {
+        panic!("a refused shader must not be translated again");
+    }, |_, _, pso, _| assert!(matches!(pso, Pipe::Refused(why::TRANSLATION))));
+
+    for object in [list, pipeline] {
+        let release: extern "system" fn(This) -> u32 = crate::object::slot(object, 0x10);
+        release(object);
+    }
+}
+
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
     if super::list_local::try_dispatch(this, x, y, z) {
         return;
     }
-    with_list(this, |t, l| {
-        if skip_builder_dispatches(l.pipeline, 1) {
-            flow_snap_compute_missed(l, "dropped (builder policy)");
-            return;
-        }
-        if has_skipped_pipelines() && skipped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]")) {
-            return;
-        }
-        match pipe(t, l.pipeline, &TargetFormats::default(), false, false) {
+    let how = format!("groups [{x}, {y}, {z}]");
+    with_compute_dispatch(this, 1, &how, ComputeDispatch::Groups, ComputeDispatch::translate, |t, l, pso, _| {
+        match pso {
             Pipe::Compute(pso) => {
                 trace_record_dispatch(t, l, "ran");
                 trace_compute_root(t, l, [x, y, z]);
@@ -2871,7 +3505,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                     pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1);
                 }
                 if flow_capturing() {
-                    trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &format!("groups [{x}, {y}, {z}]"), None);
+                    trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &how, None);
                 }
                 debug_fill_input(t, l);
                 l.list.set_compute_pipeline(&pso);
@@ -2882,7 +3516,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
             }
             p => {
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
-                dropped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]"), None, &p);
+                dropped_dispatch(t, l, &how, None, &p);
             }
         }
     });
@@ -2962,6 +3596,12 @@ fn trace_mesh_counts(groups: [u32; 3], record: Option<u64>, count: Option<(u64, 
     }
 }
 
+/// Work a mesh recorder can finish after it releases the title and list locks.
+enum MeshPreparation {
+    Link(Arc<crate::pipeline::Shader>, Option<Arc<crate::pipeline::Shader>>),
+    Metal(baremetal_metal::metal::RenderCompileWait),
+}
+
 /// A mesh dispatch of `groups`, or with `record` the `n` records of an `ExecuteIndirect` from
 /// that title address on, `stride` bytes apart (`count`: its count buffer); a single indirect
 /// record is `(0, 1)`. The pipeline is found once and the records are one command
@@ -2978,14 +3618,30 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
     if super::list_local::try_dispatch_mesh(this, groups, record, count, (stride, n)) {
         return;
     }
-    with_list(this, |t, l| {
+    let mut prepared = None;
+    while let Some(Some((identity, preparation))) = with_list(this, |t, l| {
         use super::title::MeshRefusal;
         let start = std::time::Instant::now();
-        let targets = l.targets.clone();
+        let identity = (l.pipeline, l.targets.clone());
+        let resuming = prepared.as_ref() == Some(&identity);
+        if !resuming
+            && !t.pipelines.contains_key(&identity.0)
+            && !t.console_pipes.contains_key(&identity)
+            && let Some((mesh, pixel)) = crate::pipeline::cold_mesh_stages(identity.0 as This)
+            && !frame_left().is_zero()
+        {
+            return Some((identity, MeshPreparation::Link(mesh, pixel)));
+        }
         // A described mesh stage (a stream pipeline) is made by `pipe`; a guessed pipeline whose
         // vertex program exports primitives is made for this dispatch's targets by `guess`.
         // Both are mesh pipelines of the host: `Pipe::Render` with a mesh thread-group size.
-        let made = match pipe(t, l.pipeline, &targets, false, false) {
+        let (made, wait) = baremetal_metal::metal::defer_render_compile(|| {
+            pipe_lookup(t, identity.0, &identity.1, false, false, resuming)
+        });
+        if let Some(wait) = wait {
+            return Some((identity, MeshPreparation::Metal(wait)));
+        }
+        let made = match made {
             Pipe::Guess(g) if l.targets_ready => guess(t, l, &g, false, false),
             p => p,
         };
@@ -3012,7 +3668,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                         MESH_SPLIT_DRAWN.fetch_add(u64::from(split) * records, Ordering::Relaxed);
                         l.target_keys.iter().for_each(|&k| (0..n).for_each(|_| trace_bump(k, 0)));
                         trace_present_draw(t, l);
-                        return;
+                        return None;
                     }
                     Err(e) => tracing::warn!(error = %e, "mesh dispatch"),
                 }
@@ -3033,11 +3689,24 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         if pass_on() {
             pass_note(t, l, "mesh", &format!("refused {failure:?}"), false, n);
         }
+        if tracing_targets() {
+            trace_mesh_refused(l, &format!("{failure:?}"), n);
+        }
         for _ in 0..n {
             trace_drop(l);
             refuse_mesh(failure, record.is_some());
         }
-    });
+        None
+    }) {
+        match preparation {
+            MeshPreparation::Link(mesh, pixel) => {
+                let _ = mesh.native_linked(pixel.as_deref());
+            }
+            MeshPreparation::Metal(wait) => wait.wait(),
+        }
+        // Recheck the list after the off-lock step and collect through normal pipeline lookup.
+        prepared = Some(identity);
+    }
 }
 
 /// `BAREMETAL_TRACE_FLOW=<seconds>[,<frames>]`: every compute dispatch and indirect mesh execution
@@ -3451,13 +4120,19 @@ fn half(lo: u8, hi: u8) -> f32 {
 
 /// Level 0 of each texture the captured HDR draws name (and the compute shaders of
 /// `BAREMETAL_TRACE_FLOW_TEXTURES=<hash>,...`), of every depth twin plane, and of the copies
-/// `BAREMETAL_TRACE_FLOW_SNAP` made: [`texel_stats`], and the largest finite channel of the HDR
-/// formats (DXGI 10, 26).
+/// `BAREMETAL_TRACE_FLOW_SNAP` made: [`texel_stats`], and for the HDR formats (DXGI 10, 26) the
+/// largest finite channel and how many channels are not finite (NaN or infinity: #133).
 fn flow_late_draw_textures(after: u32) {
     let keys = FLOW_DRAW_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     with_title(|t| {
         let hdr_max = |format: u32, raw: &[u8], bpp: usize| {
             matches!(format, 10 | 26).then(|| raw.chunks_exact(bpp).flat_map(|p| decode_hdr(format, p)).filter(|v| v.is_finite()).fold(0f32, f32::max))
+        };
+        let not_finite = |format: u32, raw: &[u8], bpp: usize| match format {
+            // Half floats by their bits: `decode_hdr` folds infinities.
+            10 => Some(raw.chunks_exact(2).filter(|p| u16::from_le_bytes([p[0], p[1]]) & 0x7c00 == 0x7c00).count()),
+            26 => Some(raw.chunks_exact(bpp).flat_map(|p| decode_hdr(format, p)).filter(|v| !v.is_finite()).count()),
+            _ => None,
         };
         for named in keys {
             let key = named.key;
@@ -3472,7 +4147,7 @@ fn flow_late_draw_textures(after: u32) {
             let bpp = bytes as usize;
             let mut raw = vec![0u8; w * h * depth * bpp];
             baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
-            tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), format = info.format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(info.format, &raw, bpp), "flow: late draw texture");
+            tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), format = info.format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(info.format, &raw, bpp), not_finite = ?not_finite(info.format, &raw, bpp), "flow: late draw texture");
             if after == 1 {
                 flow_image(info.address as usize, info.format, [w, h, depth], &raw, bpp);
             }
@@ -3502,7 +4177,7 @@ fn flow_late_draw_textures(after: u32) {
                     continue;
                 }
                 let (mut d, mut p) = (vec![0u8; w * h * 4], vec![0u8; w * h * 4]);
-                if !t.host.backend.debug_read_depth(&depth, &mut d) {
+                if t.host.backend.debug_read_depth(&depth, &mut d) != Some(4) {
                     continue;
                 }
                 baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &plane, 0, 0, &mut p, w * 4, w * h * 4);
@@ -3526,7 +4201,7 @@ fn flow_late_draw_textures(after: u32) {
                 let bpp = bytes as usize;
                 let mut raw = vec![0u8; texels * bpp];
                 baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
-                tracing::info!(seq, what, format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(format, &raw, bpp), grid = ?(depth == 1).then(|| texel_grid(w, h, |i| raw[i * bpp..][..bpp].iter().any(|&b| b != 0))), "flow: target as the GPU had it");
+                tracing::info!(seq, what, format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(format, &raw, bpp), not_finite = ?not_finite(format, &raw, bpp), grid = ?(depth == 1).then(|| texel_grid(w, h, |i| raw[i * bpp..][..bpp].iter().any(|&b| b != 0))), "flow: target as the GPU had it");
             }
         }
     });
@@ -3727,6 +4402,24 @@ fn flow_late(after: u32) {
     tracing::info!(after, none, some = some.len(), unread, persistent_none = persistent.0, persistent_some = persistent.1, groups, with_groups = ?some, "flow: late mesh records");
 }
 
+/// Whether the flow capture may start, its seconds gone by: with `BAREMETAL_TRACE_FLOW_WHEN=<file>`,
+/// once that file exists, so a person playing can start it at a moment of play (#133's dark
+/// picture comes after minutes of play, at no fixed time).
+fn flow_due(when: Option<&std::path::Path>) -> bool {
+    when.is_none_or(std::path::Path::exists)
+}
+#[cfg(test)]
+#[test]
+fn flow_capture_waits_for_its_file_when_given_one() {
+    let file = std::env::temp_dir().join(format!("baremetal-flow-when-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    assert!(flow_due(None));
+    assert!(!flow_due(Some(&file)));
+    std::fs::write(&file, b"").unwrap();
+    assert!(flow_due(Some(&file)));
+    let _ = std::fs::remove_file(&file);
+}
+
 /// At a present: starts and stops the capture.
 fn flow_present() {
     use std::sync::atomic::AtomicU32;
@@ -3744,8 +4437,15 @@ fn flow_present() {
     if START.get_or_init(std::time::Instant::now).elapsed().as_secs() < after {
         return;
     }
+    // `BAREMETAL_TRACE_FLOW_WHEN=<file>`: the capture also waits for that file (removed as it starts).
+    static WHEN: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let when = WHEN.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_FLOW_WHEN").map(Into::into)).as_deref();
     match LEFT.load(Ordering::Relaxed) {
+        u32::MAX if !flow_due(when) => {}
         u32::MAX => {
+            if let Some(file) = when {
+                let _ = std::fs::remove_file(file);
+            }
             LEFT.store(frames, Ordering::Relaxed);
             FLOW_ON.store(true, Ordering::Relaxed);
             tracing::info!("flow: capture starts");
@@ -3926,7 +4626,7 @@ fn dropped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str, record: Option
                 format!("{r:#x} fmt {f} {w}x{h}")
             })
             .collect();
-        trace_drop_pipe(format!("{:?} {how} uavs {uavs:?}", stage_hashes(l.pipeline)));
+        trace_drop_pipe(format!("{:?} {how} uavs {uavs:?}", stage_hashes(l.pipeline)), 1);
     }
 }
 
@@ -4021,21 +4721,15 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
     if super::list_local::try_dispatch_threads(this, threads) {
         return;
     }
-    with_list(this, |t, l| {
-        if skip_builder_dispatches(l.pipeline, 1) {
-            flow_snap_compute_missed(l, "dropped (builder policy)");
-            return;
-        }
-        if has_skipped_pipelines() && skipped_dispatch(t, l, &format!("threads {threads:?}")) {
-            return;
-        }
-        match thread_pipe(t, l.pipeline) {
+    let how = format!("threads {threads:?}");
+    with_compute_dispatch(this, 1, &how, ComputeDispatch::Threads, ComputeDispatch::translate, |t, l, pso, _| {
+        match pso {
             Pipe::Compute(pso) => {
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", true, 1);
                 }
                 if flow_capturing() {
-                    trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &format!("threads {threads:?}"), None);
+                    trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &how, None);
                 }
                 l.list.set_compute_pipeline(&pso);
                 if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), !threads.contains(&0), |l| l.list.dispatch_threads(threads)) {
@@ -4403,7 +5097,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) 
         });
         trace_drop(l);
         if tracing_targets() {
-            trace_drop_pipe(format!("{:?} into {:?}", stage_hashes(l.pipeline), l.targets));
+            trace_drop_pipe(format!("{:?} into {:?}", stage_hashes(l.pipeline), l.targets), 1);
         }
         return None;
     };
@@ -4431,28 +5125,9 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) 
         trace_drop(l);
         return None;
     };
-    let heap_reads = binding.as_ref().is_some_and(|b| b.heap || b.ps.as_ref().is_some_and(|p| p.heap));
     l.list.set_graphics_pipeline(&pso, topology);
     l.list.set_graphics_binding(binding);
-    if heap_reads && super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
-        heap_draw_sources(t, l);
-    }
     Some(strip)
-}
-
-/// `BAREMETAL_BAKE_SOURCES=1`: a draw whose shaders take views from the resource heap at indices
-/// they compute (a decoration bake picks its sources by indices in its constants): the textures
-/// its root constants and constant buffers name by index are on the host and shown before the
-/// draw is recorded (`textures/bake.rs`).
-fn heap_draw_sources(t: &mut MetalTitle, l: &MetalList) {
-    let Some(heap) = l.list.resource_heap().cloned() else { return };
-    let since = std::time::Instant::now();
-    let (root, binding) = l.list.graphics_args();
-    // Through the kernel: a pool's pages need not all be mapped readable.
-    let indices = super::textures::bake::candidates(root, heap.count, |at, out| super::safe_read(at as *const u8, out));
-    let name = binding.map_or_else(|| Rc::from(""), |b| b.name.clone());
-    t.heap_draw_sources(&heap, &indices, &name);
-    super::textures::bake::BAKE_NS.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
@@ -4605,21 +5280,15 @@ pub(crate) fn execute_indirect(
             if super::list_local::try_indirect_dispatch(this, stride, max, records, count) {
                 return true;
             }
-            with_list(this, |t, l| {
-                let start = std::time::Instant::now();
-                if skip_builder_dispatches(l.pipeline, max) {
-                    if max > 0 {
-                        flow_snap_compute_missed(l, "dropped (builder policy)");
-                    }
-                    return;
-                }
-                if skipped_dispatch(t, l, "indirect") {
-                    return;
-                }
-                match pipe(t, l.pipeline, &TargetFormats::default(), false, false) {
+            with_compute_dispatch(this, max, "indirect", ComputeDispatch::Groups, ComputeDispatch::translate, |t, l, pso, lookup_started| {
+                match pso {
                     Pipe::Compute(pso) => {
-                        let found = std::time::Instant::now();
-                        let _timed = Defer(|| note_indirect(max, start, found));
+                        let timing = lookup_started.map(|start| (start, std::time::Instant::now()));
+                        let _timed = Defer(|| {
+                            if let Some((start, found)) = timing {
+                                note_indirect(max, start, found);
+                            }
+                        });
                         trace_record_dispatch(t, l, "ran");
                         if pass_on() {
                             pass_note(t, l, "indirect dispatch", "ran", true, max);
@@ -5471,4 +6140,14 @@ mod flow_tests {
         assert_eq!(top_values([6u64, 0, 6, 30, 6, 0, 7].into_iter()), "6x3 0x2 7x1 1ex1");
         assert_eq!(top_values(std::iter::empty()), "");
     }
+}
+
+/// The pass trace's depth line counts texels by their depth, 32-bit or 16-bit.
+#[cfg(test)]
+#[test]
+fn a_depth_plane_is_counted_by_its_depth() {
+    let f32s: Vec<u8> = [0.0f32, 0.25, 0.5, 0.0].iter().flat_map(|d| d.to_le_bytes()).collect();
+    assert_eq!(depth_stats(&f32s, 4), " depth_nonzero=0.500 depth_min=0 depth_max=0.5");
+    let u16s: Vec<u8> = [0u16, 65535].iter().flat_map(|d| d.to_le_bytes()).collect();
+    assert_eq!(depth_stats(&u16s, 2), " depth_nonzero=0.500 depth_min=0 depth_max=1");
 }

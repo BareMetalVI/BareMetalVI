@@ -146,6 +146,21 @@ impl TestProgram {
     }
 
     pub(crate) fn run_with_user_data(&self, threads: usize, input: &[u32], reverse: bool, user: &[u32]) -> Execution {
+        self.run_lanes(threads, 1, input, reverse, user)
+    }
+
+    /// Lockstep's paired form: `threads` host threads of two console lanes each, so twice as many
+    /// outputs.
+    pub(crate) fn run_paired(&self, threads: usize, reverse: bool) -> Execution {
+        self.run_lanes(threads, 2, &[], reverse, &[])
+    }
+
+    /// [`Self::run_paired`] with root constants `user` (dword `k` at index `k`).
+    pub(crate) fn run_paired_with_user_data(&self, threads: usize, reverse: bool, user: &[u32]) -> Execution {
+        self.run_lanes(threads, 2, &[], reverse, user)
+    }
+
+    fn run_lanes(&self, threads: usize, per_thread: usize, input: &[u32], reverse: bool, user: &[u32]) -> Execution {
         let mut lanes: Vec<_> = (0..threads)
             .map(|_| Lane {
                 block: 0,
@@ -157,8 +172,8 @@ impl TestProgram {
         let mut shared: HashMap<(u64, u64), Data> = HashMap::new();
         let mut memory: HashMap<usize, u32> = input.iter().copied().enumerate().collect();
         let mut out = Execution {
-            output: vec![0xcccccccc; threads],
-            writes: vec![0; threads],
+            output: vec![0xcccccccc; threads * per_thread],
+            writes: vec![0; threads * per_thread],
             barriers: 0,
             steps: vec![0; threads],
             exchange_reads: 0,
@@ -332,7 +347,7 @@ impl TestProgram {
                                 "dx.op.annotateHandle" => g(args[1]),
                                 "dx.op.rawBufferStore.i32" => {
                                     let at = a[2] as usize / 4;
-                                    assert!(at < threads, "output address {at}");
+                                    assert!(at < threads * per_thread, "output address {at}");
                                     out.output[at] = a[4] as u32;
                                     out.writes[at] += 1;
                                     vec![0]
@@ -352,6 +367,7 @@ impl TestProgram {
                                     let new = match a[2] {
                                         0 => old.wrapping_add(value),
                                         6 => old.min(value),
+                                        7 => old.max(value),
                                         _ => panic!("unimplemented buffer atomic {}", a[2]),
                                     };
                                     memory.insert(at, new);
@@ -407,11 +423,15 @@ impl TestProgram {
                 return out;
             }
             let mut progress = false;
-            // Only a complete group releases a group barrier.
+            // Only a complete group releases a group-sync barrier (`mode & 1 != 0`).
             if let Some(i) = waiting[0]
                 && waiting.iter().all(|x| *x == Some(i))
-                && matches!(self.insts[i as usize].op,
-                    Op::Call(f, _) if self.funcs[f as usize] == "dx.op.barrier")
+                && matches!(
+                    &self.insts[i as usize].op,
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize] == "dx.op.barrier"
+                            && self.get(&lanes[0], args[1])[0] & 1 != 0
+                )
             {
                 out.barriers += 1;
                 for lane in &mut lanes {
@@ -430,6 +450,14 @@ impl TestProgram {
                 };
                 let name = self.funcs[f as usize].as_str();
                 if name == "dx.op.barrier" {
+                    if self.get(&lanes[start], args[1])[0] & 1 != 0 {
+                        continue;
+                    }
+                    out.barriers += 1;
+                    for lane in &mut lanes[start..end] {
+                        lane.at += 1;
+                    }
+                    progress = true;
                     continue;
                 }
                 let values: Vec<_> = (start..end)

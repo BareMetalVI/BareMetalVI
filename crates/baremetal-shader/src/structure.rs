@@ -57,6 +57,11 @@ pub enum Atom {
     /// EXEC write it does not follow): the lane's bit of the register pair
     /// this value is a dword of.
     Opaque(Value),
+    /// Wave64: an opaque mask read as a pair whose high dword is not the one [`pair_high`] finds
+    /// for its low dword. `Opaque` stands for a low dword and lowers with that high dword, so
+    /// this one lowers as a refusal wherever it is used (selects, EXEC, masks built from it;
+    /// #236).
+    Split(Value),
     /// A constant mask other than all lanes or none.
     Constant(u64),
 }
@@ -287,7 +292,12 @@ impl Bools {
     /// `b` where `holds`, its negation where not. Yes when the search grows
     /// too large to finish.
     pub fn meet(&self, all: &[(Bool, bool)]) -> bool {
-        let mut budget = MAX_MEET;
+        self.meet_bounded(all, MAX_MEET)
+    }
+
+    /// Like [`Self::meet`], but gives up conservatively (`true`) after at most `limit` splits.
+    pub fn meet_bounded(&self, all: &[(Bool, bool)], limit: usize) -> bool {
+        let mut budget = limit.min(MAX_MEET);
         self.meet_in(all.to_vec(), &mut budget, &mut HashSet::new())
     }
 
@@ -306,11 +316,15 @@ impl Bools {
         all.retain(|&(b, _)| b != Bool::FALSE && b != Bool::TRUE);
         all.sort_unstable();
         all.dedup();
-        if refuted.contains(&all) {
+        if all.windows(2).any(|w| w[0].0 == w[1].0) {
             return false;
         }
-        if all.is_empty() || *budget == 0 {
+        // Sound because `mk` folds `lo == hi`, so any single non-constant node can reach both `false` and `true`.
+        if all.len() <= 1 || *budget == 0 {
             return true;
+        }
+        if refuted.contains(&all) {
+            return false;
         }
         *budget -= 1;
         let top = |b: Bool| self.nodes[b.0 as usize].0;
@@ -331,6 +345,13 @@ impl Bools {
         met
     }
 
+    /// The node for `atom`, if it has been interned in this table.
+    pub fn atom_bool(&self, atom: Atom) -> Option<Bool> {
+        self.unique
+            .get(&(*self.ids.get(&atom)?, Bool::FALSE, Bool::TRUE))
+            .copied()
+    }
+
     /// The value `atom` has in every lane meeting `facts` (as [`Bools::meet`]
     /// takes them), if they decide it.
     pub fn decides(&self, facts: &[(Bool, bool)], atom: Atom) -> Option<bool> {
@@ -345,9 +366,95 @@ impl Bools {
         }
     }
 
+    /// Whether `m` agrees with `m` under `fixed` in every lane where `exec` holds:
+    /// `exec => (m == m[fixed])` for every assignment to all atoms.
+    /// Returns `false` conservatively if the memo budget is exceeded.
+    pub fn agrees_on(&self, exec: Bool, m: Bool, fixed: &[(Atom, bool)]) -> bool {
+        let mut fixed_vars: Vec<(u32, bool)> = Vec::with_capacity(fixed.len());
+        for &(a, v) in fixed {
+            if let Some(&id) = self.ids.get(&a) {
+                fixed_vars.push((id, v));
+            }
+        }
+        fixed_vars.sort_unstable_by_key(|&(v, _)| v);
+        let mut budget = MAX_MEET;
+        let mut memo = Map::default();
+        self.agrees_in(exec, m, m, &fixed_vars, &mut budget, &mut memo)
+    }
+
+    fn agrees_in(
+        &self,
+        exec: Bool,
+        m: Bool,
+        m_ref: Bool,
+        fixed: &[(u32, bool)],
+        budget: &mut usize,
+        memo: &mut Map<(Bool, Bool, Bool), bool>,
+    ) -> bool {
+        if exec == Bool::FALSE {
+            return true;
+        }
+        if (m == Bool::FALSE || m == Bool::TRUE)
+            && (m_ref == Bool::FALSE || m_ref == Bool::TRUE)
+        {
+            return m == m_ref;
+        }
+        if let Some(&r) = memo.get(&(exec, m, m_ref)) {
+            return r;
+        }
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let top = |b: Bool| self.nodes[b.0 as usize].0;
+        let v = top(exec).min(top(m)).min(top(m_ref));
+        let (e_lo, e_hi) = self.split(exec, v);
+        let (m_lo, m_hi) = self.split(m, v);
+        let (r_lo, r_hi) = self.split(m_ref, v);
+        let ok = if let Ok(i) = fixed.binary_search_by_key(&v, |&(fv, _)| fv) {
+            let r_next = if fixed[i].1 { r_hi } else { r_lo };
+            self.agrees_in(e_lo, m_lo, r_next, fixed, budget, memo)
+                && self.agrees_in(e_hi, m_hi, r_next, fixed, budget, memo)
+        } else {
+            self.agrees_in(e_lo, m_lo, r_lo, fixed, budget, memo)
+                && self.agrees_in(e_hi, m_hi, r_hi, fixed, budget, memo)
+        };
+        memo.insert((exec, m, m_ref), ok);
+        ok
+    }
+
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
         let nb = self.not(b);
         self.and(a, nb) == Bool::FALSE
+    }
+
+    /// Whether `b` is `given` and a condition over atoms `drop` rejects alone: `b` equals
+    /// `given` and `b` with every atom `drop` accepts existentially quantified. False when the
+    /// diagrams overflow.
+    pub(crate) fn given_and_only(&mut self, b: Bool, given: Bool, drop: &dyn Fn(Atom) -> bool) -> bool {
+        let mut memo = Map::default();
+        let rest = self.exists(b, drop, &mut memo);
+        let back = self.and(given, rest);
+        !self.overflow && back == b
+    }
+
+    /// `b` with every atom `drop` accepts existentially quantified.
+    fn exists(&mut self, b: Bool, drop: &dyn Fn(Atom) -> bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v == TERMINAL {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let lo = self.exists(lo, drop, memo);
+        let hi = self.exists(hi, drop, memo);
+        let r = if drop(self.atoms[v as usize]) { self.or(lo, hi) } else { self.mk(v, lo, hi) };
+        memo.insert(b, r);
+        r
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
@@ -494,7 +601,7 @@ impl Structured {
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true, false, false)
+    structure_as(program, true, false, false, false)
 }
 
 /// The per-lane form with a pixel's discarded lanes taken out of the live
@@ -502,13 +609,13 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// what a program needs whose discarded lanes would read values no
 /// surviving lane does (see [`Structured::discards`]).
 pub fn killing(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, false, false, false)
+    structure_as(program, false, false, false, false)
 }
 
 /// Every lane follows the console's wave-wide branches; EXEC guards vector work.
 /// A join cannot assume that arriving lanes have their EXEC bit set.
 pub fn structure_console(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, false, true, false)
+    structure_as(program, false, true, false, false)
 }
 
 /// The form a console wave run in lockstep takes (`emit/lockstep.rs`): every branch tests a
@@ -516,13 +623,22 @@ pub fn structure_console(program: &Program) -> Result<Structured, ShaderError> {
 /// whole mask first, [`crate::emit`]'s `lockstep_branches`), so every lane reaches every block
 /// and each vector instruction keeps EXEC as its guard.
 pub fn lockstep(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true, false, true)
+    structure_as(program, true, false, true, false)
 }
 
-fn structure_as(program: &Program, helpers: bool, console: bool, lockstep: bool) -> Result<Structured, ShaderError> {
+/// [`lockstep`] with a swap's last XOR taken for what it gives back ([`Lanes::swap_copy`]). Tried
+/// only where every other form refuses (`emit_kept`), so what translated before is unchanged.
+pub fn lockstep_swaps(program: &Program) -> Result<Structured, ShaderError> {
+    structure_as(program, true, false, true, true)
+}
+
+fn structure_as(
+    program: &Program, helpers: bool, console: bool, lockstep: bool, swaps: bool,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
     l.console = console;
     l.lockstep = lockstep;
+    l.swaps = swaps;
     if !helpers {
         l.kills.clear();
     }
@@ -533,16 +649,85 @@ fn structure_as(program: &Program, helpers: bool, console: bool, lockstep: bool)
         }
         let cond = l.paths()?;
         let wrong = l.wrong_joins(&cond);
-        if wrong.is_empty() {
+        // Once a loop's back edges are known: a swap's copy of such a join is a mask after all.
+        let loops = if swaps { l.new_loop_masks() } else { Vec::new() };
+        if wrong.is_empty() && loops.is_empty() {
             return l.finish(&execs, kill_lanes, &cond);
         }
         l.unresolved.extend(wrong);
+        l.loop_masks.extend(loops);
         l.reset();
     }
 }
 
 /// A lane mask by the values of its low and high dword (both the low one in
 /// wave32).
+/// The high dword of the wave64 pair whose low dword is `lo`, as an opaque mask's lowering
+/// takes it (`Lower::boolean`) and as [`Atom::Split`] is told from [`Atom::Opaque`] (#236): the
+/// next register of the input, phi or instruction that gives `lo`; the `s_addc_u32` or
+/// `s_subb_u32` reading the SCC of the `s_add_u32` or `s_sub_u32` that wrote `lo`; else the
+/// high dword every 2-dword scalar operand reading `lo` reads with it (`None` if they differ).
+pub(crate) fn pair_high(p: &Program, lo: Value) -> Option<Value> {
+    let pick = |reg: Reg| match reg {
+        Reg::S(c) => Some(Reg::S(c + 1)),
+        _ => None,
+    };
+    if let Some(&(reg, _)) = p.inputs.iter().find(|i| i.1 == lo) {
+        let h = pick(reg)?;
+        return p.inputs.iter().find(|i| i.0 == h).map(|i| i.1);
+    }
+    for b in &p.blocks {
+        if let Some(phi) = b.phis.iter().find(|q| q.value == lo) {
+            let h = pick(phi.reg)?;
+            return b.phis.iter().find(|q| q.reg == h).map(|q| q.value);
+        }
+    }
+    let (block, inst) = p.blocks.iter().find_map(|b| {
+        b.insts.iter().find(|i| i.writes.iter().any(|w| w.1 == lo)).map(|i| (b, i))
+    })?;
+    let &(reg, _) = inst.writes.iter().find(|w| w.1 == lo)?;
+    let hreg = pick(reg)?;
+    if let Some(hi) = inst.write(hreg) {
+        return Some(hi);
+    }
+    // Split 64-bit add/sub pair: `s_sub_u32` + `s_subb_u32` (or `s_add_u32`
+    // + `s_addc_u32`) sharing SCC into adjacent SGPRs.
+    if let Some(scc) = inst.write(Reg::Scc)
+        && matches!(inst.name(), "s_sub_u32" | "s_add_u32")
+        && let Some(hi) = block.insts.iter().find_map(|u| {
+            (matches!(u.name(), "s_subb_u32" | "s_addc_u32") && u.read(Reg::Scc) == Some(scc))
+                .then(|| u.write(hreg))
+                .flatten()
+        })
+    {
+        return Some(hi);
+    }
+    // Fallback: a 2-dword scalar operand reading `lo` alongside `reg + 1`.
+    let mut found = None;
+    for block in &p.blocks {
+        for u in &block.insts {
+            let ops: &[Operand] = match &u.fields {
+                Fields::Sop { src, .. } => src,
+                Fields::Valu(v) => &v.src,
+                _ => continue,
+            };
+            for op in ops {
+                if let Operand::Scalar { code, dwords: 2 } = *op
+                    && u.read(Reg::S(code)) == Some(lo)
+                    && let Some(h) = u.read(Reg::S(code + 1))
+                {
+                    match found {
+                        None => found = Some(h),
+                        Some(prev) if prev == h => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
 type Key = (Value, Value);
 type Execs = Vec<Vec<Option<Bool>>>;
 type Discards = Map<(usize, usize), Bool>;
@@ -591,6 +776,11 @@ struct Lanes<'a> {
     phis: Map<Value, (usize, usize)>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
     unresolved: HashSet<Value>,
+    /// In lockstep: joins at a loop header taken for data by their forward edges that a back
+    /// edge brings a lane mask to ([`Lanes::swap_copy`]).
+    loop_masks: Set<Value>,
+    /// [`lockstep_swaps`]: a swap's last XOR is what it gives back.
+    swaps: bool,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
@@ -674,6 +864,8 @@ impl<'a> Lanes<'a> {
             defs,
             phis,
             unresolved: HashSet::new(),
+            loop_masks: Set::default(),
+            swaps: false,
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -1046,9 +1238,25 @@ impl<'a> Lanes<'a> {
         if self.b.overflow {
             return Err(TOO_LARGE);
         }
+        // Wave64: two pairs can share a low dword (`s_mov_b32 s11, ..` between two reads of
+        // s[10:11]). `masks` and `other` are by low dword, so a dword whose pairs hold different
+        // masks is left out of both and its uses refuse (`paired_masks` keeps the pairs).
+        let mut by_low = Map::default();
+        let mut ambiguous = Set::default();
+        for (&(lo, _), &m) in self.masks.iter().chain(&self.other) {
+            if *by_low.entry(lo).or_insert(m) != m {
+                ambiguous.insert(lo);
+            }
+        }
+        let by_low = |map: &Map<Key, Bool>| -> Map<Value, Bool> {
+            map.iter()
+                .filter(|((lo, _), _)| !ambiguous.contains(lo))
+                .map(|(&(lo, _), &m)| (lo, m))
+                .collect()
+        };
         Ok(Structured {
-            masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
-            other: self.other.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            masks: by_low(&self.masks),
+            other: by_low(&self.other),
             highs: self
                 .masks
                 .keys()
@@ -1103,7 +1311,7 @@ impl<'a> Lanes<'a> {
         self.b
             .support(b)
             .iter()
-            .any(|a| matches!(a, Atom::Opaque(_)))
+            .any(|a| matches!(a, Atom::Opaque(_) | Atom::Split(_)))
     }
 
     fn half_const(op: &Operand) -> Option<u32> {
@@ -1127,6 +1335,72 @@ impl<'a> Lanes<'a> {
         let lo = copy(k.0)?;
         let hi = if p.wave64 { copy(k.1)? } else { lo };
         Some((lo, hi))
+    }
+
+    /// [`Self::copy_key`] in [`lockstep_swaps`], where a swap's last XOR is what it gives back, a lane mask
+    /// only if that is (see `mask`). Not where that judgement rests on a join at a loop header that
+    /// takes a mask round a back edge ([`Self::loop_judged`]): the copy is left to `sop`, which
+    /// counts it a mask as before.
+    fn swap_copy(&self, k: Key) -> Option<Key> {
+        let src = self.copy_key(k).filter(|_| self.swaps)?;
+        (!self.loop_judged(src)).then_some(src)
+    }
+
+    /// Whether taking `k` for a lane mask or data rests on one of [`Lanes::loop_masks`], whose
+    /// `join` looked at its forward edges alone. Follows what that judgement follows: phis'
+    /// arguments, spill restores and the scalar operands of lane-width scalar operations (`sop`).
+    fn loop_judged(&self, k: Key) -> bool {
+        if self.loop_masks.is_empty() {
+            return false;
+        }
+        let p = self.p;
+        let width = if p.wave64 { "_b64" } else { "_b32" };
+        let (mut seen, mut todo) = (Set::default(), vec![k.0, k.1]);
+        while let Some(v) = todo.pop() {
+            if self.loop_masks.contains(&v) {
+                return true;
+            }
+            if !seen.insert(v) {
+                continue;
+            }
+            // shortcut: a bounded walk, past which the judgement is taken as resting on one.
+            if seen.len() > 64 {
+                return true;
+            }
+            if let Some(&(b, i)) = self.phis.get(&v) {
+                todo.extend(&p.blocks[b].phis[i].args);
+            } else if let Some(&s) = self.restored.get(&v) {
+                todo.push(s);
+            } else if let Some(&(b, i)) = self.defs.get(&v)
+                && let inst = &p.blocks[b].insts[i]
+                && matches!(inst.fields, Fields::Sop { .. })
+                && inst.name().ends_with(width)
+            {
+                let scalar = |r: &&(Reg, Value)| matches!(r.0, Reg::S(c) if c != EXEC && c != EXEC + 1);
+                todo.extend(inst.reads.iter().filter(scalar).map(|r| r.1));
+            }
+        }
+        false
+    }
+
+    /// Joins at a loop header taken for data, by their forward edges (`join`), that a back edge
+    /// brings a lane mask to, not yet in [`Lanes::loop_masks`].
+    fn new_loop_masks(&self) -> Vec<Value> {
+        let p = self.p;
+        let masks: Set<Value> = self.masks.keys().flat_map(|&(lo, hi)| [lo, hi]).collect();
+        let mut found = Vec::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                let back = self.incoming[b]
+                    .iter()
+                    .zip(&phi.args)
+                    .any(|(&(q, _), a)| self.index[q] >= self.index[b] && masks.contains(a));
+                if back && !masks.contains(&phi.value) && !self.loop_masks.contains(&phi.value) {
+                    found.push(phi.value);
+                }
+            }
+        }
+        found
     }
 
     /// One step back across a 32-bit value-preserving copy or spill restore.
@@ -1503,8 +1777,7 @@ impl<'a> Lanes<'a> {
             SplitPair::Select { scc, a, c } => {
                 let (a, d0) = eval_pair(self, a.0, a.1)?;
                 let (c, d1) = eval_pair(self, c.0, c.1)?;
-                let born = self.born(scc);
-                let u = self.b.atom(Atom::Uniform(scc), born);
+                let u = self.select_scc(scc);
                 Some((self.b.ite(u, a, c), d0 || d1))
             }
             SplitPair::Bin {
@@ -1569,7 +1842,15 @@ impl<'a> Lanes<'a> {
             // A mask spilled to VGPR lanes and read back: the same mask.
             (None, (Some(rlo), Some(rhi))) => self.mask((rlo, rhi)),
             (None, _) => {
-                if let (Some(at), Some(hi_at)) = (lo, hi)
+                if let Some(src) = self.swap_copy(k) {
+                    // In lockstep, the last XOR of a swap is what it gives back, a lane mask only
+                    // if that is: data swapped through a mask's register comes back data. The
+                    // per-lane form keeps counting it a mask (`sop`, below), which keeps a join
+                    // of it with other data off per-lane phis, where each lane would take its own
+                    // edge and not the one the wave ran last.
+                    let (m, d) = self.mask(src);
+                    (m, d || exec_w)
+                } else if let (Some(at), Some(hi_at)) = (lo, hi)
                     && at == hi_at
                     && let Some(r) = def(lo).and_then(|i| self.sop(i))
                     && let Some((_, m)) = r.dst
@@ -1589,8 +1870,11 @@ impl<'a> Lanes<'a> {
                     let (m, d) = self.mask(src);
                     (m, d || exec_w)
                 } else {
+                    // A wave64 pair whose high dword is not the low dword's own (#236).
+                    let split = p.wave64 && k.0 != k.1 && pair_high(p, k.0) != Some(k.1);
                     let born = self.born(k.0);
-                    (self.b.atom(Atom::Opaque(k.0), born), exec_w)
+                    let atom = if split { Atom::Split(k.0) } else { Atom::Opaque(k.0) };
+                    (self.b.atom(atom, born), exec_w)
                 }
             }
         };
@@ -1821,8 +2105,7 @@ impl<'a> Lanes<'a> {
                 let (old, d) = self.operand(inst, &dst_op?)?;
                 derived |= d;
                 let scc = inst.read(Reg::Scc)?;
-                let born = self.born(scc);
-                let u = self.b.atom(Atom::Uniform(scc), born);
+                let u = self.select_scc(scc);
                 (self.b.ite(u, a, old), None)
             }
             "not" => {
@@ -1841,8 +2124,7 @@ impl<'a> Lanes<'a> {
             "cselect" => {
                 let (a, c) = (arg(0, self)?, arg(1, self)?);
                 let scc = inst.read(Reg::Scc)?;
-                let born = self.born(scc);
-                let u = self.b.atom(Atom::Uniform(scc), born);
+                let u = self.select_scc(scc);
                 (self.b.ite(u, a, c), None)
             }
             _ => {
@@ -1857,6 +2139,21 @@ impl<'a> Lanes<'a> {
             derived,
             scc,
         })
+    }
+
+    /// Condition of a scalar select (`s_cselect` / `s_cmov`): when `scc` comes from a pixel
+    /// discard (`self.kills`), use the same surviving+helper mask (`self.scc_lane`) that the
+    /// discard's closing branch uses instead of introducing `Atom::Uniform(scc)` (the raw
+    /// mask-op SCC) as a spurious guard on the fallthrough path.
+    fn select_scc(&mut self, scc: Value) -> Bool {
+        if !self.lockstep
+            && self.defs.get(&scc).is_some_and(|at| self.kills.contains(at))
+            && let Some(&m) = self.scc_lane.get(&scc)
+        {
+            return m;
+        }
+        let born = self.born(scc);
+        self.b.atom(Atom::Uniform(scc), born)
     }
 
     fn combine(&mut self, f: &str, a: Bool, c: Bool) -> Option<Bool> {
@@ -1921,6 +2218,13 @@ impl<'a> Lanes<'a> {
                     && let Some(r) = self.sop(inst).filter(|r| r.derived)
                 {
                     for (k, m) in r.dst.into_iter().chain(r.exec) {
+                        // In lockstep, a swap's last XOR gives back data that only passed a mask's
+                        // register (see `mask`).
+                        if r.exec.is_none_or(|e| e.0 != k)
+                            && self.swap_copy(k).is_some_and(|src| !self.mask(src).1)
+                        {
+                            continue;
+                        }
                         self.masks.insert(k, m);
                         // EXEC itself holds the lanes that run here.
                         if r.exec.is_some_and(|e| e.0 == k)
@@ -1931,6 +2235,16 @@ impl<'a> Lanes<'a> {
                     }
                     if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
                         self.scc_lane.insert(scc, m);
+                    }
+                } else if let Some(&Operand::Scalar { code, .. }) = dst.as_ref()
+                    && let Some(k) = self.key(|r| inst.write(r), code)
+                    && let Some(src) = self.swap_copy(k)
+                    && let (m, true) = self.mask(src)
+                {
+                    // In lockstep, the last XOR of a swap whose operands are data is still a copy
+                    // of the mask it gives back (`mask` takes it as that), within EXEC as it is.
+                    if exec.is_some_and(|e| self.b.implies(m, e)) {
+                        self.active.insert(k.0);
                     }
                 }
                 // Wave64: `s_or_b32 tmp, lo, hi` sets SCC iff `(lo | hi) != 0`
@@ -2174,12 +2488,79 @@ impl<'a> Lanes<'a> {
         false
     }
 
+    /// Whether `inst` reads `EXEC` as a non-zero constant bitmask set directly (not masked with
+    /// entry `EXEC`, which on a partial wave may have that bit off). On the hardware a wave-wide
+    /// `s_cbranch_execz` on such a mask is never taken (`Bool::FALSE`) and `s_cbranch_execnz` is
+    /// always taken (`Bool::TRUE`); treating it as a per-lane branch skips wave-wide scalar writes
+    /// (such as `v_readfirstlane_b32`) on all other lanes.
+    fn nonzero_const_exec(&self, inst: &Inst) -> bool {
+        let Some((lo, hi)) = self.key(|r| inst.read(r), EXEC) else {
+            return false;
+        };
+        let Some(c0) = self.const_exec_half(lo) else {
+            return false;
+        };
+        if !self.p.wave64 {
+            return c0 != 0;
+        }
+        let Some(c1) = self.const_exec_half(hi) else {
+            return false;
+        };
+        (c0 | c1) != 0
+    }
+
+    /// 32-bit constant half of an `EXEC` bitmask, following `s_mov_b64` register copies as well
+    /// as [`Self::const32`] (constants, `s_mov_b32`, `s_movk_i32`, `s_bfm_*`, spills).
+    fn const_exec_half(&self, mut v: Value) -> Option<u32> {
+        for _ in 0..16 {
+            if let Some(c) = self.const32(v) {
+                return Some(c);
+            }
+            if let Some(next) = self.unwrap_half_step(v) {
+                v = next;
+                continue;
+            }
+            let &(b, i) = self.defs.get(&v)?;
+            let inst = &self.p.blocks[b].insts[i];
+            let Fields::Sop { src, .. } = &inst.fields else {
+                return None;
+            };
+            let high = inst.writes.iter().position(|&(_, x)| x == v)? as u8;
+            match (inst.name(), src.as_slice()) {
+                ("s_mov_b64", [Operand::Scalar { code, .. }]) if *code != NULL => {
+                    v = inst.read(Reg::S(code + high))?;
+                }
+                ("s_mov_b32", [Operand::Scalar { code, .. }]) if *code != NULL => {
+                    v = inst.read(Reg::S(*code))?;
+                }
+                ("s_mov_b64", [Operand::Scalar { code: NULL, .. }]) => return Some(0),
+                ("s_mov_b64", [Operand::Literal(x)]) => {
+                    return Some(if high == 0 { *x } else { 0 });
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// The per-lane condition under which a block's closing branch is taken.
     fn branch(&mut self, inst: &Inst) -> Bool {
         let exec = self.exec(inst);
         match inst.name() {
-            "s_cbranch_execz" => self.b.not(exec),
-            "s_cbranch_execnz" => exec,
+            "s_cbranch_execz" => {
+                if self.nonzero_const_exec(inst) {
+                    Bool::FALSE
+                } else {
+                    self.b.not(exec)
+                }
+            }
+            "s_cbranch_execnz" => {
+                if self.nonzero_const_exec(inst) {
+                    Bool::TRUE
+                } else {
+                    exec
+                }
+            }
             n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
                 let vcc = match self.key(|r| inst.read(r), VCC) {
                     Some(k) => self.mask(k).0,
@@ -2330,6 +2711,82 @@ mod tests {
 
     fn guarded(s: &Structured) -> usize {
         s.guards.iter().flatten().filter(|g| g.is_some()).count()
+    }
+
+    /// A swap's last XOR giving back a register joined at a loop header: 0 from before the loop
+    /// (data, the only edge `join` judges by) and, on the back edge, the compare the swap left in
+    /// it. The copy (`s12`) is that mask from the second trip on, read as one by EXEC, so lockstep
+    /// keeps counting it a mask (`Lanes::loop_judged`) where a copy of data is data.
+    #[test]
+    fn a_swap_copy_of_a_loop_join_stays_a_mask_in_lockstep() {
+        let p = build(
+            &[
+                0xBE8A_0380, // s_mov_b32 s10, 0
+                0xBE8E_0380, // s_mov_b32 s14, 0
+                0xD4C4_000C,
+                0x0002_0090, // LOOP: v_cmp_gt_u32 s12, 16, v0
+                0x890A_0C0A, // s_xor_b32 s10, s10, s12
+                0x890C_0C0A, // s_xor_b32 s12, s10, s12 (s12: the join of s10)
+                0x890A_0C0A, // s_xor_b32 s10, s10, s12 (s10: the compare, round the back edge)
+                0x800E_810E, // s_add_u32 s14, s14, 1
+                0xBF0A_840E, // s_cmp_lt_u32 s14, 4
+                0xBF85_FFF8, // s_cbranch_scc1 LOOP
+                0xBE90_3C0C, // s_and_saveexec_b32 s16, s12
+                0x7E02_0281, // v_mov_b32 v1, 1
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let copy = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.machine.offset == 20)
+            .and_then(|i| i.write(Reg::S(12)))
+            .unwrap();
+        assert!(p.blocks.iter().any(|b| b.phis.iter().any(|f| f.reg == Reg::S(10))));
+        for s in [structure(&p).unwrap(), lockstep_swaps(&p).unwrap()] {
+            assert!(s.masks.contains_key(&copy), "lockstep {}", s.lockstep);
+        }
+    }
+
+    /// A compare swapped as a pair (`s_xor_b64`, which `sop` does not follow in a 32-lane
+    /// program) and then by three `s_xor_b32` with data: no operand of the last XOR is a mask the
+    /// pass recorded, yet it is a copy of the compare, so lockstep takes it for that mask and,
+    /// within EXEC as the compare is, marks it active (its number a ballot, not worked out through
+    /// XORs with the data, a descriptor dword with no host value in `c2d8053b05ea9ff9`).
+    #[test]
+    fn a_swap_copy_of_a_mask_through_data_is_that_mask_in_lockstep() {
+        let p = build(
+            &[
+                0xBE94_0381, // s_mov_b32 s20, 1
+                0xBE95_0382, // s_mov_b32 s21, 2
+                0xBE9E_0383, // s_mov_b32 s30, 3
+                0xD4C4_000C,
+                0x0002_0090, // v_cmp_gt_u32 s12, 16, v0
+                0x8994_0C14, // s_xor_b64 s[20:21], s[20:21], s[12:13]
+                0x898C_0C14, // s_xor_b64 s[12:13], s[20:21], s[12:13]
+                0x8994_0C14, // s_xor_b64 s[20:21], s[20:21], s[12:13] (s20: the compare)
+                0x891E_141E, // s_xor_b32 s30, s30, s20
+                0x8914_141E, // s_xor_b32 s20, s30, s20
+                0x891E_141E, // s_xor_b32 s30, s30, s20 (s30: the compare)
+                0xBE90_3C1E, // s_and_saveexec_b32 s16, s30
+                0x7E02_0281, // v_mov_b32 v1, 1
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let at = |offset: usize, r: Reg| {
+            let mut insts = p.blocks.iter().flat_map(|b| &b.insts);
+            insts.find(|i| i.machine.offset == offset).and_then(|i| i.write(r)).unwrap()
+        };
+        let (cmp, copy) = (at(12, Reg::S(12)), at(40, Reg::S(30)));
+        let s = lockstep_swaps(&p).unwrap();
+        assert_eq!(s.masks.get(&copy), s.masks.get(&cmp));
+        assert!(s.active.contains(&copy));
+        // The plain lockstep form, which the translation tries first, judges it as before: what
+        // translated before keeps its output (#221's review).
+        assert!(!lockstep(&p).unwrap().active.contains(&copy));
     }
 
     #[test]
@@ -2607,7 +3064,7 @@ mod tests {
                 s.bools
                     .support(b)
                     .iter()
-                    .any(|a| matches!(a, Atom::Opaque(_)))
+                    .any(|a| matches!(a, Atom::Opaque(_) | Atom::Split(_)))
             })
     }
 
@@ -3020,6 +3477,99 @@ mod tests {
     }
 
     #[test]
+    fn discard_cselect_and_cmov_use_discard_lane_mask_instead_of_uniform_scc() {
+        // Pixel discard followed by `s_cselect_b64 exec, exec, 0; s_cbranch_scc0 .kill_exit`:
+        // `s_andn2_b64` lowers to a host `discard` and keeps `s[4:5]` as the surviving+helper
+        // mask (`scc_lane`). `s_cselect_b64` reading that same SCC must use `scc_lane` too,
+        // leaving the fallthrough block unguarded instead of guarding it with `Atom::Uniform(scc)`.
+        let p = build(
+            &[
+                0xBE84_047E, // s_mov_b64 s[4:5], exec
+                0xBEFE_0A7E, // s_wqm_b64 exec, exec
+                0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0
+                0x8A84_6A04, // s_andn2_b64 s[4:5], s[4:5], vcc
+                0x85FE_807E, // s_cselect_b64 exec, exec, 0
+                0xBF84_0002, // s_cbranch_scc0 -> kill_exit (skip 2 words)
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+                0xF800_0890,
+                0x0000_0000, // kill_exit: exp null off, off, off, off done
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        assert!(!has_any_opaque(&s));
+        assert_eq!(s.discards.len(), 1);
+        assert!(s.discards.contains_key(&(0, 3)));
+        assert_eq!(
+            s.guards[1][0], None,
+            "fallthrough after discard s_cselect must not be guarded by raw SCC"
+        );
+        assert!(matches!(
+            s.exits[0],
+            LaneExit::Branch {
+                when: Bool::FALSE,
+                ..
+            }
+        ));
+
+        // Same for `s_cmov_b64` reading the discard's SCC.
+        let p = build(
+            &[
+                0xBE84_047E, // s_mov_b64 s[4:5], exec
+                0xBEFE_0A7E, // s_wqm_b64 exec, exec
+                0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0
+                0xBE86_0480, // s_mov_b64 s[6:7], 0
+                0x8A84_6A04, // s_andn2_b64 s[4:5], s[4:5], vcc
+                0xBE86_067E, // s_cmov_b64 s[6:7], exec
+                0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+                0xBF84_0002, // s_cbranch_scc0 -> kill_exit (skip 2 words)
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+                0xF800_0890,
+                0x0000_0000, // kill_exit: exp null off, off, off, off done
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        assert!(!has_any_opaque(&s));
+        assert_eq!(s.discards.len(), 1);
+        assert!(s.discards.contains_key(&(0, 4)));
+        assert_eq!(
+            s.guards[1][0], None,
+            "fallthrough after discard s_cmov must not be guarded by raw SCC"
+        );
+
+        // Negative: a non-discard `s_andn2_b64` (branch target is NOT a kill exit) must keep
+        // `Atom::Uniform(scc)` on `s_cselect_b64`, because its wave-wide SCC is 1 in every lane
+        // whenever any lane survives (not per-lane).
+        let p = build(
+            &[
+                0xBE84_047E, // s_mov_b64 s[4:5], exec
+                0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0
+                0x8A84_6A04, // s_andn2_b64 s[4:5], s[4:5], vcc
+                0x85FE_807E, // s_cselect_b64 exec, exec, 0
+                0xBF84_0002, // s_cbranch_scc0 -> other (skip 2 words)
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+                0x7E02_0282, // other: v_mov_b32_e32 v1, 2 (not a kill exit)
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        assert!(s.discards.is_empty());
+        let scc = p.blocks[0].insts[2].write(Reg::Scc).unwrap();
+        let g = s.guards[1][0].expect("non-discard s_cselect must keep Atom::Uniform(scc)");
+        assert_eq!(
+            s.bools.node(g),
+            Some((Atom::Uniform(scc), Bool::FALSE, Bool::TRUE))
+        );
+    }
+
+    #[test]
     fn spilled_wave64_masks_and_partial_spills_resolve_without_opaque() {
         // Direct spill of exec_lo/exec_hi + restore + s_not_b64 + s_cmp_eq_u64 (no EXEC touch on use).
         let p = build(
@@ -3390,6 +3940,80 @@ mod tests {
     }
 
     #[test]
+    fn nonzero_constant_exec_branch_is_not_per_lane() {
+        // Wave64: `s_mov_b64 exec, 1` saved in `s[8:9]` and restored before `s_cbranch_execz`
+        // (the title's NGG/mesh epilogue): EXEC is unconditionally non-zero, so `s_cbranch_execz`
+        // is never taken (`Bool::FALSE`) while the body's vector ops keep their lane-0 guard.
+        let p = build(
+            &[
+                0xBEFE_0481, // s_mov_b64 exec, 1
+                0xBE88_047E, // s_mov_b64 s[8:9], exec
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+                0xBF88_0002, // s_cbranch_execz +2 (skip next 2 dwords)
+                0x7E02_0287, // v_mov_b32 v1, 7
+                0x7E10_0501, // v_readfirstlane_b32 s8, v1
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch { when, not_taken, .. } = s.exits[0] else {
+            panic!("{:?}", s.exits);
+        };
+        assert_eq!(when, Bool::FALSE);
+        // The body's `v_mov_b32 v1, 7` stays guarded to lane 0 (`Atom::Constant(1)`).
+        let g = s.guards[not_taken][0].expect("body vector op stays guarded to lane 0");
+        assert_eq!(s.bools.support(g), vec![Atom::Constant(1)]);
+
+        // `s_cbranch_execnz` on a non-zero constant EXEC is always taken (`Bool::TRUE`).
+        let p_nz = build(
+            &[
+                0xBEFE_0481, // s_mov_b64 exec, 1
+                0xBF89_0001, // s_cbranch_execnz +1
+                0x7E02_0287, // v_mov_b32 v1, 7
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s_nz = structure(&p_nz).unwrap();
+        assert!(matches!(s_nz.exits[0], LaneExit::Branch { when: Bool::TRUE, .. }));
+
+        // Wave32 copy chain: `s_mov_b32 exec_lo, 1` -> `s8` -> `exec_lo` -> `s_cbranch_execz`.
+        let p32 = build(
+            &[
+                0xBEFE_0381, // s_mov_b32 exec_lo, 1
+                0xBE88_037E, // s_mov_b32 s8, exec_lo
+                0xBEFE_0308, // s_mov_b32 exec_lo, s8
+                0xBF88_0001, // s_cbranch_execz +1
+                0x7E02_0287, // v_mov_b32 v1, 7
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let s32 = structure(&p32).unwrap();
+        assert!(matches!(s32.exits[0], LaneExit::Branch { when: Bool::FALSE, .. }));
+
+        // Masking entry EXEC (`s_and_saveexec_b64`) is NOT a direct constant move: a partial wave
+        // may have bit 0 off at entry, so the branch stays per-lane.
+        let p_and = build(
+            &[
+                0xBE88_2481, // s_and_saveexec_b64 s[8:9], 1
+                0xBF88_0001, // s_cbranch_execz +1
+                0x7E02_0287, // v_mov_b32 v1, 7
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s_and = structure(&p_and).unwrap();
+        let LaneExit::Branch { when, .. } = s_and.exits[0] else {
+            panic!("{:?}", s_and.exits);
+        };
+        assert_eq!(s_and.bools.support(when), vec![Atom::Constant(1)]);
+    }
+
+    #[test]
     #[ignore = "benchmark: cargo test --release -p baremetal-shader bench_bools -- --ignored --nocapture"]
     fn bench_bools() {
         // Microseconds per call, over at least 3 calls and 50 ms.
@@ -3434,5 +4058,54 @@ mod tests {
                 given_old / given_new
             );
         }
+    }
+
+    #[test]
+    fn agrees_on_proves_uniform_equivalence_under_disjunctive_exec() {
+        let mut b = Bools::new();
+        let a = Atom::Lane(Value(1));
+        let lane = Atom::Lane(Value(2));
+        let u = Atom::Uniform(Value(3));
+        let c = Atom::Lane(Value(4));
+        let ba = b.atom(a, 0);
+        let bl = b.atom(lane, 0);
+        let bu = b.atom(u, 0);
+        let bc = b.atom(c, 0);
+        // exec = a & (!lane | !u): `lane` is not fixed by `exec == true`.
+        let nl = b.not(bl);
+        let nu = b.not(bu);
+        let disj = b.or(nl, nu);
+        let exec = b.and(ba, disj);
+        let m = b.and(exec, bc);
+        assert_eq!(b.decides(&[(exec, true)], a), Some(true));
+        assert_eq!(b.decides(&[(exec, true)], lane), None);
+        // Fixing (a=true, lane=false) makes m[fixed] = c, which agrees with m everywhere exec holds.
+        assert!(b.agrees_on(exec, m, &[(a, true), (lane, false)]));
+        // Fixing (a=true, lane=true) yields m[fixed] = !u & c, which disagrees when u=true, lane=false.
+        assert!(!b.agrees_on(exec, m, &[(a, true), (lane, true)]));
+        // A mask that genuinely depends on `lane` inside `exec` agrees for neither choice.
+        let per_lane = b.and(exec, bl);
+        assert!(!b.agrees_on(exec, per_lane, &[(a, true), (lane, false)]));
+        assert!(!b.agrees_on(exec, per_lane, &[(a, true), (lane, true)]));
+    }
+
+    #[test]
+    fn atom_bool_and_meet_bounded_shortcuts() {
+        let mut b = Bools::new();
+        let a0 = Atom::Constant(1);
+        let a1 = Atom::Constant(2);
+        assert_eq!(b.atom_bool(a0), None);
+        let x0 = b.atom(a0, 0);
+        let x1 = b.atom(a1, 0);
+        assert_eq!(b.atom_bool(a0), Some(x0));
+        assert_eq!(b.atom_bool(Atom::Constant(3)), None);
+        let conj = b.and(x0, x1);
+        // Contradiction on the same BDD node and single non-constant BDDs resolve in 0 splits.
+        assert!(!b.meet_bounded(&[(conj, false), (conj, true)], 0));
+        assert!(b.meet_bounded(&[(conj, true)], 0));
+        assert!(b.meet_bounded(&[(conj, false)], 0));
+        // Satisfiable vs unsatisfiable multi-BDD queries with budget > 0 vs conservative 0.
+        assert!(!b.meet_bounded(&[(conj, true), (x0, false)], 16));
+        assert!(b.meet_bounded(&[(conj, true), (x0, false)], 0));
     }
 }

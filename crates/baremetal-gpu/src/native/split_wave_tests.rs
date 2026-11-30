@@ -29,7 +29,7 @@ const DST: usize = 0x6_0000;
 /// What the fast path refuses `words` for (five user SGPRs, two wave64 waves a group, which
 /// lockstep does not take).
 fn refusal(words: &[u32]) -> Option<String> {
-    try_translate_wave(words, 5, 0, 128, true, shaders::options()).err().map(|e| e.to_string())
+    try_translate_wave(words, 5, 0, 128, true, fast_path()).err().map(|e| e.to_string())
 }
 
 /// [`refusal`] of a program of 32-lane waves, one a group.
@@ -2224,7 +2224,9 @@ fn a_wave32_sum_of_one_lanes_count_over_the_whole_wave_reads_it_at_lane_0() {
 /// The wave64 form of the title's prefix sums: an inclusive sum in each row of 16 lanes, then the
 /// upper row of each half (`s_bitreplicate_b64_b32 exec, 0xff00ff00`) adds lane 15 of its half
 /// through `v_permlanex16_b32`, then the upper half (`s_bfm_b64 exec, 32, 32`) adds lane 31. Lane
-/// `i` stores the sum of `1..=i + 1`, across the two host waves of the console wave.
+/// `i` stores the sum of `1..=i + 1`, across the two host waves of the console wave. Lane 31 is
+/// read into `s10`: read into `s9`, it would overwrite the high dword of the saved EXEC, so the
+/// restore would keep lanes 32-63 only where the sum (528) has a bit; that form is refused.
 #[test]
 fn a_wave64_prefix_sum_whose_rows_s_bitreplicate_and_s_bfm_select_runs() {
     let words = [
@@ -2246,9 +2248,9 @@ fn a_wave64_prefix_sum_whose_rows_s_bitreplicate_and_s_bfm_select_runs() {
         0x0305_8301, // v_permlanex16_b32 v2, v1, -1, -1
         0x4A02_0501, // v_add_nc_u32_e32 v1, v1, v2
         0x92FE_A0A0, // s_bfm_b64 exec, 32, 32
-        0xD760_0009,
-        0x0001_3F01, // v_readlane_b32 s9, v1, 31
-        0x4A02_0209, // v_add_nc_u32_e32 v1, s9, v1
+        0xD760_000A,
+        0x0001_3F01, // v_readlane_b32 s10, v1, 31
+        0x4A02_020A, // v_add_nc_u32_e32 v1, s10, v1
         0xBEFE_0408, // s_mov_b64 exec, s[8:9]
         0x7E04_0301, // v_mov_b32 v2, v1
         V_LSHLREV_V1_2_V0,
@@ -2256,6 +2258,18 @@ fn a_wave64_prefix_sum_whose_rows_s_bitreplicate_and_s_bfm_select_runs() {
         GLOBAL_STORE_V2_AT_V1[1],
         S_ENDPGM,
     ];
+    // Reading lane 31 into s9 overwrites the saved EXEC's high dword: the restore then keeps
+    // only lanes 36 and 41 of the upper half on the console, a mask the host cannot follow, so
+    // the translation is refused (translation only: runs without Metal too).
+    let into_s9: Vec<u32> = words
+        .iter()
+        .map(|&w| match w {
+            0xD760_000A => 0xD760_0009,
+            0x4A02_020A => 0x4A02_0209,
+            w => w,
+        })
+        .collect();
+    assert!(try_translate_wave(&into_s9, 5, 0, 64, true, shaders::options()).is_err());
     let got = run_io(&words, 0, 64, 0);
     if got.is_empty() {
         return;
@@ -2530,7 +2544,20 @@ fn a_lane_read_in_a_group_of_four_waves_reads_each_waves_own_lane() {
 
 /// What the fast path refuses `words` for in a wave64 group of `threads`.
 fn refusal_of(words: &[u32], threads: u32) -> Option<String> {
-    try_translate_wave(words, 5, 0, threads, true, without_other_forms(shaders::options())).err().map(|e| e.to_string())
+    refusal_with_lds(words, 0, threads)
+}
+
+/// [`refusal_of`] with `lds` units of LDS allocated.
+fn refusal_with_lds(words: &[u32], lds: u32, threads: u32) -> Option<String> {
+    try_translate_wave(words, 5, lds << 15, threads, true, without_other_forms(fast_path()))
+        .err()
+        .map(|e| e.to_string())
+}
+
+/// The native host's options without lockstep's paired retry, for the refusals of the paths before
+/// it (the host retries with it by default, `shaders::paired_waves`).
+fn fast_path() -> baremetal_shader::emit::Options {
+    baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() }
 }
 
 /// `options` with the other forms for groups of several console waves off (if-conversion,
@@ -2614,7 +2641,8 @@ fn a_per_lane_loop_sharing_lds_in_each_wave_of_a_group_runs_each_waves_trips() {
         0x0002_0501, // global_store_dword v1, v5, s[2:3]
         S_ENDPGM,
     ];
-    assert!(refusal_of(&w, 128).is_some(), "refused on the fast path");
+    let why = refusal_with_lds(&w, 1, 128).expect("refused on the fast path");
+    assert!(why.contains("LDS shared in a wave the host splits"), "{why}");
     let got = run_group(&w, 1, 128, 128);
     if got.is_empty() {
         return;
@@ -2630,6 +2658,147 @@ fn a_per_lane_loop_sharing_lds_in_each_wave_of_a_group_runs_each_waves_trips() {
         }
     }
     assert_eq!(got, acc);
+}
+
+/// A group of four console waves that shares LDS across a title barrier, then reads its first
+/// lane behind an EXEC branch (threads below 200: waves 0 to 2 whole, wave 3 its lanes 0..7). Lane
+/// `i` stores what lane `i ^ 32` wrote plus what its wave's first lane read: `(i ^ 32) + 64w + 32`.
+fn first_lane_after_lds_in_four_waves() -> Vec<u32> {
+    let mut w = vec![
+        V_LSHLREV_V1_2_V0,
+        0x3A06_02FF,
+        0x0000_0080, // v_xor_b32 v3, 0x80, v1: lane i ^ 32's slot
+        DS_WRITE_V0_AT_V1[0],
+        DS_WRITE_V0_AT_V1[1],
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x7D88_00FF,
+        200, // v_cmp_gt_u32 vcc, 200, v0
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        skip_execz(7),
+        DS_READ_V2_AT_V3[0],
+        DS_READ_V2_AT_V3[1],
+        S_WAITCNT_LGKM,
+        0x7E0C_0502, // v_readfirstlane_b32 s6, v2
+        0x4A04_0406, // v_add_nc_u32 v2, s6, v2
+    ];
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.extend([0x88FE_047E, S_ENDPGM]); // s_or_b64 exec, exec, s[4:5]
+    w
+}
+
+/// The communicating schedule and lockstep's paired form both take
+/// [`first_lane_after_lds_in_four_waves`]. The host takes the paired form (`emit::paired_first`):
+/// the schedule makes each first-lane read a group rendezvous, which made a world reduction of
+/// this shape cost 10.86 ms a dispatch (#334). The values are the console's either way.
+#[test]
+fn a_group_sharing_lds_takes_the_paired_form_before_the_communicating_schedule() {
+    let w = first_lane_after_lds_in_four_waves();
+    let lds = 2 << 15; // 1 KiB: a word for each of the 256 lanes
+    let schedule = baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() };
+    let scheduled = try_translate_wave(&w, 5, lds, 256, true, schedule).expect("the communicating schedule takes it");
+    let host = translate_io(&w, 5, lds, 256, shaders::options());
+    let paired = translate_io(&w, 5, lds, 256, several_waves());
+    assert_ne!(scheduled.dxil, paired.dxil, "two different forms");
+    assert!(host.dxil == paired.dxil, "the host takes the paired form, not the communicating schedule");
+    let want: Vec<u32> = (0..256u32)
+        .map(|i| if i < 200 { (i ^ 32) + i / 64 * 64 + 32 } else { CANARY })
+        .collect();
+    let got = run_io(&w, lds, 256, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, want, "the host's form");
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    dispatch(&mut t, &scheduled, &[0, 0, c, d, 0], false);
+    assert_eq!(f.get(DST, 256), want, "the communicating schedule");
+}
+
+/// [`first_lane_after_lds_in_four_waves`] with an atomic before its store: a program with an
+/// atomic keeps the communicating schedule (`emit::paired_first`), whose atomics the Metal tests
+/// cover in groups of several waves. Both forms take each program, so the choice is the gate's.
+#[test]
+fn a_group_sharing_lds_with_an_atomic_keeps_the_communicating_schedule() {
+    let atomics: [(&str, [u32; 4]); 2] = [
+        // s_mov_b32 m0, 0; ds_append v4
+        ("ds_append", [0xBEFC_0380, 0xD8F8_0000, 0x0400_0000, S_WAITCNT_LGKM]),
+        // ds_add_u32 v1, v0 (an LDS atomic whose name says nothing of it); s_nop 0
+        ("ds_add_u32", [0xD800_0000, 0x0000_0001, S_WAITCNT_LGKM, 0xBF80_0000]),
+    ];
+    for (name, words) in atomics {
+        let mut w = first_lane_after_lds_in_four_waves();
+        let store = w.len() - 4;
+        w.splice(store..store, words);
+        let skip = w.iter().position(|&x| x == skip_execz(7)).expect("the EXEC branch");
+        w[skip] = skip_execz(11);
+        let lds = 2 << 15;
+        let schedule = baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() };
+        let scheduled = try_translate_wave(&w, 5, lds, 256, true, schedule).expect("the communicating schedule takes it");
+        let paired = translate_io(&w, 5, lds, 256, several_waves());
+        assert!(scheduled.dxil != paired.dxil, "{name}: two different forms");
+        let host = translate_io(&w, 5, lds, 256, shaders::options());
+        assert!(host.dxil == scheduled.dxil, "{name}: the host keeps the communicating schedule");
+    }
+}
+
+#[test]
+fn paired_lanes_of_one_thread_read_each_others_lds_after_one_lane_loops() {
+    // Two console lanes of each host thread (`i` and `i ^ 32`) read each other's LDS word inside a
+    // divergent block after the lower half (`(i & 32) == 0`) runs a 256-trip delay loop and the
+    // upper half runs 0 trips. Were the fast path to emit four independent 32-lane host waves
+    // instead of the paired form, the upper host waves would reach `ds_read_b32` while the lower
+    // ones were still spinning in the delay loop and read 0 instead of `1000 + (i ^ 32)`.
+    let mut w = vec![
+        V_LSHLREV_V1_2_V0,
+        0x3A06_02FF,
+        0x0000_0080, // v_xor_b32 v3, 0x80, v1: lane i ^ 32's slot
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xD834_0000,
+        0x0000_0501, // ds_write_b32 v1, v5
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x2C08_0085, // v_lshrrev_b32 v4, 5, v0
+        0x3608_0881, // v_and_b32 v4, 1, v4
+        0x3A08_0881, // v_xor_b32 v4, 1, v4: 1 in lower lanes, 0 in upper lanes
+        0x3408_0888, // v_lshlrev_b32 v4, 8, v4: 256 trips in lower lanes, 0 in upper
+        0xBE86_047E, // s_mov_b64 s[6:7], exec
+        0x7D8A_0880, // delay: v_cmp_ne_u32 vcc, 0, v4
+        0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+        skip_execz(2),
+        0x4A08_08C1, // v_add_nc_u32 v4, -1, v4
+        0xBF82_FFFB, // s_branch delay
+        0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+        0x4A0A_00FF,
+        0x0000_03E8, // v_add_nc_u32 v5, 1000, v0
+    ];
+    w.extend(THREADS_BELOW_100);
+    w.extend([
+        skip_execz(8),
+        0xD834_0000,
+        0x0000_0501, // ds_write_b32 v1, v5
+        S_WAITCNT_LGKM,
+        DS_READ_V2_AT_V3[0],
+        DS_READ_V2_AT_V3[1],
+        S_WAITCNT_LGKM,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        0x88FE_047E, // s_or_b64 exec, exec, s[4:5]
+        S_ENDPGM,
+    ]);
+    let why = refusal_with_lds(&w, 1, 128).expect("refused on the fast path");
+    assert!(why.contains("LDS shared in a wave the host splits"), "{why}");
+    let got = run_group(&w, 1, 128, 128);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..32], (1032..1064).collect::<Vec<_>>(), "wave 0 lower reads upper");
+    assert_eq!(got[32..64], (1000..1032).collect::<Vec<_>>(), "wave 0 upper reads lower");
+    assert_eq!(got[64..68], (1096..1100).collect::<Vec<_>>(), "wave 1 lanes 64..67 read 96..99");
+    assert_eq!(got[68..96], [0; 28], "wave 1 lanes 68..95 read off partners 100..127");
+    assert_eq!(got[96..100], (1064..1068).collect::<Vec<_>>(), "wave 1 lanes 96..99 read 64..67");
+    assert_eq!(got[100..], [CANARY; 28]);
 }
 
 #[test]
@@ -2831,6 +3000,68 @@ fn paired_lanes_at_the_scale_of_a_world_dispatch() {
         assert!(got4[at..at + 64].iter().all(|&v| v == want(w)), "wave {w}: {:?}", &got4[at..at + 4]);
     }
     assert!(four < one * 4, "the paired form waits on nothing: {four:?} against {one:?}");
+}
+
+/// Waves 2 and 3 of a group of four end before a title barrier (an early exit, as the tiled
+/// lighting's waves with no lane on screen), while the threads below 100 (wave 0 whole, wave 1 its
+/// lanes 0..35) meet at it, each reads the LDS word thread 99 - t wrote (across the two waves), then
+/// its wave's lane 35 (`v_readlane_b32` under wave 1's partial EXEC, which the fast path refuses).
+/// In the paired form a console wave is one host wave, so two host waves of each group end and the
+/// other two wait at the group barrier: `lockstep::group_blocks`' guess that Metal's barrier does
+/// not wait for a simdgroup that ended, at the scale of a world dispatch (the tiled lighting ran
+/// 754,883 such groups in one run). A wrong guess hangs the GPU here, not in the game.
+/// (llvm-mc's encodings for gfx1030, wave64.)
+const EARLY_EXIT_BEFORE_BARRIER: [u32; 21] = [
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0x7D88_00FF,
+    0x0000_0064, // v_cmp_gt_u32 vcc, 100, v0
+    0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+    skip_execz(15), // waves 2 and 3: to the end
+    0xD834_0000,
+    0x0000_0001, // ds_write_b32 v1, v0
+    S_WAITCNT_LGKM,
+    0xBF8A_0000, // s_barrier
+    0x4C06_00FF,
+    0x0000_0063, // v_sub_nc_u32 v3, 99, v0
+    0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+    0xD8D8_0000,
+    0x0200_0003, // ds_read_b32 v2, v3
+    S_WAITCNT_LGKM,
+    0xD760_0006,
+    0x0001_4702, // v_readlane_b32 s6, v2, 35
+    0x4A04_0406, // v_add_nc_u32 v2, s6, v2
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    S_ENDPGM,
+];
+
+#[test]
+fn waves_that_end_before_a_barrier_leave_the_others_at_it_in_the_paired_form_at_world_scale() {
+    let w = &EARLY_EXIT_BEFORE_BARRIER;
+    assert!(refusal_of(w, 256).is_some(), "refused on the fast path");
+    // Thread t below 100 stores 99 - t plus its wave's lane 35 of that: 64 in wave 0, 0 in wave 1
+    // (thread 99). The rest store nothing.
+    let want: Vec<u32> = (0..256u32)
+        .map(|t| match t {
+            0..64 => 99 - t + 64,
+            64..100 => 99 - t,
+            _ => CANARY,
+        })
+        .collect();
+    for groups in [1u32, 4_096] {
+        let Some(mut t) = title() else { return };
+        let f = Fixture::new(&t);
+        let cs = translate_io(w, 5, 1 << 15, 256, several_waves());
+        let Pipe::Compute(pso) = t.compute_pipe(&cs, "early exit") else { panic!("not made: {:?}", t.shaders) };
+        let [c, d] = halves(VA_A + 0x4_0000);
+        let mut l = NativeList::default();
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_constants(0, &[0, 0, c, d, 0]);
+        l.dispatch(groups, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+        assert_eq!(f.get(DST, 256), want, "{groups} groups");
+    }
 }
 
 /// The paired form by group count (a measurement): groups of four console waves, more and more of
@@ -3680,6 +3911,42 @@ fn a_guarded_write_keeping_a_value_with_no_form_reads_0_outside_it() {
     assert_eq!(got[16..], [0; 16]);
 }
 
+/// The same guarded write read only through a second, uniform join (`P2 = phi(W, 4)`, `s4` 0 so
+/// the 4 is skipped) before the store: the kept value is reached only through the join's
+/// argument, not by a read of the write. Lanes 1-15 still store the 7 they kept, 16 and up 0
+/// (#153's review: they stored 0, the join was given up in every lane).
+#[test]
+fn a_guarded_write_kept_through_a_second_join_keeps_its_lanes_values() {
+    let w = vec![
+        0xF490_0200,
+        0x0000_0000, // s_memtime s[8:9]
+        0x7E02_0208, // v_mov_b32 v1, s8
+        0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+        0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+        0xBF88_0001, // s_cbranch_execz 1
+        0x7E02_0287, // v_mov_b32 v1, 7 (P1 = phi(timestamp, 7))
+        0x887E_067E, // s_or_b32 exec_lo, exec_lo, s6
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0x7E02_0282, // v_mov_b32 v1, 2 (W keeps P1 in lanes 1-31)
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0
+        0xBF85_0001, // s_cbranch_scc1 1
+        0x7E02_0284, // v_mov_b32 v1, 4 (P2 = phi(W, 4))
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xDC70_8000,
+        0x0002_0103, // global_store_dword v3, v1, s[2:3]
+        S_ENDPGM,
+    ];
+    assert_eq!(refusal32(&w), None);
+    let got = run32(&w, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[0], 2);
+    assert_eq!(got[1..16], [7; 15]);
+    assert_eq!(got[16..], [0; 16]);
+}
+
 /// A loop lane `l` leaves after `max(1, l & 7)` passes (#5). In it `s8` gathers the lanes that
 /// left (`s_or` of VCC each pass) and `s9` is `~EXEC`, both rewritten each pass; `read` takes
 /// one of them after the loop, which every lane reaches. The console holds what the wave's last
@@ -3967,6 +4234,163 @@ fn a_barrier_loop_of_two_trips_unrolled_sums_its_vote_twice_on_the_gpu() {
         return;
     }
     assert_eq!(got, [2720; 128]);
+}
+
+#[test]
+fn a_barrier_loop_counted_to_a_user_sgpr_runs_as_a_loop_and_sums_its_vote_on_the_gpu() {
+    // The loop above with its bound in user SGPR `s4` (#273): not a constant, so `unroll.rs`
+    // cannot unroll it, and the retry takes the barrier in the loop as it is, every wave making
+    // the same trips. With `s4` 2 it gives the unrolled form's 2,720; with 3, 40 * 34 * 3.
+    let w = [
+        0xBEA1_0380, // s_mov_b32 s33, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xD834_0000,
+        0x0000_0101, // ds_write_b32 v1, v1
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        // loop:
+        0xBE9C_047E, // s_mov_b64 s[28:29], exec
+        0x7DA8_00A8, // v_cmpx_gt_u32 exec, 40, v0
+        0xBF88_0005, // s_cbranch_execz over the add
+        0x7D82_0085, // v_cmp_lt_u32 vcc, 5, v0
+        0xBE86_106A, // s_bcnt1_i32_b64 s6, vcc
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0xD800_0000,
+        0x0000_0201, // ds_add_u32 v1, v2
+        0xBEFE_041C, // s_mov_b64 exec, s[28:29]
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x8121_8121, // s_add_i32 s33, s33, 1
+        0xBF06_0421, // s_cmp_eq_u32 s33, s4
+        0xBF84_FFF2, // s_cbranch_scc0 loop
+        0xD8D8_0000,
+        0x0200_0001, // ds_read_b32 v2, v1
+        S_WAITCNT_LGKM,
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    for (trips, want) in [(2, 2720), (3, 4080)] {
+        let got = run_io(&w, 1 << 15, 128, trips);
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got, [want; 128], "{trips} trips");
+    }
+}
+
+#[test]
+fn a_loop_can_overwrite_its_shared_trip_count_after_the_first_barrier() {
+    // Lane 0 initializes the bound to three. On the first trip it stores the vote
+    // at byte 8; only after that barrier does the address change to byte 0.
+    // Each group reports the last vote (34) plus its completed trip count.
+    let words = [
+        0xBEA1_0380, // s_mov_b32 s33, 0
+        0xBEA2_0388, // s_mov_b32 s34, 8
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0283, // v_mov_b32 v2, 3
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0xD834_0000, 0x0000_0201, // ds_write_b32 v1, v2
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000, 0x0300_0001, // ds_read_b32 v3, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E46_0503, // v_readfirstlane_b32 s35, v3
+        0x7E0A_0222, // v_mov_b32 v5, s34
+        0xBE9C_047E, // s_mov_b64 s[28:29], exec
+        0x7DA8_00A8, // v_cmpx_gt_u32 40, v0
+        0xBF88_0006, // s_cbranch_execz skip write
+        0x7D82_0085, // v_cmp_lt_u32 vcc_lo, 5, v0
+        0xBE86_106A, // s_bcnt1_i32_b64 s6, vcc
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0xD834_0000, 0x0000_0205, // ds_write_b32 v5, v2
+        0xBEFE_041C, // s_mov_b64 exec, s[28:29]
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0xBEA2_0380, // s_mov_b32 s34, 0
+        0x8121_8121, // s_add_i32 s33, s33, 1
+        0xBF06_2321, // s_cmp_eq_u32 s33, s35
+        0xBF84_FFEF, // s_cbranch_scc0 loop
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0xD8D8_0000, 0x0200_0001, // ds_read_b32 v2, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A04_0421, // v_add_nc_u32 v2, s33, v2
+        0x7E02_0205, // v_mov_b32 v1, s5
+        0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+        0xDC70_8000, 0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    let options = shaders::options();
+    let rsrc2 = 1 << 15 | 1 << 7; // LDS and group id x in s5.
+    let mut overlaps = words;
+    overlaps[1] = 0xBEA2_0380; // s_mov_b32 s34, 0: the first write may race the bound read.
+    let err = try_translate_wave(&overlaps, 5, rsrc2, 128, true, options).expect_err("overlapping first trip");
+    assert!(err.to_string().contains("may reach unevenly"), "{err}");
+    let cs = try_translate_wave(&words, 5, rsrc2, 128, true, options).expect("phase-separated writes");
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "shared loop bound") else { panic!("pipeline: {:?}", t.shaders) };
+    let [lo, hi] = halves(VA_A + 0x4_0000);
+    let mut list = NativeList::default();
+    list.set_compute_pipeline(&pso);
+    list.set_compute_root_constants(0, &[0, 0, lo, hi, 0]);
+    list.dispatch(4096, 1, 1).unwrap();
+    super::run(&t.host, &[&list]);
+    assert_eq!(t.shaders.refusals(), 0);
+    for (group, result) in f.get(DST, 4096).into_iter().enumerate() {
+        assert_eq!(result, 37, "group {group}");
+    }
+}
+
+#[test]
+fn barrier_loops_that_halve_their_counter_are_unrolled_and_sum_their_vote_each_trip_on_the_gpu() {
+    // The loop above with a counter halved each trip, as group reductions do (#288): from 512 by
+    // `s_lshr_b32` until it is 0 (10 trips, more than the 8 the unroller took before), and from 48
+    // by `s_ashr_i32` while it is not below 6 (4 trips; the unroller did not evaluate the
+    // arithmetic shift). Each trip wave 0 adds 40 * 34 = 1,360, wave 1 nothing.
+    for (start, step, limit, trips) in [
+        (0xB021_0200, 0x9021_8121, 0xBF06_8021, 10), // s_movk_i32 s33, 0x200; s_lshr_b32 s33, s33, 1; s_cmp_eq_u32 s33, 0
+        (0xBEA1_03B0, 0x9121_8121, 0xBF04_8621, 4),  // s_mov_b32 s33, 48; s_ashr_i32 s33, s33, 1; s_cmp_lt_i32 s33, 6
+    ] {
+        let w = [
+            start,
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xD834_0000,
+            0x0000_0101, // ds_write_b32 v1, v1
+            S_WAITCNT_LGKM,
+            0xBF8A_0000, // s_barrier
+            // loop:
+            0xBE9C_047E, // s_mov_b64 s[28:29], exec
+            0x7DA8_00A8, // v_cmpx_gt_u32 exec, 40, v0
+            0xBF88_0005, // s_cbranch_execz over the add
+            0x7D82_0085, // v_cmp_lt_u32 vcc, 5, v0
+            0xBE86_106A, // s_bcnt1_i32_b64 s6, vcc
+            0x7E04_0206, // v_mov_b32 v2, s6
+            0xD800_0000,
+            0x0000_0201, // ds_add_u32 v1, v2
+            0xBEFE_041C, // s_mov_b64 exec, s[28:29]
+            S_WAITCNT_LGKM,
+            0xBF8A_0000, // s_barrier
+            step,
+            limit,
+            0xBF84_FFF2, // s_cbranch_scc0 loop
+            0xD8D8_0000,
+            0x0200_0001, // ds_read_b32 v2, v1
+            S_WAITCNT_LGKM,
+            V_LSHLREV_V1_2_V0,
+            GLOBAL_STORE_V2_AT_V1[0],
+            GLOBAL_STORE_V2_AT_V1[1],
+            S_ENDPGM,
+        ];
+        let got = run_io(&w, 1 << 15, 128, 0);
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got, [1360 * trips; 128], "{trips} trips");
+    }
 }
 
 /// An accumulator reads its destination as a source: `v_fmac_f32 v3, 0, 0` keeps each lane's own

@@ -7,7 +7,7 @@ pub use baremetal_backend::{backend, resources};
 #[cfg(target_os = "macos")]
 mod archive;
 #[cfg(target_os = "macos")]
-pub use archive::{compile_cpu_time, is_compiler_crash};
+pub use archive::{archive_counts, compile_cpu_time, is_compiler_crash, save_pipeline_archives};
 #[cfg(any(target_os = "macos", test))]
 mod residency;
 #[cfg(any(target_os = "macos", test))]
@@ -21,6 +21,8 @@ pub mod gfx;
 pub mod mem;
 #[cfg(target_os = "macos")]
 pub mod metal;
+#[cfg(target_os = "macos")]
+pub mod memory_trace;
 #[cfg(target_os = "macos")]
 pub mod msc;
 #[cfg(target_os = "macos")]

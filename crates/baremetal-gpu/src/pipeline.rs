@@ -60,6 +60,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    #[cfg(target_os = "macos")]
+    digest: [u8; 32],
     /// The container's length, as logged once its bytes are gone.
     size: usize,
     /// Classified before prewarming can release the container.
@@ -197,9 +199,12 @@ fn with_first_binds<R>(f: impl FnOnce(&mut crate::prewarm::FirstBinds) -> R) -> 
 
 impl Shader {
     fn new(stage: &'static str, bytes: &[u8]) -> Shader {
+        let digest = blake3::hash(bytes);
         Shader {
             stage,
-            hash: blake3::hash(bytes).to_hex()[..16].to_owned(),
+            hash: digest.to_hex()[..16].to_owned(),
+            #[cfg(target_os = "macos")]
+            digest: *digest.as_bytes(),
             size: bytes.len(),
             #[cfg(target_os = "macos")]
             builder: stage == "compute" && is_builder_container(bytes),
@@ -262,7 +267,7 @@ pub(crate) struct Linked {
 #[cfg(target_os = "macos")]
 type LinkKey = ([u8; 32], Option<[u8; 32]>);
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn link_key(mesh: &[u8], pixel: Option<&[u8]>) -> LinkKey {
     (*blake3::hash(mesh).as_bytes(), pixel.map(|p| *blake3::hash(p).as_bytes()))
 }
@@ -332,20 +337,26 @@ fn linked_slots() -> &'static LinkedMap {
 
 #[cfg(target_os = "macos")]
 impl Shader {
-    /// Whether [`Self::native_linked`] already has `(self, pixel)` in memory or in the on-disk
-    /// linked shader cache (`#112`).
-    pub(crate) fn linked_ready(&self, pixel: Option<&Shader>) -> bool {
-        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        let key = link_key(&mesh, ps.as_deref());
-        if linked_slots()
+    fn linked_key(&self, pixel: Option<&Shader>) -> LinkKey {
+        (self.digest, pixel.map(|shader| shader.digest))
+    }
+
+    /// A linked result already in memory, including a cached refusal.
+    fn linked_in_memory(&self, pixel: Option<&Shader>) -> bool {
+        linked_slots()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
+            .get(&self.linked_key(pixel))
             .is_some_and(|slot| slot.get().is_some())
-        {
+    }
+
+    /// Whether [`Self::native_linked`] already has the result in memory or on disk.
+    pub(crate) fn linked_ready(&self, pixel: Option<&Shader>) -> bool {
+        if self.linked_in_memory(pixel) {
             return true;
         }
+        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
         let settings = linked_settings(&crate::native::shaders::options(), crate::native::shaders::mesh_fit());
         crate::linked_cache::present(&mesh, ps.as_deref(), &settings)
     }
@@ -355,9 +366,7 @@ impl Shader {
     /// `BAREMETAL_MESH_FIT=0` it is left as linked). Kept in memory per `(mesh, pixel)` pair and
     /// persisted on disk through [`crate::linked_cache`].
     pub(crate) fn native_linked(&self, pixel: Option<&Shader>) -> Result<Linked, String> {
-        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        let key = link_key(&mesh, ps.as_deref());
+        let key = self.linked_key(pixel);
         let slot = Arc::clone(
             linked_slots()
                 .lock()
@@ -366,6 +375,8 @@ impl Shader {
                 .or_insert_with(|| Arc::new(OnceLock::new())),
         );
         slot.get_or_init(|| {
+            let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
             let options = crate::native::shaders::options();
             let fit = crate::native::shaders::mesh_fit();
             let settings = linked_settings(&options, fit);
@@ -624,6 +635,35 @@ pub(crate) fn native_stages(
     let p = pipeline(this);
     let stages = p.shaders.iter().map(|s| (s.stage, s.clone())).collect();
     Some((stages, p.graphics.as_deref().cloned()))
+}
+
+/// The owned stages of a described mesh pipeline whose linked result still needs preparation.
+#[cfg(target_os = "macos")]
+pub(crate) fn cold_mesh_stages(this: This) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    p.graphics.as_ref()?;
+    if p.shaders.iter().any(|stage| !matches!(stage.stage, "mesh" | "pixel")) {
+        return None;
+    }
+    let mesh = p.shaders.iter().find(|stage| stage.stage == "mesh")?;
+    let pixel = p.shaders.iter().find(|stage| stage.stage == "pixel");
+    (!mesh.linked_in_memory(pixel.map(Arc::as_ref))).then(|| (mesh.clone(), pixel.cloned()))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn failed_mesh_link_is_ready_only_for_the_same_stage_pair() {
+    let mesh = Shader::for_test("mesh", b"off-lock mesh cache test, non-container");
+    let pixel = Shader::for_test("pixel", b"off-lock mesh cache test, pixel");
+    let other = Shader::for_test("pixel", b"off-lock mesh cache test, other pixel");
+    assert!(!mesh.linked_in_memory(Some(&pixel)));
+    assert!(mesh.native_linked(Some(&pixel)).is_err());
+    assert!(mesh.linked_in_memory(Some(&pixel)));
+    assert!(!mesh.linked_in_memory(Some(&other)));
+    assert!(!mesh.linked_in_memory(None));
 }
 
 /// Stage names, in description order.
@@ -941,7 +981,7 @@ pub(crate) fn console_pipelines() -> bool {
 /// screen-probe tracing (#54, #1). Graphics stay on stream pipelines.
 pub(crate) fn console_compute() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| console_pipelines() || std::env::var_os("BAREMETAL_CONSOLE_COMPUTE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| console_pipelines() || baremetal_core::env_on("BAREMETAL_CONSOLE_COMPUTE"))
 }
 
 /// Device methods 0x1c8 and 0x218, the GDK reference's DeserializeGraphicsPipelineStateX and
@@ -1445,7 +1485,7 @@ static FUNCTIONS: Table<24> = {
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
-    Table::new(f)
+    Table::new("pipeline", f)
 };
 
 #[cfg(windows)]
@@ -1633,6 +1673,16 @@ mod changed_descriptor_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The slow-translation line names a container by the hash the pipeline lines print.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn slow_translations_are_named_by_the_shader_hash() {
+        let container = b"a console container";
+        let (hash, stage) = crate::shader_cache::translation_names(container, &Err("refused at 0x10".into()));
+        assert_eq!(hash, super::Shader::new("pixel", container).hash);
+        assert_eq!(stage, "refused");
+    }
+
     #[cfg(any(target_os = "macos", all(windows, feature = "diagnostics")))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
@@ -2064,5 +2114,90 @@ mod pieces_tests {
         assert_eq!(s.at.load(std::sync::atomic::Ordering::Relaxed), 0, "not in title memory");
         s.native().expect("translates");
         s.translate_targets(0b10).expect("translated for an integer mrt1");
+    }
+
+    /// On the native host's path (the container made from the title's pieces, translated with
+    /// the host's options: two host waves of 32 lanes, title memory zero-copy), a whole-wave
+    /// section value without a shape is refused naming the first step the simulation does not
+    /// model; that text is what the refusal log line shows. The group is two 64-lane waves, which
+    /// takes the fast path (lockstep takes it only in the paired form, off by default); a 32-lane
+    /// wave runs in lockstep since #57.
+    #[test]
+    fn the_host_refuses_a_whole_wave_section_naming_its_step() {
+        // A raw UAV of the table at user data 4 (`s4`).
+        let mut uav = [0u8; 32];
+        uav[0] = 0x41;
+        uav[4..6].copy_from_slice(&[3, 3]);
+        uav[16] = 1;
+        uav[20..23].copy_from_slice(&[4, 4, 0]);
+        let program = |step: &[u32]| {
+            let mut code = vec![
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+                0x7E02_0280, // v_mov_b32 v1, 0
+                0xBE82_25C1, // s_or_saveexec_b64 s[2:3], -1
+            ];
+            code.extend_from_slice(step);
+            code.extend([
+                0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+                0xE070_0000,
+                0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+                0xBF81_0000, // s_endpgm
+            ]);
+            test_compute_container_of(&code, &[uav], 5, 128, true)
+        };
+        let prefix = "a whole-wave section step the simulation does not follow: ";
+        for (step, why) in [
+            (&[0x0802_0100][..], "a VALU operation it does not model"), // v_sub_f32 v1, v0, v0
+            // v_mov_b32_dpp v1, v0 row_shr:1: each lane its neighbour's value.
+            (&[0x7E02_02FA, 0xFF01_1100], "a value that is no reduction or prefix"),
+        ] {
+            // Without lockstep's paired retry, which is on by default since #376 and translates
+            // these programs: this checks the refusal of the paths before it.
+            let o = baremetal_shader::emit::Options { paired_waves: false, ..crate::native::shaders::options() };
+            let Err(err) = baremetal_shader::emit::translate_with(&program(step), o) else { panic!("refused") };
+            let err = err.to_string();
+            assert!(err.ends_with(&format!("{prefix}{why} is not supported")), "{err}");
+        }
+    }
+
+    /// Four (pointer, size) pairs of a console compute description's record, as the title lays
+    /// them out: registers, hash, code, metadata.
+    #[test]
+    fn a_record_becomes_an_fspx_part_in_a_container() {
+        let pieces: [Vec<u8>; 4] = [vec![1; 0x1c], vec![2; 0x14], vec![3; 0x40], vec![4; 0x60]];
+        let mut record = Vec::new();
+        for p in &pieces {
+            record.extend((p.as_ptr() as u64).to_le_bytes());
+            record.extend((p.len() as u64).to_le_bytes());
+        }
+        let root = [5u8; 0x24];
+        // SAFETY: four pairs over live vectors.
+        let container =
+            unsafe { compute_container(Some(&root), record.as_ptr()) }.expect("a container");
+        let parsed = baremetal_shader::Container::parse(&container).unwrap();
+        let part = parsed.part(baremetal_shader::FourCC::ACCC).expect("an ACCC part").data;
+        let word = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap()) as usize;
+        assert_eq!(&part[..4], b"FSPX");
+        assert_eq!((word(4), word(8), word(12)), (1, 5, part.len()));
+        let rts0 = baremetal_shader::native::FSPX_ROOT_SIGNATURE;
+        let all = pieces.iter().map(Vec::as_slice).chain([&root[..]]);
+        for (i, (kind, piece)) in [0u32, 1, 6, 7, rts0].into_iter().zip(all).enumerate() {
+            let at = 0x10 + 16 * i;
+            assert_eq!(word(at), kind as usize);
+            let (offset, size) = (word(at + 4), word(at + 8));
+            assert_eq!(&part[offset..offset + size], piece);
+        }
+        // Without a root signature, the four pieces alone.
+        // SAFETY: as above.
+        let bare = unsafe { compute_container(None, record.as_ptr()) }.expect("a container");
+        let parsed = baremetal_shader::Container::parse(&bare).unwrap();
+        let part = parsed.part(baremetal_shader::FourCC::ACCC).expect("an ACCC part").data;
+        assert_eq!(u32::from_le_bytes(part[8..12].try_into().unwrap()), 4);
+        // A missing piece is no container.
+        record[16..24].copy_from_slice(&0u64.to_le_bytes());
+        // SAFETY: as above.
+        assert!(unsafe { compute_container(Some(&root), record.as_ptr()) }.is_none());
     }
 }

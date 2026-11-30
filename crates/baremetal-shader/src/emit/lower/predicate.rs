@@ -36,6 +36,18 @@ pub(super) fn scheduled(p: &Program) -> bool {
             .any(|i| lds_memory(i) || i.name() == "s_barrier" || i.name().contains("atomic"))
 }
 
+/// Whether `i` is an atomic for `emit::paired_first`: a buffer, global or image atomic, or any
+/// LDS instruction other than a plain read, write, swizzle or permute (LDS atomics such as
+/// `ds_add_u32` or `ds_max_u32`, `ds_append`/`ds_consume`, GWS, ordered count).
+pub(crate) fn atomic(i: &Inst) -> bool {
+    let name = i.name();
+    name.contains("atomic")
+        || matches!(i.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_read")
+                || name.starts_with("ds_write")
+                || matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32" | "ds_nop"))
+}
+
 fn lds_memory(i: &Inst) -> bool {
     matches!(i.fields, Fields::Ds { .. })
         && !matches!(i.name(), "ds_swizzle_b32" | "ds_bpermute_b32")
@@ -53,18 +65,28 @@ pub(super) fn enabled(x: &Parts, o: super::super::Options) -> bool {
 }
 
 pub(super) fn communicating(x: &Parts) -> bool {
-    let StageIo::Cs(cs) = x.native.io else { return false };
-    cs.lds_bytes() != 0 || shares(x)
+    communicates(x.native, x.p)
+}
+
+/// [`communicating`] of a program before its parts are made: whether round 3 (the
+/// communicating schedule, `BAREMETAL_NO_COMM_WAVES`) is the fallback that may take it.
+pub(crate) fn communicates(native: &NativeProgram, p: &Program) -> bool {
+    let StageIo::Cs(cs) = native.io else { return false };
+    cs.lds_bytes() != 0 || shares_in(native, p)
 }
 
 /// The programs that take the cheaper communicating schedule. An LDS
 /// allocation no instruction uses is still gated by the round 3 switch
 /// (`communicating`), but it must not change the emitted program.
 pub(super) fn shares(x: &Parts) -> bool {
-    let StageIo::Cs(cs) = x.native.io else { return false };
-    let loops = cyclic(x.p);
+    shares_in(x.native, x.p)
+}
+
+fn shares_in(native: &NativeProgram, p: &Program) -> bool {
+    let StageIo::Cs(cs) = native.io else { return false };
+    let loops = cyclic(p);
     cs.threads.iter().product::<u32>() > 256
-        || x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        || p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
             lds_memory(i) || i.name() == "s_barrier"
                 || i.name().contains("atomic")
                     && !(loops && matches!(i.name(), "buffer_atomic_add" | "global_atomic_add"))
@@ -194,6 +216,8 @@ pub(super) fn ineligible(x: &Parts) -> Option<String> {
                             | "global_atomic_add"
                             | "buffer_atomic_umin"
                             | "global_atomic_umin"
+                            | "buffer_atomic_umax"
+                            | "global_atomic_umax"
                             | "buffer_atomic_cmpswap"
                             | "global_atomic_cmpswap"
                     ) =>

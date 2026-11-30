@@ -21,6 +21,16 @@ pub(super) fn lower_body_options(
     let native = body_native(body, threads, lds_bytes);
     let mut p = ir::build(&native.code, native.wave64, native.vgprs)?;
     p.thread_counts = options.thread_counts;
+    if options.paired_waves {
+        // Lockstep's paired form, as `lockstep::retry` takes it for a group of several waves.
+        let q = super::lockstep::branches(&p);
+        let lower = |mut st: structure::Structured| {
+            st.paired = true;
+            lower_structured(&native, &q, &st, options)
+        };
+        // Swaps judged by what they give back only where the plain form refuses (`emit_kept`).
+        return lower(structure::lockstep(&q)?).or_else(|_| lower(structure::lockstep_swaps(&q)?));
+    }
     lower_native_options(&native, &p, options)
 }
 
@@ -31,7 +41,7 @@ pub(super) fn with_body_parts<R>(
 ) -> Result<R, ShaderError> {
     let native = body_native(body, threads, lds_bytes);
     let p = ir::build(&native.code, native.wave64, native.vgprs)?;
-    with_native_parts(&native, &p, f)
+    with_native_parts(&native, &p, &structure::structure(&p)?, f)
 }
 
 /// `body` between [`lower_body`]'s prologue and epilogue, as a wave64 compute program of
@@ -88,17 +98,24 @@ pub(super) fn lower_native_program(
 }
 
 fn lower_native_options(native: &NativeProgram, p: &ir::Program, options: super::Options) -> Result<Lowered, ShaderError> {
-    with_native_parts(native, p, |parts| lower::lower_graphics_pruned(parts, false, None, options))?
+    lower_structured(native, p, &structure::structure(p)?, options)
 }
 
-fn with_native_parts<R>(native: &NativeProgram, p: &ir::Program, f: impl FnOnce(&Parts) -> R) -> Result<R, ShaderError> {
-    let st = structure::structure(p)?;
-    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+fn lower_structured(
+    native: &NativeProgram, p: &ir::Program, st: &structure::Structured, options: super::Options,
+) -> Result<Lowered, ShaderError> {
+    with_native_parts(native, p, st, |parts| lower::lower_graphics_pruned(parts, false, None, options))?
+}
+
+fn with_native_parts<R>(
+    native: &NativeProgram, p: &ir::Program, st: &structure::Structured, f: impl FnOnce(&Parts) -> R,
+) -> Result<R, ShaderError> {
+    let res = resource::track(p, &native.layout, native.stage, Some(st))?;
     let io = io::raise(p, native)?;
     Ok(f(&Parts {
         native,
         p,
-        st: &st,
+        st,
         io: &io,
         res: &res,
         inputs: vec![],
@@ -335,4 +352,353 @@ fn a_whole_wave_section_outside_the_sum_simulator_uses_console_flow() {
     let l = lower_body(&body, 64, false).unwrap();
     assert!(l.console_flow && l.exchanges);
     assert_eq!(l.wave_size, Some(32));
+}
+
+/// `ds_append` (`ds_consume`) under a divergent EXEC in lockstep's paired form (each console wave
+/// one host wave, two lanes a thread): one atomic per console wave, of the valid lanes of both
+/// lanes of each thread, by the first host thread with a valid lane, and its pre-op value in every
+/// valid lane of the wave; the others keep theirs (7).
+#[test]
+fn a_paired_append_is_one_atomic_per_console_wave() {
+    // (the compare, the DS instruction, the counter's byte offset, the console lanes it takes, the
+    // host thread that leads, whether it subtracts)
+    let cases = [
+        // v_cmp_gt_u32 vcc, 40, v4 (lanes 0-39, in both halves), ds_append v1
+        (0x7D88_08A8, 0xD8F8_0000, 0, 0..40, 0, false),
+        // v_cmp_lt_u32 vcc, 39, v4 (lanes 40-63: no lower lane valid, so threads 0-7 have no valid
+        // lane), ds_consume v1 offset:4
+        (0x7D82_08A7, 0xD8F4_0004, 4, 40..64, 8, true),
+    ];
+    for (cmp, ds, offset, lanes, lead, sub) in cases {
+        let body = [
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xD834_0000 | offset, 0x0000_0101, // ds_write_b32 v1, v1 offset:<offset> (the counter, 0)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBF8A_0000, // s_barrier
+            0x7E02_0287, // v_mov_b32 v1, 7
+            0xBEFC_0380, // s_mov_b32 m0, 0
+            0x3608_00BF, // v_and_b32 v4, 63, v0
+            cmp,
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0002, // s_cbranch_execz +2
+            ds, 0x0100_0000, // v1
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            0x7E04_0301, // v_mov_b32 v2, v1
+        ];
+        let options = super::Options { wave32_host: true, paired_waves: true, ..Default::default() };
+        let l = lower_body_options(&body, 128, 512, options).unwrap();
+        let n = lanes.len() as u32;
+        for reverse in [false, true] {
+            let got = l.values.as_ref().unwrap().run_paired(64, reverse);
+            for &(id, at, old, new) in &got.lds_atomics {
+                assert_eq!((id % 32, at), (lead, offset as usize / 4), "the leading thread, at M0 + offset");
+                assert_eq!(if sub { old.wrapping_sub(new) } else { new.wrapping_sub(old) }, n);
+            }
+            assert_eq!(got.lds_atomics.len(), 2, "one atomic per console wave");
+            // Each wave's base: the old value of the atomic its host wave (threads 32 w..) made.
+            let base = |w: usize| got.lds_atomics.iter().find(|a| a.0 / 32 == w).unwrap().2;
+            for (lane, &x) in got.output.iter().enumerate() {
+                let want = if lanes.contains(&(lane % 64)) { base(lane / 64) } else { 7 };
+                assert_eq!(x, want, "lane {lane}");
+            }
+        }
+    }
+}
+
+#[test]
+fn single_wave_lockstep_lds_barriers_keep_their_uav_fence() {
+    let body = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xD834_0000, 0x0000_0001, // ds_write_b32 v1, v0
+        0xD8D8_0004, 0x0200_0001, // ds_read_b32 v2, v1 offset:4
+    ];
+    let native = body_native(&body, 64, 512);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let p = super::lockstep::branches(&p);
+    let st = structure::lockstep(&p).unwrap();
+    let lowered = lower_structured(
+        &native, &p, &st, super::Options { wave32_host: true, ..Default::default() },
+    ).unwrap();
+    assert!(lowered.split_barriers > 0);
+    assert!(lowered.uav_fences >= lowered.split_barriers);
+}
+
+#[test]
+fn multi_wave_divergent_lds_is_refused_on_the_fast_path_and_runs_in_paired_lockstep() {
+    let body = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x3A06_02FF,
+        0x0000_0080, // v_xor_b32 v3, 0x80, v1
+        0x2C0C_0086, // v_lshrrev_b32 v6, 6, v0
+        0x3608_0081, // v_and_b32 v4, 1, v0
+        0x4A08_0D04, // v_add_nc_u32 v4, v4, v6
+        0x7E0A_0300, // v_mov_b32 v5, v0
+        0xD834_0000,
+        0x0000_0501, // ds_write_b32 v1, v5
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0x7D8A_0880, // loop: v_cmp_ne_u32 vcc, 0, v4
+        0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+        0xBF88_0008, // s_cbranch_execz +8
+        0xD8D8_0000,
+        0x0200_0003, // ds_read_b32 v2, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A0A_0505, // v_add_nc_u32 v5, v5, v2
+        0xD834_0000,
+        0x0000_0501, // ds_write_b32 v1, v5
+        0x4A08_08C1, // v_add_nc_u32 v4, -1, v4
+        0xBF82_FFF5, // s_branch loop
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x7E04_0305, // v_mov_b32 v2, v5
+    ];
+    let fast_only = super::Options {
+        wave32_host: true,
+        no_if_convert: true,
+        no_sync_loops: true,
+        no_comm_waves: true,
+        ..Default::default()
+    };
+    let err = lower_body_options(&body, 128, 512, fast_only)
+        .err()
+        .expect("unsynced multi-wave intra-wave LDS must be refused on the fast path");
+    assert!(
+        err.to_string().contains("LDS shared in a wave the host splits, in divergent code"),
+        "{err}"
+    );
+
+    let trips = |i: usize| (i & 1) + (i >> 6);
+    let (mut acc, mut lds): (Vec<u32>, Vec<u32>) = ((0..128).collect(), (0..128).collect());
+    for trip in 0..2 {
+        let on: Vec<usize> = (0..128).filter(|&i| trips(i) > trip).collect();
+        let read: Vec<u32> = on.iter().map(|&i| lds[i ^ 32]).collect();
+        for (&i, r) in on.iter().zip(read) {
+            acc[i] += r;
+            lds[i] = acc[i];
+        }
+    }
+
+    let paired = lower_body_options(
+        &body,
+        128,
+        512,
+        super::Options { wave32_host: true, paired_waves: true, ..Default::default() },
+    )
+    .unwrap();
+    for reverse in [false, true] {
+        let got = paired.values.as_ref().unwrap().run_paired(64, reverse);
+        assert_eq!(got.output, acc, "paired reverse={reverse}");
+    }
+
+    let scheduled = lower_body_options(
+        &body,
+        128,
+        512,
+        super::Options { wave32_host: true, ..Default::default() },
+    )
+    .unwrap();
+    assert!(scheduled.synchronized);
+    assert!(scheduled.split_barriers > 0);
+    assert_eq!(scheduled.uav_fences, 0, "the split-LDS retry orders only LDS without a title barrier");
+    for reverse in [false, true] {
+        let got = scheduled.values.as_ref().unwrap().run(128, &[], reverse);
+        assert_eq!(got.output, acc, "scheduled reverse={reverse}");
+    }
+}
+
+#[test]
+fn paired_lds_fences_a_join_read_after_an_else_read_and_clears_after_s_barrier() {
+    // Lane 0 of each wave writes 77 in the `then` arm while the other lanes read LDS in the
+    // `else` arm (`lds_last == Some(false)` in RPO order), then all lanes read wave-base slot 0
+    // at the join. Without resetting `lds_last` at block entries, `reverse = true` lets threads
+    // 1..31 read slot 0 at the join before thread 0 writes 77.
+    let body = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x360C_00BF, // v_and_b32 v6, 63, v0 (lane in wave)
+        0x2C0E_0086, // v_lshrrev_b32 v7, 6, v0 (wave id)
+        0x340E_0E88, // v_lshlrev_b32 v7, 8, v7 (wave base byte offset: 64 * 4 * w)
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xD834_0000,
+        0x0000_0501, // ds_write_b32 v1, v5
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000,
+        0x0400_0001, // ds_read_b32 v4, v1 (immediately after s_barrier)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7D84_0C80, // v_cmp_eq_u32 vcc, 0, v6
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0004, // s_cbranch_execz else (+4)
+        0x7E0A_02FF,
+        77, // v_mov_b32 v5, 77
+        0xD834_0000,
+        0x0000_0507, // ds_write_b32 v7, v5
+        0x8AFE_7E0C, // else: s_andn2_b64 exec, s[12:13], exec
+        0xBF88_0003, // s_cbranch_execz join (+3)
+        0xD8D8_0000,
+        0x0400_0001, // ds_read_b32 v4, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBEFE_040C, // join: s_mov_b64 exec, s[12:13]
+        0xD8D8_0000,
+        0x0200_0007, // ds_read_b32 v2, v7
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    let paired = lower_body_options(
+        &body,
+        128,
+        512,
+        super::Options { wave32_host: true, paired_waves: true, ..Default::default() },
+    )
+    .unwrap();
+    for reverse in [false, true] {
+        let got = paired.values.as_ref().unwrap().run_paired(64, reverse);
+        assert_eq!(got.barriers, 9, "no extra lds_fence immediately after s_barrier");
+        assert_eq!(got.output, vec![77; 128], "reverse={reverse}");
+    }
+}
+
+#[test]
+fn commutative_non_returning_lds_atomics_between_barriers_keep_the_fast_path() {
+    // Multi-wave loop clearing LDS, syncing with `s_barrier`, accumulating via multiple
+    // non-returning `ds_add_u32` ops under a divergent branch, syncing with `s_barrier`, and
+    // reading the sum. Non-returning `ds_add_u32`s commute across host halves without extra fences.
+    let body = [
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0xBE8E_0382, // s_mov_b32 s14, 2
+        0xD834_0000,
+        0x0000_0101, // loop: ds_write_b32 v1, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x3608_0081, // v_and_b32 v4, 1, v0
+        0x7D84_0880, // v_cmp_eq_u32 vcc, 0, v4
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0004, // s_cbranch_execz +4
+        0xD800_0000,
+        0x0000_0501, // ds_add_u32 v1, v5
+        0xD800_0000,
+        0x0000_0501, // ds_add_u32 v1, v5
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000,
+        0x0200_0001, // ds_read_b32 v2, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x800E_C10E, // s_add_u32 s14, s14, -1
+        0xBF07_800E, // s_cmp_lg_u32 s14, 0
+        0xBF85_FFEA, // s_cbranch_scc1 loop
+    ];
+    let fast_only = super::Options {
+        wave32_host: true,
+        no_if_convert: true,
+        no_sync_loops: true,
+        no_comm_waves: true,
+        ..Default::default()
+    };
+    let l = lower_body_options(&body, 128, 512, fast_only).unwrap();
+    assert!(!l.synchronized);
+    assert_eq!(l.split_barriers, 0);
+    assert_eq!(l.barriers, 3, "only the three title s_barriers");
+
+    // Mixing a non-commuting `ds_max_u32` in the same divergent phase must still be refused.
+    let mut mixed = body;
+    mixed[13] = 0xD81E_0000; // ds_max_u32 v1, v5
+    let err = lower_body_options(&mixed, 128, 512, fast_only)
+        .err()
+        .expect("mixed non-commuting atomics in divergent code must be refused");
+    assert!(
+        err.to_string().contains("LDS shared in a wave the host splits, in divergent code"),
+        "{err}"
+    );
+}
+
+/// A one-wave wave64 group on the fast path runs as two 32-lane host waves, so an LDS write after
+/// a read or another write of the other half's slot needs a barrier between them (write after
+/// read, write after write; #254). Two reads need none.
+#[test]
+fn split_wave_lds_writes_after_reads_and_writes_get_a_barrier() {
+    const SETUP: [u32; 4] = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0: lane i's slot
+        0x3A06_02FF,
+        0x0000_0080, // v_xor_b32 v3, 0x80, v1: lane i ^ 32's slot (the other half)
+        0x7E0A_0300, // v_mov_b32 v5, v0
+    ];
+    const READ_OTHER: [u32; 3] = [
+        0xD8D8_0000,
+        0x0200_0003, // ds_read_b32 v2, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    const WRITE_OWN: [u32; 2] = [
+        0xD834_0000,
+        0x0000_0501, // ds_write_b32 v1, v5
+    ];
+    const WRITE_OTHER: [u32; 2] = [
+        0xD834_0000,
+        0x0000_0503, // ds_write_b32 v3, v5
+    ];
+    let fast_only = super::Options {
+        wave32_host: true,
+        no_if_convert: true,
+        no_sync_loops: true,
+        no_comm_waves: true,
+        ..Default::default()
+    };
+    let war: Vec<u32> = [&SETUP[..], &READ_OTHER, &WRITE_OWN].concat();
+    let waw: Vec<u32> = [&SETUP[..], &WRITE_OWN, &WRITE_OTHER].concat();
+    let rar: Vec<u32> = [&SETUP[..], &READ_OTHER, &READ_OTHER].concat();
+    for (what, body, barriers) in [("write after read", &war, 1), ("write after write", &waw, 1), ("two reads", &rar, 0)] {
+        let l = lower_body_options(body, 64, 512, fast_only).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(l.split_barriers, barriers, "{what}");
+    }
+    // Behind a lane branch the same pairs take lockstep's form, which fences every LDS write on
+    // both sides (`lockstep::lds_barriers`), so they were already safe there.
+}
+
+/// A root constant whose first read is past a join (#272): one arm copies it away, clears its
+/// register and copies it back, so both edges bring the input itself, and nothing read it before.
+/// Root parameters are loaded on their first use; the join has to load it, or lockstep's paired
+/// form refused the program ("a join of mismatched values").
+#[test]
+fn a_root_constant_first_read_past_a_join_is_loaded_there() {
+    let words = [
+        0xBE8A_0300, // s_mov_b32 s10, s0 (the table's address)
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xF408_0105,
+        0xFA00_0000, // s_load_dwordx4 s[4:7], s[10:11], 0
+        0x9308_FF02,
+        128 * 4, // s_mul_i32 s8, 512, s2 (the group id)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF06_8002, // s_cmp_eq_u32 s2, 0
+        0xBF84_0003, // s_cbranch_scc0 +3
+        0xBE8C_0301, // s_mov_b32 s12, s1 (the root constant)
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xBE81_030C, // s_mov_b32 s1, s12
+        0x7E04_0201, // v_mov_b32 v2, s1
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0x4A06_0608, // v_add_nc_u32 v3, s8, v3
+        0xE070_1000,
+        0x8001_0203, // buffer_store_dword v2, v3, s[4:7], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 256,
+        layout: vec![
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 1, slot: 0 },
+        ],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1 | 1 << 7, threads: [128, 1, 1] }),
+        code: words.iter().flat_map(|w: &u32| w.to_le_bytes()).collect(),
+    };
+    let options = super::Options { wave32_host: true, paired_waves: true, ..Default::default() };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let q = super::lockstep::branches(&p);
+    let mut st = structure::lockstep(&q).unwrap();
+    st.paired = true;
+    let l = lower_structured(&native, &q, &st, options).unwrap();
+    const K: u32 = 0x0BAD_F00D;
+    for reverse in [false, true] {
+        let got = l.values.as_ref().unwrap().run_paired_with_user_data(64, reverse, &[0, K]);
+        assert_eq!(got.output, vec![K; 128], "reverse={reverse}");
+    }
 }

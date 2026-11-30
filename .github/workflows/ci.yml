@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+    # ready_for_review: a draft gets its first run when it is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main, dev]
 
@@ -9,14 +11,25 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A pull request's own runs supersede each other: a review run for a commit nobody will merge
+  # tells nobody anything, so the group is per ref and the newest run cancels the older.
+  # A push is not the same thing: its verdict is on a commit that is already on the branch, so
+  # cancelling it leaves the branch's state unknown (#259: 41 of 59 push runs on dev were
+  # cancelled, and 3 failures stayed red for up to half an hour because the runs that would have
+  # shown them were replaced). Push runs therefore get a group of their own per commit and queue
+  # on the runner instead of replacing each other.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   macos-scripts:
+    # Drafts don't run CI: one runner serves every pull request, and most open ones are drafts
+    # pushed to many times (29/11: 36 of 40 open, jobs waiting 36 min on median for 3 min of work).
+    # Run `tools/macos/verify.sh full` locally while it is a draft; mark it ready for the CI run.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: [self-hosted, macOS, ARM64]
     steps:
       - uses: actions/checkout@v5
@@ -46,6 +59,7 @@ jobs:
         run: /bin/bash tools/corpus/compare.sh --self-test
 
   check:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 60
     steps:

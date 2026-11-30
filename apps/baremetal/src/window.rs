@@ -265,10 +265,26 @@ unsafe fn key_event(event: *mut AnyObject) -> bool {
     if flags & (1 << 20) != 0 {
         return false;
     }
+    // F9 (kVK_F9) opens a pass-trace window instead of reaching the title
+    // (`BAREMETAL_TRACE_PASSES_KEY=1`, docs/native-host-2.md).
+    if code == 101 && pass_key_on() {
+        // A held key repeats its key-down: only the first opens a window.
+        // SAFETY: `isARepeat` is valid on key-down events.
+        if kind == 10 && !unsafe { msg_send![event, isARepeat] } {
+            baremetal_gpu::native::pass_key();
+        }
+        return true;
+    }
     if let Some(vk) = virtual_key(code) {
         baremetal_hle::modules::gameinput::set_live_key(vk, kind == 10);
     }
     true
+}
+
+/// `BAREMETAL_TRACE_PASSES_KEY=1`, read once.
+fn pass_key_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_PASSES_KEY"))
 }
 
 /// The controller `poll_controller` read last (its address, 0 for none), so
@@ -430,27 +446,30 @@ unsafe fn poll_controller() {
     }
 }
 
-/// The window title's frame rate and frame times, refreshed twice a second.
+const FPS_REFRESH_SECONDS: f64 = 0.5;
+
+/// One sample of game presents for both the window title and the HUD.
+struct FrameSample {
+    /// Unavailable until the game has issued its first present.
+    fps: Option<f64>,
+    worst_ms: f64,
+}
+
 #[derive(Default)]
-struct TitleStats {
+struct FrameStats {
     since: Option<(std::time::Instant, u64)>,
 }
 
-impl TitleStats {
-    fn update(&mut self) -> Option<String> {
-        let now = std::time::Instant::now();
-        let secs = self.since.map(|(then, _)| now.duration_since(then).as_secs_f64());
-        if secs.is_some_and(|s| s < 0.5) {
-            // Not before: reading the stats resets the worst frame time.
+impl FrameStats {
+    fn sample(&mut self, now: std::time::Instant, read: impl FnOnce() -> (u64, f64)) -> Option<FrameSample> {
+        if self.since.is_some_and(|(then, _)| now.duration_since(then).as_secs_f64() < FPS_REFRESH_SECONDS) {
+            // Reading the stats resets the worst frame time.
             return None;
         }
-        let (frames, worst_ms) = baremetal_gpu::native::frame_stats();
-        let (Some(secs), Some((_, before))) = (secs, self.since) else {
-            self.since = Some((now, frames));
-            return None;
-        };
-        self.since = Some((now, frames));
-        Some(title_text(frames - before, secs, worst_ms))
+        let (frames, worst_ms) = read();
+        let (then, before) = self.since.replace((now, frames))?;
+        let fps = (frames > 0).then(|| (frames - before) as f64 / now.duration_since(then).as_secs_f64());
+        Some(FrameSample { fps, worst_ms })
     }
 }
 
@@ -459,28 +478,16 @@ impl TitleStats {
 fn title_text_for(
     console: baremetal_hle::console::Console,
     commit: &str,
-    frames: u64,
-    secs: f64,
+    fps: f64,
     worst_ms: f64,
 ) -> String {
     let prefix = window_prefix(console, commit);
-    if frames == 0 {
+    if fps == 0.0 {
         return format!("{prefix}  |  0 fps");
     }
-    let fps = frames as f64 / secs;
     format!(
         "{prefix}  |  {fps:.1} fps  |  {:.1} ms avg  |  {worst_ms:.1} ms worst",
         1000.0 / fps
-    )
-}
-
-fn title_text(frames: u64, secs: f64, worst_ms: f64) -> String {
-    title_text_for(
-        baremetal_hle::console::current(),
-        env!("BAREMETAL_GIT_COMMIT"),
-        frames,
-        secs,
-        worst_ms,
     )
 }
 
@@ -548,12 +555,20 @@ impl Bar {
 /// Runs the loop until `finished`, or the window is gone.
 unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
-    let mut stats = TitleStats::default();
+    let mut stats = FrameStats::default();
     // SAFETY: the window's content view hosts our layer (`open`).
     let layer: *mut AnyObject = unsafe {
         let view: *mut AnyObject = msg_send![window, contentView];
         msg_send![view, layer]
     };
+    let mut hud = None;
+    if baremetal_core::env_on("BAREMETAL_STATS_HUD") {
+        unsafe extern "C" {
+            fn bm_stats_attach(window: *const AnyObject) -> *mut AnyObject;
+        }
+        // SAFETY: the live window and its retained content view own the HUD throughout this loop.
+        hud = Some(unsafe { bm_stats_attach(window) });
+    }
     let mut bar: Option<(Bar, std::time::Instant)> = None;
     loop {
         let go_on = autoreleasepool(|_| {
@@ -571,6 +586,13 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                 ];
                 if !event.is_null() && !key_event(event) {
                     let _: () = msg_send![app, sendEvent: event];
+                }
+                let sample = stats.sample(std::time::Instant::now(), baremetal_gpu::native::frame_stats);
+                if let (Some(view), Some(sample)) = (hud, &sample) {
+                    unsafe extern "C" {
+                        fn bm_stats_update(view: *mut AnyObject, fps: f64);
+                    }
+                    bm_stats_update(view, sample.fps.unwrap_or(-1.0));
                 }
                 let key: Bool = msg_send![window, isKeyWindow];
                 if !key.as_bool() {
@@ -600,7 +622,13 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                         if let Some((b, _)) = bar.take() {
                             b.remove();
                         }
-                        if let Some(title) = stats.update() {
+                        if let Some(sample) = sample {
+                            let title = title_text_for(
+                                baremetal_hle::console::current(),
+                                env!("BAREMETAL_GIT_COMMIT"),
+                                sample.fps.unwrap_or(0.0),
+                                sample.worst_ms,
+                            );
                             let _: () = msg_send![window, setTitle: &*NSString::from_str(&title)];
                         }
                     }
@@ -656,20 +684,36 @@ mod tests {
     fn title_shows_console_commit_fps_and_frame_times() {
         use baremetal_hle::console::Console;
         assert_eq!(
-            super::title_text_for(Console::SeriesS, "41d6563", 30, 1.0, 50.0),
+            super::title_text_for(Console::SeriesS, "41d6563", 30.0, 50.0),
             "baremetal  |  Series S (41d6563)  |  30.0 fps  |  33.3 ms avg  |  50.0 ms worst"
         );
         assert_eq!(
-            super::title_text_for(Console::SeriesX, "41d6563", 0, 0.5, 0.0),
+            super::title_text_for(Console::SeriesX, "41d6563", 0.0, 0.0),
             "baremetal  |  Series X (41d6563)  |  0 fps"
         );
         assert_eq!(
-            super::title_text_for(Console::SeriesS, "unknown", 0, 0.5, 0.0),
+            super::title_text_for(Console::SeriesS, "unknown", 0.0, 0.0),
             "baremetal  |  Series S  |  0 fps"
         );
     }
 
     use super::*;
+
+    #[test]
+    fn hud_and_title_sample_game_presents_through_startup_playback_and_stalls() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut stats = FrameStats::default();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(stats.sample(start, || (0, 0.0)).is_none());
+        assert!(stats.sample(at(499), || panic!("early read resets worst frame time")).is_none());
+        assert_eq!(stats.sample(at(500), || (0, 0.0)).unwrap().fps, None);
+        let playing = stats.sample(at(1000), || (15, 38.0)).unwrap();
+        assert_eq!(playing.fps, Some(30.0));
+        assert_eq!(playing.worst_ms, 38.0);
+        assert_eq!(stats.sample(at(1500), || (15, 0.0)).unwrap().fps, Some(0.0));
+        assert_eq!(stats.sample(at(2500), || (37, 50.0)).unwrap().fps, Some(22.0));
+    }
 
     #[test]
     fn keys_map_to_the_pad_keys() {

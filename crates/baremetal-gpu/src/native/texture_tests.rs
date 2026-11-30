@@ -254,6 +254,86 @@ fn a_texture_blank_for_thousands_of_submissions_is_still_probed() {
     });
 }
 
+/// What the submission's probes (not the scanner) find written, over enough rounds to reach every
+/// texture another test left. All that was found is uploaded only at the end, so a mark of the
+/// scanner's cannot hide a probe's.
+fn found_by_probes(t: &mut glue::MetalTitle) -> std::collections::HashSet<usize> {
+    let (mut found, mut jobs) = (std::collections::HashSet::new(), Vec::new());
+    for _ in 0..64 {
+        let (initial, probes) = t.probe_jobs();
+        let written = t.apply_probes(crate::native::textures::read_probes(probes));
+        found.extend(written.iter().map(|j| j.key));
+        jobs.extend(initial);
+        jobs.extend(written);
+    }
+    t.sync(jobs);
+    found
+}
+
+/// A movie's planes made over old bytes (memory the title uses again) are not blank at their first
+/// upload. Each is still probed until it is first written, however long that takes and whenever the
+/// others are: left to the scanner, its old bytes show as noise for as long as a round takes. Once
+/// written it cools as any other.
+#[test]
+fn planes_made_over_old_bytes_are_probed_until_each_is_written() {
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    const STRIDE: usize = 256 << 10;
+    let Some(pool) = pool(9370, 3 * STRIDE / page_size() + 1) else { return };
+    pool.write(0, &vec![0x5Au8; 3 * STRIDE]);
+    let keys: Vec<usize> = [(128, 128), (256, 256), (128, 128)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, size)| crate::resource::test_texture_at(pool.va(i * STRIDE), size, 1, 61, Swizzle::LINEAR.0, 0) as usize)
+        .collect();
+    let sizes: Vec<usize> = keys.iter().map(|&k| crate::resource::texture_info(k as _).unwrap().size).collect();
+    assert!(sizes.iter().all(|&n| n <= STRIDE));
+    with_title(|t| {
+        assert!(keys.iter().all(|&k| t.realize(k)));
+        for _ in 0..2000 {
+            t.sync_dirty();
+        }
+        assert!(keys.iter().all(|&k| t.uploads_of(k) == 1), "the first upload, of the old bytes");
+        for i in 0..3 {
+            pool.write(i * STRIDE, &vec![0x11 * (i as u8 + 1); sizes[i]]);
+            let found = found_by_probes(t);
+            assert!(found.contains(&keys[i]), "plane {i} is found by a probe, not left to the scanner");
+            assert!(keys[i + 1..].iter().all(|k| !found.contains(k)), "the planes not written yet are not");
+            assert_eq!(t.uploads_of(keys[i]), 2, "plane {i} is uploaded again");
+        }
+        for _ in 0..=crate::native::textures::HOT + 1 {
+            t.sync_dirty_without_probe_deadline();
+        }
+        assert!(keys.iter().all(|k| !t.hot_keys.contains(k)), "written once, they cool");
+    });
+}
+
+/// Textures of other kinds made over old bytes are left to the scanner until they are written: the
+/// world streams thousands, and all of them probed would take the time the others' probes need.
+#[test]
+fn other_textures_made_over_old_bytes_are_left_to_the_scanner() {
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    const STRIDE: usize = 256 << 10;
+    // Four bytes a texel, a mip chain, blocks, and one shaders may write (0x4).
+    let kinds = [(1, 28, 0), (3, 61, 0), (1, 80, 0), (1, 61, 0x4)];
+    let Some(pool) = pool(9371, kinds.len() * STRIDE / page_size() + 1) else { return };
+    pool.write(0, &vec![0x5Au8; kinds.len() * STRIDE]);
+    let keys: Vec<usize> = kinds
+        .into_iter()
+        .enumerate()
+        .map(|(i, (mips, format, flags))| {
+            crate::resource::test_texture_at(pool.va(i * STRIDE), (128, 128), mips, format, Swizzle::LINEAR.0, flags) as usize
+        })
+        .collect();
+    with_title(|t| {
+        assert!(keys.iter().all(|&k| t.realize(k)));
+        t.sync_dirty_without_probe_deadline();
+        for (k, kind) in keys.iter().zip(kinds) {
+            assert_eq!(t.uploads_of(*k), 1, "{kind:?}: the first upload");
+            assert!(!t.hot_keys.contains(k) && !t.blank_keys.contains(k), "{kind:?} is probed");
+        }
+    });
+}
+
 /// A blank texture written in the same submission as other blank textures is still probed in it:
 /// one leaving the round after the wrap moved the last key into its place, which was probed a
 /// second time if the round had probed it already, and the key just before the round's start not
@@ -453,6 +533,163 @@ fn hot_textures_cool_by_submissions_even_when_probe_round_is_capped() {
         pool.write((N - 1) * STRIDE, &vec![0xCCu8; size]);
         t.sync_dirty_without_probe_deadline();
         assert_eq!(t.uploads_of(refreshed), 4, "still-hot texture is probed on the next submission");
+    });
+}
+
+/// #229: a 4 MiB A8 glyph atlas rewritten in place goes minutes between new strings while world
+/// streaming fills `hot_keys` past a submission's probe budget and dozens of small static A8 UI
+/// masks load ahead of it at boot. Even after `HOT` submissions and repeated idle probes, a new
+/// glyph written outside the sampled pages must reach the host at the next submission, on both the
+/// off-lock and locked probe paths.
+#[test]
+fn a_glyph_written_into_a_4_mib_atlas_long_after_its_last_change_uploads_next_submission() {
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    const SMALL_A8: usize = 32;
+    const SMALL_STRIDE: usize = 4096;
+    const ATLAS_OFF: usize = SMALL_A8 * SMALL_STRIDE;
+    const ATLAS: usize = 2048 * 2048;
+    const RGBA_OFF: usize = ATLAS_OFF + ATLAS;
+    const RGBA_SIZE: usize = 512 * 512 * 4;
+    const STREAMED_OFF: usize = RGBA_OFF + RGBA_SIZE;
+    const STREAMED: usize = 96;
+    const STRIDE: usize = 16 << 10;
+    let total = STREAMED_OFF + STREAMED * STRIDE;
+    let Some(pool) = pool(9199, total / page_size() + 2) else { return };
+    // 32 small static A8 UI masks loaded non-blank ahead of the 4 MiB glyph atlas (26 observed at
+    // boot in the title): #258 keeps them sampled in `hot_keys` until a first write, and they must
+    // not enter `glyph_keys` or crowd whole probes of the 2048x2048 atlas.
+    for i in 0..SMALL_A8 {
+        pool.write(i * SMALL_STRIDE, &[0x80u8; 64 * 64]);
+    }
+    let small_icons: Vec<usize> = (0..SMALL_A8)
+        .map(|i| crate::resource::test_texture_at(pool.va(i * SMALL_STRIDE), (64, 64), 1, 65, Swizzle::LINEAR.0, 0) as usize)
+        .collect();
+    // DXGI 65 (A8_UNORM), 2048x2048, single mip: 4 MiB, as the UI text atlas is.
+    let atlas = crate::resource::test_texture_at(pool.va(ATLAS_OFF), (2048, 2048), 1, 65, Swizzle::LINEAR.0, 0) as usize;
+    let rgba_atlas = crate::resource::test_texture_at(pool.va(RGBA_OFF), (512, 512), 1, 28, Swizzle::LINEAR.0, 0) as usize;
+    let streamed: Vec<usize> = (0..STREAMED)
+        .map(|i| crate::resource::test_texture_at(pool.va(STREAMED_OFF + i * STRIDE), (64, 64), 1, 28, Swizzle::LINEAR.0, 0) as usize)
+        .collect();
+    with_title(|t| {
+        for &k in &small_icons {
+            assert!(t.realize(k));
+        }
+        assert!(t.realize(atlas));
+        for &k in &streamed {
+            assert!(t.realize(k));
+        }
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(atlas), 1, "initial blank upload");
+
+        // First glyph packed near the top of the blank 4 MiB atlas (page 3, missed by `probe_nonzero`'s
+        // middle sample) must upload on the next frame, and a second glyph at page 5 on the frame
+        // after (using explicit frame numbers so earlier `frame::tests` cannot leave a non-zero
+        // `frame::current()` frozen across submissions).
+        let test_frame = std::cell::Cell::new(crate::frame::current().saturating_add(1000));
+        let next_frame = || {
+            let f = test_frame.get() + 1;
+            test_frame.set(f);
+            f
+        };
+        pool.write(ATLAS_OFF + 3 * 4096 + 128, &[0xE0u8; 32]);
+        let submit_offlock = |t: &mut crate::native::glue::MetalTitle| {
+            let (mut jobs, snap) = t.probe_jobs_for_frame(next_frame());
+            let res = crate::native::textures::read_probes(snap);
+            let extra = t.apply_probes(res);
+            let mut seen: std::collections::HashSet<_> = jobs.iter().map(|j| j.key).collect();
+            jobs.extend(extra.into_iter().filter(|j| seen.insert(j.key)));
+            t.sync(jobs);
+        };
+        submit_offlock(t);
+        assert_eq!(t.uploads_of(atlas), 2, "first glyph into blank atlas uploads on next frame");
+        pool.write(ATLAS_OFF + 5 * 4096 + 128, &[0xE0u8; 32]);
+        submit_offlock(t);
+        assert_eq!(t.uploads_of(atlas), 3, "second glyph batch uploads on next frame");
+
+        // Streamed textures become hot after the atlas, filling `hot_keys` past `MIN_SYNC_HOT`.
+        let full = vec![0x5Au8; 64 * 64 * 4];
+        for i in 0..STREAMED {
+            pool.write(STREAMED_OFF + i * STRIDE, &full);
+        }
+        t.sync_dirty_without_probe_deadline();
+
+        // Long quiet spell: advance `sync_serial` well past `HOT` (`dirty_jobs`) and run 16 full
+        // probe rounds past `WHOLE_BACKOFF_MAX` without spending minutes in unoptimized debug
+        // hashing on 4 MiB * 2,500 rounds.
+        let age_past_hot = |t: &mut crate::native::glue::MetalTitle| {
+            for _ in 0..(crate::native::textures::HOT as usize + 16) {
+                let d = t.dirty_jobs();
+                t.sync(d);
+            }
+        };
+        age_past_hot(t);
+        for _ in 0..16 {
+            submit_offlock(t);
+        }
+        assert!(
+            small_icons.iter().all(|k| !t.glyph_keys.contains(k)),
+            "small static A8 masks must not enter glyph_keys or crowd whole glyph probes"
+        );
+        assert!(t.glyph_keys.contains(&atlas), "2048x2048 A8 atlas stays in glyph_keys");
+        for i in 0..STREAMED {
+            pool.write(STREAMED_OFF + i * STRIDE, &vec![0x6Bu8; 64 * 64 * 4]);
+        }
+        t.sync_dirty_without_probe_deadline();
+        t.hot_cursor = 0;
+
+        // Write a new glyph at row 241, x 815 (page 120, outside all 8 sampled windows): must
+        // reach the host at the very next submission on the off-lock path.
+        pool.write(ATLAS_OFF + 241 * 2048 + 815, &[0xFFu8; 24]);
+        submit_offlock(t);
+        assert_eq!(t.uploads_of(atlas), 4, "off-lock path uploads new glyph at the next submission");
+
+        // And on the locked reference path after another quiet spell past `HOT`.
+        age_past_hot(t);
+        for _ in 0..16 {
+            let jobs = t.sync_jobs_within_for_frame(Some(std::time::Duration::ZERO), next_frame());
+            t.sync(jobs);
+        }
+        for i in 0..STREAMED {
+            pool.write(STREAMED_OFF + i * STRIDE, &vec![0x7Cu8; 64 * 64 * 4]);
+        }
+        t.sync_dirty_without_probe_deadline();
+        t.hot_cursor = 0;
+
+        pool.write(ATLAS_OFF + 260 * 2048 + 900, &[0xEEu8; 24]);
+        let jobs = t.sync_jobs_within_for_frame(Some(std::time::Duration::ZERO), next_frame());
+        t.sync(jobs);
+        assert_eq!(t.uploads_of(atlas), 5, "locked path uploads new glyph on next frame");
+
+        // Also cover a non-A8 (RGBA8) single-mip glyph cache identified by `GLYPH_CACHE_REWRITES`.
+        t.texture_released(atlas);
+        pool.write(RGBA_OFF, &vec![0u8; RGBA_SIZE]);
+        assert!(t.realize(rgba_atlas));
+        t.sync_dirty_without_probe_deadline();
+        pool.write(RGBA_OFF, &vec![0x11u8; RGBA_SIZE]);
+        t.sync_dirty_without_probe_deadline();
+        for (page, expected) in [(3usize, 3u64), (5, 4)] {
+            pool.write(RGBA_OFF + page * 4096 + 64, &[0xA5u8; 32]);
+            let uploaded = (0..=2 * crate::native::textures::WHOLE_EVERY as usize).any(|_| {
+                t.sync_dirty_without_probe_deadline();
+                t.uploads_of(rgba_atlas) == expected
+            });
+            assert!(uploaded);
+        }
+        age_past_hot(t);
+        for _ in 0..16 {
+            submit_offlock(t);
+        }
+        pool.write(RGBA_OFF + 7 * 4096 + 64, &[0x5Au8; 32]);
+        submit_offlock(t);
+        assert_eq!(t.uploads_of(rgba_atlas), 5, "RGBA8 glyph cache uploads at the next submission");
+
+        t.texture_released(rgba_atlas);
+        for k in small_icons {
+            t.texture_released(k);
+        }
+        for k in streamed {
+            t.texture_released(k);
+        }
     });
 }
 
@@ -3181,7 +3418,7 @@ fn views_of_one_texture_share_one_copy_counted_once() {
     }
     let a = t.texture_of(key).unwrap();
     assert!(std::rc::Rc::ptr_eq(&a, &t.texture_of(key).unwrap()), "one host texture");
-    assert_eq!(t.budget.live, info.size as u64, "counted once, all mips");
+    assert_eq!(t.budget.live, t.textures[&key].host_bytes, "counted once, all mips");
 }
 
 /// Views of memory the title placed itself are keyed by address and resource description, not
@@ -3225,21 +3462,23 @@ fn textures_over_one_memory_each_hold_a_copy_of_their_own() {
     }
     let (ta, tb, tc) = (t.texture_of(a as usize).unwrap(), t.texture_of(b as usize).unwrap(), t.texture_of(kc).unwrap());
     assert!(!std::rc::Rc::ptr_eq(&ta, &tb) && !std::rc::Rc::ptr_eq(&ta, &tc), "three host textures");
-    let counted = (ia.size + ib.size + ic.size) as u64;
+    let counted = t.textures[&(a as usize)].host_bytes
+        + t.textures[&(b as usize)].host_bytes
+        + t.textures[&kc].host_bytes;
     assert_eq!(t.budget.live, counted);
     let under = distinct_bytes(vec![(ia.memory as usize, ia.size), (ib.memory as usize, ib.size), (ic.memory as usize, ic.size)]);
     assert_eq!(under, ia.size as u64, "all three lie in the first one's 16 KiB");
     assert!(counted > under);
     assert_eq!(t.memory_under_copies(), (under, 0), "what the trace logs");
-    // The same pool pages mapped at a second title address: a texture there is over the same
-    // bytes, and counts once too.
+    // The same pool pages mapped at a second title address: an identical texture there shares
+    // the first host texture (until either address is remapped), and counts once.
     let info = PoolInfo { id: 9141, base: pool.mem.primary as usize, len: pool.mem.len, memory_entry: None };
     t.host.memory().mapped(pool.mem.primary as usize, pool.mem.len, &info, 0);
     let d = crate::resource::test_texture_at(pool.mem.primary as u64, (64, 64), 1, 28, Swizzle::LINEAR.0, 0);
     let id = crate::resource::texture_info(d).unwrap();
     t.texture_created(d as usize, id.clone());
     assert!(t.realize(d as usize));
-    assert_eq!(t.budget.live, counted + id.size as u64);
+    assert_eq!(t.budget.live, counted, "VA alias over same pool offset shares one host texture");
     assert_eq!(t.memory_under_copies(), (under, 0), "one memory at two addresses");
 }
 
@@ -3503,6 +3742,34 @@ fn a_placed_compressed_view_over_plain_texels_the_gpu_writes_gets_them_copied() 
     glue::resource_released(object);
 }
 
+/// The bindless draw-source scan asks `entry_texture` of every shader-resource view a heap-indexed
+/// draw's words name, a few hundred a world frame (#345). It answers as `texture_info` does, and
+/// builds a description's console layout once, not at each question (about 80 us each under
+/// Rosetta, 27 ms a world frame).
+#[test]
+fn entry_texture_of_a_shader_view_builds_its_layout_once() {
+    use crate::descriptor::View;
+    let Some((t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 2 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 2).unwrap();
+    let texture = crate::resource::test_texture_at(pool.va(0), (512, 256), 10, 28, Swizzle::SW_64KB_D.0, 0);
+    let buffer = crate::resource::test_buffer_at(pool.va(0x8000), 256);
+    crate::descriptor::record(at, View::Shader(texture as usize, None));
+    crate::descriptor::record(at + 32, View::Shader(buffer as usize, None));
+    assert_eq!(t.host.entry_texture(&heap, 0), Some((texture as usize, None)), "a texture");
+    assert_eq!(t.host.entry_texture(&heap, 1), None, "a buffer");
+    let built = crate::resource::LAYOUTS_BUILT.with(std::cell::Cell::get);
+    for _ in 0..8 {
+        assert_eq!(t.host.entry_texture(&heap, 0), Some((texture as usize, None)));
+    }
+    assert_eq!(crate::resource::LAYOUTS_BUILT.with(std::cell::Cell::get) - built, 0, "no layout built again");
+    for res in [texture, buffer] {
+        glue::resource_released(res);
+    }
+    drop(views);
+}
+
 /// `BAREMETAL_BAKE_SOURCES=1`: a draw that takes views from the heap at indices in its constants
 /// names a placed copy covered-clear gave up (its entry null): before the draw it is made again,
 /// its entry shows it, and it is kept from being given up again while such draws name it.
@@ -3537,10 +3804,17 @@ fn a_heap_indexed_draw_gets_back_a_covered_texture_its_constants_name() {
     assert!(t.heap_read_lately(key));
     // Marked covered again, it is not given up while such draws name it.
     t.covered.insert(key, 1);
+    // Protected as heap-read, it is skipped by give_up_covered whatever the lists name, so it
+    // does not need the names path (it used to send every submission down it).
+    assert!(!t.covered_needs_names(), "a heap-read covered copy needs no names");
     let _ = t.sync_jobs();
     assert!(t.host.texture_at(key).is_some(), "kept");
     let again = t.heap_draw_sources(&heap, &indices, "test");
     assert_eq!((again.textures, again.null), (1, 0));
+    // Once its heap-read stamp is older than HEAP_READ_KEEP submissions, it may be given up
+    // again, and the names are wanted for it.
+    t.sync_serial += super::super::textures::HEAP_READ_KEEP + 2;
+    assert!(t.covered_needs_names(), "an unprotected covered copy needs the names");
     drop(views);
 }
 
@@ -3778,4 +4052,131 @@ fn a_texture_made_in_layout_undefined_is_gpu_owned_until_the_cpu_writes_it() {
     for res in [owned, common] {
         slot::<extern "system" fn(This) -> u32>(res, 0x10)(res);
     }
+}
+
+/// Submission sync (`keep_heap_draw_sources` + `sync_dirty`, #230) revives covered placed
+/// textures, mirrors raw CPU-copied bindless descriptors, re-mirrors stale bindless descriptors,
+/// and uploads their texels when a G-buffer/mesh draw (`ps_heap_access.unbounded = true`,
+/// `ps = None`) names their heap indices inside a bound-table CBV (`t0.10`) or small parameter SRV
+/// buffer (`sbuf0.3`).
+#[test]
+fn submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbufs() {
+    use crate::descriptor::View;
+    use crate::native::list::{Binding, NativeList, StageHeapAccess, StageHeapElem};
+    use baremetal_backend::resources::{
+        Cull, RenderPipelineDesc, Topology, VertexAttr, VertexFormat, VertexStream,
+    };
+    use std::rc::Rc;
+
+    let Some((mut t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 64 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 64).unwrap();
+
+    // 1) Slot 40 (outside bound table 0..16): a placed texture cleared by `cover_texture`.
+    let key_cov = budget_placed(&mut t, &pool, 0, 32, 0x44);
+    let info_cov = t.info_of(key_cov).unwrap().clone();
+    let res_cov = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words_cov = crate::resource::texture_desc(res_cov).unwrap();
+    assert_eq!(placed_srv(pool.va(0), &words_cov, at + 40 * 32), key_cov);
+    assert!(t.host.mirror(at + 40 * 32).unwrap());
+    t.host.cover_texture(key_cov);
+    t.texture_released(key_cov);
+    t.pending.insert(key_cov, info_cov);
+    assert_eq!(heap.shows_at(40), None);
+    assert_eq!(t.uploads_of(key_cov), 0);
+
+    // 2) Slot 50 (outside bound table 0..16): a placed texture whose record was byte-copied into
+    //    the heap without calling `mirror` (`mir=none`, never realized on the host yet).
+    pool.write(0x4000, &[0x77; 4096]);
+    let res_raw = crate::resource::test_texture_at(pool.va(0x4000), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words_raw = crate::resource::texture_desc(res_raw).unwrap();
+    let key_raw = placed_srv(pool.va(0x4000), &words_raw, at + 50 * 32);
+    assert_eq!(heap.shows_at(50), None);
+    assert_eq!(t.host.entry_mirror_status(&heap, 50, Some(key_raw)).1, "mir=none");
+
+    // 3) Slot 55 (outside bound table 0..16): a texture whose resource version became stale.
+    let key_stale = budget_placed(&mut t, &pool, 0x8000, 32, 0x99);
+    let res_stale = crate::resource::test_texture_at(pool.va(0x8000), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words_stale = crate::resource::texture_desc(res_stale).unwrap();
+    assert_eq!(placed_srv(pool.va(0x8000), &words_stale, at + 55 * 32), key_stale);
+    assert!(t.host.mirror(at + 55 * 32).unwrap());
+    let replacement = t.host.texture(&t.info_of(key_stale).unwrap().desc().unwrap()).unwrap();
+    t.host.register_texture(key_stale, &replacement);
+    assert_eq!(t.host.entry_mirror_status(&heap, 55, Some(key_stale)).1, "mir=ver_stale");
+
+    // Bound table 0:
+    // - `t0.10` is a 256-byte CBV at `pool.va(0xc000)` naming indices `40` (+0x38) and `55` (+0x3c).
+    // - `sbuf0.3` is a 288-byte SRV buffer at `pool.va(0xd000)` naming index `50` (+0x11c).
+    let mut cb_bytes = [0u8; 256];
+    cb_bytes[0x38..0x3c].copy_from_slice(&40u32.to_le_bytes());
+    cb_bytes[0x3c..0x40].copy_from_slice(&55u32.to_le_bytes());
+    pool.write(0xc000, &cb_bytes);
+    crate::descriptor::record(at + 10 * 32, View::Constant(pool.va(0xc000), 256));
+
+    let mut sb_bytes = [0u8; 288];
+    sb_bytes[0x11c..0x120].copy_from_slice(&50u32.to_le_bytes());
+    pool.write(0xd000, &sb_bytes);
+    let sb_key = at as usize ^ 0x3311;
+    t.host.register_buffer(sb_key, pool.va(0xd000), 288);
+    crate::descriptor::record(at + 3 * 32, View::Shader(sb_key, None));
+
+    let attrs = [
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+        VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+    ];
+    let dummy_pso = t
+        .host
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &super::fixture("tri_vs"),
+            ps: Some(&super::fixture("tri_ps")),
+            attributes: &attrs,
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
+            color: &[Format::Rgba8Unorm],
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_graphics_root_table(0, &heap, 0);
+    list.set_graphics_pipeline(&dummy_pso, Topology::Triangles);
+    list.set_graphics_binding(Some(Rc::new(Binding {
+        name: "gbuffer_test_230".into(),
+        heap: false,
+        ps: None,
+        ps_heap_access: Some(StageHeapAccess {
+            unbounded: true,
+            unbounded_writes: false,
+            bounded: vec![StageHeapElem::Table { slot: 0, offset: 3, writes: false }],
+        }),
+        ..Default::default()
+    })));
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+
+    // `pool.va(...)` is an unmapped synthetic title VA backed only by `PoolInfo::base`, so this
+    // also exercises `read_title_bytes`'s plain volatile loads through `with_linear_mapping`.
+    t.keep_heap_draw_sources(std::iter::once(&list));
+    t.sync_dirty_without_probe_deadline();
+
+    for (slot_idx, key) in [(40, key_cov), (50, key_raw), (55, key_stale)] {
+        assert!(!t.host.is_covered(key), "slot {slot_idx} should not remain covered");
+        assert_eq!(heap.shows_at(slot_idx), Some(key), "slot {slot_idx} must show its texture");
+        assert_eq!(
+            t.host.entry_mirror_status(&heap, slot_idx, Some(key)).1,
+            "mir=ok",
+            "slot {slot_idx} mirror must be current"
+        );
+        assert!(t.heap_read_lately(key), "slot {slot_idx} must stay protected as heap-read");
+    }
+    assert_eq!(t.uploads_of(key_cov), 1, "revived covered texture uploaded before draw");
+    assert_eq!(t.uploads_of(key_raw), 1, "unmirrored placed texture uploaded before draw");
+
+    for res in [res_cov, res_raw, res_stale] {
+        glue::resource_released(res);
+    }
+    crate::descriptor::forget(sb_key);
+    drop(views);
 }

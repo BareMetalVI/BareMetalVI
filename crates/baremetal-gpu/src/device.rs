@@ -447,7 +447,7 @@ static FUNCTIONS: Table<160> = {
     f[108] = resource::allocation_info2 as *const (); // 0x360
     f[127] = resource::create_committed3 as *const (); // 0x3f8
     f[133] = resource::create_at_address as *const (); // 0x428
-    Table::new(f)
+    Table::new("device", f)
 };
 
 #[cfg(test)]
