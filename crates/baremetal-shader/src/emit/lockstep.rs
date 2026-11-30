@@ -63,7 +63,7 @@ thread_local! {
     pub(super) static GROUP_LOOPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The lockstep translation of `p` (see the module).
+/// The lockstep translation of `p` (see the module); with `swaps`, of [`structure::lockstep_swaps`].
 pub(super) fn retry(
     c: &Container,
     native: &NativeProgram,
@@ -71,9 +71,10 @@ pub(super) fn retry(
     io: &Io,
     res: &Resources,
     options: Options,
+    swaps: bool,
 ) -> Result<HostShader, ShaderError> {
     let q = branches(p);
-    let mut st = structure::lockstep(&q)?;
+    let mut st = if swaps { structure::lockstep_swaps(&q)? } else { structure::lockstep(&q)? };
     if let StageIo::Cs(cs) = &native.io
         && cs.threads.iter().product::<u32>() > if native.wave64 { 64 } else { 32 }
     {

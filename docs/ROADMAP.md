@@ -48,7 +48,7 @@ Updated 28 November 2026. The roadmap is the issue tracker: every open problem i
 - [#128](../../../issues/128) Texture sync under the host lock: uploads, segments built twice and per-submission keep passes (~19-36 ms a world frame)
 - [#183](../../../issues/183) World compute aa1673493f23f77b refused: 33,792 bytes of threadgroup memory is over Metal's 32 KiB
 - [#184](../../../issues/184) Diagnostics gaps: refused mesh draws aren't attributed per pipeline, translation timing has no hash, profile keys mix device/list/queue slots
-- [#288](../../../issues/288) Lockstep: title barriers in loops whose trip count can't be proved alike across the group (17 programs)
+- [#288](../../../issues/288) Lockstep: title barriers in loops with a shared trip count (four of the original 17 now unroll, and two sorting programs reach a descriptor refusal)
 
 ## Not yet ranked
 
@@ -65,7 +65,7 @@ Picture and shaders:
 Loading and frame rate:
 
 - [#100](../../../issues/100) ExecuteIndirect translates a shader under the host lock; 170 KB compute shaders take 4 to 10 minutes and freeze the title
-- [#108](../../../issues/108) Pipeline lookups wait behind archive adds that hold the write lock for up to 45 s
+- [#108](../../../issues/108) Pipeline lookups wait behind archive adds that hold the write lock for up to 45 s (the wait ended with #206; what is left is lookups during an add missing the archive being added to)
 - [#109](../../../issues/109) Texture scanner: render targets are 71% of the bytes it reads each round
 
 Follow-ups of merged pull requests:
