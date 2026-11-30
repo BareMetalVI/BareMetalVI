@@ -1,7 +1,7 @@
 # The opening cutscene's outfit and black faces: textures the GPU makes at run time (28 November 2026)
 
 Follows "The opening cutscene's outfit" in `native-host.md`. The fault: in the diner cutscene
-Lucia wears the prison top (same garment, only the albedo differs), a waitress's head is black
+the player character wears the prison top (same garment, only the albedo differs), a waitress's head is black
 with its outlines visible, some materials come out exactly black from run to run. NOT FIXED: the
 switches below are off by default and no game run has judged them yet.
 
