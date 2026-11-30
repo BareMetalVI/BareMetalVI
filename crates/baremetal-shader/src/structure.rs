@@ -156,6 +156,9 @@ const MAX_MEET: usize = 1 << 16;
 /// HashMap resizes (e.g. 35 MB at 2^21 buckets) under concurrent compilation.
 const MAX_MEMO: usize = 1 << 18;
 
+/// Memoization key for [`Bools::share_uniform`]: canonicalized per-lane fact sets for two lanes.
+type ShareKey = (Vec<(Bool, bool)>, Vec<(Bool, bool)>);
+
 impl Bools {
     fn new() -> Self {
         Bools {
@@ -364,6 +367,116 @@ impl Bools {
             (true, false) => Some(false),
             _ => None,
         }
+    }
+
+    /// Whether some wave-wide assignment to every atom matching `is_uniform` allows one lane to
+    /// satisfy every `(b, holds)` in `a` and another lane (with possibly different non-uniform
+    /// atoms) to satisfy every `(b, holds)` in `b`. Returning `false` proves no single wave can
+    /// simultaneously satisfy both `a` and `b`. Conservatively returns `true` on budget overflow.
+    pub fn share_uniform(
+        &self,
+        a: &[(Bool, bool)],
+        b: &[(Bool, bool)],
+        is_uniform: &impl Fn(Atom) -> bool,
+    ) -> bool {
+        let mut budget = MAX_MEET;
+        self.share_uniform_in(
+            a.to_vec(),
+            b.to_vec(),
+            is_uniform,
+            &mut budget,
+            &mut HashSet::new(),
+        )
+    }
+
+    fn share_uniform_in(
+        &self,
+        mut a: Vec<(Bool, bool)>,
+        mut b: Vec<(Bool, bool)>,
+        is_uniform: &impl Fn(Atom) -> bool,
+        budget: &mut usize,
+        refuted: &mut HashSet<ShareKey>,
+    ) -> bool {
+        let fails = |&(x, holds): &(Bool, bool)| x == if holds { Bool::FALSE } else { Bool::TRUE };
+        if a.iter().any(fails) || b.iter().any(fails) {
+            return false;
+        }
+        a.retain(|&(x, _)| x != Bool::FALSE && x != Bool::TRUE);
+        a.sort_unstable();
+        a.dedup();
+        b.retain(|&(x, _)| x != Bool::FALSE && x != Bool::TRUE);
+        b.sort_unstable();
+        b.dedup();
+        if a.windows(2).any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
+            || b.windows(2).any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
+        {
+            return false;
+        }
+        if a.is_empty() && b.is_empty() {
+            return true;
+        }
+        if a.is_empty() {
+            return self.meet(&b);
+        }
+        if b.is_empty() {
+            return self.meet(&a);
+        }
+        let key = (a.clone(), b.clone());
+        if refuted.contains(&key) {
+            return false;
+        }
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        let top = |x: Bool| self.nodes[x.0 as usize].0;
+        let va = a.iter().map(|&(x, _)| top(x)).min().expect("not empty");
+        let vb = b.iter().map(|&(x, _)| top(x)).min().expect("not empty");
+        let uniform = |v: u32| is_uniform(self.atoms[v as usize]);
+        let split_side = |side: &[(Bool, bool)], v: u32, val: bool| -> Vec<(Bool, bool)> {
+            side.iter()
+                .map(|&(x, holds)| {
+                    let (lo, hi) = self.split(x, v);
+                    (if val { hi } else { lo }, holds)
+                })
+                .collect()
+        };
+        let shared = if !uniform(va) {
+            [false, true].into_iter().any(|val| {
+                self.share_uniform_in(
+                    split_side(&a, va, val),
+                    b.clone(),
+                    is_uniform,
+                    budget,
+                    refuted,
+                )
+            })
+        } else if !uniform(vb) {
+            [false, true].into_iter().any(|val| {
+                self.share_uniform_in(
+                    a.clone(),
+                    split_side(&b, vb, val),
+                    is_uniform,
+                    budget,
+                    refuted,
+                )
+            })
+        } else {
+            let v = va.min(vb);
+            [false, true].into_iter().any(|val| {
+                self.share_uniform_in(
+                    split_side(&a, v, val),
+                    split_side(&b, v, val),
+                    is_uniform,
+                    budget,
+                    refuted,
+                )
+            })
+        };
+        if !shared {
+            refuted.insert(key);
+        }
+        shared
     }
 
     /// Whether `m` agrees with `m` under `fixed` in every lane where `exec` holds:
@@ -982,6 +1095,10 @@ impl<'a> Lanes<'a> {
                 .read(Reg::S(code))
                 .map(|v| Some(Spilled::Value(v)))
                 .ok_or(()),
+            Operand::Const(253) => inst
+                .read(Reg::Scc)
+                .map(|v| Some(Spilled::Value(v)))
+                .ok_or(()),
             Operand::Const(c) => crate::resource::inline(c)
                 .map(|x| Some(Spilled::Const(x)))
                 .ok_or(()),
@@ -1459,6 +1576,12 @@ impl<'a> Lanes<'a> {
             ("s_or_b32" | "s_xor_b32", [a, c]) if Self::half_const(c) == Some(0) => scalar(a),
             ("s_or_b32" | "s_xor_b32", [a, c]) if Self::half_const(a) == Some(0) => scalar(c),
             ("s_andn2_b32", [a, c]) if Self::half_const(c) == Some(0) => scalar(a),
+            // The last XOR of a swap by three gives back the dword swapped out (`xored_back`):
+            // a wave64 mask moved half by half, one half by `s_mov_b32`, the other swapped
+            // through another register (`s_xor_b32 vcc_hi, vcc_hi, s65` three times, #12).
+            ("s_xor_b32", _) => {
+                xored_back(inst, 0, |x| self.defs.get(&x).map(|&(b, i)| &self.p.blocks[b].insts[i]))
+            }
             _ => None,
         }
     }
@@ -1563,6 +1686,22 @@ impl<'a> Lanes<'a> {
                 Some(self.const32(v).map_or(HalfOp::Val(v), HalfOp::Const))
             }
             _ => None,
+        }
+    }
+
+    /// Unwraps a 32-bit `s_not_b32` on a single half of a wave64 pair.
+    fn not_half(&self, v: Value) -> Option<Value> {
+        let &(b, i) = self.defs.get(&v)?;
+        let inst = &self.p.blocks[b].insts[i];
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return None;
+        };
+        if inst.name() != "s_not_b32" {
+            return None;
+        }
+        match self.half_op(inst, src.first()?)? {
+            HalfOp::Val(x) => Some(x),
+            HalfOp::Const(_) => None,
         }
     }
 
@@ -1710,7 +1849,13 @@ impl<'a> Lanes<'a> {
                         && pair_compat(b0, a1)
                         && (pair_has_mask(a0, b1) || pair_has_mask(b0, a1))
             }
-            None => false,
+            None => {
+                self.not_half(k.1)
+                    .is_some_and(|a1| self.derives_mask((k.0, a1), depth - 1))
+                    || self
+                        .not_half(k.0)
+                        .is_some_and(|a0| self.derives_mask((a0, k.1), depth - 1))
+            }
         }
     }
 
@@ -1801,7 +1946,25 @@ impl<'a> Lanes<'a> {
                 _ => None,
             }
         };
-        match self.split_pair(k)? {
+        let Some(pair) = self.split_pair(k) else {
+            // Single-half `s_not_b32` (e.g. Wave64 cross-half permute flipping `vcc_hi` only):
+            // inverting lanes 32..63 (or 0..31) of `(lo, hi)` is `m ^ 0xFFFF_FFFF_0000_0000`
+            // (or `m ^ 0x0000_0000_FFFF_FFFF`).
+            if let Some(a1) = self.not_half(k.1)
+                && let Some((m, d)) = self.try_known((k.0, a1), depth - 1)
+            {
+                let hi = self.constant(0xFFFF_FFFF_0000_0000);
+                return Some((self.b.xor(m, hi), d));
+            }
+            if let Some(a0) = self.not_half(k.0)
+                && let Some((m, d)) = self.try_known((a0, k.1), depth - 1)
+            {
+                let lo = self.constant(0x0000_0000_FFFF_FFFF);
+                return Some((self.b.xor(m, lo), d));
+            }
+            return None;
+        };
+        match pair {
             SplitPair::Not(a0, a1) => {
                 let (a, d) = eval_pair(self, a0, a1)?;
                 Some((self.b.not(a), d))
@@ -1836,6 +1999,41 @@ impl<'a> Lanes<'a> {
                 let r = self.combine(op, a, c)?;
                 Some((r, da || dc))
             }
+        }
+    }
+
+    /// A 32-lane program moving two registers at once (`s_mov_b64 s[24:25], s[58:59]`, a
+    /// compare's mask beside a float, or two masks): each destination dword is its own register,
+    /// a copy of the source's same dword, so `v` is that dword's mask (as an `s_mov_b32` copy is),
+    /// not an opaque number (issue #12). Only the move: the bitwise 64-bit ops' SCC is of both
+    /// dwords, which a mask of one does not give, and the title's programs were found to need
+    /// only the move (world corpus, #12). `None` for anything else.
+    fn pair_dword(&mut self, v: Value) -> Option<(Bool, bool)> {
+        let p = self.p;
+        if p.wave64 {
+            return None;
+        }
+        let &(b, i) = self.defs.get(&v)?;
+        let inst = &p.blocks[b].insts[i];
+        let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), src, .. } = &inst.fields else {
+            return None;
+        };
+        if inst.name() != "s_mov_b64" || *code >= EXEC - 1 {
+            return None;
+        }
+        let h = if inst.write(Reg::S(*code)) == Some(v) {
+            0
+        } else if inst.write(Reg::S(code + 1)) == Some(v) {
+            1
+        } else {
+            return None;
+        };
+        match *src.first()? {
+            Operand::Scalar { code, .. } if code != NULL && code < EXEC - 1 => {
+                let x = inst.read(Reg::S(code + h))?;
+                Some(self.mask((x, x)))
+            }
+            _ => None,
         }
     }
 
@@ -1900,6 +2098,10 @@ impl<'a> Lanes<'a> {
                     // The last XOR of a swap (also of a pair a 32-lane program swaps with
                     // `s_xor_b64`): the mask it gives back, bit for bit. (Moves are `sop`'s.)
                     let (m, d) = self.mask(src);
+                    (m, d || exec_w)
+                } else if !p.wave64
+                    && let Some((m, d)) = self.pair_dword(k.0)
+                {
                     (m, d || exec_w)
                 } else {
                     // A wave64 pair whose high dword is not the low dword's own (#236).
@@ -2782,6 +2984,41 @@ mod tests {
         }
     }
 
+    /// A 32-lane program's `s_mov_b64` moves each dword as its own register: the low dword of
+    /// the copy is the compare's own mask (`Lanes::pair_dword`, #12). The bitwise 64-bit ops are
+    /// not read so: their SCC is of both dwords, which a mask of one does not give, so
+    /// `s_not_b64`'s low dword stays the opaque number it was.
+    #[test]
+    fn a_32_lane_move_of_two_registers_copies_each_dword_and_bitwise_ops_stay_opaque() {
+        let p = build(
+            &[
+                0xD4C1_0004, 0x0002_0085, // v_cmp_lt_u32_e64 s4, 5, v0
+                0xBE85_0381, // s_mov_b32 s5, 1
+                0xBE86_0404, // s_mov_b64 s[6:7], s[4:5]
+                0xBE88_0804, // s_not_b64 s[8:9], s[4:5]
+                0xBE8A_3C06, // s_and_saveexec_b32 s10, s6
+                0xBE8B_3C08, // s_and_saveexec_b32 s11, s8
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let written = |offset: usize, reg: u8| {
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.machine.offset == offset)
+                .and_then(|i| i.write(Reg::S(reg)))
+                .unwrap()
+        };
+        let (cmp, copy, not) = (written(0, 4), written(12, 6), written(16, 8));
+        let s = structure(&p).unwrap();
+        assert_eq!(s.masks.get(&copy), s.masks.get(&cmp));
+        assert!(s.masks.contains_key(&cmp));
+        let m = s.masks.get(&not).or(s.other.get(&not)).copied().expect("s8 read as a mask");
+        assert!(s.bools.support(m).iter().any(|a| matches!(a, Atom::Opaque(_))), "{:?}", s.bools.support(m));
+    }
+
     /// A compare swapped as a pair (`s_xor_b64`, which `sop` does not follow in a 32-lane
     /// program) and then by three `s_xor_b32` with data: no operand of the last XOR is a mask the
     /// pass recorded, yet it is a copy of the compare, so lockstep takes it for that mask and,
@@ -3294,6 +3531,66 @@ mod tests {
             s.bools.support(when),
             vec![Atom::Constant(0xFFFF_FFFF_0000_0000)]
         );
+    }
+
+    #[test]
+    fn single_half_not_resolves_wave64_mask() {
+        // Flipping only `vcc_hi` (or only `vcc_lo`) via `s_not_b32` inactivates the other half's
+        // sense via `Atom::Constant` without producing `Atom::Split` / `Atom::Opaque`.
+        for (flip_w, half_const) in [
+            (0xBEEB_076B, 0xFFFF_FFFF_0000_0000u64), // s_not_b32 vcc_hi, vcc_hi
+            (0xBEEA_076A, 0x0000_0000_FFFF_FFFFu64), // s_not_b32 vcc_lo, vcc_lo
+        ] {
+            let p = build(
+                &[
+                    0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0
+                    0xBE88_047E, // s_mov_b64 s[8:9], exec
+                    flip_w,
+                    0x8AFE_6A08, // s_andn2_b64 exec, s[8:9], vcc
+                    0xBF88_0001, // s_cbranch_execz 1
+                    0x7E02_0281, // v_mov_b32_e32 v1, 1
+                    S_ENDPGM,
+                ],
+                true,
+            );
+            let s = structure(&p).unwrap();
+            assert!(!has_any_opaque(&s));
+            let LaneExit::Branch { when, .. } = s.exits[0] else {
+                panic!("{:?}", s.exits);
+            };
+            let cmp = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+            let sup = s.bools.support(when);
+            assert_eq!(sup, vec![Atom::Lane(cmp), Atom::Constant(half_const)]);
+            // `exec = s[8:9] & ~(cmp ^ half_const)`: taken (`execz`) iff `cmp ^ half_const`.
+            for (c, h) in [(false, false), (false, true), (true, false), (true, true)] {
+                let want_taken = c ^ h;
+                assert_eq!(
+                    s.bools.decides(&[(when, true)], Atom::Lane(cmp)),
+                    None
+                );
+                let sat_taken = s.bools.meet(&[
+                    (when, true),
+                    (s.bools.atom_bool(Atom::Lane(cmp)).unwrap(), c),
+                    (s.bools.atom_bool(Atom::Constant(half_const)).unwrap(), h),
+                ]);
+                assert_eq!(sat_taken, want_taken, "c={c} h={h}");
+            }
+        }
+
+        // Flipping an untracked/opaque half must NOT fabricate a non-opaque mask.
+        let p = build(
+            &[
+                0xBE95_0705, // s_not_b32 s21, s5 (input s[4:5] is opaque)
+                0xBE94_0304, // s_mov_b32 s20, s4
+                0x8AFE_147E, // s_andn2_b64 exec, exec, s[20:21]
+                0xBF88_0001, // s_cbranch_execz 1
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        assert!(has_any_opaque(&s));
     }
 
     #[test]
@@ -4090,6 +4387,45 @@ mod tests {
                 given_old / given_new
             );
         }
+    }
+
+    #[test]
+    fn share_uniform_distinguishes_uniform_and_per_lane_joins() {
+        let mut b = Bools::new();
+        let u = b.atom(Atom::Uniform(Value(1)), 0);
+        let nu = b.not(u);
+        let outer = b.atom(Atom::Lane(Value(2)), 0);
+        let lane = b.atom(Atom::Lane(Value(3)), 0);
+        let nlane = b.not(lane);
+        let extra = b.atom(Atom::Lane(Value(4)), 0);
+        let is_uniform = |a: Atom| matches!(a, Atom::Uniform(_));
+
+        // Uniform diamond inside a per-lane outer EXEC: mutually exclusive per wave.
+        let arm_a = b.and(outer, u);
+        let arm_b = b.and(outer, nu);
+        let arm_a_inner = b.and(arm_a, extra);
+        assert!(!b.share_uniform(&[(arm_a, true)], &[(arm_b, true)], &is_uniform));
+        assert!(!b.share_uniform(&[(arm_a_inner, true)], &[(arm_b, true)], &is_uniform));
+        assert!(!b.share_uniform(
+            &[(outer, true), (u, true)],
+            &[(outer, true), (u, false)],
+            &is_uniform,
+        ));
+
+        // When `is_uniform` excludes a split-wave SCC (`v_readfirstlane_b32`), both arms can run
+        // in different host halves of the same console wave.
+        let no_split = |a: Atom| matches!(a, Atom::Uniform(v) if v != Value(1));
+        assert!(b.share_uniform(&[(arm_a, true)], &[(arm_b, true)], &no_split));
+
+        // Per-lane diamond under the same uniform state: different lanes can take opposite arms.
+        let lane_a = b.and(outer, lane);
+        let lane_b = b.and(outer, nlane);
+        assert!(b.share_uniform(&[(lane_a, true)], &[(lane_b, true)], &is_uniform));
+        assert!(b.share_uniform(
+            &[(outer, true), (lane, true)],
+            &[(outer, true), (lane, false)],
+            &is_uniform,
+        ));
     }
 
     #[test]
