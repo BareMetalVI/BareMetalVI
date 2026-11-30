@@ -1223,6 +1223,9 @@ mod over_limit {
             Pipe::Render(pso, binding) => (pso, binding),
             other => return Err(other),
         };
+        // The descriptor trace (#15) takes a pipeline of more than one pass for one its binding
+        // doesn't describe whole.
+        assert_eq!(binding.as_ref().map(|b| b.split_mesh), Some(passes.len() > 1));
         let mut desc = TextureDesc::d2(Format::Rgba32Float, SIDE, SIDE);
         desc.render_target = true;
         let color = t.host.texture(&desc).unwrap();
