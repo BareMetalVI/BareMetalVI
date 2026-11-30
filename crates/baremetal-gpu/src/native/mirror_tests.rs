@@ -355,7 +355,7 @@ fn dense_quick_mirrors_match_the_reference_host_through_random_writes() {
             heap.pending_mirror.borrow().get(&i).copied(),
             heap.title_views.borrow().get(&i).copied(),
             heap.spanned.borrow().get(&i).copied(),
-            heap.unmapped.borrow().contains(&i),
+            heap.unmapped.borrow().contains_key(&i),
             (pending.contains(i), pending.is_explicit(i)),
             heap.shown(i),
         )).collect();
@@ -2813,4 +2813,77 @@ fn releasing_a_queued_twin_remirror_preserves_gone_entries_for_recreated_texture
     assert_eq!(heap.shows_at(5), Some(key));
     assert_eq!(heap.heap.borrow()[&5], (new_twin_id, u32::MAX));
     crate::descriptor::forget(key);
+}
+
+/// `refresh_spans` tries a heap entry left with the null view (its buffer view's memory was not
+/// mapped) again only when the mappings over that view's range changed, or the host registered
+/// buffers of its own, and goes through the entries that show a span only when a span was made
+/// again or went stale: a remap elsewhere, which the world makes before nearly every submission,
+/// mirrors nothing and looks at no entry, a page mapped under some null views brings just those
+/// back, and a page remapped under a span writes its entry again.
+#[test]
+fn null_view_entries_are_tried_again_only_where_their_memory_changed() {
+    use crate::descriptor::View;
+    use super::{SPANNED_LOOKS, SPAN_REFRESH_TRIED};
+    let mut h = NativeHost::new(Recording::default());
+    let records = [0u32; 128];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+    let own = vec![0u8; 1 << 17];
+    let own_at = (own.as_ptr() as u64 + 0xFFFF) & !0xFFFF;
+    let write = |h: &mut NativeHost<Recording>, index: usize, view: View| {
+        let handle = start + index as u64 * 32;
+        crate::descriptor::record(handle, view);
+        h.mirror(handle)
+    };
+    // Three views of one unmapped page and one of memory that is the host's own later.
+    for i in 0..3 {
+        assert!(write(&mut h, i, View::Constant(0x7000_0010 + 64 * i as u64, 64)).is_err());
+    }
+    assert!(write(&mut h, 3, View::Constant(own_at + 16, 64)).is_err());
+    assert_eq!(heap.unmapped.borrow().len(), 4);
+    // Entry 4: a view over two pages of two pools, shown through a span.
+    let a = PoolInfo { id: 2, base: 0x4000_0000, len: 65536, memory_entry: None };
+    let b = PoolInfo { id: 3, base: 0x4100_0000, ..a };
+    let c = PoolInfo { id: 4, base: 0x4200_0000, ..a };
+    h.memory.mapped(0x7100_0000, 65536, &a, 0);
+    h.memory.mapped(0x7101_0000, 65536, &b, 0);
+    assert!(write(&mut h, 4, View::Constant(0x7100_fff0, 64)).unwrap());
+    let old_span = heap.spanned.borrow()[&4];
+    h.refresh_spans();
+    let tried = || SPAN_REFRESH_TRIED.with(std::cell::Cell::get);
+    let looks = || SPANNED_LOOKS.with(std::cell::Cell::get);
+
+    // A page mapped elsewhere: no null-view entry is over it.
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 1 << 20, memory_entry: None };
+    h.memory.mapped(0x5000_0000, 65536, &pool, 0);
+    let (before, looked) = (tried(), looks());
+    h.refresh_spans();
+    assert_eq!(tried() - before, 0, "nothing changed under the null views");
+    assert_eq!(looks() - looked, 0, "no span was made again or went stale");
+    assert_eq!(heap.unmapped.borrow().len(), 4);
+
+    // The page under the first three: those three, and they resolve.
+    h.memory.mapped(0x7000_0000, 65536, &pool, 65536);
+    let before = tried();
+    h.refresh_spans();
+    assert_eq!(tried() - before, 3, "the entries over the page mapped");
+    assert_eq!(heap.heap.borrow()[&1], (pool.base + 65536 + 0x50, 64));
+    assert_eq!(heap.unmapped.borrow().keys().copied().collect::<Vec<_>>(), [3]);
+
+    // Memory the host registers as its own: the rest are tried at the next change, anywhere.
+    h.register_own_buffer(0xC0DE, own_at, 65536);
+    h.memory.mapped(0x5001_0000, 65536, &pool, 2 * 65536);
+    let before = tried();
+    h.refresh_spans();
+    assert_eq!(tried() - before, 1, "every entry left, once the host's own buffers changed");
+    assert!(heap.unmapped.borrow().is_empty(), "the view of the host's own memory resolves");
+
+    // Another pool's page in place of the span's second: its entry is written again.
+    h.memory.mapped(0x7101_0000, 65536, &c, 0);
+    let (before, looked) = (tried(), looks());
+    h.refresh_spans();
+    assert_eq!((tried() - before, looks() - looked), (1, 1), "the entry of the stale span");
+    assert_ne!(heap.spanned.borrow()[&4], old_span, "the entry shows the span made again");
+    drop(own);
 }

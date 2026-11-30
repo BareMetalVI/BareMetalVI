@@ -165,6 +165,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Buffers in the host's own memory (committed, or placed in a heap), which no pool holds
     /// ([`Self::own_buffer`]).
     own: OwnBuffers<B::Buffer>,
+    /// Buffers registered in the host's own memory so far ([`Self::register_own_buffer`]), and
+    /// that count when [`Self::refresh_spans`] last tried the null-view entries again.
+    own_made: Cell<u64>,
+    own_seen: Cell<u64>,
     /// Counts changes to [`Self::resources`], so unrealized table entries retry once registered.
     resources_epoch: std::cell::Cell<u64>,
     /// Each live resource key's last change, from `resources_epoch`. Absent keys have version 0;
@@ -188,6 +192,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     span_generation: std::cell::Cell<u64>,
     /// Span buffers made so far (each gets the next number as its version).
     spans_made: std::cell::Cell<u64>,
+    /// [`Self::spans_made`] when [`Self::refresh_spans`] last looked through the entries that show
+    /// a span.
+    spans_looked: std::cell::Cell<u64>,
     /// Calls of [`Self::execute`] so far.
     submissions: std::cell::Cell<u64>,
     /// Draws and dispatches dropped because they read a root parameter the title never set.
@@ -311,6 +318,15 @@ fn span_may_go(at: u64, mark: Option<u64>, now: u64, done: impl FnOnce(u64) -> b
 /// The most heap entries with a view of unmapped memory that are tried again when the pool table
 /// changes ([`NativeHost::refresh_spans`]).
 const UNMAPPED_ENTRIES: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// Heap entries [`NativeHost::refresh_spans`] mirrored again on this thread (tests: what a
+    /// look costs).
+    pub(crate) static SPAN_REFRESH_TRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Looks of [`NativeHost::refresh_spans`] through the entries that show a span.
+    pub(crate) static SPANNED_LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// A span's key (64 KiB aligned start and length) and the version of its buffer.
 pub(super) type SpanRef = ((usize, usize), u64);
@@ -587,6 +603,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             maps: RefCell::default(),
             resources: RefCell::default(),
             own: RefCell::default(),
+            own_made: Cell::new(0),
+            own_seen: Cell::new(0),
             resources_epoch: std::cell::Cell::new(0),
             resource_versions: RefCell::default(),
             dropped: RefCell::default(),
@@ -597,6 +615,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Not a generation the table has: the first submission checks.
             span_generation: std::cell::Cell::new(u64::MAX),
             spans_made: std::cell::Cell::new(0),
+            // Not a count the host has had: the first look goes through them.
+            spans_looked: std::cell::Cell::new(u64::MAX),
             submissions: std::cell::Cell::new(0),
             unset_roots: std::cell::Cell::new(0),
             no_targets: std::cell::Cell::new(0),
@@ -1007,10 +1027,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         let generation = self.memory.generation();
-        if self.span_generation.get() == generation {
+        let since = self.span_generation.replace(generation);
+        if since == generation {
             return;
         }
-        self.span_generation.set(generation);
         self.mirror_cache.borrow_mut().retain(|record, c| {
             let keep = c.current_memory(generation);
             self.note_cache_removal(*record, keep);
@@ -1030,18 +1050,56 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             versions.insert(k, s.version);
         }
+        // The entries left with the null view are tried again only where the mappings over their
+        // range changed since the last look (the pool table's change log,
+        // `PoolTable::changed_since`), rounded out to the title's 64 KiB pages (what `span` and
+        // `title_alias` look at); all of them when the log does not reach back that far, or when
+        // the host registered buffers of its own since (`own_buffer` may reach the range now).
+        // Such an entry resolves through the mappings over its range alone, so the others fail
+        // again as they did. The world remaps some range before nearly every submission, and
+        // trying up to 4,096 such entries each time took ~10 ms a world frame under the lock.
+        let own = self.own_made.get();
+        let changed = (self.own_seen.replace(own) == own && since < generation)
+            .then(|| self.memory.changed_since(since))
+            .flatten();
+        let touched = |&(addr, len): &(u64, u64)| match &changed {
+            None => true,
+            Some(c) => {
+                const PAGE: u64 = 1 << 16;
+                let a = (addr & !(PAGE - 1)) as usize;
+                let b = addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
+                let i = c.partition_point(|&(_, end)| end <= a);
+                c.get(i).is_some_and(|&(start, _)| start < b as usize)
+            }
+        };
+        // An entry that shows a span names the buffer it was given, and is written again when that
+        // is no longer the span's buffer. That takes a span made again (`span`, which counts it in
+        // `spans_made`) or one whose layout went stale here; the last look wrote again every entry
+        // that named an older one. With neither since, no entry can name an old buffer, and the
+        // entries are not gone through: thousands of them in a world heap's pages, ~3 ms a world
+        // frame. The count is taken before the mirrors below, which may make spans again.
+        let made = self.spans_made.get();
+        let look = !stale.is_empty() || self.spans_looked.replace(made) != made;
+        #[cfg(test)]
+        if look { SPANNED_LOOKS.with(|n| n.set(n.get() + 1)); }
         let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
         let mut again = 0usize;
         for heap in heaps.iter().filter(|h| h.kind == HeapKind::Resource) {
-            let mut entries: Vec<usize> = heap
-                .spanned
-                .borrow()
-                .iter()
-                .filter(|&(_, &(key, version))| versions.get(&key) != Some(&version))
-                .map(|(i, _)| i)
-                .collect();
-            entries.extend(heap.unmapped.borrow().iter().copied());
+            let mut entries: Vec<usize> = if look {
+                heap.spanned
+                    .borrow()
+                    .iter()
+                    .filter(|&(_, &(key, version))| versions.get(&key) != Some(&version))
+                    .map(|(i, _)| i)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            entries.extend(heap.unmapped.borrow().iter().filter(|(_, r)| touched(r)).map(|(&i, _)| i));
+            #[cfg(test)]
+            SPAN_REFRESH_TRIED.with(|n| n.set(n.get() + entries.len() as u64));
             entries.sort_unstable();
+            entries.dedup();
             let step = Self::step(heap.kind);
             for index in entries {
                 again += 1;
@@ -1652,6 +1710,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub fn register_own_buffer(&self, key: usize, addr: u64, len: u64) {
         self.register_buffer(key, addr, len);
         self.own.borrow_mut().insert((addr, key), (addr.saturating_add(len), None));
+        self.own_made.set(self.own_made.get() + 1);
     }
 
     /// Records that texture `key` was made without its top `dropped` levels, `host_mips` left,
@@ -2559,7 +2618,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         // Tried again when the title maps memory (a null record is not a view).
                         let mut unmapped = heap.unmapped.borrow_mut();
                         if addr != 0 && size != 0 && unmapped.len() < UNMAPPED_ENTRIES {
-                            unmapped.insert(index);
+                            unmapped.insert(index, (addr, u64::from(size)));
                         }
                         drop(unmapped);
                         // Tried again once the pages under it change: a gap the title maps
