@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use baremetal_backend::resources::{DrawCall, DrawState, Format, GraphicsBackend, Topology};
 use baremetal_metal::metal::Metal;
 
+use super::pipeline_trace::{self, Skip, Work};
 use super::glue::{self, MetalList, MetalTitle};
 use super::list::{Binding, Cmd, ComputePso, NativeHeap, Root, Targets};
 use super::title::{why, MeshRefusal, Pipe, TargetFormats, Title};
@@ -930,6 +931,7 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
                 true
             }
             PublishedPipe::Refused(w) => {
+                pipeline_trace::record(Work::Compute, Skip::from_reason(w), 1);
                 glue::dropped_for("a dispatch without a host compute pipeline", w);
                 true
             }
@@ -978,6 +980,7 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
                 true
             }
             PublishedPipe::Refused(w) => {
+                pipeline_trace::record(Work::Compute, Skip::from_reason(w), 1);
                 glue::dropped_for("a dispatch of thread counts without a host compute pipeline", w);
                 true
             }
@@ -1044,12 +1047,19 @@ pub(super) fn try_dispatch_mesh(
                 glue::mark_targets_drawn(&l.target_keys);
                 return true;
             }
-            PublishedPipe::MeshRefused(r) => r,
+            PublishedPipe::MeshRefused(r) => {
+                pipeline_trace::record(Work::Mesh, Skip::Refused, n);
+                r
+            }
+            PublishedPipe::Refused(reason) => {
+                pipeline_trace::record(Work::Mesh, Skip::from_reason(reason), n);
+                MeshRefusal::NoPipeline
+            }
             PublishedPipe::Skipped => {
                 glue::warn_once("a mesh dispatch whose guessed 0x1c8 stage registers are undecoded");
                 MeshRefusal::NoPipeline
             }
-            PublishedPipe::Render { is_mesh: false, .. } | PublishedPipe::Refused(_) | PublishedPipe::Compute { .. } => {
+            PublishedPipe::Render { is_mesh: false, .. } | PublishedPipe::Compute { .. } => {
                 MeshRefusal::NoPipeline
             }
             PublishedPipe::Guess => return false,
@@ -1075,7 +1085,7 @@ enum FastGraphics {
     Miss,
 }
 
-fn resolve_fast_graphics(l: &MetalList, one: bool) -> FastGraphics {
+fn resolve_fast_graphics(l: &MetalList, one: bool, records: u32) -> FastGraphics {
     if !l.targets_ready {
         glue::dropped("a draw of a pass whose render targets the host cannot make");
         return FastGraphics::Dropped;
@@ -1093,10 +1103,12 @@ fn resolve_fast_graphics(l: &MetalList, one: bool) -> FastGraphics {
             return FastGraphics::Dropped;
         }
         PublishedPipe::Refused(w) => {
+            pipeline_trace::record(Work::Draw, Skip::from_reason(w), records);
             glue::dropped_for("a draw without a host render pipeline", w);
             return FastGraphics::Dropped;
         }
         PublishedPipe::MeshRefused(_) => {
+            pipeline_trace::record(Work::Draw, Skip::Refused, records);
             glue::dropped_for("a draw without a host render pipeline", "a mesh pipeline the host refused");
             return FastGraphics::Dropped;
         }
@@ -1133,7 +1145,7 @@ pub(super) fn try_draw_instanced(
     if !glue::fast_recording_allowed() {
         return false;
     }
-    glue::with_plain_list_inner(this, |l| match resolve_fast_graphics(l, false) {
+    glue::with_plain_list_inner(this, |l| match resolve_fast_graphics(l, false, 1) {
         FastGraphics::Miss => false,
         FastGraphics::Dropped => true,
         FastGraphics::Ready(r) => {
@@ -1195,7 +1207,7 @@ pub(super) fn try_draw_indexed(
     }
     glue::with_plain_list_inner(this, |l| {
         let one = l.topology == 17 && glue::one_rect_indices(l);
-        match resolve_fast_graphics(l, one) {
+        match resolve_fast_graphics(l, one, 1) {
             FastGraphics::Miss => false,
             FastGraphics::Dropped => true,
             FastGraphics::Ready(r) => {
@@ -1329,6 +1341,7 @@ pub(super) fn try_indirect_dispatch(
                 true
             }
             PublishedPipe::Refused(w) => {
+                pipeline_trace::record(Work::Compute, Skip::from_reason(w), max);
                 glue::dropped_for("a dispatch without a host compute pipeline", w);
                 true
             }
@@ -1351,7 +1364,7 @@ pub(super) fn try_indirect_draw(
     }
     glue::with_plain_list_inner(this, |l| {
         let one = indexed && l.topology == 17 && glue::one_rect_indices(l);
-        match resolve_fast_graphics(l, one) {
+        match resolve_fast_graphics(l, one, max) {
             FastGraphics::Miss => false,
             FastGraphics::Dropped => true,
             FastGraphics::Ready(r) => {
