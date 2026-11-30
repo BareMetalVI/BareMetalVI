@@ -21,7 +21,7 @@ fn title() -> Option<Title<Metal>> {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
     {
-        eprintln!("skipped: Metal Shader Converter not installed");
+        super::skip_gpu("Metal Shader Converter not installed");
         return None;
     }
     Some(Title::new(Metal::new().unwrap(), Arc::new(PoolTable::default())))
