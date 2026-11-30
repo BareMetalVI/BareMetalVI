@@ -57,7 +57,10 @@ pub(crate) fn note(what: &'static str, base: usize, len: usize) {
         ret: super::xmem_physical::title_return(),
         when: Instant::now(),
     };
-    keep(&mut RECENT.lock().unwrap_or_else(|e| e.into_inner()), release);
+    keep(
+        &mut RECENT.lock().unwrap_or_else(|e| e.into_inner()),
+        release,
+    );
 }
 
 fn keep(recent: &mut VecDeque<Release>, release: Release) {
@@ -91,15 +94,25 @@ pub(crate) fn describe(at: usize) -> String {
         .iter()
         .map(|r| {
             let ago = now.saturating_duration_since(r.when).as_secs_f64() * 1000.0;
-            let from = if r.ret == 0 { "-".to_string() } else { fault_stack::location(r.ret) };
+            let from = if r.ret == 0 {
+                "-".to_string()
+            } else {
+                fault_stack::location(r.ret)
+            };
             let call = if r.call.is_empty() { "" } else { r.call };
-            format!("{} {:#x}+{:#x} {ago:.1} ms ago in {call} from {from}", r.what, r.base, r.len)
+            format!(
+                "{} {:#x}+{:#x} {ago:.1} ms ago in {call} from {from}",
+                r.what, r.base, r.len
+            )
         })
         .collect();
     let span = recent
         .front()
         .map_or(0.0, |r| now.saturating_duration_since(r.when).as_secs_f64());
-    format!("{region} released={named:?} (kept {} over {span:.1} s)", recent.len())
+    format!(
+        "{region} released={named:?} (kept {} over {span:.1} s)",
+        recent.len()
+    )
 }
 
 #[cfg(test)]
@@ -107,7 +120,14 @@ mod tests {
     use super::*;
 
     fn release(base: usize, len: usize) -> Release {
-        Release { what: "unmap", call: "", base, len, ret: 0, when: Instant::now() }
+        Release {
+            what: "unmap",
+            call: "",
+            base,
+            len,
+            ret: 0,
+            when: Instant::now(),
+        }
     }
 
     /// The ring keeps the newest releases, and the ones over an address come newest first.
@@ -136,14 +156,25 @@ mod tests {
         const MEM_RESERVE: u32 = 0x2000;
         const MEM_RELEASE: u32 = 0x8000;
         const PAGE_READWRITE: u32 = 0x04;
-        let p = VirtualAlloc(std::ptr::null_mut(), 0x1_0000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        let p = VirtualAlloc(
+            std::ptr::null_mut(),
+            0x1_0000,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        );
         assert!(!p.is_null());
         let at = p as usize + 0x3d0;
         let live = describe(at);
-        assert!(live.starts_with(&format!("region {:#x}+0x10000 released=", p as usize)), "{live}");
+        assert!(
+            live.starts_with(&format!("region {:#x}+0x10000 released=", p as usize)),
+            "{live}"
+        );
         assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
         let got = describe(at);
-        let want = format!("no region released=[\"VirtualFree release {:#x}+0x10000 ", p as usize);
+        let want = format!(
+            "no region released=[\"VirtualFree release {:#x}+0x10000 ",
+            p as usize
+        );
         assert!(got.starts_with(&want), "{got}");
         assert!(got.contains(" ms ago in VirtualFree from "), "{got}");
     }

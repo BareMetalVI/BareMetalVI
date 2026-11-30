@@ -133,8 +133,10 @@ fn host_mapping(_at: usize) -> String {
 
 /// The `fault stack` line for a fault with this context and record.
 pub fn line(c: &Context, r: &ExceptionRecord, bounds: Bounds) -> String {
-    let chain: Vec<String> =
-        super::dispatch::backtrace(*c, bounds).into_iter().map(location).collect();
+    let chain: Vec<String> = super::dispatch::backtrace(*c, bounds)
+        .into_iter()
+        .map(location)
+        .collect();
     let rsp = c.gpr[RSP] as usize;
     let top = bounds.map_or(usize::MAX, |(_, high)| high);
     let stack: Vec<String> = scan_stack(rsp, top, &|at| super::super::read_checked(at), &|pc| {
@@ -168,18 +170,18 @@ mod tests {
     #[test]
     fn every_call_form_is_seen_where_it_ends() {
         let calls: &[&[u8]] = &[
-            &[0xe8, 1, 2, 3, 4],                   // call rel32
-            &[0xff, 0xd0],                         // call rax
-            &[0x41, 0xff, 0xd3],                   // call r11
-            &[0xff, 0x10],                         // call [rax]
-            &[0xff, 0x15, 1, 2, 3, 4],             // call [rip+disp32]
-            &[0xff, 0x14, 0x24],                   // call [rsp]
-            &[0xff, 0x14, 0x25, 1, 2, 3, 4],       // call [disp32] (SIB, no base)
-            &[0xff, 0x50, 0x18],                   // call [rax+0x18]
-            &[0xff, 0x54, 0x24, 0x08],             // call [rsp+8]
-            &[0xff, 0x90, 1, 2, 3, 4],             // call [rax+disp32]
-            &[0xff, 0x94, 0xc8, 1, 2, 3, 4],       // call [rax+rcx*8+disp32]
-            &[0x48, 0xff, 0x15, 1, 2, 3, 4],       // REX.W call [rip+disp32]
+            &[0xe8, 1, 2, 3, 4],             // call rel32
+            &[0xff, 0xd0],                   // call rax
+            &[0x41, 0xff, 0xd3],             // call r11
+            &[0xff, 0x10],                   // call [rax]
+            &[0xff, 0x15, 1, 2, 3, 4],       // call [rip+disp32]
+            &[0xff, 0x14, 0x24],             // call [rsp]
+            &[0xff, 0x14, 0x25, 1, 2, 3, 4], // call [disp32] (SIB, no base)
+            &[0xff, 0x50, 0x18],             // call [rax+0x18]
+            &[0xff, 0x54, 0x24, 0x08],       // call [rsp+8]
+            &[0xff, 0x90, 1, 2, 3, 4],       // call [rax+disp32]
+            &[0xff, 0x94, 0xc8, 1, 2, 3, 4], // call [rax+rcx*8+disp32]
+            &[0x48, 0xff, 0x15, 1, 2, 3, 4], // REX.W call [rip+disp32]
         ];
         for code in calls {
             assert!(ends_in_call(ending(code)), "{code:02x?}");
@@ -189,14 +191,14 @@ mod tests {
     #[test]
     fn other_instructions_are_not_calls() {
         let others: &[&[u8]] = &[
-            &[0x90, 0x90],                   // nops
-            &[0xff, 0xe0],                   // jmp rax (ff /4)
-            &[0xff, 0x25, 1, 2, 3, 4],       // jmp [rip+disp32]
-            &[0xff, 0xc0],                   // inc eax (ff /0)
-            &[0xe8, 1, 2, 3],                // a call rel32 one byte short
-            &[0xff, 0x50],                   // call [rax+disp8] missing its byte
-            &[0xff, 0x15, 1, 2, 3],          // call [rip+disp32] one byte short
-            &[0x48, 0x89, 0xc8],             // mov rax, rcx
+            &[0x90, 0x90],             // nops
+            &[0xff, 0xe0],             // jmp rax (ff /4)
+            &[0xff, 0x25, 1, 2, 3, 4], // jmp [rip+disp32]
+            &[0xff, 0xc0],             // inc eax (ff /0)
+            &[0xe8, 1, 2, 3],          // a call rel32 one byte short
+            &[0xff, 0x50],             // call [rax+disp8] missing its byte
+            &[0xff, 0x15, 1, 2, 3],    // call [rip+disp32] one byte short
+            &[0x48, 0x89, 0xc8],       // mov rax, rcx
         ];
         for code in others {
             assert!(!ends_in_call(ending(code)), "{code:02x?}");
@@ -236,7 +238,10 @@ mod tests {
         let found = scan_stack(rsp, rsp + 5 * 8, &read_all, &in_image);
         assert_eq!(found, vec![(0, 0x1_4000_1005), (0x18, 0x1_4000_2003)]);
         // The stack's end cuts the scan short.
-        assert_eq!(scan_stack(rsp, rsp + 8, &read_all, &in_image), vec![(0, 0x1_4000_1005)]);
+        assert_eq!(
+            scan_stack(rsp, rsp + 8, &read_all, &in_image),
+            vec![(0, 0x1_4000_1005)]
+        );
     }
 
     /// The whole line for an access violation in a leaf function: the chain through the return
