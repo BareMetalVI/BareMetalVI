@@ -2153,10 +2153,11 @@ Verified:
 ## Checksums of the buffers the G-buffer shares (#14)
 
 `BAREMETAL_TRACE_SHARED=<every>[,<hash>,...]` (off unless set) sums, every `<every>` presents
-(default 30), the buffers the next frame's G-buffer work shares, whole, once the GPU has finished
-that frame. The pass trace (#310) dumps only the first 512 bytes of a view as the CPU has it when
-it is recorded; this one reads every byte after the GPU wrote it. While the frame is recorded it
-collects, by address and size:
+(default 30) and at each present whose targets `BAREMETAL_DUMP_TARGETS` dumps (`dumped=true`, so a
+sum and a dump are of the same frame), the buffers that frame's G-buffer work shares, whole, once
+the GPU has finished it. The pass trace (#310) dumps only the first 512 bytes of a view as the CPU has it when
+it is recorded; this one reads every byte after the GPU wrote it. While each frame is recorded it
+collects, by address and size (and forgets them at a present it does not sum):
 
 - `rd` / `wr`: the buffers that the tables of mesh dispatches into five or more targets (the
   G-buffer passes) name, read or unordered-access: the global table's `0.x` buffers (placed
@@ -2166,12 +2167,13 @@ collects, by address and size:
 - `cw`: the unordered-access buffers of the compute programs whose hash starts with a `<hash>`
   given (8 digits or more).
 
-At the next present the host waits until every piece of work submitted so far has finished (at
-most 2 s; the title waits too, once per `<every>` presents), then logs one line per range:
+At that present the host waits until every piece of work submitted so far has finished (at
+most 2 s; the title waits too, about 0.5 s for the 470 MB of a prison-courtyard frame), then logs one line per range:
 `SHARED present=<n> t=<s> kind=<kind> label=<slot.entry> progs=<first three programs>+<more>
 at=<address> len=<bytes> hash=<16 digits> chg=<1 if the hash differs from the last sample of the
 same range> nz=<share of non-zero dwords> fmin=<lowest finite float> fmax=<highest> nonfinite=<dwords
-that are not finite floats> bad=<unreadable bytes>`, then `SHAREDSUM present=<n> ranges=<n>
+that are not finite floats> bad=<unreadable bytes>`, then `SHAREDSUM present=<n> t=<s>
+dumped=<true at a target dump> ranges=<n>
 changed=<n> bytes=<n> gpu_done=<false if the wait timed out> held=<work still held on the CPU>
 waited_ms=<n> ms=<n>`. `t` counts seconds from the first present, as `BAREMETAL_DUMP_TARGETS` names
 its files, so a sample can be put next to the dump of the same second. Work recorded after the

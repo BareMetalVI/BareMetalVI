@@ -1047,6 +1047,7 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
     // Which frame the dumps are of, and whether `BAREMETAL_SKIP_DRAWS` dropped its draws.
     tracing::info!(present = PRESENTS.load(Ordering::Relaxed), skip_draws = skipping().is_some(), secs = now, "targets dumped of this frame");
+    super::shared_trace::target_dump();
     with_title(|t| {
         for (n, key) in stats.keys().enumerate() {
             let Some(info) = crate::resource::texture_info(*key as This) else { continue };

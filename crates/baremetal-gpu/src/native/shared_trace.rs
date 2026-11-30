@@ -1,6 +1,7 @@
 //! `BAREMETAL_TRACE_SHARED=<every>[,<hash>...]` (diagnostic, off unless set; #14): every
-//! `<every>` presents (default 30), the buffers the next frame's G-buffer work shares, summed
-//! whole once the GPU has finished that frame. Collected while the frame is recorded:
+//! `<every>` presents (default 30), and at each present whose targets `BAREMETAL_DUMP_TARGETS`
+//! dumps, the buffers that frame's G-buffer work shares, summed whole once the GPU has finished
+//! it. Collected while each frame is recorded (and forgotten at a present not summed):
 //!
 //! - `rd` / `wr`: the buffers the tables of mesh dispatches into five or more targets (the
 //!   G-buffer) name, read or unordered-access (the global table's `0.x`, host `:buf` buffers);
@@ -45,8 +46,19 @@ pub(super) fn is_enabled() -> bool {
     config().is_some()
 }
 
-/// Whether the frame being recorded is one whose ranges are collected.
+/// Whether ranges are collected: from the first present on, with the switch.
 static COLLECTING: AtomicBool = AtomicBool::new(false);
+/// `BAREMETAL_DUMP_TARGETS` dumped the targets of the frame being presented.
+static DUMPED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn target_dump() {
+    DUMPED.store(true, Ordering::Relaxed);
+}
+
+/// Whether present `n` is summed: every `every`th, and one whose targets were dumped.
+fn sums(n: u64, every: u64, dumped: bool) -> bool {
+    dumped || n % every == 0
+}
 
 struct Range {
     kind: &'static str,
@@ -200,8 +212,8 @@ fn progs_text(progs: &[String]) -> String {
     }
 }
 
-/// At each present, after it is queued: sum the collected frame's ranges once its work is done,
-/// and collect the next frame when its turn comes.
+/// At each present, after it is queued: sum the ranges of the frame presented once its work is
+/// done when its turn comes, and start collecting the next frame.
 pub(super) fn present(t: &mut MetalTitle) {
     use baremetal_backend::backend::ComputeBackend;
     static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -210,7 +222,12 @@ pub(super) fn present(t: &mut MetalTitle) {
     let Some(c) = config() else { return };
     let start = *START.get_or_init(std::time::Instant::now);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    if COLLECTING.swap(false, Ordering::Relaxed) {
+    let dumped = DUMPED.swap(false, Ordering::Relaxed);
+    if !COLLECTING.swap(true, Ordering::Relaxed) {
+        // The first present: no frame collected yet.
+    } else if !sums(n, c.every, dumped) {
+        RANGES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    } else {
         let began = std::time::Instant::now();
         let mark = t.host.backend.work_mark();
         let mut done = true;
@@ -240,14 +257,11 @@ pub(super) fn present(t: &mut MetalTitle) {
             eprintln!("SHARED present={n} t={secs} kind={} label={} progs={} at={addr:#x} len={len} {}", r.kind, r.label, progs_text(&r.progs), s.line(&hash, chg));
         }
         eprintln!(
-            "SHAREDSUM present={n} t={secs} ranges={} changed={changed} bytes={bytes} gpu_done={done} held={} waited_ms={waited} ms={}",
+            "SHAREDSUM present={n} t={secs} dumped={dumped} ranges={} changed={changed} bytes={bytes} gpu_done={done} held={} waited_ms={waited} ms={}",
             ranges.len(),
             t.holds(),
             began.elapsed().as_millis()
         );
-    }
-    if (n + 1) % c.every == 0 {
-        COLLECTING.store(true, Ordering::Relaxed);
     }
 }
 
@@ -300,6 +314,14 @@ mod tests {
         let s = summarize(v.as_ptr() as u64, v.len() as u64);
         assert_eq!(hash_hex(&s), hash_hex(&whole));
         assert_eq!(s.bad, 0);
+    }
+
+    #[test]
+    fn a_present_is_summed_in_its_turn_or_when_its_targets_were_dumped() {
+        assert!(sums(30, 30, false));
+        assert!(!sums(31, 30, false));
+        assert!(sums(31, 30, true));
+        assert!(sums(7, 1, false));
     }
 
     #[test]
