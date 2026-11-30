@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+baremetal-core.workspace = true
 baremetal-gpu.workspace = true
 baremetal-loader.workspace = true
 baremetal-pe.workspace = true

@@ -155,6 +155,7 @@ name = "baremetal-hle"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "baremetal-core",
  "baremetal-formats",
  "baremetal-gpu",
  "baremetal-loader",
