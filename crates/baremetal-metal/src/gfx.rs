@@ -3648,6 +3648,26 @@ pub(crate) fn work_done(mark: u64) -> bool {
     flights().iter().all(|f| f.serial >= mark)
 }
 
+/// `BAREMETAL_NATIVE_UNMAP_DRAIN`: waits, at most `limit`, until every command buffer committed
+/// before this call has been reported on (completed, failed, or paid as lost). Returns how many
+/// were open when it started and how many still are (nonzero: the limit ran out).
+pub fn drain_committed(limit: std::time::Duration) -> (usize, usize) {
+    let before = SERIAL.load(std::sync::atomic::Ordering::Acquire);
+    let open = || flights().iter().filter(|f| f.serial < before).count();
+    let first = open();
+    if first == 0 {
+        return (0, 0);
+    }
+    let start = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_micros(200));
+        let n = open();
+        if n == 0 || start.elapsed() >= limit {
+            return (first, n);
+        }
+    }
+}
+
 /// Metal reported on command buffer `serial` of `queue` (completed, or `failed`).
 fn landed(serial: u64, queue: usize, failed: bool) {
     flights().retain(|f| f.serial != serial);
