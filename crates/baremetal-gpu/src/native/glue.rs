@@ -817,7 +817,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
         }
-        if t.ensure_queue(queue as usize).is_err() {
+        // No backend queue: the lists cannot be held for later (a held piece runs once), so they
+        // are dropped, logged once; Signals and Waits behind them are held and made again (#486).
+        if let Err(e) = t.ensure_queue(queue as usize) {
+            super::title::note_unmade(super::title::Unmade::Lists, &e);
             t.let_named_go(named);
             return;
         }

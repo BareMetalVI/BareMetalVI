@@ -22,6 +22,11 @@ pub(in crate::native) struct Recording {
     retired_bufs: RefCell<HashMap<usize, Vec<Rc<ReleaseToken>>>>,
     kept_until_done: RefCell<std::collections::VecDeque<(Option<u64>, Vec<Rc<ReleaseToken>>)>>,
     flushes: Cell<u64>,
+    /// While set, `create_queue` / `create_fence` fail (#486).
+    pub(in crate::native) refuse_queues: Cell<bool>,
+    pub(in crate::native) refuse_fences: Cell<bool>,
+    /// The value of every fence signal submitted, in order.
+    pub(in crate::native) signalled: RefCell<Vec<u64>>,
 }
 struct ReleaseToken(Arc<AtomicBool>);
 impl Drop for ReleaseToken {
@@ -86,9 +91,15 @@ impl ComputeBackend for Recording {
     type Pipeline = ();
     type Heap = Heap;
     fn create_queue(&self) -> Result<(), String> {
+        if self.refuse_queues.get() {
+            return Err("no queue (test)".into());
+        }
         Ok(())
     }
     fn create_fence(&self, v: u64) -> Result<Self::Fence, String> {
+        if self.refuse_fences.get() {
+            return Err("no fence (test)".into());
+        }
         Ok(v.into())
     }
     fn wrap_title_memory(&self, p: *mut u8, n: usize) -> Result<RecordedBuffer, String> {
@@ -241,7 +252,8 @@ impl GraphicsBackend for Recording {
     fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<(), String> {
         unreachable!()
     }
-    fn submit_passes(&self, _: &(), _: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+    fn submit_passes(&self, _: &(), s: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        self.signalled.borrow_mut().extend(s.signals.iter().map(|&(_, v)| v));
         Ok(())
     }
 }
