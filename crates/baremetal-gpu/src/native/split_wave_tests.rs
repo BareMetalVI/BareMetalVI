@@ -4016,6 +4016,56 @@ fn a_mask_a_loop_lanes_leave_apart_writes_read_after_it_is_the_waves() {
     }
 }
 
+/// A mask spilled to lane 0 of v7 and read back with `v_readlane_b32` in that loop (#147). A lane
+/// read's result is the same in every lane, also in a lane that has left. `~EXEC` read back and
+/// gathered in s8 each pass gives the console's s8: every lane that left before the last pass. The
+/// fast path took the read back as 0 in a lane that had left and gave 0 in every lane; it now
+/// refuses, and the wave32 lockstep retry gives the console's bits. The gathered exits spilled and
+/// read back are the mask itself: the fast path translates it, and every lane reads 1.
+#[test]
+fn a_mask_read_back_from_a_spill_in_a_loop_lanes_leave_apart_is_the_waves() {
+    let program = |spill: [u32; 6]| {
+        let mut w = vec![
+            0xBE88_0380, // s_mov_b32 s8, 0
+            0x3608_0087, // v_and_b32 v4, 7, v0
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+            0x7D8C_0905, // v_cmp_ge_u32 vcc_lo, v5, v4
+        ];
+        w.extend(spill);
+        w.extend([
+            0x8A7E_6A7E, // s_andn2_b32 exec_lo, exec_lo, vcc_lo
+            0xBF89_FFF6, // s_cbranch_execnz loop
+            0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+            0xD501_0001, 0x0021_0280, // v_cndmask_b32 v1, 0, 1, s8
+            0x3406_0082, 0xDC70_8000, 0x0002_0103, // v_lshlrev_b32 v3, 2, v0; global_store_dword v3, v1, s[2:3]
+            S_ENDPGM,
+        ]);
+        w
+    };
+    let not_exec = program([
+        0xBE89_077E, // s_not_b32 s9, exec_lo
+        0xD761_0007, 0x0001_0009, // v_writelane_b32 v7, s9, 0
+        0xD760_000A, 0x0001_0107, // v_readlane_b32 s10, v7, 0
+        0x8808_0A08, // s_or_b32 s8, s8, s10
+    ]);
+    let gathered = program([
+        0x8809_6A08, // s_or_b32 s9, s8, vcc_lo
+        0xD761_0007, 0x0001_0009, // v_writelane_b32 v7, s9, 0
+        0xD760_0008, 0x0001_0107, // v_readlane_b32 s8, v7, 0
+        0xBF80_0000, // s_nop 0
+    ]);
+    let console_bit: Vec<u32> = (0..32).map(|l| u32::from(l & 7 != 7)).collect();
+    for (w, want) in [(not_exec, console_bit), (gathered, vec![1; 32])] {
+        assert_eq!(refusal32(&w), None);
+        let got = run32(&w, 0);
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got, want);
+    }
+}
+
 /// The same in a wave64 group of one console wave: retried with console flow, which leaves the
 /// loop wave-wide, so every lane reads the console's register.
 #[test]
@@ -4473,6 +4523,56 @@ fn a_mask_a_loop_lanes_leave_apart_writes_made_exec_after_it_is_the_waves() {
         return;
     }
     let want: Vec<u32> = (0..32).map(|l| u32::from(l & 7 != 7)).collect();
+    assert_eq!(got, want);
+}
+
+/// Wave64 selects and carry-ins resolve exact `(lo, hi)` pairs via `Structured::mask_or_other`
+/// even when the low dword is later re-paired with another high dword:
+/// 1. Two constant masks sharing `s10 = -4` (`s11 = 0`, then `s11 = -1`) give `0` in lanes 0..2,
+///    `2` in lanes 2..32, and `1` in lanes 32..64 (not confused for each other).
+/// 2. A `v_cmp_gt_u32 s[10:11], 40, v0` pair used in both `v_cndmask_b32` and `v_add_co_ci_u32`
+///    gives `11` in lanes 0..40 and `0` in lanes 40..64 even when `s11` is overwritten afterwards.
+#[test]
+fn wave64_paired_masks_sharing_a_low_dword_select_and_carry_accurately_on_metal() {
+    let const_pairs = [
+        0xBE8A_03C4u32, // s_mov_b32 s10, -4
+        0xBE8B_0380,    // s_mov_b32 s11, 0
+        0xD501_0001,
+        0x0029_0280, // v_cndmask_b32 v1, 0, 1, s[10:11]
+        0xBE8B_03C1, // s_mov_b32 s11, -1
+        0xD501_0002,
+        0x0029_0280, // v_cndmask_b32 v2, 0, 1, s[10:11]
+        0x4A04_0501, // v_add_nc_u32 v2, v1, v2
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run_io(&const_pairs, 0, 64, 0);
+    if got.is_empty() {
+        return;
+    }
+    let want: Vec<u32> = (0..64u32)
+        .map(|l| u32::from(l >= 2 && l < 32) + u32::from(l >= 2))
+        .collect();
+    assert_eq!(got, want);
+
+    let cmp_select_and_carry = [
+        0xD4C4_000Au32,
+        0x0002_00A8, // v_cmp_gt_u32_e64 s[10:11], 40, v0
+        0xD501_0001,
+        0x0029_1480, // v_cndmask_b32_e64 v1, 0, 10, s[10:11]
+        0xD528_0C02,
+        0x002A_0280, // v_add_co_ci_u32 v2, s[12:13], 0, v1, s[10:11]
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0x870E_7E0A, // s_and_b64 s[14:15], s[10:11], exec
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run_io(&cmp_select_and_carry, 0, 64, 0);
+    let want: Vec<u32> = (0..64u32).map(|l| if l < 40 { 11 } else { 0 }).collect();
     assert_eq!(got, want);
 }
 

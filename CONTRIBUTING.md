@@ -1,4 +1,4 @@
-# Contributing to Leonida Native
+# Contributing to BareMetalVI
 
 The goal: the title running natively on an Apple Silicon Mac, from a copy the player owns. This repository is private: do not share the code, builds, logs or pictures outside the team.
 

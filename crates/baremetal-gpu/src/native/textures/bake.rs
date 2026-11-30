@@ -107,6 +107,13 @@ fn is_ps_bounded_table_sbuf(b: &Binding, slot: usize, offset: usize) -> bool {
     })
 }
 
+/// [`is_ps_bounded_table_sbuf`] for entry `offset` of a span whose first 64 offsets' answers
+/// `mask` holds ([`ps_sbuf_mask_for_slot`] over the span's length): a bit test there, the list of
+/// bounded accesses only past it.
+fn is_sbuf_offset(b: &Binding, slot: usize, offset: usize, mask: u64) -> bool {
+    if offset < 64 { mask >> offset & 1 != 0 } else { is_ps_bounded_table_sbuf(b, slot, offset) }
+}
+
 fn ps_sbuf_mask_for_slot(b: &Binding, slot: usize, max_len: usize) -> u64 {
     let mut mask = 0u64;
     if let Some(a) = &b.ps_heap_access {
@@ -205,9 +212,19 @@ pub(crate) fn candidates<B: GraphicsBackend>(
     out
 }
 
+/// A buffer a bound table's record names for the scan: a constant buffer's address and the bytes
+/// scanned, or a parameter buffer's view (decoded once the view table is unlocked).
+enum TableSource {
+    Constant(u64, usize),
+    Parameters(View),
+}
+
 pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     memory: std::sync::Arc<PoolTable>,
     buf: Vec<u8>,
+    /// Scratch of a bound table's span: its records and the buffers they name.
+    records: Vec<[u8; 12]>,
+    found: Vec<TableSource>,
     seen_buffers: HashSet<(u64, u64, usize), FxBuild>,
     seen_tables: HashSet<(u64, u64, usize, usize, u64), FxBuild>,
     seen_indices: HashSet<(u64, usize), FxBuild>,
@@ -220,6 +237,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         Self {
             memory,
             buf: Vec::new(),
+            records: Vec::new(),
+            found: Vec::new(),
             seen_buffers: HashSet::default(),
             seen_tables: HashSet::default(),
             seen_indices: HashSet::default(),
@@ -247,6 +266,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         let Self {
             memory,
             buf,
+            records,
+            found,
             seen_buffers,
             seen_tables,
             seen_indices,
@@ -310,35 +331,57 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     if !seen_tables.insert((heap_start, th.start, *at, end, sbuf_mask)) {
                         continue;
                     }
-                    for e in *at..end {
-                        let k = e - *at;
-                        let (rec, _) = host.entry_mirror_status(th, e, None);
-                        if &rec[..4] != b"vVIE" {
-                            continue;
+                    // The span's records, then their views under one lock of the view table, as
+                    // `NativeHost::classify` reads a bound table's: a lock and a copy of the view
+                    // for each record were most of this loop's time (#345). Buffers are read
+                    // after the lock is dropped.
+                    records.clear();
+                    records.extend((*at..end).map(|e| host.entry_record(th, e)));
+                    found.clear();
+                    {
+                        let views = crate::descriptor::view_records();
+                        for (k, rec) in records.iter().enumerate() {
+                            let Ok(view) = views.get(*rec) else { continue };
+                            match view {
+                                View::Constant(cb_addr, cb_size) if *cb_addr != 0 && *cb_size != 0 => {
+                                    found.push(TableSource::Constant(*cb_addr, (*cb_size as usize).min(CBV_BYTES)));
+                                }
+                                _ if is_sbuf_offset(b, slot, k, sbuf_mask) => {
+                                    found.push(TableSource::Parameters(view.clone()));
+                                }
+                                _ => {}
+                            }
                         }
-                        if let Some(View::Constant(cb_addr, cb_size)) =
-                            crate::descriptor::view_record(rec)
-                            && cb_addr != 0
-                            && cb_size != 0
-                        {
-                            scan_bytes(
-                                &mut entry.1,
-                                seen_indices,
-                                cb_addr,
-                                (cb_size as usize).min(CBV_BYTES),
-                                false,
-                            );
-                        } else if is_ps_bounded_table_sbuf(b, slot, k)
-                            && let Some((sb_addr, sb_size)) = host.entry_buffer(th, e)
-                            && (sb_size as usize) <= SBUF_BYTES
-                        {
-                            scan_bytes(&mut entry.1, seen_indices, sb_addr, sb_size as usize, false);
+                    }
+                    for source in found.drain(..) {
+                        match source {
+                            TableSource::Constant(cb_addr, len) => {
+                                scan_bytes(&mut entry.1, seen_indices, cb_addr, len, false);
+                            }
+                            TableSource::Parameters(view) => {
+                                if let Some((sb_addr, sb_size)) = host.view_buffer(&view)
+                                    && (sb_size as usize) <= SBUF_BYTES
+                                {
+                                    scan_bytes(&mut entry.1, seen_indices, sb_addr, sb_size as usize, false);
+                                }
+                            }
                         }
                     }
                 }
                 _ => {}
             }
         }
+    }
+
+    /// The candidate indices found so far, sorted, and the buffers read for them (address and
+    /// bytes asked for), sorted.
+    #[cfg(test)]
+    pub(crate) fn found(&self) -> (Vec<usize>, Vec<(u64, usize)>) {
+        let mut indices: Vec<usize> = self.by_heap.values().flat_map(|e| e.1.iter().copied()).collect();
+        indices.sort_unstable();
+        let mut buffers: Vec<(u64, usize)> = self.seen_buffers.iter().map(|&(_, a, n)| (a, n)).collect();
+        buffers.sort_unstable();
+        (indices, buffers)
     }
 
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
@@ -837,4 +880,40 @@ fn should_log_named_draw(name: &str, frame: u64) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The span's mask answers as the list of bounded accesses does for every offset inside the
+    /// span, below 64 and past it (#345: the bake scan asks it of most of a table's records).
+    #[test]
+    fn the_sbuf_mask_answers_as_the_bounded_accesses_do() {
+        let table = |slot, offset, writes| StageHeapElem::Table { slot, offset, writes };
+        let bounded = vec![
+            table(0, 3, false),
+            table(0, 4, true),
+            table(0, 63, false),
+            table(0, 64, false),
+            table(0, 90, false),
+            table(1, 5, false),
+            StageHeapElem::Fixed { index: 7, writes: false },
+            StageHeapElem::Pairs { writes: false },
+        ];
+        let b = Binding {
+            ps_heap_access: Some(crate::native::list::StageHeapAccess { unbounded: true, unbounded_writes: false, bounded }),
+            ..Default::default()
+        };
+        for slot in 0..3 {
+            for span in [16, 64, 100] {
+                let mask = ps_sbuf_mask_for_slot(&b, slot, span);
+                for k in 0..span {
+                    assert_eq!(is_sbuf_offset(&b, slot, k, mask), is_ps_bounded_table_sbuf(&b, slot, k), "slot {slot} span {span} offset {k}");
+                }
+            }
+        }
+        assert!(is_sbuf_offset(&b, 0, 90, ps_sbuf_mask_for_slot(&b, 0, 100)));
+        assert!(!is_sbuf_offset(&b, 0, 4, ps_sbuf_mask_for_slot(&b, 0, 16)), "a written table entry is not a parameter buffer");
+    }
 }
