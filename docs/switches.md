@@ -290,7 +290,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_INDIRECT_GPU` | list | unset | value | diagnostic | Logs indirect dispatch group counts as the GPU left them; comma/space list of 8-16 hex hashes, 1 means all |
 | `BAREMETAL_TRACE_RESIDENCY` | bool | off | number | diagnostic | Times residency-set calls and commits; logs calls over 50 ms and a summary once a second |
 
-## Shader translator (`baremetal-shader`) (15)
+## Shader translator (`baremetal-shader`) (16)
 
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
@@ -305,6 +305,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_NO_CONSOLE_FLOW` | bool | off | number | kill switch | Uses the upstream lowering alone, never the console-flow lowering; part of the shader cache key |
 | `BAREMETAL_NO_LOCKSTEP` | bool | off | set | kill switch | Turns off the lockstep fallback, so programs it would run are refused as before |
 | `BAREMETAL_NO_ORDERED_ATOMICS` | bool | off | number | kill switch | Pixel 64-bit image atomics at the own texel use the lock path instead of rasterizer-ordered views |
+| [`BAREMETAL_PROVE_DESCRIPTOR_RELAYS`](#baremetal_prove_descriptor_relays) | bool | on | number | kill switch | Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value |
 | `BAREMETAL_SHADER_LOOP_LIMIT` | int | 16384 | value | diagnostic | Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384 |
 | `BAREMETAL_STALE_JOINS` | bool | off | number | experimental | Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register |
 | `BAREMETAL_TRACE_CONSOLE_FLOW` | bool | off | set | diagnostic | Prints one stderr line per program lowered with console flow and why, plus flow details |
@@ -666,3 +667,11 @@ See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
 ## Origin
 
 The native ambient port extends the dispatch hooks from #246. See #54.
+
+### BAREMETAL_PROVE_DESCRIPTOR_RELAYS
+
+Set `BAREMETAL_PROVE_DESCRIPTOR_RELAYS=1` to extend the lockstep retry for missing descriptor dwords. The switch defaults to off and is part of the shader cache key.
+
+The retry can carry a known empty wave mask through blocks that have one predecessor and jump unconditionally. It stops before a back edge, where the branch's SSA values can change. A stale dword can be replaced by zero only if the existing demanded-lanes proof finds that no lane reads its bits.
+
+The synthetic shader test checks a direct branch, a branch through a jump block, and a case where EXEC would read the missing bits.

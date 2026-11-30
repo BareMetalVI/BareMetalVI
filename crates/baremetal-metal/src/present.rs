@@ -547,7 +547,7 @@ mod tests {
         // A recovery of every flight would signal this test's fence before its present ran.
         let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         use crate::backend::Submission;
-        let Ok(metal) = Metal::new() else { return };
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
         let layer = metal.create_layer(4, 4);
         let surface = metal.create_surface(layer.as_ptr()).unwrap();
         let queue = metal.create_queue().unwrap();
@@ -578,7 +578,7 @@ mod tests {
         let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
         // A recovery of every flight would signal this test's fence before its present ran.
         let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let Ok(metal) = Metal::new() else { return };
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
         let layer = metal.create_layer(4, 4);
         let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
         let queue = metal.create_queue().unwrap();
@@ -603,7 +603,7 @@ mod tests {
         let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
         // A recovery of every flight would signal this test's fence before its present ran.
         let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let Ok(metal) = Metal::new() else { return };
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
         let layer = metal.create_layer(4, 4);
         let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
         let queue = metal.create_queue().unwrap();

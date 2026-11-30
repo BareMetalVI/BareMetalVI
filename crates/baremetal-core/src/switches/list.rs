@@ -519,6 +519,8 @@ super::switches! {
         "Turns off the lockstep fallback, so programs it would run are refused as before";
     NO_ORDERED_ATOMICS: Bool = "off", Shader, KillSwitch, Number,
         "Pixel 64-bit image atomics at the own texel use the lock path instead of rasterizer-ordered views";
+    PROVE_DESCRIPTOR_RELAYS: Bool = "on", Shader, KillSwitch, Number,
+        "Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value";
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,
