@@ -319,11 +319,6 @@ impl TextureInfo {
         )
     }
 
-    /// [`Self::desc`] without the dropped top levels: what the host texture is made as.
-    pub fn host_desc(&self) -> Option<TextureDesc> {
-        self.host_desc_without(self.dropped_levels())
-    }
-
     /// [`Self::desc`] without its top `n` levels (clamped to keep at least 1 host mip).
     pub fn host_desc_without(&self, n: usize) -> Option<TextureDesc> {
         let mut desc = self.desc()?;
@@ -2296,11 +2291,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.textures.get(&key).map(|t| &t.info)
     }
 
-    /// The realized texture description, also for a shared placed copy.
+    /// The title's description of realized texture `key`, also of a shared placed copy: all its
+    /// levels, level 0 at the title's size. The host texture may lack top levels;
+    /// `NativeHost::top_level` gives its level 0.
     #[cfg(target_os = "macos")]
-    pub(crate) fn texture_desc(&self, key: usize) -> Option<TextureDesc> {
+    pub(crate) fn title_desc(&self, key: usize) -> Option<TextureDesc> {
         let key = self.sharing_object(key).unwrap_or(key);
-        self.copies_of.get(&key).map(|(_, i)| i).or_else(|| self.textures.get(&self.owner_of(key)).map(|t| &t.info)).and_then(TextureInfo::host_desc)
+        self.copies_of.get(&key).map(|(_, i)| i).or_else(|| self.textures.get(&self.owner_of(key)).map(|t| &t.info)).and_then(TextureInfo::desc)
     }
 
     /// The host texture of title texture `key`.
@@ -3371,13 +3368,34 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Invalidates pool-alias shares when `PoolTable::generation` changes (either VA was remapped
     /// or unmapped), and updates owner `pool_origin` entries in `at_pool`.
+    ///
+    /// Only textures over title ranges whose mappings changed since the last look are checked
+    /// again (the pool table's change log, [`PoolTable::changed_since`]), as
+    /// `NativeHost::follow_title_pages` does; all of them when the log does not reach back that
+    /// far. A texture's pool origin is a function of the mappings over its own range, so the
+    /// others' cannot have moved. The world remaps some range at nearly every submission, and
+    /// asking every live texture's pool ranges each time took about 11 ms a world frame under the
+    /// title lock.
     pub(super) fn refresh_pool_aliases(&mut self) {
         let pools = self.host.memory();
         let pool_gen = pools.generation();
         if pool_gen == self.pool_alias_gen {
             return;
         }
-        self.pool_alias_gen = pool_gen;
+        let since = std::mem::replace(&mut self.pool_alias_gen, pool_gen);
+        let changed = pools.changed_since(since);
+        let touched = |info: &TextureInfo| match &changed {
+            None => true,
+            Some(c) => {
+                let (a, b) = (info.memory as usize, (info.memory as usize).saturating_add(info.size));
+                // The first change ending after `a`; it touches when it starts before `b`.
+                let i = c.partition_point(|&(_, end)| end <= a);
+                c.get(i).is_some_and(|&(start, _)| start < b)
+            }
+        };
+        if changed.as_ref().is_some_and(|c| c.is_empty()) {
+            return;
+        }
         let origin_of = |info: &TextureInfo| {
             let ranges = pools.pool_ranges(info.memory as u64, info.size as u64);
             (ranges.len() == 1 && ranges[0].2 >= info.size as u64)
@@ -3386,9 +3404,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let owner_keys: Vec<usize> = self
             .textures
             .iter()
-            .filter_map(|(&k, t)| t.pool_origin.map(|_| k))
+            .filter_map(|(&k, t)| (t.pool_origin.is_some() && touched(&t.info)).then_some(k))
             .collect();
-        for key in owner_keys {
+        for &key in &owner_keys {
             let (old_origin, new_origin) = {
                 let t = &self.textures[&key];
                 (t.pool_origin, origin_of(&t.info))
@@ -3408,12 +3426,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.textures.get_mut(&key).expect("listed").pool_origin = new_origin;
             }
         }
+        // A share is checked again when its own range or its owner's changed.
+        let owners_touched: HashSet<usize> = owner_keys.into_iter().collect();
         let stale: Vec<(usize, TextureInfo)> = self
             .copies_of
             .iter()
             .filter_map(|(&key, (owner, info))| {
                 let owner_t = self.textures.get(owner)?;
                 if info.memory == owner_t.info.memory {
+                    return None;
+                }
+                if !owners_touched.contains(owner) && !touched(info) {
                     return None;
                 }
                 let still_aliased = owner_t.pool_origin.is_some()
@@ -6595,5 +6618,77 @@ mod barrier_ownership_tests {
         t.refresh_pool_aliases();
         assert!(!t.copies_of.contains_key(&2), "remapped alias must no longer share owner 1");
         assert!(t.textures.contains_key(&2), "remapped alias gets its own host texture");
+    }
+
+    /// `refresh_pool_aliases` checks again only the textures over ranges whose mappings changed
+    /// since its last look: a remap elsewhere asks no texture's pool ranges, and a share whose
+    /// owner was remapped, not the share itself, is still split.
+    #[test]
+    fn pool_alias_refresh_checks_only_textures_over_changed_ranges() {
+        use crate::native::memory::{PoolInfo, PoolObserver, PoolTable, POOL_RANGES_ASKED};
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let pools = Arc::new(PoolTable::default());
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        let pool_mem1 = vec![0u8; 8 * size];
+        let pool_mem2 = vec![1u8; size];
+        let pool1 = PoolInfo { id: 7, base: pool_mem1.as_ptr() as usize, len: 8 * size, memory_entry: None };
+        let pool2 = PoolInfo { id: 8, base: pool_mem2.as_ptr() as usize, len: size, memory_entry: None };
+        pools.pool_created(&pool1);
+        pools.pool_created(&pool2);
+        // Owners 1 and 3..=6 over their own pages of pool 1; 2 aliases 1's pages at another address.
+        let va = |i: usize| 0x5_0000_0000usize + i * 0x1000_0000;
+        pools.mapped(va(1), size, &pool1, 0);
+        pools.mapped(va(2), size, &pool1, 0);
+        for i in 3..=6 {
+            pools.mapped(va(i), size, &pool1, i * size);
+        }
+        let mut t = Title::new(Recording::default(), pools.clone());
+        let make = |va: usize| TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 28,
+            width: 64,
+            height: 64,
+            depth_or_layers: 1,
+            flags: 0,
+            layout: layout.clone(),
+            memory: va as *const u8,
+            size,
+        };
+        for i in 1..=6 {
+            t.texture_created(i, make(va(i)));
+            assert!(t.realize(i));
+        }
+        assert_eq!(t.copies_of.get(&2).map(|&(o, _)| o), Some(1));
+        t.refresh_pool_aliases();
+
+        // A mapping no texture is over: nothing to check.
+        pools.mapped(va(9), size, &pool2, 0);
+        let asked = POOL_RANGES_ASKED.with(std::cell::Cell::get);
+        t.refresh_pool_aliases();
+        assert_eq!(POOL_RANGES_ASKED.with(std::cell::Cell::get) - asked, 0, "no texture is over the change");
+        assert_eq!(t.copies_of.get(&2).map(|&(o, _)| o), Some(1), "the share stays");
+
+        // The owner's pages move to pool 2: its share is checked again and split.
+        pools.mapped(va(1), size, &pool2, 0);
+        let asked = POOL_RANGES_ASKED.with(std::cell::Cell::get);
+        t.refresh_pool_aliases();
+        // The owner, its share, and the share made again on its own pages (`realize`).
+        assert_eq!(POOL_RANGES_ASKED.with(std::cell::Cell::get) - asked, 3, "the owner and its share only");
+        assert!(!t.copies_of.contains_key(&2), "the share of a remapped owner goes");
+        assert!(t.textures.contains_key(&2), "and gets its own host texture");
+        assert_eq!(t.textures[&1].pool_origin, Some((8, 0)), "the owner's origin follows its pages");
     }
 }

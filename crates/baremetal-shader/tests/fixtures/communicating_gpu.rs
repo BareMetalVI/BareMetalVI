@@ -1,7 +1,7 @@
 // Coordinator: include this from baremetal-gpu/src/native/split_wave_tests.rs.
 // Run on arm64: cargo test -j4 --offline --release -p baremetal-gpu communicating_multi_wave -- --nocapture
 mod communicating_multi_wave {
-    use super::{Fixture, VA_A, dispatch, halves, run_io, shaders, title, translate_io, try_translate_wave};
+    use super::{DST, Fixture, VA_A, dispatch, halves, run_io, shaders, title, translate_io, try_translate_wave};
     mod cases {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -63,6 +63,37 @@ mod communicating_multi_wave {
         let unpaired = baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() };
         let refused = try_translate_wave(&words(&cases::producer(false)), 5, 64 << 15, 1024, true, unpaired);
         assert!(refused.is_err_and(|e| e.to_string().contains("over Metal's 32 KiB")));
+    }
+
+    /// #183, after #336 and #361: the communicating schedule's own pipeline at Metal's limit. Since
+    /// #336 the host takes the paired form at 31 KiB of LDS too, so the test above no longer runs the
+    /// schedule's layout on Metal. Here the 31 KiB group of 1024 lanes is translated with the paired
+    /// form off, so 31 KiB of title LDS and its 1 KiB of exchange slots fill Metal's 32 KiB exactly:
+    /// the converter must take that pipeline, and every lane must get the console's value.
+    #[test]
+    fn the_communicating_schedule_fills_metals_32_kib_with_31_kib_of_lds() {
+        let w = words(&cases::producer(false));
+        let rsrc2 = (31 * 1024u32).div_ceil(512) << 15;
+        let schedule = baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() };
+        let scheduled = try_translate_wave(&w, 5, rsrc2, 1024, true, schedule).expect("the schedule takes 31 KiB");
+        let paired = baremetal_shader::emit::Options { no_comm_waves: true, ..shaders::options() };
+        let paired = translate_io(&w, 5, rsrc2, 1024, paired);
+        let host = translate_io(&w, 5, rsrc2, 1024, shaders::options());
+        assert!(scheduled.dxil != paired.dxil, "two different forms");
+        assert!(host.dxil == paired.dxil, "the host takes the paired form, so only this test runs the schedule");
+        let Some(mut t) = title() else {
+            eprintln!("SKIPPED: Metal/MSC unavailable");
+            return;
+        };
+        let f = Fixture::new(&t);
+        let [c, d] = halves(VA_A + 0x4_0000);
+        dispatch(&mut t, &scheduled, &[0, 0, c, d, 0], false);
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+        for (id, &value) in f.get(DST, 1024).iter().enumerate() {
+            let other = id as u32 ^ 64;
+            let want = if other % 64 < 32 { 0 } else { other / 64 * 64 + 41 };
+            assert_eq!(value, want, "the communicating schedule at 31 KiB of LDS, lane {id}");
+        }
     }
 
     fn check_tickets(threads: u32, iterations: u32) -> bool {

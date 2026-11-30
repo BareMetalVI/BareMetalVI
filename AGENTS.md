@@ -1,4 +1,4 @@
-# Working on Leonida Native (for AI coding agents and humans)
+# Working on BareMetalVI (for AI coding agents and humans)
 
 A console title running natively on Apple Silicon, named baremetal (it grew out of the VIctory emulator; older `VICTORY_*` switch names still work). This repository is private: nothing from it is shared outside the team. The game's x86-64 code runs in our own process under Rosetta. Its Windows/Xbox system calls are reimplemented in Rust (`crates/baremetal-hle`). Its Direct3D 12 work and GFX10 shaders go to Metal (`crates/baremetal-gpu`, `crates/baremetal-metal`, `crates/baremetal-shader`). Deep notes: `docs/native-host.md`. Open problems are the repository's issues, ranked `P0` to `P2`; `docs/ROADMAP.md` lists them in order.
 
