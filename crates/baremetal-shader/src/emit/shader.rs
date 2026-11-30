@@ -273,6 +273,12 @@ impl Shader {
         self.xchg.is_some()
     }
 
+    /// Bytes of group-shared memory the module declares: [`Self::lds`] and [`Self::xchg`], each
+    /// once made (the module writes a group-shared global whether it is read or not).
+    pub fn group_shared_bytes(&self) -> u32 {
+        4 * (self.lds.map_or(0, |_| self.lds_dwords) + self.xchg.map_or(0, |_| self.xchg_dwords))
+    }
+
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
     pub fn op(
         &mut self,

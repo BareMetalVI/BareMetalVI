@@ -2083,6 +2083,164 @@ mod tests {
         assert!(e.to_string().contains("lane mask"), "{e}");
     }
 
+    /// Mesh programs compute wave-uniform floats in VGPRs (`v_sub_f32`, `v_mul_f32`, `v_max_f32`),
+    /// compare them (`v_cmp_gt_f32`), and recover a scalar boolean via `s_and_b64 ..., exec` +
+    /// `s_mul_i32 ..., 1.0, src_scc`. Proves wave-uniform VGPR chains translate while per-lane
+    /// VGPR inputs, narrower-EXEC writes, and `v_readfirstlane_b32` sources stay refused.
+    #[test]
+    fn a_mesh_program_tests_a_compare_of_a_wave_uniform_vgpr_chain() {
+        // 1. Uniform VGPR chain inside a branched EXEC region (`s_cbranch_execz`): translates.
+        let uniform = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBE89_03F0, // s_mov_b32 s9, 0.5
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+            0xBF88_0009, // s_cbranch_execz +9
+            0xD504_000A, 0x0000_1208, // v_sub_f32_e64 v10, s8, s9
+            0x1014_14F4, // v_mul_f32 v10, 2.0, v10
+            0x2014_1480, // v_max_f32 v10, 0.0, v10
+            0xD404_0016, 0x0002_14F2, // v_cmp_gt_f32 s[22:23], 1.0, v10
+            0x8796_7E16, // s_and_b64 s[22:23], s[22:23], exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0x1000_0014, // v_mul_f32 v0, s20, v0
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        mesh(&uniform).unwrap();
+
+        // 1a. Uniform VGPR chain written under full EXEC before a narrowed-EXEC compare without
+        //     a branch: every lane reaching the block holds the uniform value, so translates.
+        let full_exec_then_narrow = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBE89_03F0, // s_mov_b32 s9, 0.5
+            0xD504_000A, 0x0000_1208, // v_sub_f32_e64 v10, s8, s9 (full EXEC)
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0 (narrowed EXEC, no branch)
+            0xD404_0016, 0x0002_14F2, // v_cmp_gt_f32 s[22:23], 1.0, v10
+            0x8796_7E16, // s_and_b64 s[22:23], s[22:23], exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x1000_0014, // v_mul_f32 v0, s20, v0
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        mesh(&full_exec_then_narrow).unwrap();
+
+        // 2. Per-lane VGPR input (v0) in the chain: stays refused.
+        let mut per_lane = uniform;
+        per_lane[7] = 0x0002_0008; // v_sub_f32_e64 v10, s8, v0
+        let e = mesh(&per_lane).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 3. Uniform VALU write under a narrower per-lane EXEC than the compare: stays refused
+        //    because inactive lanes retain their prior per-lane value in v10.
+        let narrower = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBE89_03F0, // s_mov_b32 s9, 0.5
+            0x7E14_0300, // v_mov_b32 v10, v0 (per-lane initial value)
+            0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+            0xBE98_246A, // s_and_saveexec_b64 s[24:25], vcc
+            0xD504_000A, 0x0000_1208, // v_sub_f32_e64 v10, s8, s9 (narrower EXEC!)
+            0xBEFE_0418, // s_mov_b64 exec, s[24:25]
+            0xD404_0016, 0x0002_14F2, // v_cmp_gt_f32 s[22:23], 1.0, v10
+            0x8796_7E16, // s_and_b64 s[22:23], s[22:23], exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0x1000_0014, // v_mul_f32 v0, s20, v0
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let e = mesh(&narrower).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 4. Unbranched narrowed-EXEC block: v10 is written and compared under the same narrowed
+        //    EXEC, then s20 is read after restoring EXEC. Because lanes outside EXEC still run
+        //    the lowered compare with their stale per-lane v10, this must stay refused.
+        let unbranched_narrow = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBE89_03F0, // s_mov_b32 s9, 0.5
+            0x7E14_0300, // v_mov_b32 v10, v0 (per-lane prior value)
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0 (narrows EXEC without branching)
+            0xD504_000A, 0x0000_1208, // v_sub_f32_e64 v10, s8, s9 (guarded by narrowed EXEC)
+            0xD404_0016, 0x0002_14F2, // v_cmp_gt_f32 s[22:23], 1.0, v10
+            0x8796_7E16, // s_and_b64 s[22:23], s[22:23], exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x1000_0014, // v_mul_f32 v0, s20, v0 (read in lanes outside narrowed EXEC!)
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let e = mesh(&unbranched_narrow).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 5. Scalar leaf from v_readfirstlane_b32 (could split across 32-lane halves): refused.
+        let readfirst = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+            0xBF88_000A, // s_cbranch_execz +10
+            0x7E12_0500, // v_readfirstlane_b32 s9, v0
+            0xD504_000A, 0x0000_1208, // v_sub_f32_e64 v10, s8, s9
+            0x1014_14F4, // v_mul_f32 v10, 2.0, v10
+            0x2014_1480, // v_max_f32 v10, 0.0, v10
+            0xD404_0016, 0x0002_14F2, // v_cmp_gt_f32 s[22:23], 1.0, v10
+            0x8796_7E16, // s_and_b64 s[22:23], s[22:23], exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0x1000_0014, // v_mul_f32 v0, s20, v0
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let e = mesh(&readfirst).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+    }
+
+    /// Same mesh `s_andn2_b64` / `src_scc` test, but under a disjunctive EXEC
+    /// (`exec = (s8 > v0) & (!bit0(s8) | !(v1 > 0))`) where `v1 > 0` is not decided by
+    /// `exec == true` alone yet cancels out of `exec & cmp` on every active lane.
+    #[test]
+    fn a_mesh_program_tests_a_uniform_mask_under_a_disjunctive_exec() {
+        let program = |cmp: [u32; 2]| {
+            [
+                0xBEFE_0481, // s_mov_b64 exec, 1
+                0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+                0xBF0D_8008, // s_bitcmp1_b32 s8, 0
+                0x8598_80C1, // s_cselect_b64 s[24:25], -1, 0
+                0xD404_006A, 0x0001_0101, // v_cmp_gt_f32 vcc, v1, 0 (per-lane)
+                0x87EA_186A, // s_and_b64 vcc, vcc, s[24:25]
+                0x8AFE_6A7E, // s_andn2_b64 exec, exec, vcc (disjunctive EXEC)
+                0xBF88_0008, // s_cbranch_execz 8
+                cmp[0], cmp[1], // v_cmp_ge_f32 vcc, <src0>, 0
+                0x8A96_6A7E, // s_andn2_b64 s[22:23], exec, vcc
+                0xBE94_03FD, // s_mov_b32 s20, src_scc
+                0xBF01_8014, // s_cmp_lg_i32 s20, 0
+                0xBF84_0001, // s_cbranch_scc0 1
+                0x7E00_02F2, // v_mov_b32 v0, 1.0
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+                0xF800_0941, 0x0000_0001, // exp prim v1 done
+                ENDPGM,
+            ]
+        };
+        mesh(&program([0xD406_006A, 0x0001_0008])).unwrap(); // src0 s8: uniform
+        let e = mesh(&program([0xD406_006A, 0x0001_0101])).unwrap_err(); // src0 v1: per-lane
+        assert!(e.to_string().contains("lane mask"), "{e}");
+    }
+
     /// The NGG vertex programs ahead of the G-buffer spill SGPRs to VGPR lanes on two paths
     /// into a join and read the lane back after it (was refused: "a cross-lane operation in a
     /// mesh shader"): the read is a phi of the SGPRs written.

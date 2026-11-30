@@ -1719,7 +1719,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return None;
         }
         match crate::descriptor::view_record(record)? {
-            View::Shader(r, _) => texture_info_of(r).map(|_| (r, None)),
+            // What `texture_info_of` would answer, without building the layout each time (#345).
+            View::Shader(r, _) => {
+                let r_obj = r as crate::object::This;
+                (crate::resource::is_resource(r_obj) && crate::resource::is_texture_described(r_obj)).then_some((r, None))
+            }
             View::Placed(false, res, d) if res[0] > 1 => {
                 let address = u64::from(d[10]) | u64::from(d[11]) << 32;
                 Some((super::textures::placed_key(address, &res), Some((address, res))))
@@ -2854,6 +2858,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut causes = super::descriptor_trace::Causes::default();
             let step = Self::step(h.kind) as usize;
             let end = Self::table_span(h, slot, *at, binding).end;
+            // The trace (#15): how far the shaders can read this table when they are all known,
+            // what the draw needs of it (as far as they read, even past what is checked), and the
+            // attempts past that bound.
+            let reach = if trace {
+                super::descriptor_trace::known_reach(h.kind == HeapKind::Resource, binding, slot)
+            } else {
+                None
+            };
+            let past_from = reach.map(|n| at.saturating_add(n).min(end));
+            if trace {
+                let needed_end = reach.map_or(end, |n| at.saturating_add(n).min(h.count));
+                super::descriptor_trace::needed(h.start, (*at, needed_end));
+            }
+            let mut past = Vec::new();
             if heap_set_trace().is_some() {
                 let frame = (crate::frame::current() as u32).saturating_add(1);
                 let mut used = h.used.borrow_mut();
@@ -2910,6 +2928,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // Asked before the mirror below replaces the stamp or the pending attempt.
                 if trace {
                     causes.add(self.remirror_cause(h, index, read.then_some(record), pool_gen, res_gen));
+                    if past_from.is_some_and(|from| index >= from) {
+                        past.push(index);
+                    }
                 }
                 if super::silent::on() {
                     super::silent::used("table-view", program, slot as u32);
@@ -3019,6 +3040,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }) { self.clean_tables.mark(table, dependencies); }
             causes.reads_failed = reads_failed;
             super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
+            if let Some(from) = past_from {
+                super::descriptor_trace::past_bound(h.start, (end - from) as u64, &past);
+            }
         }
     }
 
@@ -4262,6 +4286,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.trace_draw(root, pso.binding.as_ref(), true);
                 self.trace_root_span(root, pso.binding.as_ref(), groups);
                 self.remirror_tables(root, pso.binding.as_ref());
+                super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
                 self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 match &pso.binding {
                 Some(b) => {
@@ -4318,6 +4343,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.trace_draw(root, binding.as_deref(), false);
                 }
                 self.remirror_tables(root, binding.as_deref());
+                super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), binding.as_deref());
                 self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
                 self.trace_root_span(root, binding.as_deref(), &[0; 3]);
                 self.trace_content(root, vertex, call, binding.as_deref(), targets);

@@ -16,6 +16,8 @@ use baremetal_metal::metal::Metal;
 
 #[path = "addr_tests.rs"]
 mod addr_tests;
+#[path = "barrier_fence_tests.rs"]
+mod barrier_fence_tests;
 #[path = "bvh_tests.rs"]
 mod bvh_tests;
 #[path = "cube_tests.rs"]
@@ -30,6 +32,8 @@ mod legacy_fma_tests;
 mod double_tests;
 #[path = "mesh_tests.rs"]
 mod mesh_tests;
+#[path = "nan_tests.rs"]
+mod nan_tests;
 #[path = "rect_tests.rs"]
 mod rect_tests;
 #[path = "scaled_vertex_tests.rs"]
