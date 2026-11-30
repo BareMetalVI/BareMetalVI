@@ -959,14 +959,17 @@ fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
 
 /// Whether `i` is a select or carry-in whose mask holds a constant lane set or a number
 /// (`Atom::Constant`, `Atom::Opaque`): each lane takes its own bit, by its console lane.
-fn selects_by_lane_set(st: &Structured, i: &Inst) -> bool {
+fn selects_by_lane_set(st: &Structured, i: &Inst, wave64: bool) -> bool {
     let Fields::Valu(v) = &i.fields else { return false };
     if i.name() != "v_cndmask_b32" && !i.name().ends_with("_co_ci_u32") {
         return false;
     }
     let Some(&Operand::Scalar { code, .. }) = v.src.get(2) else { return false };
-    let mask = i.read(Reg::S(code)).and_then(|m| st.masks.get(&m).or_else(|| st.other.get(&m)));
-    mask.is_some_and(|&m| {
+    let hi = wave64
+        .then(|| code.checked_add(1).and_then(|h| i.read(Reg::S(h))))
+        .flatten();
+    let mask = i.read(Reg::S(code)).and_then(|lo| st.mask_or_other(lo, hi));
+    mask.is_some_and(|m| {
         st.bools.support(m).iter().any(|a| matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Constant(_)))
     })
 }
@@ -1392,7 +1395,7 @@ impl<'a> Lower<'a> {
                         || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                         || reads_mask_as_data(x.st, i)
                         // A select read only through a join would take 0 there (nothing to retry on).
-                        || selects_by_lane_set(x.st, i)
+                        || selects_by_lane_set(x.st, i, x.native.wave64)
                 })
                 || {
                     // Masks held as numbers or constant lane sets: the lane
@@ -4093,7 +4096,8 @@ impl<'a> Lower<'a> {
     }
 
     /// The bit of lane mask `v`, made in the loop `body`, in a lane that has left the loop, as a
-    /// later pass leaves it: EXEC and VALU results (compares, carries) are 0 there, and a
+    /// later pass leaves it: EXEC and VALU results (compares, carries) are 0 there, a lane read
+    /// is the same as in every other lane (a spill read back: the SGPR spilled), and a
     /// header's join is the bit the lane had when its back edges bring that bit back, taking
     /// the join's own as kept on the way round (`assumed`). Scalar operations combine these.
     fn left_bit(&self, v: Value, body: &Set<usize>, assumed: &[Value], depth: u32) -> LeftBit {
@@ -4146,6 +4150,14 @@ impl<'a> Lower<'a> {
             }
         };
         match &inst.fields {
+            // A lane read's result is the same in every lane, outside EXEC too (#147). A spill
+            // read back is the SGPR spilled (`restored`); any other read is not known.
+            Fields::Valu(_) if matches!(inst.name(), "v_readlane_b32" | "v_readfirstlane_b32") => {
+                match self.x.st.restored.get(&v) {
+                    Some(&s) => self.left_bit(s, body, assumed, depth + 1),
+                    None => Unknown,
+                }
+            }
             // guess: a compare's bit or a carry-out is 0 in lanes outside EXEC (native-host-2.md,
             // "A lane mask read after a loop its lanes leave apart").
             Fields::Valu(_) => Zero,
@@ -12552,18 +12564,17 @@ impl<'a> Lower<'a> {
             "v_cndmask_b32" => {
                 let cond = match v.src.get(2) {
                     Some(&Operand::Scalar { code, .. }) => {
-                        let m = inst
-                            .read(Reg::S(code))
-                            .and_then(|m| {
-                                self.x
-                                    .st
-                                    .masks
-                                    .get(&m)
-                                    .or_else(|| self.x.st.other.get(&m))
-                                    .copied()
-                            })
+                        let lo = inst.read(Reg::S(code));
+                        let hi = self
+                            .x
+                            .native
+                            .wave64
+                            .then(|| code.checked_add(1).and_then(|h| inst.read(Reg::S(h))))
+                            .flatten();
+                        let m = lo
+                            .and_then(|lo| self.x.st.mask_or_other(lo, hi))
                             .ok_or("a select on an untracked mask")?;
-                        if let Some(mv) = inst.read(Reg::S(code)) {
+                        if let Some(mv) = lo {
                             self.left_loop_mask(m, mv, false)?;
                         }
                         self.boolean(m, c)?
@@ -12659,16 +12670,20 @@ impl<'a> Lower<'a> {
                     std::mem::swap(&mut a, &mut bb);
                 }
                 let cin = if name.ends_with("_ci_u32") {
-                    let m = match v.src.get(2) {
-                        Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
-                        _ => None,
+                    let (lo, hi) = match v.src.get(2) {
+                        Some(&Operand::Scalar { code, .. }) => (
+                            inst.read(Reg::S(code)),
+                            self.x
+                                .native
+                                .wave64
+                                .then(|| code.checked_add(1).and_then(|h| inst.read(Reg::S(h))))
+                                .flatten(),
+                        ),
+                        _ => (None, None),
                     };
                     // As for `v_cndmask_b32`: a constant or a mask made without EXEC is in `other`.
-                    let (mv, m) = m
-                        .and_then(|mv| {
-                            let st = &self.x.st;
-                            Some((mv, *st.masks.get(&mv).or_else(|| st.other.get(&mv))?))
-                        })
+                    let (mv, m) = lo
+                        .and_then(|mv| Some((mv, self.x.st.mask_or_other(mv, hi)?)))
                         .ok_or("a carry-in from an untracked mask")?;
                     self.left_loop_mask(m, mv, false)?;
                     Some(self.boolean(m, c)?)
@@ -12827,7 +12842,12 @@ impl<'a> Lower<'a> {
                     && self.once.get(self.cur_ir).copied().unwrap_or(false) =>
             {
                 let a = s(self, 0)?;
-                let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+                // The lanes on are EXEC's: `guard` is None for a scalar result (`valu`), so take
+                // the instruction's own (#147).
+                let on = match self.guard(self.cur_ir, self.here)? {
+                    Some(g) => g,
+                    None => self.s.m.bool(true),
+                };
                 let r = self.mesh_first_lane(a, on);
                 int(self, r)
             }
@@ -23113,6 +23133,62 @@ mod tests {
             S_ENDPGM,
         ];
         assert_eq!(refusal(&two_exits), Some(super::LEFT_LOOP_MASK));
+    }
+
+    #[test]
+    fn a_mask_restored_from_a_spill_in_a_loop_its_lanes_leave_apart_is_the_spilled_ones() {
+        // The loop of the test above, with a mask spilled to lane 0 of v7 and read back each pass
+        // (#147). A lane read's result is the same in every lane, also in one outside EXEC, so
+        // a lane that has left gets the bit of the SGPR spilled, not 0.
+        let refusal = |code: &[u32]| match lowers(code, 1 << 7) {
+            Ok(()) => None,
+            Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
+            Err(error) => panic!("{error}"),
+        };
+        let program = |spill: [u32; 6]| {
+            let mut w = vec![
+                0xBE88_0380, // s_mov_b32 s8, 0
+                0x3608_0087, // v_and_b32 v4, 7, v0
+                0x7E0A_0280, // v_mov_b32 v5, 0
+                0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+                0x7D8C_0905, // v_cmp_ge_u32 vcc_lo, v5, v4
+            ];
+            w.extend(spill);
+            w.extend([
+                0x8A7E_6A7E, // s_andn2_b32 exec_lo, exec_lo, vcc_lo
+                0xBF89_FFF6, // s_cbranch_execnz loop
+                0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+                0xD501_0001,
+                0x0021_0280, // v_cndmask_b32 v1, 0, 1, s8
+                0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+                0xDC70_8000,
+                0x0002_0103, // global_store_dword v3, v1, s[2:3]
+                S_ENDPGM,
+            ]);
+            w
+        };
+        // `~EXEC` read back and gathered: on the console a lane that has left gets 1 at each
+        // later pass. Taking the read as 0 kept the lane's own 0 and translated it.
+        let not_exec = program([
+            0xBE89_077E, // s_not_b32 s9, exec_lo
+            0xD761_0007,
+            0x0001_0009, // v_writelane_b32 v7, s9, 0
+            0xD760_000A,
+            0x0001_0107, // v_readlane_b32 s10, v7, 0
+            0x8808_0A08, // s_or_b32 s8, s8, s10
+        ]);
+        assert_eq!(refusal(&not_exec), Some(super::LEFT_LOOP_MASK));
+        // The gathered exits spilled and read back: the mask itself, whose bit a lane that has
+        // left keeps. Taking the read as 0 refused it.
+        let gathered = program([
+            0x8809_6A08, // s_or_b32 s9, s8, vcc_lo
+            0xD761_0007,
+            0x0001_0009, // v_writelane_b32 v7, s9, 0
+            0xD760_0008,
+            0x0001_0107, // v_readlane_b32 s8, v7, 0
+            0xBF80_0000, // s_nop
+        ]);
+        assert_eq!(refusal(&gathered), None);
     }
 
     #[test]

@@ -229,6 +229,8 @@ impl PoolTable {
         if len == 0 {
             return Vec::new();
         }
+        #[cfg(test)]
+        POOL_RANGES_ASKED.with(|n| n.set(n.get() + 1));
         let g = self.lock();
         let start_map = g
             .maps
@@ -531,6 +533,12 @@ impl PoolTable {
         }
         total
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`PoolTable::pool_ranges`] questions asked on this thread (tests: what a check costs).
+    pub(crate) static POOL_RANGES_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl PoolObserver for PoolTable {
