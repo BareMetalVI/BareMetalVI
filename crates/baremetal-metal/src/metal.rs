@@ -52,6 +52,7 @@ pub struct Metal {
     pub(crate) trace_enc: std::cell::RefCell<Vec<String>>,
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
     pub(crate) trace_args: std::cell::RefCell<Vec<(String, usize, usize)>>,
+    pub(crate) ambient: std::cell::RefCell<crate::gfx::ambient::Ambient>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// `BAREMETAL_PASS_TIMING=1`: GPU time per pass (`pass_timing.rs`).
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
@@ -552,6 +553,7 @@ impl Metal {
                 .unwrap_or(PASSES_PER_BUFFER),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
+            ambient: Default::default(),
             pipe_names: Default::default(),
             pass_timing,
             samples: Default::default(),
