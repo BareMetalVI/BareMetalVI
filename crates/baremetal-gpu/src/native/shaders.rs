@@ -53,8 +53,24 @@ pub fn options() -> Options {
         // the options, so of the shader cache key.
         paired_waves: paired_waves(std::env::var("BAREMETAL_PAIRED_WAVES").ok().as_deref()),
         atomic_locks: atomic_locks(),
+        barrier_fence: barrier_fence(),
         ..Options::default()
     }
+}
+
+/// `BAREMETAL_BARRIER_FENCE`: the form of group barriers that fence both LDS and UAVs (`emit`'s
+/// `BarrierFence`, #323): `combined`, `lds` or `split`; unset, the translator's own. An A/B for the
+/// converter's lowering of the combined barrier; another value warns once and is ignored. Part of
+/// the options, so of the shader cache key.
+fn barrier_fence() -> baremetal_shader::emit::BarrierFence {
+    static FORM: std::sync::OnceLock<baremetal_shader::emit::BarrierFence> = std::sync::OnceLock::new();
+    *FORM.get_or_init(|| {
+        let value = std::env::var("BAREMETAL_BARRIER_FENCE").ok();
+        baremetal_shader::emit::BarrierFence::from_switch(value.as_deref()).unwrap_or_else(|e| {
+            tracing::warn!("BAREMETAL_BARRIER_FENCE: {e}; the translator's own barriers are kept");
+            Default::default()
+        })
+    })
 }
 
 /// Whether the paired retry is on for `BAREMETAL_PAIRED_WAVES` set to `value`: unless it is `0`.
@@ -645,6 +661,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 Pipe::Render(Rc::new(p), Some(Rc::new(Binding {
                     ps: ps_binding.map(Rc::new),
                     rect_strip,
+                    split_mesh: !more.is_empty(),
                     ..vs_binding
                 })))
             }

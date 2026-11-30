@@ -305,6 +305,7 @@ unsafe fn run_entry_with_qos(
         super::dump::start_write_trap();
         super::dump::start_spin_trace();
         super::pool_watch::start(image.base());
+        super::pool_trace::start(image.base());
         super::bridge::start_profile();
     }
     let dlls = dlls.to_vec();

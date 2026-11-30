@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use super::BarrierFence;
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
 use super::container::SigElement;
@@ -105,6 +106,14 @@ pub(crate) struct Lowered {
     /// Heap handles written.
     #[cfg(test)]
     pub heap_handles: u32,
+    /// Calls of `dx.op.isHelperLane` ([`Lower::helper_reads_own`], #147): the DXIL bitcode is
+    /// bit-packed (unabbreviated VBR6 records), so a function's name does not appear as a
+    /// literal byte string in it; this counts the calls structurally instead.
+    #[cfg(test)]
+    pub helper_lane_calls: usize,
+    /// Of those, the selects limited to the lanes inside the read's guard.
+    #[cfg(test)]
+    pub helper_lane_inside: usize,
     /// Heap handles constructed before dead-instruction pruning.
     #[cfg(test)]
     pub built_handles: usize,
@@ -124,6 +133,9 @@ pub(crate) struct Lowered {
     /// those for narrow waves).
     #[cfg(test)]
     pub barriers: usize,
+    /// The modes of the `dx.op.barrier` calls, in the order written.
+    #[cfg(test)]
+    pub barrier_modes: Vec<i64>,
     #[cfg(test)]
     pub uav_fences: usize,
     /// Whether the DXIL holds the group-shared array host waves exchange in.
@@ -246,14 +258,14 @@ enum Flow {
 pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::Options) -> Result<Lowered, ShaderError> {
     // A lockstep retry already rewrote the branches and checked their uniformity.
     if parts.st.lockstep {
-        return lower_program(parts, guessed, Flow::Host, keep);
+        return lower_program_with(parts, guessed, Flow::Host, keep, options.barrier_fence);
     }
     // `BAREMETAL_NO_CONSOLE_FLOW=1`: upstream's lowering alone, never our console-flow one (a GPU
     // value test, `a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`, shows it
     // can compute wrong lane values). The switch is part of the translation cache key.
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| baremetal_core::env_on("BAREMETAL_NO_CONSOLE_FLOW")) {
-        return lower_program(parts, guessed, Flow::Host, keep);
+        return lower_program_with(parts, guessed, Flow::Host, keep, options.barrier_fence);
     }
     let eligible = console::eligible(parts);
     // `BAREMETAL_TRACE_CONSOLE_FLOW=1`: one line on stderr for each program lowered with the
@@ -264,7 +276,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     // in the other half. Select console flow before lowering those programs.
     let mut why = "preferred (a named lane access outside whole-wave sections)";
     if !eligible || !console::preferred(parts) {
-        match lower_program(parts, guessed, Flow::Host, keep) {
+        match lower_program_with(parts, guessed, Flow::Host, keep, options.barrier_fence) {
             Err(ShaderError::Unsupported { what, .. })
                 if eligible && console::retry_reason(what) => why = what,
             Err(original @ ShaderError::Unsupported { what: reason @ (DIVERGENT_EXCHANGE | SPLIT_LDS), .. })
@@ -274,7 +286,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
                     let mut converted = parts.clone();
                     converted.st = &st;
                     let flow = if reason == SPLIT_LDS { Flow::SplitLdsRetry } else { Flow::Console };
-                    lower_program(&converted, guessed, flow, keep)
+                    lower_program_with(&converted, guessed, flow, keep, options.barrier_fence)
                 });
                 if trace {
                     let kind = if predicate::scheduled(parts.p) { "schedule" } else { "if-conversion" };
@@ -299,7 +311,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     let st = crate::structure::structure_console(parts.p)?;
     let mut parts = parts.clone();
     parts.st = &st;
-    let lowered = lower_program(&parts, guessed, Flow::Console, keep);
+    let lowered = lower_program_with(&parts, guessed, Flow::Console, keep, options.barrier_fence);
     if trace {
         eprintln!("console flow: {} bytes of code, {why}: {}", parts.native.code.len(), match &lowered {
             Ok(_) => "translated".to_string(),
@@ -309,7 +321,15 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     lowered
 }
 
+#[cfg(test)]
 fn lower_program(parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOutputs>) -> Result<Lowered, ShaderError> {
+    lower_program_with(parts, guessed, flow, keep, BarrierFence::Translator)
+}
+
+/// [`lower_program`] with group barriers that fence LDS and UAVs in the form `fence`.
+fn lower_program_with(
+    parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOutputs>, fence: BarrierFence,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     #[cfg(test)]
     PASSES.set(0);
@@ -323,12 +343,17 @@ fn lower_program(parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOut
     // Pixel programs read their barycentric inputs as data from `SV_Barycentrics`: asked for
     // when the first try is refused for one.
     let mut barycentrics = false;
+    // Descriptor dwords of a CBV read as data come from the view address table: asked for when
+    // the first try is refused for one, so programs that never read them keep their code.
+    let mut table_words = false;
     loop {
         #[cfg(test)]
         PASSES.set(PASSES.get() + 1);
         let mut lower = Lower::new(parts, &bad, console, guessed, keep, !matches!(flow, Flow::Host));
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
+        lower.barrier_fence = fence;
         lower.barycentrics = barycentrics;
+        lower.table_words = table_words;
         match lower.run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(phis)) => {
@@ -355,6 +380,12 @@ fn lower_program(parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOut
                 barycentrics = true;
                 // Joins the first try gave up on for a barycentric have one now.
                 bad.retain(|_, why| *why != BARYCENTRICS_READ);
+            }
+            Err(Stop::Fail(ShaderError::Unsupported { what: CBV_DATA | UNKNOWN_KIND_DATA, .. }))
+                if !table_words =>
+            {
+                table_words = true;
+                bad.retain(|_, why| !matches!(*why, CBV_DATA | UNKNOWN_KIND_DATA));
             }
             Err(Stop::Fail(e)) => return Err(e),
         }
@@ -568,6 +599,12 @@ struct Lower<'a> {
     /// Whether the instruction being lowered runs under an EXEC narrower than the lanes that
     /// reach it (the structure's guard), set even where its result is scalar and unguarded.
     narrowed_exec: bool,
+    /// A pixel program's first lane read under a guard: the guard, lowered only where the read
+    /// takes the EXEC route, for the lanes inside it ([`Self::helper_reads_own`]).
+    first_lane_inside: Option<Bool>,
+    /// Helper-lane selects limited to the lanes inside a guard (tests).
+    #[cfg(test)]
+    helper_inside: usize,
     /// Set while a guarded write reads the old value it keeps, which is no read of that value's
     /// own kept values.
     keeping: bool,
@@ -649,6 +686,9 @@ struct Lower<'a> {
     opaque_open: HashSet<Value>,
     /// Barycentric inputs read as data come from `SV_Barycentrics` (`lower_graphics`).
     barycentrics: bool,
+    /// A constant buffer's (or unknown-kind buffer's) descriptor dwords read as data come from
+    /// the view address table (`descriptor_words`): asked for when the first try is refused for one.
+    table_words: bool,
     /// Console wave64 code on 32-lane host waves ([`Options::wave32_host`]).
     host32: bool,
     /// The same, where a console wave is two host waves and the program has
@@ -689,6 +729,8 @@ struct Lower<'a> {
     split_barriers: Set<(usize, usize)>,
     /// The multi-wave schedule reached by the split-LDS retry uses LDS-only fences.
     split_lds_schedule: bool,
+    /// [`Options::barrier_fence`](super::Options).
+    barrier_fence: BarrierFence,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -979,6 +1021,11 @@ fn half_outputs(io: &StageIo) -> HashMap<u8, bool> {
 
 /// Why a barycentric input has no value until a program reads it as data (`Lower::get`).
 const BARYCENTRICS_READ: Why = "barycentrics read directly";
+/// Why a constant buffer's descriptor dwords have no value until the retry reads them from the
+/// view address table (`lower_program`).
+const CBV_DATA: Why = "a constant buffer's descriptor read as data";
+/// The same, for a scalar-loaded buffer the resource pass gives no kind.
+const UNKNOWN_KIND_DATA: Why = "a scalar-loaded buffer of unknown kind read as data";
 
 /// `buffer_atomic_sub` among the buffer atomics' DXIL operation numbers: no DXIL operation of its
 /// own, it is lowered as an add (0) of the negated data.
@@ -1533,6 +1580,9 @@ impl<'a> Lower<'a> {
             whole_writes: Set::default(),
             reading_exec: None,
             narrowed_exec: false,
+            first_lane_inside: None,
+            #[cfg(test)]
+            helper_inside: 0,
             keeping: false,
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
@@ -1583,6 +1633,7 @@ impl<'a> Lower<'a> {
             schedule_has_barriers: false,
             opaque_open: HashSet::new(),
             barycentrics: false,
+            table_words: false,
             host32,
             halves,
             once,
@@ -1600,6 +1651,7 @@ impl<'a> Lower<'a> {
             no_barrier,
             split_barriers,
             split_lds_schedule: false,
+            barrier_fence: BarrierFence::Translator,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -2657,6 +2709,10 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             heap_handles: self.s.m.written_calls("dx.op.createHandleFromHeap") as u32,
             #[cfg(test)]
+            helper_lane_calls: self.s.m.written_calls("dx.op.isHelperLane.i1"),
+            #[cfg(test)]
+            helper_lane_inside: self.helper_inside,
+            #[cfg(test)]
             built_handles: self.handles.len() + self.entry_handles.len(),
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
@@ -2668,6 +2724,8 @@ impl<'a> Lower<'a> {
             wave_size: self.s.wave_size,
             #[cfg(test)]
             barriers: self.s.m.written_calls("dx.op.barrier"),
+            #[cfg(test)]
+            barrier_modes: self.s.m.written_barrier_modes(),
             #[cfg(test)]
             uav_fences: self.s.m.uav_fence_count(),
             #[cfg(test)]
@@ -2797,7 +2855,7 @@ impl<'a> Lower<'a> {
                         .op(at, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
                 }
                 if self.split_barriers.contains(&(b, i)) {
-                    self.group_barrier(self.writes_uavs && !self.split_lds_schedule);
+                    self.split_barrier();
                     if self.order_fences.contains(&(b, i)) {
                         self.s.m.mark_order_fence(self.cur);
                     }
@@ -2825,7 +2883,7 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
-                self.group_barrier(self.writes_uavs && !self.split_lds_schedule);
+                self.split_barrier();
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
@@ -4078,7 +4136,8 @@ impl<'a> Lower<'a> {
             }
         };
         match &inst.fields {
-            // A VALU result's bit is 0 in lanes outside EXEC.
+            // guess: a compare's bit or a carry-out is 0 in lanes outside EXEC (native-host-2.md,
+            // "A lane mask read after a loop its lanes leave apart").
             Fields::Valu(_) => Zero,
             Fields::Sop { src, .. } => {
                 let name = inst.name();
@@ -6662,7 +6721,11 @@ impl<'a> Lower<'a> {
         let mut outside: Vec<(Bool, bool)> = Vec::new();
         let reader = self.reading_exec;
         if let Some(e) = reader {
+            // Only a write whose EXEC is known: a DPP write keeps `(None, None)` on purpose.
+            // Defensive: `exec_reader` always knows the reader's EXEC, so none matches it today
+            // (#147).
             if let Some(k) = self.kept.get(&v)
+                && k.exec.0.is_some()
                 && e == k.exec
             {
                 return;
@@ -7080,7 +7143,11 @@ impl<'a> Lower<'a> {
     /// each, then DEVICE_HUNG. With its own value a helper lane matches in
     /// the first pass and leaves; what a helper lane computes only feeds
     /// derivatives, and its stores are dropped.
-    fn helper_reads_own(&mut self, own: V, first: V) -> V {
+    ///
+    /// `inside`: the lanes in the read's EXEC, when a guard narrows it. Only a helper lane there
+    /// needs its own value to leave such a loop; one outside keeps the first lane's, as the
+    /// console's wave-wide SGPR has it.
+    fn helper_reads_own(&mut self, own: V, first: V, inside: Option<V>) -> V {
         if !self.s.pixel {
             return first;
         }
@@ -7088,7 +7155,17 @@ impl<'a> Lower<'a> {
         let helper = self
             .s
             .op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
-        self.s.m.select(c, helper, own, first)
+        let take = match inside {
+            Some(g) => {
+                #[cfg(test)]
+                {
+                    self.helper_inside += 1;
+                }
+                self.s.m.bin(c, Bin::And, helper, g)
+            }
+            None => helper,
+        };
+        self.s.m.select(c, take, own, first)
     }
 
     /// `x` of lane `src` where `src` shares this lane's 32 (DPP rows, quads
@@ -7639,13 +7716,27 @@ impl<'a> Lower<'a> {
     }
 
     /// Synchronize the group and fence LDS. Console waits before an s_barrier
-    /// also make UAV writes visible, so those barriers can request a UAV fence.
+    /// also make UAV writes visible, so those barriers can request a UAV fence,
+    /// in the form [`Options::barrier_fence`](super::Options) names.
     fn group_barrier(&mut self, fence_uavs: bool) {
-        let mode = if fence_uavs { 1 | 2 | 8 } else { 1 | 8 };
-        let mode = self.s.m.i32(mode);
-        let void = self.s.t.void;
-        self.s
-            .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let modes: &[u32] = match (fence_uavs, self.barrier_fence) {
+            (false, _) | (true, BarrierFence::LdsOnly) => &[1 | 8],
+            (true, BarrierFence::Split) => &[2, 1 | 8],
+            (true, BarrierFence::Translator | BarrierFence::Combined) => &[1 | 2 | 8],
+        };
+        for &mode in modes {
+            let mode = self.s.m.i32(mode);
+            let void = self.s.t.void;
+            self.s
+                .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+    }
+
+    /// A barrier of [`split_wave_barriers`] or the console schedule's LDS order: LDS-only in the
+    /// schedule reached by the split-LDS retry (#313) unless a form is asked for.
+    fn split_barrier(&mut self) {
+        let lds_only = self.split_lds_schedule && self.barrier_fence == BarrierFence::Translator;
+        self.group_barrier(self.writes_uavs && !lds_only);
     }
 
     // ---- instructions ----
@@ -8934,6 +9025,27 @@ impl<'a> Lower<'a> {
     ) -> Result<(Vec<(u32, V)>, bool), Why> {
         let src = Source::Loaded { load: site, first };
         let used = self.used_kind(&src);
+        // DXIL has no size query for a constant buffer, but the view address table holds a
+        // constant buffer view's four console words (`descriptors::constant_words`, #40), and a
+        // buffer's of any kind: those are the descriptor's dwords, as `view_addresses` reads them.
+        // A scalar-loaded buffer of unknown kind is read the same way. Only on the retry
+        // (`table_words`), so programs that never read these dwords keep their code; returned
+        // before `self.handle`, so no SRV-class handle is made for a CBV slot.
+        let smem = matches!(self.x.p.blocks[at.0].insts[at.1].fields, Fields::Smem { .. });
+        if self.table_words && (used.is_some_and(|u| u.kind == ResourceType::Cbv) || (smem && used.is_none())) {
+            let views = self.s.view_addresses_handle();
+            let index = self.heap_index(site, first, false)?;
+            let c = self.cur;
+            let five = self.s.m.i32(5);
+            let base = self.s.m.bin(c, Bin::Shl, index, five);
+            let mut words = Vec::with_capacity(4);
+            for k in 0..4 {
+                let w = self.s.m.i32(4 * k);
+                let at = self.s.m.bin(c, Bin::Add, base, w);
+                words.push((k, self.raw_dword(views, at)));
+            }
+            return Ok((words, false));
+        }
         let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
         let un = ui.name();
         let uav = un.contains("store")
@@ -8966,7 +9078,7 @@ impl<'a> Lower<'a> {
                     (11 | u, 0)
                 };
                 if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
-                    return Err("a constant buffer's descriptor read as data");
+                    return Err(CBV_DATA);
                 }
                 (props, None)
             }
@@ -8974,9 +9086,9 @@ impl<'a> Lower<'a> {
             // at a uniform index): structured by the used-resource entry's
             // stride, so its record count is in elements, else raw (bytes).
             Fields::Smem { .. } => {
-                let used = used.ok_or("a scalar-loaded buffer of unknown kind read as data")?;
+                let used = used.ok_or(UNKNOWN_KIND_DATA)?;
                 if used.kind == ResourceType::Cbv {
-                    return Err("a constant buffer's descriptor read as data");
+                    return Err(CBV_DATA);
                 }
                 let props = match used.stride {
                     0 | 1 => (11 | u, 0),
@@ -11467,6 +11579,9 @@ impl<'a> Lower<'a> {
             }
             return r;
         }
+        // A pixel program's first lane read under a guard: the guard, lowered only if used (#147).
+        self.first_lane_inside =
+            self.x.st.guards[b][i].filter(|_| self.s.pixel && name == "v_readfirstlane_b32");
         // A scalar result (`v_readlane`, `v_readfirstlane`) is written
         // whatever EXEC holds.
         let mut guard = match v.dst {
@@ -12742,6 +12857,16 @@ impl<'a> Lower<'a> {
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
                 if let Some(r) = self.split_first_lane(inst, a, self.narrowed_exec)? {
+                    // A pixel program under a narrowed EXEC gets here too: a helper lane inside
+                    // the guard takes its own value, as on the path below (#147). A guard that
+                    // cannot be lowered keeps the first lane's value in every lane, as before.
+                    let r = match self.first_lane_inside.take() {
+                        Some(g) => match self.boolean(g, self.cur) {
+                            Ok(inside) => self.helper_reads_own(a, r, Some(inside)),
+                            Err(_) => r,
+                        },
+                        None => self.helper_reads_own(a, r, None),
+                    };
                     return int(self, r);
                 }
                 self.s.flags |= flags::WAVE_OPS;
@@ -12753,7 +12878,7 @@ impl<'a> Lower<'a> {
                     118,
                     &[a],
                 );
-                let r = self.helper_reads_own(a, r);
+                let r = self.helper_reads_own(a, r, None);
                 int(self, r)
             }
             "v_permlane16_b32" | "v_permlanex16_b32" => {
@@ -17469,33 +17594,49 @@ impl<'a> Lower<'a> {
         let mask = self.s.m.i32(0xFFFF);
         let hi2 = self.s.m.bin(self.cur, Bin::And, hi2, mask);
         let (h2, o2) = self.memory(lo2, hi2, 4, false, guard);
-        // Dword 0 in the second page's view; the dwords before the page fall outside it (read as
-        // 0 by the bounds check) and are taken from the first load.
-        let base = self.s.m.bin(self.cur, Bin::Sub, o2, last);
-        let (iu, m, align) = (
+        // Each dword after the first has its own offset from `o2`, the last dword's offset in the
+        // second page's view, and is loaded one dword at a time: subtracting `last` into one
+        // vector load underflowed when the second page sat at offset 0 of its pool chunk
+        // (`o2 < last`), and Metal's 64-bit bounds check rejected every channel of the wrapped
+        // offset as out of range. For any dword on the second page, `o2 >= 4 * (count - 1 - k)`;
+        // dwords still on the first page wrap out of range and are ignored by the select below.
+        let (iu, one, align) = (
             self.s.m.undef(self.s.t.i32),
-            self.s.m.i8((1u8 << count) - 1),
+            self.s.m.i8(1),
             self.s.m.i32(4),
         );
-        let r2 = self.s.op(
-            self.cur,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h2, base, iu, m, align],
-        );
-        let theirs: Vec<(V, V)> =
-            (0..count).map(|k| (self.s.m.extract(self.cur, r2, k), mine[k as usize])).collect();
+        let mut theirs: Vec<(V, V)> = Vec::with_capacity(count as usize - 1);
+        for k in 1..count {
+            let off2 = if k + 1 == count {
+                o2
+            } else {
+                let back = self.s.m.i32(4 * (count - 1 - k));
+                self.s.m.bin(self.cur, Bin::Sub, o2, back)
+            };
+            let r2 = self.s.op(
+                self.cur,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h2, off2, iu, one, align],
+            );
+            theirs.push((self.s.m.extract(self.cur, r2, 0), mine[k as usize]));
+        }
         let theirs = self.end_guarded(at, &theirs);
-        (0..count)
-            .map(|k| {
+        let mut out = Vec::with_capacity(count as usize);
+        out.push(mine[0]);
+        for k in 1..count {
+            let on_next = if k + 1 == count {
+                crosses
+            } else {
                 let step = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(self.cur, Bin::Add, lo1, step);
-                let on_next = other(self, a);
-                self.s.m.select(self.cur, on_next, theirs[k as usize], mine[k as usize])
-            })
-            .collect()
+                other(self, a)
+            };
+            out.push(self.s.m.select(self.cur, on_next, theirs[k as usize - 1], mine[k as usize]));
+        }
+        out
     }
 
     /// The next 64 KiB title page of an access of `bytes` bytes at title address `(hi:lo)`
@@ -21151,9 +21292,9 @@ mod tests {
     }
 
     /// One `s_load_dwordx8` holding a buffer SRV whose record count is read as data alongside a
-    /// constant buffer used only by `s_buffer_load_dword` lowers in either slot order, while a
-    /// read of the CBV's own dwords as data still reports the CBV refusal and a read of the SRV's
-    /// unbuilt format dword still reports the buffer-format refusal (#164).
+    /// constant buffer used only by `s_buffer_load_dword` lowers in either slot order, a read of
+    /// the CBV's own dwords as data lowers from the view address table (#11), and a read of the
+    /// SRV's unbuilt format dword still reports the buffer-format refusal (#164).
     #[test]
     fn srv_size_field_beside_cbv_in_one_load_lowers() {
         let program = |srv_at_zero: bool, read_sgpr: u32| -> Vec<u32> {
@@ -21209,17 +21350,13 @@ mod tests {
         ];
         lower_with(&program(false, 14), layout(), used_cbv_first.clone()).unwrap();
 
-        // Reading a CBV dword (s14 when CBV@4, s10 when CBV@0) still reports the CBV refusal.
-        for (srv_at_zero, bad_sgpr, used) in [
+        // Reading a CBV dword (s14 when CBV@4, s10 when CBV@0) lowers too: the view address
+        // table holds the CBV's console words (#11).
+        for (srv_at_zero, cbv_sgpr, used) in [
             (true, 14, used_srv_first),
             (false, 10, used_cbv_first),
         ] {
-            let why = refusal(lower_with(&program(srv_at_zero, bad_sgpr), layout(), used));
-            assert!(
-                why.as_deref()
-                    .is_some_and(|w| w.contains("a constant buffer's descriptor read as data")),
-                "{why:?}"
-            );
+            lower_with(&program(srv_at_zero, cbv_sgpr), layout(), used).unwrap();
         }
     }
 
@@ -21227,7 +21364,7 @@ mod tests {
     /// 11) that only `s_buffer_load_dword` reads, which the resource pass records as a resource
     /// used at that scalar load: the image's size field read as data lowers, and the scalar
     /// load's descriptor operand does not count as reading the CBV as data. Reading a CBV dword
-    /// as data still reports the CBV refusal.
+    /// as data lowers too, from the view address table.
     #[test]
     fn image_size_field_beside_cbv_in_one_load_lowers() {
         let program = |read_sgpr: u32| {
@@ -21267,13 +21404,8 @@ mod tests {
         let used = || vec![entry(ResourceType::Srv, 0, 8, 0), entry(ResourceType::Cbv, 8, 4, 0)];
         // s14: the image's dword 2 (width's high bits and height).
         lower_with(&program(14), layout(), used()).unwrap();
-        // s20: the CBV's dword 0.
-        let why = refusal(lower_with(&program(20), layout(), used()));
-        assert!(
-            why.as_deref()
-                .is_some_and(|w| w.contains("a constant buffer's descriptor read as data")),
-            "{why:?}"
-        );
+        // s20: the CBV's dword 0, from the view address table (#11).
+        lower_with(&program(20), layout(), used()).unwrap();
     }
 
     /// A narrower data-only `s_load_dwordx4` that borrows `uses` from a wider `s_load_dwordx8` at
@@ -22640,6 +22772,50 @@ mod tests {
             assert_eq!(lowered.barriers, 2);
             assert_eq!(lowered.uav_fences, 2);
         }
+    }
+
+    /// `BAREMETAL_BARRIER_FENCE`'s values (#323).
+    #[test]
+    fn barrier_fence_switch_values() {
+        use super::super::BarrierFence;
+        assert_eq!(BarrierFence::from_switch(None), Ok(BarrierFence::Translator));
+        assert_eq!(BarrierFence::from_switch(Some(" ")), Ok(BarrierFence::Translator));
+        assert_eq!(BarrierFence::from_switch(Some("combined")), Ok(BarrierFence::Combined));
+        assert_eq!(BarrierFence::from_switch(Some("lds")), Ok(BarrierFence::LdsOnly));
+        assert_eq!(BarrierFence::from_switch(Some(" split\n")), Ok(BarrierFence::Split));
+        assert!(BarrierFence::from_switch(Some("1")).is_err());
+    }
+
+    /// `Options::barrier_fence` (#323): each form changes only the group barriers that fence LDS
+    /// and UAVs, the title's own and the console schedule's, in both the ordinary schedule and the
+    /// one the split-LDS retry reaches (#313).
+    #[test]
+    fn barrier_forms_change_only_the_barriers_that_fence_lds_and_uavs() {
+        use super::super::BarrierFence::{Combined, LdsOnly, Split, Translator};
+        let mut body = vec![V_LSHLREV_V1_2_V0];
+        body.extend(DS_WRITE_V1_V0);
+        body.extend(DS_READ_V2_V1_4);
+        body.push(0xBF8A_0000); // s_barrier
+        super::super::console_tests::with_body_parts(&body, 128, 512, |parts| {
+            let st = structure::structure_console(parts.p).unwrap();
+            let mut converted = parts.clone();
+            converted.st = &st;
+            let modes = |flow, form| super::lower_program_with(&converted, false, flow, None, form).unwrap().barrier_modes;
+            let ordinary = modes(super::Flow::Console, Translator);
+            let retry = modes(super::Flow::SplitLdsRetry, Translator);
+            assert!(ordinary.iter().filter(|&&m| m == 11).count() > 1, "{ordinary:?}");
+            assert_eq!(retry.iter().filter(|&&m| m == 11).count(), 1, "{retry:?}");
+            // In place of each combined barrier: itself, an LDS-only one, or a UAV fence then one.
+            let each = |of: &[i64], to: &[i64]| -> Vec<i64> {
+                of.iter().flat_map(|&m| if m == 11 { to.to_vec() } else { vec![m] }).collect()
+            };
+            for flow in [super::Flow::Console, super::Flow::SplitLdsRetry] {
+                // Combined is the translator's form before #313, in the retry too.
+                assert_eq!(modes(flow, Combined), ordinary);
+                assert_eq!(modes(flow, LdsOnly), each(&ordinary, &[9]));
+                assert_eq!(modes(flow, Split), each(&ordinary, &[2, 9]));
+            }
+        }).unwrap();
     }
 
     #[test]

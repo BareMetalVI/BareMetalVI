@@ -364,6 +364,8 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         no_if_convert: false,
         no_sync_loops: false,
         no_comm_waves: false,
+        // An A/B of the native host's barrier forms (#323).
+        barrier_fence: baremetal_shader::emit::BarrierFence::Translator,
         extra_params: 0,
         // `DispatchX` runs thread counts as group counts here (`list::dispatch_x`).
         thread_counts: false,
