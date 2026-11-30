@@ -233,6 +233,14 @@ fn sym<T: Copy>(h: *mut c_void, name: &str) -> T {
 /// Where Apple's installer puts the converter (universal binary); `BAREMETAL_MSC_DYLIB` overrides.
 pub const DEFAULT_DYLIB: &str = "/usr/local/lib/libmetalirconverter.dylib";
 
+/// Note a skipped GPU test, or fail it when `BAREMETAL_REQUIRE_GPU` is on (nightly and `verify.sh full`),
+/// so a missing converter cannot turn the suite into silent passes. Unset, empty or `0` is off.
+pub fn skip_or_fail(what: &str) {
+    let on = std::env::var("BAREMETAL_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
+    assert!(!on, "BAREMETAL_REQUIRE_GPU is set but {what}");
+    eprintln!("skipped: {what}");
+}
+
 /// The converter to load, and whether `BAREMETAL_MSC_DYLIB` named it (an empty value counts as
 /// unset, as in `native-setup.sh`).
 fn dylib_path(var: Option<String>) -> (String, bool) {

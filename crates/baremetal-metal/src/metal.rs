@@ -1195,8 +1195,7 @@ mod tests {
         if !std::path::Path::new(crate::msc::DEFAULT_DYLIB).exists()
             && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
         {
-            assert!(!baremetal_core::switch::env_on("BAREMETAL_REQUIRE_GPU"), "BAREMETAL_REQUIRE_GPU is set but the Metal Shader Converter is not installed");
-            eprintln!("skipped: Metal Shader Converter not installed");
+            crate::msc::skip_or_fail("Metal Shader Converter not installed");
             return None;
         }
         Some(Metal::new().unwrap())

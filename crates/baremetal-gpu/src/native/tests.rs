@@ -59,18 +59,11 @@ mod title_tests;
 #[path = "volume_tests.rs"]
 mod volume_tests;
 
-/// Note a skipped GPU test, or fail it when `BAREMETAL_REQUIRE_GPU` is on (nightly and `verify.sh full`),
-/// so a missing converter cannot turn the suite into silent passes.
-pub(super) fn skip_gpu(what: &str) {
-    assert!(!baremetal_core::switch::env_on("BAREMETAL_REQUIRE_GPU"), "BAREMETAL_REQUIRE_GPU is set but {what}");
-    eprintln!("skipped: {what}");
-}
-
 fn host() -> Option<Host> {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
     {
-        skip_gpu("Metal Shader Converter not installed");
+        baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return None;
     }
     Some(Host::new(Metal::new().unwrap()))

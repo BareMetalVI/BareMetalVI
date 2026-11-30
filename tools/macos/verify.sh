@@ -9,7 +9,7 @@
 #   full   quick + cargo xtask policy + the CI clippy gate on the macOS target (with the allow
 #          list in tools/macos/clippy-allow.txt, which may only shrink) (default).
 #          In full mode the metal and gpu suites run with BAREMETAL_REQUIRE_GPU=1, so a missing
-#          Metal device or converter fails them instead of skipping silently.
+#          Metal Shader Converter fails them instead of skipping silently.
 #
 # Prints one PASS/FAIL line per gate and exits non-zero if any gate failed,
 # so a caller (CI, a hook, a human) can gate a pull request on it.
