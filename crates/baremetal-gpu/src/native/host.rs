@@ -906,7 +906,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return None;
         };
         let Res::Texture(texture) = resources.get(&resource)? else { return None };
-        if let Some((plane, format)) = self.twin_plane(resource, texture, &view) {
+        if let Some((plane, format, _)) = self.twin_plane_at(resource, texture, &view) {
             let desc = ViewDesc { format, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY };
             return self.backend.create_texture_view(&plane, &desc).ok().map(Rc::new);
         }
