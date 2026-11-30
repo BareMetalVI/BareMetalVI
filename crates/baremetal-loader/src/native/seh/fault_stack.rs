@@ -27,10 +27,10 @@ const SCAN_BYTES: usize = 16 << 10;
 /// At most this many return addresses from the scan.
 const SCAN_MAX: usize = 32;
 
-/// Whether `BAREMETAL_FAULT_STACK` is set.
+/// Whether `BAREMETAL_FAULT_STACK` is on.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_FAULT_STACK").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_FAULT_STACK"))
 }
 
 static DESCRIBER: OnceLock<fn(usize) -> String> = OnceLock::new();

@@ -107,6 +107,9 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
             violations.push(format!("{path}: {problem}"));
         }
     }
+    if !staged {
+        violations.extend(crate::switches::check_repo(root, &files)?);
+    }
     if violations.is_empty() {
         println!("asset policy: {} files ok", files.len());
         return Ok(());

@@ -18,14 +18,16 @@ use super::list::{Binding, StageHeapAccess, StageHeapElem};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
-/// Whether the trace is on (any value of the variable).
+/// Whether the trace is on (a switch, or `sites`).
 pub(crate) fn on() -> bool {
     #[cfg(test)]
     if CAPTURED.with(|c| c.borrow().is_some()) {
         return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_DESCRIPTORS").is_some())
+    *ON.get_or_init(|| {
+        std::env::var("BAREMETAL_TRACE_DESCRIPTORS").is_ok_and(|v| v == "sites") || baremetal_core::env_on("BAREMETAL_TRACE_DESCRIPTORS")
+    })
 }
 
 /// `BAREMETAL_TRACE_DESCRIPTORS=sites`: also the title's store sites, through the write watch of

@@ -83,10 +83,10 @@ fn on() -> bool {
     })
 }
 
-/// `BAREMETAL_TRACE_XMEM_PROTECT=1` (an empty value or `0` leaves it off).
+/// `BAREMETAL_TRACE_XMEM_PROTECT=1` (an empty value or `0` leaves it off; see `baremetal_core::switch`).
 pub fn trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_XMEM_PROTECT").is_some_and(|v| !v.is_empty() && v != "0"))
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_XMEM_PROTECT"))
 }
 
 /// The title mapped `[addr, addr + len)` for the CPU as `kind`, saying `said`.

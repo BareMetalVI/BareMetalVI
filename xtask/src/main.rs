@@ -1,6 +1,7 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
 mod policy;
+mod switches;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,6 +25,8 @@ enum Cmd {
         #[arg(long)]
         staged: bool,
     },
+    /// Write docs/switches.md from the switch registry in baremetal-core.
+    Switches,
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
 }
@@ -32,6 +35,7 @@ fn main() -> Result<()> {
     let root = workspace_root();
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
+        Cmd::Switches => switches::write_docs(&root),
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])

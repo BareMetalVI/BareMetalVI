@@ -30,8 +30,7 @@ type MetalRenderPipeline = <Metal as GraphicsBackend>::RenderPipeline;
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("BAREMETAL_LIST_LOCAL").as_deref() != Ok("0")
-            && std::env::var("BAREMETAL_LIST_BINDS_LOCAL").as_deref() != Ok("0")
+        baremetal_core::env_flag("BAREMETAL_LIST_LOCAL", true) && baremetal_core::env_flag("BAREMETAL_LIST_BINDS_LOCAL", true)
     })
 }
 

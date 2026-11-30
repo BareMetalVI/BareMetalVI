@@ -271,21 +271,7 @@ fn stop_gpu_on_signals() {
     }
 }
 
-/// The project was called victory: a `VICTORY_X` switch still sets `BAREMETAL_X` unless that
-/// is set, so older scripts and notes keep working.
-fn old_switch_names() {
-    for (key, value) in std::env::vars_os() {
-        let Some(rest) = key.to_str().and_then(|k| k.strip_prefix("VICTORY_")) else { continue };
-        let new = format!("BAREMETAL_{rest}");
-        if std::env::var_os(&new).is_none() {
-            // SAFETY: first thing in `main`, before any other thread starts.
-            unsafe { std::env::set_var(new, value) };
-        }
-    }
-}
-
 fn main() -> Result<()> {
-    old_switch_names();
     baremetal_core::logging::init("info");
     #[cfg(target_os = "macos")]
     stop_gpu_on_signals();

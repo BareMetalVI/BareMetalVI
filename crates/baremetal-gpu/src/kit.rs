@@ -6,10 +6,10 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-/// Whether `BAREMETAL_TRACE_KIT` is set.
+/// Whether `BAREMETAL_TRACE_KIT` is on.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_KIT").is_some())
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_KIT"))
 }
 
 /// Notes one sighting of `what` with `detail` (made only when the trace is on).

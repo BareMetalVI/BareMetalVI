@@ -476,7 +476,7 @@ pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: impl Fn(u32) -> b
     patched
 }
 
-/// Which RVAs `BAREMETAL_PATCH_MASKED` asks to patch: `all`, or a comma
+/// Which RVAs a masked-patch request names: `all`, or a comma
 /// list of hex RVAs. Nothing when unset.
 pub fn wanted_from(value: Option<&str>) -> impl Fn(u32) -> bool + use<> {
     let (all, list): (bool, Vec<u32>) = match value {

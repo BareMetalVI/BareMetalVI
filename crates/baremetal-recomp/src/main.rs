@@ -89,7 +89,7 @@ fn main() -> Result<()> {
         }
         "forms" => {
             // Every distinct instruction form (iced `Code`: mnemonic, operand kinds, prefixes) in the image with its
-            // count, most used first: names and counts only, no bytes (input for `VICTORY_FORMS_LIST` of the form test).
+            // count, most used first: names and counts only, no bytes (input for `BAREMETAL_FORMS_LIST` of the form test).
             let mut counts: std::collections::HashMap<iced_x86::Code, u64> = Default::default();
             for f in baremetal_recomp::discover::discover(&img)? {
                 for i in baremetal_recomp::analyze::decode_function(&img, &f).0 {

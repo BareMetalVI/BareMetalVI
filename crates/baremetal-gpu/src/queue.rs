@@ -733,7 +733,7 @@ extern "system" fn present(
         let state = crate::resource::host_transition(resource, COPY_SOURCE)
             .map_or(COPY_SOURCE, |(_, before)| before);
         // The other plane's first resource, blended over the picture when
-        // `BAREMETAL_PRESENT_COMPOSITE=1` (#15: a 1080p overlay on Series S).
+        // the composite switch is on (#15: a 1080p overlay on Series S).
         let other = (found.len() == 2)
             .then(|| found[1 - shown].first().copied())
             .flatten()

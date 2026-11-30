@@ -15,7 +15,7 @@
 //!   size through the copy +0x5eb24f0 makes (+0x75e6fe0). The display mode
 //!   list it matches against is its own (+0x5a38910: 1280x720, 1664x936,
 //!   1920x1080, 2560x1440, 3840x2160 at 60 Hz, table +0x615c0c0), not the
-//!   DXGI output's, which is why `BAREMETAL_DISPLAY_MODE` changes nothing.
+//!   DXGI output's, which is why the old display-mode switch of the fork changes nothing.
 //!   Here that block becomes: write the size asked for into the settings
 //!   (+0x204/+0x208), then the title's own else-path (screen size set,
 //!   +0xd8c3a0 if the height changed). Everything that reads the settings
@@ -30,7 +30,7 @@
 //!   +0x28f1e78 (so 2560x1440 for 4K, 1280x720 for 1080p);
 //!   `BAREMETAL_RENDER_SCALE` replaces that constant (Series X; run res-4 at
 //!   1.0). FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
-//!   2/3 on Series S. The fork also changes that one (`BAREMETAL_FFX_SCALE`),
+//!   2/3 on Series S. The fork also changes that one (its FFX scale switch),
 //!   but it is left out here: at 0.5 on Series S FidelityFX's jitter phase
 //!   count came back 0 and the title divided by it (+0x28f03e8).
 //! - **Upscaler.** `BAREMETAL_UPSCALER=<kind>` makes the picker return
