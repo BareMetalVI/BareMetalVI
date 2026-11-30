@@ -36,6 +36,18 @@ pub(super) fn scheduled(p: &Program) -> bool {
             .any(|i| lds_memory(i) || i.name() == "s_barrier" || i.name().contains("atomic"))
 }
 
+/// Whether `i` is an atomic for `emit::paired_first`: a buffer, global or image atomic, or any
+/// LDS instruction other than a plain read, write, swizzle or permute (LDS atomics such as
+/// `ds_add_u32` or `ds_max_u32`, `ds_append`/`ds_consume`, GWS, ordered count).
+pub(crate) fn atomic(i: &Inst) -> bool {
+    let name = i.name();
+    name.contains("atomic")
+        || matches!(i.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_read")
+                || name.starts_with("ds_write")
+                || matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32" | "ds_nop"))
+}
+
 fn lds_memory(i: &Inst) -> bool {
     matches!(i.fields, Fields::Ds { .. })
         && !matches!(i.name(), "ds_swizzle_b32" | "ds_bpermute_b32")

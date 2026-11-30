@@ -2690,7 +2690,7 @@ fn first_lane_after_lds_in_four_waves() -> Vec<u32> {
 /// The communicating schedule and lockstep's paired form both take
 /// [`first_lane_after_lds_in_four_waves`]. The host takes the paired form (`emit::paired_first`):
 /// the schedule makes each first-lane read a group rendezvous, which made a world reduction of
-/// this shape cost about 13 ms a dispatch. The values are the console's either way.
+/// this shape cost 10.86 ms a dispatch (#334). The values are the console's either way.
 #[test]
 fn a_group_sharing_lds_takes_the_paired_form_before_the_communicating_schedule() {
     let w = first_lane_after_lds_in_four_waves();
@@ -2716,21 +2716,31 @@ fn a_group_sharing_lds_takes_the_paired_form_before_the_communicating_schedule()
     assert_eq!(f.get(DST, 256), want, "the communicating schedule");
 }
 
-/// [`first_lane_after_lds_in_four_waves`] with a `ds_append` before its store: a program with an
+/// [`first_lane_after_lds_in_four_waves`] with an atomic before its store: a program with an
 /// atomic keeps the communicating schedule (`emit::paired_first`), whose atomics the Metal tests
-/// cover in groups of several waves.
+/// cover in groups of several waves. Both forms take each program, so the choice is the gate's.
 #[test]
 fn a_group_sharing_lds_with_an_atomic_keeps_the_communicating_schedule() {
-    let mut w = first_lane_after_lds_in_four_waves();
-    let store = w.len() - 4;
-    w.splice(store..store, [0xBEFC_0380, 0xD8F8_0000, 0x0400_0000, S_WAITCNT_LGKM]); // s_mov_b32 m0, 0; ds_append v4
-    let skip = w.iter().position(|&x| x == skip_execz(7)).expect("the EXEC branch");
-    w[skip] = skip_execz(11);
-    let lds = 2 << 15;
-    let schedule = baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() };
-    let scheduled = try_translate_wave(&w, 5, lds, 256, true, schedule).expect("the communicating schedule takes it");
-    let host = translate_io(&w, 5, lds, 256, shaders::options());
-    assert!(host.dxil == scheduled.dxil, "the host keeps the communicating schedule");
+    let atomics: [(&str, [u32; 4]); 2] = [
+        // s_mov_b32 m0, 0; ds_append v4
+        ("ds_append", [0xBEFC_0380, 0xD8F8_0000, 0x0400_0000, S_WAITCNT_LGKM]),
+        // ds_add_u32 v1, v0 (an LDS atomic whose name says nothing of it); s_nop 0
+        ("ds_add_u32", [0xD800_0000, 0x0000_0001, S_WAITCNT_LGKM, 0xBF80_0000]),
+    ];
+    for (name, words) in atomics {
+        let mut w = first_lane_after_lds_in_four_waves();
+        let store = w.len() - 4;
+        w.splice(store..store, words);
+        let skip = w.iter().position(|&x| x == skip_execz(7)).expect("the EXEC branch");
+        w[skip] = skip_execz(11);
+        let lds = 2 << 15;
+        let schedule = baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() };
+        let scheduled = try_translate_wave(&w, 5, lds, 256, true, schedule).expect("the communicating schedule takes it");
+        let paired = translate_io(&w, 5, lds, 256, several_waves());
+        assert!(scheduled.dxil != paired.dxil, "{name}: two different forms");
+        let host = translate_io(&w, 5, lds, 256, shaders::options());
+        assert!(host.dxil == scheduled.dxil, "{name}: the host keeps the communicating schedule");
+    }
 }
 
 #[test]

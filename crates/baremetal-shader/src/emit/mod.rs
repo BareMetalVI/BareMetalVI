@@ -737,9 +737,18 @@ fn emit_kept(
 ) -> Result<HostShader, ShaderError> {
     if paired_first(native, p, st, &options) {
         // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
+        // Only the fast translation or the paired form itself is taken here, never the rest of
+        // `emit_retried`'s chain (the per-lane scalar join shortcut, unrolled loops, lockstep with
+        // barriers in group loops): for anything else the options as given decide, as before.
         let paired = Options { no_comm_waves: true, ..options };
-        if let Ok(s) = emit_retried(c, native, p, st, io, res, paired, keep, fit) {
-            return Ok(s);
+        match emit_fast(c, native, p, st, io, res, paired, keep, fit) {
+            Ok(s) => return Ok(s),
+            Err(ShaderError::Unsupported { .. }) => {
+                if let Ok(s) = lockstep::retry(c, native, p, io, res, paired) {
+                    return Ok(s);
+                }
+            }
+            Err(_) => {}
         }
     }
     emit_retried(c, native, p, st, io, res, options, keep, fit)
@@ -750,31 +759,26 @@ fn emit_kept(
 /// form first. Both run every console wave's branches alike, but the schedule makes each
 /// exchange between the two host halves of a console wave a group rendezvous (two barriers and a
 /// slot store and load per thread), while the paired form holds both halves in one host thread
-/// and needs no barrier of its own: one 16x16 world reduction with 22 first-lane reads took about
-/// 13 ms a dispatch through the schedule (docs/native-host-2.md, "Paired form before the
+/// and needs no barrier of its own: one 16x16 world reduction with 22 first-lane reads took
+/// 10.86 ms a dispatch through the schedule (#334; docs/native-host-2.md, "Paired form before the
 /// communicating schedule"). The schedule stays the fallback for what the paired form refuses
 /// (a title barrier its waves may reach unevenly, for one).
 ///
-/// Programs with an atomic (buffer, global, LDS, `ds_append`/`ds_consume`, GWS or ordered count)
-/// keep the schedule: no Metal test covers the paired form's atomics in a group of several
-/// console waves yet, and none of them was measured slow.
+/// Programs with an atomic keep the schedule (`lower::atomic`: buffer, global and image atomics,
+/// and every LDS instruction other than a plain read, write, swizzle or permute, so LDS atomics
+/// such as `ds_add_u32`, `ds_append`/`ds_consume`, GWS and ordered count): no Metal test covers
+/// the paired form's atomics in a group of several console waves yet, and none of them was
+/// measured slow.
 fn paired_first(native: &NativeProgram, p: &ir::Program, st: &structure::Structured, options: &Options) -> bool {
     let crate::native::StageIo::Cs(cs) = &native.io else { return false };
     let lanes = cs.threads.iter().product::<u32>();
-    let atomic = |i: &ir::Inst| {
-        let name = i.name();
-        name.contains("atomic")
-            || matches!(name, "ds_append" | "ds_consume")
-            || name.starts_with("ds_gws")
-            || name.starts_with("ds_ordered")
-    };
     !options.no_comm_waves
         && options.paired_waves
         && native.wave64
         && lanes > 64
         && lockstep::fits(native, st, options)
         && lower::communicates(native, p)
-        && !p.blocks.iter().flat_map(|b| &b.insts).any(atomic)
+        && !p.blocks.iter().flat_map(|b| &b.insts).any(lower::atomic)
 }
 
 /// [`emit_kept`] with `options` as they are: the fast translation, then lockstep, then the
