@@ -19727,28 +19727,64 @@ impl<'a> Lower<'a> {
 
     /// The one value every edge into the joins of `phi` brings, through copies (`s_mov`, a
     /// swap's last XOR, an SGPR spill read back): the register holds it on every path, so on
-    /// every lane whichever edge it came by.
+    /// every lane whichever edge it came by. Expands the latest-in-RPO phi on the frontier first,
+    /// stopping as soon as every path collapses to one common dominating value (even if that value
+    /// is itself an earlier phi).
     fn copy_leaf(&self, phi: Value) -> Option<Value> {
         let p = self.x.p;
-        let (mut seen, mut todo, mut leaf) = (Set::default(), vec![phi], None);
-        while let Some(mut a) = todo.pop() {
-            while let Some(c) = self.copy_of(a) {
+        let strip = |mut a: Value| {
+            for _ in 0..64 {
+                let Some(c) = self.copy_of(a) else { break };
                 a = c;
             }
-            if !seen.insert(a) {
-                continue;
+            a
+        };
+        let mut expanded = Set::default();
+        let mut frontier: Vec<Value> = Vec::new();
+        let expand = |v: Value, expanded: &mut Set<Value>, frontier: &mut Vec<Value>| -> bool {
+            let Some(&(b, i)) = self.phi_at.get(&v) else { return false };
+            expanded.insert(v);
+            for &arg in &p.blocks[b].phis[i].args {
+                let a = strip(arg);
+                if !expanded.contains(&a) && !frontier.contains(&a) {
+                    frontier.push(a);
+                }
             }
+            true
+        };
+        let Some(&(phi_b, _)) = self.phi_at.get(&phi) else {
+            return Some(strip(phi));
+        };
+        expand(phi, &mut expanded, &mut frontier);
+        while frontier.len() > 1 {
             // shortcut: a bounded web, as `Lanes::unchanged` (spilled registers' joins are small).
-            if seen.len() > 64 {
+            if expanded.len() >= 64 {
                 return None;
             }
-            match self.phi_at.get(&a) {
-                Some(&(b, i)) => todo.extend(p.blocks[b].phis[i].args.iter().copied()),
-                None if leaf.is_none_or(|x| x == a) => leaf = Some(a),
-                None => return None,
-            }
+            let next = frontier
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &v)| {
+                    let &(b, _) = self.phi_at.get(&v)?;
+                    Some((idx, self.rpo[b]))
+                })
+                .max_by_key(|&(_, r)| r);
+            let (idx, _) = next?;
+            let v = frontier.swap_remove(idx);
+            expand(v, &mut expanded, &mut frontier);
         }
-        leaf
+        let &[root] = frontier.as_slice() else { return None };
+        // A surviving root must strictly precede `phi` in RPO so it dominates every expanded join
+        // and never comes from a same-block cycle or unreachable block.
+        let root_block = self
+            .phi_at
+            .get(&root)
+            .map(|&(b, _)| b)
+            .or_else(|| self.def_site(root).map(|(b, _)| b));
+        if root_block.is_some_and(|rb| self.rpo[rb] >= self.rpo[phi_b]) {
+            return None;
+        }
+        Some(root)
     }
 
     /// The value `v` copies (`s_mov`, a swap's last XOR, an SGPR spill read back), if it is a copy.
@@ -20108,6 +20144,13 @@ impl<'a> Lower<'a> {
                 let arg = p.blocks[b].phis[i].args[n];
                 if self.phi_at.contains_key(&arg) {
                     work.push((arg, k));
+                } else if matches!(self.vals.get(&arg), Some(Val::Missing(_)))
+                    && let Some(leaf) = self.copy_leaf(v)
+                    && self.phi_at.contains_key(&leaf)
+                {
+                    // `copied_number` may resolve this missing edge from `leaf`; keep `leaf`'s own
+                    // edges live so `fill_phis` validates and fills it rather than defaulting to 0.
+                    work.push((leaf, k));
                 } else if kept {
                     // A guarded write's result: its lanes outside every guard on the chain
                     // bring the phi it kept (#5), and only those lanes read that phi's edges.

@@ -2514,4 +2514,104 @@ mod tests {
         ])
         .unwrap();
     }
+
+    /// Mesh programs join an earlier scalar phi `P` (with two distinct incoming values) with a
+    /// copy of `P` that a divergent arm routed through two chained three-XOR swaps with lane masks
+    /// (`6f85a72819335f92` et al., previously refused as `"a lane mask read as data"`):
+    /// `Lower::copy_leaf` stops at the common dominating phi `P` instead of expanding `P` into its
+    /// own distinct inputs, and `live_edges_from` keeps `P`'s edges live when both arms bring
+    /// missing copies of `P`.
+    #[test]
+    fn a_mesh_join_of_swapped_copies_of_an_earlier_phi_resolves_to_that_phi() {
+        // 1. Positive: earlier uniform diamond produces `P = phi(s8, 1.0)` in `s20`; a later
+        //    divergent arm swaps `s[20:21]` through lane mask `s[22:23]` and back (putting the
+        //    returned copy in `Val::Missing(LANE_MASK)`); the join of `[P, swapped_copy(P)]`
+        //    resolves to `P`.
+        let same_earlier_phi = [
+            0xBEFE_0481, // 0: s_mov_b64 exec, 1
+            0x2C0A_0A87, // 1: v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // 2: s_mov_b64 exec, -1
+            0xBE95_03F2, // 3: s_mov_b32 s21, 1.0
+            0xBF0D_8008, // 4: s_bitcmp1_b32 s8, 0
+            0xBF85_0002, // 5: s_cbranch_scc1 +2
+            0xBE94_0308, // 6: s_mov_b32 s20, s8
+            0xBF82_0001, // 7: s_branch +1
+            0xBE94_03F2, // 8: s_mov_b32 s20, 1.0
+            // Merge 1: P = phi(s8, 1.0) in s20.
+            0xD4C2_0016, 0x0002_0080, // 9..10: v_cmp_eq_u32 s[22:23], 0, v0 (mask 1)
+            0xD4C4_0018, 0x0002_0090, // 11..12: v_cmp_gt_u32 s[24:25], 16, v0 (mask 2)
+            0xBE9A_2418, // 13: s_and_saveexec_b64 s[26:27], s[24:25]
+            0xBF88_0006, // 14: s_cbranch_execz +6
+            // Swap #1: s[20:21] <-> s[22:23] => s[22:23] holds P, s[20:21] holds mask 1.
+            0x8996_1416, // 15: s_xor_b64 s[22:23], s[22:23], s[20:21]
+            0x8994_1416, // 16: s_xor_b64 s[20:21], s[22:23], s[20:21]
+            0x8996_1416, // 17: s_xor_b64 s[22:23], s[22:23], s[20:21]
+            // Swap #2: s[20:21] <-> s[22:23] => s[20:21] holds P again (Val::Missing in Lower).
+            0x8994_1614, // 18: s_xor_b64 s[20:21], s[20:21], s[22:23]
+            0x8996_1614, // 19: s_xor_b64 s[22:23], s[20:21], s[22:23]
+            0x8994_1614, // 20: s_xor_b64 s[20:21], s[20:21], s[22:23]
+            // Merge 2: phi(s20) = [P, swapped_copy(P)].
+            0x88FE_1A7E, // 21: s_or_b64 exec, exec, s[26:27]
+            0x7E00_0214, // 22: v_mov_b32 v0, s20
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        mesh(&same_earlier_phi).unwrap();
+
+        // 2. Negative: overwriting `s20` with a different value (0.0) in the divergent arm before
+        //    the two swaps makes the join bring two distinct values (`P` vs `0.0`), so it stays
+        //    refused.
+        let mut two_values = same_earlier_phi.to_vec();
+        two_values[14] = 0xBF88_0007; // s_cbranch_execz +7
+        two_values.insert(15, 0xBE94_0380); // s_mov_b32 s20, 0
+        let e = mesh(&two_values).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 3. Positive + Negative (`live_edges_from`): when BOTH arms of a second diamond route `P`
+        //    through two swaps with lane masks (`P` is not directly an arg of Merge 2's phi),
+        //    valid `P` translates while an invalid `P` (one arm writes a lane mask) is still
+        //    refused rather than defaulting `P` to 0.
+        let both_arms_swapped = [
+            0xBEFE_0481, // 0: s_mov_b64 exec, 1
+            0x2C0A_0A87, // 1: v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // 2: s_mov_b64 exec, -1
+            0xBE95_03F2, // 3: s_mov_b32 s21, 1.0
+            0xD4C2_0016, 0x0002_0080, // 4..5: v_cmp_eq_u32 s[22:23], 0, v0 (mask 1)
+            0xBF0D_8008, // 6: s_bitcmp1_b32 s8, 0
+            0xBF85_0002, // 7: s_cbranch_scc1 +2
+            0xBE94_0308, // 8: s_mov_b32 s20, s8
+            0xBF82_0001, // 9: s_branch +1
+            0xBE94_03F2, // 10: s_mov_b32 s20, 1.0  (replaced with lane mask s22 in negative case)
+            // Merge 1: P in s20 (never read directly).
+            0xBF0D_8108, // 11: s_bitcmp1_b32 s8, 1
+            0xBF85_0007, // 12: s_cbranch_scc1 +7
+            // Arm A: double-swap s[20:21] with mask 1 s[22:23].
+            0x8996_1416, // 13: s_xor_b64 s[22:23], s[22:23], s[20:21]
+            0x8994_1416, // 14: s_xor_b64 s[20:21], s[22:23], s[20:21]
+            0x8996_1416, // 15: s_xor_b64 s[22:23], s[22:23], s[20:21]
+            0x8994_1614, // 16: s_xor_b64 s[20:21], s[20:21], s[22:23]
+            0x8996_1614, // 17: s_xor_b64 s[22:23], s[20:21], s[22:23]
+            0x8994_1614, // 18: s_xor_b64 s[20:21], s[20:21], s[22:23]
+            0xBF82_0006, // 19: s_branch +6
+            // Arm B: double-swap s[20:21] with mask 1 s[22:23].
+            0x8996_1416, // 20: s_xor_b64 s[22:23], s[22:23], s[20:21]
+            0x8994_1416, // 21: s_xor_b64 s[20:21], s[22:23], s[20:21]
+            0x8996_1416, // 22: s_xor_b64 s[22:23], s[22:23], s[20:21]
+            0x8994_1614, // 23: s_xor_b64 s[20:21], s[20:21], s[22:23]
+            0x8996_1614, // 24: s_xor_b64 s[22:23], s[20:21], s[22:23]
+            0x8994_1614, // 25: s_xor_b64 s[20:21], s[20:21], s[22:23]
+            // Merge 2: phi(s20) = [armA_missing(P), armB_missing(P)].
+            0x7E00_0214, // 26: v_mov_b32 v0, s20
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        mesh(&both_arms_swapped).unwrap();
+
+        let mut invalid_earlier_phi = both_arms_swapped;
+        invalid_earlier_phi[10] = 0xBE94_0316; // s_mov_b32 s20, s22 (mask 1!)
+        let e = mesh(&invalid_earlier_phi).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+    }
 }
