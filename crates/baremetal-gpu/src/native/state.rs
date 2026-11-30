@@ -505,6 +505,8 @@ impl Graphics {
             // A guessed pipeline's streams have the strides of the buffers bound.
             if let Some(&bound) = self.guess.as_ref().and_then(|g| g.strides.get(s.slot)) {
                 s.stride = if self.guess.as_ref().is_some_and(|g| g.rect) {
+                    // Instances of one rectangle all read its corners, not a rectangle each.
+                    s.constant = self.one_rect;
                     3 * bound as usize
                 } else {
                     s.stride.max(bound as usize)
@@ -1223,6 +1225,23 @@ mod tests {
         assert_eq!(topology(5), Some(Topology::TriangleStrip));
         // Adjacency, patches, the console's rectangle lists.
         assert_eq!([6, 33, 35, 100].map(topology), [None; 4]);
+    }
+
+    /// A guessed rectangle list reads three corners an instance, 20 bytes a vertex: a rectangle
+    /// an instance, or (instances of one rectangle) the same corners for every instance (#14).
+    #[test]
+    fn guessed_rectangles_of_one_rectangle_read_constant_corners() {
+        let reads: Vec<_> = (0..3).map(|c| ("VBF2".to_owned(), c << 28)).collect();
+        let g = Graphics::guess_base().for_draw(vec![Format::Rgba16Float], None, vec![20], &reads, true);
+        let (attrs, streams) = g.vertex_layout(&reads).unwrap();
+        assert_eq!(attrs.iter().map(|a| a.offset).collect::<Vec<_>>(), [0, 20, 40]);
+        assert_eq!((streams.len(), streams[0].stride, streams[0].per_instance), (1, 60, true));
+        assert!(!streams[0].constant);
+        let mut one = g.clone();
+        one.one_rect();
+        let (one_attrs, one_streams) = one.vertex_layout(&reads).unwrap();
+        assert_eq!(one_attrs.iter().map(|a| a.offset).collect::<Vec<_>>(), [0, 20, 40]);
+        assert!(one_streams[0].constant, "every instance reads the one rectangle's corners");
     }
 
     #[test]
