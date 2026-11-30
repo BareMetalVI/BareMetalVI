@@ -643,6 +643,25 @@ threads a group vote reads 32 representatives per thread (32,768 loads), and
 exchange scratch uses 4096 bytes in addition to title LDS. Hardware cost remains
 unmeasured; this implementation favors a checked ordering over dispatch speed.
 
+**Group-shared memory over Metal's 32 KiB (#183).** Metal takes at most 32 KiB of
+thread-group memory for a compute pipeline. Its converter counts the title's LDS (`lds`)
+and the exchange slots (`xchg`) together. The communicating schedule keeps 8 slots for each
+host wave: 1 KiB for a group of 1024 lanes. World compute `aa1673493f23f77b` (1024 lanes,
+wave64) asks for exactly 32 KiB of LDS, so it came to 33,792 bytes and the converter refused
+the pipeline. The title uses all of its LDS: an interval bound of the program's 112 LDS
+accesses ends at exactly 32,768 bytes for 11 of them. Fewer slots do not fit either, because
+any scratch on top of 32 KiB is too much. So the translation now refuses a compute program
+whose `lds` and `xchg` together are over 32 KiB ("group-shared memory over Metal's 32 KiB"),
+and a sweep counts it. Its dispatches are still dropped. #346 tracks the fix: put the
+slots in the title's top LDS words, saved and restored around each exchange. Tests:
+`communicating_tests::title_lds_and_exchange_slots_together_fit_metals_32_kib` (31 KiB of
+LDS translates; 31.5 and 32 KiB are refused) and, on Metal,
+`communicating_multi_wave::title_lds_and_exchange_slots_fill_metals_32_kib` (31 KiB of LDS
+and 1 KiB of slots: the converter takes exactly 32 KiB, and the values are right). A sweep of
+the 21,579-container Series X corpus moves two programs from translated to refused for this
+reason, `aa1673493f23f77b` and `a4a518b99084f20b` (both 1024 lanes with 32 KiB of LDS), and
+changes no other line.
+
 `BAREMETAL_NO_CONSOLE_FLOW=1` disables this extension too. The existing off-by-default
 `BAREMETAL_TRACE_CONSOLE_FLOW` reports region/live-instruction counts, title-barrier
 and prologue/scheduled LDS-site counts, prologue/per-traversal barrier counts, and

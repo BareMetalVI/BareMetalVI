@@ -453,3 +453,22 @@ fn a_masked_communicating_dispatch_returns_before_any_exchange_or_effect() {
     assert!(got.lds_writes.is_empty() && got.lds_reads.is_empty() && got.lds_atomics.is_empty());
     assert!(got.writes.iter().all(|&n| n == 0));
 }
+
+/// #183: Metal takes at most 32 KiB of group-shared memory, and the title's LDS and the exchange
+/// slots count together. A group of 1024 lanes has 32 host waves of 8 slots: 1 KiB. With 31 KiB
+/// of LDS the two fill 32 KiB exactly; with more, Metal's converter refused the pipeline, so the
+/// translation refuses it.
+#[test]
+fn title_lds_and_exchange_slots_together_fit_metals_32_kib() {
+    let body = cases::producer(false);
+    let l = lower_body_with_lds(&body, 1024, 31 * 1024).unwrap();
+    assert!(l.synchronized && l.exchanges);
+    for lds_bytes in [31 * 1024 + 512, 32 * 1024] {
+        let got = lower_body_with_lds(&body, 1024, lds_bytes).map(|_| ());
+        assert_eq!(
+            got,
+            Err(crate::ShaderError::Unsupported { offset: 0, what: super::lower::GROUP_SHARED_OVER_METAL }),
+            "{lds_bytes} bytes of LDS"
+        );
+    }
+}

@@ -47,7 +47,7 @@ Updated 28 November 2026. The roadmap is the issue tracker: every open problem i
 - [#40](../../../issues/40) Check the marked guesses about console behaviour against the GDK reference
 - [#128](../../../issues/128) Texture sync under the host lock: uploads, segments built twice and per-submission keep passes (~19-36 ms a world frame)
 - [#182](../../../issues/182) Descriptor creation and CopyDescriptorsSimple wait for the host lock: ~20k calls a world frame, 84% of the title threads' lock wait (part of #23)
-- [#183](../../../issues/183) World compute aa1673493f23f77b refused: 33,792 bytes of threadgroup memory is over Metal's 32 KiB
+- [#183](../../../issues/183) World compute aa1673493f23f77b refused: 33,792 bytes of threadgroup memory is over Metal's 32 KiB (the translator refuses it with a clear reason; the fix is #346)
 - [#184](../../../issues/184) Diagnostics gaps: refused mesh draws aren't attributed per pipeline, translation timing has no hash, profile keys mix device/list/queue slots
 
 ## Not yet ranked
@@ -62,6 +62,7 @@ Picture and shaders:
 - [#133](../../../issues/133) Prison cell: facing the window, the picture goes near-black with orange blobs and never recovers
 - [#135](../../../issues/135) Translator: #52 refuses 1,421 world-corpus shaders that translated before
 - [#164](../../../issues/164) #159 regression: one unsupported descriptor in a scalar load refuses its siblings' size fields
+- [#346](../../../issues/346) Compute over Metal's 32 KiB: share the title's LDS with the exchange slots (follow-up to #183)
 
 Loading and frame rate:
 
