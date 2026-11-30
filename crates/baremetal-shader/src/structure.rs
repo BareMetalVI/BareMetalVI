@@ -319,6 +319,7 @@ impl Bools {
         if all.windows(2).any(|w| w[0].0 == w[1].0) {
             return false;
         }
+        // Sound because `mk` folds `lo == hi`, so any single non-constant node can reach both `false` and `true`.
         if all.len() <= 1 || *budget == 0 {
             return true;
         }
