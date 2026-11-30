@@ -7,7 +7,7 @@
 //! the switch.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::time::Instant;
 
 use baremetal_loader::native::seh::fault_stack;
@@ -82,14 +82,21 @@ fn over(recent: &VecDeque<Release>, at: usize) -> Vec<Release> {
 }
 
 /// What the HLE knows about `at`: the `VirtualAlloc` region holding it, if any, the releases
-/// over it, and how far back the releases kept go.
+/// over it, and how far back the releases kept go. It runs on the faulting thread and only tries
+/// each lock: a thread `SuspendThread` stopped while it held one would otherwise hang the
+/// dispatch. A lock held elsewhere reads as `busy`.
 pub(crate) fn describe(at: usize) -> String {
     let now = Instant::now();
-    let region = match crate::host_posix::region_containing(at) {
-        Some((base, len)) => format!("region {base:#x}+{len:#x}"),
-        None => "no region".to_string(),
+    let region = match crate::host_posix::try_region_containing(at) {
+        Ok(Some((base, len))) => format!("region {base:#x}+{len:#x}"),
+        Ok(None) => "no region".to_string(),
+        Err(()) => "region busy".to_string(),
     };
-    let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let recent = match RECENT.try_lock() {
+        Ok(recent) => recent,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return format!("{region} releases: busy"),
+    };
     let named: Vec<String> = over(&recent, at)
         .iter()
         .map(|r| {
@@ -119,6 +126,22 @@ pub(crate) fn describe(at: usize) -> String {
 mod tests {
     use super::*;
 
+    /// The tests that hold or read the shared releases and regions take turns.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// `describe`, asked again while another test thread briefly holds a lock it tries.
+    fn describe_settled(at: usize) -> String {
+        let mut got = describe(at);
+        for _ in 0..200 {
+            if !got.contains("busy") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            got = describe(at);
+        }
+        got
+    }
+
     fn release(base: usize, len: usize) -> Release {
         Release {
             what: "unmap",
@@ -147,10 +170,44 @@ mod tests {
         assert_eq!(over(&recent, 0x800).len(), NAMED);
     }
 
+    /// `describe` on another thread, given at most 2 s: a describer that waits for a lock this
+    /// thread holds never answers.
+    fn describe_elsewhere(at: usize) -> Option<String> {
+        let (send, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(describe(at));
+        });
+        answer.recv_timeout(std::time::Duration::from_secs(2)).ok()
+    }
+
+    /// A thread that holds the releases (or the regions) while the faulting thread asks about
+    /// an address, as one `SuspendThread` stopped there would: the answer says so at once.
+    #[test]
+    fn a_held_lock_reads_as_busy() {
+        let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let held = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        let got = describe_elsewhere(0x3_0000_0000);
+        drop(held);
+        assert!(
+            got.as_deref()
+                .is_some_and(|g| g.ends_with(" releases: busy")),
+            "{got:?}"
+        );
+        let held = crate::host_posix::hold_regions();
+        let got = describe_elsewhere(0x3_0000_0000);
+        drop(held);
+        assert!(
+            got.as_deref()
+                .is_some_and(|g| g.starts_with("region busy released=")),
+            "{got:?}"
+        );
+    }
+
     /// A fault on memory the title released with `VirtualFree` names that release and the call
     /// it was made in; while the region lived, the region was named instead.
     #[test]
     fn a_released_range_is_described() {
+        let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use crate::host_posix::{VirtualAlloc, VirtualFree};
         const MEM_COMMIT: u32 = 0x1000;
         const MEM_RESERVE: u32 = 0x2000;
@@ -164,13 +221,13 @@ mod tests {
         );
         assert!(!p.is_null());
         let at = p as usize + 0x3d0;
-        let live = describe(at);
+        let live = describe_settled(at);
         assert!(
             live.starts_with(&format!("region {:#x}+0x10000 released=", p as usize)),
             "{live}"
         );
         assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
-        let got = describe(at);
+        let got = describe_settled(at);
         let want = format!(
             "no region released=[\"VirtualFree release {:#x}+0x10000 ",
             p as usize

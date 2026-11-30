@@ -17,6 +17,11 @@ use std::sync::OnceLock;
 use super::context::{Context, EXCEPTION_ACCESS_VIOLATION, ExceptionRecord, RSP};
 use super::unwind::{self, Bounds};
 
+/// How many bytes from a frame's `pc` the unwinder may read while it looks for an epilogue (at
+/// most 12 steps of up to 7 bytes, then the `ret` or jump): all must be readable before it is
+/// asked to unwind that frame.
+const EPILOGUE_SCAN: usize = 96;
+
 /// How much of the stack above `rsp` is scanned for return addresses.
 const SCAN_BYTES: usize = 16 << 10;
 /// At most this many return addresses from the scan.
@@ -72,6 +77,15 @@ fn call_rm_len(rest: &[u8]) -> Option<usize> {
         _ => 4,
     };
     Some(2 + usize::from(sib) + disp)
+}
+
+/// Whether the code an unwind step reads at `pc` can be read. The unwinder reads it with plain
+/// reads, and on the faulting thread a read of a page with no access (an execute fault on such a
+/// page) would fault in host code before the title's handlers could make the page readable. The
+/// window is shorter than a page, so its first and last qwords cover every page it touches.
+fn code_readable(pc: usize) -> bool {
+    let read = |at: usize| super::super::read_checked(at & !7).is_some();
+    read(pc) && read(pc.saturating_add(EPILOGUE_SCAN))
 }
 
 /// `pc` as `<module>+<rva>` in an image the title mapped (`image` for the title's executable),
@@ -133,7 +147,7 @@ fn host_mapping(_at: usize) -> String {
 
 /// The `fault stack` line for a fault with this context and record.
 pub fn line(c: &Context, r: &ExceptionRecord, bounds: Bounds) -> String {
-    let chain: Vec<String> = super::dispatch::backtrace(*c, bounds)
+    let chain: Vec<String> = super::dispatch::backtrace_where(*c, bounds, &code_readable)
         .into_iter()
         .map(location)
         .collect();
@@ -145,7 +159,12 @@ pub fn line(c: &Context, r: &ExceptionRecord, bounds: Bounds) -> String {
     .into_iter()
     .map(|(off, pc)| format!("+{off:#x}:{}", location(pc)))
     .collect();
-    let mut out = format!("chain={chain:?} stack={stack:?}");
+    let unreadable = if code_readable(c.rip as usize) {
+        ""
+    } else {
+        " (code unreadable)"
+    };
+    let mut out = format!("chain={chain:?}{unreadable} stack={stack:?}");
     if r.code == EXCEPTION_ACCESS_VIOLATION && r.number_parameters >= 2 {
         let at = r.information[1];
         out.push_str(&format!(" address={at:#x} host={}", host_mapping(at)));
@@ -159,6 +178,14 @@ pub fn line(c: &Context, r: &ExceptionRecord, bounds: Bounds) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests that reserve and give back address space take turns: one gives a range back to
+    /// get an address nothing maps, and another would map it again in between.
+    static ADDRESS_SPACE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn address_space() -> std::sync::MutexGuard<'static, ()> {
+        ADDRESS_SPACE.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// Each `call` form, as the 8 bytes before its return address.
     fn ending(code: &[u8]) -> [u8; 8] {
@@ -250,6 +277,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_line_names_the_chain_the_stack_and_the_address() {
+        let _turn = address_space();
         use super::super::context::{Context, ExceptionRecord};
         use baremetal_platform::mem;
         let mut code = vec![0x90u8; 0x100];
@@ -281,11 +309,63 @@ mod tests {
         );
     }
 
+    /// An execute fault on a page with no access, inside a function the image's table covers,
+    /// past its prologue: the unwinder would look for an epilogue in the code at `rip` with plain
+    /// reads and fault in host code. The chain stops at `rip` instead, and the line says why.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_chain_stops_at_code_it_cannot_read() {
+        let _turn = address_space();
+        use super::super::context::{Context, ExceptionRecord};
+        use baremetal_platform::mem;
+        let page = mem::page_size();
+        // Page 0: the function table and its unwind info. Page 1: the function's code, no access.
+        // SAFETY: fresh address space; page 0 is committed before it is written.
+        let base = unsafe { mem::reserve(None, 2 * page) }.expect("reserved");
+        // SAFETY: as above.
+        unsafe { mem::commit(base, page, mem::Protect::READ_WRITE) }.expect("committed");
+        let entry = unwind::RuntimeFunction {
+            begin: page as u32,
+            end: page as u32 + 0x100,
+            unwind: 0x40,
+        };
+        // SAFETY: page 0 is read-write: the entry at 0x20 (an exception directory at RVA 0 reads
+        // as none), then version 1 unwind info with a prologue of 0 bytes and no codes.
+        unsafe {
+            base.add(0x20)
+                .cast::<unwind::RuntimeFunction>()
+                .write(entry);
+            base.add(0x40).cast::<[u8; 4]>().write([1, 0, 0, 0]);
+        }
+        let base = base as usize;
+        unwind::add_image(base, 2 * page, Some((0x20, 12)));
+        assert!(unwind::lookup(base + page + 0x10).is_some());
+        let stack = [0u64; 4];
+        let low = stack.as_ptr() as usize;
+        let mut c = Context::zeroed();
+        c.rip = (base + page + 0x10) as u64;
+        c.gpr[RSP] = low as u64;
+        let mut r = ExceptionRecord::new(EXCEPTION_ACCESS_VIOLATION, 0, c.rip as usize);
+        r.number_parameters = 2;
+        r.information = [8, c.rip as usize, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let got = line(&c, &r, Some((low, low + stack.len() * 8)));
+        unwind::remove_image(base);
+        // SAFETY: the reservation made above.
+        unsafe { mem::release(base as *mut u8, 2 * page) }.expect("released");
+        let want = format!(
+            "chain=[\"image+{:#x}\"] (code unreadable) stack=[] address={:#x} host=---",
+            page + 0x10,
+            c.rip
+        );
+        assert!(got.starts_with(&want), "{got}");
+    }
+
     /// Committed memory names its protection, a reservation with no access shows `---` (what a
     /// title view becomes once unmapped), and released address space reads as unmapped.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_host_mapping_is_named() {
+        let _turn = address_space();
         use baremetal_platform::mem;
         let len = 1 << 16;
         // SAFETY: fresh address space, then the same range given back.
