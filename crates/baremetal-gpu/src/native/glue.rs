@@ -574,6 +574,7 @@ pub(super) fn fast_recording_allowed() -> bool {
         && skipping().is_none()
         && !super::rec_trace::is_enabled()
         && !super::ic_trace::is_enabled()
+        && !super::shared_trace::is_enabled()
         && !tracing_record_writers()
         && record_writers_of().is_none()
         && !crate::list::trace_dispatch_flags()
@@ -1659,7 +1660,9 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         super::rec_trace::present(t);
         let _ = t.ensure_queue(queue as usize);
         let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
-        t.present(queue as usize, &keys)
+        let shown = t.present(queue as usize, &keys);
+        super::shared_trace::present(t);
+        shown
     });
     match shown {
         Some(Err(e)) => tracing::warn!(error = %e, "a frame was not presented"),
@@ -3449,6 +3452,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1);
                 }
+                super::shared_trace::note_dispatch(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()));
                 if flow_capturing() {
                     trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &how, None);
                 }
@@ -3604,6 +3608,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                 if pass_on() {
                     pass_note(t, l, &format!("mesh{groups:?} record={record:?}"), "ran", false, n);
                 }
+                super::shared_trace::note_mesh(t, l, record, count, (stride, n));
                 let [x, y, z] = groups;
                 let result = match record {
                     Some(record) => l.list.indirect_records(record, stride, n, count, |l, r, c| l.dispatch_mesh_indirect(r, c, groups)),
@@ -4591,7 +4596,7 @@ pub(super) fn one_rect_indices(l: &MetalList) -> bool {
 
 
 /// The stages of title pipeline `pipeline` with their shader hashes (for traces).
-fn stage_hashes(pipeline: usize) -> Vec<String> {
+pub(super) fn stage_hashes(pipeline: usize) -> Vec<String> {
     crate::pipeline::native_stages(pipeline as This)
         .map(|(stages, _)| stages.iter().map(|(s, sh)| format!("{s} {}", sh.hash)).collect())
         .unwrap_or_default()
@@ -4645,6 +4650,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", true, 1);
                 }
+                super::shared_trace::note_dispatch(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()));
                 if flow_capturing() {
                     trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &how, None);
                 }
@@ -5253,6 +5259,7 @@ pub(crate) fn execute_indirect(
                         if pass_on() {
                             pass_note(t, l, "indirect dispatch", "ran", true, max);
                         }
+                        super::shared_trace::note_dispatch(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()));
                         trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", "indirect", Some(records));
                         super::rec_trace::note(t, l, &stage_hashes(l.pipeline), records, count, "ran");
                         l.list.set_compute_pipeline(&pso);

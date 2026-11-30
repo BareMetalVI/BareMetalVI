@@ -3750,6 +3750,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
         out
     }
 
+    /// `BAREMETAL_TRACE_SHARED`: the buffers `root`'s resource tables name, as `(slot.entry,
+    /// unordered, title address, bytes)`, up to `limits` entries per slot (else 24), whole buffer
+    /// when a view has no buffer description.
+    #[cfg(target_os = "macos")]
+    pub(super) fn table_buffers(&self, root: &[Option<Root<B>>], limits: &[(u8, usize)]) -> Vec<(String, bool, u64, u64)> {
+        use crate::descriptor::View;
+        let resources = self.resources.borrow();
+        let mut out = Vec::new();
+        for (slot, r) in root.iter().enumerate() {
+            let Some(Root::Table(h, at)) = r else { continue };
+            if h.kind != HeapKind::Resource {
+                continue;
+            }
+            let n = limits.iter().filter(|(s, _)| *s as usize == slot).map(|(_, n)| *n).max().unwrap_or(if limits.is_empty() { 24 } else { 0 });
+            for k in 0..n.min(h.count.saturating_sub(*at)) as u64 {
+                let Some(v) = crate::descriptor::view(h.start + (*at as u64 + k) * Self::step(HeapKind::Resource)) else { continue };
+                let uav = matches!(v, View::Unordered(..) | View::Placed(true, ..));
+                let range = match decode(&v, &resources) {
+                    Some(Decoded::Buffer { addr, size }) => Some((addr, u64::from(size))),
+                    _ => match v {
+                        View::Shader(r, _) | View::Unordered(r, _, _) => match resources.get(&r) {
+                            Some(Res::Buffer(a, l)) => Some((*a, *l)),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                };
+                if let Some((addr, len)) = range.filter(|&(a, l)| a != 0 && l != 0) {
+                    out.push((format!("{slot}.{k}"), uav, addr, len));
+                }
+            }
+        }
+        out
+    }
+
     /// Pass trace: the textures `root`'s tables name: shader-resource ones, unordered-access ones, and
     /// how many of the entries hold no view at all. `limits`: entries per table slot (else 24).
     /// `binding`: the shader's, for which entries a submission mirrors ([`Self::table_span`]).
