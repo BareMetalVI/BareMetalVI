@@ -907,7 +907,15 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
             let prepare = Timer::new(Metric::SyncPrepare);
             let prepared = super::textures::prepare(&batch);
             drop(prepare);
-            with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
+            if super::textures::switch::on(super::textures::switch::TEXTURE_UNLOCK_UPLOAD) {
+                // The texels go into the host textures without the lock; held work waits.
+                if let Some(uploads) = with_title_kind(Metric::HoldSync, |t| t.stage_texture_uploads(prepared)).flatten() {
+                    let _pause = HeldWorkPause;
+                    uploads.run();
+                }
+            } else {
+                with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
+            }
         }
     }
     with_title_kind(Metric::HoldSubmit, |t| {
@@ -949,6 +957,22 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
     // Not submitted (no title): copied segments still go under the lock.
     if let Some(c) = copied.take() {
         let _ = with_title(move |_| drop(c));
+    }
+}
+
+/// Lets held queue work run again after staged texture uploads (`Title::stage_texture_uploads`),
+/// also when an upload unwinds.
+struct HeldWorkPause;
+
+impl Drop for HeldWorkPause {
+    fn drop(&mut self) {
+        with_title(|t| {
+            t.texture_paths.uploading = false;
+            // A pump that found the work paused runs it now, as one waiting for the lock would.
+            if !std::thread::panicking() {
+                t.pump();
+            }
+        });
     }
 }
 

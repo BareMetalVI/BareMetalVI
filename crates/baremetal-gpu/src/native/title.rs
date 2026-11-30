@@ -335,6 +335,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) glyph_keys: Vec<usize>,
     pub(super) glyph_cursor: usize,
     pub(super) glyph_probe_frame: u64,
+    /// State of switched texture paths (off-lock uploads and the like; `textures::switch`).
+    pub(super) texture_paths: super::textures::TexturePaths,
     /// Reusable scratch buffer for hot-texture probes (avoids per-submission allocations).
     pub(super) probe_buf: Vec<u8>,
     /// Where `Present` shows frames, if the app gave a layer.
@@ -493,6 +495,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             glyph_keys: Vec::new(),
             glyph_cursor: 0,
             glyph_probe_frame: u64::MAX,
+            texture_paths: Default::default(),
             probe_buf: Vec::new(),
             surface: None,
             pending: HashMap::new(),
@@ -673,7 +676,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn pump(&mut self) {
         #[cfg(target_os = "macos")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
-        if self.held.is_empty() {
+        if self.held.is_empty() || self.texture_paths.uploading {
             return;
         }
         let Title {
