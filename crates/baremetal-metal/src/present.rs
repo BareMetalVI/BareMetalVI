@@ -413,6 +413,7 @@ impl PresentBackend for Metal {
             a.setLoadAction(MTLLoadAction::DontCare);
             a.setStoreAction(MTLStoreAction::Store);
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
+            let pending = self.begin_present_dependencies(queue, &cb)?;
             let e = cb
                 .renderCommandEncoderWithDescriptor(&pass)
                 .ok_or("no render encoder")?;
@@ -429,6 +430,9 @@ impl PresentBackend for Metal {
             }
             e.endEncoding();
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
+            if let Some(pending) = pending {
+                self.end_present_dependencies(queue, &cb, pending);
+            }
             cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
             cb.commit();
             if counting_green() {
