@@ -125,7 +125,7 @@ mod tests {
     /// that traps, with the crash log where `BAREMETAL_TRAP_LOG` says.
     #[test]
     fn trap_child() {
-        let Some(log) = std::env::var_os("BAREMETAL_TRAP_LOG") else {
+        let Some(log) = baremetal_core::switches::TRAP_LOG.var_os() else {
             return;
         };
         crate::log_crashes_to(log.into());
@@ -144,7 +144,7 @@ mod tests {
         let log = dir.path().join("crashes.log");
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "thunks::tests::trap_child", "--nocapture"])
-            .env("BAREMETAL_TRAP_LOG", &log)
+            .env(baremetal_core::switches::TRAP_LOG.name, &log)
             .output()
             .unwrap();
         assert!(!out.status.success(), "the trap ends the process");

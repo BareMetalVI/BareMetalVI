@@ -108,7 +108,7 @@ fn dump_dir() -> Option<PathBuf> {
     if let Some(dir) = tests::DUMP_DIR.with(|d| d.borrow().clone()) {
         return Some(dir);
     }
-    std::env::var_os("BAREMETAL_DUMP_DSP").map(PathBuf::from)
+    baremetal_core::switches::DUMP_DSP.var_os().map(PathBuf::from)
 }
 
 /// Appends one block's floats to a stream's capture, under
@@ -559,7 +559,7 @@ fn guess_dsp() -> bool {
     if tests::GUESS.with(std::cell::Cell::get) {
         return true;
     }
-    std::env::var_os("BAREMETAL_GUESS_DSP").is_some()
+    baremetal_core::switches::GUESS_DSP.on()
 }
 
 /// Logs the leading floats of a convolution stream's own impulse response at
@@ -569,7 +569,7 @@ fn guess_dsp() -> bool {
 fn trace_ir(desc: &StreamDesc) {
     if desc.kind != CONVOLUTION
         || desc.ir.is_null()
-        || std::env::var_os("BAREMETAL_TRACE_DSP").is_none()
+        || !baremetal_core::switches::TRACE_DSP.on()
     {
         return;
     }

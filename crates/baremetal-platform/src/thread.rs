@@ -33,7 +33,7 @@ impl TitleQos {
     pub fn configured() -> Self {
         static MODE: std::sync::OnceLock<TitleQos> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| {
-            Self::from_env_value(std::env::var("BAREMETAL_TITLE_QOS").ok().as_deref())
+            Self::from_env_value(baremetal_core::switches::TITLE_QOS.var().ok().as_deref())
         })
     }
 }

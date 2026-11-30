@@ -13,7 +13,7 @@ use baremetal_loader::native::dll::{WithTitleDlls, map_title_dll};
 
 #[test]
 fn real_vcruntime140_throws_and_catches() {
-    let Some(real) = std::env::var_os("BAREMETAL_REAL_VCRT") else {
+    let Some(real) = baremetal_core::switches::REAL_VCRT.var_os() else {
         eprintln!("skipped: BAREMETAL_REAL_VCRT names the title's vcruntime140.dll");
         return;
     };

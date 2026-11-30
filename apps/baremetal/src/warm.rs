@@ -230,7 +230,7 @@ fn select(files: Vec<(PathBuf, SystemTime)>, first: &[&str]) -> Vec<PathBuf> {
 /// start with it, and it trips its watchdog after 30 s without a frame, so this cannot wait inside
 /// the title. A warm cache makes it a few seconds of reading. Refusals are counted and shown, never fatal.
 pub fn before_title() {
-    if std::env::var_os("BAREMETAL_PREWARM_FIRST").is_some_and(|v| v == "0") {
+    if !baremetal_core::switches::PREWARM_FIRST.on() {
         tracing::info!("no prewarm before the title (BAREMETAL_PREWARM_FIRST=0)");
         return;
     }

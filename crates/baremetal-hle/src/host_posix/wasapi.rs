@@ -279,7 +279,7 @@ impl Shared {
                 released: 0,
                 peak: 0.0,
                 logged: Instant::now(),
-                wav: std::env::var("BAREMETAL_WASAPI_WAV").ok().and_then(|p| Wav::create(&p)),
+                wav: baremetal_core::switches::WASAPI_WAV.var().ok().and_then(|p| Wav::create(&p)),
             }),
             format,
             buffer_frames,

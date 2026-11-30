@@ -155,7 +155,7 @@ mod imp {
             CreateThread, INFINITE, Sleep, WaitForSingleObject,
         };
 
-        const CHILD: &str = "BAREMETAL_HOST_LOCK_CHILD";
+        const CHILD: &str = baremetal_core::switches::HOST_LOCK_CHILD.name;
         static ARMED: AtomicBool = AtomicBool::new(false);
         static IN_ATTACH: AtomicBool = AtomicBool::new(false);
         static STARTED: AtomicBool = AtomicBool::new(false);

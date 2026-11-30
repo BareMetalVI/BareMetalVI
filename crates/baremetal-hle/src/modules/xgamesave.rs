@@ -1023,7 +1023,7 @@ mod tests {
     /// In a child process of the crash test, stops for good at the step
     /// `BAREMETAL_SAVE_STOP` names and says so.
     pub(super) fn crash_point() {
-        let Ok(stop) = std::env::var("BAREMETAL_SAVE_STOP") else {
+        let Ok(stop) = baremetal_core::switches::SAVE_STOP.var() else {
             return;
         };
         if stop.parse() == Ok(STEPS.fetch_add(1, Ordering::SeqCst) + 1) {
@@ -1082,8 +1082,8 @@ mod tests {
     #[test]
     fn crash_child() {
         let (Ok(root), Ok(op)) = (
-            std::env::var("BAREMETAL_SAVE_CHILD"),
-            std::env::var("BAREMETAL_SAVE_OP"),
+            baremetal_core::switches::SAVE_CHILD.var(),
+            baremetal_core::switches::SAVE_OP.var(),
         ) else {
             return;
         };
@@ -1126,9 +1126,9 @@ mod tests {
                         "--nocapture",
                     ])
                     .args(["--test-threads=1"])
-                    .env("BAREMETAL_SAVE_CHILD", root)
-                    .env("BAREMETAL_SAVE_OP", op)
-                    .env("BAREMETAL_SAVE_STOP", stop.to_string())
+                    .env(baremetal_core::switches::SAVE_CHILD.name, root)
+                    .env(baremetal_core::switches::SAVE_OP.name, op)
+                    .env(baremetal_core::switches::SAVE_STOP.name, stop.to_string())
                     .stdout(std::process::Stdio::piped())
                     .spawn()
                     .unwrap();

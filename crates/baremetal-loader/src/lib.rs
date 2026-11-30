@@ -72,3 +72,6 @@ pub const DLL_PROCESS_DETACH: u32 = 0;
 pub const DLL_THREAD_ATTACH: u32 = 2;
 /// `DLL_THREAD_DETACH`.
 pub const DLL_THREAD_DETACH: u32 = 3;
+
+#[cfg(test)]
+mod switch_rules_tests;

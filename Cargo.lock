@@ -121,6 +121,9 @@ dependencies = [
 [[package]]
 name = "baremetal-formats"
 version = "0.1.0"
+dependencies = [
+ "baremetal-core",
+]
 
 [[package]]
 name = "baremetal-game"
@@ -155,6 +158,7 @@ name = "baremetal-hle"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "baremetal-core",
  "baremetal-formats",
  "baremetal-gpu",
  "baremetal-loader",
@@ -228,6 +232,7 @@ dependencies = [
 name = "baremetal-platform"
 version = "0.1.0"
 dependencies = [
+ "baremetal-core",
  "windows-sys",
 ]
 
@@ -245,6 +250,7 @@ name = "baremetal-rt"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "baremetal-core",
  "baremetal-hle",
  "baremetal-loader",
  "baremetal-pe",

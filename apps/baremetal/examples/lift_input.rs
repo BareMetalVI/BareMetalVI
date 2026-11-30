@@ -45,7 +45,7 @@ fn main() -> Result<()> {
     }
     let original = image.clone();
     let (base, size) = (image.as_mut_ptr() as usize, image.len());
-    if std::env::var_os("BAREMETAL_NO_HANG_WATCHDOG").is_none_or(|v| v != "0") {
+    if baremetal_core::switches::NO_HANG_WATCHDOG.on() {
         for p in known.map(|b| b.hang_watchdog).unwrap_or_default() {
             let site = Site { at: p.rva as usize, what: "hang watchdog", bytes: p.original };
             // SAFETY: `image` is this function's own buffer of the image's size.

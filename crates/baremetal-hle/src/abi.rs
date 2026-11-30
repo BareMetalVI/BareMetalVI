@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn every_served_import_of_a_dry_run_has_a_signature() {
         use baremetal_loader::{ImportResolver, Resolution};
-        let Some(list) = std::env::var_os("BAREMETAL_IMPORTS") else {
+        let Some(list) = baremetal_core::switches::IMPORTS.var_os() else {
             return;
         };
         let text = std::fs::read_to_string(list).unwrap();

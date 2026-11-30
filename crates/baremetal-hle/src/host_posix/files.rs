@@ -214,7 +214,7 @@ fn create(path: Option<PathBuf>, access: u32, disposition: u32, flags: u32) -> *
         set_error(ERROR_PATH_NOT_FOUND);
         return invalid_handle();
     };
-    if std::env::var_os("BAREMETAL_TRACE_FILES").is_some() {
+    if baremetal_core::switches::TRACE_FILES.on() {
         tracing::info!(path = %path.display(), access = format_args!("{access:#x}"), "CreateFile");
     }
     let all = access & GENERIC_ALL != 0;
@@ -362,7 +362,7 @@ pub extern "system" fn ReadFile(
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if std::env::var_os("BAREMETAL_TRACE_FILES").is_some() {
+    if baremetal_core::switches::TRACE_FILES.on() {
         trace_read(&f.file, len);
     }
     let out = if len == 0 {

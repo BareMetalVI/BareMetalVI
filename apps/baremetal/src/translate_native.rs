@@ -24,7 +24,7 @@ pub fn run(paths: Vec<PathBuf>, list: bool, jobs: Option<usize>, cache: bool) ->
     let jobs = jobs.unwrap_or(4).max(1);
     // `BAREMETAL_LIST_DXIL=1`: each listed translation with a hash of its DXIL, to compare the
     // output of two builds over the same containers.
-    let list_dxil = std::env::var_os("BAREMETAL_LIST_DXIL").is_some();
+    let list_dxil = baremetal_core::switches::LIST_DXIL.on();
     let seen = Mutex::new(HashSet::new());
     let outcomes = Mutex::new(Vec::new());
     for root in crate::default_paths(paths)? {
@@ -115,7 +115,7 @@ pub fn mesh_pairs(pairs: &std::path::Path, paths: Vec<PathBuf>) -> Result<()> {
     use baremetal_shader::emit::Fitted;
     let options = baremetal_gpu::native::shaders::options();
     let dir = paths.first().ok_or_else(|| anyhow::anyhow!("give the folder of the containers"))?;
-    let out = std::env::var_os("BAREMETAL_MESH_PAIRS_OUT").map(PathBuf::from);
+    let out = baremetal_core::switches::MESH_PAIRS_OUT.var_os().map(PathBuf::from);
     if let Some(out) = &out {
         std::fs::create_dir_all(out)?;
     }

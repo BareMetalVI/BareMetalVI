@@ -83,24 +83,24 @@ impl Config {
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self> {
         let env_path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let test_titles = match env("BAREMETAL_TEST_TITLES") {
+        let test_titles = match env(crate::switches::TEST_TITLES.name) {
             Some(v) if !v.is_empty() => std::env::split_paths(&v)
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect(),
             _ => file.test_titles,
         };
-        let cache_dir = env_path("BAREMETAL_CACHE_DIR")
+        let cache_dir = env_path(crate::switches::CACHE_DIR.name)
             .or(file.cache_dir)
             .map_or_else(|| default_dir("cache"), Ok)?;
-        let data_dir = env_path("BAREMETAL_DATA_DIR")
+        let data_dir = env_path(crate::switches::DATA_DIR.name)
             .or(file.data_dir)
             .map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config {
-            game_dir: env_path("BAREMETAL_GAME_DIR").or(file.game_dir),
+            game_dir: env_path(crate::switches::GAME_DIR.name).or(file.game_dir),
             cache_dir,
             data_dir,
             test_titles,
-            fidelityfx_dir: env_path("BAREMETAL_FIDELITYFX_DIR").or(file.fidelityfx_dir),
+            fidelityfx_dir: env_path(crate::switches::FIDELITYFX_DIR.name).or(file.fidelityfx_dir),
             source,
         })
     }
@@ -127,7 +127,7 @@ impl Config {
 /// The config file explicitly named by the environment, if any. An empty
 /// `BAREMETAL_CONFIG` means unset, like the other path variables.
 fn explicit_config_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    env("BAREMETAL_CONFIG")
+    env(crate::switches::CONFIG.name)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
@@ -166,7 +166,7 @@ mod tests {
             cache_dir: Some("cache-from-file".into()),
             ..Default::default()
         };
-        let env = |k: &str| (k == "BAREMETAL_GAME_DIR").then(|| OsString::from("from-env"));
+        let env = |k: &str| (k == crate::switches::GAME_DIR.name).then(|| OsString::from("from-env"));
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
         assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
@@ -178,7 +178,7 @@ mod tests {
             game_dir: Some("from-file".into()),
             ..Default::default()
         };
-        let env = |k: &str| (k == "BAREMETAL_GAME_DIR").then(OsString::new);
+        let env = |k: &str| (k == crate::switches::GAME_DIR.name).then(OsString::new);
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-file"));
     }
@@ -189,7 +189,7 @@ mod tests {
             test_titles: vec!["from-file".into()],
             ..Default::default()
         };
-        let env = |k: &str| (k == "BAREMETAL_TEST_TITLES").then(OsString::new);
+        let env = |k: &str| (k == crate::switches::TEST_TITLES.name).then(OsString::new);
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.test_titles, vec![PathBuf::from("from-file")]);
     }
@@ -198,7 +198,7 @@ mod tests {
     fn test_titles_env_splits_paths() {
         let value = std::env::join_paths(["first", "second"]).unwrap();
         let file = FilePaths::default();
-        let env = |k: &str| (k == "BAREMETAL_TEST_TITLES").then(|| value.clone());
+        let env = |k: &str| (k == crate::switches::TEST_TITLES.name).then(|| value.clone());
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(
             cfg.test_titles,
@@ -208,9 +208,9 @@ mod tests {
 
     #[test]
     fn empty_config_env_is_ignored() {
-        let empty = |k: &str| (k == "BAREMETAL_CONFIG").then(OsString::new);
+        let empty = |k: &str| (k == crate::switches::CONFIG.name).then(OsString::new);
         assert_eq!(explicit_config_path(empty), None);
-        let set = |k: &str| (k == "BAREMETAL_CONFIG").then(|| OsString::from("custom.toml"));
+        let set = |k: &str| (k == crate::switches::CONFIG.name).then(|| OsString::from("custom.toml"));
         assert_eq!(
             explicit_config_path(set),
             Some(PathBuf::from("custom.toml"))
@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn test_titles_env_drops_empty_entries() {
         let value = std::env::join_paths(["first", "", "second"]).unwrap();
-        let env = |k: &str| (k == "BAREMETAL_TEST_TITLES").then(|| value.clone());
+        let env = |k: &str| (k == crate::switches::TEST_TITLES.name).then(|| value.clone());
         let cfg = Config::resolve(FilePaths::default(), None, env).unwrap();
         assert_eq!(
             cfg.test_titles,
@@ -315,7 +315,7 @@ mod tests {
         let cfg = Config::default();
         let err = cfg.require_game_dir().unwrap_err().to_string();
         assert!(err.contains("no game directory configured"), "{err}");
-        assert!(err.contains("BAREMETAL_GAME_DIR"), "{err}");
+        assert!(err.contains(crate::switches::GAME_DIR.name), "{err}");
         let cfg = Config {
             game_dir: Some("g".into()),
             ..Default::default()

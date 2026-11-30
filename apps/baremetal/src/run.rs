@@ -7,7 +7,7 @@ use anyhow::Result;
 use crate::{Console, Unimplemented};
 
 #[cfg(any(windows, test))]
-const SKIP_CPU_CHECK_ENV: &str = "BAREMETAL_SKIP_CPU_CHECK";
+const SKIP_CPU_CHECK_ENV: &str = baremetal_core::switches::SKIP_CPU_CHECK.name;
 
 #[cfg(any(windows, test))]
 fn skip_cpu_check(value: Option<&str>) -> bool {
@@ -83,7 +83,7 @@ pub fn run(
     );
     // The file's bytes (the exe's size, 114 MB) are kept only to patch the
     // masked stores after the mapping.
-    let patching = std::env::var("BAREMETAL_PATCH_MASKED").ok();
+    let patching = baremetal_core::switches::PATCH_MASKED.var().ok();
     let original = patching.is_some().then_some(original);
 
     let images = cfg.cache_subdir("images")?;
@@ -273,7 +273,7 @@ fn diagnostics(image: &baremetal_loader::LoadedImage, cfg: &baremetal_core::Conf
     // Debugging aid: `BAREMETAL_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
     let size = image.info().size_of_image as usize;
-    let ranges = std::env::var("BAREMETAL_CRASH_SAVE").unwrap_or_default();
+    let ranges = baremetal_core::switches::CRASH_SAVE.var().unwrap_or_default();
     let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
     baremetal_loader::save_on_crash(
         ranges
@@ -293,7 +293,7 @@ fn diagnostics(image: &baremetal_loader::LoadedImage, cfg: &baremetal_core::Conf
 /// title+rva whenever it changes, polled every 5 ms (an engine's state, say).
 #[cfg(all(windows, feature = "diagnostics"))]
 fn watch(base: usize, size: usize) {
-    let Ok(list) = std::env::var("BAREMETAL_WATCH") else {
+    let Ok(list) = baremetal_core::switches::WATCH.var() else {
         return;
     };
     let rvas: Vec<usize> = list
@@ -324,7 +324,7 @@ fn watch(base: usize, size: usize) {
 /// writable title data.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn poke(base: usize, size: usize) {
-    let Ok(list) = std::env::var("BAREMETAL_POKE") else {
+    let Ok(list) = baremetal_core::switches::POKE.var() else {
         return;
     };
     let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();

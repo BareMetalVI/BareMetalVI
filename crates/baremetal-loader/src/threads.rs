@@ -425,7 +425,7 @@ mod tests {
     /// did not.
     #[test]
     fn exit_child() {
-        if std::env::var_os("BAREMETAL_EXIT_CHILD").is_none() {
+        if !baremetal_core::switches::EXIT_CHILD.on() {
             return;
         }
         static ENDS: AtomicU64 = AtomicU64::new(0);
@@ -448,7 +448,7 @@ mod tests {
     fn exit_ends_the_other_threads_first() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "threads::tests::exit_child", "--nocapture"])
-            .env("BAREMETAL_EXIT_CHILD", "1")
+            .env(baremetal_core::switches::EXIT_CHILD.name, "1")
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);

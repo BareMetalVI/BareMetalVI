@@ -389,7 +389,7 @@ fn physical() -> MutexGuard<'static, Physical> {
 
 /// Whether owners are kept and conflicts logged: the switch, and always in this crate's tests.
 pub(crate) fn tracing_owners() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("BAREMETAL_TRACE_OWNERS").is_some());
+    static ON: LazyLock<bool> = LazyLock::new(|| baremetal_core::switches::TRACE_OWNERS.on());
     cfg!(test) || *ON
 }
 
@@ -539,7 +539,7 @@ pub(crate) fn pool_of(page: usize) -> usize {
 pub(crate) fn conflict(case: &'static str, first: &Held, second: &Held) {
     #[cfg(test)]
     TRIPS.with(|t| t.borrow_mut().push((case, first.pool, second.pool)));
-    tracing::warn!(case, %first, %second, "BAREMETAL_TRACE_OWNERS");
+    tracing::warn!(case, %first, %second, "BAREMETAL_TRACE_OWNERS: two owners share pages");
 }
 
 /// The first view overlapping `[base, base + len)`.

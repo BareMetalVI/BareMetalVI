@@ -24,7 +24,7 @@ pub struct BlockCache {
 
 /// A cache for `host` if the variable is set and `host` is under its prefix.
 pub fn open(host: &Path) -> Option<BlockCache> {
-    let var = std::env::var("BAREMETAL_READ_CACHE").ok()?;
+    let var = baremetal_core::switches::READ_CACHE.var().ok()?;
     let (dir, prefix) = var.split_once(':')?;
     let real = std::fs::canonicalize(host).ok()?;
     if !real.starts_with(prefix) {
@@ -117,7 +117,7 @@ mod tests {
         let real = std::fs::canonicalize(&src_dir).unwrap();
         // SAFETY: the test sets it before any reader.
         unsafe {
-            std::env::set_var("BAREMETAL_READ_CACHE", format!("{}:{}", dir.join("c").display(), real.display()))
+            std::env::set_var(baremetal_core::switches::READ_CACHE.name, format!("{}:{}", dir.join("c").display(), real.display()))
         };
         let source = std::fs::File::open(&path).unwrap();
         for _pass in 0..2 {

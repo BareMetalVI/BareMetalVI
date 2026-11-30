@@ -255,7 +255,7 @@ pub(crate) fn at_trap(ctx: &Context, at: usize) {
     static FIND: OnceLock<Option<Find>> = OnceLock::new();
     static DONE: AtomicBool = AtomicBool::new(false);
     let Some(find) = *FIND.get_or_init(|| {
-        let v = std::env::var("BAREMETAL_FIND_POOL").ok()?;
+        let v = baremetal_core::switches::FIND_POOL.var().ok()?;
         let f = parse_find(&v);
         if f.is_none() {
             tracing::warn!("BAREMETAL_FIND_POOL={v}: not <slot bytes>,<slots>; nothing searched");
@@ -371,7 +371,7 @@ pub(crate) fn parse_fields(v: &str) -> Option<Fields> {
 /// (default 5, at least 0.1) the structure's first 32 words, logged when they changed: `pool
 /// fields: <at>: [<hex words>], <t> s into the run`.
 fn start_fields(image: usize) {
-    let Ok(v) = std::env::var("BAREMETAL_TRACE_POOL_FIELDS") else {
+    let Ok(v) = baremetal_core::switches::TRACE_POOL_FIELDS.var() else {
         return;
     };
     let Some(spec) = parse_fields(&v) else {
@@ -496,7 +496,7 @@ pub(crate) fn parse(v: &str) -> Option<Spec> {
 /// <n>, peak <live>, <t> s into the run`.
 pub fn start(image: usize) {
     start_fields(image);
-    let Ok(v) = std::env::var("BAREMETAL_TRACE_POOL") else {
+    let Ok(v) = baremetal_core::switches::TRACE_POOL.var() else {
         return;
     };
     let Some(spec) = parse(&v) else {

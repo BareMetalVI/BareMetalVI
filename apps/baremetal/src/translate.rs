@@ -160,7 +160,7 @@ pub fn run(
     jobs: Option<usize>,
 ) -> Result<()> {
     // Dumped shaders and validator reports are game-derived (rule #1).
-    if let Some(dir) = std::env::var_os("BAREMETAL_EMIT_DUMP") {
+    if let Some(dir) = baremetal_core::switches::EMIT_DUMP.var_os() {
         baremetal_core::ensure_outside_repo(Path::new(&dir))?;
     }
     let paths = crate::default_paths(paths)?;
@@ -176,7 +176,7 @@ pub fn run(
     if pipelines {
         Host::new(false).map_err(anyhow::Error::msg)?;
     }
-    let pairs: Vec<(String, String)> = std::env::var("BAREMETAL_PAIRS")
+    let pairs: Vec<(String, String)> = baremetal_core::switches::PAIRS.var()
         .unwrap_or_default()
         .split(',')
         .filter_map(|p| p.split_once('+'))
@@ -331,7 +331,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     // The pre-build's key listing (diagnostics) translates nothing.
-    if pipelines && std::env::var_os("BAREMETAL_PREBUILD_KEYS").is_some() {
+    if pipelines && baremetal_core::switches::PREBUILD_KEYS.is_set() {
         return crate::prebuild::run(&paths, threads);
     }
     let started = std::time::Instant::now();
@@ -608,7 +608,7 @@ fn check(
     }
     // `BAREMETAL_EMIT_DUMP` with `--list`: every emitted shader as a file.
     if t.list
-        && let Ok(dir) = std::env::var("BAREMETAL_EMIT_DUMP")
+        && let Ok(dir) = baremetal_core::switches::EMIT_DUMP.var()
     {
         let name: String = label()
             .chars()
@@ -655,7 +655,7 @@ fn check(
                 .find(|l| l.contains("error"))
                 .unwrap_or(text.lines().next().unwrap_or(""))
                 .to_owned();
-            if let Ok(dir) = std::env::var("BAREMETAL_EMIT_DUMP") {
+            if let Ok(dir) = baremetal_core::switches::EMIT_DUMP.var() {
                 let n = t
                     .failed
                     .get(&format!("validator: {first}"))
@@ -866,11 +866,11 @@ mod tests {
     #[test]
     fn emit_dump_inside_repo_is_refused() {
         // SAFETY: no other test in this binary touches the environment.
-        unsafe { std::env::set_var("BAREMETAL_EMIT_DUMP", env!("CARGO_MANIFEST_DIR")) };
+        unsafe { std::env::set_var(baremetal_core::switches::EMIT_DUMP.name, env!("CARGO_MANIFEST_DIR")) };
         let missing = std::env::temp_dir().join("baremetal-translate-no-such-dir");
         let err = super::run(vec![missing], false, false, false, Some(1)).unwrap_err();
         // SAFETY: as above; unset so a later test's `run` is not refused.
-        unsafe { std::env::remove_var("BAREMETAL_EMIT_DUMP") };
+        unsafe { std::env::remove_var(baremetal_core::switches::EMIT_DUMP.name) };
         assert!(
             matches!(
                 err.downcast_ref(),

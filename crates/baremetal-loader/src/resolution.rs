@@ -59,7 +59,7 @@ pub const MODES: [(u32, u32); 5] = [
 /// `BAREMETAL_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
 /// (said why).
 pub fn asked_output() -> Option<(u32, u32)> {
-    let spec = std::env::var("BAREMETAL_OUTPUT").ok()?;
+    let spec = baremetal_core::switches::OUTPUT.var().ok()?;
     let size = parse_output(&spec);
     if size.is_none() {
         eprintln!(
@@ -81,7 +81,7 @@ pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
 /// (+0x94, max(2/3, scale)) stays at 2/3. `None` if unset or out of range
 /// (said why).
 pub fn asked_render_scale() -> Option<f32> {
-    let spec = std::env::var("BAREMETAL_RENDER_SCALE").ok()?;
+    let spec = baremetal_core::switches::RENDER_SCALE.var().ok()?;
     let scale = parse_render_scale(&spec);
     if scale.is_none() {
         eprintln!("baremetal: BAREMETAL_RENDER_SCALE={spec}: expected 0.5 to 1.0");
@@ -98,7 +98,7 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
 
 /// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
 pub fn asked_upscaler() -> Option<u32> {
-    let spec = std::env::var("BAREMETAL_UPSCALER").ok()?;
+    let spec = baremetal_core::switches::UPSCALER.var().ok()?;
     let kind = spec
         .trim()
         .parse::<u32>()

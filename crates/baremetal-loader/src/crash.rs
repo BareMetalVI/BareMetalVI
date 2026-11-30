@@ -208,15 +208,15 @@ pub fn report_crashes() {
     }
     LOG_FIRST_CHANCE_BREAKPOINTS.store(
         cfg!(feature = "diagnostics")
-            && baremetal_core::env_on("BAREMETAL_CRASH_BREAKPOINTS"),
+            && baremetal_core::switches::CRASH_BREAKPOINTS.on(),
         Ordering::Relaxed,
     );
     #[cfg(feature = "diagnostics")]
     SKIP_TITLE_INT3.get_or_init(|| {
-        std::env::var("BAREMETAL_SKIP_TITLE_INT3").map(|v| skip_list(&v)).unwrap_or_default()
+        baremetal_core::switches::SKIP_TITLE_INT3.var().map(|v| skip_list(&v)).unwrap_or_default()
     });
     #[cfg(feature = "diagnostics")]
-    if let Some(dir) = std::env::var_os("BAREMETAL_DUMP_REGISTRY") {
+    if let Some(dir) = baremetal_core::switches::DUMP_REGISTRY.var_os() {
         let _ = DUMP_REGISTRY.set(std::path::PathBuf::from(dir));
     }
     // SAFETY: registers handlers that only read the exception they are

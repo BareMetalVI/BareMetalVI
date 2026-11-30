@@ -616,7 +616,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::info!(workers = started, "dstorage: workers");
-        if std::env::var_os("BAREMETAL_DSTORAGE_LOG").is_some() {
+        if baremetal_core::switches::DSTORAGE_LOG.on() {
             let _ = std::thread::Builder::new().name("dstorage log".into()).spawn(|| {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(3));
@@ -1138,7 +1138,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));
     }
-    if std::env::var_os("BAREMETAL_TRACE_DSTORAGE_FILES").is_some() {
+    if baremetal_core::switches::TRACE_DSTORAGE_FILES.on() {
         static SEEN: Mutex<BTreeMap<String, (u64, u64)>> = Mutex::new(BTreeMap::new());
         let name = source_name(request).to_owned();
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -1223,7 +1223,7 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 fn dump_bcpack(bc: u8, packed: &[u8], out: &[u8]) {
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let Some(dir) = DIR.get_or_init(|| std::env::var_os("BAREMETAL_DUMP_BCPACK").map(Into::into)) else {
+    let Some(dir) = DIR.get_or_init(|| baremetal_core::switches::DUMP_BCPACK.var_os().map(Into::into)) else {
         return;
     };
     if !matches!(bc, 1 | 3 | 4 | 5) {

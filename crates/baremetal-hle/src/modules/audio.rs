@@ -677,7 +677,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
 #[cfg(feature = "diagnostics")]
 fn dump_input(index: u32, context: Context) {
     static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let Some(dir) = std::env::var_os("BAREMETAL_XMA_DUMP") else {
+    let Some(dir) = baremetal_core::switches::XMA_DUMP.var_os() else {
         return;
     };
     let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

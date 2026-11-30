@@ -37,7 +37,7 @@ pub const CLZERO_PATCH_LEN: usize = 7;
 /// untouched so `seh::signal` handles every loop trap as before.
 pub fn patch_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_PATCH_ROSETTA_LOOPS").as_deref() != Ok("0"))
+    *ON.get_or_init(|| baremetal_core::switches::PATCH_ROSETTA_LOOPS.on())
 }
 
 /// For `clzero; add rax, 0x40; cmp rax, <reg>; jb clzero` (12 bytes), the x86

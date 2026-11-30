@@ -284,7 +284,7 @@ unsafe fn key_event(event: *mut AnyObject) -> bool {
 /// `BAREMETAL_TRACE_PASSES_KEY=1`, read once.
 fn pass_key_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_PASSES_KEY"))
+    *ON.get_or_init(|| baremetal_core::switches::TRACE_PASSES_KEY.on())
 }
 
 /// The controller `poll_controller` read last (its address, 0 for none), so
@@ -562,7 +562,7 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
         msg_send![view, layer]
     };
     let mut hud = None;
-    if baremetal_core::env_on("BAREMETAL_STATS_HUD") {
+    if baremetal_core::switches::STATS_HUD.on() {
         unsafe extern "C" {
             fn bm_stats_attach(window: *const AnyObject) -> *mut AnyObject;
         }

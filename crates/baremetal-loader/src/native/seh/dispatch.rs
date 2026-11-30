@@ -606,7 +606,7 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
             // Debugging aid: BAREMETAL_PEEK=rva,rva,... prints those qwords of
             // the faulting image.
             if let (Ok(list), Some(base)) = (
-                std::env::var("BAREMETAL_PEEK"),
+                baremetal_core::switches::PEEK.var(),
                 unwind::image_base_of(c.rip as usize),
             ) {
                 for rva in list.split(',').filter_map(|v| usize::from_str_radix(v.trim(), 16).ok()) {

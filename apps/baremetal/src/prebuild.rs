@@ -176,7 +176,7 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     // record's key (what a run lists pipelines by) with its shaders and
     // state as a run's `BAREMETAL_PIPELINE_LOG` has them, or why it is
     // skipped; and the records each source named states for.
-    let keys_only = std::env::var_os("BAREMETAL_PREBUILD_KEYS");
+    let keys_only = baremetal_core::switches::PREBUILD_KEYS.var_os();
     if keys_only.is_some() {
         let mut by: BTreeMap<(&str, &str), usize> = BTreeMap::new();
         for g in &graphics {

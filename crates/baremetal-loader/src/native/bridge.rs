@@ -339,7 +339,7 @@ fn new_traced(area: &'static str, slot: usize, name: &'static str) -> &'static T
 /// table is logged, longest total first, every that many seconds.
 pub(crate) fn profile_seconds() -> Option<u64> {
     static SECS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *SECS.get_or_init(|| std::env::var("BAREMETAL_PROFILE").ok()?.parse().ok())
+    *SECS.get_or_init(|| baremetal_core::switches::PROFILE.var().ok()?.parse().ok())
 }
 
 fn tsc() -> u64 {
@@ -391,7 +391,7 @@ pub(crate) fn traced_import(dll: &str, symbol: &str) -> usize {
 /// Whether to log every call of every import (`BAREMETAL_TRACE_IMPORTS=1`).
 pub(crate) fn trace_imports() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_IMPORTS").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| baremetal_core::switches::TRACE_IMPORTS.on())
 }
 
 /// `(dll, symbol)` of an import stub's context word, as [`traced_import`] made it.
@@ -434,7 +434,7 @@ extern "C" fn trace_ret(info: &Traced, hr: i32, this: usize, ret: usize, start: 
 /// or a count shows up as noise), 2 every call.
 fn trace_level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| match std::env::var("BAREMETAL_TRACE_FAILS").as_deref() {
+    *LEVEL.get_or_init(|| match baremetal_core::switches::TRACE_FAILS.var().as_deref() {
         Ok("0") | Err(_) => 0,
         Ok("2") => 2,
         Ok(_) => 1,
@@ -807,7 +807,7 @@ pub fn stub_for(address: usize) -> Result<usize> {
 /// Whether callbacks are being recorded.
 pub(crate) fn callbacks_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_CALLBACKS").is_some())
+    *ON.get_or_init(|| baremetal_core::switches::TRACE_CALLBACKS.on())
 }
 
 /// Title code addresses the host has called.

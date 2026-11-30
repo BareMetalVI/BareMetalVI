@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn every_ucrt_import_of_a_dry_run_is_served() {
-        let Some(list) = std::env::var_os("BAREMETAL_UCRT_IMPORTS") else {
+        let Some(list) = baremetal_core::switches::UCRT_IMPORTS.var_os() else {
             return;
         };
         let text = std::fs::read_to_string(list).unwrap();

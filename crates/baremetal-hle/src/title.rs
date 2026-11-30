@@ -234,7 +234,7 @@ pub mod arm64 {
         for (i, x) in xmm.iter_mut().enumerate() {
             *x = *ctx.xmm(i);
         }
-        if std::env::var_os("BAREMETAL_TRACE_RESUME").is_some() {
+        if baremetal_core::switches::TRACE_RESUME.on() {
             eprintln!("resume rip {:#x} ret {:#x} rsp {:#x}", ctx.rip, ret, ctx.gpr[4]);
         }
         // SAFETY: an unwound context at a landing pad, per the loader.

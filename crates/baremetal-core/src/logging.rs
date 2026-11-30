@@ -18,7 +18,7 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
 };
 
 pub fn init(default_level: &str) {
-    let filter = std::env::var("BAREMETAL_LOG")
+    let filter = crate::switches::LOG.var()
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())

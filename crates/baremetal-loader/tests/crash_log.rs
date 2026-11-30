@@ -9,7 +9,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_POINTERS, RaiseException,
 };
 
-const TEST_LOG: &str = "BAREMETAL_TEST_CRASH_LOG";
+const TEST_LOG: &str = baremetal_core::switches::TEST_CRASH_LOG.name;
 
 #[test]
 fn first_chance_breakpoint_logging() {
@@ -43,9 +43,9 @@ fn first_chance_breakpoint_logging() {
         child
             .args(["--exact", "first_chance_breakpoint_logging", "--nocapture"])
             .env(TEST_LOG, &log)
-            .env_remove("BAREMETAL_CRASH_BREAKPOINTS");
+            .env_remove(baremetal_core::switches::CRASH_BREAKPOINTS.name);
         if opt_in {
-            child.env("BAREMETAL_CRASH_BREAKPOINTS", "1");
+            child.env(baremetal_core::switches::CRASH_BREAKPOINTS.name, "1");
         }
         let output = child.output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);

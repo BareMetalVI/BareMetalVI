@@ -603,7 +603,7 @@ const HELD: Duration = Duration::from_millis(200);
 #[cfg(any(not(windows), feature = "diagnostics"))]
 fn scripted() -> Vec<u8> {
     static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8)>)> = LazyLock::new(|| {
-        let list = std::env::var("BAREMETAL_KEYS").unwrap_or_default();
+        let list = baremetal_core::switches::KEYS.var().unwrap_or_default();
         let keys = list.split(',').filter_map(|entry| {
             let (at, key) = entry.split_once(':')?;
             Some((Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?, key_named(key)?))
@@ -611,7 +611,7 @@ fn scripted() -> Vec<u8> {
         (Instant::now(), keys.collect())
     });
     static LIVE: LazyLock<Option<std::sync::Mutex<LiveKeys>>> = LazyLock::new(|| {
-        std::env::var_os("BAREMETAL_KEYS_FILE").map(|p| std::sync::Mutex::new(LiveKeys::new(p.into())))
+        baremetal_core::switches::KEYS_FILE.var_os().map(|p| std::sync::Mutex::new(LiveKeys::new(p.into())))
     });
     let (start, keys) = &*SCRIPT;
     let now = start.elapsed();

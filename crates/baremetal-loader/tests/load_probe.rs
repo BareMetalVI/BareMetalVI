@@ -26,7 +26,7 @@ fn workspace_root() -> PathBuf {
 fn build_probe() -> PathBuf {
     // A cross build runs the tests under Wine, where cargo cannot be
     // started, so the fixture can be built beforehand and named here.
-    if let Some(prebuilt) = std::env::var_os("BAREMETAL_HLE_PROBE") {
+    if let Some(prebuilt) = baremetal_core::switches::HLE_PROBE.var_os() {
         return PathBuf::from(prebuilt);
     }
     let manifest = workspace_root().join("tests/fixtures/hle-probe/Cargo.toml");

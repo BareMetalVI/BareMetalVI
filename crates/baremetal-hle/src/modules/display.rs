@@ -59,7 +59,7 @@ type This = *const Object;
 
 /// Native HDR is opt-in: the presenter tags 10-bit output as PQ/BT.2020.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
-    let enabled = std::env::var("BAREMETAL_REPORT_HDR").as_deref() == Ok("1");
+    let enabled = baremetal_core::switches::REPORT_HDR.on();
     tracing::info!(preference, enabled, "HDR mode (BAREMETAL_REPORT_HDR)");
     // SAFETY: the title passes a writable XDisplayHdrModeInfo or null.
     unsafe { report_hdr(enabled, info) }

@@ -28,7 +28,7 @@ fn zeroes_a_register(behind: &[u8]) -> bool {
 pub(super) unsafe fn step_over(ctx: &mut Context, rec: &ExceptionRecord) -> bool {
     static POOLS: OnceLock<bool> = OnceLock::new();
     let enabled = *POOLS.get_or_init(|| {
-        std::env::var("BAREMETAL_STEP_OVER")
+        baremetal_core::switches::STEP_OVER.var()
             .unwrap_or_default()
             .split(',')
             .any(|v| v.trim().eq_ignore_ascii_case("pool"))

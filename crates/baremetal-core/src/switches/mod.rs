@@ -13,7 +13,7 @@
 //! (`BAREMETAL_GIT_COMMIT`, `BAREMETAL_SHADER_SOURCE_HASH`) and names that unit tests invent to
 //! exercise environment functions. `xtask/src/switches.rs` lists them.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 
 mod list;
 
@@ -130,7 +130,23 @@ impl Switch {
     pub fn on(&self) -> bool {
         match self.rule {
             Rule::Number => crate::env_flag(self.name, self.default == "on"),
-            rule => decide(rule, self.var_os().as_deref().map(|v| v.as_encoded_bytes())),
+            _ => self.on_for(self.var_os().as_deref()),
+        }
+    }
+
+    /// What [`Switch::on`] answers when the variable holds `raw` (`None`: unset), without reading
+    /// the environment and without a warning. Tests use it to try several values in one process.
+    pub fn on_for(&self, raw: Option<&OsStr>) -> bool {
+        use crate::switch::Switch as Parsed;
+        let default = self.default == "on";
+        match self.rule {
+            Rule::Number => match crate::switch::parse(raw) {
+                Parsed::On => true,
+                Parsed::Off if raw.is_none() => default,
+                Parsed::Off => false,
+                Parsed::Unknown => default,
+            },
+            rule => decide(rule, raw.map(OsStr::as_encoded_bytes)),
         }
     }
 }
@@ -282,6 +298,40 @@ mod tests {
         unsafe { std::env::remove_var(ONCE.name) };
         assert!(read(), "the first answer stays");
         assert!(!ONCE.on(), "on() reads again");
+    }
+
+    #[test]
+    fn on_for_matches_on() {
+        let number_on = Switch {
+            name: "BAREMETAL_TEST_REGISTRY_ON_FOR",
+            rule: Rule::Number,
+            default: "on",
+            ..switch_for_tests()
+        };
+        fn os(s: &str) -> Option<&OsStr> {
+            Some(OsStr::new(s))
+        }
+        assert!(number_on.on_for(None) && number_on.on_for(os("yes")) && number_on.on_for(os("2")));
+        assert!(!number_on.on_for(os("")) && !number_on.on_for(os("0")));
+        let only_one = Switch {
+            rule: Rule::OnlyOne,
+            default: "off",
+            ..number_on
+        };
+        assert!(only_one.on_for(os("1")) && !only_one.on_for(os("2")) && !only_one.on_for(None));
+    }
+
+    fn switch_for_tests() -> Switch {
+        Switch {
+            name: "BAREMETAL_TEST_REGISTRY",
+            kind: Kind::Bool,
+            default: "off",
+            scope: Scope::Diag,
+            status: Status::Diagnostic,
+            rule: Rule::Set,
+            purpose: "Test input",
+            requires: None,
+        }
     }
 
     #[test]

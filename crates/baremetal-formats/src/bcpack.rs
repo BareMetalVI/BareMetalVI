@@ -1570,8 +1570,8 @@ mod tests {
     #[test]
     #[ignore = "needs the format tables and reference chunks"]
     fn reference_chunks() {
-        let tables = std::env::var_os("BAREMETAL_BCPACK_TABLES").expect("BAREMETAL_BCPACK_TABLES");
-        let cases = std::env::var_os("BAREMETAL_BCPACK_CASES").expect("BAREMETAL_BCPACK_CASES");
+        let tables = baremetal_core::switches::BCPACK_TABLES.var_os().expect(baremetal_core::switches::BCPACK_TABLES.name);
+        let cases = baremetal_core::switches::BCPACK_CASES.var_os().expect(baremetal_core::switches::BCPACK_CASES.name);
         let t = Tables::parse(&std::fs::read(tables).unwrap()).unwrap();
         let mut n = 0;
         for entry in std::fs::read_dir(cases).unwrap() {

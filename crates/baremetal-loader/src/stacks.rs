@@ -24,7 +24,7 @@ use crate::crash::{MAX_FRAMES, locate, unwind_into};
 /// Reads `BAREMETAL_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
 pub fn dump_stacks_on_schedule() {
-    let Ok(list) = std::env::var("BAREMETAL_STACKS") else {
+    let Ok(list) = baremetal_core::switches::STACKS.var() else {
         return;
     };
     let times = schedule(&list);
@@ -34,7 +34,7 @@ pub fn dump_stacks_on_schedule() {
     // the dump thread never printed, as if a stuck thread held stderr, the
     // heap or the loader lock). The module table is written now, while
     // all is well; the dumps give raw addresses.
-    let raw = std::env::var_os("BAREMETAL_STACKS_FILE").and_then(|path| {
+    let raw = baremetal_core::switches::STACKS_FILE.var_os().and_then(|path| {
         let file = std::fs::File::create(path).ok()?;
         modules(&file);
         Some(file)

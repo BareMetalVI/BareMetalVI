@@ -429,7 +429,7 @@ pub fn resolve(spec: Spec, image: usize, read: &dyn Fn(usize) -> Option<usize>) 
 /// words' address is read where the spec says, and the watch is (re)armed on it when it changes.
 /// Pool descriptor layout (from runs, #9): slots at +0, stride at +8, generation words at +0x28.
 pub fn start(image: usize) {
-    let Ok(v) = std::env::var("BAREMETAL_WATCH_POOL") else { return };
+    let Ok(v) = baremetal_core::switches::WATCH_POOL.var() else { return };
     let Some(spec) = parse(&v) else {
         tracing::warn!("BAREMETAL_WATCH_POOL={v}: not <d|p|g><hex rva>[,<hex bytes>]; nothing watched");
         return;

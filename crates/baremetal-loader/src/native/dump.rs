@@ -14,7 +14,7 @@ use super::teb::{
 
 fn seconds() -> Option<u64> {
     static SECS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *SECS.get_or_init(|| std::env::var("BAREMETAL_DUMP_THREADS").ok()?.parse().ok())
+    *SECS.get_or_init(|| baremetal_core::switches::DUMP_THREADS.var().ok()?.parse().ok())
 }
 
 /// Whether the dump is asked for (imports then carry their names).
@@ -25,7 +25,7 @@ pub fn enabled() -> bool {
 /// `BAREMETAL_WATCH_MEM=<hex address>`: every second, the qwords of the 4 KiB around the address
 /// that changed since the last look are logged (data only; for finding what writes a flag).
 pub fn start_mem_watch() {
-    let Some(at) = std::env::var("BAREMETAL_WATCH_MEM")
+    let Some(at) = baremetal_core::switches::WATCH_MEM.var()
         .ok()
         .and_then(|v| usize::from_str_radix(v.trim_start_matches("0x"), 16).ok())
     else {
@@ -55,7 +55,7 @@ pub fn start_mem_watch() {
 /// memory at the value, rewritten every 250 ms. Debugging aid, e.g. holding a
 /// title watchdog's pause flag while slow storage stretches its init.
 pub fn start_hold_byte() {
-    let Some((at, value)) = std::env::var("BAREMETAL_HOLD_BYTE").ok().and_then(|v| {
+    let Some((at, value)) = baremetal_core::switches::HOLD_BYTE.var().ok().and_then(|v| {
         let (a, b) = v.split_once(':')?;
         Some((usize::from_str_radix(a.trim_start_matches("0x"), 16).ok()?, u8::from_str_radix(b, 16).ok()?))
     }) else {
@@ -123,7 +123,7 @@ fn report() {
             super::seh::signal::EMULATED.load(std::sync::atomic::Ordering::Relaxed),
             super::seh::signal::CACHE_HINTS_SKIPPED.load(std::sync::atomic::Ordering::Relaxed),
         );
-        if let Some((at, n)) = std::env::var("BAREMETAL_DUMP_MEM").ok().and_then(|v| {
+        if let Some((at, n)) = baremetal_core::switches::DUMP_MEM.var().ok().and_then(|v| {
             let (a, n) = v.split_once(',')?;
             Some((usize::from_str_radix(a.trim_start_matches("0x"), 16).ok()?, n.parse::<usize>().ok()?))
         }) {
@@ -132,7 +132,7 @@ fn report() {
                 .collect();
             tracing::warn!("memory at {at:#x}: {}", words.join(" "));
         }
-        if let Ok(list) = std::env::var("BAREMETAL_FIND_QWORD") {
+        if let Ok(list) = baremetal_core::switches::FIND_QWORD.var() {
             // `@<hex>`: the qword at that address (an object's method table pointer, say).
             let values: Vec<u64> = list
                 .split(',')
@@ -355,7 +355,7 @@ fn describe(id: u32, s: &Snapshot) -> String {
             chain = chain_over(s, ctx);
             // BAREMETAL_DUMP_REGS=1: the title's callee-saved registers at the call (the bridge
             // pushed them below its frame pointer) and the qwords they point at.
-            if std::env::var_os("BAREMETAL_DUMP_REGS").is_some() {
+            if baremetal_core::switches::DUMP_REGS.on() {
                 let regs: Vec<String> = ["rbx", "rdi", "rsi", "r12", "r13", "r14"]
                     .iter()
                     .enumerate()
@@ -374,7 +374,7 @@ fn describe(id: u32, s: &Snapshot) -> String {
             }
             // BAREMETAL_DUMP_STACK=1: the title's stack words above the call, and 4 qwords behind
             // each that points at data (not at the image's code).
-            if std::env::var_os("BAREMETAL_DUMP_STACK").is_some() && chain.len() > 2 && !read_all_bases(&chain) {
+            if baremetal_core::switches::DUMP_STACK.on() && chain.len() > 2 && !read_all_bases(&chain) {
                 let mut out = Vec::new();
                 for i in 0..96 {
                     let at = rbp + 16 + 8 * i;
@@ -482,7 +482,7 @@ const SPIN_SAMPLES: u32 = 5;
 
 /// `BAREMETAL_TRACE_SPIN=<ms>`'s interval, if set (0 or junk: 1000 ms).
 fn spin_interval() -> Option<Duration> {
-    let v = std::env::var("BAREMETAL_TRACE_SPIN").ok()?;
+    let v = baremetal_core::switches::TRACE_SPIN.var().ok()?;
     let ms = v.trim().parse::<u64>().ok().filter(|&ms| ms > 0).unwrap_or(1000);
     Some(Duration::from_millis(ms))
 }
@@ -901,7 +901,7 @@ pub fn write_trap(c: &Context, r: &super::seh::context::ExceptionRecord) -> bool
     use std::sync::OnceLock;
     static SPEC: OnceLock<Option<(usize, Vec<usize>)>> = OnceLock::new();
     let spec = SPEC.get_or_init(|| {
-        let v = std::env::var("BAREMETAL_TRAP_WRITES").ok()?;
+        let v = baremetal_core::switches::TRAP_WRITES.var().ok()?;
         let mut it = v.split(',').filter_map(|x| usize::from_str_radix(x.trim_start_matches("0x"), 16).ok());
         let page = it.next()?;
         Some((page & !0xfff, it.collect()))
@@ -927,7 +927,7 @@ pub fn write_trap(c: &Context, r: &super::seh::context::ExceptionRecord) -> bool
 
 /// Starts the thread that closes the trapped page again.
 pub fn start_write_trap() {
-    let Some(page) = std::env::var("BAREMETAL_TRAP_WRITES")
+    let Some(page) = baremetal_core::switches::TRAP_WRITES.var()
         .ok()
         .and_then(|v| usize::from_str_radix(v.split(',').next()?.trim_start_matches("0x"), 16).ok())
     else {

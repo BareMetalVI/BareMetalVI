@@ -223,7 +223,7 @@ fn parse_window_limit(value: &str) -> Option<(i32, i32)> {
 fn window_limit() -> Option<(i32, i32)> {
     static LIMIT: std::sync::OnceLock<Option<(i32, i32)>> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
-        let value = std::env::var_os("BAREMETAL_WINDOW_MAX")?;
+        let value = baremetal_core::switches::WINDOW_MAX.var_os()?;
         let parsed = value.to_str().and_then(parse_window_limit);
         if parsed.is_none() {
             tracing::warn!(
@@ -523,7 +523,7 @@ fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) 
 
 /// Set in the environment of a relaunched `baremetal`: an inherited handle
 /// of the process it replaces.
-const RELAUNCHED_FROM: &str = "BAREMETAL_RELAUNCHED_FROM";
+const RELAUNCHED_FROM: &str = baremetal_core::switches::RELAUNCHED_FROM.name;
 
 /// Starts `baremetal` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.

@@ -157,7 +157,7 @@ fn half(bits: u16) -> f32 {
 
 #[test]
 fn the_titles_upscaler_runs_on_the_host() {
-    let Some(dir) = std::env::var_os("BAREMETAL_FIDELITYFX_DIR") else {
+    let Some(dir) = baremetal_core::switches::FIDELITYFX_DIR.var_os() else {
         eprintln!("BAREMETAL_FIDELITYFX_DIR not set; skipped");
         return;
     };

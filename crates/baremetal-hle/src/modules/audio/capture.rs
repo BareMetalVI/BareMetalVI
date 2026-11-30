@@ -46,7 +46,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
 }
 
 /// Names the process to record, in the recorder's environment.
-const TARGET: &str = "BAREMETAL_AUDIO_CAPTURE_OF";
+const TARGET: &str = baremetal_core::switches::AUDIO_CAPTURE_OF.name;
 
 /// Starts the recorder if `BAREMETAL_AUDIO_CAPTURE` names a file. With this
 /// module's debug log, also logs once a second what a `Sleep(1)` takes in
@@ -66,7 +66,7 @@ pub fn start() {
                 }
             });
     }
-    if std::env::var_os("BAREMETAL_AUDIO_CAPTURE").is_some()
+    if baremetal_core::switches::AUDIO_CAPTURE.is_set()
         && let Err(e) = std::env::current_exe().and_then(|exe| {
             std::process::Command::new(exe)
                 .env(TARGET, std::process::id().to_string())
@@ -82,7 +82,7 @@ pub fn start() {
 pub fn child() -> bool {
     let (Some(pid), Some(path)) = (
         std::env::var(TARGET).ok().and_then(|p| p.parse().ok()),
-        std::env::var_os("BAREMETAL_AUDIO_CAPTURE"),
+        baremetal_core::switches::AUDIO_CAPTURE.var_os(),
     ) else {
         return false;
     };

@@ -567,3 +567,6 @@ mod build_git_tests {
         assert!(!commit.is_empty());
     }
 }
+
+#[cfg(test)]
+mod switch_rules_tests;
