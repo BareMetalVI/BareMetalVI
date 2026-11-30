@@ -2142,8 +2142,10 @@ fn a_render_target_view_selects_its_mip_and_slice() {
 /// clear writes back the bits of the normalized and half values the host passes. A depth
 /// texture's view is cleared on its twin's plane in the plane's own format (an R32_UINT view of
 /// a float plane holds the bits, an R16_UINT view of a unorm one the 16 bits), and an R16_UNORM
-/// view of a float plane (the console's 16-bit depth) holds the unorm value. Zeros clear a
-/// format the host has no colour for (BGRA).
+/// view of a float plane (the console's 16-bit depth) holds the unorm value. BGRA takes the
+/// values red to alpha; all ones and zeros clear formats the host has no channels for (16-bit
+/// packed BGR5A1), as before. A twin plane is cleared to other values first, so its zero clear
+/// shows.
 #[test]
 fn unordered_access_uint_clears_copy_the_values_bits() {
     const W: usize = 8;
@@ -2155,7 +2157,7 @@ fn unordered_access_uint_clears_copy_the_values_bits() {
     let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
     // Name, resource and view DXGI formats, resource flags, values, the texel they clear to.
     type Case = (&'static str, u32, u32, u32, [u32; 4], &'static [u8]);
-    let cases: [Case; 14] = [
+    let cases: [Case; 16] = [
         ("R32_UINT 2^24 + 1", 42, 42, COLOR, [0x0100_0001, 0, 0, 0], &[0x01, 0x00, 0x00, 0x01]),
         ("R32_UINT all ones", 42, 42, COLOR, [u32::MAX, 0, 0, 0], &[0xff; 4]),
         ("R32_FLOAT the bits of 1.5", 41, 41, COLOR, [0x3fc0_0000, 0, 0, 0], &[0x00, 0x00, 0xc0, 0x3f]),
@@ -2165,6 +2167,8 @@ fn unordered_access_uint_clears_copy_the_values_bits() {
         ("RG16_UNORM halves", 35, 35, COLOR, [0x1_8000, 0x1234, 0, 0], &[0x00, 0x80, 0x34, 0x12]),
         ("R10G10B10A2_UNORM fields", 24, 24, COLOR, [0x3ff, 0x155, 0x2aa, 2], &[0xff, 0x57, 0xa5, 0xaa]),
         ("BGRA8_UNORM zeros", 87, 87, COLOR, [0; 4], &[0; 4]),
+        ("BGRA8_UNORM red to alpha", 87, 87, COLOR, [0x40, 0x80, 0xff, 0x01], &[0xff, 0x80, 0x40, 0x01]),
+        ("B5G5R5A1_UNORM all ones", 86, 86, COLOR, [u32::MAX; 4], &[0xff, 0xff]),
         ("D32_FLOAT twin, R32_UINT view, the bits of 1.0", 40, 42, DEPTH, [0x3f80_0000, 0, 0, 0], &[0x00, 0x00, 0x80, 0x3f]),
         ("D32_FLOAT twin, R32_UINT view, 2^24 + 1", 40, 42, DEPTH, [0x0100_0001, 0, 0, 0], &[0x01, 0x00, 0x00, 0x01]),
         ("D32_FLOAT twin, R16_UNORM view, 0xffff", 40, 56, DEPTH, [0xffff, 0, 0, 0], &[0x00, 0x00, 0x80, 0x3f]),
@@ -2182,10 +2186,17 @@ fn unordered_access_uint_clears_copy_the_values_bits() {
             }
         }).expect("Metal title");
         crate::descriptor::create_uav(std::ptr::null(), resource, std::ptr::null(), &[view, 4, 0, 0, 0, 0, 0, 0, 0, 0], handle);
-        let list = crate::list::test_list(false, std::ptr::null());
-        let clear = slot::<extern "system" fn(This, u64, u64, This, *const [u32; 4], u32, *const u8)>(list, 0x1a8);
-        clear(list, 0, handle, resource, &values, 0, std::ptr::null());
-        run_title_list(list);
+        let clear = |values: [u32; 4]| {
+            let list = crate::list::test_list(false, std::ptr::null());
+            let clear = slot::<extern "system" fn(This, u64, u64, This, *const [u32; 4], u32, *const u8)>(list, 0x1a8);
+            clear(list, 0, handle, resource, &values, 0, std::ptr::null());
+            run_title_list(list);
+        };
+        // A twin plane is made by the first clear, as zeros: other values first.
+        if flags == DEPTH {
+            clear([0x5a5a_5a5a; 4]);
+        }
+        clear(values);
         with_title(|t| {
             // A depth texture's view shows plane 0 of its twin.
             let texture = if flags == DEPTH { t.host.twin_plane_of(key, 0).expect("a twin plane") } else { t.texture_of(key).expect("realized texture") };
