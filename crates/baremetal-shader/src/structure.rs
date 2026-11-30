@@ -495,6 +495,8 @@ pub struct Structured {
     pub other: Map<Value, Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
+    /// Exact Wave64 pairs for `other` masks at their uses (selects, carry-ins).
+    paired_other: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
     pub highs: Map<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
@@ -523,6 +525,31 @@ impl Structured {
             None => self.masks.get(&low),
         }
         .copied()
+    }
+
+    /// The lane's bit of `(low, high)` from `masks` or `other`, matching the exact Wave64 pair
+    /// when `low` was omitted as ambiguous across different high dwords (provided the mask does not
+    /// carry an `Opaque`, `Split`, or `Phi` atom of an ambiguous low dword, whose lowering relies
+    /// on `pair_high`).
+    pub(crate) fn mask_or_other(&self, low: Value, high: Option<Value>) -> Option<Bool> {
+        if let Some(&m) = self.masks.get(&low).or_else(|| self.other.get(&low)) {
+            return Some(m);
+        }
+        let high = high?;
+        let m = *self
+            .paired_masks
+            .get(&(low, high))
+            .or_else(|| self.paired_other.get(&(low, high)))?;
+        if self.bools.support(m).into_iter().any(|a| {
+            matches!(
+                a,
+                Atom::Opaque(x) | Atom::Split(x) | Atom::Phi(x)
+                    if !self.masks.contains_key(&x) && !self.other.contains_key(&x)
+            )
+        }) {
+            return None;
+        }
+        Some(m)
     }
 }
 
@@ -1148,7 +1175,7 @@ impl<'a> Lanes<'a> {
         }
         // Wave64: two pairs can share a low dword (`s_mov_b32 s11, ..` between two reads of
         // s[10:11]). `masks` and `other` are by low dword, so a dword whose pairs hold different
-        // masks is left out of both and its uses refuse (`paired_masks` keeps the pairs).
+        // masks is left out of both (`paired_masks` and `paired_other` keep the exact pairs).
         let mut by_low = Map::default();
         let mut ambiguous = Set::default();
         for (&(lo, _), &m) in self.masks.iter().chain(&self.other) {
@@ -1173,6 +1200,11 @@ impl<'a> Lanes<'a> {
                 .collect(),
             paired_masks: if self.p.wave64 {
                 self.masks
+            } else {
+                Map::default()
+            },
+            paired_other: if self.p.wave64 {
+                self.other
             } else {
                 Map::default()
             },

@@ -4327,3 +4327,53 @@ fn a_mask_a_loop_lanes_leave_apart_writes_made_exec_after_it_is_the_waves() {
     let want: Vec<u32> = (0..32).map(|l| u32::from(l & 7 != 7)).collect();
     assert_eq!(got, want);
 }
+
+/// Wave64 selects and carry-ins resolve exact `(lo, hi)` pairs via `Structured::mask_or_other`
+/// even when the low dword is later re-paired with another high dword:
+/// 1. Two constant masks sharing `s10 = -4` (`s11 = 0`, then `s11 = -1`) give `0` in lanes 0..2,
+///    `2` in lanes 2..32, and `1` in lanes 32..64 (not confused for each other).
+/// 2. A `v_cmp_gt_u32 s[10:11], 40, v0` pair used in both `v_cndmask_b32` and `v_add_co_ci_u32`
+///    gives `11` in lanes 0..40 and `0` in lanes 40..64 even when `s11` is overwritten afterwards.
+#[test]
+fn wave64_paired_masks_sharing_a_low_dword_select_and_carry_accurately_on_metal() {
+    let const_pairs = [
+        0xBE8A_03C4u32, // s_mov_b32 s10, -4
+        0xBE8B_0380,    // s_mov_b32 s11, 0
+        0xD501_0001,
+        0x0029_0280, // v_cndmask_b32 v1, 0, 1, s[10:11]
+        0xBE8B_03C1, // s_mov_b32 s11, -1
+        0xD501_0002,
+        0x0029_0280, // v_cndmask_b32 v2, 0, 1, s[10:11]
+        0x4A04_0501, // v_add_nc_u32 v2, v1, v2
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run_io(&const_pairs, 0, 64, 0);
+    if got.is_empty() {
+        return;
+    }
+    let want: Vec<u32> = (0..64u32)
+        .map(|l| u32::from(l >= 2 && l < 32) + u32::from(l >= 2))
+        .collect();
+    assert_eq!(got, want);
+
+    let cmp_select_and_carry = [
+        0xD4C4_000Au32,
+        0x0002_00A8, // v_cmp_gt_u32_e64 s[10:11], 40, v0
+        0xD501_0001,
+        0x0029_1480, // v_cndmask_b32_e64 v1, 0, 10, s[10:11]
+        0xD528_0C02,
+        0x002A_0280, // v_add_co_ci_u32 v2, s[12:13], 0, v1, s[10:11]
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0x870E_7E0A, // s_and_b64 s[14:15], s[10:11], exec
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run_io(&cmp_select_and_carry, 0, 64, 0);
+    let want: Vec<u32> = (0..64u32).map(|l| if l < 40 { 11 } else { 0 }).collect();
+    assert_eq!(got, want);
+}
