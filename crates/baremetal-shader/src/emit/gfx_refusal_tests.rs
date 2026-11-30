@@ -4460,6 +4460,47 @@ fn a_join_read_with_exec_needs_the_data_an_execnz_branch_brings() {
     assert!(err.contains("data whose high dword is not known"), "{err:?}");
 }
 
+/// [`SKIP`] with an else part: the skip lands on a block that sets `s9` and falls into the join,
+/// and the region jumps over it. The skip's empty EXEC reaches the join through that block (the
+/// world compute programs whose skipped if leaves a sampler's dword in a mask's register).
+fn skip_through_else(else_part: u32) -> Vec<u32> {
+    let mut w = Vec::new();
+    for &x in SKIP {
+        match x {
+            0xBF88_0005 => w.push(0xBF88_0006), // s_cbranch_execz ELSE
+            0x878C_7E0A => w.extend([0xBF82_0001, else_part, x]), // s_branch JOIN; ELSE; JOIN
+            _ => w.push(x),
+        }
+    }
+    w
+}
+
+#[test]
+fn a_join_read_only_with_exec_needs_nothing_from_an_exec_skip_through_an_else_part() {
+    // s_mov_b32 s9, 0
+    if let Err(e) = emit_wave64_cs(&skip_through_else(0xBE89_0380), 64, false) {
+        panic!("{e}");
+    }
+}
+
+/// [`skip_through_else`] with the else part setting EXEC (`s_mov_b64 exec, s[6:7]`): the EXEC the
+/// join reads is not the one the skip found empty, so the data is needed and stays refused.
+#[test]
+fn an_else_part_that_rewrites_exec_still_needs_the_data() {
+    let err = emit_wave64_cs(&skip_through_else(0xBEFE_0406), 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains("data whose high dword is not known"), "{err:?}");
+}
+
+/// [`skip_through_else`] with the else part setting only the high half of EXEC
+/// (`s_mov_b32 exec_hi, -1`): the low half the join's readers name is the skip's SSA value still,
+/// but the upper lanes are back in EXEC, so the data is needed and stays refused (the high half
+/// joined at the else part makes the data a mask read as data there).
+#[test]
+fn an_else_part_that_rewrites_only_exec_hi_still_needs_the_data() {
+    let err = emit_wave64_cs(&skip_through_else(0xBEFF_03C1), 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains("a lane mask read as data"), "{err:?}");
+}
+
 /// A 32-lane program rotates a value through a lane mask's register by two swaps of three XORs
 /// each, on the path of the lanes below 20 only, and reads it after the join: `s21` is 7 on both
 /// edges (a copy before the branch, a swap's last XOR giving back what an earlier swap's last XOR

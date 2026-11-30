@@ -14917,10 +14917,9 @@ impl<'a> Lower<'a> {
                     _ => None,
                 }
             };
-            // Whether the edge from `q` into `b` is the one a `s_cbranch_execz` takes
-            // (`s_cmp_eq_u64 exec, 0` and `s_cbranch_scc1` in the IR) with `exec` the EXEC it
-            // tests: that edge brings it empty.
-            let execz_empties = |q: usize, b: usize, exec: Value| -> bool {
+            // Whether the edge from `q` into `b` is the one a `s_cbranch_execz` takes with `exec`
+            // the EXEC it tests.
+            let execz_taken = |q: usize, b: usize, exec: Value| -> bool {
                 let insts = &p.blocks[q].insts;
                 if let Exit::Branch { taken, .. } = p.blocks[q].exit
                     && taken == b
@@ -14936,6 +14935,32 @@ impl<'a> Lower<'a> {
                         if src.get(1).copied().and_then(scalar_constant) == Some(0))
                 {
                     return true;
+                }
+                false
+            };
+            // Whether the edge from `q` into `b` brings `exec` empty: it is the one a
+            // `s_cbranch_execz` takes (`s_cmp_eq_u64 exec, 0` and `s_cbranch_scc1` in the IR)
+            // with `exec` the EXEC it tests, or `q` only relays that edge to `b` (its one way in
+            // is such an edge, and it jumps to `b`; the else part's `s_mov` before an if's
+            // join). Each block of the relay runs only after the skip, and `exec` is one SSA
+            // value, so it is that skip's empty EXEC where the readers see it. A relay block
+            // writes neither half of EXEC: `exec` is the low dword's value, and a wave64 block
+            // setting only `exec_hi` would give the upper lanes back.
+            let execz_empties = |q: usize, b: usize, exec: Value| -> bool {
+                let (mut q, mut b) = (q, b);
+                for _ in 0..8 {
+                    if execz_taken(q, b, exec) {
+                        return true;
+                    }
+                    let keeps_exec = || {
+                        p.blocks[q].insts.iter().all(|i| {
+                            i.write(Reg::S(EXEC)).is_none() && i.write(Reg::S(EXEC + 1)).is_none()
+                        })
+                    };
+                    match p.blocks[q].preds[..] {
+                        [r] if p.blocks[q].exit == Exit::Jump(b) && r != q && keeps_exec() => (q, b) = (r, q),
+                        _ => return false,
+                    }
                 }
                 false
             };

@@ -873,6 +873,25 @@ a cycle. Of the 9,995 dumped pixel programs, 273 more translate (7,606 to 7,879)
 24 lane-mask joins stay refused (285 before); the vertex corpus is unchanged. Test:
 `emit::gfx_refusal_tests::a_pixel_program_joins_data_an_else_part_clears_with_its_exec`.
 
+**An EXEC skip through an else part (#11, 30 November).** The edge an `s_cbranch_execz` takes
+brings an empty EXEC, so a joined mask read only ANDed with that EXEC needs nothing from it
+(`execz_empties` in `Lower::unneeded_edges`). That held only when the skip jumped straight to the
+join. When the if has an else part, the skip lands on the else block, which (with no EXEC write of
+its own) falls into the join, and the edge into the join comes from that block. Now the check
+walks back through such relay blocks: each has the one way in, jumps to the next, and the EXEC the
+reader sees is the same SSA value the skip tested, so it is still empty. No relay block may write
+either half of EXEC: the readers' EXEC is the low dword's value, and in a wave64 program a block
+that sets only `exec_hi` would leave it the same while giving the upper lanes back. This is not a guess: an
+AND with an empty EXEC is 0 whatever the other operand holds. A block that writes EXEC makes it
+another value, and the edge stays needed. It is the shape of most of the world compute programs
+refused as "a descriptor read only as data": a sampler loaded from the sampler heap in one if
+leaves its dwords in a register a later if uses as a mask, and the skips of the later ifs bring
+those dwords to the joins (`BAREMETAL_STALE_JOINS` guessed 0 there). Sweep of the 40,644-container
+corpus against `dev` a84366f5: 115 more compute programs translate (506 to 391 refused), 34 of them refused in recent world runs, 0 regressions. 361 outputs change: lane-mask joins whose skip edge got a number's lane bit or a restored spill now get 0 there, which the AND with the empty EXEC hides. Tests:
+`gfx_refusal_tests::a_join_read_only_with_exec_needs_nothing_from_an_exec_skip_through_an_else_part`,
+`an_else_part_that_rewrites_exec_still_needs_the_data`,
+`an_else_part_that_rewrites_only_exec_hi_still_needs_the_data`.
+
 A join of SGPR data whose every edge brings copies of one value is that value, whatever edges
 the lanes took (`Lower::copy_leaf`, `copied_number`): the copies followed are `s_mov`, a swap's
 last XOR (`structure::xored_back`) and a spill read back that the structure proved is the same
