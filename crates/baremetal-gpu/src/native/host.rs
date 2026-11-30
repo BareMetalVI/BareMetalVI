@@ -1733,6 +1733,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.dropped.borrow().get(&key).map_or(0, |&(d, _)| d)
     }
 
+    /// `key`'s host level 0 for a readback, the title's level 0 being `w` x `h`: the title level it
+    /// holds ([`Self::dropped_count`]) and that level's size. Reading the title's size from a
+    /// texture made without its top level filled only a quarter of the image.
+    ///
+    /// This and [`Self::host_level`] are the only places a readback maps the title's levels to
+    /// the host texture's. Pass the title's size (`Title::title_desc`), never a host size: halving
+    /// a host size again read a quarter of the level.
+    pub(crate) fn top_level(&self, key: usize, w: usize, h: usize) -> (usize, usize, usize) {
+        let top = self.dropped_count(key);
+        (top, (w >> top).max(1), (h >> top).max(1))
+    }
+
+    /// The host level of `key` that holds title level `mip`: `mip` less [`Self::dropped_count`],
+    /// `None` for a level the host texture lacks. Read by the title's index, a texture made without
+    /// its top level gave the next smaller level, and past its last level Metal asserted
+    /// ("Specified mipmap level OOB").
+    #[cfg(target_os = "macos")]
+    pub(crate) fn host_level(&self, key: usize, mip: usize) -> Option<usize> {
+        mip.checked_sub(self.dropped_count(key))
+    }
+
     /// Writes again every heap entry that shows texture `key`, and every entry cleared when the
     /// texture last at that key was given up, from the record the title has there now. Entries
     /// are otherwise written only when the title writes their record or a bound table spans
@@ -3853,7 +3874,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// how many of the entries hold no view at all. `limits`: entries per table slot (else 24).
     /// `binding`: the shader's, for which entries a submission mirrors ([`Self::table_span`]).
     #[cfg(target_os = "macos")]
-    pub(super) fn pass_views(&self, root: &[Option<Root<B>>], limits: &[(u8, usize)], binding: Option<&Binding>) -> (Vec<String>, Vec<String>, usize, Vec<usize>) {
+    /// The views of each resource table at `root`: as many entries as `limits` gives its slot (24 when
+    /// `limits` is empty). Past entry `reads_past`, only views the shader can write are listed.
+    pub(super) fn pass_views(&self, root: &[Option<Root<B>>], limits: &[(u8, usize)], binding: Option<&Binding>, reads_past: usize) -> (Vec<String>, Vec<String>, usize, Vec<usize>) {
         use crate::descriptor::View;
         let (mut reads, mut writes, mut none, mut keys) = (Vec::new(), Vec::new(), 0usize, Vec::new());
         let d = |r: usize, i: Option<super::textures::TextureInfo>| match i {
@@ -3874,7 +3897,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if h.kind != HeapKind::Resource {
                 continue;
             }
-            let n = limits.iter().filter(|(s, _)| *s as usize == slot).map(|(_, n)| *n).max().unwrap_or(if limits.is_empty() { 24 } else { 0 });
+            let n = listed_entries(limits, slot);
             // Not past the heap's end; entries the shader names beyond it are counted.
             let past = n.saturating_sub(h.count.saturating_sub(*at));
             if past > 0 {
@@ -3882,7 +3905,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             for k in 0..n.min(h.count.saturating_sub(*at)) as u64 {
                 let handle = h.start + (*at as u64 + k) * Self::step(HeapKind::Resource);
-                let (r0, w0) = (reads.len(), writes.len());
+                let (r0, w0, k0) = (reads.len(), writes.len(), keys.len());
                 match crate::descriptor::view(handle) {
                     Some(View::Shader(r, desc)) => match texture_info_of(r) {
                         Some(i) => { keys.push(r); reads.push(format!("{slot}.{k}={}{}", d(r, Some(i)), desc.as_ref().map(clamp).unwrap_or_default())); }
@@ -3932,6 +3955,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(_) => {}
                     None => none += 1,
                 }
+                if !listed_read(k, reads_past) && reads.len() > r0 {
+                    reads.truncate(r0);
+                    keys.truncate(k0);
+                    continue;
+                }
                 // Whether the host's mirror of the entry (what the GPU reads) was made from the
                 // record title memory holds now (#43: the title copies records with plain stores).
                 // A null view reads zeros whatever the mirror holds, so it gets no note; nor does an
@@ -3978,7 +4006,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Cmd::Dispatch { root, pso, .. } => (root, Vec::new(), pso.binding.as_ref()),
             _ => return,
         };
-        let (reads, writes, _, _) = self.pass_views(root, &limits, binding);
+        let (reads, writes, _, _) = self.pass_views(root, &limits, binding, usize::MAX);
         let changed = changed_entries(note, reads.iter().chain(&writes));
         if !changed.is_empty() {
             eprintln!("PASSSUB exec={exec} li={li} ci={ci} changed={changed:?}");
@@ -4168,6 +4196,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     }
                     if let Some(Res::Texture(t)) = self.resources.borrow().get(&key) {
+                        let (_, w, hh) = self.top_level(key, w, hh);
+                        let mut px = vec![0u8; w * hh];
                         self.backend.read_texture(t, 0, 0, &mut px, w, w * hh);
                         ppm(format!("{key:x}_host.ppm"), w, hh, &grey(&px), false);
                     }
@@ -4188,6 +4218,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     ppm(format!("c{n}_{k}_title.ppm"), w, hh, &px, bgra);
                 }
                 if let Some(Res::Texture(t)) = self.resources.borrow().get(&key) {
+                    let (_, w, hh) = self.top_level(key, w, hh);
+                    let mut px = vec![0u8; w * hh * 4];
                     self.backend.read_texture(t, 0, 0, &mut px, w * 4, w * hh * 4);
                     ppm(format!("c{n}_{k}_host.ppm"), w, hh, &px, bgra);
                 }
@@ -5204,6 +5236,50 @@ fn mirror_note(mirrored: Option<[u8; 12]>, now: Option<[u8; 12]>) -> Option<&'st
     }
 }
 
+
+/// Entries of a dispatch's tables the pass trace lists at most (`compute_pass_limits`).
+#[cfg(any(test, target_os = "macos"))]
+pub(super) const PASS_TABLE_CAP: usize = 4096;
+/// Entries of a dispatch's tables past which the pass trace lists only views the shader can write.
+#[cfg(any(test, target_os = "macos"))]
+pub(super) const PASS_READS_LISTED: usize = 24;
+
+/// What the pass trace lists of a dispatch's tables: every entry its shader declares
+/// (`Binding::table_entries`), up to `PASS_TABLE_CAP` a table. Empty without a binding, which
+/// lists 24 of each table as before (`listed_entries`).
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn compute_pass_limits(binding: Option<&Binding>) -> Vec<(u8, usize)> {
+    binding.map(|b| b.table_entries.iter().map(|&(s, n)| (s, n.min(PASS_TABLE_CAP))).collect()).unwrap_or_default()
+}
+
+/// How many entries of the table at root `slot` the pass trace lists: the most `limits` gives that
+/// slot, none for a slot it does not name, 24 when it names none.
+#[cfg(any(test, target_os = "macos"))]
+fn listed_entries(limits: &[(u8, usize)], slot: usize) -> usize {
+    limits.iter().filter(|(s, _)| *s as usize == slot).map(|(_, n)| *n).max().unwrap_or(if limits.is_empty() { 24 } else { 0 })
+}
+
+/// Whether the pass trace lists entry `k` when the shader only reads it: below `reads_past`.
+#[cfg(any(test, target_os = "macos"))]
+fn listed_read(k: u64, reads_past: usize) -> bool {
+    k < reads_past as u64
+}
+
+#[cfg(test)]
+#[test]
+fn a_dispatch_lists_every_table_entry_its_shader_declares_and_only_writes_past_24() {
+    // Before, a dispatch listed 24 entries of each table: a view at entry 81 never showed.
+    let b = Binding { table_entries: vec![(0, 179), (1, 9), (2, 1 << 20)], ..Binding::default() };
+    let limits = compute_pass_limits(Some(&b));
+    assert_eq!(listed_entries(&limits, 0), 179);
+    assert_eq!(listed_entries(&limits, 1), 9);
+    assert_eq!(listed_entries(&limits, 2), PASS_TABLE_CAP, "an unbounded range is capped, so the window does not stall");
+    assert_eq!(listed_entries(&limits, 3), 0, "a table the shader declares nothing of");
+    assert_eq!(listed_entries(&compute_pass_limits(None), 0), 24);
+    assert!(listed_read(23, PASS_READS_LISTED));
+    assert!(!listed_read(24, PASS_READS_LISTED), "past 24 only views the shader can write");
+    assert!(listed_read(1 << 30, usize::MAX), "draws list reads as far as their limits go");
+}
 
 /// Whether the pass trace notes the mirror of entry `k` of the table at root `slot`: only entries
 /// a submission mirrors (`NativeHost::table_span`, at least `floor`) are.
