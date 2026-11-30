@@ -17472,33 +17472,49 @@ impl<'a> Lower<'a> {
         let mask = self.s.m.i32(0xFFFF);
         let hi2 = self.s.m.bin(self.cur, Bin::And, hi2, mask);
         let (h2, o2) = self.memory(lo2, hi2, 4, false, guard);
-        // Dword 0 in the second page's view; the dwords before the page fall outside it (read as
-        // 0 by the bounds check) and are taken from the first load.
-        let base = self.s.m.bin(self.cur, Bin::Sub, o2, last);
-        let (iu, m, align) = (
+        // Each dword after the first has its own offset from `o2`, the last dword's offset in the
+        // second page's view, and is loaded one dword at a time: subtracting `last` into one
+        // vector load underflowed when the second page sat at offset 0 of its pool chunk
+        // (`o2 < last`), and Metal's 64-bit bounds check rejected every channel of the wrapped
+        // offset as out of range. For any dword on the second page, `o2 >= 4 * (count - 1 - k)`;
+        // dwords still on the first page wrap out of range and are ignored by the select below.
+        let (iu, one, align) = (
             self.s.m.undef(self.s.t.i32),
-            self.s.m.i8((1u8 << count) - 1),
+            self.s.m.i8(1),
             self.s.m.i32(4),
         );
-        let r2 = self.s.op(
-            self.cur,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h2, base, iu, m, align],
-        );
-        let theirs: Vec<(V, V)> =
-            (0..count).map(|k| (self.s.m.extract(self.cur, r2, k), mine[k as usize])).collect();
+        let mut theirs: Vec<(V, V)> = Vec::with_capacity(count as usize - 1);
+        for k in 1..count {
+            let off2 = if k + 1 == count {
+                o2
+            } else {
+                let back = self.s.m.i32(4 * (count - 1 - k));
+                self.s.m.bin(self.cur, Bin::Sub, o2, back)
+            };
+            let r2 = self.s.op(
+                self.cur,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h2, off2, iu, one, align],
+            );
+            theirs.push((self.s.m.extract(self.cur, r2, 0), mine[k as usize]));
+        }
         let theirs = self.end_guarded(at, &theirs);
-        (0..count)
-            .map(|k| {
+        let mut out = Vec::with_capacity(count as usize);
+        out.push(mine[0]);
+        for k in 1..count {
+            let on_next = if k + 1 == count {
+                crosses
+            } else {
                 let step = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(self.cur, Bin::Add, lo1, step);
-                let on_next = other(self, a);
-                self.s.m.select(self.cur, on_next, theirs[k as usize], mine[k as usize])
-            })
-            .collect()
+                other(self, a)
+            };
+            out.push(self.s.m.select(self.cur, on_next, theirs[k as usize - 1], mine[k as usize]));
+        }
+        out
     }
 
     /// The next 64 KiB title page of an access of `bytes` bytes at title address `(hi:lo)`

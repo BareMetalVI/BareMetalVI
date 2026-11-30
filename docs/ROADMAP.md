@@ -65,7 +65,7 @@ Picture and shaders:
 Loading and frame rate:
 
 - [#100](../../../issues/100) ExecuteIndirect translates a shader under the host lock; 170 KB compute shaders take 4 to 10 minutes and freeze the title
-- [#108](../../../issues/108) Pipeline lookups wait behind archive adds that hold the write lock for up to 45 s
+- [#108](../../../issues/108) Pipeline lookups wait behind archive adds that hold the write lock for up to 45 s (the wait ended with #206; what is left is lookups during an add missing the archive being added to)
 - [#109](../../../issues/109) Texture scanner: render targets are 71% of the bytes it reads each round
 
 Follow-ups of merged pull requests:
