@@ -6,8 +6,11 @@
 //! crate for it. The loop is `nextEventMatchingMask:` by hand rather than `[NSApp run]`, so the
 //! title finishing is noticed without a delegate class.
 
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 // No binding crate links AppKit or GameController, so their classes would not be registered
 // without this.
@@ -44,6 +47,7 @@ pub const HEIGHT: usize = 1080;
 /// it returns, or the window is closed (then the process exits). Call on the main thread.
 pub fn run<T: Send + 'static>(
     layer: *mut std::ffi::c_void,
+    engagement_menu: Option<(usize, baremetal_game::EngagementMenu)>,
     title: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<Option<T>> {
     anyhow::ensure!(
@@ -51,8 +55,16 @@ pub fn run<T: Send + 'static>(
         unsafe { pthread_main_np() } != 0,
         "the window needs the process main thread"
     );
+    let frame_preference = SavedPreference::new(
+        std::env::var_os("BAREMETAL_SETTINGS_WINDOW_FRAME_PATH").map(PathBuf::from),
+        Instant::now(),
+        enabled,
+    );
     // SAFETY: AppKit calls on the main thread with objects of the right classes.
-    let window = unsafe { open(layer) }?;
+    let window = unsafe { open(layer, frame_preference.saved) }?;
+    if engagement_menu.is_none() {
+        baremetal_gpu::watch_first_window_drawable();
+    }
     let done: Arc<Mutex<Option<Result<T>>>> = Arc::default();
     let slot = done.clone();
     std::thread::Builder::new()
@@ -63,7 +75,11 @@ pub fn run<T: Send + 'static>(
         })
         .context("starting the title")?;
     // SAFETY: as above.
-    unsafe { event_loop(&window, || done.lock().is_ok_and(|d| d.is_some())) };
+    unsafe {
+        event_loop(&window, engagement_menu, frame_preference, || {
+            done.lock().is_ok_and(|d| d.is_some())
+        })
+    };
     let finished = done.lock().unwrap_or_else(|e| e.into_inner()).take();
     match finished {
         Some(result) => result.map(Some),
@@ -92,8 +108,25 @@ fn window_prefix(console: baremetal_hle::console::Console, commit: &str) -> Stri
     }
 }
 
+const GAME_WINDOW_FRAME: &str = "BareMetalVI Game Window";
+
+fn set_frame_autosave(window: &AnyObject, remember: bool) {
+    let name = NSString::from_str(if remember { GAME_WINDOW_FRAME } else { "" });
+    // SAFETY: the caller owns the NSWindow on the main thread.
+    unsafe {
+        let registered: Bool = msg_send![window, setFrameAutosaveName: &*name];
+        if remember && registered.as_bool() {
+            let style: usize = msg_send![window, styleMask];
+            // NSWindowStyleMaskFullScreen (1 << 14) uses separate geometry.
+            if style & (1 << 14) == 0 {
+                let _: () = msg_send![window, saveFrameUsingName: &*name];
+            }
+        }
+    }
+}
+
 /// The application, its menu (Quit) and the window, shown.
-unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
+unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Retained<AnyObject>> {
     // SAFETY: documented AppKit calls; every receiver is a class or an object just made.
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
@@ -103,6 +136,18 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
         let item: Retained<AnyObject> = msg_send![class!(NSMenuItem), new];
         let _: () = msg_send![&*menubar, addItem: &*item];
         let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
+        unsafe extern "C" {
+            fn bm_settings_add_menu_item(
+                menu: *const AnyObject,
+                version: *const std::ffi::c_char,
+                revision: *const std::ffi::c_char,
+            );
+        }
+        bm_settings_add_menu_item(
+            &*menu,
+            concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast(),
+            concat!(env!("BAREMETAL_GIT_COMMIT"), "\0").as_ptr().cast(),
+        );
         let quit: Retained<AnyObject> = msg_send![
             msg_send![class!(NSMenuItem), alloc],
             initWithTitle: &*NSString::from_str("Quit baremetal"),
@@ -138,9 +183,32 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
         let _: () = msg_send![view, setLayer: layer];
         let _: () = msg_send![view, setWantsLayer: Bool::YES];
         let _: () = msg_send![&*window, center];
+        if remember_frame {
+            let name = NSString::from_str(GAME_WINDOW_FRAME);
+            let _: Bool = msg_send![&*window, setFrameUsingName: &*name];
+            set_frame_autosave(&window, true);
+        }
         let _: () = msg_send![&*window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
         let _: () = msg_send![app, finishLaunching];
+        let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
+        let icon_path: Option<Retained<NSString>> = msg_send![
+            bundle,
+            pathForResource: &*NSString::from_str("AppIcon"),
+            ofType: &*NSString::from_str("icns")
+        ];
+        if let Some(path) = icon_path {
+            let icon: Option<Retained<AnyObject>> = msg_send![
+                msg_send![class!(NSImage), alloc],
+                initWithContentsOfFile: &*path
+            ];
+            if let Some(icon) = icon {
+                let _: () = msg_send![app, setApplicationIconImage: &*icon];
+            }
+        }
         let _: () = msg_send![app, activateIgnoringOtherApps: Bool::YES];
+        if std::env::var("BAREMETAL_SETTINGS_WINDOW_MODE").as_deref() == Ok("fullscreen") {
+            let _: () = msg_send![&*window, toggleFullScreen: std::ptr::null::<AnyObject>()];
+        }
         Ok(window)
     }
 }
@@ -552,8 +620,115 @@ impl Bar {
     }
 }
 
+const PREFERENCE_POLL: Duration = Duration::from_millis(100);
+
+struct SavedPreference<T> {
+    path: Option<PathBuf>,
+    saved: T,
+    next_poll: Instant,
+    parse: fn(&str) -> T,
+}
+
+impl<T: Copy + PartialEq> SavedPreference<T> {
+    fn new(path: Option<PathBuf>, now: Instant, parse: fn(&str) -> T) -> Self {
+        let saved = Self::read(path.as_deref(), parse);
+        Self { path, saved, next_poll: now + PREFERENCE_POLL, parse }
+    }
+
+    fn read(path: Option<&Path>, parse: fn(&str) -> T) -> T {
+        let value = path.and_then(|path| std::fs::read_to_string(path).ok());
+        parse(value.as_deref().unwrap_or("").trim())
+    }
+
+    fn change(&mut self, now: Instant, in_app: Option<T>) -> Option<T> {
+        if let Some(value) = in_app {
+            self.saved = value;
+            return Some(value);
+        }
+        let path = self.path.as_deref()?;
+        if now < self.next_poll {
+            return None;
+        }
+        self.next_poll = now + PREFERENCE_POLL;
+        let saved = Self::read(Some(path), self.parse);
+        (std::mem::replace(&mut self.saved, saved) != saved).then_some(saved)
+    }
+}
+
+fn enabled(value: &str) -> bool {
+    value == "1"
+}
+
+#[derive(Clone, Copy, PartialEq)]
+#[repr(i32)]
+// Keep the ordering in sync with the positions accepted by bm_stats_set_position.
+enum HudCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl HudCorner {
+    fn from_preference(value: &str) -> Self {
+        match value {
+            "top-right" => Self::TopRight,
+            "bottom-left" => Self::BottomLeft,
+            "bottom-right" => Self::BottomRight,
+            _ => Self::TopLeft,
+        }
+    }
+}
+
+unsafe extern "C" {
+    fn bm_settings_take_hud_change() -> std::ffi::c_int;
+    fn bm_settings_take_hud_minimal_change() -> std::ffi::c_int;
+    fn bm_settings_set_hud_state(visible: std::ffi::c_int);
+    fn bm_stats_attach(window: *const AnyObject) -> *mut AnyObject;
+    fn bm_stats_update(view: *mut AnyObject, fps: f64);
+    fn bm_stats_set_minimal(view: *mut AnyObject, minimal: std::ffi::c_int);
+    fn bm_stats_set_position(view: *mut AnyObject, corner: std::ffi::c_int);
+    fn bm_startup_loading_attach(window: *const AnyObject) -> *mut AnyObject;
+    fn bm_startup_loading_set_hidden(view: *mut AnyObject, hidden: std::ffi::c_int);
+}
+
+fn hud_setting_change(value: std::ffi::c_int) -> Option<bool> {
+    match value {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// The content view owns the panel. Keep it when hidden to preserve its display mode.
+unsafe fn set_hud_visible(
+    window: &AnyObject,
+    hud: &mut Option<NonNull<AnyObject>>,
+    visible: bool,
+    minimal: bool,
+    corner: HudCorner,
+) {
+    // SAFETY: the caller is on AppKit's main thread and owns the live window.
+    unsafe {
+        if visible && hud.is_none() {
+            *hud = NonNull::new(bm_stats_attach(window));
+        }
+        if let Some(view) = hud {
+            bm_stats_set_minimal(view.as_ptr(), i32::from(minimal));
+            bm_stats_set_position(view.as_ptr(), corner as i32);
+            let _: () = msg_send![view.as_ptr(), setHidden: Bool::new(!visible)];
+        }
+        bm_settings_set_hud_state(i32::from(visible));
+    }
+}
+
 /// Runs the loop until `finished`, or the window is gone.
-unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
+unsafe fn event_loop(
+    window: &AnyObject,
+    mut engagement_menu: Option<(usize, baremetal_game::EngagementMenu)>,
+    mut frame_preference: SavedPreference<bool>,
+    finished: impl Fn() -> bool,
+) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
     let mut stats = FrameStats::default();
     // SAFETY: the window's content view hosts our layer (`open`).
@@ -561,14 +736,29 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
         let view: *mut AnyObject = msg_send![window, contentView];
         msg_send![view, layer]
     };
+    let now = Instant::now();
+    let mut next_menu_check = now;
+    let hud_path = std::env::var_os("BAREMETAL_SETTINGS_HUD_PATH").map(PathBuf::from);
+    let mut minimal_preference = SavedPreference::new(
+        hud_path.as_ref().map(|path| path.with_file_name("StatsHUDMinimal")),
+        now,
+        enabled,
+    );
+    let mut corner_preference = SavedPreference::new(
+        hud_path.as_ref().map(|path| path.with_file_name("StatsHUDCorner")),
+        now,
+        HudCorner::from_preference,
+    );
+    let mut hud_preference = SavedPreference::new(hud_path, now, enabled);
+    let mut hud_visible =
+        baremetal_core::env_flag(baremetal_core::switches::STATS_HUD.name, hud_preference.saved);
+    let mut hud_minimal = minimal_preference.saved;
+    let mut hud_corner = corner_preference.saved;
     let mut hud = None;
-    if baremetal_core::switches::STATS_HUD.on() {
-        unsafe extern "C" {
-            fn bm_stats_attach(window: *const AnyObject) -> *mut AnyObject;
-        }
-        // SAFETY: the live window and its retained content view own the HUD throughout this loop.
-        hud = Some(unsafe { bm_stats_attach(window) });
-    }
+    // SAFETY: the live window and its retained content view own the HUD throughout this loop.
+    unsafe { set_hud_visible(window, &mut hud, hud_visible, hud_minimal, hud_corner) };
+    // SAFETY: AppKit owns the indicator as a subview of the game's window.
+    let mut startup_loading = NonNull::new(unsafe { bm_startup_loading_attach(window) });
     let mut bar: Option<(Bar, std::time::Instant)> = None;
     loop {
         let go_on = autoreleasepool(|_| {
@@ -584,15 +774,28 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                     inMode: &*mode,
                     dequeue: Bool::YES
                 ];
-                if !event.is_null() && !key_event(event) {
+                let game_is_key: Bool = msg_send![window, isKeyWindow];
+                if !event.is_null() && (!game_is_key.as_bool() || !key_event(event)) {
                     let _: () = msg_send![app, sendEvent: event];
                 }
-                let sample = stats.sample(std::time::Instant::now(), baremetal_gpu::native::frame_stats);
-                if let (Some(view), Some(sample)) = (hud, &sample) {
-                    unsafe extern "C" {
-                        fn bm_stats_update(view: *mut AnyObject, fps: f64);
-                    }
-                    bm_stats_update(view, sample.fps.unwrap_or(-1.0));
+                let now = Instant::now();
+                if let Some(remember) = frame_preference.change(now, None) {
+                    set_frame_autosave(window, remember);
+                }
+                let local_change = hud_setting_change(bm_settings_take_hud_change());
+                let minimal_change = hud_setting_change(bm_settings_take_hud_minimal_change());
+                let visible = hud_preference.change(now, local_change).unwrap_or(hud_visible);
+                let minimal = minimal_preference.change(now, minimal_change).unwrap_or(hud_minimal);
+                let corner = corner_preference.change(now, None).unwrap_or(hud_corner);
+                if visible != hud_visible || minimal != hud_minimal || corner != hud_corner {
+                    hud_visible = visible;
+                    hud_minimal = minimal;
+                    hud_corner = corner;
+                    set_hud_visible(window, &mut hud, visible, minimal, corner);
+                }
+                let sample = stats.sample(now, baremetal_gpu::native::frame_stats);
+                if let (true, Some(view), Some(sample)) = (hud_visible, hud, &sample) {
+                    bm_stats_update(view.as_ptr(), sample.fps.unwrap_or(-1.0));
                 }
                 let key: Bool = msg_send![window, isKeyWindow];
                 if !key.as_bool() {
@@ -608,7 +811,34 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                 // NSWindowOcclusionStateVisible (1 << 1): some of the window can be seen.
                 let occlusion: usize = msg_send![window, occlusionState];
                 baremetal_gpu::set_window_hidden(minimized.as_bool() || occlusion & 2 == 0);
-                match (crate::warm::PROGRESS.shown(), layer.as_ref()) {
+                let prewarm = crate::warm::PROGRESS.shown();
+                if let Some(indicator) = startup_loading {
+                    if now >= next_menu_check
+                        && prewarm.is_none()
+                        && let Some((base, menu)) = engagement_menu
+                    {
+                        next_menu_check = now + Duration::from_millis(100);
+                        if menu.is_engaged(base, |address| {
+                            let mut bytes = [0; size_of::<usize>()];
+                            baremetal_gpu::native::safe_read(address as *const u8, &mut bytes)
+                                .then(|| usize::from_le_bytes(bytes))
+                        }) {
+                            engagement_menu = None;
+                            baremetal_gpu::watch_first_window_drawable();
+                            tracing::debug!("startup: engagement menu is interactive");
+                        }
+                    }
+                    let presented = engagement_menu.is_none()
+                        && baremetal_gpu::first_window_drawable_presented();
+                    let preparing_shaders = prewarm.is_some() && !layer.is_null();
+                    bm_startup_loading_set_hidden(indicator.as_ptr(), i32::from(presented || preparing_shaders));
+                    if presented {
+                        let _: () = msg_send![indicator.as_ptr(), removeFromSuperview];
+                        startup_loading = None;
+                        tracing::debug!("startup: first Metal drawable displayed, hiding loading indicator");
+                    }
+                }
+                match (prewarm, layer.as_ref()) {
                     // Ten times a second: the counts change thousands of times.
                     (Some((text, fraction)), Some(layer)) => {
                         if bar.as_ref().is_none_or(|b| b.1.elapsed().as_millis() >= 100) {
@@ -713,6 +943,27 @@ mod tests {
         assert_eq!(playing.worst_ms, 38.0);
         assert_eq!(stats.sample(at(1500), || (15, 0.0)).unwrap().fps, Some(0.0));
         assert_eq!(stats.sample(at(2500), || (37, 50.0)).unwrap().fps, Some(22.0));
+    }
+
+    #[test]
+    fn hud_preference_applies_in_app_changes_and_reads_launcher_updates() {
+        let path = std::env::temp_dir().join(format!("baremetal-hud-preference-{}", std::process::id()));
+        std::fs::write(&path, "0").unwrap();
+        let start = Instant::now();
+        let mut preference = SavedPreference::new(Some(path.clone()), start, enabled);
+        let initially_on = preference.saved;
+        std::fs::write(&path, "1").unwrap();
+        let before_poll = preference.change(start, None);
+        let external_on = preference.change(start + PREFERENCE_POLL, None);
+        std::fs::write(&path, "0").unwrap();
+        let local_off = preference.change(start + PREFERENCE_POLL, Some(false));
+        let duplicate = preference.change(start + 2 * PREFERENCE_POLL, None);
+        std::fs::remove_file(path).unwrap();
+        assert!(!initially_on);
+        assert_eq!(before_poll, None);
+        assert_eq!(external_on, Some(true));
+        assert_eq!(local_off, Some(false));
+        assert_eq!(duplicate, None);
     }
 
     #[test]

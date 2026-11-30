@@ -1934,10 +1934,11 @@ Which command buffer the GPU never finishes is still open (#10).
 
 #### A queue or fence the backend cannot make (#486)
 
-`signal_queue`, `wait_queue` and `ExecuteCommandLists` returned at once, unlogged, when the
-backend could not make the title queue's or fence's backend object (rare: Metal gave no queue or
-events). A lost Signal left the title waiting until its watchdog ended the run, with no line in the
-log. Now (`title.rs`):
+`signal_queue`, `wait_queue` and `signal_cpu` returned at once, unlogged, when the backend could
+not make the title queue's or fence's backend object (rare: Metal gave no queue or events). A lost
+Signal left the title waiting until its watchdog ended the run, with no line in the log. #532 already
+held a queue Signal whose queue or fence was not made, and the work of a queue not made; this keeps
+the rest paired and throttles the retries. Now (`title.rs`):
 
 - A queue Signal is held at its queue's head as `QueuedAction::Unmade` (queue, fence, initial value,
   value). Work behind it on its queue waits, as behind a Signal the backend refused (it is never
@@ -1960,8 +1961,8 @@ log. Now (`title.rs`):
   neither. That is what the made path's `Rc` of the fence gives. A ghost's fence and kept value
   are let go once nothing held refers to it. A kept CPU value with nothing held for its fence goes
   with the fence: a new fence at the address starts at its own initial value.
-- `ExecuteCommandLists` with no queue still drops its lists: a held piece runs once, so it cannot be
-  held for a later try.
+- `ExecuteCommandLists` with no queue holds its lists as usual (#532): the pump makes the queue when
+  they may run, or pays their value writes on the CPU if it still cannot.
 
 Each case logs one warning with the backend's error, the first time only (`... (logged once)`). A
 Wait not made yet shows as `... (fence not made yet)` or `... (fence released before it was
@@ -1972,8 +1973,8 @@ made)` in `BAREMETAL_TRACE_HOLD`, the stuck report and the hold-limit error. Tes
 `a_signal_held_for_its_queue_still_signals_its_released_fence`,
 `a_fence_made_before_its_release_keeps_its_waits`, `a_kept_cpu_signal_does_not_outlive_its_fence`,
 `a_ghosts_kept_value_is_let_go_with_its_waits`, `a_cpu_signal_of_an_unmade_fence_is_kept` (the
-`Recording` backend's `refuse_queues` / `refuse_fences`, and `signals_complete` for a submitted
-signal that completes at once).
+`Recording` backend's `refuse_queues` / `refuse_fences`, `signalled` for the values submitted,
+and `complete_on_submit` for a submitted signal that completes at once).
 
 #### `BAREMETAL_TRACE_RECORDS`: indirect work as the GPU has it at the dispatch
 
@@ -2898,6 +2899,19 @@ Verified:
 - Full corpus sweep (40,648 containers, `--no-cache -j 4`, against `dev` `9a546075`): **+2 newly translated** (`40,151 -> 40,153` ok, `497 -> 495` refused: `7ec122fc9eedf367`, `f7d86c9b85172fc5`), **4/4 `"lane conditions too large"` -> 0** (`288d43370f94f9e2` and `fb515ca95d694c18` move past structurization and `0x3b4` to `0x458: "a hardware SGPR input"`), **0 regressions**, **10 changed outputs** (`0b6e985768705551`, `221925bf9ed4e06e`, `22f3f0f74693bff9`, `3792ca13ed1fe712`, `693d1d787d4a22eb`, `a41f0b553a07e79d`, `b285a996cdee2d3f`, `bd576bc12d105609`, `e02a4cbc06718eec`, `ffd9788ba9fec033` — all 10 Wave32 compute programs in the same family whose `lockstep::retry` previously failed on `PHI Scc` and fell back to `PER_LANE_SCALAR_JOINS`, now translating in exact console lockstep with identical `HostShader` metadata), and **-14.2%** sweep wall time (`467.2 s -> 400.7 s`). All **12/12** newly translated and changed outputs convert cleanly through Apple's Metal Shader Converter (`msc_fail=0`).
 - Tests: `baremetal-shader` `structure::tests::implies_and_implies_not_match_truth_tables_without_allocating_nodes`, `structure::tests::given_and_decided_in_do_not_allocate_query_nodes`, `structure::tests::and_not_and_or_not_match_negated_ops_truth_tables`, `emit::gfx_refusal_tests::scc_phi_resolves_lazy_mask_scc_only_at_uniform_joins` (fails without the fix as `"a lane mask read as data"`), and real Metal GPU execution `baremetal-gpu` `native::tests::split_wave_tests::wave32_scc_phi_joining_saveexec_and_compare_runs_in_lockstep_on_metal` (fails without the fix; verifies all 32 lanes across all three runtime control-flow paths).
 
+
+## Pool-release, `title_alias`, and `wrap_title_span` Metal lifetime holes (#7)
+
+Four pool- and alias-lifetime gaps allowed Metal to observe freed or unmapped buffers across pool releases and alias evictions:
+
+1. **Transient `title_alias` and `wrap_title_span` buffers joined `Metal::pool_set`:** both `Metal::wrap_title_memory` (called by `NativeHost::title_alias`) and `Metal::wrap_title_span` set `Buffer::pool = true`. When `BAREMETAL_METAL_RESIDENCY_SETS=1`, `make_resident` placed these short-lived wraps in `Metal::pool_set` (which does not retain allocations) and encoders skipped `useResource`; synchronous drops in `prune_aliases`, `forget_released`, and `title_alias` then mutated `pool_set` and freed the `MTLBuffer` while in-flight command buffers still relied on the previous residency-set snapshot. `ComputeBackend::wrap_title_alias` and `Metal::wrap_title_span` now construct `Buffer` with `pool: false` so every command buffer retains them directly, and `forget_released` moves invalidated `title_alias` buffers into `held_pools` rather than dropping them immediately.
+2. **Stale `mirror_cache` entries and reserved `heap.pairs` on pool release:** `forget_released` did not purge `mirror_cache` (only `refresh_spans` inside `execute` did) and `Pairs::release` left released pool `MTLBuffer`s in existing heaps' reserved pair slots until `write_pairs` ran again. `forget_released` now purges `!c.current_memory(generation)` entries from `mirror_cache` and immediately overwrites the released 1-based pair indices (returned by `Pairs::release`) with `null_view` across every heap that already wrote pairs.
+3. **Zeroed/overwritten `title_views` records stranded released pool buffers:** in `follow_title_pages`, when `mirror(handle)` returned `Ok(false)` (e.g. the title zeroed or overwrote a descriptor slot after pool release), the entry was removed from `title_views` without clearing the backend descriptor slot, permanently leaving the released pool or alias `MTLBuffer` in `heap.dense` and `heap.set`. `follow_title_pages` now calls `clear_entry` on that slot before removing it from `title_views`.
+4. **`let_go_of_pools` unmapped released pools before heap follow/flush/reclaim:** `execute` ran `let_go_of_pools` before `follow_title_pages`, and `forget_released` called `let_go_of_pools` from `resolve`/`mirror` before `follow_title_pages` ran at all, calling `memory::let_go_of_pool` (`vm_deallocate`) while `heap.dense`, `heap.retired`, and `Metal::kept_until_done` still held the pool's `MTLBuffer`. `execute` now runs `follow_title_pages` before `let_go_of_pools`, and `let_go_of_pools` waits until `followed >= release_gen`, flushes dirty heaps (`ResourceBackend::flush_heap`), waits for the post-flush work mark, and drains `ComputeBackend::reclaim_completed` before dropping buffers and calling `memory::let_go_of_pool`.
+
+Tests:
+- `baremetal-metal`: `gfx::heap_set_tests::title_aliases_and_stitched_spans_stay_off_pool_set`.
+- `baremetal-gpu`: `native::host::mirror_tests::pool_release_clears_pairs_mirror_cache_and_zeroed_title_views_before_unmap`, `invalidated_title_aliases_stay_held_in_held_pools_until_gpu_work_completes`, and real Metal hardware `native::tests::addr_tests::released_pool_leaves_metal_heap_residency_set_before_unmap`.
 
 ## Deferred `own_buffer` backing-memory teardown and `Res::Buffer` heap clearing (#7)
 

@@ -163,3 +163,6 @@ mod tests;
 
 #[cfg(test)]
 mod vertex_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod refusal_tests;
