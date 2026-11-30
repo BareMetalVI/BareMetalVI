@@ -22,9 +22,6 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Other titles used to exercise platform-level code.
     pub test_titles: Vec<PathBuf>,
-    /// The user's copy of AMD FidelityFX for PC (the folder with its
-    /// upscaler DLL), which replaces a title's console build.
-    pub fidelityfx_dir: Option<PathBuf>,
     /// The config file that was read, if any.
     pub source: Option<PathBuf>,
 }
@@ -44,7 +41,6 @@ struct FilePaths {
     data_dir: Option<PathBuf>,
     #[serde(default)]
     test_titles: Vec<PathBuf>,
-    fidelityfx_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -100,7 +96,6 @@ impl Config {
             cache_dir,
             data_dir,
             test_titles,
-            fidelityfx_dir: env_path("BAREMETAL_FIDELITYFX_DIR").or(file.fidelityfx_dir),
             source,
         })
     }
@@ -252,19 +247,16 @@ mod tests {
             game_dir: Some("game".into()),
             cache_dir: Some("cache".into()),
             data_dir: Some("data".into()),
-            fidelityfx_dir: Some("ffx".into()),
             test_titles: vec!["t".into()],
         };
         let cfg = Config::resolve(file, None, |_| None).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("game"));
         assert_eq!(cfg.cache_dir, PathBuf::from("cache"));
         assert_eq!(cfg.data_dir, PathBuf::from("data"));
-        assert_eq!(cfg.fidelityfx_dir.unwrap(), PathBuf::from("ffx"));
         assert_eq!(cfg.test_titles, vec![PathBuf::from("t")]);
 
         let cfg = Config::resolve(FilePaths::default(), None, |_| None).unwrap();
         assert!(cfg.game_dir.is_none());
-        assert!(cfg.fidelityfx_dir.is_none());
         assert!(cfg.test_titles.is_empty());
         assert!(
             cfg.cache_dir.ends_with(Path::new("baremetal").join("cache")),
@@ -299,13 +291,12 @@ mod tests {
         assert!(toml::from_str::<FileConfig>("not toml at all = [").is_err());
         // Every documented key parses.
         let parsed: FileConfig = toml::from_str(
-            "[paths]\ngame_dir = 'g'\ncache_dir = 'c'\ndata_dir = 'd'\nfidelityfx_dir = 'f'\ntest_titles = ['t']",
+            "[paths]\ngame_dir = 'g'\ncache_dir = 'c'\ndata_dir = 'd'\ntest_titles = ['t']",
         )
         .unwrap();
         assert_eq!(parsed.paths.game_dir, Some(PathBuf::from("g")));
         assert_eq!(parsed.paths.cache_dir, Some(PathBuf::from("c")));
         assert_eq!(parsed.paths.data_dir, Some(PathBuf::from("d")));
-        assert_eq!(parsed.paths.fidelityfx_dir, Some(PathBuf::from("f")));
         assert_eq!(parsed.paths.test_titles, vec![PathBuf::from("t")]);
     }
 
