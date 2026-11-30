@@ -178,6 +178,138 @@ fn a_texture_made_without_two_levels_gets_the_levels_below() {
     .unwrap();
 }
 
+/// `BAREMETAL_TRACE_PASSES`: `PASSTEX` reads each title level of a block-compressed texture
+/// (`mips_nonzero`) from the host texture. With `BAREMETAL_TEXTURE_DROP_TOP_MIP` the host texture
+/// has no title level 0, so title level `n` is host level `n - 1`. Read by the title's index, every
+/// level came back a quarter filled and the last was past the host texture's levels (Metal: "Specified
+/// mipmap level OOB"). The dropped level shows as `-`.
+#[test]
+fn the_pass_trace_reads_each_title_level_where_the_host_texture_has_it() {
+    use super::super::textures::force_drop_top_mip;
+    let _drop = force_drop_top_mip();
+    let Some(pool) = pool(9380, 64) else { return };
+    // DXGI 71 (BC1) 1024x1024, three levels: large enough to lose its top level.
+    let res = crate::resource::test_texture_at(pool.va(0), (1024, 1024), 3, 71, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    pool.write(0, &vec![0xA5u8; info.layout.size as usize]);
+    let key = res as usize;
+    let line = with_title(|t| {
+        assert!(t.realize(key));
+        assert_eq!(t.host.dropped_count(key), 1, "made without its top level");
+        t.sync_textures();
+        glue::pass_mips(t, key, &info)
+    })
+    .unwrap();
+    glue::resource_released(res);
+    assert!(line.contains(" mips_nonzero=[-,1.000,1.000] "), "{line}");
+}
+
+/// `PASSTEX`'s image of a texture made without its top level is the host texture's level 0 (the
+/// title's level 1), read at its own size. Read at the title's level 0 size, it filled a quarter
+/// of the image and the rest read as zero.
+#[test]
+fn the_pass_trace_image_of_a_texture_without_its_top_level_is_its_level_1() {
+    use super::super::textures::force_drop_top_mip;
+    let _drop = force_drop_top_mip();
+    let Some(pool) = pool(9381, 384) else { return };
+    // DXGI 28 (RGBA8) 1024x1024, two levels.
+    let res = crate::resource::test_texture_at(pool.va(0), (1024, 1024), 2, 28, Swizzle::SW_64KB_D.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    tile(&pool, 0, &info.layout);
+    let key = res as usize;
+    let (top, w, h, raw) = with_title(|t| {
+        assert!(t.realize(key));
+        t.sync_textures();
+        let tex = t.texture_of(key).unwrap();
+        glue::pass_read(t, key, &tex, [1024, 1024, 1], false, 4)
+    })
+    .unwrap();
+    glue::resource_released(res);
+    assert_eq!((top, w, h, raw.len()), (1, 512, 512, 512 * 512 * 4));
+    for (x, y) in [(0, 0), (511, 0), (0, 511), (511, 511), (256, 300)] {
+        let at = (y * w + x) * 4;
+        assert_eq!(raw[at..at + 4], texel(1, x as u32, y as u32), "at {x},{y}");
+    }
+}
+
+/// The `w`, `h` and `dropped` of each "flow: late draw texture" event.
+struct FlowLines(std::sync::Arc<std::sync::Mutex<Vec<(u64, u64, u64)>>>);
+
+impl tracing::Subscriber for FlowLines {
+    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event() && metadata.target() == "baremetal_gpu::native::glue"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        #[derive(Default)]
+        struct Fields {
+            message: String,
+            w: u64,
+            h: u64,
+            dropped: u64,
+        }
+        impl tracing::field::Visit for Fields {
+            fn record_u64(&mut self, field: &tracing::field::Field, v: u64) {
+                match field.name() {
+                    "w" => self.w = v,
+                    "h" => self.h = v,
+                    "dropped" => self.dropped = v,
+                    _ => {}
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.message = format!("{v:?}");
+                }
+            }
+        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        if fields.message == "flow: late draw texture" {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push((fields.w, fields.h, fields.dropped));
+        }
+    }
+}
+
+/// `BAREMETAL_TRACE_FLOW`: the late readback of a texture made without its top level reads the
+/// host texture's level 0 (the title's level 1) at its own size. The flow trace once took the
+/// host's size and halved it again, and read a 1024x1024 texture's 512x512 level 0 as 256x256.
+#[test]
+fn the_flow_trace_reads_a_texture_without_its_top_level_at_its_host_size() {
+    use super::super::textures::force_drop_top_mip;
+    let _drop = force_drop_top_mip();
+    let Some(pool) = pool(9382, 384) else { return };
+    // DXGI 28 (RGBA8) 1024x1024, two levels.
+    let res = crate::resource::test_texture_at(pool.va(0), (1024, 1024), 2, 28, Swizzle::SW_64KB_D.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    tile(&pool, 0, &info.layout);
+    let key = res as usize;
+    with_title(|t| {
+        assert!(t.realize(key));
+        assert_eq!(t.host.dropped_count(key), 1, "made without its top level");
+        t.sync_textures();
+    })
+    .unwrap();
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    tracing::dispatcher::with_default(&tracing::Dispatch::new(FlowLines(lines.clone())), || glue::flow_read_back_late(key));
+    glue::resource_released(res);
+    let lines = lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(lines, [(512, 512, 1)], "w, h and dropped of each \"flow: late draw texture\"");
+}
+
 /// Held by the tests that count on a texture staying hot: the many submissions of
 /// `a_texture_blank_for_thousands_of_submissions_is_still_probed` and
 /// `hot_textures_cool_by_submissions_even_when_probe_round_is_capped` cool every other test's

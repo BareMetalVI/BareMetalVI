@@ -319,11 +319,6 @@ impl TextureInfo {
         )
     }
 
-    /// [`Self::desc`] without the dropped top levels: what the host texture is made as.
-    pub fn host_desc(&self) -> Option<TextureDesc> {
-        self.host_desc_without(self.dropped_levels())
-    }
-
     /// [`Self::desc`] without its top `n` levels (clamped to keep at least 1 host mip).
     pub fn host_desc_without(&self, n: usize) -> Option<TextureDesc> {
         let mut desc = self.desc()?;
@@ -2296,11 +2291,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.textures.get(&key).map(|t| &t.info)
     }
 
-    /// The realized texture description, also for a shared placed copy.
+    /// The title's description of realized texture `key`, also of a shared placed copy: all its
+    /// levels, level 0 at the title's size. The host texture may lack top levels;
+    /// `NativeHost::top_level` gives its level 0.
     #[cfg(target_os = "macos")]
-    pub(crate) fn texture_desc(&self, key: usize) -> Option<TextureDesc> {
+    pub(crate) fn title_desc(&self, key: usize) -> Option<TextureDesc> {
         let key = self.sharing_object(key).unwrap_or(key);
-        self.copies_of.get(&key).map(|(_, i)| i).or_else(|| self.textures.get(&self.owner_of(key)).map(|t| &t.info)).and_then(TextureInfo::host_desc)
+        self.copies_of.get(&key).map(|(_, i)| i).or_else(|| self.textures.get(&self.owner_of(key)).map(|t| &t.info)).and_then(TextureInfo::desc)
     }
 
     /// The host texture of title texture `key`.

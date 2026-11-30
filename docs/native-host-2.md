@@ -2730,3 +2730,35 @@ Six Wave64 programs (five vertex-as-mesh `FSPG` stage 0: `0f2e7d548372d843`, `45
 Verified:
 - Full corpus sweep (40,648 containers, `--no-cache -j 4`, against `dev` `079c41ed`): **+6 newly translated** (`39,731 -> 39,737` ok, `917 -> 911` refused; clears all 6/6 `"a select on an untracked mask"` refusals to 0), **0 regressions**, **0 changed outputs**, **0 refusal changes**. All **6/6** newly translated outputs convert cleanly through Apple's Metal Shader Converter (`msc_fail=0`).
 - Tests: `emit::gfx_refusal_tests::two_wave64_masks_sharing_a_low_dword_are_not_taken_for_each_other` (two constant pairs sharing `s10`, `v_cmp` pair in select + carry-in with later `s11` overwrite, and negative refusal for selecting on the re-paired `Atom::Split`), and real Metal GPU execution `baremetal-gpu` `native::tests::split_wave_tests::wave64_paired_masks_sharing_a_low_dword_select_and_carry_accurately_on_metal` (all 64 lanes verified on both programs).
+
+## Trace readbacks of textures made without their top levels
+
+With `BAREMETAL_TEXTURE_DROP_TOP_MIP`, a large sampled texture's host texture has no title level 0
+(or levels 0 and 1, or more where the title has not mapped its top levels). Its level 0 holds
+title level `dropped` at that level's size (`NativeHost::dropped_count`). The trace readbacks read
+host textures by the title's level numbers and sizes, so on such a texture:
+
+- `PASSTEX ... mips_nonzero=[..]` read host level `n` for title level `n`. Each level came back
+  about a quarter filled (`0.250`: the next smaller level, read into a buffer of the title level's
+  size), and the last title level was past the host texture's levels. Metal logged "Specified
+  mipmap level OOB" once for each such texture (14 times in one window of a world run on `dev`
+  079c41ed).
+- The `PASSTEX` image, "flow: late texture" and "flow: late draw texture" and the content trace's
+  host image read host level 0 at the title's level 0 size: the image filled a quarter of the
+  buffer, and the statistics counted the rest as zero.
+
+Now each readback maps title level `n` to host level `n - dropped` and reads it at its own size.
+Two functions do this mapping, and no readback does it by itself: `NativeHost::host_level` (title
+level to host level) and `NativeHost::top_level` (host level 0's title level and size). Callers pass
+the title's size (`Title::title_desc` gives it). The first version of this fix passed the flow
+trace a host size (from `TextureInfo::host_desc`, now removed) and `top_level` halved it again, so a
+1024x1024 texture's 512x512 level 0 was read as 256x256. `host_desc` also counted only the
+setting's dropped levels, not top levels the title had not mapped.
+
+`mips_nonzero` shows a level the host texture lacks as `-`. A `PASSTEX` line of a texture with an
+image gets ` dropped=<n> image=<W>x<H>`: the image is title level `n`, the host texture's level 0.
+The flow lines get `dropped`, and "flow: late texture levels" names title levels.
+
+Tests (`baremetal-gpu`): `native::tests::texture_tests::the_pass_trace_reads_each_title_level_where_the_host_texture_has_it`,
+`native::tests::texture_tests::the_pass_trace_image_of_a_texture_without_its_top_level_is_its_level_1`
+and `native::tests::texture_tests::the_flow_trace_reads_a_texture_without_its_top_level_at_its_host_size`.
