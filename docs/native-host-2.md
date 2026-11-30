@@ -2773,3 +2773,14 @@ Three Wave64 mesh programs (`678ca6e4dc2733d9`, `54e78d3a40bf3c11`, `e2761c91f97
 Verified:
 - Full corpus sweep (40,648 containers, `--no-cache -j 4`, against `dev` `94acb3bf` / `a84366f5`): **+3 newly translated** (`40,145 -> 40,148` ok, `503 -> 500` refused: `678ca6e4dc2733d9` clearing **1/1** `"a VGPR of spilled SGPRs read per lane"` to 0, and `54e78d3a40bf3c11`, `e2761c91f974a6b0` clearing **2/2** `"a cross-lane operation in a mesh shader"` to 0), **0 regressions**, **0 refusal changes**, **23 changed outputs** (all **23/23** are Wave32 compute programs with `scc_writelane=2, scc_restored=2` that previously lowered the two `src_scc` spills via cross-lane `WaveReadLaneAt` and now resolve them directly through `st.restored`; `HostShader` metadata identical on 23/23, **0 unexplained**). All **26/26** (3 newly translated + 23 changed) convert cleanly through Apple's Metal Shader Converter (`msc_fail=0`).
 - Tests: `emit::graphics::tests::a_mesh_program_reads_back_spilled_src_scc_from_single_and_joined_paths`, and real Metal GPU execution `baremetal-gpu` `native::tests::mesh_tests::a_mesh_program_restores_spilled_src_scc_on_metal`.
+
+
+## Single-half `s_not_b32` on Wave64 lane masks (#13, #12)
+
+Two Wave64 compute programs (`0044833ae66f6413`, `3086c38965b5005e`) implement cross-half `ds_bpermute_b32` by computing `v_cmp_ge_u32 vcc, 31, vN`, inverting only the upper 32 lanes with `s_not_b32 vcc_hi, vcc_hi`, and masking `EXEC` with `s_andn2_b64 exec, s[8:9], vcc`. Because only one half was written by `s_not_b32`, `Lanes::split_wave64` returned `None` and emitted `Atom::Split(vcc_lo)`, refusing both programs as `"an opaque lane mask read with another high dword than its own"`.
+
+- **`Lanes::not_half`, `Lanes::split_wave64`, and `Lanes::derives_mask`** (`crates/baremetal-shader/src/structure.rs`): when `split_pair(k)` does not match both halves, unwraps a single-half `s_not_b32` on `k.1` (or `k.0`) when `(k.0, src)` (or `(src, k.1)`) resolves via `try_known` to `(m, d)`, returning `m ^ Atom::Constant(0xFFFF_FFFF_0000_0000)` (or `m ^ Atom::Constant(0x0000_0000_FFFF_FFFF)`). On host-lane pixel shaders, non-quad-periodic `Atom::Constant` masks continue to be refused by `Lower::atom`.
+
+Verified:
+- Full corpus sweep (40,648 containers, `--no-cache -j 4`, against `dev` `94acb3bf`): **+2 newly translated** (`40,145 -> 40,147` ok, `503 -> 501` refused: `0044833ae66f6413`, `3086c38965b5005e`, clearing all 2/2 `"an opaque lane mask read with another high dword than its own"` refusals to 0), **0 regressions**, **0 changed outputs**, **0 refusal changes**. Both (**2/2**) newly translated outputs convert cleanly through Apple's Metal Shader Converter (`msc_fail=0`).
+- Tests: `structure::tests::single_half_not_resolves_wave64_mask`, and real 64-lane Metal GPU execution `baremetal-gpu` `native::tests::split_wave_tests::wave64_single_half_not_flips_only_that_half_on_metal`.
