@@ -2075,6 +2075,46 @@ fn cached_depth_reads_follow_first_twin_and_changed_mip_policy() {
     crate::descriptor::forget(key);
 }
 
+/// An entry keeps which planes of the depth texture it shows: its own plane for a view of the
+/// twin, both for a view of the depth texture itself. A replay from the mirror cache keeps them.
+#[test]
+fn entries_keep_the_planes_they_show_of_a_depth_texture() {
+    use super::super::list::{PLANE_DEPTH, PLANE_STENCIL, PLANES};
+    use crate::descriptor::View;
+    let mut h = NativeHost::new(Recording::default());
+    h.cache_mirrors = true;
+    let records = [0u32; 64];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+    let key = start as usize;
+    let desc = TextureDesc::d2(Format::D32FloatS8, 8, 8);
+    let texture = h.texture(&desc).unwrap();
+    h.register_texture(key, &texture);
+    h.register_depth(key, &texture, &desc);
+    let write = |index: u64, view| {
+        crate::descriptor::record(start + index * 32, view);
+        assert!(h.mirror(start + index * 32).unwrap());
+    };
+    let read = View::Shader(key, Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0]));
+    write(0, read.clone());
+    assert_eq!(heap.depth_srvs.borrow().entry(&0), Some((key, PLANES)), "no twin yet: the depth texture");
+    let stencil = View::Unordered(key, 0, Some([62, 4, 0, 1, 0, 0, 0, 0, 0, 0]));
+    write(1, View::Unordered(key, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])));
+    write(2, stencil.clone());
+    write(3, read);
+    assert_eq!(heap.twin_uavs.borrow().entry(&1), Some((key, PLANE_DEPTH)));
+    assert_eq!(heap.twin_uavs.borrow().entry(&2), Some((key, PLANE_STENCIL)));
+    assert_eq!(heap.twin_srvs.borrow().entry(&3), Some((key, PLANE_DEPTH)));
+    let replays = h.backend.replays.get();
+    write(4, stencil);
+    assert_eq!(h.backend.replays.get(), replays + 1);
+    assert_eq!(heap.twin_uavs.borrow().entry(&4), Some((key, PLANE_STENCIL)), "replayed");
+    let mut keys: Vec<_> = heap.twin_uavs.borrow().keys().collect();
+    keys.sort_unstable();
+    assert_eq!(keys, [(key, PLANE_DEPTH), (key, PLANE_STENCIL)]);
+    crate::descriptor::forget(key);
+}
+
 #[test]
 fn mirror_cache_bound_evicts_and_redecodes_without_changing_entries() {
     let mut h = NativeHost::new(Recording::default());

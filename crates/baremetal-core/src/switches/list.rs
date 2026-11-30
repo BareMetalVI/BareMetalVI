@@ -449,8 +449,6 @@ super::switches! {
         "Warns on every list value write, memory-value wait and ExecuteCommandLists submission";
     TRACE_XMEM_PROTECT: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection";
-    TWIN_HEAP_USES: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0 leaves out the depth twin uses of views shaders take from the heap themselves, as before, to compare runs";
 
     // Metal
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,

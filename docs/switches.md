@@ -116,7 +116,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_WINDOW_MAX` | string | unset | value | experimental | WIDTHxHEIGHT limit for the title's top-level window inside the work area; render targets unchanged |
 | `BAREMETAL_XMA_DUMP` | string | unset | value | diagnostic | Directory where the context words and input buffer of the first 32 enabled XMA voices are saved |
 
-## GPU host (`baremetal-gpu`) (143)
+## GPU host (`baremetal-gpu`) (142)
 
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
@@ -262,7 +262,6 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_WATCH` | bool | off | set | diagnostic | Logs watch-dirty uploads of 853x480 format-26 textures and a periodic upload count summary |
 | `BAREMETAL_TRACE_WRITES` | bool | off | set | diagnostic | Warns on every list value write, memory-value wait and ExecuteCommandLists submission |
 | `BAREMETAL_TRACE_XMEM_PROTECT` | bool | off | set, not empty, not 0 | diagnostic | Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection |
-| `BAREMETAL_TWIN_HEAP_USES` | bool | on | unless 0 | kill switch | 0 leaves out the depth twin uses of views shaders take from the heap themselves, as before, to compare runs |
 
 ## Metal backend (`baremetal-metal`) (21)
 

@@ -3168,8 +3168,8 @@ G-buffer). The D3D12 host has had the fix since decision 0007 (`crates/baremetal
 
 Differences from the D3D12 twin, and shortcuts, are listed at the top of `native/twin.rs`: the
 twin's depth plane is the host plane's own texel (32-bit floats for console format 118), so a
-value stored through a 16-bit view is not rounded to 16 bits; level 0 of slice 0 only. Test:
-`baremetal-gpu`
+value stored through a 16-bit view is not rounded to 16 bits; level 0 of slice 0 only; shaders
+that index the heap themselves move nothing. Test: `baremetal-gpu`
 `native::tests::state_tests::depth_a_compute_shader_writes_is_what_draws_test_equal_against`.
 
 The tiled lighting draws are rectangle lists (topology 17) of a described pipeline whose vertex

@@ -20,15 +20,8 @@
 //!   other values there and compares them.
 //! - Uses are found per command at submission, from the entries of the tables it binds that
 //!   show the texture or its twin (the shader's declared extent of each table, which may be
-//!   more than it reads), from its depth target, and from the views its shaders take from the
-//!   heap themselves (`Binding::heap_access`): the entry at a fixed index, or, at indices a
-//!   shader computes, every entry of the heap that shows a twinned texture: the sides those
-//!   entries show are current before it, and a stage that writes a 2D texture through a computed
-//!   index makes every twin with a plane's unordered view in the heap the newer side (it may
-//!   have written any of them; `StageHeapAccess::unbounded_texture_writes`). Both only while
-//!   the layout of a plane those entries show allows that access (`Twin::layout`, per plane,
-//!   from the title's barriers, `Cmd::Layouts`). The D3D12 host's twin moves nothing for such
-//!   shaders.
+//!   more than it reads) and from its depth target. As on the D3D12 host, shaders that index
+//!   the heap themselves move nothing.
 //!
 //! shortcut: level 0 of slice 0 only (what the title's uses name).
 
@@ -58,29 +51,6 @@ pub(super) struct Twin<B: GraphicsBackend> {
     size: [usize; 2],
     /// Which side is newer as of the commands planned so far.
     pub newer: Cell<u8>,
-    /// Whether the twin is newer only because a shader may have written it through a heap index
-    /// it computes (`NativeHost::twin_heap_write_copies` counts the copies back that follow).
-    pub heap_written: Cell<bool>,
-    /// What the layout of each plane of the depth texture (depth, then stencil), as its creation
-    /// or the title's last barrier on that plane gave it, allows (`LAYOUT_READS`,
-    /// `LAYOUT_WRITES`; both if not known): a shader that takes views from the heap at indices
-    /// it computes can read a plane only in a layout that allows reads, and write its twin plane
-    /// only in one that allows unordered access (`Cmd::Layouts`). A barrier can move one plane
-    /// alone: the stencil to unordered access while the depth stays a depth target.
-    pub layout: Cell<[u8; 2]>,
-}
-
-/// What a plane whose layout is not known allows: both uses, to be safe.
-pub(super) const BOTH_USES: u8 = super::list::LAYOUT_READS | super::list::LAYOUT_WRITES;
-
-/// Sets the layouts of the planes in `planes` (`PLANE_DEPTH`, `PLANE_STENCIL`) of `layout` to
-/// one that allows `access`.
-pub(super) fn set_planes(layout: &mut [u8; 2], planes: u8, access: u8) {
-    for (p, l) in layout.iter_mut().enumerate() {
-        if planes >> p & 1 != 0 {
-            *l = access;
-        }
-    }
 }
 
 /// The twin's plane formats for a host depth format, with their texel sizes.
@@ -120,15 +90,7 @@ impl<B: GraphicsBackend> Twin<B> {
             at = (at + w * h * bytes).next_multiple_of(256);
         }
         let (scratch, base) = backend.host_buffer(at.max(256))?;
-        Ok(Twin { depth: depth.clone(), planes, scratch, base, size: [w, h], newer: Cell::new(DEPTH), heap_written: Cell::new(false), layout: Cell::new([BOTH_USES; 2]) })
-    }
-
-    /// What the layouts of the planes in `planes` (`PLANE_DEPTH`, `PLANE_STENCIL`) allow
-    /// together (`LAYOUT_READS`, `LAYOUT_WRITES`); a plane the twin does not have counts for
-    /// nothing.
-    pub(super) fn allows(&self, planes: u8) -> u8 {
-        let layout = self.layout.get();
-        (0..self.planes.len().min(2)).filter(|p| planes >> p & 1 != 0).fold(0, |a, p| a | layout[p])
+        Ok(Twin { depth: depth.clone(), planes, scratch, base, size: [w, h], newer: Cell::new(DEPTH) })
     }
 
     /// Width and height.

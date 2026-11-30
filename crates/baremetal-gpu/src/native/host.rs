@@ -8,7 +8,7 @@
 use super::addr::{self, Mapping, Pages, Pairs};
 use super::descriptors::{Decoded, Res, decode, typed_buffer};
 use super::list::{
-    Binding, Cmd, ComputePso, LAYOUT_READS, LAYOUT_WRITES, LayoutChange, NativeHeap, NativeList, PLANES, Root, StageHeapAccess, StageHeapElem, Targets, TitleView,
+    Binding, Cmd, ComputePso, NativeHeap, NativeList, PLANES, Root, StageHeapAccess, StageHeapElem, Targets, TitleView,
 };
 use super::memory::PoolTable;
 use std::cell::{Cell, RefCell};
@@ -202,8 +202,6 @@ struct ResolvedView<B> {
 type TwinPlane<T> = (usize, usize, Rc<T>, [usize; 3]);
 #[cfg(target_os = "macos")]
 type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
-/// The twins a heap shows ([`NativeHost::twins_shown`]), each with the planes entries show.
-type TwinsShown<B> = Vec<(Rc<Twin<B>>, [u8; 3])>;
 
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
@@ -339,21 +337,11 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Their writable twins ([`super::twin`]), each made at the first unordered access view of
     /// its texture; `None` where the host could make none.
     twins: RefCell<HashMap<usize, Option<Rc<Twin<B>>>>>,
-    /// What each texture's layout allows as of the commands planned so far, per plane (depth,
-    /// then stencil; `LAYOUT_READS`, `LAYOUT_WRITES`): from its creation and the title's barriers
-    /// (`Cmd::Layouts`), in the order they run. A twin made later starts from its texture's
-    /// (`Twin::layout`).
-    texture_layouts: RefCell<HashMap<usize, [u8; 2]>>,
     /// Depth keys whose colour SRVs were mirrored before their writable twin existed and must be
     /// re-mirrored once the current mirror or clear lookup releases `resources` (#230).
     twin_remirror: RefCell<Vec<usize>>,
     /// Copies between a depth texture and its twin so far, either way.
     twin_copies: std::cell::Cell<u64>,
-    /// Of those, the copies for views shaders take from the heap themselves.
-    twin_heap_copies: std::cell::Cell<u64>,
-    /// Of those, the copies into a depth texture after a shader may have written its twin
-    /// through a heap index it computes.
-    twin_heap_write_copies: std::cell::Cell<u64>,
     /// The colour textures that can be render pass attachments ([`Self::register_attachable`]):
     /// what an unordered access clear can clear.
     clearable: RefCell<std::collections::HashSet<usize>>,
@@ -774,11 +762,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             unordered: Default::default(),
             depths: RefCell::default(),
             twins: RefCell::default(),
-            texture_layouts: RefCell::default(),
             twin_remirror: RefCell::default(),
             twin_copies: std::cell::Cell::new(0),
-            twin_heap_copies: std::cell::Cell::new(0),
-            twin_heap_write_copies: std::cell::Cell::new(0),
             clearable: RefCell::default(),
             #[cfg(target_os = "macos")]
             held_memory: RefCell::default(),
@@ -794,25 +779,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Copies between a depth texture and its writable twin so far ([`super::twin`]).
     pub fn twin_copies(&self) -> u64 {
         self.twin_copies.get()
-    }
-
-    /// Texture `key` was made in a layout (or state) that allows `access` (`LAYOUT_READS`,
-    /// `LAYOUT_WRITES`): where a twin made for it starts if no barrier has moved it since.
-    pub fn note_created_layout(&self, key: usize, access: u8) {
-        self.texture_layouts.borrow_mut().insert(key, [access; 2]);
-    }
-
-    /// Of [`Self::twin_copies`], those for views shaders take from the heap themselves.
-    pub fn twin_heap_copies(&self) -> u64 {
-        self.twin_heap_copies.get()
-    }
-
-    /// Copies into a depth texture whose twin is newer only because a shader may have written it
-    /// through a heap index it computes: the cost of taking such writes for writes of every twin
-    /// they can reach. Counted with the command that needs the depth side, so not all of them are
-    /// in [`Self::twin_heap_copies`].
-    pub fn twin_heap_write_copies(&self) -> u64 {
-        self.twin_heap_write_copies.get()
     }
 
     /// Texture `key`, registered as `texture`, is a depth texture as `desc` says: an unordered
@@ -1026,10 +992,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let made = match Twin::new(&self.backend, depth, &desc) {
                 Ok(t) => {
                     tracing::info!(format = ?desc.format, width = desc.width, height = desc.height, planes = t.planes.len(), mips = desc.mips, layers = desc.depth_or_layers, "a writable twin for a depth texture");
-                    // The layout its texture is in now (both uses if none is known).
-                    if let Some(&access) = self.texture_layouts.borrow().get(&resource) {
-                        t.layout.set(access);
-                    }
                     Rc::new(t)
                 }
                 Err(e) => {
@@ -2494,9 +2456,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Eviction can revive an unchanged record; final release waits for a replacement.
     fn release_resource_inner(&self, key: usize, remirror: bool) {
-        if !remirror {
-            self.texture_layouts.borrow_mut().remove(&key);
-        }
         self.forget_cached_resource(key);
         self.forget_marks(key);
         let removed = self.resources.borrow_mut().remove(&key);
@@ -4745,82 +4704,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    /// The twins heap `h` shows, each with the planes (`PLANE_DEPTH`, `PLANE_STENCIL`) its
-    /// entries show of its depth texture (a read; both planes, since the host does not follow
-    /// which a view of the depth texture reads), of its twin for reading, and of its twin for
-    /// unordered access.
-    fn twins_shown(h: &NativeHeap<B>, twins: &HashMap<usize, Option<Rc<Twin<B>>>>) -> TwinsShown<B> {
-        let mut out: TwinsShown<B> = Vec::new();
-        for (kind, entries) in [&h.depth_srvs, &h.twin_srvs, &h.twin_uavs].into_iter().enumerate() {
-            for (key, planes) in entries.borrow().keys() {
-                let Some(Some(t)) = twins.get(&key) else { continue };
-                match out.iter_mut().find(|(w, _)| Rc::ptr_eq(w, t)) {
-                    Some((_, uses)) => uses[kind] |= planes,
-                    None => {
-                        let mut uses = [0; 3];
-                        uses[kind] = planes;
-                        out.push((t.clone(), uses));
-                    }
-                }
-            }
-        }
-        out
-    }
-
     /// For each of `cmds`, the twin copies to run before it (the twin, and whether into the depth
     /// texture), in order; a command that has any starts a pass (`cut`). A command uses the
     /// depth side of a texture as its depth target, as a copy's source or destination, or
     /// through a shader resource view in a table it binds; the twin side through an unordered
     /// access view in one. The side the commands leave newer is kept for the next submission.
-    /// `layouts[k]` are the texture layouts the title's barriers give before command `k`, and
-    /// `after` those after the last one (`Cmd::Layouts`): whether a twin can be written through
-    /// a heap index a shader computes.
-    fn twin_copies_before(&self, cmds: &[&Cmd<B>], layouts: &[Vec<LayoutChange>], after: &[LayoutChange], cut: &mut [bool]) -> Vec<Vec<(Rc<Twin<B>>, bool)>> {
+    fn twin_copies_before(&self, cmds: &[&Cmd<B>], cut: &mut [bool]) -> Vec<Vec<(Rc<Twin<B>>, bool)>> {
         #[cfg(target_os = "macos")]
         let _twin = Timer::new(Metric::Twin);
         let twins = self.twins.borrow();
         if !twins.values().any(Option::is_some) {
-            let mut known = self.texture_layouts.borrow_mut();
-            for &(key, planes, access) in layouts.iter().flatten().chain(after) {
-                twin::set_planes(known.entry(key).or_insert([twin::BOTH_USES; 2]), planes, access);
-            }
             return Vec::new();
         }
         let of_texture = |t: &Rc<B::Texture>| twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t)).cloned();
         let mut pre: Vec<Vec<(Rc<Twin<B>>, bool)>> = vec![Vec::new(); cmds.len()];
-        // The twins each heap shows, once per heap that a shader indexing it itself binds.
-        let mut shown: Vec<(*const NativeHeap<B>, TwinsShown<B>)> = Vec::new();
-        let set_layouts = |changes: &[LayoutChange]| {
-            let mut known = self.texture_layouts.borrow_mut();
-            for &(key, planes, access) in changes {
-                twin::set_planes(known.entry(key).or_insert([twin::BOTH_USES; 2]), planes, access);
-                if let Some(Some(t)) = twins.get(&key) {
-                    let mut layout = t.layout.get();
-                    twin::set_planes(&mut layout, planes, access);
-                    t.layout.set(layout);
-                }
-            }
-        };
         for (k, c) in cmds.iter().enumerate() {
-            set_layouts(layouts.get(k).map_or(&[][..], Vec::as_slice));
             let mut out = Vec::new();
-            let pushed = std::cell::Cell::new(0usize);
             let mut need = |t: &Rc<Twin<B>>, side: u8, writes: bool| {
                 if let Some(to_depth) = t.need(side) {
                     out.push((t.clone(), to_depth));
-                    pushed.set(pushed.get() + 1);
-                    if to_depth && t.heap_written.get() {
-                        self.twin_heap_write_copies.set(self.twin_heap_write_copies.get() + 1);
-                    }
                 }
                 if writes {
                     t.newer.set(side);
-                    t.heap_written.set(false);
                 }
             };
-            let (root, binding, target, heap) = match c {
-                Cmd::Dispatch { root, pso, heaps, .. } => (Some(root), pso.binding.as_ref(), None, heaps.0.as_ref()),
-                Cmd::Draw { root, binding, targets, heaps, .. } => (Some(root), binding.as_deref(), targets.depth.as_ref(), heaps.0.as_ref()),
+            let (root, binding, target) = match c {
+                Cmd::Dispatch { root, pso, .. } => (Some(root), pso.binding.as_ref(), None),
+                Cmd::Draw { root, binding, targets, .. } => (Some(root), binding.as_deref(), targets.depth.as_ref()),
                 Cmd::Clear { color, depth, .. } => {
                     // An unordered access clear of a depth texture clears a plane of its twin.
                     if let Some((plane, _)) = color
@@ -4828,24 +4738,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     {
                         need(&t, twin::TWIN, true);
                     }
-                    (None, None, depth.as_ref().map(|d| &d.0), None)
+                    (None, None, depth.as_ref().map(|d| &d.0))
                 }
                 Cmd::CopyTexture { src, dst, .. } => {
                     if let Some(t) = of_texture(src) {
                         need(&t, twin::DEPTH, false);
                     }
-                    (None, None, Some(dst), None)
+                    (None, None, Some(dst))
                 }
                 Cmd::CopyTextureToBuffer { src, .. } => {
                     if let Some(t) = of_texture(src) {
                         need(&t, twin::DEPTH, false);
                     }
-                    (None, None, None, None)
+                    (None, None, None)
                 }
-                Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst), None),
+                Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
-                Cmd::Ambient { .. } => (None, None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::Layouts(_) => (None, None, None, None),
+                Cmd::Ambient { .. } => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
             // write (a draw's depth state is not looked at: at worst one copy more).
@@ -4876,82 +4786,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 });
             }
-            // Views the shaders take from the heap themselves, which no table names
-            // (`Binding::heap_access`): the entry at a fixed index, and at indices a shader
-            // computes, every entry of the heap that shows a twinned depth texture. Before, such
-            // uses moved nothing: a read of a twin plane after draws into its depth texture read
-            // what compute had left there, and a depth-format read after compute wrote the twin
-            // read the depth texture from before.
-            // `BAREMETAL_TWIN_HEAP_USES=0`: not these uses, as before (to compare runs).
-            let tabled = pushed.get();
-            static HEAP_USES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if let (Some(b), Some(h)) = (binding, heap)
-                && h.kind == HeapKind::Resource
-                && *HEAP_USES.get_or_init(|| std::env::var_os("BAREMETAL_TWIN_HEAP_USES").is_none_or(|v| v != "0"))
-            {
-                let of_key = |key: &usize| twins.get(key).and_then(Option::as_ref).filter(|t| !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)));
-                for stage in std::iter::once(&b.heap_access).chain(b.ps_heap_access.as_ref()) {
-                    for elem in &stage.bounded {
-                        let StageHeapElem::Fixed { index, writes } = *elem else { continue };
-                        let index = index as usize;
-                        if let Some(t) = h.depth_srvs.borrow().get(&index).and_then(of_key) {
-                            need(t, twin::DEPTH, false);
-                        }
-                        if let Some(t) = h.twin_srvs.borrow().get(&index).and_then(of_key) {
-                            need(t, twin::TWIN, false);
-                        }
-                        if let Some(t) = h.twin_uavs.borrow().get(&index).and_then(of_key) {
-                            need(t, twin::TWIN, writes);
-                        }
-                    }
-                    if !stage.unbounded {
-                        continue;
-                    }
-                    let shown = match shown.iter().position(|(p, _)| std::ptr::eq(*p, &**h)) {
-                        Some(i) => &shown[i].1,
-                        None => {
-                            shown.push((&**h as *const _, Self::twins_shown(h, &twins)));
-                            &shown.last().expect("just pushed").1
-                        }
-                    };
-                    // A write through a computed index may hit any entry: every twin with a plane's
-                    // unordered view in the heap may be written, and becomes the newer side when the
-                    // stage has a 2D texture write handle the host cannot place (a buffer, 1D or 3D
-                    // handle cannot show a plane: `StageHeapAccess::unbounded_texture_writes`). Its
-                    // depth texture is then copied back before its next depth use.
-                    // Each use only while the layout of a plane its entries show allows it
-                    // (`Twin::layout`, per plane, from the title's barriers): reads through a
-                    // shader resource view in one that allows reads, unordered access in one that
-                    // allows it. A view of a texture in another layout cannot be used, on D3D12 as
-                    // on the console. Without this, a twin left in an unordered access layout went
-                    // back and forth between a stage that may write it and one that may read its
-                    // depth. A barrier can move the stencil alone (to unordered access, for an
-                    // `R8_UINT` view of its twin plane) while the depth stays a depth target: so
-                    // the stencil plane's unordered views follow the stencil's layout, and views of
-                    // the depth texture itself, whose plane the host does not follow, both.
-                    let writes = stage.unbounded_texture_writes;
-                    for (t, [depth_planes, read_planes, write_planes]) in shown {
-                        if target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)) {
-                            continue;
-                        }
-                        let depth_read = t.allows(*depth_planes) & LAYOUT_READS != 0;
-                        let twin_read = t.allows(*read_planes) & LAYOUT_READS != 0;
-                        let twin_write = t.allows(*write_planes) & LAYOUT_WRITES != 0;
-                        // A depth-format view, or a colour view of the depth texture (the plane).
-                        if depth_read {
-                            need(t, twin::DEPTH, false);
-                        }
-                        if twin_read || twin_write {
-                            let written = twin_write && writes;
-                            need(t, twin::TWIN, written);
-                            if written {
-                                t.heap_written.set(true);
-                            }
-                        }
-                    }
-                }
-            }
-            self.twin_heap_copies.set(self.twin_heap_copies.get() + (pushed.get() - tabled) as u64);
             if !out.is_empty() {
                 // `BAREMETAL_TRACE_TWIN=1`: each copy, and the kind of command it is for.
                 if env_set!("BAREMETAL_TRACE_TWIN") {
@@ -4970,7 +4804,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 pre[k] = out;
             }
         }
-        set_layouts(after);
         pre
     }
 
@@ -5199,7 +5032,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(target_os = "macos")]
             Cmd::Ambient { .. } => {}
-            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier | Cmd::Layouts(_) => {}
+            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier => {}
         }
         Ok(p)
     }
@@ -5282,10 +5115,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut cut: Vec<bool> = Vec::new();
         let mut cmd_barriers: Vec<bool> = Vec::new();
         let mut pending_barrier = false;
-        // The texture layouts the title's barriers give before each kept command (`Cmd::Layouts`),
-        // and those after the last one.
-        let mut cmd_layouts: Vec<Vec<LayoutChange>> = Vec::new();
-        let mut pending_layouts: Vec<LayoutChange> = Vec::new();
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);
@@ -5312,10 +5141,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for (ci, c) in l.cmds.iter().enumerate() {
             if matches!(c, Cmd::Barrier) {
                 pending_barrier = true;
-                continue;
-            }
-            if let Cmd::Layouts(v) = c {
-                pending_layouts.extend_from_slice(v);
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -5362,7 +5187,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     cmd_barriers.push(std::mem::take(&mut pending_barrier));
-                    cmd_layouts.push(std::mem::take(&mut pending_layouts));
                     // The other records of an `ExecuteIndirect`: the same preparation, each with
                     // its own record (and count index), as if recorded one by one.
                     let more = self.more_records(c, &p);
@@ -5373,7 +5197,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Ok(q) => {
                                 cut.push(false);
                                 cmd_barriers.push(false);
-                                cmd_layouts.push(Vec::new());
                                 cmds.push(c);
                                 preps.push(q);
                             }
@@ -5424,7 +5247,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             #[cfg(target_os = "macos")]
                             Cmd::Ambient { .. } => "ambient",
                             Cmd::Barrier => "barrier",
-                            Cmd::Layouts(_) => "layouts",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
                         let key = format!("{kind}: {e}");
@@ -5459,7 +5281,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
         // Depth textures with a writable twin: before each command, the copies that bring the
         // side it uses up to date (`super::twin`), in a pass of their own.
-        let pre = self.twin_copies_before(&cmds, &cmd_layouts, &pending_layouts, &mut cut);
+        let pre = self.twin_copies_before(&cmds, &mut cut);
 
         // From here to the backend: the kept commands grouped into passes (`build`).
         #[cfg(target_os = "macos")]
@@ -5485,7 +5307,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } => Group::Ambient(i),
-                Cmd::Barrier | Cmd::Layouts(_) => unreachable!(),
+                Cmd::Barrier => unreachable!(),
             });
             i = j;
         }

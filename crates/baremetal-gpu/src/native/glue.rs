@@ -951,15 +951,6 @@ pub(crate) fn drain_barrier_owned(t: &mut MetalTitle) {
     }
 }
 
-/// Resource `resource` was made in a layout (or state) that allows `access` (`LAYOUT_READS`,
-/// `LAYOUT_WRITES`): where its depth twin, if it gets one, starts.
-pub(crate) fn created_layout(resource: This, access: u8) {
-    if resource.is_null() {
-        return;
-    }
-    with_title_kind(Metric::HoldResource, |t| t.host.note_created_layout(resource as usize, access));
-}
-
 /// A texture made in layout `UNDEFINED` (`create_at_address`): GPU-owned from creation, before
 /// any view realizes it, so it never shares a memory-watched copy (`identical_copy`).
 pub(crate) fn created_gpu_owned(resource: This) {
@@ -2445,19 +2436,6 @@ pub(crate) fn set_pipeline(this: This, pipeline: This) {
     with_plain_list(this, |l| l.pipeline = pipeline as usize);
 }
 
-/// The texture layouts a barrier gives (`Cmd::Layouts`): each title texture, the planes the
-/// barrier moves, and what their new layout allows.
-pub(crate) fn layouts(this: This, layouts: &[super::list::LayoutChange]) {
-    if layouts.is_empty() {
-        return;
-    }
-    // Not joined across a command the list's own recording keeps to merge in here.
-    with_plain_list(this, |l| {
-        let join = !l.fast.has_cmd_at(l.done.len(), l.list.cmds_len());
-        l.list.layouts(layouts, join)
-    });
-}
-
 pub(crate) fn barrier(this: This) {
     with_plain_list(this, |l| {
         if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || !l.list.ends_with_barrier() {
@@ -3281,9 +3259,9 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let [capped_dispatch, capped_draw, capped_mesh] = super::list::capped();
     let bvh_builder_skipped = BVH_BUILDER_SKIPPED.load(Ordering::Relaxed);
     let put_off = PUT_OFF_DRAWS.load(Ordering::Relaxed);
-    let (r, heap_cleared, [dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, twin_copies, twin_heap_copies, twin_heap_write_copies], metal_mb) = with_title(|t| {
+    let (r, heap_cleared, [dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, twin_copies], metal_mb) = with_title(|t| {
         let h = &t.host;
-        (h.backend.residency_counts(), h.cleared(), [h.unset_roots(), h.unmapped(), h.failed(), h.typed_views(), h.resource_heaps() as u64, h.twin_copies(), h.twin_heap_copies(), h.twin_heap_write_copies()], baremetal_backend::backend::ComputeBackend::allocated_bytes(&h.backend) >> 20)
+        (h.backend.residency_counts(), h.cleared(), [h.unset_roots(), h.unmapped(), h.failed(), h.typed_views(), h.resource_heaps() as u64, h.twin_copies()], baremetal_backend::backend::ComputeBackend::allocated_bytes(&h.backend) >> 20)
     })
     .unwrap_or_default();
     // Where the memory is when command buffers stall (#79): Metal's own count and the process footprint.
@@ -3291,7 +3269,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let footprint_mb = baremetal_platform::mem::footprint() >> 20;
     #[cfg(not(target_os = "macos"))]
     let footprint_mb = 0usize;
-    tracing::info!(frame, recorded, encoded, no_pipeline, put_off, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, mesh_drawn, mesh_split_drawn, mesh_refused_over_limit, mesh_refused_conversion, mesh_refused_no_pipeline, bvh_builder_skipped, twin_copies, twin_heap_copies, twin_heap_write_copies, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, capped_dispatch, capped_draw, capped_mesh, "native draws so far");
+    tracing::info!(frame, recorded, encoded, no_pipeline, put_off, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, mesh_drawn, mesh_split_drawn, mesh_refused_over_limit, mesh_refused_conversion, mesh_refused_no_pipeline, bvh_builder_skipped, twin_copies, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, capped_dispatch, capped_draw, capped_mesh, "native draws so far");
     let totals = DROP_TOTALS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if !totals.is_empty() {
         let by: Vec<String> = totals.iter().map(|(what, why, n)| format!("{n} {what}{}{why}", if why.is_empty() { "" } else { ": " })).collect();
