@@ -194,8 +194,8 @@ pub(crate) fn segments(this: This) -> Vec<std::sync::Arc<crate::host::HostList>>
 static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Lists reset or released while a queue still held some of their host
-/// lists: D3D12 lets a list be reset as soon as it is submitted (Grand
-/// Theft Auto VI does, 0-21 times a world frame).
+/// lists: D3D12 lets a list be reset as soon as it is submitted (the
+/// title does, 0-21 times a world frame).
 static EARLY_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Cuts and early resets since the last call (the frame line).
