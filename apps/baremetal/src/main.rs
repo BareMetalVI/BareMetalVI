@@ -183,7 +183,8 @@ fn save_pipelines_at_exit() {
         fn atexit(f: extern "C" fn()) -> i32;
     }
     extern "C" fn at_exit() {
-        baremetal_gpu::native::write_log::log_shadow_totals(true);
+        // The formatter's thread-local buffer can already be destroyed.
+        baremetal_gpu::native::write_log::stop_shadow_reporting();
         save_pipelines_before_exit();
     }
     // SAFETY: libSystem's `atexit` with a function that does not unwind.
@@ -265,6 +266,8 @@ fn stop_gpu_on_signals() {
         let (in_flight, left) =
             baremetal_gpu::stop_gpu(std::time::Duration::from_secs(3), std::time::Duration::from_secs(20));
         tracing::warn!(in_flight, left, "stopped the GPU's work; exiting");
+        // Report on this live thread before libc begins teardown.
+        baremetal_gpu::native::write_log::log_shadow_totals(true);
         // Before `exit`, so before C++ statics are torn down; the `atexit` call then does nothing.
         save_pipelines_before_exit();
         baremetal_gpu::native::silent::flush();

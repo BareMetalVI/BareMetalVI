@@ -2,11 +2,13 @@
 //! remain authoritative. Producers never take the title lock or call the HLE from here.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-const CHANGES_KEPT: usize = 16_384;
+// The first 180 s run published 536,983 records, including 41,400 in one
+// sampling interval. A cold texture may go many frames between observations.
+const CHANGES_KEPT: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Space {
@@ -48,13 +50,27 @@ struct Event {
     source: Source,
 }
 
-#[derive(Default)]
 pub struct WriteLog {
     entries: Mutex<VecDeque<Event>>,
     published: AtomicU64,
+    limit: usize,
+}
+
+impl Default for WriteLog {
+    fn default() -> Self {
+        Self::new(CHANGES_KEPT)
+    }
 }
 
 impl WriteLog {
+    fn new(limit: usize) -> Self {
+        Self {
+            entries: Mutex::new(VecDeque::new()),
+            published: AtomicU64::new(0),
+            limit,
+        }
+    }
+
     pub fn cursor(&self) -> u64 {
         self.published.load(Ordering::Acquire)
     }
@@ -69,7 +85,7 @@ impl WriteLog {
         let time = Instant::now();
         for range in ranges {
             seq += 1;
-            if entries.len() == CHANGES_KEPT {
+            if entries.len() == self.limit {
                 entries.pop_front();
             }
             entries.push_back(Event {
@@ -85,7 +101,7 @@ impl WriteLog {
     /// Sorted, merged ranges after the cursor. A gap in history makes the answer unknown.
     pub fn since(&self, cursor: u64) -> Option<Vec<Range>> {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ranges: Vec<_> = events_after(&entries, cursor)?
+        let mut ranges: Vec<_> = events_between(&entries, cursor, u64::MAX)?
             .map(|event| event.range)
             .collect();
         drop(entries);
@@ -109,24 +125,24 @@ impl WriteLog {
             return Ok(None);
         }
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let events = events_after(&entries, after).ok_or(())?;
+        let mut events = events_between(&entries, after, through).ok_or(())?;
         Ok(events
-            .skip_while(|e| e.seq > through)
             .find(|e| ranges.iter().any(|range| e.range.overlaps(*range)))
             .copied())
     }
 }
 
-fn events_after(entries: &VecDeque<Event>, cursor: u64) -> Option<impl Iterator<Item = &Event>> {
-    if entries.front().is_some_and(|first| cursor < first.seq - 1) {
-        return None;
-    }
-    Some(
-        entries
-            .iter()
-            .rev()
-            .take_while(move |event| event.seq > cursor),
-    )
+// The ring keeps contiguous sequence numbers. Slice directly to the requested
+// window so delayed probes do not walk the newer records before matching.
+fn events_between(
+    entries: &VecDeque<Event>,
+    after: u64,
+    through: u64,
+) -> Option<impl Iterator<Item = &Event>> {
+    let base = entries.front().map_or(0, |first| first.seq - 1);
+    let start = after.checked_sub(base)?.min(entries.len() as u64) as usize;
+    let end = through.saturating_sub(base).min(entries.len() as u64) as usize;
+    Some(entries.range(start..end.max(start)).rev())
 }
 
 pub fn enabled() -> bool {
@@ -378,11 +394,36 @@ impl Stats {
 static STATS: Mutex<Option<Stats>> = Mutex::new(None);
 static LAST_MISS: Mutex<Option<Instant>> = Mutex::new(None);
 
+#[derive(Default)]
+struct ShadowOutput(AtomicBool);
+
+impl ShadowOutput {
+    fn close(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn emit(&self, log: impl FnOnce()) {
+        if !self.0.load(Ordering::Acquire) {
+            log();
+        }
+    }
+}
+
+static SHADOW_OUTPUT: ShadowOutput = ShadowOutput(AtomicBool::new(false));
+
+/// libc can run exit callbacks after destroying the tracing formatter's TLS.
+pub fn stop_shadow_reporting() {
+    SHADOW_OUTPUT.close();
+}
+
 /// Periodic lines are cumulative too, so a timed stop still leaves usable numbers.
 pub fn log_shadow_totals(final_line: bool) {
-    if !shadow_enabled() {
-        return;
+    if shadow_enabled() {
+        SHADOW_OUTPUT.emit(|| emit_shadow_totals(final_line));
     }
+}
+
+fn emit_shadow_totals(final_line: bool) {
     let mut guard = STATS.lock().unwrap_or_else(|e| e.into_inner());
     let stats = guard.get_or_insert_with(Stats::new);
     if !final_line && stats.last_log.elapsed().as_secs() < 1 {
@@ -421,26 +462,93 @@ mod tests {
 
     #[test]
     fn concurrent_notes_publish_contiguous_sequences_and_overflow() {
-        let log = WriteLog::default();
+        let limit = 32;
+        let log = WriteLog::new(limit);
         std::thread::scope(|s| {
             for i in 0..4 {
                 let log = &log;
                 s.spawn(move || {
-                    for _ in 0..CHANGES_KEPT / 4 + 1 {
+                    for _ in 0..limit / 4 + 1 {
                         log.note(range(Space::Title, i, 1), Source::PoolMap);
                     }
                 });
             }
         });
-        assert_eq!(log.cursor(), CHANGES_KEPT as u64 + 4);
+        assert_eq!(log.cursor(), limit as u64 + 4);
         let entries = log.entries.lock().unwrap();
-        for (i, e) in events_after(&entries, 4).unwrap().enumerate() {
+        for (i, e) in events_between(&entries, 4, log.cursor())
+            .unwrap()
+            .enumerate()
+        {
             assert_eq!(e.seq, log.cursor() - i as u64);
         }
         drop(entries);
         assert_eq!(log.since(3), None);
         assert!(log.since(4).is_some());
         assert_eq!(log.latest(3, log.cursor(), &[]).err(), Some(()));
+    }
+
+    #[test]
+    fn a_delayed_probe_searches_only_its_retained_sequence_window() {
+        let log = WriteLog::new(4);
+        let texture = range(Space::Title, 0x1000, 16);
+        for source in [
+            Source::PoolUnmap,
+            Source::DirectStorage,
+            Source::PoolMap,
+            Source::ReadFile,
+            Source::ReadFile,
+        ] {
+            log.note(texture, source);
+        }
+        assert_eq!(
+            log.latest(1, 3, &[texture]).unwrap().unwrap().source,
+            Source::PoolMap
+        );
+        assert!(log.latest(0, 3, &[texture]).is_err());
+        assert!(log.latest(5, 8, &[texture]).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_shutdown_hook_skips_the_formatter_after_thread_local_destruction() {
+        use std::cell::RefCell;
+
+        struct ExitHook(Option<Box<dyn FnOnce()>>);
+
+        impl Drop for ExitHook {
+            fn drop(&mut self) {
+                if let Some(hook) = self.0.take() {
+                    hook();
+                }
+            }
+        }
+
+        thread_local! {
+            static HOOK: RefCell<ExitHook> = const { RefCell::new(ExitHook(None)) };
+            static FORMATTER: String = const { String::new() };
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let output = ShadowOutput::default();
+            let mut emitted = false;
+            output.emit(|| emitted = true);
+            assert!(emitted);
+            HOOK.with(|hook| {
+                hook.borrow_mut().0 = Some(Box::new(move || {
+                    let destroyed = FORMATTER.try_with(|_| ()).is_err();
+                    output.close();
+                    let mut called = false;
+                    output.emit(|| called = true);
+                    tx.send((destroyed, called)).unwrap();
+                }));
+            });
+            // TLS destructors run in reverse initialization order.
+            FORMATTER.with(|_| ());
+        })
+        .join()
+        .unwrap();
+        assert_eq!(rx.recv().unwrap(), (true, false));
     }
 
     #[test]
