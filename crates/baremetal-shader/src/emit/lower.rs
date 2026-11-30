@@ -24,6 +24,7 @@ use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source, USER
 use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
 mod bvh;
+mod lds_prefix;
 mod halves;
 mod console;
 mod predicate;
@@ -19939,6 +19940,7 @@ pub(crate) fn barrier_reads(p: &Program, st: &Structured, cs: &crate::native::Co
                 Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. }
             )
     };
+    let prefix = std::cell::OnceCell::new();
     let mut out = Set::default();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
@@ -19955,8 +19957,15 @@ pub(crate) fn barrier_reads(p: &Program, st: &Structured, cs: &crate::native::Co
                 other.insts.iter().enumerate().all(|(j, w)| {
                     !writes_lds(w)
                         || phase(q, j).is_some_and(|m| m & n == 0)
-                        || bytes(w).is_some_and(|(at, size)| at + size <= word || word + 4 <= at)
+                        || bytes(w).is_some_and(|(at, size)| {
+                            at.checked_add(size).is_some_and(|end| {
+                                end <= word || word.checked_add(4).is_some_and(|end| end <= at)
+                            })
+                        })
                         || span(w).is_some_and(|(first, end)| end <= u64::from(word) || u64::from(word) + 4 <= first)
+                        || super::lockstep::GROUP_LOOPS.get()
+                            && prefix.get_or_init(|| lds_prefix::Prefix::new(p, st, cs, &defs))
+                                .misses(q, j, n.trailing_zeros(), word)
                 })
             });
             if ok {

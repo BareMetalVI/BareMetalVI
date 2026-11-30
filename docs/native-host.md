@@ -650,6 +650,23 @@ The first-chance log (`seh::dispatch`) shows a breakpoint's `rip` as the `int3` 
 
 Moved to [native-host-2.md](native-host-2.md#sweeping-a-shader-corpus) (the corpus, the sweep, its result cache and `compare.sh`).
 
+## Shared loop bounds in lockstep compute (#288)
+
+The last lockstep retry can prove that every wave reads the same loop bound from group-shared
+memory (LDS) even when the loop overwrites that word on a later trip. For a read in barrier
+phase N, each block has a minimum number of barriers from entry. A store beyond N cannot race
+the read. At a scalar join, only incoming edges reachable by N contribute to the address range.
+This distinction matters on the first trip, where the induction variable still has its initial value.
+
+A guarded vector address is usable only for lanes that executed its definition on the same visit.
+The proof checks both offsets of a strided two-word store and gives up if a byte address could
+wrap. A synthetic two-wave group reads its bound, changes the store address after a barrier,
+and reports the final value and trip count. A first-trip store that overlaps the bound is refused.
+
+The loop barriers in `0f6e2b2e2dd4b4f8` and `15a505084f355e59` pass this check. Both programs
+then reach the separate refusal “a descriptor outside the heaps”. The four locally checked
+programs whose loop bound comes from a buffer still fail the barrier check.
+
 ## Lane masks joined with data
 
 A lane mask joined at a block entry with a register that holds data on one edge (the BVH walks

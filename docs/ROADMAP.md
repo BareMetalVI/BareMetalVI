@@ -48,7 +48,7 @@ Updated 28 November 2026. The roadmap is the issue tracker: every open problem i
 - [#128](../../../issues/128) Texture sync under the host lock: uploads, segments built twice and per-submission keep passes (~19-36 ms a world frame)
 - [#183](../../../issues/183) World compute aa1673493f23f77b refused: 33,792 bytes of threadgroup memory is over Metal's 32 KiB
 - [#184](../../../issues/184) Diagnostics gaps: refused mesh draws aren't attributed per pipeline, translation timing has no hash, profile keys mix device/list/queue slots
-- [#288](../../../issues/288) Lockstep: title barriers in loops whose trip count can't be proved alike across the group (17 programs)
+- [#288](../../../issues/288) Lockstep: title barriers in loops with a shared trip count (four of the original 17 now unroll, and two sorting programs reach a descriptor refusal)
 
 ## Not yet ranked
 

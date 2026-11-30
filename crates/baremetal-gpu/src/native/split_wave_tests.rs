@@ -4198,6 +4198,71 @@ fn a_barrier_loop_counted_to_a_user_sgpr_runs_as_a_loop_and_sums_its_vote_on_the
 }
 
 #[test]
+fn a_loop_can_overwrite_its_shared_trip_count_after_the_first_barrier() {
+    // Lane 0 initializes the bound to three. On the first trip it stores the vote
+    // at byte 8; only after that barrier does the address change to byte 0.
+    // Each group reports the last vote (34) plus its completed trip count.
+    let words = [
+        0xBEA1_0380, // s_mov_b32 s33, 0
+        0xBEA2_0388, // s_mov_b32 s34, 8
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0283, // v_mov_b32 v2, 3
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0xD834_0000, 0x0000_0201, // ds_write_b32 v1, v2
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000, 0x0300_0001, // ds_read_b32 v3, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E46_0503, // v_readfirstlane_b32 s35, v3
+        0x7E0A_0222, // v_mov_b32 v5, s34
+        0xBE9C_047E, // s_mov_b64 s[28:29], exec
+        0x7DA8_00A8, // v_cmpx_gt_u32 40, v0
+        0xBF88_0006, // s_cbranch_execz skip write
+        0x7D82_0085, // v_cmp_lt_u32 vcc_lo, 5, v0
+        0xBE86_106A, // s_bcnt1_i32_b64 s6, vcc
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0xD834_0000, 0x0000_0205, // ds_write_b32 v5, v2
+        0xBEFE_041C, // s_mov_b64 exec, s[28:29]
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0xBEA2_0380, // s_mov_b32 s34, 0
+        0x8121_8121, // s_add_i32 s33, s33, 1
+        0xBF06_2321, // s_cmp_eq_u32 s33, s35
+        0xBF84_FFEF, // s_cbranch_scc0 loop
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0xD8D8_0000, 0x0200_0001, // ds_read_b32 v2, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A04_0421, // v_add_nc_u32 v2, s33, v2
+        0x7E02_0205, // v_mov_b32 v1, s5
+        0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+        0xDC70_8000, 0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    let options = shaders::options();
+    let rsrc2 = 1 << 15 | 1 << 7; // LDS and group id x in s5.
+    let mut overlaps = words;
+    overlaps[1] = 0xBEA2_0380; // s_mov_b32 s34, 0: the first write may race the bound read.
+    let err = try_translate_wave(&overlaps, 5, rsrc2, 128, true, options).expect_err("overlapping first trip");
+    assert!(err.to_string().contains("may reach unevenly"), "{err}");
+    let cs = try_translate_wave(&words, 5, rsrc2, 128, true, options).expect("phase-separated writes");
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "shared loop bound") else { panic!("pipeline: {:?}", t.shaders) };
+    let [lo, hi] = halves(VA_A + 0x4_0000);
+    let mut list = NativeList::default();
+    list.set_compute_pipeline(&pso);
+    list.set_compute_root_constants(0, &[0, 0, lo, hi, 0]);
+    list.dispatch(4096, 1, 1).unwrap();
+    super::run(&t.host, &[&list]);
+    assert_eq!(t.shaders.refusals(), 0);
+    for (group, result) in f.get(DST, 4096).into_iter().enumerate() {
+        assert_eq!(result, 37, "group {group}");
+    }
+}
+
+#[test]
 fn barrier_loops_that_halve_their_counter_are_unrolled_and_sum_their_vote_each_trip_on_the_gpu() {
     // The loop above with a counter halved each trip, as group reductions do (#288): from 512 by
     // `s_lshr_b32` until it is 0 (10 trips, more than the 8 the unroller took before), and from 48
