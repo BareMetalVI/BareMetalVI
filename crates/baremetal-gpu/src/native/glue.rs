@@ -709,6 +709,12 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
     assert!(w.idle(), "idle again once the results are taken");
 }
 
+/// `BAREMETAL_NATIVE_CENSUS_ONCE=1` (#128): the descriptor census (`keep_named`) runs at one
+/// submission a frame instead of at each ([`super::census`]).
+fn census_once() -> bool {
+    baremetal_core::env_on!("BAREMETAL_NATIVE_CENSUS_ONCE")
+}
+
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
@@ -755,10 +761,27 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 }
             }
             if t.names_wanted() {
-                let segs = segments(t);
-                named = t.keep_named(segs.iter().map(|(l, _)| l));
-                t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+                if census_once() {
+                    // `BAREMETAL_NATIVE_CENSUS_ONCE`: one submission a frame takes the census;
+                    // its names stay kept until the next one.
+                    if let Some(old) = t.census_due(presents()) {
+                        t.let_named_go(old);
+                        let segs = segments(t);
+                        let kept = t.keep_named(segs.iter().map(|(l, _)| l));
+                        t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+                        t.census_keep(kept);
+                    } else {
+                        super::list_local::keep_heap_draw_sources_for_lists(t, lists);
+                    }
+                } else {
+                    let segs = segments(t);
+                    named = t.keep_named(segs.iter().map(|(l, _)| l));
+                    t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+                }
             } else {
+                if census_once() {
+                    t.census_release();
+                }
                 super::list_local::keep_heap_draw_sources_for_lists(t, lists);
             }
             if let Some(w) = worker {
