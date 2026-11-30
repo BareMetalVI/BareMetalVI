@@ -1332,6 +1332,15 @@ Notes:
   first lane's value, as before. Test:
   `emit::tests::a_helper_lane_reads_its_own_value_under_a_narrowed_first_lane_read`. No program
   in the 21,579-shader world corpus reaches this path today.
+* **Mesh programs (#147).** A wave64 mesh program's read in a block every thread runs once
+  (`mesh_first_lane`, see "The G-buffer's shards" in `native-host.md`) took the lanes on as
+  every thread. A scalar result takes no guard in `Lower::valu`, so the exchange got none, and
+  under a narrowed EXEC each host wave read its first thread. It now takes the instruction's
+  guard (`Lower::guard`). On Metal, a group whose EXEC is lane 2 read lane 0's index:
+  `mesh_tests::a_mesh_first_lane_read_under_a_narrowed_exec_reads_the_first_lane_on` (nothing
+  drawn before, the whole target now). Neither this nor the lane reads of "A lane mask read after
+  a loop its lanes leave apart" (#147) is in the 19,104-shader corpus of 29 November: against
+  `dev` a84366f5, no output changed and nothing was newly refused or translated.
 
 ### A guarded write that keeps a value with no DXIL form
 
@@ -1510,6 +1519,13 @@ wave32 compute program with lockstep (`lockstep::fits`), and both read the conso
 
 * **guess:** in a lane outside EXEC, a VALU instruction's mask result (a compare's bit, a carry) is
   0. This is the RDNA 2 ISA's reading for compares (VOPC), taken here for carries too.
+* A lane read (`v_readlane_b32`, `v_readfirstlane_b32`) writes the same value in every lane,
+  outside EXEC too, so it is no such result (#147). A spill read back (`restored`) has the bit of
+  the SGPR spilled; any other lane read is not known. Before, both were taken as 0. So `~EXEC`
+  spilled, read back and gathered (`s_or s8, s8, s10`) in the loop was taken as kept, and on
+  Metal every lane read 0 where the console gives 1 to the lanes that left before the last pass.
+  The gathered exits spilled and read back were refused, though a lane that has left keeps its
+  bit; they now translate on the fast path.
 
 Tests: `lower::tests::a_mask_read_after_a_loop_its_lanes_leave_apart_is_refused` (refused as
 data; translated with EXEC put back from the gathered mask, for a copy after the loop, and for a
@@ -1526,6 +1542,10 @@ which the first version translated). On Metal, `split_wave_tests`:
   after the loop, 32 lanes, retried with lockstep: the lanes that left early write. No lane
   wrote before (found in review of the first version, which checked only data, `v_cndmask` and
   carry-in reads).
+* `a_mask_read_back_from_a_spill_in_a_loop_lanes_leave_apart_is_the_waves` (#147): `~EXEC`
+  read back and gathered, retried with lockstep, reads 1 in the lanes that left before the last
+  pass (0 in every lane before); the gathered exits read back stay on the fast path and read 1.
+  Translator test: `lower::tests::a_mask_restored_from_a_spill_in_a_loop_its_lanes_leave_apart_is_the_spilled_ones`.
 
 ### 16-bit accesses at a dword's last byte
 
