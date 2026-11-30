@@ -2062,9 +2062,11 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
 /// `ClearUnorderedAccessViewUint` / `...Float` of the view at descriptor slot `cpu` (ignored on
 /// the native host before): a texture view's level is cleared as a render pass's load action
 /// does, if the texture is also a render target; a depth texture's on the plane of its
-/// writable twin the view names; a buffer view is filled, when the value is one byte repeated
-/// (what a fill can write). The title was not seen calling these in its first world
-/// frames (2026-11-27), so this is exercised by the GPU test only.
+/// writable twin the view names; a buffer view is filled, when its element is one byte repeated
+/// (what a fill can write). The uint clear copies each value's low bits into its channel, with
+/// no format conversion (D3D12): [`uint_clear_color`], [`buffer_clear_byte`]. The title was not
+/// seen calling these in its first world frames (2026-11-27), so this is exercised by the GPU
+/// tests only.
 /// shortcut: the whole view, whatever the rectangles; slice 0 of an array; a texture that is
 /// unordered access alone is not cleared (`NativeHost::unordered_clear_target`).
 pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: bool) {
@@ -2094,20 +2096,198 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
             }
         }
         match target {
-            super::host::ClearTarget::Texture(texture) => {
-                let color = if float { values.map(f32::from_bits) } else { values.map(|v| v as f32) };
-                l.list.clear_render_target(&texture, color);
+            super::host::ClearTarget::Texture(texture, _) if float => {
+                l.list.clear_render_target(&texture, values.map(f32::from_bits));
             }
-            super::host::ClearTarget::Buffer(addr, len) => {
-                let bytes = values[0].to_le_bytes();
-                if bytes.iter().all(|&b| b == bytes[0]) {
-                    l.list.fill(addr, len, bytes[0]);
-                } else {
-                    warn_once("an unordered access clear of a buffer to a value that is not one byte repeated: not done");
-                }
-            }
+            super::host::ClearTarget::Texture(texture, format) => match format.and_then(|f| uint_clear_color(f, values)) {
+                Some(color) => l.list.clear_render_target_exact(&texture, color),
+                None => warn_once("an unordered access uint clear of a texture whose format no clear colour sets to those bits: not done"),
+            },
+            super::host::ClearTarget::Buffer(addr, len) => match buffer_clear_byte(&view, values, float) {
+                Some(byte) => l.list.fill(addr, len, byte),
+                None => warn_once("an unordered access clear of a buffer to an element that is not one byte repeated: not done"),
+            },
         }
     });
+}
+
+/// How a host format's channels hold their values ([`clear_channels`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Channels {
+    Uint,
+    Unorm,
+    Snorm,
+    Float,
+}
+
+/// The kind and bit widths (red to alpha, 0 for a channel the format lacks) of `format`'s
+/// channels, for the formats whose channels a clear colour can set to any bits; `None` for the
+/// rest (sRGB, BGRA order, packed and shared-exponent floats, depth, compressed).
+fn clear_channels(format: baremetal_backend::resources::Format) -> Option<(Channels, [u32; 4])> {
+    use baremetal_backend::resources::Format::*;
+    use Channels::*;
+    Some(match format {
+        R8Uint => (Uint, [8, 0, 0, 0]),
+        Rg8Uint => (Uint, [8, 8, 0, 0]),
+        Rgba8Uint => (Uint, [8; 4]),
+        R16Uint => (Uint, [16, 0, 0, 0]),
+        Rg16Uint => (Uint, [16, 16, 0, 0]),
+        Rgba16Uint => (Uint, [16; 4]),
+        R32Uint => (Uint, [32, 0, 0, 0]),
+        Rg32Uint => (Uint, [32, 32, 0, 0]),
+        Rgba32Uint => (Uint, [32; 4]),
+        Rgb10a2Uint => (Uint, [10, 10, 10, 2]),
+        R8Unorm => (Unorm, [8, 0, 0, 0]),
+        Rg8Unorm => (Unorm, [8, 8, 0, 0]),
+        Rgba8Unorm => (Unorm, [8; 4]),
+        R16Unorm => (Unorm, [16, 0, 0, 0]),
+        Rg16Unorm => (Unorm, [16, 16, 0, 0]),
+        Rgba16Unorm => (Unorm, [16; 4]),
+        Rgb10a2Unorm => (Unorm, [10, 10, 10, 2]),
+        R8Snorm => (Snorm, [8, 0, 0, 0]),
+        Rg8Snorm => (Snorm, [8, 8, 0, 0]),
+        Rgba8Snorm => (Snorm, [8; 4]),
+        R16Snorm => (Snorm, [16, 0, 0, 0]),
+        Rg16Snorm => (Snorm, [16, 16, 0, 0]),
+        Rgba16Snorm => (Snorm, [16; 4]),
+        R16Float => (Float, [16, 0, 0, 0]),
+        Rg16Float => (Float, [16, 16, 0, 0]),
+        Rgba16Float => (Float, [16; 4]),
+        R32Float => (Float, [32, 0, 0, 0]),
+        Rg32Float => (Float, [32, 32, 0, 0]),
+        Rgba32Float => (Float, [32; 4]),
+        _ => return None,
+    })
+}
+
+/// The clear colour that leaves the low bits of each of `values` in its channel of a `format`
+/// texel, as `ClearUnorderedAccessViewUint` does (D3D12: the lowest n bits of each value, n the
+/// channel's width, no format conversion): an integer channel's bits as an integer (a double
+/// holds every 32-bit one), a normalized or float channel's as the value they encode, which
+/// Metal's clear writes back as those bits. `None` for a format [`clear_channels`] does not
+/// know.
+/// shortcut: a signed normalized channel's most negative pattern (0x80 for 8 bits) becomes the
+/// next one, -1.0 either way through a normalized view; a float NaN's payload is Metal's to keep.
+pub(crate) fn uint_clear_color(format: baremetal_backend::resources::Format, values: [u32; 4]) -> Option<[f64; 4]> {
+    let (kind, widths) = clear_channels(format)?;
+    let mut color = [0.0; 4];
+    for ((c, v), n) in color.iter_mut().zip(values).zip(widths) {
+        if n == 0 {
+            continue;
+        }
+        let bits = low_bits(v, n);
+        *c = match kind {
+            Channels::Uint => f64::from(bits),
+            Channels::Unorm => f64::from(bits) / f64::from((1u32 << n) - 1),
+            Channels::Snorm => {
+                let max = (1i32 << (n - 1)) - 1;
+                // The low n bits, sign-extended.
+                let signed = ((bits << (32 - n)) as i32) >> (32 - n);
+                f64::from(signed.max(-max)) / f64::from(max)
+            }
+            Channels::Float if n == 32 => f64::from(f32::from_bits(bits)),
+            Channels::Float => half_to_f64(bits as u16),
+        };
+    }
+    Some(color)
+}
+
+/// The low `n` bits of `v` (none for 0).
+fn low_bits(v: u32, n: u32) -> u32 {
+    if n >= 32 { v } else { v & ((1 << n) - 1) }
+}
+
+/// The value of half float `h`, exactly.
+fn half_to_f64(h: u16) -> f64 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let man = f64::from(h & 0x3ff);
+    sign * match (h >> 10) & 0x1f {
+        0 => man * 2f64.powi(-24),
+        31 if man == 0.0 => f64::INFINITY,
+        31 => f64::NAN,
+        e => (1024.0 + man) * 2f64.powi(i32::from(e) - 25),
+    }
+}
+
+/// The byte an unordered access clear of buffer `view` writes to every byte of its range, when
+/// its element is one byte repeated (what a fill can write). A raw or structured view, or one
+/// without a description, takes the first value's 32 bits alone (D3D12); a typed view each
+/// value's low bits in its channel of the view's format, as a texture's ([`clear_channels`]);
+/// a float clear of a typed view the float values' bits in 32-bit float channels, or zero in
+/// any format.
+fn buffer_clear_byte(view: &crate::descriptor::View, values: [u32; 4], float: bool) -> Option<u8> {
+    use crate::descriptor::View;
+    // D3D12_UAV_DIMENSION_BUFFER, and D3D12_BUFFER_UAV_FLAG_RAW.
+    const BUFFER: u32 = 1;
+    const RAW: u32 = 1;
+    let typed = match view {
+        View::Unordered(_, _, Some(d)) if d[1] == BUFFER && d[5] == 0 && d[8] & RAW == 0 && d[0] != 0 => Some(d[0]),
+        View::Placed(true, res, d) if res[0] == BUFFER && d[5] == 0 && d[8] & RAW == 0 && d[0] != 0 => Some(d[0]),
+        _ => None,
+    };
+    let element: Vec<u8> = match typed {
+        None => values[0].to_le_bytes().to_vec(),
+        Some(dxgi) => {
+            let (kind, widths) = clear_channels(super::descriptors::format(dxgi)?)?;
+            let present = || values.iter().zip(widths).filter(|&(_, n)| n != 0).map(|(&v, _)| v);
+            let values = if !float || (kind == Channels::Float && widths.iter().all(|&n| n == 0 || n == 32)) {
+                values
+            } else if present().all(|v| f32::from_bits(v) == 0.0) {
+                [0; 4]
+            } else {
+                return None;
+            };
+            // Each value's low bits, packed from red up, little-endian.
+            let (mut packed, mut at) = (0u128, 0);
+            for (v, n) in values.into_iter().zip(widths) {
+                packed |= u128::from(low_bits(v, n)) << at;
+                at += n;
+            }
+            packed.to_le_bytes()[..at as usize / 8].to_vec()
+        }
+    };
+    element.iter().all(|&b| b == element[0]).then_some(element[0])
+}
+
+/// The clear colour and fill byte of a uint clear hold the values' low bits in every channel
+/// kind (the GPU test reads a few back), and a buffer fill takes the values that matter.
+#[cfg(test)]
+#[test]
+fn unordered_access_uint_clears_keep_the_low_bits() {
+    use baremetal_backend::resources::Format::*;
+    use crate::descriptor::View;
+    let at = |f, v| uint_clear_color(f, v).unwrap();
+    assert_eq!(at(R32Uint, [0x0100_0001, 9, 9, 9]), [16_777_217.0, 0.0, 0.0, 0.0]);
+    assert_eq!(at(Rgba32Uint, [u32::MAX; 4]), [4_294_967_295.0; 4]);
+    assert_eq!(at(Rgb10a2Uint, [0x7ff, 3, 0x400, 7]), [1023.0, 3.0, 0.0, 3.0]);
+    assert_eq!(at(Rgba8Unorm, [0x33, 0x1ff, 0, 0x100]), [0.2, 1.0, 0.0, 0.0]);
+    assert_eq!(at(R16Unorm, [0x1_8000, 0, 0, 0])[0], 32768.0 / 65535.0);
+    assert_eq!(at(Rgba8Snorm, [0x7f, 0x81, 0xff, 0x80]), [1.0, -1.0, -1.0 / 127.0, -1.0]);
+    assert_eq!(at(Rgba16Float, [0x3c00, 0xc000, 0x0001, 0x7c00]), [1.0, -2.0, 2f64.powi(-24), f64::INFINITY]);
+    assert_eq!(at(R32Float, [1.5f32.to_bits(), 0, 0, 0])[0], 1.5);
+    assert!(at(Rg16Float, [0x7e00, 0, 0, 0])[0].is_nan());
+    for refused in [Rgba8UnormSrgb, Bgra8Unorm, Rg11b10Float, Rgb9e5Float, D32Float, Bc1] {
+        assert_eq!(uint_clear_color(refused, [0; 4]), None, "{refused:?}");
+    }
+    // A raw buffer view (D3D12_BUFFER_UAV_FLAG_RAW): the first value alone.
+    let raw = View::Unordered(0, 0, Some([0, 1, 0, 0, 64, 0, 0, 0, 1, 0]));
+    assert_eq!(buffer_clear_byte(&raw, [0xabab_abab, 1, 2, 3], false), Some(0xab));
+    assert_eq!(buffer_clear_byte(&raw, [0x0000_00ab, 0, 0, 0], false), None);
+    // A structured one (stride 16): the same.
+    let structured = View::Unordered(0, 0, Some([0, 1, 0, 0, 4, 16, 0, 0, 0, 0]));
+    assert_eq!(buffer_clear_byte(&structured, [0, 1, 2, 3], false), Some(0));
+    // Typed R8G8B8A8_UINT (30): every channel's low byte counts.
+    let typed = |dxgi| View::Unordered(0, 0, Some([dxgi, 1, 0, 0, 64, 0, 0, 0, 0, 0]));
+    assert_eq!(buffer_clear_byte(&typed(30), [0x1ab, 0xab, 0x2ab, 0xab], false), Some(0xab));
+    assert_eq!(buffer_clear_byte(&typed(30), [0xab, 0xab, 0xab, 0xac], false), None);
+    // Typed R32_UINT (42): one channel, so the others do not.
+    assert_eq!(buffer_clear_byte(&typed(42), [0x0101_0101, 7, 7, 7], false), Some(1));
+    // Typed R8_UINT (62): the low byte of 0x101.
+    assert_eq!(buffer_clear_byte(&typed(62), [0x101, 0, 0, 0], false), Some(1));
+    // A float clear: R32_FLOAT (41) takes the bits; R32_UINT zero only.
+    assert_eq!(buffer_clear_byte(&typed(41), [0.0f32.to_bits(), 9, 9, 9], true), Some(0));
+    assert_eq!(buffer_clear_byte(&typed(42), [(-0.0f32).to_bits(), 9, 9, 9], true), Some(0));
+    assert_eq!(buffer_clear_byte(&typed(42), [1.0f32.to_bits(), 0, 0, 0], true), None);
 }
 
 /// `ClearRenderTargetView` against the attachment named by the descriptor.

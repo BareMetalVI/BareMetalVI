@@ -778,8 +778,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// What an unordered access clear of `view` clears: the level of a texture the view names
-    /// (the plane of its twin, for a depth texture), as an attachment, with a description for
-    /// traces; or a buffer view's range. A texture the host has not realized gives `None`.
+    /// (the plane of its twin, for a depth texture), as an attachment, with its host format when
+    /// known and a description for traces; or a buffer view's range. A texture the host has not
+    /// realized gives `None`.
     #[cfg(target_os = "macos")]
     pub(crate) fn unordered_clear_target(&self, view: &crate::descriptor::View) -> Option<(ClearTarget<B>, String, (u32, u32))> {
         let resources = self.resources.borrow();
@@ -790,8 +791,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let texture = texture.clone();
                 let info = texture_info_of(resource);
                 let (format, size) = info.map_or((0, (0, 0)), |i| (i.format, (i.width, i.height)));
-                if let Some((plane, _)) = self.twin_plane(resource, &texture, view) {
-                    return Some((ClearTarget::Texture(plane), format!("depth twin of format {format}"), size));
+                if let Some((plane, plane_format)) = self.twin_plane(resource, &texture, view) {
+                    return Some((ClearTarget::Texture(plane, Some(plane_format)), format!("depth twin of format {format}"), size));
                 }
                 if self.depths.borrow().contains_key(&resource) {
                     return None;
@@ -804,13 +805,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     return None;
                 }
                 let mip = mips.map_or(0, |m| m.0 as usize);
+                let own = info_format(resource);
                 let target = if mip == 0 {
                     texture
                 } else {
-                    let own = info_format(resource)?;
-                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own, dim: None, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY }).ok()?)
+                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own?, dim: None, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY }).ok()?)
                 };
-                Some((ClearTarget::Texture(target), format!("texture of format {format} level {mip}"), size))
+                Some((ClearTarget::Texture(target, own), format!("texture of format {format} level {mip}"), size))
             }
             Decoded::Sampler { .. } => None,
         }
@@ -5525,7 +5526,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
 /// What an unordered access clear writes ([`NativeHost::unordered_clear_target`]).
 #[cfg(target_os = "macos")]
 pub(crate) enum ClearTarget<B: GraphicsBackend> {
-    Texture(Rc<B::Texture>),
+    /// The attachment and its host format (`None`: not known, a texture the title did not
+    /// describe).
+    Texture(Rc<B::Texture>, Option<Format>),
     /// Title address and length.
     Buffer(u64, usize),
 }

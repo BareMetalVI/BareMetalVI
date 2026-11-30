@@ -2135,6 +2135,50 @@ fn a_render_target_view_selects_its_mip_and_slice() {
     }
 }
 
+/// `ClearUnorderedAccessViewUint` through a title list: each channel gets the low bits of its
+/// value, with no format conversion (D3D12). Not the value as a float: 2^24 + 1 survives in an
+/// R32_UINT texture, the bits of 1.5 in an R32_FLOAT one, the byte 0x40 in an RGBA8_UNORM one
+/// (64.0 would saturate to 255), and an RGBA8_UINT one keeps the low byte of 0x102. Metal's
+/// clear writes back the bits of the normalized and half values the host passes.
+#[test]
+fn unordered_access_uint_clears_copy_the_values_bits() {
+    const W: usize = 8;
+    let Some(pool) = pool(9520, 8) else { return };
+    let heap = crate::descriptor::test_heap(false, 4);
+    let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+    let cases: [(&str, u32, [u32; 4], [u8; 4]); 8] = [
+        ("R32_UINT 2^24 + 1", 42, [0x0100_0001, 0, 0, 0], 0x0100_0001u32.to_le_bytes()),
+        ("R32_UINT all ones", 42, [u32::MAX, 0, 0, 0], [0xff; 4]),
+        ("R32_FLOAT the bits of 1.5", 41, [1.5f32.to_bits(), 0, 0, 0], 1.5f32.to_le_bytes()),
+        ("RGBA8_UNORM bytes", 28, [0x40, 0x80, 0xff, 0x01], [0x40, 0x80, 0xff, 0x01]),
+        ("RGBA8_UINT low bytes", 30, [0x1ff, 0x102, 3, 0x480], [0xff, 0x02, 0x03, 0x80]),
+        ("RG16_FLOAT 1.0 and the least subnormal", 34, [0x3c00, 0x0001, 0, 0], [0x00, 0x3c, 0x01, 0x00]),
+        ("RG16_UNORM halves", 35, [0x1_8000, 0x1234, 0, 0], [0x00, 0x80, 0x34, 0x12]),
+        ("R10G10B10A2_UNORM fields", 24, [0x3ff, 0x155, 0x2aa, 2], 0xaaa5_57ffu32.to_le_bytes()),
+    ];
+    for (i, (case, format, values, texel)) in cases.into_iter().enumerate() {
+        // Render target and unordered access, as a title's cleared view is.
+        let resource = crate::resource::test_texture_at(pool.va(i * 4096), (W as u64, W as u32), 1, format, Swizzle::LINEAR.0, 5);
+        let key = resource as usize;
+        with_title(|t| {
+            let texture = t.texture_of(key).expect("realized texture");
+            t.host.backend.upload_texture(&texture, 0, 0, &[0x5a; W * W * 4], W * 4, 0);
+        }).expect("Metal title");
+        crate::descriptor::create_uav(std::ptr::null(), resource, std::ptr::null(), &[format, 4, 0, 0, 0, 0, 0, 0, 0, 0], handle);
+        let list = crate::list::test_list(false, std::ptr::null());
+        let clear = slot::<extern "system" fn(This, u64, u64, This, *const [u32; 4], u32, *const u8)>(list, 0x1a8);
+        clear(list, 0, handle, resource, &values, 0, std::ptr::null());
+        run_title_list(list);
+        with_title(|t| {
+            let texture = t.texture_of(key).expect("realized texture");
+            let mut out = vec![0u8; W * W * 4];
+            t.host.backend.read_texture(&texture, 0, 0, &mut out, W * 4, 0);
+            assert!(out.as_chunks::<4>().0.iter().all(|p| *p == texel), "{case}: expected {texel:02x?}, got {:02x?}", &out[..4]);
+        }).expect("Metal title");
+        println!("{case}: {values:08x?} cleared to {texel:02x?}");
+    }
+}
+
 /// Described streams select an output-expansion variant for topology 17 and keep argument
 /// counts in console units until the Metal backend expands them. Topology changes cannot
 /// accidentally reuse the rectangle variant for an ordinary draw.

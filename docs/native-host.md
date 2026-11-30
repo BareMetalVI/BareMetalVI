@@ -3158,6 +3158,19 @@ buffer view is filled when the value is one byte repeated. A texture that is uno
 alone is not cleared (warned once). Test: `baremetal-gpu`
 `native::tests::state_tests::unordered_access_clears_write_the_view`.
 
+The uint clear copies the low n bits of each value into its channel, with no format conversion
+(D3D12's definition), so it is not "the value as a float" (#528, was #488: 2^24 + 1 in an
+R32_UINT texture read back 2^24, the bits of 1.5 in R32_FLOAT a billion, 0x40 in RGBA8_UNORM
+255). `glue::uint_clear_color` turns the bits into the clear colour that writes them back in the
+attachment's host format: an integer channel's as the integer (clear colours are now doubles,
+as Metal's, which hold every 32-bit integer), a normalized or float channel's as the value they
+encode. Formats it does not know (sRGB, BGRA, packed or shared-exponent floats) are not cleared
+(warned once). shortcut: an SNORM channel's 0x80 pattern is written as 0x81 (-1.0 either way). A
+buffer fill (`glue::buffer_clear_byte`) takes the first value alone for raw and structured views
+(D3D12), and every channel's low bits for a typed one; still only an element of one repeated
+byte. Tests: `native::tests::texture_tests::unordered_access_uint_clears_copy_the_values_bits`
+(title list to read back, eight formats), `native::glue::unordered_access_uint_clears_keep_the_low_bits`.
+
 `list::tests::unordered_access_clears_have_the_same_slots_in_both_layouts` also checks the
 unchanged clear/discard slots in old and new list tables. Its release-build failure at
 DiscardResource was a function-address comparison, not a slot mismatch: the native test binary
