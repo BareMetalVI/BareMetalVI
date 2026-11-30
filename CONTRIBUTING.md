@@ -1,10 +1,10 @@
-# Contributing to Leonida Native
+# Contributing to BareMetalVI
 
-The goal: the title running natively on an Apple Silicon Mac, from a copy the player owns. This repository is private: do not share the code, builds, logs or pictures outside the team.
+The goal: the title running natively on an Apple Silicon Mac, from a copy the player owns.
 
 ## The one rule
 
-**Nothing from the game is ever committed or posted.** That covers executables, DLLs, shaders, textures, audio, keys, dumps, decrypted files, disassembly listings and screenshots of game content. The same goes for Microsoft's GDK and Apple's SDK files (the Metal Shader Converter is installed by each user, never vendored). `cargo xtask policy` checks this. Pull requests that break it are closed. Findings such as "the boot waits on the record at this address" are fine and welcome; copied code or bytes are not.
+**Nothing from the game is ever committed or posted.** That covers executables, DLLs, shaders, textures, audio, keys, dumps, decrypted files, disassembly listings and screenshots of game content. The same goes for Microsoft's GDK and Apple's SDK files (the Metal Shader Converter is installed by each user, never vendored). `cargo xtask policy` checks this. Pull requests that break it are closed. (Reading the GDK locally as a reference is fine and approved for the team: see AGENTS.md, "The GDK reference".) Findings such as "the boot waits on the record at this address" are fine and welcome; copied code or bytes are not.
 
 ## Set up
 
@@ -17,20 +17,20 @@ brew install llvm lld mingw-w64 && rustup target add --toolchain 1.98.1 x86_64-p
 Then make sure the tests pass before you change anything:
 
 ```bash
-rustup run 1.98.1 cargo test --target x86_64-apple-darwin -p victory-hle -p victory-loader -p victory
+rustup run 1.98.1 cargo test --target x86_64-apple-darwin -p baremetal-hle -p baremetal-loader -p baremetal
 ```
 
 ```bash
-rustup run 1.98.1 cargo test -p victory-shader -p victory-hle
+rustup run 1.98.1 cargo test -p baremetal-shader -p baremetal-hle
 ```
 
 The native host tests translate shaders and need Apple's Metal Shader Converter; this wrapper fails fast with the install steps when it is missing, instead of letting the tests panic inside the converter's `dlopen`:
 
 ```bash
-tools/macos/test-native.sh -p victory-hle -p victory -p victory-gpu -p xtask
+tools/macos/test-native.sh -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask
 ```
 
-The CI gate is a strict clippy run for Windows, which you can run on a Mac:
+The merge gate is a strict clippy run for Windows, which you can run on a Mac:
 
 ```bash
 rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings
@@ -39,7 +39,7 @@ rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_6
 ## Find something to work on
 
 - The [issues](../../issues) are the task list, ranked `P0` to `P2` and labelled by area. [docs/ROADMAP.md](docs/ROADMAP.md) lists them in order.
-- The [board](https://github.com/users/LakshanSivakumar/projects/1) shows every task by status, priority and owner.
+- The [board](https://github.com/orgs/BareMetalVI/projects/1) shows every task by status, priority and owner.
 - Issues labelled `good first issue` are small and self-contained.
 
 ## Claim it before you start
@@ -47,24 +47,43 @@ rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_6
 Tasks are the issues of this repository, and each has one assignee.
 
 1. **Take one.** Work on the issue you are assigned, or assign an open, unassigned issue to yourself (or comment on it that you want it). No issue for it yet? Open one, with what is wrong and what you plan to do.
-2. **Open a draft pull request early**, from a branch off `dev` and against `dev`, with `Refs #<issue>` in its description, at your first commit.
+2. **Open a draft pull request early**, from a branch off `dev` and against `dev`, with `Refs #<issue>` in its description, at your first commit. CI runs on every push to it, drafts included (see [CI](#ci)). Run `tools/macos/verify.sh full` locally before you mark it ready for review: CI does not run the GPU and converter tests.
 3. **Labels show the state:** `in progress` while you work on it, `needs owner` when it waits on the owner.
 
 Then the loop is: develop, test, push, take the next issue.
 
 One issue is one task. If an issue covers several pieces of work (a tracking issue), say which piece you are taking, or open a smaller issue for it.
 
+## CI
+
+`.github/workflows/ci-macos.yml` runs on GitHub-hosted Apple Silicon Macs (`macos-15`) for every pull request against `dev` (drafts too), every push to `dev`, and by hand from the Actions tab. A new push to a pull request cancels its older run. It has three jobs:
+
+| Job | What it checks |
+| --- | --- |
+| Format, policy and scripts | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, and the Bash 3.2 self-tests of the scripts in `tools/` |
+| Clippy (Windows target) | The merge gate: `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings` |
+| Unit tests | `cargo test` for the crates that need no Metal device and no Metal Shader Converter (the list is in `ci-macos.yml`) |
+
+CI does not cover:
+
+- the tests that need a GPU or Apple's Metal Shader Converter: `baremetal-gpu`, `baremetal-metal`, `baremetal-hle`, `baremetal-rt` and the `baremetal` app. The hosted Macs have no usable GPU and no converter, so run `tools/macos/verify.sh full` on your Mac before you mark a pull request ready;
+- the Rosetta differential tests of `baremetal-recomp` (`tests/`): they take many minutes. Its unit tests run;
+- rustfmt on files that already exist: most of the tree predates rustfmt, so only new files are checked, and the job summary gives the count for the whole tree;
+- anything that needs the title. CI never has it.
+
+Other workflows: `triage.yml` labels each new issue `needs-triage`, `labeler.yml` adds area labels to a pull request from the paths it changes (`.github/labeler.yml`), and `stale.yml` labels issues and pull requests with no activity for 21 days `stale` once a week. Nothing closes them, and `P0` and `blocked` are exempt.
+
 ## How the code is laid out
 
 | Crate | What it does |
 | --- | --- |
-| `crates/victory-loader` | Maps the game's PE files, TLS, exceptions, the Windows↔macOS calling-convention bridge (`native/`) |
-| `crates/victory-hle` | The Windows and Xbox system calls, reimplemented (`host_posix/` for macOS, `modules/` for Xbox APIs) |
-| `crates/victory-gpu` | Console Direct3D 12.X; `native/` is the Metal path |
-| `crates/victory-shader` | GFX10 (RDNA2) shader decoding and translation to DXIL |
-| `crates/victory-metal` | Metal and Metal Shader Converter glue |
-| `crates/victory-platform` | Memory, threads and sync on macOS and Windows |
-| `apps/victory` | The command-line front end (`victory run`) |
+| `crates/baremetal-loader` | Maps the game's PE files, TLS, exceptions, the Windows↔macOS calling-convention bridge (`native/`) |
+| `crates/baremetal-hle` | The Windows and Xbox system calls, reimplemented (`host_posix/` for macOS, `modules/` for Xbox APIs) |
+| `crates/baremetal-gpu` | Console Direct3D 12.X; `native/` is the Metal path |
+| `crates/baremetal-shader` | GFX10 (RDNA2) shader decoding and translation to DXIL |
+| `crates/baremetal-metal` | Metal and Metal Shader Converter glue |
+| `crates/baremetal-platform` | Memory, threads and sync on macOS and Windows |
+| `apps/baremetal` | The command-line front end (`baremetal run`) |
 
 ## Debugging a run
 
@@ -72,19 +91,19 @@ Every diagnostic is an environment variable, documented in [docs/native-host.md]
 
 | Variable | What it does |
 | --- | --- |
-| `VICTORY_GUESS_GRAPHICS=1` | Build graphics pipelines from the console descriptions (on by default in `run-native.sh`) |
-| `VICTORY_DUMP_TARGETS=<dir>,<s>,<every>` | Save render targets as PNGs |
-| `VICTORY_TRACE_FAILS=1` | Log every failing system call |
-| `VICTORY_DUMP_THREADS=<s>` | Dump every thread's stack after `<s>` seconds |
-| `VICTORY_DEBUG_PS=in<N>` / `VICTORY_DEBUG_VS_POS=1` | Graphics bisection switches |
+| `BAREMETAL_GUESS_GRAPHICS=1` | Build graphics pipelines from the console descriptions (on by default in `run-native.sh`) |
+| `BAREMETAL_DUMP_TARGETS=<dir>,<s>,<every>` | Save render targets as PNGs |
+| `BAREMETAL_TRACE_FAILS=1` | Log every failing system call |
+| `BAREMETAL_DUMP_THREADS=<s>` | Dump every thread's stack after `<s>` seconds |
+| `BAREMETAL_DEBUG_PS=in<N>` / `BAREMETAL_DEBUG_VS_POS=1` | Graphics bisection switches |
 
 ## Pull requests
 
-- Branch from `dev` in this repository (name the branch `<your login>/<short-slug>`) and open the pull request against `dev`. No forks are needed: collaborators can push branches here.
+- Branch from `dev` (name the branch `<your login>/<short-slug>`) and open the pull request against `dev`. Collaborators push branches here; everyone else uses a fork.
 - Never push to `dev` or `main` directly, and never push to someone else's branch.
 - Keep each pull request to one change, with a test where it is testable without the game.
 - Run the tests and the clippy gate above.
-- Gate new diagnostics behind a `VICTORY_*` variable and document them in docs/native-host.md.
+- Gate new diagnostics behind a `BAREMETAL_*` variable and document them in docs/native-host.md.
 - When you guess at undocumented console behaviour, say so in a comment and in native-host.md's list of guesses.
 - By contributing, you agree to license your work under the GPL-3.0.
 

@@ -5,7 +5,7 @@ set -euo pipefail
 scripts=$(cd "$(dirname "$0")/.." && pwd)
 sysroot=$(rustc --print sysroot)
 real_cargo="$sysroot/bin/cargo"
-root=$(mktemp -d "${TMPDIR:-/tmp}/victory scripts.XXXXXX")
+root=$(mktemp -d "${TMPDIR:-/tmp}/baremetal scripts.XXXXXX")
 root=$(cd "$root" && pwd -P)
 trap 'rm -rf "$root"' EXIT
 
@@ -13,11 +13,11 @@ fail() { echo "FAIL: $*" >&2; cat "$root/output" >&2; exit 1; }
 contains() { grep -F -- "$1" "$root/output" >/dev/null || fail "missing diagnostic: $1"; }
 
 # Each test runs in a fresh subshell and fresh workspace. Do not read or change
-# the user's Cargo config, compile anything, or invoke a real victory binary.
+# the user's Cargo config, compile anything, or invoke a real baremetal binary.
 prepare() {
   local variable
   for variable in $(compgen -e); do
-    case "$variable" in CARGO_*|RUST*|VICTORY_*) unset "$variable" ;; esac
+    case "$variable" in CARGO_*|RUST*|BAREMETAL_*) unset "$variable" ;; esac
   done
   repo="$root/$1/workspace with spaces"
   mkdir -p "$repo/tools/macos" "$repo/src" "$root/$1/home/.cargo" "$root/$1/bin"
@@ -37,12 +37,12 @@ prepare() {
 
 fixture() {
   mkdir -p "$1/x86_64-apple-darwin/release"
-  cat > "$1/x86_64-apple-darwin/release/victory" <<'FIXTURE'
+  cat > "$1/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
 #!/bin/bash
 printf '%s\n' "$0" "$@" > "$RECORD"
 exit "${CHILD_STATUS:-0}"
 FIXTURE
-  chmod +x "$1/x86_64-apple-darwin/release/victory"
+  chmod +x "$1/x86_64-apple-darwin/release/baremetal"
 }
 
 configure() {
@@ -62,7 +62,8 @@ launch() {
   fixture "$target"
   run_script run-native.sh --console series-x "$@" "$input"
   [[ "$rc" == "${CHILD_STATUS:-0}" ]] || fail "child status: $rc"
-  printf '%s\n' "$target/x86_64-apple-darwin/release/victory" run --execute --console series-x "$@" --unimplemented zero "$input" > "$root/expected"
+  /usr/bin/plutil -lint "$target/x86_64-apple-darwin/release/baremetal.app/Contents/Info.plist" >/dev/null || fail "invalid Info.plist"
+  printf '%s\n' "$target/x86_64-apple-darwin/release/baremetal.app/Contents/MacOS/baremetal" run --execute --console series-x "$@" --unimplemented zero "$input" > "$root/expected"
   cmp "$RECORD" "$root/expected" || fail "wrong executable or arguments"
 }
 
@@ -91,7 +92,7 @@ test_invalid_run_options() {
 test_decimal_seconds() {
   fixture "$default"
   # Give the timer a bounded child to stop and record its requested duration.
-  printf '#!/bin/bash\nexec /bin/sleep 2\n' > "$default/x86_64-apple-darwin/release/victory"
+  printf '#!/bin/bash\nexec /bin/sleep 2\n' > "$default/x86_64-apple-darwin/release/baremetal"
   printf '#!/bin/bash\necho "$1" > "$RECORD"\n' > "$bin_dir/sleep"
   chmod +x "$bin_dir/sleep"
   run_script run-native.sh --seconds 08 "$input"
@@ -103,10 +104,10 @@ test_same_second_logs() {
   printf '#!/bin/bash\necho 20260101-120000\n' > "$bin_dir/date"
   chmod +x "$bin_dir/date"
   launch "$default"
-  local first=("$repo"/runs/*/victory.log)
+  local first=("$repo"/runs/*/baremetal.log)
   echo 'first run marker' >> "${first[0]}"
   launch "$default"
-  local logs=("$repo"/runs/*/victory.log)
+  local logs=("$repo"/runs/*/baremetal.log)
   [[ ${#logs[@]} == 2 ]] || fail "two runs in the same second shared a log"
   grep -Fxq 'first run marker' "${first[0]}" || fail "first log was overwritten"
 }
@@ -134,15 +135,15 @@ test_project() {
 test_missing() {
   configure "$CARGO_HOME" "$shared"
   reject_launch
-  contains "$shared/x86_64-apple-darwin/release/victory"
+  contains "$shared/x86_64-apple-darwin/release/baremetal"
   contains 'native-setup.sh'
 }
 test_not_executable() {
   configure "$CARGO_HOME" "$shared"
   fixture "$shared"
-  chmod -x "$shared/x86_64-apple-darwin/release/victory"
+  chmod -x "$shared/x86_64-apple-darwin/release/baremetal"
   reject_launch
-  contains "$shared/x86_64-apple-darwin/release/victory"
+  contains "$shared/x86_64-apple-darwin/release/baremetal"
   contains 'native-setup.sh'
 }
 test_invalid_config() {
@@ -194,8 +195,8 @@ test_setup() {
   configure "$CARGO_HOME" "$shared"
   run_script native-setup.sh
   [[ "$rc" == 0 ]] || fail "setup failed"
-  contains "built $shared/x86_64-apple-darwin/release/victory"
-  printf '%s\n' build --release --target x86_64-apple-darwin -p victory > "$root/expected"
+  contains "built $shared/x86_64-apple-darwin/release/baremetal"
+  printf '%s\n' build --release --target x86_64-apple-darwin -p baremetal > "$root/expected"
   cmp "$RECORD" "$root/expected" || fail "build arguments changed"
   launch "$shared"
 }
@@ -235,7 +236,7 @@ setup_with_rustup_in() {
   run_script native-setup.sh
   [[ "$rc" == 0 ]] || fail "setup failed"
   contains "rustup is in $1 but not on your PATH"
-  contains "built $shared/x86_64-apple-darwin/release/victory"
+  contains "built $shared/x86_64-apple-darwin/release/baremetal"
 }
 test_setup_rustup_in_cargo_home() { setup_with_rustup_in "$CARGO_HOME/bin"; }
 test_setup_rustup_in_homebrew() { setup_with_rustup_in "$HOME/homebrew/opt/rustup/bin"; }
@@ -263,6 +264,56 @@ test_launch_without_cargo() {
   contains 'Cargo is not on your PATH'
   contains 'https://rustup.rs'
 }
+test_game_mode_bundle() {
+  launch "$default"
+  local plist="$default/x86_64-apple-darwin/release/baremetal.app/Contents/Info.plist"
+  [[ $(/usr/bin/plutil -extract LSApplicationCategoryType raw -o - "$plist") == "public.app-category.games" ]] || fail "wrong category"
+  [[ $(/usr/bin/plutil -extract LSSupportsGameMode raw -o - "$plist") == "true" ]] || fail "Game Mode not enabled"
+  [[ $(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$plist") == "baremetal" ]] || fail "wrong bundle executable"
+  [[ $(/usr/bin/plutil -extract CFBundleName raw -o - "$plist") == "baremetal" ]] || fail "wrong bundle name"
+  # Rebuilding baremetal refreshes the staged bundle copy on the next run.
+  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'UPDATED'
+#!/bin/bash
+printf 'updated:%s\n' "$0" > "$RECORD"
+exit 0
+UPDATED
+  chmod +x "$default/x86_64-apple-darwin/release/baremetal"
+  run_script run-native.sh --console series-s "$input"
+  [[ "$rc" == 0 ]] || fail "re-run failed: $rc"
+  [[ $(cat "$RECORD") == "updated:$default/x86_64-apple-darwin/release/baremetal.app/Contents/MacOS/baremetal" ]] || fail "bundle copy was not refreshed"
+
+  # On a real Mach-O binary, ad-hoc codesign rewrites Contents/MacOS/baremetal so `cmp -s`
+  # differs; the SHA-256 stamp (kept outside Contents/ so strict bundle verification stays
+  # clean across rebuilds) must avoid re-signing unchanged builds and retry if signing fails.
+  local macho_dir="$root/macho-check"
+  mkdir -p "$macho_dir"
+  cp /usr/bin/true "$macho_dir/baremetal"
+  local staged1 staged2 inode1 inode2
+  staged1=$(source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal") || fail "macho stage 1 failed"
+  if [[ -x /usr/bin/codesign ]]; then
+    if cmp -s "$macho_dir/baremetal" "$staged1"; then
+      fail "expected codesign to rewrite the ad-hoc signature of Mach-O bundle binary"
+    fi
+    /usr/bin/codesign --verify --deep --strict "$macho_dir/baremetal.app" || fail "strict codesign verify failed after stage 1"
+  fi
+  inode1=$(stat -f '%i' "$staged1")
+  staged2=$(source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal") || fail "macho stage 2 failed"
+  inode2=$(stat -f '%i' "$staged2")
+  [[ "$inode1" == "$inode2" ]] || fail "unchanged Mach-O binary was deleted and re-signed ($inode1 != $inode2)"
+  if [[ -x /usr/bin/codesign ]]; then
+    cp /usr/bin/false "$macho_dir/baremetal"
+    (source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal" >/dev/null) || fail "macho rebuild stage failed"
+    /usr/bin/codesign --verify --deep --strict "$macho_dir/baremetal.app" || fail "strict codesign verify failed after rebuild"
+    touch "$macho_dir/baremetal.app/Contents/unsealed"
+    cp /usr/bin/true "$macho_dir/baremetal"
+    (source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal" >/dev/null) || fail "stage with failed codesign exited non-zero"
+    [[ ! -f "$macho_dir/baremetal.app.sha256" ]] || fail "stamp should not be written when codesign fails"
+    rm -f "$macho_dir/baremetal.app/Contents/unsealed"
+    (source "$repo/tools/macos/native-binary.sh" && stage_native_bundle "$macho_dir/baremetal" >/dev/null) || fail "retry stage after failed codesign failed"
+    [[ -f "$macho_dir/baremetal.app.sha256" ]] || fail "stamp should be written after retry succeeds"
+    /usr/bin/codesign --verify --deep --strict "$macho_dir/baremetal.app" || fail "strict codesign verify failed after retry"
+  fi
+}
 
 # Optional names allow the central regression to be checked against old scripts.
 if [[ $# == 0 ]]; then
@@ -270,7 +321,7 @@ if [[ $# == 0 ]]; then
     build_environment relative_environment project missing not_executable invalid_config \
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
-    launch_rustup_in_cargo_home launch_without_cargo
+    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

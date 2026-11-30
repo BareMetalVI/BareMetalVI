@@ -12,8 +12,8 @@ are changed. No GPU or game was run in this sandbox.
 
 The native cache contains 19,104 containers. Each has one native program in this audit.
 The exact original baseline was recorded before editing the translator. Both versions
-were also run through the native `victory translate --list --jobs 4` entry point, with
-scratch `VICTORY_CACHE_DIR` directories under this clone's `target`.
+were also run through the native `baremetal translate --list --jobs 4` entry point, with
+scratch `BAREMETAL_CACHE_DIR` directories under this clone's `target`.
 
 | Outcome | Baseline | Final |
 |---|---:|---:|
@@ -132,8 +132,8 @@ introduced.
 A final emitted-CFG check rejects cycles or any barrier absent from an entry-to-return path.
 A separate SSA check requires every written value to dominate every use, including phi
 incoming edges and values produced by resource guards. Failures return the original refusal.
-The existing `VICTORY_NO_CONSOLE_FLOW=1` switch disables this fallback. Existing off-by-default
-`VICTORY_TRACE_CONSOLE_FLOW` output identifies candidate successes and failed proofs.
+The existing `BAREMETAL_NO_CONSOLE_FLOW=1` switch disables this fallback. Existing off-by-default
+`BAREMETAL_TRACE_CONSOLE_FLOW` output identifies candidate successes and failed proofs.
 
 ## Verification and coordinator handoff
 
@@ -151,18 +151,18 @@ also has negative tests for guarded barriers and values escaping guards without 
 No title words are copied into tests.
 
 The four GPU value tests are in
-`crates/victory-shader/tests/fixtures/predicated_gpu.rs`, sharing synthetic words with
+`crates/baremetal-shader/tests/fixtures/predicated_gpu.rs`, sharing synthetic words with
 `predicated_cases.rs`. The coordinator can append this one test-only include to the existing
-`crates/victory-gpu/src/native/split_wave_tests.rs`; no production GPU changes are needed:
+`crates/baremetal-gpu/src/native/split_wave_tests.rs`; no production GPU changes are needed:
 
 ```rust
-include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../victory-shader/tests/fixtures/predicated_gpu.rs"));
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-shader/tests/fixtures/predicated_gpu.rs"));
 ```
 
 Then run on the native arm64 host (not under Rosetta):
 
 ```bash
-CARGO_TARGET_DIR=target cargo test -j4 --offline --release -p victory-gpu predicated_multi_wave -- --nocapture
+CARGO_TARGET_DIR=target cargo test -j4 --offline --release -p baremetal-gpu predicated_multi_wave -- --nocapture
 ```
 
 They check every output lane for 128-thread split waves and 96/128/256-thread groups,
@@ -186,17 +186,17 @@ Use Rust 1.98.1, offline dependencies, `CARGO_TARGET_DIR=target`, and four build
 and test commands used here:
 
 ```bash
-cargo build -j4 --offline --release --target x86_64-apple-darwin -p victory
-cargo test -j4 --offline --release --target x86_64-apple-darwin -p victory-shader
+cargo build -j4 --offline --release --target x86_64-apple-darwin -p baremetal
+cargo test -j4 --offline --release --target x86_64-apple-darwin -p baremetal-shader
 git diff --check
 ```
 
 The native command is:
 
 ```bash
-VICTORY_CACHE_DIR="$PWD/target/shadow-cache" \
-  target/x86_64-apple-darwin/release/victory translate --list --jobs 4 \
-  "$HOME/.cache/victory/cache/native-shaders/containers"
+BAREMETAL_CACHE_DIR="$PWD/target/shadow-cache" \
+  target/x86_64-apple-darwin/release/baremetal translate --list --jobs 4 \
+  "$HOME/.cache/baremetal/cache/native-shaders/containers"
 ```
 
 The native scanner parallelizes programs inside a file, not files. For this audit the
@@ -206,13 +206,13 @@ native executable; the rows were combined and deduplicated by container identity
 19,104 distinct filenames. Symlinks are skipped by the scanner. An initial single-process
 baseline scan was terminated before totals; it is not counted as completed evidence.
 
-The faster `victory-shader` sweep was run before and after, four workers, with an explicit
+The faster `baremetal-shader` sweep was run before and after, four workers, with an explicit
 `--list` of all filenames because these cache files have no `.bin` suffix:
 
 ```bash
 cargo run -j4 --offline --release --target x86_64-apple-darwin \
-  -p victory-shader --example sweep -- \
-  "$HOME/.cache/victory/cache/native-shaders/containers" -j 4 \
+  -p baremetal-shader --example sweep -- \
+  "$HOME/.cache/baremetal/cache/native-shaders/containers" -j 4 \
   --list /tmp/native-shader-all-files.txt > /tmp/shadow-sweep.tsv
 ```
 
