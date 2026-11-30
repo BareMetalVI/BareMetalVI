@@ -56,13 +56,13 @@ One issue is one task. If an issue covers several pieces of work (a tracking iss
 
 ## CI
 
-`.github/workflows/ci.yml` runs on GitHub-hosted Apple Silicon Macs (`macos-15`) for every pull request against `dev` (drafts too), every push to `dev`, and by hand from the Actions tab. A new push to a pull request cancels its older run. It has three jobs:
+`.github/workflows/ci-macos.yml` runs on GitHub-hosted Apple Silicon Macs (`macos-15`) for every pull request against `dev` (drafts too), every push to `dev`, and by hand from the Actions tab. A new push to a pull request cancels its older run. It has three jobs:
 
 | Job | What it checks |
 | --- | --- |
 | Format, policy and scripts | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, and the Bash 3.2 self-tests of the scripts in `tools/` |
 | Clippy (Windows target) | The merge gate: `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings` |
-| Unit tests | `cargo test` for the crates that need no Metal device and no Metal Shader Converter (the list is in `ci.yml`) |
+| Unit tests | `cargo test` for the crates that need no Metal device and no Metal Shader Converter (the list is in `ci-macos.yml`) |
 
 CI does not cover:
 

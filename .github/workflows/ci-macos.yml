@@ -3,12 +3,15 @@ name: CI
 # GitHub-hosted macOS (Apple Silicon) runners. Hosted minutes are free on a public repository, so
 # draft pull requests run too. Nothing here needs the title, a GPU or Apple's Metal Shader
 # Converter: the GPU and converter suites still run locally with `tools/macos/verify.sh full`.
+#
+# The file is not called ci.yml: the self-hosted workflow of that name was deleted in #394, and
+# GitHub keeps that path in the deleted state, so a new ci.yml on a branch does not run.
 
 on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: [dev, infra/tracker-ci]
+    branches: [dev]
   workflow_dispatch:
 
 permissions:
