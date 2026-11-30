@@ -1655,11 +1655,12 @@ impl<'a> Lanes<'a> {
         }
     }
 
-    /// A 32-lane program working on two mask registers at once (`s_mov_b64 s[24:25], s[58:59]`
-    /// moving two compares' masks, the bitwise ops likewise): each dword a bitwise 64-bit scalar
-    /// operation writes is that operation on its operands' same dword, so `v` is the mask that
-    /// operation makes of them, not an opaque number (issue #12). `None` for anything else: an
-    /// operation that writes EXEC or reads SCC, or a literal's high dword.
+    /// A 32-lane program moving two registers at once (`s_mov_b64 s[24:25], s[58:59]`, a
+    /// compare's mask beside a float, or two masks): each destination dword is its own register,
+    /// a copy of the source's same dword, so `v` is that dword's mask (as an `s_mov_b32` copy is),
+    /// not an opaque number (issue #12). Only the move: the bitwise 64-bit ops' SCC is of both
+    /// dwords, which a mask of one does not give, and the title's programs were found to need
+    /// only the move (world corpus, #12). `None` for anything else.
     fn pair_dword(&mut self, v: Value) -> Option<(Bool, bool)> {
         let p = self.p;
         if p.wave64 {
@@ -1670,12 +1671,7 @@ impl<'a> Lanes<'a> {
         let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), src, .. } = &inst.fields else {
             return None;
         };
-        let op = inst.name().strip_prefix("s_")?.strip_suffix("_b64")?;
-        let binary = matches!(op, "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor");
-        if !binary && !matches!(op, "mov" | "not")
-            || *code >= EXEC - 1
-            || inst.write(Reg::S(EXEC)).is_some()
-        {
+        if inst.name() != "s_mov_b64" || *code >= EXEC - 1 {
             return None;
         }
         let h = if inst.write(Reg::S(*code)) == Some(v) {
@@ -1685,36 +1681,13 @@ impl<'a> Lanes<'a> {
         } else {
             return None;
         };
-        let mut derived = false;
-        let mut arg = |l: &mut Self, n: usize| -> Option<Bool> {
-            let w = match *src.get(n)? {
-                Operand::Scalar { code: NULL, .. } => 0,
-                Operand::Scalar { code, .. } => {
-                    let x = inst.read(Reg::S(code + h))?;
-                    let (m, d) = l.mask((x, x));
-                    derived |= d;
-                    return Some(m);
-                }
-                // Inline constants sign-extend to 64 bits.
-                Operand::Const(c @ 128..=208) => {
-                    let x = if c <= 192 { i64::from(c) - 128 } else { 192 - i64::from(c) };
-                    (x >> (32 * h)) as u32
-                }
-                Operand::Literal(x) if h == 0 => x,
-                _ => return None,
-            };
-            Some(l.constant(u64::from(w)))
-        };
-        let a = arg(self, 0)?;
-        let m = match op {
-            "mov" => a,
-            "not" => self.b.not(a),
-            _ => {
-                let c = arg(self, 1)?;
-                self.combine(op, a, c)?
+        match *src.first()? {
+            Operand::Scalar { code, .. } if code != NULL && code < EXEC - 1 => {
+                let x = inst.read(Reg::S(code + h))?;
+                Some(self.mask((x, x)))
             }
-        };
-        Some((m, derived))
+            _ => None,
+        }
     }
 
     fn exec(&mut self, inst: &Inst) -> Bool {

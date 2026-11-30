@@ -735,9 +735,9 @@ fn a_pixel_wave_maximum_read_at_its_last_lane_is_drawn() {
     assert!(pixels.chunks(4).all(|p| p == [19, 39, 0, 255]), "{pixels:?}");
 }
 
-/// A 32-lane pixel program moving a compare's mask and a float in one `s_mov_b64` (either way
-/// round) and complementing a mask with `s_not_b64` (issue #12): each dword is its own register,
-/// so the masks select and the floats scale as on the console. Drawn (1.0, 0.5, 0.25, 1.0); the
+/// A 32-lane pixel program moving a compare's mask and a float in one `s_mov_b64`, either way
+/// round (issue #12): each dword is its own register, so the masks select and the floats scale
+/// as on the console. Drawn (1.0, 0.5, 0.25, 1.0); the
 /// program was refused before. Lowering test:
 /// `baremetal-shader`'s `gfx_refusal_tests::a_32_lane_pixel_program_moving_a_mask_and_data_at_once_translates`.
 #[test]
@@ -751,12 +751,11 @@ fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn() {
         0xD4C4_000B, 0x0002_0085, // v_cmp_gt_u32_e64 s11, 5, v0 (no lane)
         0xBE8A_03FF, 0x3E80_0000, // s_mov_b32 s10, 0.25
         0xBE8C_040A, // s_mov_b64 s[12:13], s[10:11]: data low, mask high
-        0xBE8E_0804, // s_not_b64 s[14:15], s[4:5] (s14: no lane)
         0xD501_0001, 0x0019_E480, // v_cndmask_b32_e64 v1, 0, 1.0, s6: 1.0
         0x1004_0207, // v_mul_f32_e32 v2, s7, v1: 0.5
         0xD501_0003, 0x0035_E480, // v_cndmask_b32_e64 v3, 0, 1.0, s13: 0
         0x0606_060C, // v_add_f32_e32 v3, s12, v3: 0.25
-        0xD501_0004, 0x0039_00F2, // v_cndmask_b32_e64 v4, 1.0, 0, s14: 1.0
+        0x7E08_02F2, // v_mov_b32_e32 v4, 1.0
         0xF800_180F, 0x0403_0201, // exp mrt0 v1, v2, v3, v4 done vm
         0xBF81_0000, // s_endpgm
     ];

@@ -7783,15 +7783,34 @@ impl<'a> Lower<'a> {
         }
         // A 32-lane program moving a mask and data at once (`s_mov_b64` of two registers, one a
         // compare's mask, the other a float, as `structure::Lanes::pair_dword` reads it): each
-        // dword is its own register, so the data dword is moved as data below, and the mask
-        // dword is left without a value, read as a mask as any other is (issue #12).
-        let mixed_move = !self.x.native.wave64
+        // dword is its own register. The data dword is moved as data; the mask dword is given no
+        // value, so it is read as a mask, as any other is, and never as a host ballot's number
+        // (issue #12). The move writes no SCC.
+        if !self.x.native.wave64
             && name == "s_mov_b64"
-            && dst_code.is_some_and(|d| d + 1 < EXEC)
-            && !(self.is_mask(lo) && self.is_mask(dst_code.and_then(|d| inst.write(Reg::S(d + 1)))));
+            && let Some(d) = dst_code.filter(|&d| d + 1 < EXEC)
+            && let Some(&Operand::Scalar { code: s, .. }) = src.first()
+            && s != NULL
+            && s + 1 < EXEC
+            && let (Some(w0), Some(w1)) = (inst.write(Reg::S(d)), inst.write(Reg::S(d + 1)))
+            && self.is_mask(Some(w0)) != self.is_mask(Some(w1))
+        {
+            for (h, w) in [(0, w0), (1, w1)] {
+                if self.is_mask(Some(w)) {
+                    self.vals.insert(w, Val::Missing(LANE_MASK));
+                } else {
+                    let x = match inst.read(Reg::S(s + h)) {
+                        Some(v) => self.i32_of(v).map_or_else(Val::Missing, Val::I32),
+                        None => Val::Missing("an unread operand"),
+                    };
+                    self.set(Some(w), x);
+                }
+            }
+            return Ok(());
+        }
         if inst.write(Reg::S(EXEC)).is_some()
             || (self.x.native.wave64 && inst.write(Reg::S(EXEC + 1)).is_some())
-            || self.is_mask(lo) && !mixed_move
+            || self.is_mask(lo)
         {
             if let Some(scc) = scc {
                 // The result is EXEC when written, else the destination.

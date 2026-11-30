@@ -913,11 +913,10 @@ fn refusal1_console_layout_dependent_masks_remain_refused() {
 // Refusal #2: "a pixel system input the signature lacks"
 // =========================================================================
 
-/// A 32-lane pixel program working on two SGPRs at once with 64-bit scalar operations, as the
-/// title's do (issue #12): `s_mov_b64` moving a compare's mask beside a float, either way round,
-/// and `s_not_b64` of a mask. Each dword is its own register: the mask dword is that mask (or
-/// its complement), the data dword data. Both were refused ("an opaque lane mask", then "a lane
-/// mask read as data" for the float beside a mask in the low dword). The Metal value test is
+/// A 32-lane pixel program moving two SGPRs at once, as the title's do (issue #12): `s_mov_b64`
+/// moving a compare's mask beside a float, either way round. Each dword is its own register: the
+/// mask dword is that mask, the data dword data. Both were refused ("an opaque lane mask", then
+/// "a lane mask read as data" for the float beside a mask in the low dword). The Metal value test is
 /// `baremetal-gpu`'s `addr_tests::a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn`.
 #[test]
 fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_translates() {
@@ -930,17 +929,16 @@ fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_translates() {
         0xD4C4_000B, 0x0002_0085, // v_cmp_gt_u32_e64 s11, 5, v0
         0xBE8A_03FF, 0x3E80_0000, // s_mov_b32 s10, 0.25
         0xBE8C_040A, // s_mov_b64 s[12:13], s[10:11]: data low, mask high
-        0xBE8E_0804, // s_not_b64 s[14:15], s[4:5]
         0xD501_0001, 0x0019_E480, // v_cndmask_b32_e64 v1, 0, 1.0, s6
         0x1004_0207, // v_mul_f32_e32 v2, s7, v1
         0xD501_0003, 0x0035_E480, // v_cndmask_b32_e64 v3, 0, 1.0, s13
         0x0606_060C, // v_add_f32_e32 v3, s12, v3
-        0xD501_0004, 0x0039_00F2, // v_cndmask_b32_e64 v4, 1.0, 0, s14
+        0x7E08_02F2, // v_mov_b32_e32 v4, 1.0
         0xF800_180F, 0x0403_0201, // exp mrt0 v1, v2, v3, v4 done vm
         0xBF81_0000, // s_endpgm
     ];
-    // Without `Lanes::pair_dword` s13 and s14 are opaque; without the per-dword move in
-    // `Lower::sop` the float in s7 is "a lane mask read as data".
+    // Without `Lanes::pair_dword` s13 is opaque; without the per-dword move in `Lower::sop`
+    // the float in s7 is "a lane mask read as data".
     for wave32_host in [false, true] {
         lower_ps(&code, false, vec![], vec![], 0, 0, vec![], wave32_host)
             .unwrap_or_else(|e| panic!("wave32_host={wave32_host}: {e}"));
