@@ -12,7 +12,8 @@ pub const SCN_WRITE: u32 = 0x8000_0000;
 /// Which build of a PE image this is, from its headers: the COFF timestamp, `SizeOfImage`, and an FNV-1a hash of
 /// the first `SizeOfHeaders` bytes without `ImageBase`. A mapped image keeps its headers unchanged at its base, so
 /// the host can compare a mapped image with the one a unit was lifted from (`rt_image_id`, `RtImageId` in rt.h).
-/// `lift_input`'s patched copies keep the original headers, so they match the original file.
+/// `lift_input`'s patched copies keep the original headers, so they match the original file. Limit: the code is
+/// not covered, so changed code under unchanged headers (a copy patched for other switches) matches too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct ImageId {

@@ -50,7 +50,8 @@ static inline unsigned images_n(void) { return __atomic_load_n(&n_images, __ATOM
 
 static inline u32 hash_of(const RtImg *m, u32 rva) { return (rva * 0x9E3779B1u) >> m->shift; }
 
-static unsigned image_add(u8 *base, u64 size, const RtEntry *tab, unsigned n, u8 **slot) {
+/* `only`: the image must be the first (rt_init's single image), checked under the lock so two callers cannot both pass. */
+static unsigned image_add(u8 *base, u64 size, const RtEntry *tab, unsigned n, u8 **slot, int only) {
   /* Built outside the lock (the hash takes a while for a big image); only the slot and the count need it. */
   RtImg m = { .base = base, .size = size, .tab = tab, .n = n };
   u32 bits = 4;
@@ -67,6 +68,7 @@ static unsigned image_add(u8 *base, u64 size, const RtEntry *tab, unsigned n, u8
   m.dylib = dladdr(tab, &di) ? di.dli_fbase : 0;
   pthread_mutex_lock(&register_lock);
   unsigned at = n_images;
+  if (only && at) rt_trap("rt_init: an image is already attached");
   if (at == MAX_IMAGES) rt_trap("too many lifted images");
   images[at] = m;
   if (slot) *slot = base;
@@ -75,14 +77,13 @@ static unsigned image_add(u8 *base, u64 size, const RtEntry *tab, unsigned n, u8
   return at;
 }
 
-void rt_image_add(u8 *base, u64 size, const RtUnit *u) { image_add(base, size, u->tab, *u->n, u->img); }
+void rt_image_add(u8 *base, u64 size, const RtUnit *u) { image_add(base, size, u->tab, *u->n, u->img, 0); }
 
 #ifdef RT_MULTI
 void rt_init(u8 *img, u64 size) { (void)img; (void)size; rt_trap("rt_init: this runtime has no unit of its own (rt_image_add)"); }
 #else
 void rt_init(u8 *img, u64 size) {
-  if (images_n()) rt_trap("rt_init: an image is already attached");
-  image_add(img, size, rt_table, rt_table_n, &IMG);
+  image_add(img, size, rt_table, rt_table_n, &IMG, 1);
 }
 #endif
 

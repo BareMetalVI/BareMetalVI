@@ -29,28 +29,55 @@ mod derived {
 
     include!(concat!(env!("OUT_DIR"), "/sigs.rs"));
 
-    static BY_NAME: LazyLock<HashMap<&'static str, Vec<(&'static str, &'static str)>>> = LazyLock::new(|| {
+    /// A declaration: file, inline module path in it, signature.
+    type Declaration = (&'static str, &'static str, &'static str);
+
+    static BY_NAME: LazyLock<HashMap<&'static str, Vec<Declaration>>> = LazyLock::new(|| {
         let mut m: HashMap<_, Vec<_>> = HashMap::new();
-        for &(file, name, sig) in SIGS {
-            m.entry(name).or_default().push((file, sig));
+        for &(file, module, name, sig) in SIGS {
+            m.entry(name).or_default().push((file, module, sig));
         }
         m
     });
 
+    /// The signature all of `sigs` agree on: none if they disagree (or there are none).
+    fn agreed<'a>(mut sigs: impl Iterator<Item = &'a Declaration>) -> Option<&'static str> {
+        let first = sigs.next()?.2;
+        sigs.all(|d| d.2 == first).then_some(first)
+    }
+
+    /// The number of inline modules in a module path (`""` is 0).
+    fn depth(module: &str) -> usize {
+        module.split("::").filter(|s| !s.is_empty()).count()
+    }
+
     /// The signature string of the function `name` written in `file` (a path as `file!()` gives it).
     /// Another file's function of that name stands in when this one's declaration was not found and the
-    /// name is unambiguous.
+    /// name is unambiguous. Within the file, a path (`state::draw`) picks the inline module; without one,
+    /// the declarations of that name in the file must agree.
     pub fn declared(file: &str, name: &str) -> Option<&'static str> {
         // `device::configure_virtual_memory`, `api::lookup_function_entry`: the function is the last segment.
-        let name = name.rsplit("::").next().unwrap_or(name);
-        let name = name.trim();
+        let mut path: Vec<&str> = name
+            .split("::")
+            .map(str::trim)
+            .filter(|s| !matches!(*s, "" | "self" | "super" | "crate"))
+            .collect();
+        let name = path.pop()?;
         let rel = file.rsplit_once("src/").map_or(file, |(_, r)| r);
         let candidates = BY_NAME.get(name)?;
-        candidates
-            .iter()
-            .find(|(f, _)| *f == rel)
-            .or_else(|| (candidates.len() == 1).then(|| &candidates[0]))
-            .map(|&(_, sig)| sig)
+        let here = || candidates.iter().filter(|d| d.0 == rel);
+        if here().next().is_none() {
+            return match candidates.as_slice() {
+                [only] => Some(only.2),
+                _ => None,
+            };
+        }
+        let module = path.join("::");
+        if here().any(|d| d.1 == module) {
+            agreed(here().filter(|d| d.1 == module))
+        } else {
+            agreed(here())
+        }
     }
 
     #[repr(C)]
@@ -151,8 +178,10 @@ mod derived {
 
     /// The declared signature of the function of ours at `address`, found by its symbol: for a function no table
     /// recorded, such as a method-table slot taken with a plain cast. The file is the longest prefix of the module
-    /// path that is a source file (inline modules and functions inside functions are not); the function must be
-    /// declared there. `None` without a symbol, outside this crate and the GPU crate, or with no declaration.
+    /// path that is a source file; the rest of the path is inline modules in it (and, for a function inside a
+    /// function, that function), and the declaration in the deepest inline module on that path is the one.
+    /// `None` without a symbol, outside this crate and the GPU crate, with no declaration, or with declarations
+    /// that disagree there.
     pub fn declared_at(address: usize) -> Option<&'static str> {
         let path = symbol_path(&symbol_at(address)?)?;
         let (krate, rest) = path.split_first()?;
@@ -162,20 +191,23 @@ mod derived {
             "baremetal_gpu" => "gpu/",
             _ => return None,
         };
-        let file = (0..=modules.len()).rev().find_map(|k| {
+        let (file, inner) = (0..=modules.len()).rev().find_map(|k| {
             let stem = modules[..k].join("/");
             let names = if k == 0 {
                 vec![format!("{prefix}lib.rs")]
             } else {
                 vec![format!("{prefix}{stem}.rs"), format!("{prefix}{stem}/mod.rs")]
             };
-            names.into_iter().find(|n| FILES.contains(&n.as_str()))
+            names.into_iter().find(|n| FILES.contains(&n.as_str())).map(|f| (f, &modules[k..]))
         })?;
-        BY_NAME
-            .get(name.as_str())?
-            .iter()
-            .find(|(f, _)| *f == file)
-            .map(|&(_, sig)| sig)
+        let on_path = |module: &str| {
+            let m: Vec<&str> = module.split("::").filter(|s| !s.is_empty()).collect();
+            m.len() <= inner.len() && m.iter().zip(inner).all(|(a, b)| a == b)
+        };
+        let fits: Vec<&Declaration> =
+            BY_NAME.get(name.as_str())?.iter().filter(|d| d.0 == file && on_path(d.1)).collect();
+        let deepest = fits.iter().map(|d| depth(d.1)).max()?;
+        agreed(fits.into_iter().filter(|d| depth(d.1) == deepest))
     }
 
     static NOTED: LazyLock<Mutex<HashMap<usize, &'static str>>> = LazyLock::new(Default::default);

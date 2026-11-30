@@ -671,6 +671,16 @@ pub mod arm64 {
             }
         }
 
+        /// `state::draw` and `state::dispatch` (list slots 12 and 14) have one-argument stubs for other targets
+        /// later in the same file, in another `mod state`; the macOS ones take their counts.
+        #[test]
+        fn the_list_draw_and_dispatch_slots_take_their_counts() {
+            let slots = baremetal_gpu::object::list_slots();
+            let at = |slot: usize| slots.iter().find(|s| s.0 == slot).map(|s| s.1).unwrap();
+            assert_eq!(known_sig(at(12)), Some("iiiii>v"), "draw(this, vertices, instances, first, first_instance)");
+            assert_eq!(known_sig(at(14)), Some("iiii>v"), "dispatch(this, x, y, z)");
+        }
+
         #[test]
         fn symbols_give_the_path_of_a_function() {
             let path = |s: &str| abi::symbol_path(s).map(|p| p.join("::"));
