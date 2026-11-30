@@ -2636,3 +2636,14 @@ Tests (`baremetal-gpu`): `native::memory::tests::read_mapped_with_coalesces_adja
 `native::textures::tests::mip_aware_probes_catch_tail_and_coarse_mips_in_reverse_mip_layout`,
 `native::textures::tests::read_texture_chunk_coalesces_adjacent_readable_regions`, and
 `native::tests::texture_tests::streamed_mips_across_scattered_pool_pages_upload_each_step_without_whole_rereads`.
+
+## Exact Wave64 pair lookups for selects and carry-ins (#13, #12)
+
+Six Wave64 programs (five vertex-as-mesh `FSPG` stage 0: `0f2e7d548372d843`, `45e38a97f9068af1`, `a2372791cc7478bc`, `d329c7d2330782db`, `e529840c88de7d46`; one compute: `2e847f25346f9f21`) write a compare mask into a Wave64 SGPR pair (e.g. `v_cmp_* s[10:11]`), read it in `v_cndmask_b32` (and `v_add_co_ci_u32` in `2e847f25346f9f21`), and later overwrite the high dword and re-pair the low dword. `Lanes::finish` dropped every ambiguous low dword from `Structured::masks` and `Structured::other`, and `v_cndmask_b32`, `*_co_ci_u32`, and `selects_by_lane_set` looked up masks only by low dword, refusing all six as `"a select on an untracked mask"` (or `"a carry-in from an untracked mask"`).
+
+- **`Structured::paired_other` & `Structured::mask_or_other`** (`crates/baremetal-shader/src/structure.rs`): keeps exact Wave64 `(lo, hi)` entries in `paired_masks` and `paired_other`; `mask_or_other` rejects any paired entry whose support references `Atom::Opaque(x) | Atom::Split(x) | Atom::Phi(x)` of an ambiguous low dword `x` (so lowering never calls `pair_high(x)` on an ambiguous low dword).
+- **`selects_by_lane_set`, `v_cndmask_b32`, and `*_co_ci_u32`** (`crates/baremetal-shader/src/emit/lower.rs`): look up `(lo, hi)` via `st.mask_or_other(lo, hi)` using both halves of the Wave64 scalar pair.
+
+Verified:
+- Full corpus sweep (40,648 containers, `--no-cache -j 4`, against `dev` `079c41ed`): **+6 newly translated** (`39,731 -> 39,737` ok, `917 -> 911` refused; clears all 6/6 `"a select on an untracked mask"` refusals to 0), **0 regressions**, **0 changed outputs**, **0 refusal changes**. All **6/6** newly translated outputs convert cleanly through Apple's Metal Shader Converter (`msc_fail=0`).
+- Tests: `emit::gfx_refusal_tests::two_wave64_masks_sharing_a_low_dword_are_not_taken_for_each_other` (two constant pairs sharing `s10`, `v_cmp` pair in select + carry-in with later `s11` overwrite, and negative refusal for selecting on the re-paired `Atom::Split`), and real Metal GPU execution `baremetal-gpu` `native::tests::split_wave_tests::wave64_paired_masks_sharing_a_low_dword_select_and_carry_accurately_on_metal` (all 64 lanes verified on both programs).
