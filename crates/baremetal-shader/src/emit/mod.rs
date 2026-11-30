@@ -814,7 +814,7 @@ fn emit_plain(
         {
             // Last, when the unroller cannot take the loop (a trip count that is not made of
             // constants): lockstep with barriers in loops the whole group runs alike (#273). The
-            // refusal stays the earlier one when that is refused too.
+            // first unproved barrier stays the diagnostic if this retry also refuses a barrier.
             unrolled(c, native, options, keep, fit).map_or_else(
                 || {
                     if what != lockstep::UNEVEN_BARRIER || lockstep::GROUP_LOOPS.get() {
@@ -823,7 +823,12 @@ fn emit_plain(
                     lockstep::GROUP_LOOPS.set(true);
                     let looped = lockstep::retry(c, native, p, io, res, options, false);
                     lockstep::GROUP_LOOPS.set(false);
-                    looped.or(r)
+                    // Once all the barriers are proved, report any remaining lowering
+                    // failure at its own instruction. Keep the first unproved barrier otherwise.
+                    match looped {
+                        Err(ShaderError::Unsupported { what: lockstep::UNEVEN_BARRIER, .. }) => r,
+                        result => result,
+                    }
                 },
                 Ok,
             )

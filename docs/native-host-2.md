@@ -799,6 +799,23 @@ Each of the three fallbacks has its own switch, read by the native host (`native
 
 **Checked on the GPU and in game (28 November, M5 Pro 48 GB, `dev` d6584fa1, #1).** The 21 Metal value tests of these paths pass on the device, none skipped (`split_wave_tests::communicating_multi_wave` 9, `synchronized_multi_wave` 8, `predicated_multi_wave` 4). The light-list programs of the prologue's first shot translate through them: `0c028454b58543f0` (16x16, four console waves), `eae3498e6553afa8` and `b8f3f7979d6bbc50` (1024 threads, sixteen waves) through the communicating schedule (refused at 0x6e8, 0xf8c and 0xf9c with `--no-comm-waves`), and `191ecaed66eea3b1` (16x16) through if-conversion (refused at 0x3f8c with `--no-if-convert`); `BAREMETAL_PAIRED_WAVES=1` gives the same outputs. In a windowed 300 s run with the README's lit-world switches and `BAREMETAL_TRACE_PASSES` over two world frames of that shot, Metal accepted their pipelines and all four ran (no pass dropped in the window: 18,082 ran). `0c028454b58543f0`'s two targets hold data: the R32F 853x480 target is 91.9 % non-zero and the R16U 426x240 one 94.0 % (both 0 % on `lit-world/base-3`, where the four were refused). The light-list buffer's five writers ran and its 29 readers a frame too (18 of them were refused there). The tile masks at 27x15, 54x30 and 7x4 are non-zero, apart from three textures whose writers ran (not followed). The deferred light target (R16G16B16A16F 853x480, written by the draws that read the light lists) lights the room: outside the window its mean (as dumped) is 23.3 with 0.1 % black texels, against 10.9 and 24.8 % on `lit-world/base-3`, and the character is lit by the window instead of black (99.2 % black there). That comparison is between two branches, not these programs alone. With `BAREMETAL_NO_COMM_WAVES=1` on `dev` (two runs) the presented frame at 285 s of the same shot loses the window's light on the character's hair and shoulders; the brightness of the rest of the room varies between runs of the same switches as much as between the switches (interior mean 20.7 with the schedule, 22.3 and 22.4 without), so no difference there is claimed. Dispatch cost was not measured.
 
+## Shared loop bounds in lockstep compute (#288)
+
+The last lockstep retry can prove that every wave reads the same loop bound from group-shared
+memory (LDS) even when the loop overwrites that word on a later trip. For a read in barrier
+phase N, each block has a minimum number of barriers from entry. A store beyond N cannot race
+the read. At a scalar join, only incoming edges reachable by N contribute to the address range.
+This distinction matters on the first trip, where the induction variable still has its initial value.
+
+A guarded vector address is usable only for lanes that executed its definition on the same visit.
+The proof checks both offsets of a strided two-word store and gives up if a byte address could
+wrap. A synthetic two-wave group reads its bound, changes the store address after a barrier,
+and reports the final value and trip count. A first-trip store that overlaps the bound is refused.
+
+The loop barriers in `0f6e2b2e2dd4b4f8` and `15a505084f355e59` pass this check. Both programs
+then reach the separate refusal “a descriptor outside the heaps”. The four locally checked
+programs whose loop bound comes from a buffer still fail the barrier check.
+
 ## Caps on direct draws and dispatches (#20)
 
 A count past what any of the title's calls asks for is a garbage value: a record or argument the title left unfinished, or read at the wrong place. Metal runs whatever it is given, and a command buffer of billions of vertices or groups never ends. Every command behind it on the queue then times out. On a 16 GB Mac, the WindowServer waits on the GPU until its watchdog panics the kernel, and a process stopped in that state can keep about 14 to 20 GB wired.

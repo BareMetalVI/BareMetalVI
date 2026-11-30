@@ -650,6 +650,8 @@ The first-chance log (`seh::dispatch`) shows a breakpoint's `rip` as the `int3` 
 
 Moved to [native-host-2.md](native-host-2.md#sweeping-a-shader-corpus) (the corpus, the sweep, its result cache and `compare.sh`).
 
+[Lockstep loop bounds (#288)](native-host-2.md#shared-loop-bounds-in-lockstep-compute-288).
+
 ## Lane masks joined with data
 
 A lane mask joined at a block entry with a register that holds data on one edge (the BVH walks
