@@ -112,6 +112,56 @@ fn a_buffer_descriptors_record_count_and_type_word_read_as_numbers_translate() {
     assert!(shader.view_addresses, "they are read from the host's view addresses");
 }
 
+/// A typed buffer's record count (dword 2 read as a number) on the native Metal host comes from
+/// the view addresses: the host view's size counts the elements a typed view at an unaligned
+/// offset skips (#203; on Metal, `heap_tests::formatted_buffer_stores_and_loads_through_
+/// structured_and_typed_uavs`). Nothing else binds the table for it: a raw buffer's size is
+/// already right, and a typed load whose size is never read keeps its code. The view is the
+/// second half of an eight-dword load and the results go to LDS, so no buffer descriptor's
+/// dword 0 (which a buffer instruction's own read takes from the table) binds it instead.
+#[test]
+fn a_typed_buffers_record_count_on_the_metal_host_comes_from_the_view_addresses() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let program = |load: u32, size: bool| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0202,
+            0xFA00_0010, // s_load_dwordx8 s[8:15], s[4:5], 0x10 (the view: s[12:15], record 1)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            load,
+            0x8003_0100, // ... v1, v0, s[12:15], 0 idxen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+        ];
+        if size {
+            code.extend([
+                0x7E04_020E, // v_mov_b32 v2, s14 (record count)
+                0xD834_0004,
+                0x0000_0200, // ds_write_b32 v0, v2 offset:4
+            ]);
+        }
+        code.push(0xBF81_0000); // s_endpgm
+        let table = [fspx_resource(3, 3, 8, 0, 4, 0)];
+        // Five user SGPRs, one LDS block.
+        let rsrc2 = 5 << 1 | 1 << 15;
+        crate::dxbc::build(&[(FourCC::ACCC, &fspx(&bytes_of(&code), rsrc2, [1, 1, 1], true, &table))])
+    };
+    const FORMAT_X: u32 = 0xE000_2000; // buffer_load_format_x
+    const DWORD: u32 = 0xE030_2000; // buffer_load_dword
+    let tables = |load, size, options| {
+        translate_with(&program(load, size), options)
+            .unwrap_or_else(|e| panic!("{load:#x} {size}: {e}"))
+            .view_addresses
+    };
+    let metal = Options { wave32_host: true, zero_copy_memory: true, ..Options::default() };
+    assert!(tables(FORMAT_X, true, metal), "a typed view's size, on the Metal host");
+    assert!(!tables(FORMAT_X, true, Options::default()), "D3D12: the host view's size");
+    assert!(!tables(FORMAT_X, false, metal), "a typed load alone");
+    assert!(!tables(DWORD, true, metal), "a raw view's size");
+}
+
 #[test]
 fn guessed_pixel_computed_buffer_loads_use_title_memory() {
     let mut meta = [0u8; 0x30];
@@ -899,6 +949,222 @@ fn descriptor_dwords_read_as_data_are_served() {
     }
 }
 
+/// A register that holds a descriptor dword with no host value on one path and data on another,
+/// read after the join under the condition that guarded the write (the console compiler reuses
+/// the register; the condition is a run-time value, so no constant proves the other edge dead):
+/// refused by default, naming the dword, and translated with `BAREMETAL_STALE_JOINS=1`, which
+/// takes the join as two variables sharing a register. The dword is dword 7 of an eight-dword
+/// load of a buffer's descriptor (a buffer's dword 3 has the host's nominal word now). Only the
+/// outcome is checked: these helpers do not run the program, so the 0 the edge brings is not.
+#[test]
+fn a_join_of_data_with_a_stale_descriptor_dword_translates_with_stale_joins() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xF40C_0302,
+        0xFA00_0020, // s_load_dwordx8 s[12:19], s[4:5], 0x20 (the buffer is s[12:15])
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 offen
+        0xBF06_800C, // s_cmp_eq_u32 s12, 0
+        0xBF85_0001, // s_cbranch_scc1 past the write
+        0xBE93_0387, // s_mov_b32 s19, 7 (the register of the load's dword 7, reused)
+        0xBF06_800C, // s_cmp_eq_u32 s12, 0
+        0xBF85_0001, // s_cbranch_scc1 past the read
+        0x7E04_0213, // v_mov_b32 v2, s19
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    // A raw UAV at table dword 0, the buffer read at dword 8.
+    let resources = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0)];
+    let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+    let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    lower::STALE_JOINS.set(Some(false));
+    let err = translate_with(&container, Options::default()).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
+        "{err:?}"
+    );
+    lower::STALE_JOINS.set(Some(true));
+    let made = translate_with(&container, Options::default());
+    lower::STALE_JOINS.set(None);
+    assert!(made.is_ok(), "{:?}", made.err());
+}
+
+/// `BAREMETAL_STALE_JOINS` at a spill join: a lane one path fills with a descriptor dword that has
+/// no host value (dword 7 of an eight-dword load of buffer A) and the other with a constant
+/// translates with the switch (two variables sharing the lane). Where the other path fills it
+/// with such a dword too (dword 7 of buffer B), no edge brings a value and it stays refused.
+#[test]
+fn a_spill_join_of_two_stale_descriptor_dwords_stays_refused_with_stale_joins() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let program = |other: u32| {
+        [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xF40C_0302,
+            0xFA00_0020, // s_load_dwordx8 s[12:19], s[4:5], 0x20 (buffer A is s[12:15])
+            0xF40C_0502,
+            0xFA00_0040, // s_load_dwordx8 s[20:27], s[4:5], 0x40 (buffer B is s[20:23])
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE030_1000,
+            0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 offen
+            0xE030_1000,
+            0x8005_0300, // buffer_load_dword v3, v0, s[20:23], 0 offen
+            0xBF06_800C, // s_cmp_eq_u32 s12, 0
+            0xBF85_0003, // s_cbranch_scc1 else
+            0xD761_0004,
+            0x0001_0013, // v_writelane_b32 v4, s19, 0
+            0xBF82_0002, // s_branch join
+            0xD761_0004, // else:
+            other,       // v_writelane_b32 v4, <other>, 0
+            0xD760_001C, // join:
+            0x0001_0104, // v_readlane_b32 s28, v4, 0
+            0x7E04_021C, // v_mov_b32 v2, s28
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+            0x4A02_0701, // v_add_nc_u32 v1, v1, v3
+            0xE070_0000,
+            0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    let resources =
+        [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0), fspx_resource(0, 3, 16, 1, 4, 0)];
+    let translate = |other: u32, on: bool| {
+        let part = fspx(&bytes_of(&program(other)), 5 << 1, [32, 1, 1], true, &resources);
+        let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+        lower::STALE_JOINS.set(Some(on));
+        let made = translate_with(&container, Options::default());
+        lower::STALE_JOINS.set(None);
+        made
+    };
+    const SEVEN: u32 = 0x0001_0087; // the constant 7
+    const B7: u32 = 0x0001_001B; // s27, buffer B's dword 7
+    assert!(translate(SEVEN, false).is_err());
+    let made = translate(SEVEN, true);
+    assert!(made.is_ok(), "{:?}", made.err());
+    let err = translate(B7, true).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
+        "{err:?}"
+    );
+}
+
+/// `BAREMETAL_STALE_JOINS` needs a path that brings the lane a value from outside the joins'
+/// cycle. In two nested loops (outer phi x = (A's dword 7, y), inner phi y = (x, B's dword 7
+/// written at the inner latch)), every path fills lane 0 with a dword with no host value: x and
+/// y each see the other as an edge, but neither brings a value, and it stays refused (the two
+/// dwords are different values, so the structure does not take the reload for one of them). So
+/// does a join of A's dword 7 with the register as the program found it (undefined), on the path
+/// that skips the write. So does a lane written round a back edge from an SGPR not made yet when
+/// the lane's join is filled, whose own joins bring A's and B's dwords 7 (with a constant there,
+/// it translates).
+#[test]
+fn a_stale_descriptor_dword_round_nested_loops_or_with_an_undefined_lane_stays_refused() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let head = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xF40C_0302,
+        0xFA00_0020, // s_load_dwordx8 s[12:19], s[4:5], 0x20 (buffer A is s[12:15])
+        0xF40C_0502,
+        0xFA00_0040, // s_load_dwordx8 s[20:27], s[4:5], 0x40 (buffer B is s[20:23])
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8003_0100, // buffer_load_dword v1, v0, s[12:15], 0 offen
+        0xE030_1000,
+        0x8005_0300, // buffer_load_dword v3, v0, s[20:23], 0 offen
+    ];
+    let nested = [
+        0xD761_0004,
+        0x0001_0013, // v_writelane_b32 v4, s19, 0
+        0xBF80_0000, // outer: s_nop 0
+        0xBF06_800E, // inner: s_cmp_eq_u32 s14, 0
+        0xBF85_0002, // s_cbranch_scc1 skip
+        0xD761_0004,
+        0x0001_001B, // v_writelane_b32 v4, s27, 0
+        0xD761_0004, // skip:
+        0x0001_0205, // v_writelane_b32 v4, s5, 1
+        0xD760_001C,
+        0x0001_0104, // v_readlane_b32 s28, v4, 0
+        0xBF06_800C, // s_cmp_eq_u32 s12, 0
+        0xBF85_FFF6, // s_cbranch_scc1 inner
+        0xBF06_800D, // s_cmp_eq_u32 s13, 0
+        0xBF85_FFF3, // s_cbranch_scc1 outer
+    ];
+    let undefined = [
+        0xBF06_800C, // s_cmp_eq_u32 s12, 0
+        0xBF85_0002, // s_cbranch_scc1 join
+        0xD761_0004,
+        0x0001_0013, // v_writelane_b32 v4, s19, 0
+        0xD760_001C, // join:
+        0x0001_0104, // v_readlane_b32 s28, v4, 0
+    ];
+    // The loop header's spill join takes A's dword 7 on entry and, round the back edge, s19 as
+    // the inner join leaves it: A's dword 7 or (`other`) a copy of B's. When the spill join is
+    // filled, that s19 is not made yet, so it counts as a value and the entry edge brings 0; the
+    // filling of s19's own joins then decides.
+    let unmade = |other: u32| {
+        [
+            0xD761_0004,
+            0x0001_0013, // v_writelane_b32 v4, s19, 0
+            0xD760_001C, // loop:
+            0x0001_0104, // v_readlane_b32 s28, v4, 0
+            0xBF06_800C, // s_cmp_eq_u32 s12, 0
+            0xBF85_0001, // s_cbranch_scc1 skip
+            other,       // s_mov_b32 s19, <other>
+            0xD761_0004, // skip:
+            0x0001_0013, // v_writelane_b32 v4, s19, 0
+            0xBF06_800D, // s_cmp_eq_u32 s13, 0
+            0xBF85_FFF7, // s_cbranch_scc1 loop
+        ]
+    };
+    let tail = [
+        0x7E04_021C, // v_mov_b32 v2, s28
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+        0x4A02_0701, // v_add_nc_u32 v1, v1, v3
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    let resources =
+        [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0), fspx_resource(0, 3, 16, 1, 4, 0)];
+    let translate = |body: &[u32]| {
+        let code: Vec<u32> = [&head[..], body, &tail[..]].concat();
+        let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+        let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+        lower::STALE_JOINS.set(Some(true));
+        let made = translate_with(&container, Options::default());
+        lower::STALE_JOINS.set(None);
+        made
+    };
+    // With a constant on the inner path, s19's joins bring a value: it translates.
+    let made = translate(&unmade(0xBE93_0387)); // s_mov_b32 s19, 7
+    assert!(made.is_ok(), "{:?}", made.err());
+    let unmade_b7 = unmade(0xBE93_031B); // s_mov_b32 s19, s27 (B's dword 7)
+    for (name, body) in
+        [("nested loops", &nested[..]), ("undefined lane", &undefined[..]), ("an SGPR not made yet", &unmade_b7[..])]
+    {
+        let err = translate(body).err();
+        assert!(
+            matches!(err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
+            "{name}: {err:?}"
+        );
+    }
+}
+
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a
 /// buffer's address, stride, record count and type word and an image's size fields and give every
 /// other field as 0: a program that can see a bit of those is refused naming the field, and one
@@ -1312,6 +1578,137 @@ fn descriptor_words_at_an_index_translate() {
     }
 }
 
+/// A per-lane `global_load_dword` of the resource heap's own bytes (the 32-bit heap base plus
+/// each lane's index times 32, as the console compiler reads a heap-indexed buffer's record count
+/// for `GetDimensions`) reads the host's view addresses at the same byte offset. It used to
+/// refuse as "a root UAV or typed root view". Dwords the table does not hold as the console's
+/// (dword 1, dwords 4-7, also across 2^32 from a negative offset), an offset not known to be whole
+/// descriptors (a shift some lanes skip under a narrower EXEC), an address register (or a copy
+/// of it, or its high half) written in fewer lanes than the load, a dword read not 4-byte aligned
+/// and a read before the heap stay refused.
+#[test]
+fn a_per_lane_read_of_the_resource_heaps_bytes_takes_the_view_addresses() {
+    const DWORD: u32 = 0xDC30_8000; // global_load_dword v3, v[1:2], off offset:<low 12 bits>
+    const DWORDX2: u32 = 0xDC34_8000; // global_load_dwordx2 v[3:4], v[1:2], off offset:<low 12 bits>
+    let program = |body: &[u32], load: u32, offset: i32, tail: &[u32]| {
+        let mut ops = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the result UAV)
+            0x7E04_0280, // v_mov_b32 v2, 0 (the address high)
+        ];
+        ops.extend(body);
+        ops.extend([
+            load | (offset as u32 & 0xFFF),
+            0x037D_0001,
+            0xBF8C_0000, // s_waitcnt 0
+            0xE070_0000,
+            0x8002_0300, // buffer_store_dword v3, off, s[8:11], 0
+        ]);
+        ops.extend(tail);
+        ops.push(0xBF81_0000); // s_endpgm
+        bytes_of(&ops)
+    };
+    let indexed = |shift: u32| {
+        [
+            0x3402_0080 | shift, // v_lshlrev_b32 v1, shift, v0
+            0x4A02_0206,         // v_add_nc_u32 v1, s6, v1 (the heap base)
+        ]
+    };
+    const BASE: [u32; 1] = [0x7E02_0206]; // v_mov_b32 v1, s6 (the heap base, no index)
+    // v1 = v0, then v1 = v0 << 5 only where v0 < 4: the other lanes keep v0.
+    const NARROWED: [u32; 5] = [
+        0x7E02_0300, // v_mov_b32 v1, v0
+        0x7D88_0084, // v_cmp_gt_u32 vcc_lo, 4, v0
+        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+        0x3402_0085, // v_lshlrev_b32 v1, 5, v0
+        0x4A02_0206, // v_add_nc_u32 v1, s6, v1
+    ];
+    const RESTORE: u32 = 0x887E_0C7E; // s_or_b32 exec_lo, exec_lo, s12
+    let lowered = |code: Vec<u8>| {
+        let table = RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        };
+        let heap = RootParam { root: RootType::ResourceHeap, user_data: 6, slot: 1, ..table };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 5,
+            layout: vec![table, heap],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [32, 1, 1] }),
+            code,
+        };
+        let p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower::lower(&Parts {
+            native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
+            atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
+            wave32_host: false, zero_copy_memory: true, view_marks: false,
+            rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
+        })
+    };
+    let l = lowered(program(&indexed(5), DWORD, 8, &[])).expect("a record count read per lane from the heap translates");
+    assert!(l.view_addresses, "it reads the host's view addresses");
+    // At the heap base alone, the view addresses' load takes the console's byte offset as it is.
+    let l = lowered(program(&BASE, DWORD, 8, &[])).expect("the first descriptor's record count translates");
+    let offsets: Vec<_> = l.raw_loads.iter().map(|(_, args)| args.get(2).copied().flatten()).collect();
+    assert_eq!(offsets, [Some(8)], "{:?}", l.raw_loads);
+    // The previous descriptor's record count, at a negative offset.
+    lowered(program(&indexed(5), DWORD, -24, &[])).expect("dword 2 at a negative offset translates");
+    // Under the same EXEC as the shift, every lane the load runs in was shifted.
+    lowered(program(&NARROWED, DWORD, 8, &[RESTORE])).expect("a load under the shift's own EXEC translates");
+    // A copy of the address register, written in every lane, is followed.
+    const COPIED: [u32; 3] = [
+        0x3402_0085, // v_lshlrev_b32 v1, 5, v0
+        0x4A08_0206, // v_add_nc_u32 v4, s6, v1 (the heap base)
+        0x7E02_0304, // v_mov_b32 v1, v4
+    ];
+    lowered(program(&COPIED, DWORD, 8, &[])).expect("a copied heap address translates");
+    // EXEC restored before the load: the lanes the shift skipped load at the base plus v0.
+    let shift_narrowed = [&NARROWED[..4], &[RESTORE, NARROWED[4]]].concat();
+    // The shift in every lane, the heap base added under v0 < 4: the other lanes load at v0 << 5.
+    let base_narrowed = [0x3402_0085, NARROWED[1], NARROWED[2], NARROWED[4], RESTORE];
+    // The same through a copy of the address made under v0 < 4.
+    let copy_narrowed = [COPIED[0], COPIED[1], NARROWED[1], NARROWED[2], COPIED[2], RESTORE];
+    // The address high written under v0 < 4 (proved for the lanes the move wrote only).
+    let high_narrowed = [&indexed(5)[..], &[NARROWED[1], NARROWED[2], 0x7E04_0280, RESTORE]].concat();
+    for (body, load, offset, tail, why) in [
+        (&base_narrowed[..], DWORD, 8, &[][..], "written in fewer lanes"),
+        (&copy_narrowed, DWORD, 8, &[], "written in fewer lanes"),
+        (&high_narrowed, DWORD, 8, &[], "written in fewer lanes"),
+        // The host's raw load reads 4-byte aligned dwords: offset 10 would read 8.
+        (&indexed(5), DWORD, 10, &[], "not 4-byte aligned"),
+        (&indexed(5), DWORD, 4, &[], "dword 1"),
+        (&indexed(5), DWORD, 16, &[], "a dword past a buffer's descriptor"),
+        // Dwords 7 and 0: the last byte wraps past 2^32.
+        (&indexed(5), DWORDX2, -4, &[], "a dword past a buffer's descriptor"),
+        (&indexed(2), DWORD, 8, &[], "not in whole descriptors"),
+        (&shift_narrowed, DWORD, 8, &[], "not in whole descriptors"),
+        (&BASE, DWORD, -24, &[], "before the resource heap"),
+    ] {
+        let e = lowered(program(body, load, offset, tail)).err().unwrap_or_else(|| panic!("{why}: lowered"));
+        assert!(format!("{e:?}").contains(why), "{why}: {e:?}");
+    }
+}
+
 #[test]
 fn refusal2_pixel_system_inputs_lower_when_declared() {
     // Reads v0..v6 = Position.xyzw, FrontFace, Ancillary, SampleCoverage
@@ -1458,6 +1855,13 @@ fn lds_instructions_addressed_by_m0_translate() {
         matches!(err, Some(ShaderError::Unsupported { what: super::lower::DIVERGENT_EXCHANGE, .. })),
         "{err:?}"
     );
+    // Lockstep's paired form runs each console wave in one host wave, two lanes a thread: the
+    // divergent append is one atomic per host wave, of both lanes' valid counts (values:
+    // `console_tests`).
+    let paired = Options { paired_waves: true, ..host32 };
+    for threads in [128, 256] {
+        translate_with(&div_prog(threads), paired).unwrap();
+    }
 }
 
 /// Some of the title's compute programs append to a counter in LDS without setting M0 (the counter
@@ -3589,6 +3993,20 @@ fn a_32_lane_program_runs_in_lockstep_with_a_barrier_every_wave_reaches_once() {
     emit_cs(&both, false, 32, false).unwrap();
     let err = emit_cs(&both, false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
+
+    // An early-exit block that writes LDS or memory before `s_endpgm` is not `free`: Metal does
+    // not order an exiting simdgroup's writes against waves released from the barrier (#145).
+    for (label, exit_write, lds) in [
+        ("ds_write_b32 on early exit", &[0xD834_0000u32, 0x0000_0001][..], true),
+        ("global_store_dword on early exit", &[0xDC70_8000u32, 0x0002_0001][..], false),
+    ] {
+        let mut with_write = body.clone();
+        let end = with_write.len() - 1;
+        with_write.splice(end..end, exit_write.iter().copied());
+        emit_cs(&with_write, false, 32, lds).unwrap();
+        let err = emit_cs(&with_write, false, 64, lds).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{label}: {err:?}");
+    }
 }
 
 /// Every lane writes LDS word 0 and the group reads it back after a barrier: a first lane read
@@ -3626,7 +4044,7 @@ fn a_flag_word_past_a_per_thread_array_is_read_alike_by_the_group() {
         panic!("{e}");
     }
     let err = emit_cs(&program(0), false, 64, true).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(err.contains("barrier"), "{err:?}");
+    assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
 }
 
 /// A barrier behind a branch on a user SGPR, with another after the join: every wave of the
@@ -3653,39 +4071,252 @@ fn a_barrier_behind_a_branch_the_whole_group_takes_alike_runs_in_lockstep() {
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
 }
 
-/// A scalar loop counted up to a user SGPR, then a barrier behind a branch on a user SGPR and
-/// one after the join, and further on a branch on a first lane read of a VGPR with no barrier
-/// behind it (the tiled lighting's light loop, `7675b795738af176`, issue #1). The loop's counter
-/// is a join of different values, but every wave leaves the loop at the same pass, so the waves
-/// reach the barrier alike: the branch that splits them comes later and decides no edge into
-/// the loop. With the bound a first lane read of a VGPR, each wave counts to its own: refused.
+/// A scalar loop counted up to a user SGPR or a constant-buffer `s_buffer_load_dword`, then a
+/// barrier behind a branch on a user SGPR and one after the join, and further on a branch on a
+/// first lane read of a VGPR with no barrier behind it (the tiled lighting's light loop,
+/// `7675b795738af176`, issues #1 and #145). The loop's counter is a join of different values,
+/// but every wave leaves the loop at the same pass, so the waves reach the barrier alike: the
+/// branch that splits them comes later and decides no edge into the loop. With the bound a first
+/// lane read of a VGPR, each wave counts to its own, but every wave leaves the loop for the block
+/// after it, which each runs once, before it meets either barrier: taken too (#273, where reaching
+/// a block beyond one every wave runs once is decided only by what follows that block). With the
+/// branch over the first barrier on that first lane read as well: refused.
 #[test]
 fn a_barrier_after_a_scalar_loop_to_a_uniform_bound_runs_in_lockstep() {
-    let program = |own_bound: bool| {
+    let program_by = |own_bound: bool, cbv_bound: bool, own_branch: bool| {
         let mut w = SPILLED_JOIN_32.to_vec();
         let end = w.len() - 1;
-        let mut tail = vec![
+        let mut tail = Vec::new();
+        if cbv_bound {
+            tail.extend([
+                0xBE90_0400, // s_mov_b64 s[16:17], s[0:1]
+                0xBE92_03C1, // s_mov_b32 s18, -1
+                0xBE93_03FF,
+                0x3001_4FAC, // s_mov_b32 s19, 0x30014fac
+                0xF420_0388,
+                0xFA00_0000, // s_buffer_load_dword s14, s[16:19], 0
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            ]);
+        }
+        tail.extend([
             0x7E18_0500, // v_readfirstlane_b32 s12, v0
             0xBE8D_0380, // s_mov_b32 s13, 0
             0x808D_810D, // LOOP: s_add_u32 s13, s13, 1
-            if own_bound { 0xBF09_0C0D } else { 0xBF09_040D }, // s_cmp_ge_u32 s13, s12 / s4
+            if own_bound {
+                0xBF09_0C0D // s_cmp_ge_u32 s13, s12
+            } else if cbv_bound {
+                0xBF09_0E0D // s_cmp_ge_u32 s13, s14
+            } else {
+                0xBF09_040D // s_cmp_ge_u32 s13, s4
+            },
             0xBF84_FFFD, // s_cbranch_scc0 LOOP
-            0xBF06_8004, // s_cmp_eq_u32 s4, 0
+            if own_branch { 0xBF06_800C } else { 0xBF06_8004 }, // s_cmp_eq_u32 s12 | s4, 0
             0xBF85_0001, // s_cbranch_scc1 +1
             0xBF8A_0000, // s_barrier
             0xBF8A_0000, // s_barrier
             0xBF06_800C, // s_cmp_eq_u32 s12, 0
             0xBF85_0001, // s_cbranch_scc1 +1
             0xBF80_0000, // s_nop 0
-        ];
-        w.splice(end..end, tail.drain(..));
+        ]);
+        w.splice(end..end, tail);
         w
     };
-    if let Err(e) = emit_cs(&program(false), false, 64, false) {
-        panic!("{e}");
+    let program = |own_bound: bool, cbv_bound: bool| program_by(own_bound, cbv_bound, false);
+    for own_bound in [false, true] {
+        if let Err(e) = emit_cs(&program(own_bound, false), false, 64, false) {
+            panic!("own bound {own_bound}: {e}");
+        }
     }
-    let err = emit_cs(&program(true), false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    let err = emit_cs(&program_by(true, false, true), false, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
+
+    // Bound loaded via `s_buffer_load_dword` from a root CBV at `s[0:1]` (`7675b795738af176`'s
+    // constant-buffer light count; rests on `group_split`'s uniform-SMEM-load guess, #145).
+    let cbv_words = program(false, true);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            root_const(2, 3),
+        ],
+        used: vec![crate::native::UsedResource {
+            kind: crate::native::ResourceType::Cbv,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [64, 1, 1] }),
+        code: bytes_of(&cbv_words),
+    };
+    let p = ir::build(&native.code, false, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0; 16]);
+    empty.extend([1, 0, 0, 0]);
+    empty.extend(32u32.to_le_bytes());
+    empty.extend(0u32.to_le_bytes());
+    let c = Container::parse(&empty).unwrap();
+    super::emit_with(&c, &native, &p, &st, &io, &res, Options { wave32_host: true, ..Options::default() })
+        .expect("s_buffer_load_dword loop bound runs in lockstep");
+}
+
+/// A title barrier inside a scalar loop (#273). Counted to a user SGPR, every wave of the group
+/// makes the same passes and reaches the barrier on each, as on the console, so lockstep takes
+/// it in a group of several waves. A constant count is not used: the loop would be unrolled,
+/// which hides the cycle. Refused: counted to a first lane read of a VGPR (each wave counts to
+/// its own), also when the loop's exit runs straight to the end (no early-exit allowance inside
+/// a cycle), and a barrier behind a branch on EXEC inside the loop (a wave with no lane there
+/// skips it on that pass).
+#[test]
+fn a_barrier_in_a_scalar_loop_to_a_uniform_bound_runs_in_lockstep() {
+    let program_by = |own_bound: bool, skip_barrier: bool, store_after: bool| {
+        let mut w = SPILLED_JOIN_32.to_vec();
+        let end = w.len() - 1;
+        let mut tail = vec![
+            0x7E18_0500, // v_readfirstlane_b32 s12, v0
+            0xBE8D_0380, // s_mov_b32 s13, 0
+        ];
+        let body: &[u32] = if skip_barrier {
+            &[
+                0xD4C4_0008,
+                0x0202_0094, // LOOP: v_cmp_gt_u32 s8, 20, v0
+                0xBE87_3C08, // s_and_saveexec_b32 s7, s8
+                0xBF88_0001, // s_cbranch_execz +1
+                0xBF8A_0000, // s_barrier
+                0xBEFE_0307, // s_mov_b32 exec_lo, s7
+            ]
+        } else {
+            &[0xBF8A_0000] // LOOP: s_barrier
+        };
+        tail.extend(body);
+        tail.extend([
+            0x808D_810D, // s_add_u32 s13, s13, 1
+            if own_bound { 0xBF09_0C0D } else { 0xBF09_040D }, // s_cmp_ge_u32 s13, s12 | s4
+        ]);
+        let back = -(body.len() as i32 + 3);
+        tail.push(0xBF84_0000 | (back as u32 & 0xFFFF)); // s_cbranch_scc0 LOOP
+        // A store after the loop: a wave that leaves the loop early does not just end.
+        if store_after {
+            tail.extend([0xDC70_8000, 0x0002_0201]); // global_store_dword v1, v2, s[2:3]
+        }
+        w.splice(end..end, tail);
+        w
+    };
+    let program = |own_bound: bool, skip_barrier: bool| program_by(own_bound, skip_barrier, true);
+    for threads in [64, 256] {
+        if let Err(e) = emit_cs(&program(false, false), false, threads, false) {
+            panic!("{threads}: {e}");
+        }
+    }
+    for (label, own, skip, store) in [
+        ("own bound", true, false, true),
+        ("barrier behind EXEC", false, true, true),
+        // A wave leaving at its own pass straight to the end: no early-exit allowance in a cycle.
+        ("own bound, then the end", true, false, false),
+    ] {
+        let err = emit_cs(&program_by(own, skip, store), false, 64, false)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{label}: {err:?}");
+    }
+}
+
+/// A loop shaped like `fb9c7f430da14c4c`'s, but from a user SGPR, not a constant (#273; the
+/// constant one is unrolled, #291): a counter halved each pass, an LDS
+/// read and write that only the lanes below the counter make (a branch on EXEC inside the loop,
+/// which each wave takes its own way but which joins before the barrier), then the barrier and
+/// the back branch on the counter. Every wave makes the same passes, so lockstep takes the
+/// barrier in a group of several waves, also after a loop on EXEC and a barrier (the waterfall
+/// loop before `30bfa2f7a5230ba7`'s barrier loop). With the back branch on EXEC (a wave leaves
+/// the loop when none of its lanes is below the counter) the waves make their own passes: refused.
+#[test]
+fn a_barrier_after_a_join_in_a_halving_scalar_loop_runs_in_lockstep() {
+    let program = |back_on_exec: bool, lane_loop_first: bool| {
+        let mut w = SPILLED_JOIN_32.to_vec();
+        let end = w.len() - 1;
+        let mut tail = Vec::new();
+        if lane_loop_first {
+            // A loop each wave leaves at its own pass (on EXEC), then a barrier every thread
+            // reaches once: what the barrier loop's blocks are reached under still names the
+            // first loop's exit, which every wave has passed by then.
+            tail.extend([
+                0xBE94_037E, // s_mov_b32 s20, exec_lo
+                0x7E06_0300, // v_mov_b32 v3, v0
+                0x4A06_06C1, // LANES: v_add_nc_u32 v3, -1, v3
+                0x7D8A_0680, // v_cmp_ne_u32 vcc_lo, 0, v3
+                0x877E_6A7E, // s_and_b32 exec_lo, exec_lo, vcc_lo
+                0xBF89_FFFC, // s_cbranch_execnz LANES
+                0xBEFE_0314, // s_mov_b32 exec_lo, s20
+                0xBF8A_0000, // s_barrier
+            ]);
+        }
+        tail.extend([
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xBE8D_0304, // s_mov_b32 s13, s4
+            0xBE89_037E, // s_mov_b32 s9, exec_lo
+        ]);
+        let top = tail.len();
+        tail.extend([
+            0xD4C4_0008,
+            0x0202_000D, // LOOP: v_cmp_gt_u32 s8, s13, v0
+            0xBE87_3C08, // s_and_saveexec_b32 s7, s8
+            0xBF88_0006, // s_cbranch_execz SKIP
+            0xD8D8_0000,
+            0x0200_0001, // ds_read_b32 v2, v1
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+            0xD834_0000,
+            0x0000_0201, // ds_write_b32 v1, v2
+            0xBEFE_0307, // SKIP: s_mov_b32 exec_lo, s7
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBF8A_0000, // s_barrier
+            0x900D_810D, // s_lshr_b32 s13, s13, 1
+        ]);
+        let back = |tail: &Vec<u32>| (top as i32 - tail.len() as i32 - 1) as u32 & 0xFFFF;
+        if back_on_exec {
+            tail.extend([
+                0xD4C4_0008,
+                0x0202_000D, // v_cmp_gt_u32 s8, s13, v0
+                0xBEFE_0308, // s_mov_b32 exec_lo, s8
+            ]);
+            tail.push(0xBF89_0000 | back(&tail)); // s_cbranch_execnz LOOP
+        } else {
+            tail.push(0xBF06_800D); // s_cmp_eq_u32 s13, 0
+            tail.push(0xBF84_0000 | back(&tail)); // s_cbranch_scc0 LOOP
+        }
+        tail.push(0xBEFE_0309); // s_mov_b32 exec_lo, s9
+        tail.extend([0xDC70_8000, 0x0002_0201]); // global_store_dword v1, v2, s[2:3]
+        w.splice(end..end, tail);
+        w
+    };
+    for (threads, lane_loop_first) in [(64, false), (256, false), (64, true)] {
+        if let Err(e) = emit_cs(&program(false, lane_loop_first), false, threads, true) {
+            panic!("{threads}, lane loop first {lane_loop_first}: {e}");
+        }
+    }
+    for lane_loop_first in [false, true] {
+        let err = emit_cs(&program(true, lane_loop_first), false, 64, true)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{lane_loop_first}: {err:?}");
+    }
 }
 
 #[test]
@@ -3830,6 +4461,111 @@ fn a_pair_swap_of_a_mask_and_data_gives_the_data_back_as_a_number() {
     if let Err(e) = emit_cs(SWAPPED_MASK_AND_DATA_PAIR, false, 32, false) {
         panic!("{e}");
     }
+}
+
+/// A wave64 program swaps a lane mask (`s[10:11]`) with data (`s[20:21]`) by three `s_xor_b64`,
+/// where `s20` is a join: 7 on one path, dword 4 of an eight-dword load of a buffer's descriptor
+/// (a dword outside the descriptor: no host value) on the other, the register reused. The first
+/// XOR is a mask to the structure, so only the swap's last XOR reads the join, as the data it
+/// gives back. That read went round `Lower::get`, so the join was never marked read and its
+/// descriptor edge was filled with 0 silently. Now the join is read and refused, naming the dword.
+/// With 5 written over the dword before the branch, the join is of two numbers: it translates,
+/// and run in lockstep's paired form every lane stores the 7 of the path the program takes.
+#[test]
+fn a_swap_giving_back_a_join_reads_the_join() {
+    let body = [
+        0xF40C_0401,
+        0xFA00_0000, // s_load_dwordx8 s[16:23], s[2:3], 0 (s[20:23] outside the descriptor)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x3608_00BF, // v_and_b32 v4, 63, v0 (the lane in its console wave)
+        0xBE95_0380, // s_mov_b32 s21, 0
+        0xBF06_8001, // s_cmp_eq_u32 s1, 0
+        0xBF84_0001, // s_cbranch_scc0 past the write
+        0xBE94_0387, // s_mov_b32 s20, 7 (the register of the load's dword 4, reused)
+        0xD4C4_000A,
+        0x0002_0890, // v_cmp_gt_u32 s[10:11], 16, v4
+        0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21]
+        0x8994_140A, // s_xor_b64 s[20:21], s[10:11], s[20:21] (s[20:21]: the mask)
+        0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21] (s[10:11]: the join)
+        0x7E04_020A, // v_mov_b32 v2, s10
+    ];
+    let options = Options { wave32_host: true, paired_waves: true, ..Default::default() };
+    // The fast path refuses too, naming what its retry without the join could not make.
+    let fast = super::console_tests::lower_body(&body, 128, false);
+    assert!(fast.is_err(), "the fast path translated it");
+    let err = super::console_tests::lower_body_options(&body, 128, 0, options).err();
+    assert!(
+        matches!(&err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
+        "{err:?}"
+    );
+    // s_mov_b32 s20, 5 after the wait: the other edge is a number.
+    let mut numbers = body.to_vec();
+    numbers.insert(3, 0xBE94_0385);
+    let l = super::console_tests::lower_body_options(&numbers, 128, 0, options).unwrap();
+    for reverse in [false, true] {
+        let got = l.values.as_ref().unwrap().run_paired(64, reverse);
+        assert!(got.output.iter().all(|&x| x == 7), "{:?}, reverse {reverse}", got.output);
+    }
+}
+
+/// A 32-lane program counts lanes by constant lane sets, as the world's compute programs rank
+/// equal keys: a select on a compare ANDed with a constant (`s18`: lanes 1-15), then a carry-in
+/// from a constant (`s10`: lanes 2-31). The carry-in's constant is held with the masks made
+/// without EXEC (`Structured::other`), which only selects looked in: "a carry-in from an untracked
+/// mask". Neither mask is a branch guard, so console lanes came only on a second pass, after "a
+/// constant lane mask" reached an effect; in the world's programs the result reaches the store
+/// only through an else section's guarded write, which keeps a value with no DXIL form as 0, so
+/// nothing was refused and the lanes that ran the ranking stored with 0. Console lanes are now
+/// taken on the first pass.
+const CONSTANT_LANE_SET_SELECT_AND_CARRY: &[u32] = &[
+    0xD4C4_0011,
+    0x0002_0090, // v_cmp_gt_u32 s17, 16, v0
+    0x8712_C211, // s_and_b32 s18, s17, -2
+    0xD501_0001,
+    0x0049_0280, // v_cndmask_b32 v1, 0, 1, s18
+    0xBE8A_03C4, // s_mov_b32 s10, -4
+    0xD528_0A02,
+    0x002A_0280, // v_add_co_ci_u32 v2, s10, 0, v1, s10
+    0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+    0xDC70_8000,
+    0x0002_0203, // global_store_dword v3, v2, s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_select_and_a_carry_in_on_constant_lane_sets_take_each_lanes_bit() {
+    if let Err(e) = emit_cs(CONSTANT_LANE_SET_SELECT_AND_CARRY, false, 32, false) {
+        panic!("{e}");
+    }
+    assert_eq!(lower::PASSES.get(), 1, "console lanes taken on the first pass");
+}
+
+/// A 64-lane program reads the pair s[10:11] as a mask twice, with the same low dword (lanes 2-31)
+/// and two high dwords: 0, then all lanes. The masks are held by low dword for the lowering, so
+/// both selects took the same one and lanes 32-63 of one of them were wrong; such a dword is now
+/// left out and its selects refused.
+const PAIRS_SHARING_A_LOW_DWORD: &[u32] = &[
+    0xBE8A_03C4, // s_mov_b32 s10, -4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xD501_0001,
+    0x0029_0280, // v_cndmask_b32 v1, 0, 1, s[10:11]
+    0xBE8B_03C1, // s_mov_b32 s11, -1
+    0xD501_0002,
+    0x0029_0280, // v_cndmask_b32 v2, 0, 1, s[10:11]
+    0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+    0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+    0xDC70_8000,
+    0x0002_0103, // global_store_dword v3, v1, s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn two_wave64_masks_sharing_a_low_dword_are_not_taken_for_each_other() {
+    let err = emit_cs(PAIRS_SHARING_A_LOW_DWORD, true, 64, false)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("untracked mask"), "{err}");
 }
 
 /// [`LOCKSTEP_READLANE`] with EXEC set, in the branch, to `s_bitreplicate_b64_b32` of a constant

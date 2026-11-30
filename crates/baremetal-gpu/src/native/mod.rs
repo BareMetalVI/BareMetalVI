@@ -14,6 +14,8 @@
 //! physical-memory observer forwards to.
 
 /// Whether environment variable `$name` is set, read once per call site (draws ask per draw).
+/// For an on/off switch use `baremetal_core::env_on!` instead: it reads `1` (any non-zero number)
+/// as on, `0`, empty and unset as off, and warns once on any other value (#276).
 macro_rules! env_set {
     ($name:literal) => {{
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -53,6 +55,7 @@ pub use memory::set_pool_release_hook;
 #[cfg(target_os = "macos")]
 pub mod offline;
 pub mod shaders;
+pub mod silent;
 pub mod state;
 pub mod textures;
 pub mod title;
@@ -63,8 +66,8 @@ pub type Host = host::NativeHost<baremetal_metal::metal::Metal>;
 
 #[cfg(target_os = "macos")]
 pub use glue::{
-    create_layer, frame_stats, frames_presented, last_frame, pool_observer, pools, prepare_compute, set_event_hook,
-    set_layer, shader_stats,
+    PreparedCompute, create_layer, frame_stats, frames_presented, last_frame, pass_key,
+    pool_observer, pools, prepare_compute, set_event_hook, set_layer, shader_stats,
 };
 
 /// Reads `out.len()` bytes at `at` from this process, false if they cannot be read (unmapped

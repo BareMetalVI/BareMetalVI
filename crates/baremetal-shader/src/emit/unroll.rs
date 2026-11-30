@@ -14,8 +14,9 @@ use std::collections::HashMap;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 use crate::ir::{self, Exit, Inst, Program, Reg, Value};
 
-/// At most this many trips, and this many words of unrolled code.
-const MAX_TRIPS: u32 = 8;
+/// At most this many trips, and this many words of unrolled code. A group reduction that halves
+/// its stride from 512 or 1,024 down to 1 makes 10 or 11 trips (#288).
+const MAX_TRIPS: u32 = 16;
 const MAX_WORDS: usize = 1 << 14;
 const S_NOP: u32 = 0xBF80_0000;
 
@@ -40,12 +41,13 @@ fn unroll_one(code: &[u8], p: &Program) -> Option<Vec<u8>> {
     if list.iter().any(|i| matches!(i.name(), Some("s_getpc_b64" | "s_setpc_b64" | "s_swappc_b64" | "s_call_b64"))) {
         return None;
     }
-    // The IR's copies of a block (a loop given one entry) share its offset: not handled.
+    // The IR's copies of a block (a loop given one entry) share its offset. Inside the loop to
+    // unroll they would confuse its counters and its blocks: such a loop is not unrolled (`trips`
+    // refuses the ones known so far as well; this keeps it from depending on that). Elsewhere they
+    // don't matter: the copies are made of the code, not the IR (#288).
     let mut offsets: Vec<usize> = p.blocks.iter().map(|b| b.offset).collect();
     offsets.sort_unstable();
-    if offsets.windows(2).any(|w| w[0] == w[1]) {
-        return None;
-    }
+    let shared: Vec<usize> = offsets.windows(2).filter(|w| w[0] == w[1]).map(|w| w[0]).collect();
     let flows = list
         .iter()
         .map(|i| gfx10::control(i, code.len(), |at| list[..list.partition_point(|x| x.offset < at)].last()))
@@ -61,6 +63,9 @@ fn unroll_one(code: &[u8], p: &Program) -> Option<Vec<u8>> {
             continue;
         }
         let inside = |o: usize| (lo..hi).contains(&o);
+        if shared.iter().any(|&o| inside(o)) {
+            continue;
+        }
         if !p.blocks.iter().any(|x| inside(x.offset) && x.insts.iter().any(|i| i.name() == "s_barrier")) {
             continue;
         }
@@ -169,6 +174,7 @@ fn eval(v: Value, defs: &HashMap<Value, &Inst>, env: &HashMap<Value, u32>, depth
         "s_mul_i32" => a()?.wrapping_mul(b()?),
         "s_lshl_b32" => a()? << (b()? & 31),
         "s_lshr_b32" => a()? >> (b()? & 31),
+        "s_ashr_i32" => ((a()? as i32) >> (b()? & 31)) as u32,
         _ => return None,
     })
 }

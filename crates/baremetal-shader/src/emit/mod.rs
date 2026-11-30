@@ -333,6 +333,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_NO_LOCKSTEP",
     "BAREMETAL_NO_CONSOLE_FLOW",
     "BAREMETAL_EXPORT_INTERLEAVED",
+    "BAREMETAL_STALE_JOINS",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -756,7 +757,21 @@ fn emit_kept(
             if native.stage == HwStage::Cs
                 && (what == lower::UNPROVED_TITLE_BARRIER || what == lockstep::UNEVEN_BARRIER) =>
         {
-            unrolled(c, native, options, keep, fit).map_or(r, Ok)
+            // Last, when the unroller cannot take the loop (a trip count that is not made of
+            // constants): lockstep with barriers in loops the whole group runs alike (#273). The
+            // refusal stays the earlier one when that is refused too.
+            unrolled(c, native, options, keep, fit).map_or_else(
+                || {
+                    if what != lockstep::UNEVEN_BARRIER || lockstep::GROUP_LOOPS.get() {
+                        return r;
+                    }
+                    lockstep::GROUP_LOOPS.set(true);
+                    let looped = lockstep::retry(c, native, p, io, res, options);
+                    lockstep::GROUP_LOOPS.set(false);
+                    looped.or(r)
+                },
+                Ok,
+            )
         }
         r => r,
     }

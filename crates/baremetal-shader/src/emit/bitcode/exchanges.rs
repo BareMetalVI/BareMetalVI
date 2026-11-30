@@ -385,6 +385,11 @@ impl Module {
         count
     }
 
+    #[cfg(test)]
+    pub(crate) fn uav_fence_count(&self) -> usize {
+        self.schedule_cost(self.blocks.iter().flat_map(|block| block.body.iter().copied()), &self.live())[2]
+    }
+
     /// `on` is group-uniform dispatch coverage, emitted before `start`.
     /// Keep input setup in entry and guard everything that followed it.
     pub(crate) fn guard_dispatch(&mut self, on: V, start: usize) {

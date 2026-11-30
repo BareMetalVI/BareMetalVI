@@ -214,6 +214,79 @@ impl PoolTable {
             .collect()
     }
 
+    /// Mapped `(pool.id, offset, len)` chunks covering `[addr, addr + len)`, coalescing adjacent
+    /// contiguous chunks in the same pool. Unmapped gaps are skipped cleanly.
+    pub fn pool_ranges(&self, addr: u64, len: u64) -> Vec<(usize, u64, u64)> {
+        let Ok(addr) = usize::try_from(addr) else {
+            return Vec::new();
+        };
+        let Ok(len) = usize::try_from(len) else {
+            return Vec::new();
+        };
+        let Some(end) = addr.checked_add(len) else {
+            return Vec::new();
+        };
+        if len == 0 {
+            return Vec::new();
+        }
+        let g = self.lock();
+        let start_map = g
+            .maps
+            .range(..addr)
+            .next_back()
+            .filter(|&(&a, m)| a + m.len > addr)
+            .map(|(&a, _)| a)
+            .unwrap_or(addr);
+        let mut out: Vec<(usize, u64, u64)> = Vec::new();
+        for (&a, m) in g.maps.range(start_map..end) {
+            if !g.pools.contains_key(&m.pool) {
+                continue;
+            }
+            let lo = addr.max(a);
+            let hi = end.min(a + m.len);
+            if lo < hi {
+                let off = (m.offset + (lo - a)) as u64;
+                let clen = (hi - lo) as u64;
+                if let Some((pid, last_off, last_len)) = out.last_mut()
+                    && *pid == m.pool
+                    && *last_off + *last_len == off
+                {
+                    *last_len += clen;
+                } else {
+                    out.push((m.pool, off, clen));
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether any byte in `[addr, addr + len)` is currently mapped in a pool.
+    pub fn any_mapped(&self, addr: u64, len: u64) -> bool {
+        let Ok(addr) = usize::try_from(addr) else {
+            return false;
+        };
+        let Ok(len) = usize::try_from(len) else {
+            return false;
+        };
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        if len == 0 {
+            return false;
+        }
+        let g = self.lock();
+        if g.maps
+            .range(..addr)
+            .next_back()
+            .is_some_and(|(&a, m)| a + m.len > addr && g.pools.contains_key(&m.pool))
+        {
+            return true;
+        }
+        g.maps
+            .range(addr..end)
+            .any(|(_, m)| g.pools.contains_key(&m.pool))
+    }
+
     /// Resolves the contiguous mapped prefix of `[addr, addr + len)`: returns
     /// [`ResolvedPrefix::Linear`] when all mapped pages up to `addr + len` (or the first unmapped
     /// gap) follow linearly in one pool, or [`ResolvedPrefix::Scattered`] with the mapped prefix
@@ -896,5 +969,31 @@ mod signature_timing {
                 }
             });
         }
+    }
+
+    #[test]
+    fn pool_ranges_and_any_mapped_handle_coalescing_and_gaps() {
+        let t = PoolTable::default();
+        let p1 = PoolInfo { id: 1, base: 0x1000_0000, len: 4 * PAGE, memory_entry: None };
+        let p2 = PoolInfo { id: 2, base: 0x2000_0000, len: 4 * PAGE, memory_entry: None };
+        t.pool_created(&p1);
+        t.pool_created(&p2);
+        // Two contiguous mappings in p1 at [0x10_0000, 0x12_0000), a 1-page gap, then p2.
+        t.mapped(0x10_0000, PAGE, &p1, 0);
+        t.mapped(0x10_0000 + PAGE, PAGE, &p1, PAGE);
+        t.mapped(0x10_0000 + 3 * PAGE, PAGE, &p2, 2 * PAGE);
+
+        assert_eq!(t.pool_ranges(0x10_0000, 0), vec![]);
+        assert!(!t.any_mapped(0x10_0000, 0));
+        assert!(!t.any_mapped((0x10_0000 + 2 * PAGE) as u64, PAGE as u64));
+        assert!(t.any_mapped((0x10_0000 + 2 * PAGE) as u64, (PAGE + 1) as u64));
+
+        assert_eq!(
+            t.pool_ranges((0x10_0000 + 0x1000) as u64, (4 * PAGE - 0x1000) as u64),
+            vec![
+                (1, 0x1000, (2 * PAGE - 0x1000) as u64),
+                (2, (2 * PAGE) as u64, PAGE as u64),
+            ]
+        );
     }
 }
