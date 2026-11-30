@@ -1534,6 +1534,22 @@ impl<'a> Lanes<'a> {
         }
     }
 
+    /// Unwraps a 32-bit `s_not_b32` on a single half of a wave64 pair.
+    fn not_half(&self, v: Value) -> Option<Value> {
+        let &(b, i) = self.defs.get(&v)?;
+        let inst = &self.p.blocks[b].insts[i];
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return None;
+        };
+        if inst.name() != "s_not_b32" {
+            return None;
+        }
+        match self.half_op(inst, src.first()?)? {
+            HalfOp::Val(x) => Some(x),
+            HalfOp::Const(_) => None,
+        }
+    }
+
     /// Matches two distinct 32-bit SOP instructions defining the low and high
     /// halves of a wave64 pair with the same bitwise, select, or cmov op.
     fn split_pair(&self, k: Key) -> Option<SplitPair> {
@@ -1678,7 +1694,13 @@ impl<'a> Lanes<'a> {
                         && pair_compat(b0, a1)
                         && (pair_has_mask(a0, b1) || pair_has_mask(b0, a1))
             }
-            None => false,
+            None => {
+                self.not_half(k.1)
+                    .is_some_and(|a1| self.derives_mask((k.0, a1), depth - 1))
+                    || self
+                        .not_half(k.0)
+                        .is_some_and(|a0| self.derives_mask((a0, k.1), depth - 1))
+            }
         }
     }
 
@@ -1769,7 +1791,25 @@ impl<'a> Lanes<'a> {
                 _ => None,
             }
         };
-        match self.split_pair(k)? {
+        let Some(pair) = self.split_pair(k) else {
+            // Single-half `s_not_b32` (e.g. Wave64 cross-half permute flipping `vcc_hi` only):
+            // inverting lanes 32..63 (or 0..31) of `(lo, hi)` is `m ^ 0xFFFF_FFFF_0000_0000`
+            // (or `m ^ 0x0000_0000_FFFF_FFFF`).
+            if let Some(a1) = self.not_half(k.1)
+                && let Some((m, d)) = self.try_known((k.0, a1), depth - 1)
+            {
+                let hi = self.constant(0xFFFF_FFFF_0000_0000);
+                return Some((self.b.xor(m, hi), d));
+            }
+            if let Some(a0) = self.not_half(k.0)
+                && let Some((m, d)) = self.try_known((a0, k.1), depth - 1)
+            {
+                let lo = self.constant(0x0000_0000_FFFF_FFFF);
+                return Some((self.b.xor(m, lo), d));
+            }
+            return None;
+        };
+        match pair {
             SplitPair::Not(a0, a1) => {
                 let (a, d) = eval_pair(self, a0, a1)?;
                 Some((self.b.not(a), d))
@@ -3262,6 +3302,66 @@ mod tests {
             s.bools.support(when),
             vec![Atom::Constant(0xFFFF_FFFF_0000_0000)]
         );
+    }
+
+    #[test]
+    fn single_half_not_resolves_wave64_mask() {
+        // Flipping only `vcc_hi` (or only `vcc_lo`) via `s_not_b32` inactivates the other half's
+        // sense via `Atom::Constant` without producing `Atom::Split` / `Atom::Opaque`.
+        for (flip_w, half_const) in [
+            (0xBEEB_076B, 0xFFFF_FFFF_0000_0000u64), // s_not_b32 vcc_hi, vcc_hi
+            (0xBEEA_076A, 0x0000_0000_FFFF_FFFFu64), // s_not_b32 vcc_lo, vcc_lo
+        ] {
+            let p = build(
+                &[
+                    0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0
+                    0xBE88_047E, // s_mov_b64 s[8:9], exec
+                    flip_w,
+                    0x8AFE_6A08, // s_andn2_b64 exec, s[8:9], vcc
+                    0xBF88_0001, // s_cbranch_execz 1
+                    0x7E02_0281, // v_mov_b32_e32 v1, 1
+                    S_ENDPGM,
+                ],
+                true,
+            );
+            let s = structure(&p).unwrap();
+            assert!(!has_any_opaque(&s));
+            let LaneExit::Branch { when, .. } = s.exits[0] else {
+                panic!("{:?}", s.exits);
+            };
+            let cmp = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+            let sup = s.bools.support(when);
+            assert_eq!(sup, vec![Atom::Lane(cmp), Atom::Constant(half_const)]);
+            // `exec = s[8:9] & ~(cmp ^ half_const)`: taken (`execz`) iff `cmp ^ half_const`.
+            for (c, h) in [(false, false), (false, true), (true, false), (true, true)] {
+                let want_taken = c ^ h;
+                assert_eq!(
+                    s.bools.decides(&[(when, true)], Atom::Lane(cmp)),
+                    None
+                );
+                let sat_taken = s.bools.meet(&[
+                    (when, true),
+                    (s.bools.atom_bool(Atom::Lane(cmp)).unwrap(), c),
+                    (s.bools.atom_bool(Atom::Constant(half_const)).unwrap(), h),
+                ]);
+                assert_eq!(sat_taken, want_taken, "c={c} h={h}");
+            }
+        }
+
+        // Flipping an untracked/opaque half must NOT fabricate a non-opaque mask.
+        let p = build(
+            &[
+                0xBE95_0705, // s_not_b32 s21, s5 (input s[4:5] is opaque)
+                0xBE94_0304, // s_mov_b32 s20, s4
+                0x8AFE_147E, // s_andn2_b64 exec, exec, s[20:21]
+                0xBF88_0001, // s_cbranch_execz 1
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        assert!(has_any_opaque(&s));
     }
 
     #[test]

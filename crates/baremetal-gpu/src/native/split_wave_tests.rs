@@ -4475,3 +4475,44 @@ fn a_mask_a_loop_lanes_leave_apart_writes_made_exec_after_it_is_the_waves() {
     let want: Vec<u32> = (0..32).map(|l| u32::from(l & 7 != 7)).collect();
     assert_eq!(got, want);
 }
+
+/// Wave64 `s_not_b32 vcc_hi, vcc_hi` (and `s_not_b32 vcc_lo, vcc_lo`) before `s_andn2_b64 exec,
+/// s[8:9], vcc` (the `0044833ae66f6413` cross-half permute idiom): flipping one half of a 64-bit
+/// compare mask XORs the mask with `0xFFFF_FFFF_0000_0000` (or `0x0000_0000_FFFF_FFFF`). Runs all
+/// 64 console lanes (2 host waves) on Metal and checks every lane's exact result.
+#[test]
+fn wave64_single_half_not_flips_only_that_half_on_metal() {
+    let mut w = vec![
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x3606_008F, // v_and_b32 v3, 15, v0 (v3 = lane & 15)
+        0x7D88_0688, // v_cmp_gt_u32 vcc, 8, v3 (vcc[l] = (l & 15) < 8)
+        0xBE88_047E, // s_mov_b64 s[8:9], exec
+        0xBEEB_076B, // s_not_b32 vcc_hi, vcc_hi (flip lanes 32..63 only)
+        0x8AFE_6A08, // s_andn2_b64 exec, s[8:9], vcc
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        0x7D88_0688, // v_cmp_gt_u32 vcc, 8, v3
+        0xBEEA_076A, // s_not_b32 vcc_lo, vcc_lo (flip lanes 0..31 only)
+        0x8AFE_6A08, // s_andn2_b64 exec, s[8:9], vcc
+        0x7E04_0282, // v_mov_b32 v2, 2
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        V_LSHLREV_V1_2_V0,
+    ];
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 64, 0);
+    if got.is_empty() {
+        return;
+    }
+    let want: Vec<u32> = (0..64)
+        .map(|l| {
+            let lt8 = (l & 15) < 8;
+            // First write (`not hi`): active iff !(lt8 ^ (l >= 32)) -> writes 1.
+            // Second write (`not lo`): active iff !(lt8 ^ (l < 32)) -> writes 2.
+            // These two sets are exact complements across all 64 lanes.
+            if (l < 32 && lt8) || (l >= 32 && !lt8) { 2 } else { 1 }
+        })
+        .collect();
+    assert_eq!(got, want);
+}
