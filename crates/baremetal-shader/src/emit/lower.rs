@@ -18615,10 +18615,11 @@ impl<'a> Lower<'a> {
     }
 
     /// Mesh: SCC of `s_and` of EXEC and a mask, or `s_andn2` of EXEC by one, where the mask is
-    /// a function of atoms [`Self::uniform_atom`] takes once EXEC decides the rest (the title's
-    /// NGG vertex programs test such masks so: compares of SGPRs, which hold 0 outside the
-    /// compare's EXEC, and `s_cselect` by SCC): the same bit in every lane, so SCC is the
-    /// function's bit, or its complement for `s_andn2`, with the atoms EXEC decides.
+    /// a function of atoms [`Self::uniform_atom`] takes on every active lane of EXEC (the title's
+    /// NGG vertex/mesh programs test such masks so: compares of SGPRs, which hold 0 outside the
+    /// compare's EXEC, and `s_cselect` by SCC): the same bit in every active lane, so SCC is the
+    /// function's bit, or its complement for `s_andn2`, with non-uniform atoms fixed so `m[fixed]`
+    /// agrees with `m` everywhere `EXEC` holds (`Bools::agrees_on`).
     // Guess: EXEC is not empty there, as for `uniform_and_exec`.
     fn uniform_with_exec(&self, inst: &Inst) -> Option<UniformBit> {
         let width = if self.x.native.wave64 { "_b64" } else { "_b32" };
@@ -18635,15 +18636,41 @@ impl<'a> Lower<'a> {
         let v = inst.read(Reg::S(other))?;
         let st = &self.x.st;
         let &m = st.masks.get(&v).or_else(|| st.other.get(&v))?;
-        // Atoms EXEC decides (the EXEC a compare ANDs its lanes with) are those values in it.
+        // Atoms EXEC decides (the EXEC a compare ANDs its lanes with) are those values in it;
+        // non-uniform atoms that appear inside EXEC's own disjunctive guard (e.g. `exec = a & (!b | !u)`
+        // with `m = exec & uniform_cmp`) are not fixed by `decides`, so try fixing up to 4 such
+        // atoms and prove `exec => (m == m[fixed])` across every assignment.
         let exec = inst.read(Reg::S(EXEC)).and_then(|e| st.masks.get(&e));
         let mut fixed = Vec::new();
+        let mut undecided = Vec::new();
         for a in st.bools.support(m) {
             if !self.uniform_atom(a) {
-                fixed.push((a, st.bools.decides(&[(*exec?, true)], a)?));
+                let ex = *exec?;
+                if let Some(val) = st.bools.decides(&[(ex, true)], a) {
+                    fixed.push((a, val));
+                } else {
+                    undecided.push(a);
+                }
             }
         }
-        Some((m, not, fixed))
+        if undecided.is_empty() {
+            return Some((m, not, fixed));
+        }
+        let ex = *exec?;
+        if ex == Bool::FALSE || undecided.len() > 4 {
+            return None;
+        }
+        let base_len = fixed.len();
+        for bits in 0..(1usize << undecided.len()) {
+            fixed.truncate(base_len);
+            for (k, &a) in undecided.iter().enumerate() {
+                fixed.push((a, bits >> k & 1 != 0));
+            }
+            if st.bools.agrees_on(ex, m, &fixed) {
+                return Some((m, not, fixed));
+            }
+        }
+        None
     }
 
     /// Whether `a` holds the same bit in every lane of a console wave: an SCC value, or a
