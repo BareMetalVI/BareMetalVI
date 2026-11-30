@@ -15,6 +15,9 @@
 //! len=<bytes> hash=<16 digits> chg=<0|1 against the last sample> nz=<share of non-zero dwords>
 //! fmin=<..> fmax=<..> nonfinite=<dwords> bad=<unreadable bytes>`, and `SHAREDSUM` with the counts.
 //! `t` counts seconds from the first present, as `BAREMETAL_DUMP_TARGETS` names its files.
+//!
+//! `BAREMETAL_TRACE_SHARED_DUMP=<dir>,<label>[,<label>...]` also writes each range of those labels
+//! (4 MiB or less) whose hash is new to it, as `<dir>/p<present>_<label>_<address>.bin`.
 
 use super::glue::{MetalList, MetalTitle};
 use std::collections::{BTreeMap, HashMap};
@@ -204,6 +207,18 @@ fn summarize(at: u64, len: u64) -> Summary {
     s
 }
 
+/// `BAREMETAL_TRACE_SHARED_DUMP`: the folder and the labels whose ranges are written.
+fn dump_config() -> Option<&'static (String, Vec<String>)> {
+    static C: OnceLock<Option<(String, Vec<String>)>> = OnceLock::new();
+    C.get_or_init(|| {
+        let v = std::env::var("BAREMETAL_TRACE_SHARED_DUMP").ok()?;
+        let mut parts = v.split(',').map(str::trim);
+        let dir = parts.next().filter(|d| !d.is_empty())?.to_owned();
+        Some((dir, parts.filter(|l| !l.is_empty()).map(str::to_owned).collect()))
+    })
+    .as_ref()
+}
+
 fn progs_text(progs: &[String]) -> String {
     let shown = progs.iter().take(3).cloned().collect::<Vec<_>>().join(",");
     match progs.len() {
@@ -251,7 +266,18 @@ pub(super) fn present(t: &mut MetalTitle) {
             let at = t.host.resolve(*addr, *len).map_or(*addr, |(_, p)| p as u64);
             let s = summarize(at, *len);
             let hash = hash_hex(&s);
-            let chg = last.insert((*addr, *len), hash.clone()).is_some_and(|h| h != hash);
+            let before = last.insert((*addr, *len), hash.clone());
+            let chg = before.as_ref().is_some_and(|h| *h != hash);
+            if before.as_ref() != Some(&hash)
+                && *len <= 1 << 22
+                && let Some((dir, labels)) = dump_config()
+                && labels.contains(&r.label)
+            {
+                let mut bytes = vec![0u8; *len as usize];
+                if super::safe_read(at as *const u8, &mut bytes) {
+                    super::glue::write_dump(dir, &format!("p{n}_{}_{addr:x}.bin", r.label), &bytes);
+                }
+            }
             changed += usize::from(chg);
             bytes += len;
             eprintln!("SHARED present={n} t={secs} kind={} label={} progs={} at={addr:#x} len={len} {}", r.kind, r.label, progs_text(&r.progs), s.line(&hash, chg));

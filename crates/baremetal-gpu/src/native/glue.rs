@@ -994,7 +994,7 @@ fn dump_title_memory(stats: &std::collections::HashMap<usize, [u32; 3]>) {
 /// Writes one image of a dump switch (`BAREMETAL_DUMP_TITLE`, `BAREMETAL_DUMP_TARGETS`,
 /// `BAREMETAL_TRACE_PASSES`) into `dir`, making the folder first. The first write that fails is
 /// logged; later failures are not, so a bad folder costs one line, not one per image.
-fn write_dump(dir: &str, name: &str, bytes: &[u8]) -> bool {
+pub(super) fn write_dump(dir: &str, name: &str, bytes: &[u8]) -> bool {
     static WARNED: AtomicBool = AtomicBool::new(false);
     let dir = std::path::Path::new(dir);
     let result = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(name), bytes));

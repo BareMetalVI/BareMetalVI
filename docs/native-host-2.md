@@ -2179,3 +2179,8 @@ waited_ms=<n> ms=<n>`. `t` counts seconds from the first present, as `BAREMETAL_
 its files, so a sample can be put next to the dump of the same second. Work recorded after the
 frame's present (the next frame's) is not waited for and may already be writing; the fast recording
 path is off while the switch is set. Tests: `shared_trace::tests`.
+
+`BAREMETAL_TRACE_SHARED_DUMP=<dir>,<label>[,<label>...]` (with the switch above) also writes each
+range of those labels (`0.70`, say; 4 MiB or less) whenever its hash is new to it (its first sum,
+and each change) as `<dir>/p<present>_<label>_<address>.bin`, to see which words changed. Those
+files are game data: keep them outside the repository.
