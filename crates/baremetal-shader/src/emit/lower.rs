@@ -959,14 +959,17 @@ fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
 
 /// Whether `i` is a select or carry-in whose mask holds a constant lane set or a number
 /// (`Atom::Constant`, `Atom::Opaque`): each lane takes its own bit, by its console lane.
-fn selects_by_lane_set(st: &Structured, i: &Inst) -> bool {
+fn selects_by_lane_set(st: &Structured, i: &Inst, wave64: bool) -> bool {
     let Fields::Valu(v) = &i.fields else { return false };
     if i.name() != "v_cndmask_b32" && !i.name().ends_with("_co_ci_u32") {
         return false;
     }
     let Some(&Operand::Scalar { code, .. }) = v.src.get(2) else { return false };
-    let mask = i.read(Reg::S(code)).and_then(|m| st.masks.get(&m).or_else(|| st.other.get(&m)));
-    mask.is_some_and(|&m| {
+    let hi = wave64
+        .then(|| code.checked_add(1).and_then(|h| i.read(Reg::S(h))))
+        .flatten();
+    let mask = i.read(Reg::S(code)).and_then(|lo| st.mask_or_other(lo, hi));
+    mask.is_some_and(|m| {
         st.bools.support(m).iter().any(|a| matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Constant(_)))
     })
 }
@@ -1392,7 +1395,7 @@ impl<'a> Lower<'a> {
                         || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                         || reads_mask_as_data(x.st, i)
                         // A select read only through a join would take 0 there (nothing to retry on).
-                        || selects_by_lane_set(x.st, i)
+                        || selects_by_lane_set(x.st, i, x.native.wave64)
                 })
                 || {
                     // Masks held as numbers or constant lane sets: the lane
@@ -12552,18 +12555,17 @@ impl<'a> Lower<'a> {
             "v_cndmask_b32" => {
                 let cond = match v.src.get(2) {
                     Some(&Operand::Scalar { code, .. }) => {
-                        let m = inst
-                            .read(Reg::S(code))
-                            .and_then(|m| {
-                                self.x
-                                    .st
-                                    .masks
-                                    .get(&m)
-                                    .or_else(|| self.x.st.other.get(&m))
-                                    .copied()
-                            })
+                        let lo = inst.read(Reg::S(code));
+                        let hi = self
+                            .x
+                            .native
+                            .wave64
+                            .then(|| code.checked_add(1).and_then(|h| inst.read(Reg::S(h))))
+                            .flatten();
+                        let m = lo
+                            .and_then(|lo| self.x.st.mask_or_other(lo, hi))
                             .ok_or("a select on an untracked mask")?;
-                        if let Some(mv) = inst.read(Reg::S(code)) {
+                        if let Some(mv) = lo {
                             self.left_loop_mask(m, mv, false)?;
                         }
                         self.boolean(m, c)?
@@ -12659,16 +12661,20 @@ impl<'a> Lower<'a> {
                     std::mem::swap(&mut a, &mut bb);
                 }
                 let cin = if name.ends_with("_ci_u32") {
-                    let m = match v.src.get(2) {
-                        Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
-                        _ => None,
+                    let (lo, hi) = match v.src.get(2) {
+                        Some(&Operand::Scalar { code, .. }) => (
+                            inst.read(Reg::S(code)),
+                            self.x
+                                .native
+                                .wave64
+                                .then(|| code.checked_add(1).and_then(|h| inst.read(Reg::S(h))))
+                                .flatten(),
+                        ),
+                        _ => (None, None),
                     };
                     // As for `v_cndmask_b32`: a constant or a mask made without EXEC is in `other`.
-                    let (mv, m) = m
-                        .and_then(|mv| {
-                            let st = &self.x.st;
-                            Some((mv, *st.masks.get(&mv).or_else(|| st.other.get(&mv))?))
-                        })
+                    let (mv, m) = lo
+                        .and_then(|mv| Some((mv, self.x.st.mask_or_other(mv, hi)?)))
                         .ok_or("a carry-in from an untracked mask")?;
                     self.left_loop_mask(m, mv, false)?;
                     Some(self.boolean(m, c)?)
