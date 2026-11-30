@@ -165,6 +165,7 @@ In the prison-cell scene, objects drawn by G-buffer and character material passe
 - **Tests:** `texture_tests::submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbufs`, `mirror_tests::register_texture_keeps_gone_entries_until_remirror_shown_rewrites_them`, `mirror_tests::execute_remirrors_bindless_depth_srv_after_first_twin`.
 - **Cost, and the names path (#268 follow-up):** the bake stamps the covered copies it revives heap-read, and `Title::covered` stayed non-empty, so `names_wanted()` sent every submission down the names path (materialized segments and `keep_named`), although `give_up_covered` skips a heap-read copy whatever the lists name. `Title::covered_needs_names` now counts only covered copies that are not heap-read lately (`BAREMETAL_NAMES_SKIP_PROTECTED=0` restores the old test), and the scan's seen sets use an Fx-style hasher in place of SipHash. Measured on an M5 Max, Series S, arm64 lifted build, prison cell, in one session with the switch flipped every 20 s (three 80 s ABBA/BAAB units): 18.6 ± 15.2 ms a frame faster (-12 %), -15.1 ± 4.8 ms over frames of matched draw count; the names path went from about 17 submissions and 24 to 45 ms a frame to about 2 and 3 ms.
 - **Cost, the shader-view check (#345):** for each candidate index, `NativeHost::entry_texture` asked `texture_info_of` whether a `View::Shader` record's resource is a texture the host describes, which builds the resource's whole console layout (`resource::texture_layout`) only to test `is_some`. Under Rosetta that is about 80 us a view; a world frame names about 330 such views, so 26.7 of the scan's 28.5 ms `ensure_heap_draw_sources` step (dev `1bdb9cf2`, headless Series S, M4 Pro, counters around each step). The answer depends on the resource description alone, which never changes, so `resource::is_texture_described` keeps it per description (a map cleared at 65,536 descriptions) and `entry_texture` asks that, after the same `is_resource` check. Nothing else changes: the same indices are checked and every heap-read and budget stamp is made as before. Placed views (`View::Placed`) never built a layout here. Test: `texture_tests::entry_texture_of_a_shader_view_builds_its_layout_once` (8 layouts built on dev for 8 questions, 0 with the change) and `resource::tests::is_texture_described_agrees_with_texture_info`.
+- **Cost, the table records (#345):** with the shader-view check fixed, most of the scan is its loop over the records of the bound tables the heap-indexed draws use: about 133k records in 7.2k tables a world frame, 11 ms at 82 ns a record (local diagnostic build on #351, headless Series S, M4 Pro, counters around the loop and timed side passes over one table in eight). Each record took and released the view table's lock and copied its view out (`descriptor::view_record`, 28 ns against 9 ns for the same records under one lock), looked up its mirror stamp only to drop it (`entry_mirror_status`), and for a non-constant-buffer view searched the fragment stage's bounded accesses for its offset (10 ns); a parameter buffer's record was then read and decoded again, under another lock (`entry_buffer`, about 110 ns, 12k a frame). Now `HeapDrawScan::visit_draw` reads a span's records (`NativeHost::entry_record`, no stamp lookup), decodes them under one `descriptor::view_records` lock as `NativeHost::classify` does, copies out only a parameter buffer's view, and decodes that after the lock is dropped (`NativeHost::view_buffer`, from the record already read); the offset test is a bit of the span's mask (`ps_sbuf_mask_for_slot`, kept for the dedup key) below 64. Buffers are read after the lock, in the records' order. The same records are read, the same buffers scanned and the same indices checked, so every heap-read and budget stamp is made as before. Tests: `texture_tests::the_bake_scan_decodes_a_tables_records_under_one_lock` (the buffers found equal the record-by-record reading's; 10 view-table locks for a 16-entry table before, 1 after) and `bake::tests::the_sbuf_mask_answers_as_the_bounded_accesses_do`.
 
 ## Ray-tracing structure builder defaults off
 
@@ -841,6 +842,102 @@ The loop barriers in `0f6e2b2e2dd4b4f8` and `15a505084f355e59` pass this check. 
 then reach the separate refusal “a descriptor outside the heaps”. The four locally checked
 programs whose loop bound comes from a buffer still fail the barrier check.
 
+## Lane masks joined with data
+
+A lane mask joined at a block entry with a register that holds data on one edge (the BVH walks
+pop masks from memory) is, in a lane, that lane's bit of the number the edge brings: bit `i` of a
+mask is lane `i` (RDNA2 ISA, EXEC and VCC). It is taken only where the wave takes one edge (a
+uniform join) and with the console's lanes. Wave64 programs now take it too, the low dword for
+lanes below 32 and the high dword above, from the high register's join on the same edge; they
+were refused as "a lane-mask join of an untracked mask". What stays refused says why, after that
+text and a colon: "data, on the host's lanes", "data, at a join of several edges", "data whose
+high dword is not known", "a value the translation could not make", "an SCC or lane bit" or "no
+value on that edge". `addr_tests::a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`
+(`baremetal-gpu`) runs such a loop on Metal with the host's options (a console wave as two host
+waves): lanes 32 to 35 take their bit from the high dword. The story-load log of issue #110
+(Series S) has three compute programs refused with the old message; whether they are this wave64
+form is not known.
+One kind of data is a lane bit on the host's lanes too: a constant of every lane or none
+(`s_mov_b64 s, -1` or `0`, both dwords in wave64), whose bit is the same in every lane
+(`Lower::all_or_none`). The G-buffer's pixel programs carry such a mask round a loop. It is
+SCC's all-or-nothing (`s_cselect_b64 s, -1, 0`) on entry and -1 on the way round, which the
+structure cannot join because it is no function of fixed lane bits. Of the 9,995 dumped pixel
+programs, 338 more translate (7,172 to 7,510), and none regress. Test:
+`emit::gfx_refusal_tests::a_pixel_program_joins_a_loop_mask_of_all_lanes_or_none_on_the_hosts_lanes`.
+Data an edge brings is not needed at all where no lane of that edge reads its bit
+(`Lower::unneeded_edges`). That now covers the else part of an if that reuses a data register as
+a mask: the then part writes the mask, the lanes that skipped it bring the data to the join, and
+the else part, a block further down, first clears its own lanes' bits (`s_andn2` by EXEC, where
+every lane of the edge is in EXEC). A read in another block counts only where neither block is on
+a cycle. Of the 9,995 dumped pixel programs, 273 more translate (7,606 to 7,879), none regress and
+24 lane-mask joins stay refused (285 before); the vertex corpus is unchanged. Test:
+`emit::gfx_refusal_tests::a_pixel_program_joins_data_an_else_part_clears_with_its_exec`.
+
+A join of SGPR data whose every edge brings copies of one value is that value, whatever edges
+the lanes took (`Lower::copy_leaf`, `copied_number`): the copies followed are `s_mov`, a swap's
+last XOR (`structure::xored_back`) and a spill read back that the structure proved is the same
+value on every path (`restored`). This follows from the instructions alone: a copy keeps every
+bit, so the register holds the one number on each path. With console lanes (compute) a lane mask
+leaf gives its ballot. The 32-lane programs that rotate a value through a mask's register by two
+XOR swaps hit it: the second swap's last XOR gives back the first one's, which the structure
+counts as a mask (it XORed the mask's register), so the copy had no number and the join was
+refused as "a lane mask read as data". Joins of two different values stay refused. On the
+tmi-agent corpus (21,600, `local/pr-stack` 4cd9e726 with the tile-class commits): 9 more
+translate (compute `28a2afab9c479d55`, `825365a94651e7ea`, `9171e6576a99ef14`,
+`b797dd042ea5b43c`, three pixel and two vertex programs), none regress, 3 outputs change (joins
+now numbers: copies of an EXEC mask in `0ef1184e45342d20`, of a constant-buffer dword in two
+vertex programs), and 137 compute programs move on to "a descriptor read only as data". Tests: `gfx_refusal_tests::a_join_of_swapped_copies_of_one_value_is_that_value`,
+`a_join_of_copies_of_two_values_is_refused_on_the_fast_path_and_runs_in_lockstep` (two values stay refused where each lane takes its own edge; a 32-lane program now runs them in lockstep, below).
+
+Three more forms of a per-lane join, ported from VIctory-macOS 6f8fe556 (the ray-traced shadow
+traces' BVH walks, `CS_RTShadowTrace32*`):
+- An edge that brings a join of masks (a loop's back edge carrying what an inner region left in
+  the register: that region's compare for the lanes that ran it, the header's mask for the
+  others), or a mask spilled to VGPR lanes and read back, is that join (`Lower::restored_mask`).
+- An edge whose lanes are in none of the masks the other edges bring, those masks being joins of
+  masks a region made, reads 0 (`no_mask_lane_through_joins`): `no_mask_lane_on_edge` through
+  joins, with the same reasoning (the compiler merges no value for those lanes, so where the
+  whole wave skips the region the data there is a reused register).
+- In compute, wave32, data written along the edge only (a region the other lanes skip reused
+  the register for a constant-buffer or descriptor-table dword) is no mask for that edge's lanes:
+  with the console's lanes, the lane's bit of the number, as at a uniform join, else 0. Only data
+  made from no mask counts (`made_without_masks`: loads, inputs, and scalar work on them); data
+  from before the region (it dominates the join, `dominates_join`) stays refused, and so does a
+  mask XORed with data (`split_wave_tests::a_mask_swapped_into_a_pair_by_64_bit_xors_in_a_32_lane_wave_is_that_mask_at_a_join`).
+Guesses: in the second form, where the whole wave skips the region, the data the skipping lanes
+bring is never read as a mask; in the third, the mask was dead where the compiler reused its
+register, so what the other edges' lanes read from it (their mask here; on the console, where the
+region's write is the whole wave's, the data's bits) changes no result. Neither was checked on the
+GPU against the console.
+On the r81 corpus (19,127 containers, Series S, the native host's options), 22 more compute
+programs translate (19,011 to 19,033): 19 by the first form (`0a5ecfee6b79e13b`,
+`17af15c4015cb4b6`, `a53a7977fe762268`, ...) and 3 of the 7 traces, which need all three
+(`534b3645dd344ab2`, `d50c03da6d935d87`, `ffd9788ba9fec033`); none regress and no output
+changes. Two other traces now stop at a later join. Tests (`emit::lower::tests`):
+`a_loops_mask_its_back_edge_brings_as_a_join_of_masks_lowers`,
+`a_join_of_masks_a_region_made_is_no_mask_for_the_lanes_that_skipped_it`,
+`a_mask_register_reused_for_data_a_region_loads_is_no_mask_for_its_lanes` (each fails without its
+arm), and `a_mask_joined_with_a_reused_registers_data_lowers` (data from before the region stays
+refused).
+
+The resource tracer follows a descriptor spilled to VGPR lanes the same way (`Tracer::restored`,
+`spilled`). When the VGPR is a phi, its edges agree when the values they spilled have one origin
+in the copy propagation, not only when they are one value. The title's compiler restores a
+spilled descriptor inside a loop and spills it again, so the loop's edge spills the restored copy:
+another value with the same dwords. Comparing values refused all of these as "a descriptor
+neither loaded nor built" (#400): 309 shaders of a 21,556-shader corpus (305 compute, 4 vertex).
+With origins, 8 vertex programs translate (4 of these and 4 that were "a descriptor outside the
+heaps"), none regress and no output changes. The 305 compute programs move on to "a view address
+field the table gives as 0: a buffer's stride or swizzle" (290), "a descriptor's address or
+format read as data" (14) and "a register joining a lane mask and data, read as data" (1). Test:
+`resource::tests::a_descriptor_spilled_again_in_a_loop_is_still_the_load`.
+
+In a mesh shader, a uniform branch can skip a block that replaces a scalar mask with a
+vector compare result. At the join each mesh thread uses its group index modulo the console
+wave size to read its bit. Wave64 takes lanes 32–63 from the high dword on the same edge.
+A branch or operand that depends on a first-lane read can differ between the host waves and
+stays refused.
+
 ## Caps on direct draws and dispatches (#20)
 
 A count past what any of the title's calls asks for is a garbage value: a record or argument the title left unfinished, or read at the wrong place. Metal runs whatever it is given, and a command buffer of billions of vertices or groups never ends. Every command behind it on the queue then times out. On a 16 GB Mac, the WindowServer waits on the GPU until its watchdog panics the kernel, and a process stopped in that state can keep about 14 to 20 GB wired.
@@ -1235,6 +1332,15 @@ Notes:
   first lane's value, as before. Test:
   `emit::tests::a_helper_lane_reads_its_own_value_under_a_narrowed_first_lane_read`. No program
   in the 21,579-shader world corpus reaches this path today.
+* **Mesh programs (#147).** A wave64 mesh program's read in a block every thread runs once
+  (`mesh_first_lane`, see "The G-buffer's shards" in `native-host.md`) took the lanes on as
+  every thread. A scalar result takes no guard in `Lower::valu`, so the exchange got none, and
+  under a narrowed EXEC each host wave read its first thread. It now takes the instruction's
+  guard (`Lower::guard`). On Metal, a group whose EXEC is lane 2 read lane 0's index:
+  `mesh_tests::a_mesh_first_lane_read_under_a_narrowed_exec_reads_the_first_lane_on` (nothing
+  drawn before, the whole target now). Neither this nor the lane reads of "A lane mask read after
+  a loop its lanes leave apart" (#147) is in the 19,104-shader corpus of 29 November: against
+  `dev` a84366f5, no output changed and nothing was newly refused or translated.
 
 ### A guarded write that keeps a value with no DXIL form
 
@@ -1413,6 +1519,13 @@ wave32 compute program with lockstep (`lockstep::fits`), and both read the conso
 
 * **guess:** in a lane outside EXEC, a VALU instruction's mask result (a compare's bit, a carry) is
   0. This is the RDNA 2 ISA's reading for compares (VOPC), taken here for carries too.
+* A lane read (`v_readlane_b32`, `v_readfirstlane_b32`) writes the same value in every lane,
+  outside EXEC too, so it is no such result (#147). A spill read back (`restored`) has the bit of
+  the SGPR spilled; any other lane read is not known. Before, both were taken as 0. So `~EXEC`
+  spilled, read back and gathered (`s_or s8, s8, s10`) in the loop was taken as kept, and on
+  Metal every lane read 0 where the console gives 1 to the lanes that left before the last pass.
+  The gathered exits spilled and read back were refused, though a lane that has left keeps its
+  bit; they now translate on the fast path.
 
 Tests: `lower::tests::a_mask_read_after_a_loop_its_lanes_leave_apart_is_refused` (refused as
 data; translated with EXEC put back from the gathered mask, for a copy after the loop, and for a
@@ -1429,6 +1542,10 @@ which the first version translated). On Metal, `split_wave_tests`:
   after the loop, 32 lanes, retried with lockstep: the lanes that left early write. No lane
   wrote before (found in review of the first version, which checked only data, `v_cndmask` and
   carry-in reads).
+* `a_mask_read_back_from_a_spill_in_a_loop_lanes_leave_apart_is_the_waves` (#147): `~EXEC`
+  read back and gathered, retried with lockstep, reads 1 in the lanes that left before the last
+  pass (0 in every lane before); the gathered exits read back stay on the fast path and read 1.
+  Translator test: `lower::tests::a_mask_restored_from_a_spill_in_a_loop_its_lanes_leave_apart_is_the_spilled_ones`.
 
 ### 16-bit accesses at a dword's last byte
 
@@ -2102,6 +2219,8 @@ an entry whose view changed since recording, and every entry still marked `:mir=
 is not current when the GPU runs the work (an entry only mirrored in between is not listed). Test: `host::a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record`.
 Null views get no note: they read zeros whatever the mirror holds (in the first hand-driven run they were three quarters of the notes at submission). Nor do entries past those a submission mirrors (`table_span`: as far as the shader's table ranges reach, at least 16): the shader does not read them, so before this they showed as never mirrored on every `PASSSUB` line. Test: `host::a_mirror_note_covers_only_the_entries_a_submission_mirrors`. Work that fetches views by heap index, not through a table, is not covered.
 
+**Every table entry of a dispatch (#54).** A dispatch's `PASS` line used to list the first 24 entries of each table, whatever its shader declared. A writer whose table names a view past entry 23 never showed. In #54's cell, a 179-entry table named the irradiance cache's values buffer at entry 81, and the trace never showed it. A dispatch now lists every entry its shader declares (`Binding::table_entries`), at most 4,096 a table (`PASS_TABLE_CAP`). Past entry 23 (`PASS_READS_LISTED`), only views the shader can write (unordered or placed unordered) are listed. Without that limit, one window over a few thousand dispatches stalled the frame until the run ended, and wrote no `PASS` line (run `leo54b-off2`, `dev` 94acb3bf). A dispatch without a binding still lists 24 entries of each table, and draws are unchanged. Test: `host::a_dispatch_lists_every_table_entry_its_shader_declares_and_only_writes_past_24`.
+
 ## Opening traces on a file or a timer, and NaN counts in flow snapshots (#133)
 
 The dark prison cell of #133 comes after minutes of play, at no fixed frame. These switches start the
@@ -2339,10 +2458,10 @@ The counts come from a local, uncommitted print of `written_calls("dx.op.barrier
 Extending "A byte budget on host texture copies" (`docs/native-host.md`):
 
 - **Host-byte accounting (`host_bytes`):** copies are counted by actual Metal allocation size (`backend.texture_bytes`, falling back to `host_texture_bytes`) rather than raw title layout size, so dropped and trimmed mips are reflected accurately.
-- **Physical pool-alias deduplication (`at_pool`):** `Title::identical_copy` also matches live copies at the same contiguous physical `(pool_id, pool_offset)` via `PoolTable::pool_ranges`, sharing one host texture across virtual aliases. `Title::refresh_pool_aliases` re-checks on `PoolTable::generation` changes and splits any alias whose VA was remapped onto different pages.
+- **Physical pool-alias deduplication (`at_pool`):** `Title::identical_copy` also matches live copies at the same contiguous physical `(pool_id, pool_offset)` via `PoolTable::pool_ranges`, sharing one host texture across virtual aliases. `Title::refresh_pool_aliases` re-checks on `PoolTable::generation` changes and splits any alias whose VA was remapped onto different pages. It re-checks only the textures over title ranges whose mappings changed since its last look (`PoolTable::changed_since`, as `NativeHost::follow_title_pages`), plus the shares whose owner it checked; all of them when the change log no longer reaches back to the last look (#357). A texture's pool origin depends only on the mappings over its own range, so nothing else can have moved. Before this change, every generation change (nearly every submission in the world) asked `pool_ranges` again for every live texture with a pool origin and for every share: 11.1 ms of the 82.5 ms `hold_sync` median a world frame (dev `079c41ed` + #351, headless Series S, M4 Pro, sub-timers inside `hold_sync`). Test: `pool_alias_refresh_checks_only_textures_over_changed_ranges` (`textures.rs`). On dev a remap that no texture is over asks 6 questions; with the change it asks none, and a share whose owner, not the share itself, was remapped is still split.
 - **Unmapped leading mip trimming (`unmapped_leading_mips` / `upgrade_trimmed_textures`):** sampled-only 2D/2DArray textures whose leading fine mips have no mapped pool pages (`PoolTable::any_mapped`) omit those levels on creation and recreate/re-mirror automatically once `PoolTable::generation` advances and those pages are mapped (checked in batches of `TRIMMED_CHECKS = 64` per sync).
 - **Cold-heap eviction (`BAREMETAL_COLD_HEAP_EVICT=1`, off by default, guess):** when enabled and unshown evictions do not bring `budget.live` down to the 90% low-water mark (`limit * 9 / 10`), `Title::keep_to_budget` also evicts memory-only textures still referenced by descriptor heap entries once their `last_named_epoch` (stamped at piece execution in `Title::pump`) has retired on all per-queue GPU epoch fences (`Title::retire_gpu_epochs`), `!heap_read_lately`, and at least `COLD_HEAP_IDLE` (128) submissions have elapsed since last use. Off by default because compute dispatches or missed bindless reads can sample an unchanged heap entry after it is cleared.
-- **Tests:** `pool_ranges_and_any_mapped_handle_coalescing_and_gaps` (`memory.rs`), `unmapped_leading_mips_trims_and_upgrades_when_mapped`, `identical_copy_deduplicates_across_virtual_aliases_of_same_pool_chunk`, `keep_to_budget_evicts_cold_heap_textures_after_retired_epoch`, `names_wanted_fires_on_the_same_submission_as_keep_to_budget_recheck`, `pending_epochs_retires_under_budget_without_unbounded_growth`, `held_piece_stamps_last_named_epoch_at_execution_not_submission`, and `pool_alias_share_splits_when_remapped_to_different_pages` (`textures.rs`).
+- **Tests:** `pool_ranges_and_any_mapped_handle_coalescing_and_gaps` (`memory.rs`), `unmapped_leading_mips_trims_and_upgrades_when_mapped`, `identical_copy_deduplicates_across_virtual_aliases_of_same_pool_chunk`, `keep_to_budget_evicts_cold_heap_textures_after_retired_epoch`, `names_wanted_fires_on_the_same_submission_as_keep_to_budget_recheck`, `pending_epochs_retires_under_budget_without_unbounded_growth`, `held_piece_stamps_last_named_epoch_at_execution_not_submission`, `pool_alias_share_splits_when_remapped_to_different_pages` and `pool_alias_refresh_checks_only_textures_over_changed_ranges` (`textures.rs`).
 ## macOS stats overlay
 
 `BAREMETAL_STATS_HUD=1` shows the optional Ocean Drive statistics panel at the top left of the macOS game window. Click its coral corner to switch between details and FPS, CPU and used RAM. Only the corner receives clicks. The window title and HUD share a half-second sample of the game’s present calls. Metal can return zero presentation timestamps while the picture is moving (#348). About once per second it samples process CPU time as a fraction of active logical CPU capacity and reads the process memory footprint in decimal GB. The HUD shows a dash until the first measured game present and zero when the game issues no further presents over a sample. CPU and the footprint share of physical RAM change colour at 75% and 90%. FPS changes colour below 30 and 15. These colours indicate utilization and frame rate, not macOS memory pressure. The host checks the running process for Rosetta translation independently of its native launch path.
@@ -2539,3 +2658,14 @@ Tests (`baremetal-gpu`): `native::memory::tests::read_mapped_with_coalesces_adja
 `native::textures::tests::mip_aware_probes_catch_tail_and_coarse_mips_in_reverse_mip_layout`,
 `native::textures::tests::read_texture_chunk_coalesces_adjacent_readable_regions`, and
 `native::tests::texture_tests::streamed_mips_across_scattered_pool_pages_upload_each_step_without_whole_rereads`.
+
+## Exact Wave64 pair lookups for selects and carry-ins (#13, #12)
+
+Six Wave64 programs (five vertex-as-mesh `FSPG` stage 0: `0f2e7d548372d843`, `45e38a97f9068af1`, `a2372791cc7478bc`, `d329c7d2330782db`, `e529840c88de7d46`; one compute: `2e847f25346f9f21`) write a compare mask into a Wave64 SGPR pair (e.g. `v_cmp_* s[10:11]`), read it in `v_cndmask_b32` (and `v_add_co_ci_u32` in `2e847f25346f9f21`), and later overwrite the high dword and re-pair the low dword. `Lanes::finish` dropped every ambiguous low dword from `Structured::masks` and `Structured::other`, and `v_cndmask_b32`, `*_co_ci_u32`, and `selects_by_lane_set` looked up masks only by low dword, refusing all six as `"a select on an untracked mask"` (or `"a carry-in from an untracked mask"`).
+
+- **`Structured::paired_other` & `Structured::mask_or_other`** (`crates/baremetal-shader/src/structure.rs`): keeps exact Wave64 `(lo, hi)` entries in `paired_masks` and `paired_other`; `mask_or_other` rejects any paired entry whose support references `Atom::Opaque(x) | Atom::Split(x) | Atom::Phi(x)` of an ambiguous low dword `x` (so lowering never calls `pair_high(x)` on an ambiguous low dword).
+- **`selects_by_lane_set`, `v_cndmask_b32`, and `*_co_ci_u32`** (`crates/baremetal-shader/src/emit/lower.rs`): look up `(lo, hi)` via `st.mask_or_other(lo, hi)` using both halves of the Wave64 scalar pair.
+
+Verified:
+- Full corpus sweep (40,648 containers, `--no-cache -j 4`, against `dev` `079c41ed`): **+6 newly translated** (`39,731 -> 39,737` ok, `917 -> 911` refused; clears all 6/6 `"a select on an untracked mask"` refusals to 0), **0 regressions**, **0 changed outputs**, **0 refusal changes**. All **6/6** newly translated outputs convert cleanly through Apple's Metal Shader Converter (`msc_fail=0`).
+- Tests: `emit::gfx_refusal_tests::two_wave64_masks_sharing_a_low_dword_are_not_taken_for_each_other` (two constant pairs sharing `s10`, `v_cmp` pair in select + carry-in with later `s11` overwrite, and negative refusal for selecting on the re-paired `Atom::Split`), and real Metal GPU execution `baremetal-gpu` `native::tests::split_wave_tests::wave64_paired_masks_sharing_a_low_dword_select_and_carry_accurately_on_metal` (all 64 lanes verified on both programs).
