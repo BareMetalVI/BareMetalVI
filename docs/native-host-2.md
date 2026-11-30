@@ -168,7 +168,7 @@ In the prison-cell scene, objects drawn by G-buffer and character material passe
 ## Ray-tracing structure builder defaults off
 
 The native host suppresses the title's BVH builder unless `BAREMETAL_BVH_BUILDER=1`.
-The value must be exactly `1`; unset, empty, `0`, and other values leave it off.
+Any non-zero number turns it on; unset, empty and `0` leave it off, and any other value leaves it off with one warning on stderr (see "On/off switches").
 The policy is read once per process, shared by dispatch recording and translation.
 It logs once: `ray-tracing structure builder off (BAREMETAL_BVH_BUILDER=1 runs it)`.
 
@@ -2222,3 +2222,7 @@ Swept on the 40,617-container world corpus against `dev` 06b1d599 (paired waves 
 - **Apple's converter**: the DXIL of all 316 programs newly translated or changed (49 + 267) converts with `metal-shaderconverter`, with 0 failures.
 
 Tests: `emit::gfx_refusal_tests::a_32_lane_pixel_program_moving_a_mask_and_data_at_once_translates` (fails without rule 1 or rule 2), `emit::gfx_refusal_tests::a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_translates` (fails without rule 3), and on Metal `baremetal-gpu` `addr_tests::a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn` and `addr_tests::a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn`. Each colour channel checks one dword, the upper half's lanes included; both fail without their rules.
+
+## On/off switches (#276)
+
+An on/off `BAREMETAL_*` switch is read by `baremetal_core::env_on!` (once per call site) or `baremetal_core::env_on(name)`. A non-zero number is on (`1`, `2`, `12`; whitespace ignored). Unset, empty and `0` are off. Any other value (`yes`, `true`, `12x`) leaves the switch at its default and prints one warning per variable on stderr: `baremetal: NAME="yes" is not a switch value (use 1 for on, 0 or unset for off); keeping it off`. Before, 24 sites compared the value with `"1"`, so `BAREMETAL_PASS_TIMING=12` and a typo looked the same as a switch that found nothing. `baremetal_core::env_flag(name, default)` is the same for a switch that is on by default (the texture switches `BAREMETAL_PLACED_SHARE` and the like): unset leaves the default, `0` or empty turn it off. One change there: an empty value used to leave a default-on texture switch on, and now turns it off, like `0`. Switches whose value means more than on/off keep their own reading: `BAREMETAL_TRACE_RECORDS` (`1` means every pipeline, otherwise a list of hashes), the `1` token in the bake list (`textures/bake.rs`), and `BAREMETAL_TITLE_QOS` (`frame`, `all` or `1`). Tests: `switch::tests` in `baremetal-core`.
