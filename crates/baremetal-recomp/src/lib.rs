@@ -13,7 +13,7 @@ pub const HARNESS_H: &str = include_str!("harness.h");
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use image::{Func, Image};
 
 type Tables = BTreeMap<u64, Vec<u64>>;
@@ -354,13 +354,20 @@ pub fn lift_image(img: &Image) -> Result<lift::Unit> {
         })
         .collect();
     let is_func = |va: u64| starts.contains(&va);
-    Ok(lift::lift_unit(
+    let mut unit = lift::lift_unit(
         &lift::Ctx {
             image_base: base,
             is_func: &is_func,
         },
         &fins,
-    ))
+    );
+    unit.c.push_str(&image_id_of(img)?.c_definition());
+    Ok(unit)
+}
+
+/// The id a lifted unit of `img` records (`rt_image_id`).
+fn image_id_of(img: &Image) -> Result<image::ImageId> {
+    image::ImageId::of_headers(img.data).context("the image has no PE32+ headers to identify it by")
 }
 
 fn unit_name(ext: bool, n_old: &mut usize, n_new: &mut usize) -> String {
@@ -425,7 +432,8 @@ pub fn lift_image_split(
         .iter()
         .flat_map(|(f, _)| landing_pads(img, f).into_iter().map(move |p| (base + f.begin as u64, p)))
         .collect();
-    write_if_changed(&dir.join("table.c"), lift::table_unit(base, &all, &pads))?;
+    let table = lift::table_unit(base, &all, &pads) + &image_id_of(img)?.c_definition();
+    write_if_changed(&dir.join("table.c"), table)?;
     // Units are `per_unit` functions, further cut so no unit holds more than UNIT_BYTES of x86 code
     // (a few giant functions would otherwise make one unit take far longer than the rest).
     let (old, new): (Vec<_>, Vec<_>) = funcs.iter().cloned().partition(|(f, _)| extra.is_empty() || plain.contains(&f.begin));

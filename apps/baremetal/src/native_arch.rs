@@ -136,12 +136,13 @@ mod imp {
         unsafe { _exit(86) }
     }
 
-    /// Attaches the recompiled code of the mapped image `file`. The first image attached is the main one.
+    /// Attaches the recompiled code of the mapped image `file`. The first image attached is the main one. Fails if
+    /// the unit was lifted from another build of the file (a stale lift folder).
     pub fn attach(file: &str, image: &NativeImage) -> Result<()> {
         let unit = unit_of(file)
             .with_context(|| format!("no recompiled unit for {file} in BAREMETAL_LIFT_DIR"))?;
-        // SAFETY: the image stays mapped for the life of the process, and is the one the unit was lifted from
-        // (the caller maps the file the unit was made from).
+        // SAFETY: the image is mapped (headers at its base) and stays mapped for the life of the process;
+        // `attach_unit` checks that the unit was lifted from it.
         unsafe { baremetal_rt::attach_unit(&unit, image.base() as *mut u8, image.len())? };
         let stem = unit
             .parent()

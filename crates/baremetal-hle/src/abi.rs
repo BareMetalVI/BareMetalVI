@@ -13,12 +13,14 @@
 //! must arrive in the Windows registers on x86-64 (Rosetta host) and plain C on arm64, where the signature
 //! string does the remapping.
 //!
-//! shortcut: only functions that appear in a lookup table (`fn_addr!`) get a signature. Method tables are
-//! static arrays of bare addresses; their slots are called with [`METHOD_SIG`] (sixteen integers, an integer
-//! result: `this` and the Windows arguments, four in registers and the rest on the stack), right for every
-//! method without a float argument; the modules that own the few with one say so (`note_methods`). A method
-//! with more than eight integer arguments must declare those past the eighth as 64-bit (AAPCS64 on Apple
-//! packs smaller ones into the stack slot); one with more than sixteen is a trap.
+//! A function that appears in a lookup table (`fn_addr!`) has its signature recorded by address. Method tables
+//! that are static arrays of bare addresses record nothing; for those slots the arm64 host finds the declaration
+//! by the function's symbol name ([`declared_at`]: our binaries keep their symbol tables), and only a function with
+//! neither is called with [`METHOD_SIG`] (sixteen integers, an integer result: `this` and the Windows arguments,
+//! four in registers and the rest on the stack), which is right for every method without a float argument. The
+//! host logs a warning for each such function. A method with more than eight integer arguments must declare
+//! those past the eighth as 64-bit (AAPCS64 on Apple packs smaller ones into the stack slot); one with more than
+//! sixteen is a trap.
 
 #[cfg(target_arch = "aarch64")]
 mod derived {
@@ -51,6 +53,131 @@ mod derived {
             .map(|&(_, sig)| sig)
     }
 
+    #[repr(C)]
+    struct DlInfo {
+        file: *const std::ffi::c_char,
+        base: *mut std::ffi::c_void,
+        symbol: *const std::ffi::c_char,
+        address: *mut std::ffi::c_void,
+    }
+
+    unsafe extern "C" {
+        fn dladdr(address: *const std::ffi::c_void, info: *mut DlInfo) -> i32;
+    }
+
+    /// The name of the symbol that starts exactly at `address`.
+    pub fn symbol_at(address: usize) -> Option<String> {
+        let mut info = DlInfo {
+            file: std::ptr::null(),
+            base: std::ptr::null_mut(),
+            symbol: std::ptr::null(),
+            address: std::ptr::null_mut(),
+        };
+        // SAFETY: a valid out pointer; the name is a NUL-terminated string owned by dyld.
+        unsafe {
+            if dladdr(address as *const _, &mut info) == 0 || info.symbol.is_null() || info.address as usize != address
+            {
+                return None;
+            }
+            Some(std::ffi::CStr::from_ptr(info.symbol).to_string_lossy().into_owned())
+        }
+    }
+
+    /// The path of a Rust function from its symbol name, crate first: `baremetal_hle::host_posix::xaudio2::set_volume`
+    /// as `["baremetal_hle", "host_posix", "xaudio2", "set_volume"]`. Both manglings (v0, legacy); `None` for
+    /// anything that is not a plain path of modules and functions (methods of impls, closures, shims).
+    pub fn symbol_path(symbol: &str) -> Option<Vec<String>> {
+        let s = symbol.trim_start_matches('_');
+        let mut path = vec![];
+        if let Some(legacy) = s.strip_prefix("ZN") {
+            let mut b = legacy.as_bytes();
+            while b.first() != Some(&b'E') {
+                path.push(ident(&mut b)?);
+            }
+            // The last segment is the hash, `h` and 16 hex digits.
+            path.pop().filter(|h| h.len() == 17 && h.starts_with('h'))?;
+        } else {
+            let mut b = s.strip_prefix('R')?.trim_start_matches(|c: char| c.is_ascii_digit()).as_bytes();
+            // A generic function's arguments follow its path.
+            if b.first() == Some(&b'I') {
+                b = &b[1..];
+            }
+            v0_path(&mut b, &mut path)?;
+        }
+        (path.len() >= 2).then_some(path)
+    }
+
+    fn v0_path(b: &mut &[u8], out: &mut Vec<String>) -> Option<()> {
+        let (&tag, rest) = b.split_first()?;
+        *b = rest;
+        match tag {
+            b'C' => out.push(v0_ident(b)?),
+            // `t` a module, `v` a function; upper case are closures and shims, not functions of ours.
+            b'N' if b.first().is_some_and(u8::is_ascii_lowercase) => {
+                *b = &b[1..];
+                v0_path(b, out)?;
+                out.push(v0_ident(b)?);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// `[s<base-62>_]<length>[_]<bytes>`: the disambiguator is dropped, and `_` separates a length from bytes
+    /// that start with a digit or `_`. Punycode (`u`) is not one of ours.
+    fn v0_ident(b: &mut &[u8]) -> Option<String> {
+        if b.first() == Some(&b's') {
+            *b = &b[b.iter().position(|&c| c == b'_')? + 1..];
+        }
+        let length = b.iter().take_while(|c| c.is_ascii_digit()).count();
+        let n: usize = std::str::from_utf8(&b[..length]).ok()?.parse().ok()?;
+        *b = &b[length..];
+        if b.first() == Some(&b'_') {
+            *b = &b[1..];
+        }
+        let s = std::str::from_utf8(b.get(..n)?).ok()?.to_string();
+        *b = &b[n..];
+        Some(s)
+    }
+
+    /// `<length><bytes>`, legacy mangling.
+    fn ident(b: &mut &[u8]) -> Option<String> {
+        let length = b.iter().take_while(|c| c.is_ascii_digit()).count();
+        let n: usize = std::str::from_utf8(&b[..length]).ok()?.parse().ok()?;
+        let s = std::str::from_utf8(b.get(length..length + n)?).ok()?.to_string();
+        *b = &b[length + n..];
+        Some(s)
+    }
+
+    /// The declared signature of the function of ours at `address`, found by its symbol: for a function no table
+    /// recorded, such as a method-table slot taken with a plain cast. The file is the longest prefix of the module
+    /// path that is a source file (inline modules and functions inside functions are not); the function must be
+    /// declared there. `None` without a symbol, outside this crate and the GPU crate, or with no declaration.
+    pub fn declared_at(address: usize) -> Option<&'static str> {
+        let path = symbol_path(&symbol_at(address)?)?;
+        let (krate, rest) = path.split_first()?;
+        let (name, modules) = rest.split_last()?;
+        let prefix = match krate.as_str() {
+            "baremetal_hle" => "",
+            "baremetal_gpu" => "gpu/",
+            _ => return None,
+        };
+        let file = (0..=modules.len()).rev().find_map(|k| {
+            let stem = modules[..k].join("/");
+            let names = if k == 0 {
+                vec![format!("{prefix}lib.rs")]
+            } else {
+                vec![format!("{prefix}{stem}.rs"), format!("{prefix}{stem}/mod.rs")]
+            };
+            names.into_iter().find(|n| FILES.contains(&n.as_str()))
+        })?;
+        BY_NAME
+            .get(name.as_str())?
+            .iter()
+            .find(|(f, _)| *f == file)
+            .map(|&(_, sig)| sig)
+    }
+
     static NOTED: LazyLock<Mutex<HashMap<usize, &'static str>>> = LazyLock::new(Default::default);
 
     /// Records `sig` for the function at `address`.
@@ -73,7 +200,7 @@ mod derived {
 }
 
 #[cfg(target_arch = "aarch64")]
-pub use derived::{declared, note, record, sig_of};
+pub use derived::{declared, declared_at, note, record, sig_of, symbol_at, symbol_path};
 
 /// What a method table's slots are called with when nothing says otherwise: the Windows x64 integer
 /// arguments (four registers, then the stack), an integer result.

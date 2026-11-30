@@ -1,9 +1,9 @@
 //! Writes `$OUT_DIR/sigs.rs`: the signature string (`src/abi.rs`) of every `extern "system"` and
 //! `extern "efiapi"` function in `src/`, read from its Rust declaration, so the arm64 host never keeps a
-//! table by hand. Rust cannot turn a fn item with such an ABI into its signature (it implements none of the
-//! `Fn` traits), so the declaration is read as text: the parameter list, split at top-level commas, and the
-//! result. An argument is a float only if its type is `f32`, `f64` or an alias of them; anything else
-//! (pointers, handles, structs by value, enums) is an integer.
+//! table by hand; and the list of files read. Rust cannot turn a fn item with such an ABI into its
+//! signature (it implements none of the `Fn` traits), so the declaration is read as text: the parameter
+//! list, split at top-level commas, and the result. An argument is a float only if its type is `f32`,
+//! `f64` or an alias of them; anything else (pointers, handles, structs by value, enums) is an integer.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -209,7 +209,11 @@ fn main() {
     // Only the arm64 host reads the table.
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {
         let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-        std::fs::write(dir.join("sigs.rs"), "pub(crate) static SIGS: &[(&str, &str, &str)] = &[];\n").unwrap();
+        std::fs::write(
+            dir.join("sigs.rs"),
+            "pub(crate) static SIGS: &[(&str, &str, &str)] = &[];\npub(crate) static FILES: &[&str] = &[];\n",
+        )
+        .unwrap();
         return;
     }
     // Our own sources, and the GPU crate's, whose functions `modules::d3d12x` serves.
@@ -320,6 +324,12 @@ fn main() {
     let mut out = String::from("pub(crate) static SIGS: &[(&str, &str, &str)] = &[\n");
     for ((file, name), sig) in &sigs {
         writeln!(out, "    ({file:?}, {name:?}, {sig:?}),").unwrap();
+    }
+    out.push_str("];\n");
+    // Every file read, with or without such functions: where a function's module path stops naming files.
+    out.push_str("pub(crate) static FILES: &[&str] = &[\n");
+    for (rel, _) in &texts {
+        writeln!(out, "    {rel:?},").unwrap();
     }
     out.push_str("];\n");
     let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());

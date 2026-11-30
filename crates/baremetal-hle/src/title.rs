@@ -345,12 +345,12 @@ pub mod arm64 {
     /// Floats need no declaring here: the signature says where they are.
     pub fn declare_win64(_address: usize) {}
 
-    /// The default signature of a host function with none recorded: the Windows integer arguments.
+    /// The default signature of a host function with none recorded or declared: the Windows integer arguments.
     const DEFAULT_SIG: &str = abi::METHOD_SIG;
 
     /// The thunk by which lifted code calls the host function at `address`, made on first use and kept for
-    /// the life of the process: the same stub for every caller. The signature is the one recorded for the
-    /// address ([`abi::sig_of`]), else the one a method owner noted, else eight integers.
+    /// the life of the process: the same stub for every caller. The signature is [`known_sig`]'s, else sixteen
+    /// integers (with a warning: a float argument would be wrong).
     pub fn stub_for(address: usize) -> Option<usize> {
         stub_named(address, None)
     }
@@ -365,9 +365,19 @@ pub mod arm64 {
         if let Some(&t) = lock(&THUNKS).get_or_insert_default().get(&address) {
             return Some(t);
         }
-        let sig = known_sig(address).unwrap_or(DEFAULT_SIG);
+        let raw = lock(&RAW).get_or_insert_default().contains(&address);
+        let sig = known_sig(address).unwrap_or_else(|| {
+            if !raw {
+                tracing::warn!(
+                    address = format_args!("{address:#x}"),
+                    function = abi::symbol_at(address).as_deref().unwrap_or("?"),
+                    "host function with no signature: lifted code calls it with integer arguments only"
+                );
+            }
+            DEFAULT_SIG
+        });
         let name = name.unwrap_or_else(|| format!("host@{address:#x}"));
-        let binding = if lock(&RAW).get_or_insert_default().contains(&address) {
+        let binding = if raw {
             // SAFETY: registered by `raw_export` as a function of the lifted `Cpu`.
             baremetal_rt::Binding::Raw(unsafe {
                 std::mem::transmute::<usize, unsafe extern "C" fn(*mut baremetal_rt::Cpu)>(address)
@@ -528,8 +538,9 @@ pub mod arm64 {
             .collect()
     }
 
-    /// The recorded signature of the function at `address`. Method-table slots have none of their own; the
-    /// owners of the few that take a float by value (the default, eight integers, gets those wrong) say so.
+    /// The signature of the function at `address`: the one recorded for it (`fn_addr!`, and the methods their
+    /// owners note), else its declaration, found by its symbol ([`abi::declared_at`]). Method-table slots taken with
+    /// a plain cast have only the second.
     fn known_sig(address: usize) -> Option<&'static str> {
         static NOTED: std::sync::Once = std::sync::Once::new();
         NOTED.call_once(|| {
@@ -538,7 +549,7 @@ pub mod arm64 {
                 abi::record(address, sig);
             }
         });
-        abi::sig_of(address)
+        abi::sig_of(address).or_else(|| abi::declared_at(address))
     }
 
     /// Extra slots after the last real one of an exposed table: a title that calls a method we never listed
@@ -628,6 +639,54 @@ pub mod arm64 {
             copy_of: bridged_copy_of,
             expose: expose_object,
             declare_win64,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A method that takes a float by value, in a table built with a plain cast (no `fn_addr!`).
+        extern "system" fn probe_volume(_this: *mut u8, volume: f32, set: u32) -> u32 {
+            (volume * 2.0) as u32 + set
+        }
+
+        #[test]
+        fn a_float_method_in_a_plain_table_is_called_by_its_declaration() {
+            let address = probe_volume as *const () as usize;
+            assert_eq!(abi::sig_of(address), None, "the test needs a function no table recorded");
+            // With sixteen integers instead, `volume` would be 0.0 and `set` whatever the caller left in `rdx`.
+            assert_eq!(known_sig(address), Some("ifi>w"));
+        }
+
+        /// The GPU crate keeps its float methods' signatures by hand (it cannot use `fn_addr!`): they must be what
+        /// the declarations say. `clear_dsv`'s stencil is a `u8`, which the callee may assume zero-extended.
+        #[test]
+        fn the_gpu_methods_kept_by_hand_match_their_declarations() {
+            let sigs = baremetal_gpu::object::method_sigs();
+            assert!(!sigs.is_empty());
+            for (address, sig) in sigs {
+                let name = abi::symbol_at(address);
+                assert_eq!(Some(sig), abi::declared_at(address), "{name:?}");
+            }
+        }
+
+        #[test]
+        fn symbols_give_the_path_of_a_function() {
+            let path = |s: &str| abi::symbol_path(s).map(|p| p.join("::"));
+            assert_eq!(
+                path("_RNvNtNtCsk3P6ijkY8Wm_13baremetal_hle10host_posix7xaudio210set_volume").as_deref(),
+                Some("baremetal_hle::host_posix::xaudio2::set_volume")
+            );
+            // A name that starts with `_`, and a crate-root function.
+            assert_eq!(path("_RNvCs1a_13baremetal_hle3__j0").as_deref(), Some("baremetal_hle::_j0"));
+            assert_eq!(
+                path("_ZN13baremetal_gpu4list9clear_dsv17h0123456789abcdefE").as_deref(),
+                Some("baremetal_gpu::list::clear_dsv")
+            );
+            // A method of an impl and a closure are not plain paths.
+            assert_eq!(path("_RNvMNtCs1a_13baremetal_gpu4listNtB2_4List5close"), None);
+            assert_eq!(path("_RNCNvCs1a_13baremetal_hle4main0"), None);
         }
     }
 }
