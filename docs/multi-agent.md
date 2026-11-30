@@ -31,7 +31,7 @@ When more than one agent (or human) works on this repository at the same time, f
 
 ## Before pushing a PR
 
-Run what CI runs:
+Run:
 
 ```bash
 cargo test -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask   # on the host

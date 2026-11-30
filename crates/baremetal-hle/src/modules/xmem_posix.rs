@@ -106,6 +106,7 @@ pub(super) fn release_reservation(base: usize) {
     };
     crate::host_posix::forget_region(base);
     forget_physical(base, len);
+    super::xmem_released::note("XMem reservation released", base, len);
     // SAFETY: a reservation we made and no longer track.
     if let Err(error) = unsafe { mem::release(base as *mut u8, len) } {
         tracing::warn!(base, len, %error, "releasing an xmem reservation failed");

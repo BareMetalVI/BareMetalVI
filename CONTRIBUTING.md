@@ -1,6 +1,6 @@
 # Contributing to BareMetalVI
 
-The goal: the title running natively on an Apple Silicon Mac, from a copy the player owns. This repository is private: do not share the code, builds, logs or pictures outside the team.
+The goal: the title running natively on an Apple Silicon Mac, from a copy the player owns.
 
 ## The one rule
 
@@ -30,7 +30,7 @@ The native host tests translate shaders and need Apple's Metal Shader Converter;
 tools/macos/test-native.sh -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask
 ```
 
-The CI gate is a strict clippy run for Windows, which you can run on a Mac:
+The merge gate is a strict clippy run for Windows, which you can run on a Mac:
 
 ```bash
 rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings
@@ -47,7 +47,7 @@ rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_6
 Tasks are the issues of this repository, and each has one assignee.
 
 1. **Take one.** Work on the issue you are assigned, or assign an open, unassigned issue to yourself (or comment on it that you want it). No issue for it yet? Open one, with what is wrong and what you plan to do.
-2. **Open a draft pull request early**, from a branch off `dev` and against `dev`, with `Refs #<issue>` in its description, at your first commit. Drafts don't run CI: run `tools/macos/verify.sh full` locally, and mark the pull request ready for review when you want the CI run.
+2. **Open a draft pull request early**, from a branch off `dev` and against `dev`, with `Refs #<issue>` in its description, at your first commit. There is no CI: run `tools/macos/verify.sh full` locally before you mark it ready for review.
 3. **Labels show the state:** `in progress` while you work on it, `needs owner` when it waits on the owner.
 
 Then the loop is: develop, test, push, take the next issue.
@@ -80,7 +80,7 @@ Every diagnostic is an environment variable, documented in [docs/native-host.md]
 
 ## Pull requests
 
-- Branch from `dev` in this repository (name the branch `<your login>/<short-slug>`) and open the pull request against `dev`. No forks are needed: collaborators can push branches here.
+- Branch from `dev` (name the branch `<your login>/<short-slug>`) and open the pull request against `dev`. Collaborators push branches here; everyone else uses a fork.
 - Never push to `dev` or `main` directly, and never push to someone else's branch.
 - Keep each pull request to one change, with a test where it is testable without the game.
 - Run the tests and the clippy gate above.

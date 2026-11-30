@@ -2241,6 +2241,187 @@ mod tests {
         assert!(e.to_string().contains("lane mask"), "{e}");
     }
 
+    /// Mesh programs join two uniform lane masks (`s_cselect_b64` and `-1`) at an acyclic
+    /// wave-uniform join before testing `s_and_b64 ..., vcc, exec` + `s_mul_i32 ..., 1.0, src_scc`.
+    /// `uniform_mask_atom` + `Bools::share_uniform` prove the `Atom::Phi` mask wave-uniform, while
+    /// a per-lane join, per-lane arm, split-wave (`v_readfirstlane_b32`) join, loop-enclosed join,
+    /// acyclic join fed by loop exits on a loop-defined SCC, or Wave64 rewritten `vcc_hi` stays
+    /// refused.
+    #[test]
+    fn a_mesh_program_tests_a_uniform_mask_phi_at_a_uniform_join() {
+        // 1. Uniform diamond (s_cbranch_scc1) joining s_cselect_b64(-1, 0) and -1: translates.
+        let uniform = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+            0xBF88_0009, // s_cbranch_execz +9
+            0xBF0D_8008, // s_bitcmp1_b32 s8, 0
+            0xBF85_0003, // s_cbranch_scc1 +3
+            0xBF0D_8108, // s_bitcmp1_b32 s8, 1
+            0x85EA_80C1, // s_cselect_b64 vcc, -1, 0
+            0xBF82_0001, // s_branch +1
+            0xBEEA_04C1, // s_mov_b64 vcc, -1
+            0x8796_7E6A, // s_and_b64 s[22:23], vcc, exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0x1000_0014, // v_mul_f32 v0, s20, v0
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        mesh(&uniform).unwrap();
+
+        // 2. Per-lane split (v_cmp_eq_u32 + s_cbranch_vccz) into the same join: refused.
+        let mut per_lane_join = uniform;
+        per_lane_join[5] = 0x7D84_0080; // v_cmp_eq_u32 vcc, 0, v0
+        per_lane_join[6] = 0xBF86_0003; // s_cbranch_vccz +3
+        let e = mesh(&per_lane_join).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 3. Uniform diamond, but arm A sets vcc from a per-lane compare: refused.
+        let mut per_lane_arm = uniform;
+        per_lane_arm[7] = 0xD401_006A; // v_cmp_lt_f32 vcc, v0, 0.0
+        per_lane_arm[8] = 0x0001_0100;
+        let e = mesh(&per_lane_arm).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 4. Split-wave diamond (`v_readfirstlane_b32` -> `split_scc`): two host waves of a
+        // wave64 mesh program can take opposite arms, so refused.
+        let split_wave = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+            0xBF88_000A, // s_cbranch_execz +10
+            0x7E12_0500, // v_readfirstlane_b32 s9, v0
+            0xBF0D_8009, // s_bitcmp1_b32 s9, 0
+            0xBF85_0003, // s_cbranch_scc1 +3
+            0xBF0D_8108, // s_bitcmp1_b32 s8, 1
+            0x85EA_80C1, // s_cselect_b64 vcc, -1, 0
+            0xBF82_0001, // s_branch +1
+            0xBEEA_04C1, // s_mov_b64 vcc, -1
+            0x8796_7E6A, // s_and_b64 s[22:23], vcc, exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0x1000_0014, // v_mul_f32 v0, s20, v0
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let e = mesh(&split_wave).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 5. Uniform diamond inside a loop (`on_cycle(b)`): refused.
+        let in_loop = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBE89_0380, // s_mov_b32 s9, 0
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+            0xBF88_000C, // s_cbranch_execz +12
+            0xBF0D_8009, // s_bitcmp1_b32 s9, 0
+            0xBF85_0003, // s_cbranch_scc1 +3
+            0xBF0D_8108, // s_bitcmp1_b32 s8, 1
+            0x85EA_80C1, // s_cselect_b64 vcc, -1, 0
+            0xBF82_0001, // s_branch +1
+            0xBEEA_04C1, // s_mov_b64 vcc, -1
+            0x8796_7E6A, // s_and_b64 s[22:23], vcc, exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0x1000_0014, // v_mul_f32 v0, s20, v0
+            0x8009_8109, // s_add_u32 s9, s9, 1
+            0xBF0A_0809, // s_cmp_lt_u32 s9, s8
+            0xBF85_FFF4, // s_cbranch_scc1 -12
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let e = mesh(&in_loop).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 6. Acyclic join fed by two loop exits (`s_cbranch_scc1 OUT1` on loop-defined `w`, and
+        // `v_cmpx_gt_u32` + `s_cbranch_execz OUT2`): lanes can leave on different iterations, so
+        // `w` is not wave-uniform across exits even though OUT1, OUT2, and J are acyclic; refused.
+        let loop_exit_join = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBE89_0380, // s_mov_b32 s9, 0
+            0x8009_8109, // LOOP: s_add_u32 s9, s9, 1
+            0xBF0A_0809, // s_cmp_lt_u32 s9, s8 (loop-defined w)
+            0xBF85_0003, // s_cbranch_scc1 +3 -> OUT1
+            0x7DA8_0009, // v_cmpx_gt_u32 s9, v0 (per-lane exit)
+            0xBF88_0003, // s_cbranch_execz +3 -> OUT2
+            0xBF82_FFFA, // s_branch -6 -> LOOP
+            0xBEEA_04C1, // OUT1: s_mov_b64 vcc, -1
+            0xBF82_0001, // s_branch +1 -> J
+            0xBEEA_0480, // OUT2: s_mov_b64 vcc, 0
+            0xBEFE_04C1, // J: s_mov_b64 exec, -1
+            0x8796_7E6A, // s_and_b64 s[22:23], vcc, exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0x1000_0014, // v_mul_f32 v0, s20, v0
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let e = mesh(&loop_exit_join).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 7. Wave64 arm B rewrites only `vcc_hi` before the join: `pair_high` mismatch refuses.
+        let rewritten_hi_arm = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+            0xBF88_000A, // s_cbranch_execz +10
+            0xBF0D_8008, // s_bitcmp1_b32 s8, 0
+            0xBF85_0003, // s_cbranch_scc1 +3
+            0xBF0D_8108, // s_bitcmp1_b32 s8, 1
+            0x85EA_80C1, // s_cselect_b64 vcc, -1, 0
+            0xBF82_0002, // s_branch +2
+            0xBEEA_04C1, // s_mov_b64 vcc, -1
+            0xBEEB_0380, // s_mov_b32 vcc_hi, 0 (corrupts high 32 lanes!)
+            0x8796_7E6A, // s_and_b64 s[22:23], vcc, exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0x1000_0014, // v_mul_f32 v0, s20, v0
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let e = mesh(&rewritten_hi_arm).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 8. Wave64 rewrites `vcc_hi` after the join (even when `vcc_hi`'s phi is live) before
+        // `s_and_b64`: `Lanes::join` reuses `Atom::Phi(phi_lo)` for `(phi_lo, 0)`, so `split_use`
+        // must refuse.
+        let rewritten_hi_after = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+            0xBF88_000B, // s_cbranch_execz +11
+            0xBF0D_8008, // s_bitcmp1_b32 s8, 0
+            0xBF85_0003, // s_cbranch_scc1 +3
+            0xBF0D_8108, // s_bitcmp1_b32 s8, 1
+            0x85EA_80C1, // s_cselect_b64 vcc, -1, 0
+            0xBF82_0001, // s_branch +1
+            0xBEEA_04C1, // s_mov_b64 vcc, -1
+            0xBE98_046A, // s_mov_b64 s[24:25], vcc (keeps phi_hi live at join)
+            0xBEEB_0380, // s_mov_b32 vcc_hi, 0 (splits phi_lo from phi_hi!)
+            0x8796_7E6A, // s_and_b64 s[22:23], vcc, exec
+            0x9314_FDF2, // s_mul_i32 s20, 1.0, src_scc
+            0x1000_0014, // v_mul_f32 v0, s20, v0
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let e = mesh(&rewritten_hi_after).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+    }
+
     /// The NGG vertex programs ahead of the G-buffer spill SGPRs to VGPR lanes on two paths
     /// into a join and read the lane back after it (was refused: "a cross-lane operation in a
     /// mesh shader"): the read is a phi of the SGPRs written.
@@ -2259,6 +2440,53 @@ mod tests {
             0xD761_000E, 0x0001_0615, // v_writelane_b32 v14, s21, 3
             0xD760_0016, 0x0001_070E, // v_readlane_b32 s22, v14, 3
             0x7E00_0216, // v_mov_b32 v0, s22
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ])
+        .unwrap();
+    }
+
+    /// Mesh programs spill `src_scc` (`Operand::Const(253)`) to a VGPR lane with
+    /// `v_writelane_b32 vN, src_scc, lane` and read it back via `v_readlane_b32` (matching
+    /// `678ca6e4dc2733d9`, which was refused as `"a VGPR of spilled SGPRs read per lane"`).
+    /// Covers both single-path `st.restored` and two-path diamond `spill_slot` joins.
+    #[test]
+    fn a_mesh_program_reads_back_spilled_src_scc_from_single_and_joined_paths() {
+        // 1. Single-path spill/restore of `src_scc` (`st.restored`).
+        mesh(&[
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBF01_8008, // s_cmp_lg_i32 s8, 0
+            0xD761_000E, 0x0001_08FD, // v_writelane_b32 v14, src_scc, 4
+            0xBF00_8008, // s_cmp_eq_i32 s8, 0 (clobbers SCC before restore)
+            0xD760_0016, 0x0001_090E, // v_readlane_b32 s22, v14, 4
+            0xBF01_8016, // s_cmp_lg_i32 s22, 0
+            0xBF84_0001, // s_cbranch_scc0 +1
+            0x7E00_02F2, // v_mov_b32 v0, 1.0
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ])
+        .unwrap();
+
+        // 2. Two-path diamond joining `src_scc` on arm A with SGPR `s20` on arm B (`spill_slot`).
+        mesh(&[
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBE94_0381, // s_mov_b32 s20, 1
+            0xBF0D_8008, // s_bitcmp1_b32 s8, 0
+            0xBF85_0004, // s_cbranch_scc1 +4
+            0xBF0D_8108, // s_bitcmp1_b32 s8, 1 (sets SCC)
+            0xD761_000E, 0x0001_08FD, // v_writelane_b32 v14, src_scc, 4
+            0xBF82_0002, // s_branch +2
+            0xD761_000E, 0x0001_0814, // v_writelane_b32 v14, s20, 4
+            0xD760_0016, 0x0001_090E, // v_readlane_b32 s22, v14, 4
+            0xBF01_8016, // s_cmp_lg_i32 s22, 0
+            0xBF84_0001, // s_cbranch_scc0 +1
+            0x7E00_02F2, // v_mov_b32 v0, 1.0
             0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
             0xF800_0941, 0x0000_0001, // exp prim v1 done
             ENDPGM,
@@ -2285,5 +2513,105 @@ mod tests {
             ENDPGM,
         ])
         .unwrap();
+    }
+
+    /// Mesh programs join an earlier scalar phi `P` (with two distinct incoming values) with a
+    /// copy of `P` that a divergent arm routed through two chained three-XOR swaps with lane masks
+    /// (`6f85a72819335f92` et al., previously refused as `"a lane mask read as data"`):
+    /// `Lower::copy_leaf` stops at the common dominating phi `P` instead of expanding `P` into its
+    /// own distinct inputs, and `live_edges_from` keeps `P`'s edges live when both arms bring
+    /// missing copies of `P`.
+    #[test]
+    fn a_mesh_join_of_swapped_copies_of_an_earlier_phi_resolves_to_that_phi() {
+        // 1. Positive: earlier uniform diamond produces `P = phi(s8, 1.0)` in `s20`; a later
+        //    divergent arm swaps `s[20:21]` through lane mask `s[22:23]` and back (putting the
+        //    returned copy in `Val::Missing(LANE_MASK)`); the join of `[P, swapped_copy(P)]`
+        //    resolves to `P`.
+        let same_earlier_phi = [
+            0xBEFE_0481, // 0: s_mov_b64 exec, 1
+            0x2C0A_0A87, // 1: v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // 2: s_mov_b64 exec, -1
+            0xBE95_03F2, // 3: s_mov_b32 s21, 1.0
+            0xBF0D_8008, // 4: s_bitcmp1_b32 s8, 0
+            0xBF85_0002, // 5: s_cbranch_scc1 +2
+            0xBE94_0308, // 6: s_mov_b32 s20, s8
+            0xBF82_0001, // 7: s_branch +1
+            0xBE94_03F2, // 8: s_mov_b32 s20, 1.0
+            // Merge 1: P = phi(s8, 1.0) in s20.
+            0xD4C2_0016, 0x0002_0080, // 9..10: v_cmp_eq_u32 s[22:23], 0, v0 (mask 1)
+            0xD4C4_0018, 0x0002_0090, // 11..12: v_cmp_gt_u32 s[24:25], 16, v0 (mask 2)
+            0xBE9A_2418, // 13: s_and_saveexec_b64 s[26:27], s[24:25]
+            0xBF88_0006, // 14: s_cbranch_execz +6
+            // Swap #1: s[20:21] <-> s[22:23] => s[22:23] holds P, s[20:21] holds mask 1.
+            0x8996_1416, // 15: s_xor_b64 s[22:23], s[22:23], s[20:21]
+            0x8994_1416, // 16: s_xor_b64 s[20:21], s[22:23], s[20:21]
+            0x8996_1416, // 17: s_xor_b64 s[22:23], s[22:23], s[20:21]
+            // Swap #2: s[20:21] <-> s[22:23] => s[20:21] holds P again (Val::Missing in Lower).
+            0x8994_1614, // 18: s_xor_b64 s[20:21], s[20:21], s[22:23]
+            0x8996_1614, // 19: s_xor_b64 s[22:23], s[20:21], s[22:23]
+            0x8994_1614, // 20: s_xor_b64 s[20:21], s[20:21], s[22:23]
+            // Merge 2: phi(s20) = [P, swapped_copy(P)].
+            0x88FE_1A7E, // 21: s_or_b64 exec, exec, s[26:27]
+            0x7E00_0214, // 22: v_mov_b32 v0, s20
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        mesh(&same_earlier_phi).unwrap();
+
+        // 2. Negative: overwriting `s20` with a different value (0.0) in the divergent arm before
+        //    the two swaps makes the join bring two distinct values (`P` vs `0.0`), so it stays
+        //    refused.
+        let mut two_values = same_earlier_phi.to_vec();
+        two_values[14] = 0xBF88_0007; // s_cbranch_execz +7
+        two_values.insert(15, 0xBE94_0380); // s_mov_b32 s20, 0
+        let e = mesh(&two_values).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
+
+        // 3. Positive + Negative (`live_edges_from`): when BOTH arms of a second diamond route `P`
+        //    through two swaps with lane masks (`P` is not directly an arg of Merge 2's phi),
+        //    valid `P` translates while an invalid `P` (one arm writes a lane mask) is still
+        //    refused rather than defaulting `P` to 0.
+        let both_arms_swapped = [
+            0xBEFE_0481, // 0: s_mov_b64 exec, 1
+            0x2C0A_0A87, // 1: v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // 2: s_mov_b64 exec, -1
+            0xBE95_03F2, // 3: s_mov_b32 s21, 1.0
+            0xD4C2_0016, 0x0002_0080, // 4..5: v_cmp_eq_u32 s[22:23], 0, v0 (mask 1)
+            0xBF0D_8008, // 6: s_bitcmp1_b32 s8, 0
+            0xBF85_0002, // 7: s_cbranch_scc1 +2
+            0xBE94_0308, // 8: s_mov_b32 s20, s8
+            0xBF82_0001, // 9: s_branch +1
+            0xBE94_03F2, // 10: s_mov_b32 s20, 1.0  (replaced with lane mask s22 in negative case)
+            // Merge 1: P in s20 (never read directly).
+            0xBF0D_8108, // 11: s_bitcmp1_b32 s8, 1
+            0xBF85_0007, // 12: s_cbranch_scc1 +7
+            // Arm A: double-swap s[20:21] with mask 1 s[22:23].
+            0x8996_1416, // 13: s_xor_b64 s[22:23], s[22:23], s[20:21]
+            0x8994_1416, // 14: s_xor_b64 s[20:21], s[22:23], s[20:21]
+            0x8996_1416, // 15: s_xor_b64 s[22:23], s[22:23], s[20:21]
+            0x8994_1614, // 16: s_xor_b64 s[20:21], s[20:21], s[22:23]
+            0x8996_1614, // 17: s_xor_b64 s[22:23], s[20:21], s[22:23]
+            0x8994_1614, // 18: s_xor_b64 s[20:21], s[20:21], s[22:23]
+            0xBF82_0006, // 19: s_branch +6
+            // Arm B: double-swap s[20:21] with mask 1 s[22:23].
+            0x8996_1416, // 20: s_xor_b64 s[22:23], s[22:23], s[20:21]
+            0x8994_1416, // 21: s_xor_b64 s[20:21], s[22:23], s[20:21]
+            0x8996_1416, // 22: s_xor_b64 s[22:23], s[22:23], s[20:21]
+            0x8994_1614, // 23: s_xor_b64 s[20:21], s[20:21], s[22:23]
+            0x8996_1614, // 24: s_xor_b64 s[22:23], s[20:21], s[22:23]
+            0x8994_1614, // 25: s_xor_b64 s[20:21], s[20:21], s[22:23]
+            // Merge 2: phi(s20) = [armA_missing(P), armB_missing(P)].
+            0x7E00_0214, // 26: v_mov_b32 v0, s20
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        mesh(&both_arms_swapped).unwrap();
+
+        let mut invalid_earlier_phi = both_arms_swapped;
+        invalid_earlier_phi[10] = 0xBE94_0316; // s_mov_b32 s20, s22 (mask 1!)
+        let e = mesh(&invalid_earlier_phi).unwrap_err();
+        assert!(e.to_string().contains("lane mask"), "{e}");
     }
 }

@@ -4640,3 +4640,90 @@ fn wave64_paired_masks_sharing_a_low_dword_select_and_carry_accurately_on_metal(
     let want: Vec<u32> = (0..64u32).map(|l| if l < 40 { 11 } else { 0 }).collect();
     assert_eq!(got, want);
 }
+
+/// Wave64 `s_not_b32 vcc_hi, vcc_hi` (and `s_not_b32 vcc_lo, vcc_lo`) before `s_andn2_b64 exec,
+/// s[8:9], vcc` (the `0044833ae66f6413` cross-half permute idiom): flipping one half of a 64-bit
+/// compare mask XORs the mask with `0xFFFF_FFFF_0000_0000` (or `0x0000_0000_FFFF_FFFF`). Runs all
+/// 64 console lanes (2 host waves) on Metal and checks every lane's exact result.
+#[test]
+fn wave64_single_half_not_flips_only_that_half_on_metal() {
+    let mut w = vec![
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x3606_008F, // v_and_b32 v3, 15, v0 (v3 = lane & 15)
+        0x7D88_0688, // v_cmp_gt_u32 vcc, 8, v3 (vcc[l] = (l & 15) < 8)
+        0xBE88_047E, // s_mov_b64 s[8:9], exec
+        0xBEEB_076B, // s_not_b32 vcc_hi, vcc_hi (flip lanes 32..63 only)
+        0x8AFE_6A08, // s_andn2_b64 exec, s[8:9], vcc
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        0x7D88_0688, // v_cmp_gt_u32 vcc, 8, v3
+        0xBEEA_076A, // s_not_b32 vcc_lo, vcc_lo (flip lanes 0..31 only)
+        0x8AFE_6A08, // s_andn2_b64 exec, s[8:9], vcc
+        0x7E04_0282, // v_mov_b32 v2, 2
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        V_LSHLREV_V1_2_V0,
+    ];
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    assert_eq!(refusal(&w), None);
+    let got = run_io(&w, 0, 64, 0);
+    if got.is_empty() {
+        return;
+    }
+    let want: Vec<u32> = (0..64)
+        .map(|l| {
+            let lt8 = (l & 15) < 8;
+            // First write (`not hi`): active iff !(lt8 ^ (l >= 32)) -> writes 1.
+            // Second write (`not lo`): active iff !(lt8 ^ (l < 32)) -> writes 2.
+            // These two sets are exact complements across all 64 lanes.
+            if (l < 32 && lt8) || (l >= 32 && !lt8) { 2 } else { 1 }
+        })
+        .collect();
+    assert_eq!(got, want);
+}
+
+/// Wave32 `s_and_saveexec_b32` + `s_cbranch_execz` joining with `s_cmp_eq_u32` into `PHI Scc`
+/// (`s_cbranch_scc1`) alongside a scalar write `s8` in the body: runs in exact console lockstep
+/// instead of failing on `mask_scc` (or falling back to `PER_LANE_SCALAR_JOINS`):
+/// - `flag = 0` (`limit = 0`, no lane enters body): `s_and_saveexec_b32` sets `SCC = false`,
+///   body is skipped (`s8 = 7`), fallthrough adds 50 -> all 32 lanes get `57`.
+/// - `flag = 10` (`limit = 10`, `cmp = 0`): body sets `s8 = 11` wave-wide and `SCC = true`,
+///   skipping `+50` -> lanes `0..10` get `21`, lanes `10..32` get `11`.
+/// - `flag = 0x10A` (`limit = 10`, `cmp = 1`): body sets `s8 = 11` wave-wide and `SCC = false`,
+///   falling through to `+50` -> lanes `0..10` get `71`, lanes `10..32` get `61`.
+#[test]
+fn wave32_scc_phi_joining_saveexec_and_compare_runs_in_lockstep_on_metal() {
+    let w = [
+        0x8705_BF04u32, // s_and_b32 s5, s4, 63 (limit)
+        0x9006_8804,    // s_lshr_b32 s6, s4, 8 (compare value)
+        0xBE88_0387,    // s_mov_b32 s8, 7
+        0x7E04_0280,    // v_mov_b32 v2, 0
+        0x7D88_0005,    // v_cmp_gt_u32 vcc_lo, s5, v0
+        0xBE87_3C6A,    // s_and_saveexec_b32 s7, vcc_lo (lazy mask_scc)
+        0xBF88_0003,    // s_cbranch_execz join (+3 dwords)
+        0x7E04_028A,    // v_mov_b32 v2, 10
+        0xBE88_038B,    // s_mov_b32 s8, 11 (wave-wide scalar update)
+        0xBF06_8006,    // s_cmp_eq_u32 s6, 0 (plain Val::Bit SCC)
+        // join:
+        0xBEFE_0307,    // s_mov_b32 exec_lo, s7
+        0xBF85_0001,    // s_cbranch_scc1 after (+1 dword; reads PHI Scc)
+        0x4A04_04B2,    // v_add_nc_u32 v2, 50, v2
+        // after:
+        0x4A04_0408,    // v_add_nc_u32 v2, s8, v2
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    assert_eq!(refusal32(&w), None);
+    for (flag, want_lo, want_hi) in [(0u32, 57u32, 57u32), (10, 21, 11), (0x10A, 71, 61)] {
+        let got = run32(&w, flag);
+        if got.is_empty() {
+            return;
+        }
+        let want: Vec<u32> = (0..32u32)
+            .map(|l| if l < 10 { want_lo } else { want_hi })
+            .collect();
+        assert_eq!(got, want, "flag={flag:#x}");
+    }
+}

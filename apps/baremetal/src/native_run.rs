@@ -203,9 +203,13 @@ fn load_late(
         }
         let new = dll::map_title_dll(file, title_dir, &title_dll)?;
         let resolver = WithTitleDlls { inner: hle };
+        // Every unit first: a refused one (lifted from another build) must leave no name behind, or the
+        // next `LoadLibrary` would find it and report a DLL that was never bound or started.
+        for d in &new {
+            crate::native_arch::attach(&d.name, &d.image)?;
+        }
         for d in &new {
             note(d);
-            crate::native_arch::attach(&d.name, &d.image)?;
             if d.image.tls().is_some() {
                 tracing::info!(dll = d.name, "populated static TLS for late-loaded DLL");
             }

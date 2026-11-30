@@ -401,10 +401,25 @@ thread_local! {
 /// Names the public call owners made on this thread come from, while it lives.
 pub(crate) struct Entered(bool);
 
+/// Whether calls are named: for owners, and for the releases `BAREMETAL_FAULT_STACK` keeps.
+fn naming_calls() -> bool {
+    #[cfg(target_os = "macos")]
+    let releases = super::xmem_released::on();
+    #[cfg(not(target_os = "macos"))]
+    let releases = false;
+    tracing_owners() || releases
+}
+
+/// The outermost public call this thread is in (empty outside one, or when calls are not named).
+#[cfg(target_os = "macos")]
+pub(crate) fn current_call() -> &'static str {
+    CALL.with(std::cell::Cell::get)
+}
+
 /// Enters `call` (an outer call keeps its name).
 pub(crate) fn enter(call: &'static str) -> Entered {
     Entered(
-        tracing_owners()
+        naming_calls()
             && CALL.with(|c| {
                 let outermost = c.get().is_empty();
                 if outermost {
@@ -445,7 +460,7 @@ impl Owner {
 }
 
 /// Where title code called the host call this thread is in, as the bridge left it.
-fn title_return() -> usize {
+pub(crate) fn title_return() -> usize {
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     {
         use baremetal_loader::native::teb;
@@ -1331,6 +1346,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if let Some(observer) = observer() {
             observer.unmapped(from, to - from);
         }
+        #[cfg(target_os = "macos")]
+        super::xmem_released::note("view unmapped", from, to - from);
         // SAFETY: a view we mapped; it becomes a placeholder, or no access,
         // again.
         let _ = unsafe { mem::unmap_over(from as *mut u8, to - from) };

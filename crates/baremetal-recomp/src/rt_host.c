@@ -41,40 +41,49 @@ typedef struct {
 } RtImg;
 #define MAX_IMAGES 32
 static RtImg images[MAX_IMAGES];
+/* Registration (images, imports) can come from several threads at once (a DLL loaded or a COM object made on a title
+ * thread): writers take this lock, fill the entry, then publish the count with a release store. Readers load the count
+ * with acquire and never take the lock, so dispatch stays lock-free. */
+static pthread_mutex_t register_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned n_images;
+static inline unsigned images_n(void) { return __atomic_load_n(&n_images, __ATOMIC_ACQUIRE); }
 
 static inline u32 hash_of(const RtImg *m, u32 rva) { return (rva * 0x9E3779B1u) >> m->shift; }
 
-static unsigned image_add(u8 *base, u64 size, const RtEntry *tab, unsigned n, u8 **slot) {
-  if (n_images == MAX_IMAGES) rt_trap("too many lifted images");
-  RtImg *m = &images[n_images];
-  memset(m, 0, sizeof *m);
-  m->base = base; m->size = size; m->tab = tab; m->n = n;
+/* `only`: the image must be the first (rt_init's single image), checked under the lock so two callers cannot both pass. */
+static unsigned image_add(u8 *base, u64 size, const RtEntry *tab, unsigned n, u8 **slot, int only) {
+  /* Built outside the lock (the hash takes a while for a big image); only the slot and the count need it. */
+  RtImg m = { .base = base, .size = size, .tab = tab, .n = n };
   u32 bits = 4;
   while ((1u << bits) < n * 2u) bits++;
-  m->shift = 32 - bits;
-  m->hash = calloc((size_t)1 << bits, sizeof(u32));
-  if (!m->hash) rt_trap("out of memory building the dispatch hash");
+  m.shift = 32 - bits;
+  m.hash = calloc((size_t)1 << bits, sizeof(u32));
+  if (!m.hash) rt_trap("out of memory building the dispatch hash");
   for (unsigned i = 0; i < n; i++) {
-    u32 h = hash_of(m, tab[i].rva);
-    while (m->hash[h]) h = (h + 1) & ((1u << bits) - 1);
-    m->hash[h] = i + 1;
+    u32 h = hash_of(&m, tab[i].rva);
+    while (m.hash[h]) h = (h + 1) & ((1u << bits) - 1);
+    m.hash[h] = i + 1;
   }
   Dl_info di;
-  m->dylib = dladdr(tab, &di) ? di.dli_fbase : 0;
+  m.dylib = dladdr(tab, &di) ? di.dli_fbase : 0;
+  pthread_mutex_lock(&register_lock);
+  unsigned at = n_images;
+  if (only && at) rt_trap("rt_init: an image is already attached");
+  if (at == MAX_IMAGES) rt_trap("too many lifted images");
+  images[at] = m;
   if (slot) *slot = base;
-  __atomic_store_n(&n_images, n_images + 1, __ATOMIC_RELEASE); /* published once filled: other threads dispatch meanwhile */
-  return n_images - 1;
+  __atomic_store_n(&n_images, at + 1, __ATOMIC_RELEASE); /* published once filled: other threads dispatch meanwhile */
+  pthread_mutex_unlock(&register_lock);
+  return at;
 }
 
-void rt_image_add(u8 *base, u64 size, const RtUnit *u) { image_add(base, size, u->tab, *u->n, u->img); }
+void rt_image_add(u8 *base, u64 size, const RtUnit *u) { image_add(base, size, u->tab, *u->n, u->img, 0); }
 
 #ifdef RT_MULTI
 void rt_init(u8 *img, u64 size) { (void)img; (void)size; rt_trap("rt_init: this runtime has no unit of its own (rt_image_add)"); }
 #else
 void rt_init(u8 *img, u64 size) {
-  if (n_images) rt_trap("rt_init: an image is already attached");
-  image_add(img, size, rt_table, rt_table_n, &IMG);
+  image_add(img, size, rt_table, rt_table_n, &IMG, 1);
 }
 #endif
 
@@ -89,7 +98,7 @@ static inline const RtEntry *lookup(const RtImg *m, u32 rva) {
 u64 rt_image_of_pc(u64 pc) {
   Dl_info di;
   if (!dladdr((void *)pc, &di)) return 0;
-  for (unsigned i = 0; i < n_images; i++) if (images[i].dylib == di.dli_fbase) return (u64)images[i].base;
+  for (unsigned i = 0, n = images_n(); i < n; i++) if (images[i].dylib == di.dli_fbase) return (u64)images[i].base;
   return 0;
 }
 
@@ -97,21 +106,27 @@ u64 rt_image_of_pc(u64 pc) {
 #define MAX_IMPORTS 16384
 static _Alignas(16) u8 imp_area[MAX_IMPORTS * 16];
 static RtImport imps[MAX_IMPORTS];
-static unsigned n_imps;
+static unsigned n_imps; /* published like n_images: under register_lock, release store after the entry */
 static __thread const RtImport *rt_cur_imp; /* the import this thread is inside */
 static __thread Cpu *rt_cur; /* innermost Cpu of this thread's lifted code that entered the host */
 static __thread Cpu *rt_run; /* the Cpu of this thread's innermost rt_call_guest: what lifted code is running on */
 
 u64 rt_import_bind(const RtImport *m) {
-  if (n_imps == MAX_IMPORTS) rt_trap("too many imports");
-  unsigned i = n_imps++;
+  char *name = strdup(m->name ? m->name : "?");
+  pthread_mutex_lock(&register_lock);
+  unsigned i = n_imps;
+  if (i == MAX_IMPORTS) rt_trap("too many imports");
   imps[i] = *m;
-  imps[i].name = strdup(m->name ? m->name : "?");
+  imps[i].name = name;
+  __atomic_store_n(&n_imps, i + 1, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&register_lock);
   return (u64)(imp_area + (size_t)i * 16);
 }
 const char *rt_current_import(void) { return rt_cur_imp ? rt_cur_imp->name : 0; }
 const char *rt_import_name(u64 t) {
-  return t >= (u64)imp_area && t < (u64)(imp_area + sizeof imp_area) ? imps[(t - (u64)imp_area) / 16].name : 0;
+  if (t < (u64)imp_area || t >= (u64)(imp_area + sizeof imp_area)) return 0;
+  unsigned i = (unsigned)((t - (u64)imp_area) / 16);
+  return i < __atomic_load_n(&n_imps, __ATOMIC_ACQUIRE) ? imps[i].name : 0;
 }
 
 typedef u64 (*FnI)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, double, double, double, double, double, double, double, double);
@@ -167,7 +182,7 @@ static u64 seen[2048];
 static unsigned n_seen;
 static pthread_mutex_t seen_lock = PTHREAD_MUTEX_INITIALIZER;
 void rt_set_fallback(RtFallback f) { fallback = f; }
-u64 rt_unresolved_count(void) { return n_seen; }
+u64 rt_unresolved_count(void) { pthread_mutex_lock(&seen_lock); u64 n = n_seen; pthread_mutex_unlock(&seen_lock); return n; }
 
 void rt_unresolved(Cpu *c, u64 t) {
   pthread_mutex_lock(&seen_lock);
@@ -177,7 +192,7 @@ void rt_unresolved(Cpu *c, u64 t) {
   pthread_mutex_unlock(&seen_lock);
   if (fresh) {
     const RtImg *in = 0;
-    for (unsigned i = 0; i < n_images; i++) if (t - (u64)images[i].base < images[i].size) in = &images[i];
+    for (unsigned i = 0, n = images_n(); i < n; i++) if (t - (u64)images[i].base < images[i].size) in = &images[i];
     fprintf(stderr, "rt: unresolved guest target %#llx (%s, rva %#llx)\n", (unsigned long long)t,
             in ? "inside an image, not a lifted function start" : "outside every image",
             (unsigned long long)(in ? t - (u64)in->base : t));
@@ -199,12 +214,12 @@ u64 rt_unresolved_caller(void) {
   char *end;
   u64 rva = strtoull(s, &end, 16);
   if (*end) return 0;
-  for (unsigned i = 0; i < n_images; i++) if (images[i].dylib == di.dli_fbase) return (u64)images[i].base + rva;
+  for (unsigned i = 0, n = images_n(); i < n; i++) if (images[i].dylib == di.dli_fbase) return (u64)images[i].base + rva;
   return 0;
 }
 
 void rt_dispatch(Cpu *c, u64 target) {
-  for (unsigned i = 0, n = __atomic_load_n(&n_images, __ATOMIC_ACQUIRE); i < n; i++) {
+  for (unsigned i = 0, n = images_n(); i < n; i++) {
     const RtImg *m = &images[i];
     u64 rva = target - (u64)m->base;
     if (__builtin_expect(rva < m->size, 1)) {
@@ -217,7 +232,7 @@ void rt_dispatch(Cpu *c, u64 target) {
   }
   if (target - (u64)imp_area < sizeof imp_area) {
     unsigned i = (unsigned)((target - (u64)imp_area) / 16);
-    if (i < n_imps) { import_call(c, &imps[i]); return; }
+    if (i < __atomic_load_n(&n_imps, __ATOMIC_ACQUIRE)) { import_call(c, &imps[i]); return; }
   }
   rt_from = (u64)__builtin_return_address(0);
   rt_unresolved(c, target);
@@ -347,7 +362,7 @@ void rt_frame_leave(RtFrame *fr) { rt_frames = fr->prev; }
 
 /* Is `va` the start of a lifted function (not a landing pad)? */
 static int is_function_start(u64 va) {
-  for (unsigned i = 0, n = __atomic_load_n(&n_images, __ATOMIC_ACQUIRE); i < n; i++) {
+  for (unsigned i = 0, n = images_n(); i < n; i++) {
     const RtImg *m = &images[i];
     if (va - (u64)m->base < m->size) { const RtEntry *e = lookup(m, (u32)(va - (u64)m->base)); return e && !e->pad; }
   }
@@ -381,7 +396,7 @@ static RtFaultHook fault_hook;
 static __thread RtFault fault_info;
 static struct sigaction old_action[32];
 static int is_unit_dylib(const void *base) {
-  for (unsigned i = 0; i < n_images; i++) if (images[i].dylib == base) return 1;
+  for (unsigned i = 0, n = images_n(); i < n; i++) if (images[i].dylib == base) return 1;
   return 0;
 }
 

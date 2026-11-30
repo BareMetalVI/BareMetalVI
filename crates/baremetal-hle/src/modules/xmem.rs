@@ -567,6 +567,9 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 }
 
 pub(crate) fn module() -> HleModule {
+    // BAREMETAL_FAULT_STACK: a fault on title memory the host gave back names the release.
+    #[cfg(target_os = "macos")]
+    super::xmem_released::install();
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],

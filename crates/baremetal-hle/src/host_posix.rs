@@ -168,6 +168,28 @@ fn region_held(what: &'static str, (base, len): (usize, usize), owner_at: usize)
     }
 }
 
+/// The region of `REGIONS` holding `at`, if any, for a fault on it (`BAREMETAL_FAULT_STACK`).
+/// `Err` if another thread holds the regions: the faulting thread must not wait for a thread
+/// that may be suspended with the lock held.
+pub(crate) fn try_region_containing(at: usize) -> Result<Option<(usize, usize)>, ()> {
+    let regions = match REGIONS.try_lock() {
+        Ok(regions) => regions,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Err(()),
+    };
+    Ok(regions
+        .range(..=at)
+        .next_back()
+        .map(|(&base, &len)| (base, len))
+        .filter(|&(base, len)| at < base + len))
+}
+
+/// Holds the regions' lock, as a thread in `VirtualAlloc` does (for the fault tests).
+#[cfg(test)]
+pub(crate) fn hold_regions() -> impl Sized {
+    lock(&REGIONS)
+}
+
 /// Whether one region holds all of `[base, base + len)`; if not, the nearest region at or
 /// below `base` (for `BAREMETAL_TRACE_OWNERS`).
 pub(crate) fn region_of(base: usize, len: usize) -> Result<(), Held> {
@@ -321,6 +343,7 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
         if tracing_owners() {
             lock(&REGION_OWNERS).remove(&(address as usize));
         }
+        crate::modules::xmem_released::note("VirtualFree release", address as usize, len);
         // SAFETY: a region this shim made.
         unsafe { mem::release(address.cast(), len) }.is_ok()
     } else if kind & MEM_DECOMMIT != 0 {
@@ -345,6 +368,7 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
             let range = region_held("decommitted range", (start, end - start), base);
             xmem_physical::freeing("VirtualFree(MEM_DECOMMIT) over views", &range);
         }
+        crate::modules::xmem_released::note("VirtualFree decommit", start, end - start);
         // Physical-page views there stay, zeroed.
         xmem_physical::decommit(start, end - start)
     } else {

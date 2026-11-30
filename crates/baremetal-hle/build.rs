@@ -1,11 +1,17 @@
 //! Writes `$OUT_DIR/sigs.rs`: the signature string (`src/abi.rs`) of every `extern "system"` and
 //! `extern "efiapi"` function in `src/`, read from its Rust declaration, so the arm64 host never keeps a
-//! table by hand. Rust cannot turn a fn item with such an ABI into its signature (it implements none of the
-//! `Fn` traits), so the declaration is read as text: the parameter list, split at top-level commas, and the
-//! result. An argument is a float only if its type is `f32`, `f64` or an alias of them; anything else
-//! (pointers, handles, structs by value, enums) is an integer.
+//! table by hand; and the list of files read. Rust cannot turn a fn item with such an ABI into its
+//! signature (it implements none of the `Fn` traits), so the declaration is read as text: the parameter
+//! list, split at top-level commas, and the result. An argument is a float only if its type is `f32`,
+//! `f64` or an alias of them; anything else (pointers, handles, structs by value, enums) is an integer.
+//!
+//! Each function is keyed by its file, the inline modules around it in that file (`mod state { .. }`) and
+//! its name. Items the target compiles out (`#[cfg(windows)]` on the item or on a module around it) are
+//! skipped, so a stub for another target cannot stand in for the real function. A key that still has
+//! several different signatures (a `cfg` a build script cannot evaluate) keeps them all, and the lookups
+//! treat it as unknown.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -115,8 +121,9 @@ fn result_letter(ty: &str, aliases: &HashMap<String, String>) -> char {
 fn expand_templates(
     rel: &str,
     text: &str,
+    layout: &Layout,
     templated: &[(String, String, usize)],
-    sigs: &mut BTreeMap<(String, String), String>,
+    sigs: &mut Sigs,
 ) {
     if templated.is_empty() {
         return;
@@ -161,6 +168,9 @@ fn expand_templates(
             let p = at + i + call.len();
             let is_definition = text[..p - call.len()].ends_with("macro_rules! ");
             at = p;
+            if layout.is_dead(p) {
+                continue;
+            }
             let q = p + (text[p..].len() - text[p..].trim_start().len());
             if is_definition || !matches!(b.get(q), Some(b'{' | b'(')) {
                 continue;
@@ -177,12 +187,209 @@ fn expand_templates(
                 }
                 for (var, sig) in &mine {
                     if let Some(k) = vars.iter().position(|v| v == *var) {
-                        sigs.insert((rel.to_string(), idents[k].to_string()), (*sig).clone());
+                        let key = (rel.to_string(), layout.module_at(p), idents[k].to_string());
+                        sigs.entry(key).or_default().insert((*sig).clone());
                     }
                 }
             }
         }
     }
+}
+
+/// (file, inline module path, function) -> its signatures (one, unless a `cfg` could not be evaluated).
+type Sigs = BTreeMap<(String, String, String), BTreeSet<String>>;
+
+/// A `cfg` predicate.
+enum Cfg {
+    All(Vec<Cfg>),
+    Any(Vec<Cfg>),
+    Not(Box<Cfg>),
+    Name(String),
+    Pair(String, String),
+}
+
+fn parse_cfg(s: &mut &str) -> Option<Cfg> {
+    *s = s.trim_start();
+    let end = s.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(s.len());
+    let ident = s[..end].to_string();
+    if ident.is_empty() {
+        return None;
+    }
+    *s = s[end..].trim_start();
+    if let Some(rest) = s.strip_prefix('(') {
+        *s = rest;
+        let mut items = vec![];
+        loop {
+            *s = s.trim_start();
+            if let Some(rest) = s.strip_prefix(')') {
+                *s = rest;
+                break;
+            }
+            items.push(parse_cfg(s)?);
+            *s = s.trim_start();
+            if let Some(rest) = s.strip_prefix(',') {
+                *s = rest;
+            }
+        }
+        match ident.as_str() {
+            "all" => Some(Cfg::All(items)),
+            "any" => Some(Cfg::Any(items)),
+            "not" if items.len() == 1 => Some(Cfg::Not(Box::new(items.pop()?))),
+            _ => None,
+        }
+    } else if let Some(rest) = s.strip_prefix('=') {
+        let rest = rest.trim_start().strip_prefix('"')?;
+        let q = rest.find('"')?;
+        let value = rest[..q].to_string();
+        *s = &rest[q + 1..];
+        Some(Cfg::Pair(ident, value))
+    } else {
+        Some(Cfg::Name(ident))
+    }
+}
+
+/// The predicate for the target being built: `None` where a build script cannot know (`test`, features of
+/// either crate, keys cargo does not pass), so that only items surely compiled out are skipped.
+fn eval_cfg(c: &Cfg) -> Option<bool> {
+    let env = |k: &str| std::env::var(format!("CARGO_CFG_{}", k.to_uppercase())).ok();
+    match c {
+        Cfg::All(v) => {
+            let r: Vec<_> = v.iter().map(eval_cfg).collect();
+            if r.contains(&Some(false)) {
+                Some(false)
+            } else if r.iter().all(|x| *x == Some(true)) {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        Cfg::Any(v) => {
+            let r: Vec<_> = v.iter().map(eval_cfg).collect();
+            if r.contains(&Some(true)) {
+                Some(true)
+            } else if r.iter().all(|x| *x == Some(false)) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        Cfg::Not(c) => eval_cfg(c).map(|b| !b),
+        Cfg::Name(n) if n == "unix" || n == "windows" => Some(env(n).is_some()),
+        Cfg::Name(_) => None,
+        Cfg::Pair(k, v) if k.starts_with("target_") => env(k).map(|values| values.split(',').any(|x| x == v)),
+        Cfg::Pair(..) => None,
+    }
+}
+
+/// Where a file's text is compiled out for the target, and its inline modules.
+struct Layout {
+    dead: Vec<std::ops::Range<usize>>,
+    mods: Vec<(std::ops::Range<usize>, String)>,
+}
+
+impl Layout {
+    fn of(text: &str) -> Layout {
+        let b = text.as_bytes();
+        let mut dead = vec![];
+        // `#![cfg(..)]` at the top: the whole file.
+        for (at, _) in text.match_indices("#![cfg(") {
+            let open = at + "#![cfg".len();
+            let mut p = &text[open + 1..close_of(b, open) - 1];
+            if parse_cfg(&mut p).as_ref().and_then(eval_cfg) == Some(false) {
+                dead.push(0..text.len());
+            }
+        }
+        // `#[cfg(..)]`: the item after it (and any other attributes and comments), to its `;` or the `}`
+        // closing its body; a field or a match arm ends at its `,` or at the `}` around it. (A `,` in
+        // generics ends it early: that only keeps more, never skips a live item.)
+        for (at, _) in text.match_indices("#[cfg(") {
+            let open = at + "#[cfg".len();
+            let close = close_of(b, open);
+            let mut p = &text[open + 1..close - 1];
+            if parse_cfg(&mut p).as_ref().and_then(eval_cfg) != Some(false) {
+                continue;
+            }
+            let mut i = close + 1; // past `]`
+            loop {
+                while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+                    i += 1;
+                }
+                if text[i..].starts_with("//") {
+                    i += text[i..].find('\n').unwrap_or(text.len() - i);
+                } else if text[i..].starts_with("#[") {
+                    i = close_square(b, i + 1);
+                } else {
+                    break;
+                }
+            }
+            let (mut depth, mut end) = (0i32, text.len());
+            for (k, &c) in b.iter().enumerate().skip(i) {
+                match c {
+                    b'(' | b'[' => depth += 1,
+                    b')' | b']' => depth -= 1,
+                    b'{' if depth == 0 => {
+                        end = close_brace(b, k);
+                        break;
+                    }
+                    b';' | b',' if depth == 0 => {
+                        end = k + 1;
+                        break;
+                    }
+                    b'}' if depth == 0 => {
+                        end = k;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            dead.push(at..end);
+        }
+        // `mod name {`.
+        let mut mods = vec![];
+        for (at, _) in text.match_indices("mod ") {
+            if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') {
+                continue;
+            }
+            let rest = &text[at + 4..];
+            let n = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            let after = rest[n..].trim_start();
+            if n == 0 || !after.starts_with('{') {
+                continue;
+            }
+            let open = text.len() - after.len();
+            mods.push((open..close_brace(b, open), rest[..n].to_string()));
+        }
+        Layout { dead, mods }
+    }
+
+    fn is_dead(&self, at: usize) -> bool {
+        self.dead.iter().any(|r| r.contains(&at))
+    }
+
+    /// The inline modules around `at`, outermost first, as `a::b` (empty at the file's top level).
+    fn module_at(&self, at: usize) -> String {
+        let mut around: Vec<_> = self.mods.iter().filter(|(r, _)| r.contains(&at)).collect();
+        around.sort_by_key(|(r, _)| r.start);
+        around.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join("::")
+    }
+}
+
+/// Index just past the `]` closing the `[` at `open`.
+fn close_square(s: &[u8], open: usize) -> usize {
+    let mut depth = 0;
+    for (i, &c) in s.iter().enumerate().skip(open) {
+        match c {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    s.len()
 }
 
 /// Index just past the `}` closing the `{` at `open`.
@@ -209,7 +416,11 @@ fn main() {
     // Only the arm64 host reads the table.
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {
         let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-        std::fs::write(dir.join("sigs.rs"), "pub(crate) static SIGS: &[(&str, &str, &str)] = &[];\n").unwrap();
+        std::fs::write(
+            dir.join("sigs.rs"),
+            "pub(crate) static SIGS: &[(&str, &str, &str, &str)] = &[];\npub(crate) static FILES: &[&str] = &[];\n",
+        )
+        .unwrap();
         return;
     }
     // Our own sources, and the GPU crate's, whose functions `modules::d3d12x` serves.
@@ -246,10 +457,10 @@ fn main() {
         }
     }
 
-    // (file, function) -> signature.
-    let mut sigs: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut sigs = Sigs::new();
     for (rel, text) in &texts {
         let s = text.as_bytes();
+        let layout = Layout::of(text);
         let mut templated: Vec<(String, String, usize)> = vec![];
         let mut from = 0;
         while let Some(at) = text[from..].find("extern \"") {
@@ -272,7 +483,7 @@ fn main() {
                 .find(|&(_, c)| !(c.is_alphanumeric() || c == '_'))
                 .map_or(after.len(), |(i, _)| i);
             let name = &after[..name_end];
-            if name.is_empty() || name == "$" {
+            if name.is_empty() || name == "$" || layout.is_dead(start) {
                 continue;
             }
             // The offset of the name in `text`, to find the parameter list.
@@ -311,15 +522,25 @@ fn main() {
             if templ {
                 templated.push((name[1..].to_string(), sig, start));
             } else {
-                sigs.insert((rel.clone(), name.to_string()), sig);
+                let key = (rel.clone(), layout.module_at(start), name.to_string());
+                sigs.entry(key).or_default().insert(sig);
             }
         }
-        expand_templates(rel, text, &templated, &mut sigs);
+        expand_templates(rel, text, &layout, &templated, &mut sigs);
     }
 
-    let mut out = String::from("pub(crate) static SIGS: &[(&str, &str, &str)] = &[\n");
-    for ((file, name), sig) in &sigs {
-        writeln!(out, "    ({file:?}, {name:?}, {sig:?}),").unwrap();
+    // (file, inline module path, function, signature).
+    let mut out = String::from("pub(crate) static SIGS: &[(&str, &str, &str, &str)] = &[\n");
+    for ((file, module, name), set) in &sigs {
+        for sig in set {
+            writeln!(out, "    ({file:?}, {module:?}, {name:?}, {sig:?}),").unwrap();
+        }
+    }
+    out.push_str("];\n");
+    // Every file read, with or without such functions: where a function's module path stops naming files.
+    out.push_str("pub(crate) static FILES: &[&str] = &[\n");
+    for (rel, _) in &texts {
+        writeln!(out, "    {rel:?},").unwrap();
     }
     out.push_str("];\n");
     let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());

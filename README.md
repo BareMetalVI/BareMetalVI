@@ -9,11 +9,10 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 <img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
 <img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
 <img alt="Overall progress about 66 percent" src="https://img.shields.io/badge/progress-~66%25-orange">
-<img alt="Private development" src="https://img.shields.io/badge/development-private-critical">
 </p>
 
 > [!IMPORTANT]
-> **This repository is private.** Do not share the code, builds, logs or pictures outside the team. No files from the title are stored here, ever. Everyone runs against their own legally obtained copy.
+> No files from the title are stored here, ever. Everyone runs against their own legally obtained copy.
 
 ## Where we are
 
@@ -25,9 +24,9 @@ The title boots, plays its opening movie, shows its start screen and every setup
 
 ### New since 29 November
 
-- **White world after loading a save** fixed for the default setup (#313). With the builder on it can still happen (#329).
+- **White world after loading a save** fixed for the default setup (#313). With the builder on it can still happen (#329). Where it happens, the exposure histogram stays empty, so the exposure pins at its clamp and the tone map saturates.
 - **Characters and materials:** textures read through bindless indices are now kept and re-mirrored (#268, closes the grey and black surfaces issue #230).
-- **Shaders:** many more refusals resolved (#213, #279, #299, #315, #322, #336 and others). The slowest compute program measured, about 14% of world GPU time, fell from 10.9 ms a dispatch to under about 0.4 ms (#336).
+- **Shaders:** many more refusals resolved (#213, #279, #299, #315, #322, #336, #338, #342, #344, #377 and others): 1,002 refused on 29 November, 328 on 30 November. The slowest compute program measured, about 14% of world GPU time, fell from 10.9 ms a dispatch to under about 0.4 ms (#336).
 - **Speed and memory:** GPU and Metal improvements ported from froziiik's fork, cutting host texture copies by about 0.5 to 0.7 GB (#306).
 - **Tools:** an on-screen stats HUD (#311) and startup cache counts in the run summary (#290).
 
@@ -41,7 +40,7 @@ The percentages are our own estimates, not measurements. We update them when som
 | System calls (Windows and console APIs) | `█████████░` | 90% | A few gaps: handle duplication, thread exit, module paths |
 | Input (keyboard and controllers) | `█████████░` | 90% | Taps get lost at very low frame rates |
 | Audio | `████████░░` | 80% | Reverb and convolution effects are silent |
-| Shader translation | `█████████░` | 95% | In a full sweep on 29 November (#315, paired waves on) 39,629 of 40,648 shader containers translated and 1,019 were refused; translating does not prove a shader is correct |
+| Shader translation | `██████████` | 99% | In a full sweep on 30 November (after #377) 40,316 of 40,644 shader containers translated and 328 were refused; 84 of those are used in world runs, all "a descriptor read only as data" (#11). Translating does not prove a shader is correct |
 | Loading into the story | `███████░░░` | 70% | The world takes about 4 minutes to appear; after a translator change, about 70 s of shader preparation (with a progress bar) before the title starts |
 | Picture correctness in the world | `██████░░░░` | 65% | Smears and flat polygons (#14), white patches and speckle, missing hair (#308), some draws dropped (#13) |
 | Lighting | `███████░░░` | 70% | Bounced light indoors needs the builder (draft #244), which still corrupts geometry; blocky light squares and warm spots remain |
@@ -149,7 +148,7 @@ A connected Xbox, DualShock 4 or DualSense controller works while the window is 
 - **Labels show state.** `in progress` means someone owns it. `needs owner` means it waits on a review or an answer from the maintainer.
 - **Stale tasks are freed.** A task with nothing from its owner for two days gets a nudge. After four days it goes back to the pool.
 
-Before you open a pull request, run what CI runs:
+There is no CI at the moment. Before you open a pull request, run:
 
 ```bash
 cargo test -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask
@@ -167,7 +166,7 @@ A change to the shader translator also needs a corpus sweep with no regression. 
 
 ## Rules
 
-- **Nothing from the title goes in the repository:** no executables, data, shaders, disassembly, dumps, screenshots or audio. `cargo xtask policy` enforces this and runs in CI.
+- **Nothing from the title goes in the repository:** no executables, data, shaders, disassembly, dumps, screenshots or audio. `cargo xtask policy` enforces this.
 - **Nothing from the title goes to any outside service or model.**
 - **Do not vendor** Apple's Metal Shader Converter.
 - **Guesses about undocumented console behaviour** are marked in the code and explained in the docs.

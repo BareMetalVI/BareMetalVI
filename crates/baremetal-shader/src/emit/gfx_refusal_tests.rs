@@ -4460,6 +4460,47 @@ fn a_join_read_with_exec_needs_the_data_an_execnz_branch_brings() {
     assert!(err.contains("data whose high dword is not known"), "{err:?}");
 }
 
+/// [`SKIP`] with an else part: the skip lands on a block that sets `s9` and falls into the join,
+/// and the region jumps over it. The skip's empty EXEC reaches the join through that block (the
+/// world compute programs whose skipped if leaves a sampler's dword in a mask's register).
+fn skip_through_else(else_part: u32) -> Vec<u32> {
+    let mut w = Vec::new();
+    for &x in SKIP {
+        match x {
+            0xBF88_0005 => w.push(0xBF88_0006), // s_cbranch_execz ELSE
+            0x878C_7E0A => w.extend([0xBF82_0001, else_part, x]), // s_branch JOIN; ELSE; JOIN
+            _ => w.push(x),
+        }
+    }
+    w
+}
+
+#[test]
+fn a_join_read_only_with_exec_needs_nothing_from_an_exec_skip_through_an_else_part() {
+    // s_mov_b32 s9, 0
+    if let Err(e) = emit_wave64_cs(&skip_through_else(0xBE89_0380), 64, false) {
+        panic!("{e}");
+    }
+}
+
+/// [`skip_through_else`] with the else part setting EXEC (`s_mov_b64 exec, s[6:7]`): the EXEC the
+/// join reads is not the one the skip found empty, so the data is needed and stays refused.
+#[test]
+fn an_else_part_that_rewrites_exec_still_needs_the_data() {
+    let err = emit_wave64_cs(&skip_through_else(0xBEFE_0406), 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains("data whose high dword is not known"), "{err:?}");
+}
+
+/// [`skip_through_else`] with the else part setting only the high half of EXEC
+/// (`s_mov_b32 exec_hi, -1`): the low half the join's readers name is the skip's SSA value still,
+/// but the upper lanes are back in EXEC, so the data is needed and stays refused (the high half
+/// joined at the else part makes the data a mask read as data there).
+#[test]
+fn an_else_part_that_rewrites_only_exec_hi_still_needs_the_data() {
+    let err = emit_wave64_cs(&skip_through_else(0xBEFF_03C1), 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains("a lane mask read as data"), "{err:?}");
+}
+
 /// A 32-lane program rotates a value through a lane mask's register by two swaps of three XORs
 /// each, on the path of the lanes below 20 only, and reads it after the join: `s21` is 7 on both
 /// edges (a copy before the branch, a swap's last XOR giving back what an earlier swap's last XOR
@@ -5155,4 +5196,82 @@ fn a_swap_copy_of_a_loop_join_is_the_mask_the_back_edge_brings_in_paired_lockste
             assert_eq!(x, u32::from(id % 64 < 16), "thread {id}, reverse {reverse}");
         }
     }
+}
+
+/// An `Reg::Scc` phi joining a lazy mask-op SCC (`s_and_saveexec_b32` / `s_and_b32`) with a
+/// scalar compare (`s_cmp_eq_u32`):
+/// 1. Across a divergent `s_cbranch_execz` skip, per-lane control flow must NOT resolve the
+///    `mask_scc` edge (each lane would see a different edge's SCC); lockstep (`wave32_host: true`)
+///    makes the branch wave-uniform and resolves the `mask_scc` edge at its defining block.
+/// 2. Across a truly wave-uniform `s_cbranch_scc1`, even the fast per-lane path resolves the
+///    `mask_scc` edge cleanly.
+#[test]
+fn scc_phi_resolves_lazy_mask_scc_only_at_uniform_joins() {
+    use crate::native::tests::{fspx, fspx_resource};
+
+    // 1. Wave32 compute: `s_and_saveexec_b32` + `s_cbranch_execz` joins with `s_cmp_eq_u32` into
+    // `PHI Scc -> s_cbranch_scc1`. Per-lane control flow must refuse the divergent SCC join so it
+    // falls back to lockstep (where the branch is wave-uniform).
+    let divergent_code = [
+        0xBE85_0380u32, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7D88_008A, // v_cmp_gt_u32 vcc_lo, 10, v0
+        0xBE87_3C6A, // s_and_saveexec_b32 s7, vcc_lo (writes lazy mask_scc)
+        0xBF88_0002, // s_cbranch_execz join (+2 dwords)
+        0x7E04_028A, // v_mov_b32 v2, 10
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0 (writes plain Val::Bit SCC)
+        // join:
+        0xBEFE_0307, // s_mov_b32 exec_lo, s7
+        0xBF85_0001, // s_cbranch_scc1 after (+1 dword; reads PHI Scc)
+        0x4A04_04B2, // v_add_nc_u32 v2, 50, v2
+        // after:
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let resources = [fspx_resource(3, 3, 0, 0, 4, 0)];
+    let part = fspx(&bytes_of(&divergent_code), 5 << 1, [32, 1, 1], true, &resources);
+    let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    // Fast per-lane path only (`wave32_host: false`): divergent join stays refused (never miscompiled).
+    let fast_err = translate_with(&container, Options::default()).unwrap_err().to_string();
+    assert!(fast_err.contains("a lane mask read as data"), "{fast_err}");
+    // Lockstep (`wave32_host: true`): wave-uniform join resolves the `mask_scc` phi edge.
+    let lockstep = translate_with(
+        &container,
+        Options { wave32_host: true, ..Options::default() },
+    );
+    assert!(lockstep.is_ok(), "{:?}", lockstep.err());
+
+    // 2. Truly uniform `s_cbranch_scc1` joining `s_and_b32` mask SCC with `s_cmp_eq_u32` SCC:
+    // translates even on the fast per-lane path (`wave32_host: false`).
+    let uniform_code = [
+        0xBE85_0380u32, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7D88_008A, // v_cmp_gt_u32 vcc_lo, 10, v0
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0 (uniform branch)
+        0xBF85_0002, // s_cbranch_scc1 arm_b (+2 dwords)
+        0x8706_7E6A, // s_and_b32 s6, vcc_lo, exec_lo (lazy mask_scc)
+        0xBF82_0001, // s_branch join (+1 dword)
+        // arm_b:
+        0xBF06_8104, // s_cmp_eq_u32 s4, 1 (plain Val::Bit SCC)
+        // join:
+        0xBF85_0001, // s_cbranch_scc1 after (+1 dword; reads PHI Scc)
+        0x4A04_04B2, // v_add_nc_u32 v2, 50, v2
+        // after:
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let upart = fspx(&bytes_of(&uniform_code), 5 << 1, [32, 1, 1], true, &resources);
+    let ucontainer = crate::dxbc::build(&[(FourCC::ACCC, &upart)]);
+    let fast_ok = translate_with(&ucontainer, Options::default());
+    assert!(fast_ok.is_ok(), "{:?}", fast_ok.err());
 }

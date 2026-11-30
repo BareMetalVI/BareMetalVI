@@ -2750,6 +2750,32 @@ impl Drop for SubmitPool {
     }
 }
 
+/// An encoder of a [`GraphicsBackend::submit_passes`] pass, ended when it is dropped. Metal aborts
+/// the process when it releases an encoder that was never ended: at the command buffer's next
+/// encoder, or when [`SubmitPool`] drains. A panic while an encoder was open unwound to that abort,
+/// and the panic's own message was lost (#373). With the guard, an early return or a panic ends
+/// the encoder on the way out.
+struct Encoding<E: Message + MTLCommandEncoder>(Retained<E>);
+
+impl<E: Message + MTLCommandEncoder> Encoding<E> {
+    /// Ends the encoder (in `drop`), before the command buffer's next encoder is made.
+    fn end(self) {}
+}
+
+impl<E: Message + MTLCommandEncoder> std::ops::Deref for Encoding<E> {
+    type Target = E;
+
+    fn deref(&self) -> &E {
+        &self.0
+    }
+}
+
+impl<E: Message + MTLCommandEncoder> Drop for Encoding<E> {
+    fn drop(&mut self) {
+        self.0.endEncoding();
+    }
+}
+
 impl Metal {
     /// Commits piece `piece` (from 1) of a submission, not its last ([`GraphicsBackend::submit_passes`]),
     /// with what it owes: its value writes and the piece event raised to `piece`, which the next
@@ -3852,11 +3878,13 @@ impl Metal {
             let n = ops.iter().filter(|o| nonzero(o)).count();
             s.blit(crate::pass_timing::key("blit", "ops", n, &[]))
         });
-        let e = match &timed {
-            Some(d) => cb.blitCommandEncoderWithDescriptor(d),
-            None => cb.blitCommandEncoder(),
-        }
-        .ok_or("no blit encoder")?;
+        let e = Encoding(
+            match &timed {
+                Some(d) => cb.blitCommandEncoderWithDescriptor(d),
+                None => cb.blitCommandEncoder(),
+            }
+            .ok_or("no blit encoder")?,
+        );
         if let Some(o) = order {
             o.barrier();
             o.wait_blit(&e);
@@ -4175,7 +4203,7 @@ impl Metal {
             let fills = ops.iter().filter(|o| matches!(o, BlitOp::Fill { .. })).count();
             e.setLabel(Some(&self.cap_label(format!("blit: {} ops ({fills} fills)", ops.len()))));
         }
-        e.endEncoding();
+        e.end();
         Ok(())
     }
 }
@@ -4647,11 +4675,13 @@ impl Metal {
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
             s.compute(crate::pass_timing::key("compute", "dispatches", active.len(), &pipes), dispatch_type)
         });
-        let e = match &timed {
-            Some(d) => cb.computeCommandEncoderWithDescriptor(d),
-            None => cb.computeCommandEncoderWithDispatchType(dispatch_type),
-        }
-        .ok_or("no compute encoder")?;
+        let e = Encoding(
+            match &timed {
+                Some(d) => cb.computeCommandEncoderWithDescriptor(d),
+                None => cb.computeCommandEncoderWithDispatchType(dispatch_type),
+            }
+            .ok_or("no compute encoder")?,
+        );
         if let Some(o) = order {
             o.wait_compute(&e);
         }
@@ -4670,8 +4700,7 @@ impl Metal {
         // Every indirect record goes through the gate: the count buffer's limit, and the most
         // groups a record may ask for. Their words share one buffer.
         let records = active.iter().filter(|(d, _)| d.indirect.is_some()).count();
-        // An open encoder left behind makes Metal abort at the next pass's encoder.
-        let gate_out = if records > 0 { Some(self.gate_buffer(records).inspect_err(|_| e.endEncoding())?) } else { None };
+        let gate_out = if records > 0 { Some(self.gate_buffer(records)?) } else { None };
         let mut gates = 0usize;
         let mut wave_end = 0usize;
         let mut batch_records: Vec<GateRecord<'_>> = Vec::new();
@@ -4699,8 +4728,7 @@ impl Metal {
                             }
                         }
                         if !batch_records.is_empty() {
-                            self.encode_gates_into(&e, &batch_records, set_on_queue, (out, gates), None)
-                                .inspect_err(|_| e.endEncoding())?;
+                            self.encode_gates_into(&e, &batch_records, set_on_queue, (out, gates), None)?;
                             bound_pso = None;
                         }
                     }
@@ -4722,8 +4750,7 @@ impl Metal {
                     (Some(record), Some(out)) => {
                         let at = gates * GATE_STRIDE;
                         gates += 1;
-                        self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, pso_key as u32, (out, at))
-                            .inspect_err(|_| e.endEncoding())?;
+                        self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, pso_key as u32, (out, at))?;
                         bound_pso = None;
                         Some((&**out, at))
                     }
@@ -4791,7 +4818,7 @@ impl Metal {
             }
             e.setLabel(Some(&self.cap_label(l)));
         }
-        e.endEncoding();
+        e.end();
         Ok(())
     }
 
@@ -4993,11 +5020,11 @@ impl Metal {
         let (gated, gate_fence) = if records.is_empty() {
             (None, None)
         } else {
-            let c = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+            let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
             if let Some(o) = order {
                 o.wait_compute(&c);
             }
-            let g = self.encode_gates(&c, &records, set_on_queue).inspect_err(|_| c.endEncoding())?;
+            let g = self.encode_gates(&c, &records, set_on_queue)?;
             if self.trace_fails {
                 let at = g.contents().as_ptr() as usize;
                 let mut args = self.trace_args.borrow_mut();
@@ -5020,7 +5047,7 @@ impl Metal {
                 }
                 None => None,
             };
-            c.endEncoding();
+            c.end();
             (Some(g), gf)
         };
         if let Some(dp) = &rp.depth {
@@ -5053,7 +5080,7 @@ impl Metal {
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
             s.render(&desc, crate::pass_timing::key("render", "draws", rp.draws.len(), &pipes));
         }
-        let e = cb.renderCommandEncoderWithDescriptor(&desc).ok_or_else(|| {
+        let e = Encoding(cb.renderCommandEncoderWithDescriptor(&desc).ok_or_else(|| {
             // Metal refuses an encoder whose attachments disagree (size, sample count, format
             // kind); the caller's log then says which targets the pass named.
             let size = |t: &ProtocolObject<dyn MTLTexture>| {
@@ -5066,7 +5093,7 @@ impl Metal {
                 rp.color.len(),
                 rp.draws.len()
             )
-        })?;
+        })?);
         if let Some(o) = order {
             o.wait_render(&e);
         }
@@ -5140,7 +5167,6 @@ impl Metal {
                 }
             }
             if d.topology == Topology::Rectangles && !matches!(d.call, DrawCall::Arrays { .. }) {
-                e.endEncoding();
                 return Err("rectangle output expansion requires a non-indexed draw".into());
             }
             let Some(cull) = d.pipeline.cull else {
@@ -5365,7 +5391,6 @@ impl Metal {
                         };
                     }
                     (DrawCall::Indexed { .. }, None) => {
-                        e.endEncoding();
                         return Err("indexed draw without an index buffer".into());
                     }
                 }
@@ -5411,9 +5436,7 @@ impl Metal {
                     first_instance,
                     wide,
                 } => {
-                    // A draw that names no index buffer is dropped, not the pass: returning here
-                    // would leave the render encoder open and, now that a refused pass still
-                    // commits (for its fence signals), Metal would assert on the open encoder.
+                    // A draw that names no index buffer is dropped, not the pass.
                     let Some((b, title)) = d.index_buffer else {
                         static ONCE: std::sync::Once = std::sync::Once::new();
                         ONCE.call_once(|| {
@@ -5480,7 +5503,7 @@ impl Metal {
             drop(names);
             e.setLabel(Some(&self.cap_label(l)));
         }
-        e.endEncoding();
+        e.end();
         Ok(())
     }
 }

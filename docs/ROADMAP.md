@@ -59,7 +59,7 @@ Picture and shaders:
 - [#133](../../../issues/133) Prison cell: facing the window, the picture goes near-black with orange blobs and never recovers
 - [#176](../../../issues/176) Prison cell: a wall shows green outlined patches and a red blob (a layer drawn with the wrong channels?)
 - [#308](../../../issues/308) Refused-shader dispatch drops grew about 8x, world frames are 30% slower and character hair no longer renders
-- [#329](../../../issues/329) the house scene can still turn white with BVH enabled after #313
+- [#329](../../../issues/329) The house scene can still turn white with BVH enabled after #313
 - [#331](../../../issues/331) shader: 3 route compute programs refused for an uneven s_barrier behind a mask-form branch on a shared value (since #256)
 - [#346](../../../issues/346) Compute over Metal's 32 KiB: share the title's LDS with the exchange slots
 

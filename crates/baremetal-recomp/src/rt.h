@@ -309,6 +309,10 @@ extern const unsigned rt_table_n;
  * (size bytes, relocated) and sets its IMG; the runtime then dispatches into every registered image. */
 typedef struct { u8 **img; const RtEntry *tab; const unsigned *n; } RtUnit;
 void rt_image_add(u8 *base, u64 size, const RtUnit *unit);
+/* The build of the image a unit was lifted from (`ImageId` in image.rs: COFF timestamp, SizeOfImage, a hash of the
+ * headers). The lifter defines `rt_image_id` beside `rt_table`; the host refuses a unit whose id does not match the
+ * headers of the image it is attached to. */
+typedef struct { u32 timestamp, size_of_image; u64 header_hash; } RtImageId;
 /* The base of the registered image whose lifted code contains the host instruction `pc`, or 0. */
 u64 rt_image_of_pc(u64 pc);
 
