@@ -278,8 +278,16 @@ impl Bools {
         self.ite(a, b, Bool::FALSE)
     }
 
+    fn and_not(&mut self, a: Bool, b: Bool) -> Bool {
+        self.ite(b, Bool::FALSE, a)
+    }
+
     fn or(&mut self, a: Bool, b: Bool) -> Bool {
         self.ite(a, Bool::TRUE, b)
+    }
+
+    fn or_not(&mut self, a: Bool, b: Bool) -> Bool {
+        self.ite(b, a, Bool::TRUE)
     }
 
     fn not(&mut self, a: Bool) -> Bool {
@@ -536,9 +544,57 @@ impl Bools {
         ok
     }
 
-    fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+    /// Whether `a => b` holds in every lane (`a & !b == FALSE`), without
+    /// allocating diagram nodes.
+    fn implies(&self, a: Bool, b: Bool) -> bool {
+        if self.overflow {
+            return true;
+        }
+        self.implies_in(a, b, &mut Seen::default())
+    }
+
+    fn implies_in(&self, a: Bool, b: Bool, ok: &mut Seen<(Bool, Bool)>) -> bool {
+        if a == Bool::FALSE || b == Bool::TRUE || a == b {
+            return true;
+        }
+        if a == Bool::TRUE || b == Bool::FALSE {
+            return false;
+        }
+        // Sound: variable order is acyclic, and any `false` branch unwinds the
+        // whole call immediately, so a pair already in `ok` proved `true`.
+        if !ok.insert((a, b)) {
+            return true;
+        }
+        let v = self.nodes[a.0 as usize].0.min(self.nodes[b.0 as usize].0);
+        let (a0, a1) = self.split(a, v);
+        let (b0, b1) = self.split(b, v);
+        self.implies_in(a0, b0, ok) && self.implies_in(a1, b1, ok)
+    }
+
+    /// Whether `a => !b` holds in every lane (`a & b == FALSE`), without
+    /// allocating diagram nodes.
+    fn implies_not(&self, a: Bool, b: Bool) -> bool {
+        if self.overflow {
+            return true;
+        }
+        self.implies_not_in(a, b, &mut Seen::default())
+    }
+
+    fn implies_not_in(&self, a: Bool, b: Bool, ok: &mut Seen<(Bool, Bool)>) -> bool {
+        if a == Bool::FALSE || b == Bool::FALSE {
+            return true;
+        }
+        if a == Bool::TRUE || b == Bool::TRUE || a == b {
+            return false;
+        }
+        let pair = if a < b { (a, b) } else { (b, a) };
+        if !ok.insert(pair) {
+            return true;
+        }
+        let v = self.nodes[a.0 as usize].0.min(self.nodes[b.0 as usize].0);
+        let (a0, a1) = self.split(a, v);
+        let (b0, b1) = self.split(b, v);
+        self.implies_not_in(a0, b0, ok) && self.implies_not_in(a1, b1, ok)
     }
 
     /// Whether `b` is `given` and a condition over atoms `drop` rejects alone: `b` equals
@@ -622,25 +678,97 @@ impl Bools {
         r
     }
 
-    /// `b` with each atom that `known` decides replaced by its value. The
-    /// atoms are replaced together, in one walk of `b`: cofactors for
-    /// different variables commute, and a walk per atom made this cost the
-    /// size of `b` times the number of atoms.
-    fn given(&mut self, b: Bool, known: Bool) -> Bool {
-        let mut values = Vec::new();
-        for v in self.vars(b) {
-            let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
-            if self.implies(known, x) {
-                values.push((v, true));
-            } else if self.implies(known, nx) {
-                values.push((v, false));
+    /// Variables in `vars` (sorted, unique) that `known` forces to a single
+    /// truth value, found in one read-only walk of `known` without allocating
+    /// diagram nodes.
+    fn decided_in(&self, known: Bool, vars: &[u32]) -> Vec<(u32, bool)> {
+        if vars.is_empty() || known == Bool::TRUE {
+            return Vec::new();
+        }
+        if known == Bool::FALSE {
+            // A contradiction implies every variable is true, matching `implies(FALSE, x)`.
+            return vars.iter().map(|&v| (v, true)).collect();
+        }
+        let max_v = *vars.last().expect("non-empty");
+        let root_v = self.nodes[known.0 as usize].0;
+        if root_v > max_v {
+            return Vec::new();
+        }
+        let mut can_false = vec![false; vars.len()];
+        let mut can_true = vec![false; vars.len()];
+        // Difference array over `vars`: a positive prefix sum at `i` means some
+        // satisfiable path of `known` skips `vars[i]`, so `vars[i]` is free.
+        let mut skipped = vec![0i32; vars.len() + 1];
+        let mark_skip = |skipped: &mut [i32], start: usize, hi_v: u32| {
+            let end = vars.partition_point(|&v| v < hi_v);
+            if start < end {
+                skipped[start] += 1;
+                skipped[end] -= 1;
+            }
+        };
+        mark_skip(&mut skipped, 0, root_v);
+
+        let mut seen = Seen::default();
+        seen.insert(known);
+        let mut stack = vec![known];
+        while let Some(u) = stack.pop() {
+            let (v, lo, hi) = self.nodes[u.0 as usize];
+            let next_start = match vars.binary_search(&v) {
+                Ok(i) => {
+                    if lo != Bool::FALSE {
+                        can_false[i] = true;
+                    }
+                    if hi != Bool::FALSE {
+                        can_true[i] = true;
+                    }
+                    i + 1
+                }
+                Err(i) => i,
+            };
+            for c in [lo, hi] {
+                if c == Bool::FALSE {
+                    continue;
+                }
+                let cv = self.nodes[c.0 as usize].0;
+                mark_skip(&mut skipped, next_start, cv);
+                if cv <= max_v && seen.insert(c) {
+                    stack.push(c);
+                }
             }
         }
+        let mut values = Vec::new();
+        let mut skip_count = 0i32;
+        for (i, &v) in vars.iter().enumerate() {
+            skip_count += skipped[i];
+            if skip_count == 0 {
+                match (can_false[i], can_true[i]) {
+                    (false, true) => values.push((v, true)),
+                    (true, false) => values.push((v, false)),
+                    _ => {}
+                }
+            }
+        }
+        values
+    }
+
+    /// `b` with each atom that `known` decides replaced by its value. The
+    /// atoms are found in one read-only walk of `known` and replaced together
+    /// in one walk of `b`: cofactors for different variables commute, and a
+    /// walk per atom (or allocating `known & !v` per atom) blew up the diagram
+    /// table on shaders with many live conditions.
+    fn given(&mut self, b: Bool, known: Bool) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        if b == Bool::FALSE || b == Bool::TRUE || known == Bool::TRUE {
+            return b;
+        }
+        let mut vars = self.vars(b);
+        vars.sort_unstable();
+        let values = self.decided_in(known, &vars);
         if values.is_empty() {
             return b;
         }
-        values.sort_unstable();
         self.restrict(b, &values, &mut Map::default())
     }
 }
@@ -1295,10 +1423,7 @@ impl<'a> Lanes<'a> {
     fn edge(&mut self, c: Bool, q: usize, taken: bool) -> Bool {
         match self.when[q] {
             Some(w) if taken => self.b.and(c, w),
-            Some(w) => {
-                let nw = self.b.not(w);
-                self.b.and(c, nw)
-            }
+            Some(w) => self.b.and_not(c, w),
             None => c,
         }
     }
@@ -1313,11 +1438,13 @@ impl<'a> Lanes<'a> {
             for (n, a) in self.joins[j].args.clone().into_iter().enumerate() {
                 let (q, taken) = self.incoming[block][n];
                 let e = self.edge(cond[q], q, taken);
-                let mut m = self.mask(a).0;
-                if !value {
-                    m = self.b.not(m);
-                }
-                if !self.b.implies(e, m) {
+                let m = self.mask(a).0;
+                let holds = if value {
+                    self.b.implies(e, m)
+                } else {
+                    self.b.implies_not(e, m)
+                };
+                if !holds {
                     wrong.push(id);
                     break;
                 }
@@ -2176,10 +2303,13 @@ impl<'a> Lanes<'a> {
         }
         if !self.console && !self.unresolved.contains(&id) {
             for value in [true, false] {
-                let b = &mut self.b;
+                let b = &self.b;
                 let holds = forward.iter().all(|&(e, m)| {
-                    let m = if value { m } else { b.not(m) };
-                    b.implies(e, m)
+                    if value {
+                        b.implies(e, m)
+                    } else {
+                        b.implies_not(e, m)
+                    }
                 });
                 if holds {
                     self.joins.push(Join {
@@ -2396,22 +2526,10 @@ impl<'a> Lanes<'a> {
             "and" => b.and(a, c),
             "or" => b.or(a, c),
             "xor" => b.xor(a, c),
-            "andn2" => {
-                let nc = b.not(c);
-                b.and(a, nc)
-            }
-            "orn2" => {
-                let nc = b.not(c);
-                b.or(a, nc)
-            }
-            "andn1" => {
-                let na = b.not(a);
-                b.and(na, c)
-            }
-            "orn1" => {
-                let na = b.not(a);
-                b.or(na, c)
-            }
+            "andn2" => b.and_not(a, c),
+            "orn2" => b.or_not(a, c),
+            "andn1" => b.and_not(c, a),
+            "orn1" => b.or_not(c, a),
             "nand" => {
                 let r = b.and(a, c);
                 b.not(r)
@@ -4475,5 +4593,90 @@ mod tests {
         // Satisfiable vs unsatisfiable multi-BDD queries with budget > 0 vs conservative 0.
         assert!(!b.meet_bounded(&[(conj, true), (x0, false)], 16));
         assert!(b.meet_bounded(&[(conj, true), (x0, false)], 0));
+    }
+
+    #[test]
+    fn implies_and_implies_not_match_truth_tables_without_allocating_nodes() {
+        let (mut b, xs) = atoms(8);
+        let mut fs = vec![Bool::FALSE, Bool::TRUE, xs[0], xs[3]];
+        for seed in 0..24 {
+            fs.push(mixed(&mut b, &xs, seed, 12));
+        }
+        let before = b.nodes.len();
+        for &a in &fs {
+            for &c in &fs {
+                let imp = b.implies(a, c);
+                let imp_not = b.implies_not(a, c);
+                assert_eq!(
+                    b.nodes.len(),
+                    before,
+                    "implies / implies_not must not allocate BDD nodes"
+                );
+                let mut expect_imp = true;
+                let mut expect_imp_not = true;
+                for bits in 0..1u64 << 8 {
+                    let va = value_at(&b, a, bits);
+                    let vc = value_at(&b, c, bits);
+                    if va && !vc {
+                        expect_imp = false;
+                    }
+                    if va && vc {
+                        expect_imp_not = false;
+                    }
+                }
+                assert_eq!(imp, expect_imp, "implies({a:?}, {c:?})");
+                assert_eq!(imp_not, expect_imp_not, "implies_not({a:?}, {c:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn given_and_decided_in_do_not_allocate_query_nodes() {
+        let (mut b, xs) = atoms(16);
+        let known = pairs_equal(&mut b, &xs, 8);
+        let f = mixed(&mut b, &xs, 0x1234, 24);
+        // `pairs_equal` constrains pairs `x[i] == y[i]` but forces no individual variable.
+        let before = b.nodes.len();
+        assert_eq!(b.given(f, known), f);
+        assert_eq!(
+            b.nodes.len(),
+            before,
+            "given must not allocate BDD nodes when known decides no variable of f"
+        );
+
+        // Edge-skip corner cases (both DFS visit orders of the shared `tail` node):
+        // `v1` is forced true on one branch of `v0` and skipped on the other, both merging into
+        // the same `tail = !v2 & v3` node; `v2` is forced false and `v3` is forced true on both.
+        let (mut b2, ys) = atoms(5);
+        let not_v2 = b2.not(ys[2]);
+        let tail = b2.and(not_v2, ys[3]);
+        let arm = b2.and(ys[1], tail);
+        for known2 in [b2.ite(ys[0], tail, arm), b2.ite(ys[0], arm, tail)] {
+            let before2 = b2.nodes.len();
+            assert_eq!(b2.decided_in(known2, &[0, 1, 2, 3, 4]), vec![(2, false), (3, true)]);
+            assert_eq!(b2.nodes.len(), before2);
+        }
+        // Root skipping every queried variable returns empty without allocating.
+        let before3 = b2.nodes.len();
+        assert_eq!(b2.decided_in(tail, &[0, 1]), vec![]);
+        assert_eq!(b2.decided_in(tail, &[0, 1, 2, 3]), vec![(2, false), (3, true)]);
+        assert_eq!(b2.nodes.len(), before3);
+    }
+
+    #[test]
+    fn and_not_and_or_not_match_negated_ops_truth_tables() {
+        let (mut b, xs) = atoms(8);
+        for seed in 0..20 {
+            let a = mixed(&mut b, &xs, seed, 10);
+            let c = mixed(&mut b, &xs, seed ^ 0x55aa, 10);
+            let an = b.and_not(a, c);
+            let on = b.or_not(a, c);
+            for bits in 0..1u64 << 8 {
+                let va = value_at(&b, a, bits);
+                let vc = value_at(&b, c, bits);
+                assert_eq!(value_at(&b, an, bits), va && !vc);
+                assert_eq!(value_at(&b, on, bits), va || !vc);
+            }
+        }
     }
 }

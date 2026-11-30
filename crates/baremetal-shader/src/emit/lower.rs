@@ -3602,57 +3602,8 @@ impl<'a> Lower<'a> {
         {
             return x.map(Val::I32);
         }
-        if let (Some(Val::Missing(_)), Some(&u)) = (found, self.uniform_scc.get(&v)) {
-            let at = match self.def_block.get(&v) {
-                None => self.s.entry,
-                Some(&b) if b == self.cur_ir => self.cur,
-                Some(&b) => self.tail[b].ok_or("SCC written after its use")?,
-            };
-            let any = Val::Bit(self.atom(Atom::Lane(u), at)?);
-            self.vals.insert(v, any);
-            return Ok(any);
-        }
-        if let (Some(Val::Missing(_)), Some((m, not, fixed))) =
-            (found, self.uniform_bits.get(&v).cloned())
-        {
-            let at = match self.def_block.get(&v) {
-                None => self.s.entry,
-                Some(&b) if b == self.cur_ir => self.cur,
-                Some(&b) => self.tail[b].ok_or("SCC written after its use")?,
-            };
-            let mut x = self.boolean_given(m, at, &fixed)?;
-            if not {
-                let t = self.s.m.bool(true);
-                x = self.s.m.bin(at, Bin::Xor, x, t);
-            }
-            self.vals.insert(v, Val::Bit(x));
-            return Ok(Val::Bit(x));
-        }
-        if let (Some(Val::Missing(_)), Some(&(lo, hi))) = (found, self.mask_scc.get(&v)) {
-            // SCC of a mask operation read as data: some lane in the result.
-            // Emit in the defining block so caching in `vals` dominates all uses,
-            // and allow reading the mask dwords even when the consumer does not
-            // itself set `mask_ok` (e.g. `s_cselect`, `s_addc`).
-            let at = match self.def_block.get(&v) {
-                None => self.s.entry,
-                Some(&b) if b == self.cur_ir => self.cur,
-                Some(&b) => self.tail[b].ok_or("SCC written after its use")?,
-            };
-            let was_ok = self.mask_ok;
-            self.mask_ok = true;
-            let res = (|| -> Result<V, Why> {
-                let mut word = self.i32_of(lo)?;
-                if let Some(hi) = hi {
-                    let h = self.i32_of(hi)?;
-                    word = self.s.m.bin(at, Bin::Or, word, h);
-                }
-                let z = self.s.m.i32(0);
-                Ok(self.s.m.cmp(at, pred::NE, word, z))
-            })();
-            self.mask_ok = was_ok;
-            let any = Val::Bit(res?);
-            self.vals.insert(v, any);
-            return Ok(any);
+        if let Some(res) = self.resolve_lazy_scc(v) {
+            return res.map(Val::Bit);
         }
         if let Some(Val::Missing(w)) = found {
             if std::env::var_os("BAREMETAL_DEBUG_MISSING").is_some() {
@@ -3667,6 +3618,75 @@ impl<'a> Lower<'a> {
             return Ok(val);
         }
         Err("a value defined after its use")
+    }
+
+    /// Materializes a lazy SCC value recorded by [`Self::sop`] (`uniform_scc`, `uniform_bits`, or
+    /// `mask_scc`) in its defining block so caching it in `self.vals` dominates every use,
+    /// including `Reg::Scc` phis filled in [`Self::fill_phis`]. Returns `None` if `v` is not a
+    /// pending lazy SCC value.
+    fn resolve_lazy_scc(&mut self, v: Value) -> Option<Result<V, Why>> {
+        if !matches!(self.vals.get(&v), Some(Val::Missing(_))) {
+            return None;
+        }
+        let at_of = |l: &Self| -> Result<usize, Why> {
+            match l.def_block.get(&v) {
+                None => Ok(l.s.entry),
+                Some(&b) if b == l.cur_ir => Ok(l.cur),
+                Some(&b) => l.tail[b].ok_or("SCC written after its use"),
+            }
+        };
+        if let Some(&u) = self.uniform_scc.get(&v) {
+            return Some((|| -> Result<V, Why> {
+                let at = at_of(self)?;
+                let x = self.atom(Atom::Lane(u), at)?;
+                self.vals.insert(v, Val::Bit(x));
+                Ok(x)
+            })());
+        }
+        if let Some((m, not, fixed)) = self.uniform_bits.get(&v).cloned() {
+            return Some((|| -> Result<V, Why> {
+                let at = at_of(self)?;
+                let mut x = self.boolean_given(m, at, &fixed)?;
+                if not {
+                    let t = self.s.m.bool(true);
+                    x = self.s.m.bin(at, Bin::Xor, x, t);
+                }
+                self.vals.insert(v, Val::Bit(x));
+                Ok(x)
+            })());
+        }
+        if let Some(&(lo, hi)) = self.mask_scc.get(&v) {
+            // SCC of a mask operation read as data: some lane in the result.
+            // Emit in the defining block so caching in `vals` dominates all uses,
+            // and allow reading the mask dwords even when the consumer does not
+            // itself set `mask_ok` (e.g. `s_cselect`, `s_addc`, or an SCC phi).
+            return Some((|| -> Result<V, Why> {
+                let at = at_of(self)?;
+                let was_ok = self.mask_ok;
+                self.mask_ok = true;
+                let word_at = |l: &mut Self, w: Value| -> Result<V, Why> {
+                    match l.get(w)? {
+                        Val::I32(x) => Ok(x),
+                        Val::Bit(x) => Ok(l.s.m.cast(at, Cast::ZExt, x, l.s.t.i32)),
+                        Val::Missing(why) => Err(why),
+                    }
+                };
+                let res = (|| -> Result<V, Why> {
+                    let mut word = word_at(self, lo)?;
+                    if let Some(hi) = hi {
+                        let h = word_at(self, hi)?;
+                        word = self.s.m.bin(at, Bin::Or, word, h);
+                    }
+                    let z = self.s.m.i32(0);
+                    Ok(self.s.m.cmp(at, pred::NE, word, z))
+                })();
+                self.mask_ok = was_ok;
+                let x = res?;
+                self.vals.insert(v, Val::Bit(x));
+                Ok(x)
+            })());
+        }
+        None
     }
 
     /// Who reads each value of the program: the phis it is an argument of, and the instructions
@@ -20384,7 +20404,67 @@ impl<'a> Lower<'a> {
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
-        let live = self.live_edges();
+        let mut live = self.live_edges();
+        // Lazy SCC values (`mask_scc`, `uniform_scc`, `uniform_bits`) are materialized on demand
+        // by `get`, which never runs for an incoming edge of a `Reg::Scc` phi. Resolve them at
+        // their defining blocks when every lane enters the join along the wave's one edge, and
+        // refresh `live` if doing so reads an earlier phi.
+        if !self.mask_scc.is_empty() || !self.uniform_scc.is_empty() || !self.uniform_bits.is_empty()
+        {
+            let mut tried = Set::default();
+            loop {
+                let scc_phis: Vec<(usize, usize)> = self
+                    .data_phis
+                    .iter()
+                    .filter(|&&(_, b, i)| p.blocks[b].phis[i].reg == Reg::Scc)
+                    .map(|&(_, b, i)| (b, i))
+                    .collect();
+                if scc_phis.is_empty() {
+                    break;
+                }
+                let before_reads = self.read_phis.len();
+                let mut resolved_any = false;
+                for (b, i) in scc_phis {
+                    let uniform_scc_join = self.x.st.lockstep
+                        || self.console_cf
+                        || (self.uniform_join(b, |_| true)
+                            && p.blocks[b]
+                                .preds
+                                .iter()
+                                .filter(|&&q| self.block[q].is_some())
+                                .all(|&q| {
+                                    self.x
+                                        .st
+                                        .bools
+                                        .support(self.x.st.reach[q])
+                                        .iter()
+                                        .all(|a| matches!(a, Atom::Uniform(_)))
+                                }));
+                    if !uniform_scc_join {
+                        continue;
+                    }
+                    let phi = &p.blocks[b].phis[i];
+                    for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                        if self.tail[q].is_none() || !live.contains(&(phi.value, n)) {
+                            continue;
+                        }
+                        if self.never_taken(q, b) || self.dead_on_edge(b, n, phi.reg) {
+                            continue;
+                        }
+                        let arg = phi.args[n];
+                        if tried.insert(arg)
+                            && let Some(Ok(_)) = self.resolve_lazy_scc(arg)
+                        {
+                            resolved_any = true;
+                        }
+                    }
+                }
+                if !resolved_any || self.read_phis.len() == before_reads {
+                    break;
+                }
+                live = self.live_edges();
+            }
+        }
         // The edges live without following kept values: as `live` was before #5. Always walked:
         // `live` can reach a kept phi through a join's argument alone (a guarded write read only
         // by a later join), which neither `read_phis` nor `kept_reads` shows.
