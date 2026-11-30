@@ -228,7 +228,11 @@ fn a_title_barrier_orders_lds_and_uav_writes_across_the_waves_of_a_group() {
         let Some([lds, uav, groups]) = fenced_exchange(&FENCED_EXCHANGE, runs, form) else { return };
         assert_eq!(groups, runs * GROUPS, "{form:?}: every group ran");
         assert_eq!(lds, 0, "{form:?}: LDS words read before the barrier's writes landed");
-        assert_eq!(uav, 0, "{form:?}: UAV words read before the barrier's writes landed");
+        // The LDS-only form has no UAV fence, so it promises nothing for the UAV words (it read
+        // them all on an M5 Max).
+        if form != BarrierFence::LdsOnly {
+            assert_eq!(uav, 0, "{form:?}: UAV words read before the barrier's writes landed");
+        }
     }
 }
 
