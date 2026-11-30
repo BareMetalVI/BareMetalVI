@@ -79,6 +79,12 @@ jobs:
           rustfmt --edition 2024 --check $added
       - name: Asset policy
         run: cargo xtask policy
+      - name: Clippy allow list may only shrink
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then echo "not a pull request"; exit 0; fi
+          sh tools/macos/tests/clippy-allow-shrinks.sh HEAD^1 HEAD
 
       - name: Cargo target-directory script regressions (Bash 3.2)
         run: /bin/bash tools/macos/tests/target-directory.sh
@@ -114,6 +120,7 @@ jobs:
       - name: Toolchain
         run: |
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup target add --toolchain "$TOOLCHAIN" x86_64-apple-darwin
           echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -122,6 +129,9 @@ jobs:
       # The allow list is in tools/macos/clippy-allow.txt and may only shrink.
       - name: Clippy, macOS target (allow list may only shrink)
         run: sh tools/macos/clippy-macos.sh
+      # The Rosetta build is the one we ship: it has the target_arch = "x86_64" code.
+      - name: Clippy, x86_64 macOS target (same allow list)
+        run: sh tools/macos/clippy-macos.sh --target x86_64-apple-darwin
 
   test:
     name: Unit tests (no GPU, no converter)
@@ -180,7 +190,7 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       # baremetal-hle and the app run x86_64 binaries, as in tools/macos/verify.sh.
       - name: Rosetta
-        run: softwareupdate --install-rosetta --agree-to-license || true
+        run: sudo softwareupdate --install-rosetta --agree-to-license
       - name: baremetal-hle tests (x86_64)
         run: cargo test --locked --target x86_64-apple-darwin -p baremetal-hle -- --test-threads=1
       - name: baremetal app tests (x86_64)
