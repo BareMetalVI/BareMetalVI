@@ -767,17 +767,22 @@ host wave: 1 KiB for a group of 1024 lanes. World compute `aa1673493f23f77b` (10
 wave64) asks for exactly 32 KiB of LDS, so it came to 33,792 bytes and the converter refused
 the pipeline. The title uses all of its LDS: an interval bound of the program's 112 LDS
 accesses ends at exactly 32,768 bytes for 11 of them. Fewer slots do not fit either, because
-any scratch on top of 32 KiB is too much. So the translation now refuses a compute program
-whose `lds` and `xchg` together are over 32 KiB ("group-shared memory over Metal's 32 KiB"),
-and a sweep counts it. Its dispatches are still dropped. #346 tracks the fix: put the
-slots in the title's top LDS words, saved and restored around each exchange. Tests:
+any scratch on top of 32 KiB is too much. So a compute lowering whose `lds` and `xchg`
+together are over 32 KiB is now refused ("group-shared memory over Metal's 32 KiB"), and a
+sweep counts it, where before the converter refused it later. Since #336 the paired form
+(`BAREMETAL_PAIRED_WAVES`, on by default), which runs a console wave as one host wave and
+needs no slots, takes both programs of the Series X corpus with this shape,
+`aa1673493f23f77b` and `a4a518b99084f20b`, before the schedule (a sweep of the 21,579
+containers against `dev` 457fcdce changes no line). With
+`BAREMETAL_PAIRED_WAVES=0` they reach the schedule and are refused, and their dispatches are
+dropped. #346 tracks a fix for such programs: put the slots in the title's top LDS words,
+saved and restored around each exchange. Tests:
 `communicating_tests::title_lds_and_exchange_slots_together_fit_metals_32_kib` (31 KiB of
-LDS translates; 31.5 and 32 KiB are refused) and, on Metal,
-`communicating_multi_wave::title_lds_and_exchange_slots_fill_metals_32_kib` (31 KiB of LDS
-and 1 KiB of slots: the converter takes exactly 32 KiB, and the values are right). A sweep of
-the 21,579-container Series X corpus moves two programs from translated to refused for this
-reason, `aa1673493f23f77b` and `a4a518b99084f20b` (both 1024 lanes with 32 KiB of LDS), and
-changes no other line.
+LDS lowers; 31.5 and 32 KiB are refused) and, on Metal,
+`communicating_multi_wave::title_lds_and_exchange_slots_fill_metals_32_kib` (with 31 KiB of
+LDS and 1 KiB of slots the converter takes exactly 32 KiB; with 32 KiB of LDS the paired
+form runs; the values are right in both; with the paired form off, the translation refuses
+32 KiB of LDS).
 
 `BAREMETAL_NO_CONSOLE_FLOW=1` disables this extension too. The existing off-by-default
 `BAREMETAL_TRACE_CONSOLE_FLOW` reports region/live-instruction counts, title-barrier
@@ -2461,6 +2466,72 @@ Verified:
 Verified:
 - Full corpus sweep (40,648 containers, `--no-cache -j 4`, against `dev` `1bdb9cf2`): **+194 newly translated** (`39,731 -> 39,925` ok, `917 -> 723` refused; all 194 are `FSPG` stage 0 vertex-as-mesh programs formerly refused as `"a lane mask read as data"`), **0 regressions**, **0 changed outputs**, **0 refusal changes**. All **194/194** newly translated outputs convert cleanly through Apple's Metal Shader Converter (`msc_fail=0`).
 - Tests: `structure::tests::agrees_on_proves_uniform_equivalence_under_disjunctive_exec`, `emit::graphics::tests::a_mesh_program_tests_a_uniform_mask_under_a_disjunctive_exec` (fails on `dev` with `"a lane mask read as data"`), and real Metal GPU execution `baremetal-gpu` `native::tests::mesh_tests::a_mesh_uniform_mask_under_disjunctive_exec_branches_cleanly_on_metal` (checks all four `(sign(s8), bit0(s8))` combinations).
+
+## Output stores follow their values (#181)
+
+The export lowering (`Lower::export`) makes every channel's value first and then emits the
+`storeOutput`, `storeVertexOutput` or `storePrimitiveOutput` calls of the export back to back. It
+used to store each channel as soon as its value was made, so a float cast or a 16-bit conversion
+of the next channel sat between two stores of one output. Apple's Metal Shader Converter gathers
+the component stores of one output into a vector at the first of them, and the library it wrote
+then used that later value before its definition: `metal-as` refuses such a module ("Instruction
+does not dominate all uses"), and Metal's compiler failed on mesh programs whose outputs a pixel
+stage reads. Only the order of instructions inside the export's block changes, so the DXIL of
+most programs with exports differs byte for byte from before while what they compute does not.
+Tests: `emit::export_tests` (the order, for pixel, vertex and mesh programs) and
+`native::mesh_tests::a_converted_mesh_program_with_run_time_parameters_is_valid_ir` (a converted
+mesh program listed with `metal-objdump` and assembled again with `metal-as`; skipped without the
+converter or the Metal toolchain).
+
+## Vertex-ID rectangle lists (#360)
+
+When `Options::rect_list` translates a guessed vertex program whose `Reg::V(0)` (`SV_VertexID`)
+input is read outside the ignored vertex-index operand of a `VERTEX_TABLE` stage-in fetch
+(`Lower::rect_vertex_id`, `emit/lower/rect.rs`), the program has no fetched position from which
+`Lower::vertex_fetch` alone can extrapolate the fourth corner, and strip instances past the first
+would otherwise see `SV_VertexID = 0..3` again. `Lower::run_rect_by_id` lowers the program body
+three times in one invocation - with `v0 = 3 * SV_InstanceID + 0..2` and `v3` (`SV_InstanceID`)
+fixed at `0` as on the console's non-instanced rectangle list - finds the right-angle corner
+opposite the longest `SV_Position.xy` side, extrapolates the missing fourth corner `p + q - r`
+across every exported float channel (keeping bitwise-equal shared corner values exact), and emits
+the `storeOutput` calls back to back after all values are computed. Programs with unordered-access
+writes are refused rather than replaying side effects.
+
+Tests: `baremetal-shader` `emit::export_tests::a_vertex_id_rect_list_export_makes_every_value_before_its_first_store`,
+`baremetal-gpu` `native::tests::mesh_tests::a_rectangle_of_a_vertex_id_program_covers_half_its_rectangle`
+(64 of 64 texels) and `vertex_id_rectangle_lists_draw_half_tiles_multiple_rects_and_interpolated_params`
+(32 of 64 half-tile, multi-rectangle direct and indirect draws, and interpolated `TEXCOORD` across
+the fourth corner).
+
+
+## Mip-aware texture probes and pool-coalesced partial reads (#179)
+
+In GFX10 `Addr2` layouts (`Layout::tiled` and `Layout::linear`), mips are packed smallest-first:
+`[0..64 KiB)` holds the mip tail (with bytes `0..1024` left as zero padding for 2D surfaces),
+followed by coarse-to-fine standard mips, with mip 0 occupying the top ~75% of the range. When
+world streaming maps physical pages for coarse mips while fine mips stay unmapped (`NO_ACCESS`):
+
+* `probe_nonzero` previously checked only `(size / 2) & !4095` (inside mip 0), missing coarse-mip
+  writes into blank textures until the scanner's round; `probe_read` sampled `0..256` (zero tail
+  padding) and seven offsets mostly inside mip 1 and mip 0, so coarse-mip updates left
+  `sampled_sees_writes = false` and forced immediate whole-texture re-reads (`every = 1`, up to
+  `WHOLE_BUDGET = 8 MiB` per submission). `probe_nonzero` now also checks the coarsest and
+  first-tail mip centers on multi-mip layouts, and `probe_read` adds one `256`-byte center sample
+  per mip level (`Layout::offset` with XOR and pipe-bank XOR applied), while resetting `skipped`
+  whenever a whole read runs.
+* `PoolTable::read_mapped_with` coalesces adjacent mapped title-address pages across pools and
+  out-of-order 64 KiB physical pages into one `safe_read` per contiguous resident span and zeroes
+  unmapped fine-mip gaps without `mach_vm_region` traps (`read_texture_chunk` also coalesces
+  adjacent readable VM regions for non-pool ranges).
+* `detile_changed` (`Tracked::uploaded_mips`) skips staging allocations, CPU detiling, and
+  `replaceRegion` uploads for never-uploaded blank textures and all-zero non-tail mips (guess:
+  fresh `MTLStorageMode::Shared` textures start zeroed; Metal does not document it), and sampled textures enter `WATCH` once their
+  first submission read populates `seen` rather than being hashed twice at realization.
+
+Tests (`baremetal-gpu`): `native::memory::tests::read_mapped_with_coalesces_adjacent_pages_across_pools_and_zeroes_gaps`,
+`native::textures::tests::mip_aware_probes_catch_tail_and_coarse_mips_in_reverse_mip_layout`,
+`native::textures::tests::read_texture_chunk_coalesces_adjacent_readable_regions`, and
+`native::tests::texture_tests::streamed_mips_across_scattered_pool_pages_upload_each_step_without_whole_rereads`.
 
 ## Wave-uniform mask phis in mesh programs (#13, #12)
 
