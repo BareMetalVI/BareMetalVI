@@ -4752,6 +4752,26 @@ fn wave32_xor_swap_with_mask_in_high_dword_preserves_data_mask_and_scc_on_metal(
         0x4A04_040C,    // v_add_nc_u32 v2, s12, v2
         0x4A04_040A,    // v_add_nc_u32 v2, s10, v2
         0x4A04_040B,    // v_add_nc_u32 v2, s11, v2
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    assert_eq!(refusal32(&w), None);
+    for (data, limit) in [(0u32, 0u32), (0, 10), (7, 0), (7, 10)] {
+        let flag = (data << 8) | limit;
+        let got = run32(&w, flag);
+        if got.is_empty() {
+            return;
+        }
+        let scc_bonus = if data != 0 || limit != 0 { 100 } else { 0 };
+        let want: Vec<u32> = (0..32u32)
+            .map(|l| data + if l < limit { 10 } else { 0 } + scc_bonus + 5 + 9)
+            .collect();
+        assert_eq!(got, want, "data={data} limit={limit}");
+    }
+}
+
 /// Wave64 loop whose lanes leave at different passes (`(lane & 7) + 1`), gathering `v5 == 3` into
 /// `s[8:9]` while swapping `s[8:9]` with unknown scalars `(flag, ~flag)` via three `s_xor_b64`
 /// inside the loop, then reading `s[8:9]` after the loop with `v_cndmask_b32`. Runs `128` threads
@@ -4783,6 +4803,30 @@ fn wave64_xor_swapped_loop_mask_read_after_exit_runs_on_metal() {
         0xD501_0002,
         0x0021_0280, // v_cndmask_b32_e64 v2, 0, 1, s[8:9]
         0x4A04_040C, // v_add_nc_u32 v2, s12, v2
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    assert_eq!(refusal(&w), None);
+
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let cs = translate_wave(&w, 5, 0, 128, true, fast_path());
+    let [c, d] = halves(VA_A + 0x4_0000);
+    for flag in [0u32, 0xA5A5_5A50, 0xFFFF_FFF0] {
+        dispatch(&mut t, &cs, &[0, 0, c, d, flag], false);
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+        let got = f.get(DST, 128);
+        // Lanes with `(lane & 7) >= 2` are still active on pass 3 (`v5 == 3`), so `s[8:9][lane]`
+        // becomes 1 (including `(lane & 7) == 2`, which leaves on pass 3 while passes 4..8 keep
+        // swapping `s[8:9]` with `(flag, ~flag)`). Lanes with `(lane & 7) < 2` leave before pass 3.
+        let want: Vec<u32> =
+            (0..128u32).map(|l| flag.wrapping_add(u32::from((l & 7) >= 2))).collect();
+        assert_eq!(got, want, "flag={flag:#x}");
+    }
+}
+
 /// Wave32 `WaveIsFirstLane` prologue (`s74 = exec_lo; exec_lo = wqm(exec_lo); s10 = s74 & exec_lo;
 /// s11 = s_ff1_i32_b32(s10); v_cmpx_eq_i32 exec_lo, s11, lane_id; s_cbranch_execz B2`) writing an
 /// otherwise-uninitialized hardware SGPR (`vcc_lo`) in `B1` and reading it in `B2`. Lockstep proves
@@ -4813,34 +4857,11 @@ fn wave32_first_lane_branch_eliminates_uninitialized_sgpr_edge_on_metal() {
         S_ENDPGM,
     ];
     assert_eq!(refusal32(&w), None);
-    for (data, limit) in [(0u32, 0u32), (0, 10), (7, 0), (7, 10)] {
-        let flag = (data << 8) | limit;
-    assert_eq!(refusal(&w), None);
-
-    let Some(mut t) = title() else { return };
-    let f = Fixture::new(&t);
-    let cs = translate_wave(&w, 5, 0, 128, true, fast_path());
-    let [c, d] = halves(VA_A + 0x4_0000);
-    for flag in [0u32, 0xA5A5_5A50, 0xFFFF_FFF0] {
-        dispatch(&mut t, &cs, &[0, 0, c, d, flag], false);
-        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
-        let got = f.get(DST, 128);
-        // Lanes with `(lane & 7) >= 2` are still active on pass 3 (`v5 == 3`), so `s[8:9][lane]`
-        // becomes 1 (including `(lane & 7) == 2`, which leaves on pass 3 while passes 4..8 keep
-        // swapping `s[8:9]` with `(flag, ~flag)`). Lanes with `(lane & 7) < 2` leave before pass 3.
-        let want: Vec<u32> =
-            (0..128u32).map(|l| flag.wrapping_add(u32::from((l & 7) >= 2))).collect();
-    assert_eq!(refusal32(&w), None);
     for flag in [0u32, 100, 0x1234_5600] {
         let got = run32(&w, flag);
         if got.is_empty() {
             return;
         }
-        let scc_bonus = if data != 0 || limit != 0 { 100 } else { 0 };
-        let want: Vec<u32> = (0..32u32)
-            .map(|l| data + if l < limit { 10 } else { 0 } + scc_bonus + 5 + 9)
-            .collect();
-        assert_eq!(got, want, "data={data} limit={limit}");
         let want: Vec<u32> = (0..32u32).map(|l| flag.wrapping_add(7).wrapping_add(l)).collect();
         assert_eq!(got, want, "flag={flag:#x}");
     }
