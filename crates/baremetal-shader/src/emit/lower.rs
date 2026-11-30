@@ -7896,13 +7896,22 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        // A 32-lane program moving a mask and data at once (`s_mov_b64` of two registers, one a
-        // compare's mask, the other a float, as `structure::Lanes::pair_dword` reads it): each
-        // dword is its own register. The data dword is moved as data; the mask dword is given no
-        // value, so it is read as a mask, as any other is, and never as a host ballot's number
-        // (issue #12). The move writes no SCC.
+        // A 32-lane program working on two registers at once with a 64-bit scalar op (`s_mov_b64`
+        // of a compare's mask beside a float, as `structure::Lanes::pair_dword` reads it, or a
+        // swap of such a pair by `s_xor_b64`): each dword is its own register (issue #12). In
+        // compute (`MaskData::Console`) a mask's number is the console's (a ballot on its lanes),
+        // so both dwords are worked out as numbers below, as before the rule, and SCC is of both
+        // (`nonzero`), not of the low dword's mask alone. Elsewhere a move's data dword is moved
+        // as data and its mask dword given no value: it is read as a mask, as any other is, never
+        // as a host ballot's number. The move writes no SCC.
+        let console_move = !self.x.native.wave64
+            && name.ends_with("_b64")
+            && self.mask_data == MaskData::Console
+            && inst.write(Reg::S(EXEC)).is_none()
+            && dst_code.is_some_and(|d| d + 1 < EXEC);
         if !self.x.native.wave64
             && name == "s_mov_b64"
+            && !console_move
             && let Some(d) = dst_code.filter(|&d| d + 1 < EXEC)
             && let Some(&Operand::Scalar { code: s, .. }) = src.first()
             && s != NULL
@@ -7925,7 +7934,7 @@ impl<'a> Lower<'a> {
         }
         if inst.write(Reg::S(EXEC)).is_some()
             || (self.x.native.wave64 && inst.write(Reg::S(EXEC + 1)).is_some())
-            || self.is_mask(lo)
+            || self.is_mask(lo) && !console_move
         {
             if let Some(scc) = scc {
                 // The result is EXEC when written, else the destination.

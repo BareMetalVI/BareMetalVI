@@ -4475,3 +4475,68 @@ fn a_mask_a_loop_lanes_leave_apart_writes_made_exec_after_it_is_the_waves() {
     let want: Vec<u32> = (0..32).map(|l| u32::from(l & 7 != 7)).collect();
     assert_eq!(got, want);
 }
+
+/// A 32-lane program's 64-bit scalar ops on a pair whose low dword is a mask and high dword data
+/// (issue #12, a-sheff's review of #339): `s_mov_b64` moves an empty compare mask beside the
+/// flag, then `s_and_b64` of that pair, and `s_not_b64` of an all-lanes mask beside 0, each have
+/// a low dword of 0 and a high one that is not: SCC is of both dwords, 1 on the console. 7 per
+/// SCC, the second shifted by 4: 0x77 in every lane.
+#[test]
+fn a_32_lane_scc_of_a_64_bit_op_on_a_mask_and_data_is_of_both_dwords() {
+    let words = [
+        0xD4C4_0006, 0x0002_0080, // v_cmp_gt_u32_e64 s6, 0, v0 (no lane)
+        0xBE87_0304, // s_mov_b32 s7, s4 (the flag)
+        0xBE88_0406, // s_mov_b64 s[8:9], s[6:7]
+        0x878A_0808, // s_and_b64 s[10:11], s[8:9], s[8:9]
+        0x850C_8987, // s_cselect_b32 s12, 7, 9
+        0xD4C3_0010, 0x0002_0080, // v_cmp_le_u32_e64 s16, 0, v0 (every lane)
+        0xBE91_0380, // s_mov_b32 s17, 0
+        0xBE8E_0810, // s_not_b64 s[14:15], s[16:17]
+        0x850D_8987, // s_cselect_b32 s13, 7, 9
+        0x8F0D_840D, // s_lshl_b32 s13, s13, 4
+        0x880C_0D0C, // s_or_b32 s12, s12, s13
+        0x7E04_020C, // v_mov_b32_e32 v2, s12
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0], GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run32(&words, 5);
+    if got.is_empty() {
+        return;
+    }
+    assert!(got.iter().all(|&x| x == 0x77), "{got:x?}");
+}
+
+/// The shape of world program `1f55cd2d`, which #339's first form refused (issue #12): a
+/// 32-lane program moves two compares' masks as a pair with `s_mov_b64`, swaps that pair with VCC
+/// (a third mask beside data) by three `s_xor_b64`, then reads VCC's low dword as a mask (lanes
+/// below 16) and its high one only as a number: the mask of lanes below 8, 0xff, a ballot on the
+/// console's lanes (that mask is read as one too, before the swap: 4 below lane 8). Each dword is
+/// its own register: 0xff + 1 below lane 16 + 4 below lane 8.
+#[test]
+fn a_32_lane_pair_of_masks_swapped_with_vcc_keeps_each_dword() {
+    let words = [
+        0xD4C4_0004, 0x0002_0090, // v_cmp_gt_u32_e64 s4, 16, v0
+        0xD4C4_0005, 0x0002_0088, // v_cmp_gt_u32_e64 s5, 8, v0
+        0xBE86_0404, // s_mov_b64 s[6:7], s[4:5]
+        0xD501_0004, 0x001D_0880, // v_cndmask_b32_e64 v4, 0, 4, s7 (s7 read as a mask)
+        0xD4C4_006A, 0x0002_0098, // v_cmp_gt_u32_e64 vcc_lo, 24, v0
+        0xBEEB_03AA, // s_mov_b32 vcc_hi, 42
+        0x8986_6A06, // s_xor_b64 s[6:7], s[6:7], vcc
+        0x89EA_6A06, // s_xor_b64 vcc, s[6:7], vcc
+        0x8986_6A06, // s_xor_b64 s[6:7], s[6:7], vcc
+        0xD501_0003, 0x01A9_0280, // v_cndmask_b32_e64 v3, 0, 1, vcc_lo
+        0x7E04_026B, // v_mov_b32_e32 v2, vcc_hi (s7's mask, read only as a number)
+        0x4A04_0702, // v_add_nc_u32_e32 v2, v2, v3
+        0x4A04_0902, // v_add_nc_u32_e32 v2, v2, v4
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0], GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run32(&words, 0);
+    if got.is_empty() {
+        return;
+    }
+    let want: Vec<u32> = (0..32).map(|lane| 0xff + u32::from(lane < 16) + 4 * u32::from(lane < 8)).collect();
+    assert_eq!(got, want);
+}
