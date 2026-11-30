@@ -15,6 +15,8 @@
 //!   `BAREMETAL_TRACE_POOL=<d|p|g><hex rva>,<slots>[,<seconds>]` counts the live slots of a pool of
 //!   #9's shape every few seconds and logs the count and its peak.
 //!
+//! The two traces' threads never stop, like `pool_watch`'s: they run until the process ends.
+//!
 //! Guess (from #9's runs, not documented): a slot's 32-bit generation word has its low 17 bits all
 //! set while the slot is live, and holds a free-list link while it is free. A pool whose slots are
 //! all live has an empty free list, which is when the title's allocator reaches its `int3`.
@@ -170,24 +172,49 @@ pub(crate) fn search_values(
     hits
 }
 
+/// Qwords of the image read at a time (1 MB).
+const CHUNK: usize = 0x2_0000;
+/// Bytes read at a time where a whole chunk can not be read: no larger than any page.
+const PAGE: usize = 0x1000;
+
+/// Reads `out.len()` qwords from `at`, page by page if they can not be read at once. What still
+/// can not be read is zero, which is neither a pointer nor one of `BAREMETAL_FIND_POOL`'s numbers.
+fn read_or_zero(at: usize, out: &mut [u64]) {
+    if dump::read_into(at, out) {
+        return;
+    }
+    let mut done = 0;
+    while done < out.len() {
+        let from = at + 8 * done;
+        let n = ((PAGE - from % PAGE).div_ceil(8)).min(out.len() - done);
+        let part = &mut out[done..done + n];
+        if !dump::read_into(from, part) {
+            part.fill(0);
+        }
+        done += n;
+    }
+}
+
 /// Windows that hold both numbers in the image itself, and at addresses image qwords hold:
-/// seconds, once (one read per pointer-like qword of the image).
+/// seconds, once (one read per pointer-like qword of the image). Pages that can not be read are
+/// passed over.
 fn search_image((base, len): (usize, usize), f: Find) -> Vec<Hit> {
     let read = |at: usize| {
         let mut w = [0u64; WINDOW];
         dump::read_into(at, &mut w).then_some(w)
     };
     let mut hits = Vec::new();
-    let mut chunk = vec![0u64; 0x2_0000];
+    let mut chunk = vec![0u64; CHUNK];
     let mut at = base;
-    while at < base + len && hits.len() < 64 {
-        let n = ((base + len - at) / 8).min(chunk.len());
-        if n < WINDOW || !dump::read_into(at, &mut chunk[..n]) {
-            at += n.max(1) * 8;
-            continue;
-        }
-        for i in 0..=n - WINDOW {
-            if let Some(o) = fingerprint(&chunk[i..i + WINDOW], f)
+    while hits.len() < 64 {
+        let left = (base + len).saturating_sub(at) / 8;
+        let n = left.min(CHUNK);
+        read_or_zero(at, &mut chunk[..n]);
+        // The next chunk starts at the first qword whose window did not fit in this one. The last
+        // chunk has no next: there the windows are cut off at the image's end.
+        let starts = if n == left { n } else { n - WINDOW + 1 };
+        for i in 0..starts {
+            if let Some(o) = fingerprint(&chunk[i..(i + WINDOW).min(n)], f)
                 && (o.0 < 8 || o.1 < 8)
             {
                 // In the image: only windows starting at one of the two words, so a structure is
@@ -211,7 +238,10 @@ fn search_image((base, len): (usize, usize), f: Find) -> Vec<Hit> {
                 });
             }
         }
-        at += (n - WINDOW + 1) * 8;
+        if n == left {
+            break;
+        }
+        at += starts * 8;
     }
     hits
 }
@@ -338,8 +368,8 @@ pub(crate) fn parse_fields(v: &str) -> Option<Fields> {
 }
 
 /// `BAREMETAL_TRACE_POOL_FIELDS=<d|p><hex rva>[,<seconds>]` (off by default): every `seconds`
-/// (default 5) the structure's first 32 words, logged when they changed: `pool fields: <at>:
-/// [<hex words>], <t> s into the run`.
+/// (default 5, at least 0.1) the structure's first 32 words, logged when they changed: `pool
+/// fields: <at>: [<hex words>], <t> s into the run`.
 fn start_fields(image: usize) {
     let Ok(v) = std::env::var("BAREMETAL_TRACE_POOL_FIELDS") else {
         return;
@@ -461,9 +491,9 @@ pub(crate) fn parse(v: &str) -> Option<Spec> {
 }
 
 /// `BAREMETAL_TRACE_POOL=<d|p|g><hex rva>,<slots>[,<seconds>]` (off by default): every `seconds`
-/// (default 5) the pool's generation words are found as `BAREMETAL_WATCH_POOL` finds them and
-/// counted: `pool trace: <live> of <slots> live (<share>), <free> free, highest live slot <n>,
-/// peak <live>, <t> s into the run`.
+/// (default 5, at least 0.1) the pool's generation words are found as `BAREMETAL_WATCH_POOL` finds
+/// them and counted: `pool trace: <live> of <slots> live (<share>), <free> free, highest live slot
+/// <n>, peak <live>, <t> s into the run`.
 pub fn start(image: usize) {
     start_fields(image);
     let Ok(v) = std::env::var("BAREMETAL_TRACE_POOL") else {
@@ -521,6 +551,7 @@ pub fn start(image: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use baremetal_platform::mem::{self, Protect};
     use std::collections::HashMap;
 
     #[test]
@@ -653,7 +684,7 @@ mod tests {
             parse_fields("d0x10,1").map(|f| (f.pointer, f.rva)),
             Some((false, 0x10))
         );
-        for bad in ["", "g10", "p", "pzz", "p10,0", "p10,1,2"] {
+        for bad in ["", "g10", "p", "pzz", "p10,0", "p10,0.09", "p10,1,2"] {
             assert_eq!(parse_fields(bad), None, "{bad:?}");
         }
     }
@@ -680,5 +711,154 @@ mod tests {
             ),
             (0x20000, 0x40000, 0xe0, 0x60000)
         );
+    }
+
+    const BUILDING: Find = Find {
+        stride: 0xe0,
+        slots: 22500,
+    };
+
+    /// A window holding both numbers, the slot size at +0x8 and the slot count at +0xc.
+    fn pool_window() -> Vec<u64> {
+        let mut w = vec![0u64; WINDOW];
+        w[1] = (22500 << 32) | 0xe0;
+        w
+    }
+
+    fn bytes(v: &[u64]) -> (usize, usize) {
+        (v.as_ptr() as usize, 8 * v.len())
+    }
+
+    #[test]
+    fn the_image_search_reaches_every_qword_the_last_and_both_sides_of_a_chunk_seam_too() {
+        let pool = pool_window();
+        let at = pool.as_ptr() as usize;
+        let seam = CHUNK - WINDOW + 1;
+        for (len, places) in [
+            (1, vec![0]),
+            (WINDOW - 1, vec![0, WINDOW - 2]),
+            (WINDOW, vec![0, 1, WINDOW - 1]),
+            (100, vec![0, 84, 85, 99]),
+            (CHUNK, vec![seam - 1, seam, CHUNK - 1]),
+            (CHUNK + 1, vec![seam - 1, seam, CHUNK - 1, CHUNK]),
+            (
+                CHUNK + 100,
+                vec![seam - 1, seam, CHUNK, CHUNK + 84, CHUNK + 85, CHUNK + 99],
+            ),
+        ] {
+            let mut image = vec![0u64; len];
+            for i in places {
+                image[i] = at as u64;
+                assert_eq!(
+                    search_image(bytes(&image), BUILDING),
+                    vec![Hit {
+                        at,
+                        offsets: (0x8, 0xc),
+                        via: format!("image+{:#x} points at it", 8 * i),
+                    }],
+                    "pointer at qword {i} of {len}"
+                );
+                image[i] = 0;
+            }
+            assert_eq!(search_image(bytes(&image), BUILDING), vec![], "{len} zeros");
+        }
+        assert_eq!(search_image((at, 0), BUILDING), vec![], "an empty image");
+        assert_eq!(search_image((at, 7), BUILDING), vec![], "less than a qword");
+    }
+
+    #[test]
+    fn the_image_search_finds_a_window_in_the_image_once_at_its_end_and_over_a_seam() {
+        let len = CHUNK + 100;
+        let seam = CHUNK - WINDOW + 1;
+        for i in [0, seam - 1, seam, CHUNK - 1, len - WINDOW, len - 2] {
+            let mut image = vec![0u64; len];
+            image[i] = 0xe0;
+            image[i + 1] = 22500;
+            assert_eq!(
+                search_image(bytes(&image), BUILDING),
+                vec![Hit {
+                    at: image.as_ptr() as usize + 8 * i,
+                    offsets: (0x0, 0x8),
+                    via: "in the image".into(),
+                }],
+                "structure at qword {i}"
+            );
+        }
+    }
+
+    /// Pages of the test's own, one of them closed, released when dropped.
+    struct Pages(usize, usize);
+
+    /// The kernel's page size on Apple Silicon (a multiple of Intel's).
+    const HOST_PAGE: usize = 0x4000;
+
+    impl Pages {
+        /// `n` pages filled by `fill`, the page `hole` then closed.
+        fn new(n: usize, hole: usize, fill: impl FnOnce(&mut [u64])) -> Pages {
+            let len = n * HOST_PAGE;
+            // SAFETY: fresh memory of this test's, written before any of it is closed.
+            unsafe {
+                let p = mem::alloc(None, len, Protect::READ_WRITE).unwrap();
+                fill(std::slice::from_raw_parts_mut(p as *mut u64, len / 8));
+                mem::protect(p.add(hole * HOST_PAGE), HOST_PAGE, Protect::NO_ACCESS).unwrap();
+                Pages(p as usize, len)
+            }
+        }
+    }
+
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            // SAFETY: the allocation made in `new`, which nothing refers to any more.
+            unsafe { mem::release(self.0 as *mut u8, self.1) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn the_image_search_passes_over_a_page_it_can_not_read() {
+        let pool = pool_window();
+        let at = pool.as_ptr() as usize;
+        let words = HOST_PAGE / 8;
+        // Page 1 of 3 can not be read; the last qword before it and the first after it can.
+        for i in [0, words - 1, 2 * words, 3 * words - 1] {
+            let pages = Pages::new(3, 1, |w| w[i] = at as u64);
+            let hits = search_image((pages.0, pages.1), BUILDING);
+            assert_eq!(hits.len(), 1, "pointer at qword {i}: {hits:?}");
+            assert_eq!(hits[0].at, at);
+        }
+        let hidden = Pages::new(3, 1, |w| w[words + 5] = at as u64);
+        assert_eq!(search_image((hidden.0, hidden.1), BUILDING), vec![]);
+    }
+
+    #[test]
+    fn generation_words_are_counted_over_chunks_and_an_odd_number_of_them() {
+        // 0x1000 qwords a chunk: 8,192 words. Every third word live.
+        let word = |i: usize| if i.is_multiple_of(3) { LIVE } else { 7 };
+        let words: Vec<u64> = (0..0x1800)
+            .map(|q| word(2 * q) as u64 | (word(2 * q + 1) as u64) << 32)
+            .collect();
+        for slots in [1, 2, 3, 8191, 8192, 8193, 12287, 12288] {
+            let (c, n) = count_at(words.as_ptr() as usize, slots).unwrap();
+            let live = slots.div_ceil(3);
+            assert_eq!(n, slots);
+            assert_eq!(
+                c,
+                Count {
+                    live,
+                    free: slots - live,
+                    end: 3 * (live - 1) + 1
+                },
+                "{slots} slots"
+            );
+        }
+    }
+
+    #[test]
+    fn a_count_ends_at_the_first_chunk_it_can_not_read() {
+        // Two chunks of 32 KB are two pages each; the second chunk's last page is closed.
+        let all_live = |w: &mut [u64]| w.fill(LIVE as u64 | (LIVE as u64) << 32);
+        let pages = Pages::new(4, 3, all_live);
+        let (c, n) = count_at(pages.0, 16384).unwrap();
+        assert_eq!((c.live, c.end, n), (8192, 8192, 8192));
+        assert_eq!(count_at(pages.0 + 3 * HOST_PAGE, 8), None);
     }
 }

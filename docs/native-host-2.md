@@ -1529,8 +1529,8 @@ All of it is in `native::pool_trace` and logs numbers and addresses only.
   their live slots (`pool trace: descriptor ...`). On 1.0.2.1 the Building pool is not among those
   (one run: the only match had a 52-byte stride).
 - **`BAREMETAL_TRACE_POOL_FIELDS=<d|p><hex rva>[,<seconds>]`** (off by default): every `seconds`
-  (default 5) the first 32 words of the structure at image+rva (`d`) or at the address the image
-  qword there holds (`p`), logged when they changed: `pool fields: <at>: [<hex words>], <t> s into
+  (default 5, at least 0.1) the first 32 words of the structure at image+rva (`d`) or at the address the
+  image qword there holds (`p`), logged when they changed: `pool fields: <at>: [<hex words>], <t> s into
   the run`. The pool's layout is not known; a word that climbs as the world streams in is its count
   of slots in use.
 - **`BAREMETAL_TRACE_POOL=<d|p|g><hex rva>,<slots>[,<seconds>]`** (off by default): every
@@ -1539,6 +1539,8 @@ All of it is in `native::pool_trace` and logs numbers and addresses only.
   trace: <live> of <slots> live (<share>%), <free> free, highest live slot <n>, peak <live>, <t> s into
   the run`, logged when the count or the address changed. Reading 22,500 words is about 90 KB through
   `mach_vm_read_overwrite`: no stop of title threads, no page protection.
+- The threads of both traces never stop (as `BAREMETAL_WATCH_POOL`'s): once started, they read until the
+  process ends.
 - **Found on 1.0.2.1 (M1 Max, Series S, four prologue runs):** `BAREMETAL_FIND_POOL=224,22500` finds one
   structure, the allocator's `rcx` at the trap, pointed at by `image+0xa9ec938` and `image+0xabbe7c8`. Its
   32-bit words: +0x8 slot size (`0xe0`), +0xc capacity (`0x57e4`), +0x10 the slots in use (guess: 0 when the
@@ -1556,7 +1558,8 @@ All of it is in `native::pool_trace` and logs numbers and addresses only.
 - **Guess** (from #9's runs): a live slot's generation word has its low 17 bits all set; a free one
   holds a free-list link there. A pool whose words are all live has an empty free list.
 - Tests: `native::pool_trace::tests` (counting, the switches' forms and refusals, the two-number
-  window, the search one pointer further, descriptors found once through the values that point at
+  window, the search one pointer further, the image search at its end, over chunk seams and around a
+  page it can not read, counting over chunks, descriptors found once through the values that point at
   them).
 
 ## A held wait is broken after `BAREMETAL_HOLD_LIMIT`
