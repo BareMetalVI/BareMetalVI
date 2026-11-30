@@ -23,7 +23,7 @@
 
 use crate::descriptor::View;
 use crate::native::host::DescriptorBackend;
-use crate::native::list::{Binding, Cmd, NativeHeap, NativeList, Root, StageHeapElem};
+use crate::native::list::{Binding, Cmd, NativeHeap, NativeList, Root, StageHeapElem, StageTextureIndex};
 use crate::native::memory::PoolTable;
 use crate::native::title::Title;
 use baremetal_backend::resources::{GraphicsBackend, HeapKind, PresentBackend};
@@ -130,6 +130,42 @@ fn ps_sbuf_mask_for_slot(b: &Binding, slot: usize, max_len: usize) -> u64 {
     mask
 }
 
+fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
+    host: &crate::native::host::NativeHost<B>,
+    source: StageTextureIndex,
+    roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
+) -> Option<u64> {
+    let root = |slot| roots.clone().find_map(|(i, r)| (i == usize::from(slot)).then_some(r));
+    let Root::Constants(words) = root(source.constants)? else { return None };
+    let Root::Table(table, start) = root(source.table)? else { return None };
+    if table.kind != HeapKind::Resource {
+        return None;
+    }
+    let entry = start.checked_add(source.entry as usize)?;
+    let view = crate::descriptor::view_record(host.entry_record(table, entry))?;
+    if !matches!(view, View::Shader(..) | View::Placed(false, ..)) {
+        return None;
+    }
+    let (address, size) = host.view_buffer(&view)?;
+    let base = *words.get(source.dword as usize)? & source.mask;
+    let offset = base.wrapping_add(source.byte_offset);
+    if offset.checked_add(4)? > size {
+        return None;
+    }
+    address.checked_add(u64::from(offset))
+}
+
+fn texture_index(word: [u8; 4]) -> usize {
+    // The translated handle is (word << 5) >> 5. It discards the five high bits.
+    ((u32::from_le_bytes(word) << 5) >> 5) as usize
+}
+
+fn texture_index_sources(b: &Binding) -> impl Iterator<Item = (&'static str, StageTextureIndex)> + '_ {
+    let first = b.texture_indices.iter().map(|&index| ("first", index));
+    let pixel = b.ps.iter().flat_map(|p| &p.texture_indices).map(|&index| ("pixel", index));
+    first.chain(pixel)
+}
+
 fn table_span_end<B: GraphicsBackend>(b: &Binding, slot: usize, at: usize, th: &NativeHeap<B>) -> usize {
     let max_e = b
         .table_entries
@@ -226,6 +262,7 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     records: Vec<[u8; 12]>,
     found: Vec<TableSource>,
     seen_buffers: HashSet<(u64, u64, usize), FxBuild>,
+    seen_texture_words: HashSet<(u64, u64), FxBuild>,
     seen_tables: HashSet<(u64, u64, usize, usize, u64), FxBuild>,
     seen_indices: HashSet<(u64, usize), FxBuild>,
     by_heap: HashMap<u64, (Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64), FxBuild>,
@@ -240,6 +277,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             records: Vec::new(),
             found: Vec::new(),
             seen_buffers: HashSet::default(),
+            seen_texture_words: HashSet::default(),
             seen_tables: HashSet::default(),
             seen_indices: HashSet::default(),
             by_heap: HashMap::default(),
@@ -252,7 +290,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         title: &Title<B>,
         b: &Binding,
         heap: &Rc<NativeHeap<B>>,
-        roots: impl Iterator<Item = (usize, &'a Root<B>)>,
+        roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
+        draw_record: Option<u64>,
     ) where
         B: 'a,
     {
@@ -269,6 +308,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             records,
             found,
             seen_buffers,
+            seen_texture_words,
             seen_tables,
             seen_indices,
             by_heap,
@@ -280,6 +320,30 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         entry.3 += 1;
         let count = heap.count;
         let heap_start = heap.start;
+        let trace = heap_draw_trace_spec().is_some_and(|(hashes, _)| {
+            hashes.iter().any(|h| b.name.contains(h)) && crate::frame::current().is_multiple_of(17)
+        });
+        let prepare = super::switch::on(super::switch::TABLE_TEXTURE_INDICES);
+        if prepare || trace {
+            for source in texture_index_sources(b) {
+                let Some(address) = texture_index_address(&title.host, source.1, roots.clone()) else {
+                    continue;
+                };
+                if !seen_texture_words.insert((heap_start, address)) {
+                    continue;
+                }
+                let mut word = [0; 4];
+                if read_title_bytes(memory, address, &mut word) {
+                    let index = texture_index(word);
+                    if trace {
+                        title.trace_table_texture_index("before_sync", b, heap, source, (address, index), draw_record);
+                    }
+                    if prepare && index < count && seen_indices.insert((heap_start, index)) {
+                        entry.1.push(index);
+                    }
+                }
+            }
+        }
         let mut scan_bytes = |indices: &mut Vec<usize>,
                               seen_indices: &mut HashSet<(u64, usize), FxBuild>,
                               addr: u64,
@@ -386,12 +450,13 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
 
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
         for cmd in &list.cmds {
-            if let Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), .. } = cmd {
+            if let Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } = cmd {
                 self.visit_draw(
                     title,
                     b,
                     heap,
                     root.iter().enumerate().filter_map(|(i, r)| Some((i, r.as_ref()?))),
+                    *indirect,
                 );
             }
         }
@@ -579,6 +644,47 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
     }
 
+    fn trace_table_texture_index(
+        &self,
+        phase: &str,
+        b: &Binding,
+        heap: &NativeHeap<B>,
+        (stage, source): (&str, StageTextureIndex),
+        (address, index): (u64, usize),
+        draw_record: Option<u64>,
+    ) {
+        let key = self.host.entry_texture(heap, index).map(|(key, _)| key);
+        let (record, mirror) = self.host.entry_mirror_status(heap, index, key);
+        let shown = heap.shows_at(index);
+        let bad = mirror != "mir=ok" || key != shown || key.is_none();
+        // Keep some healthy references and some misses from each stage at each phase.
+        static LOGGED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+        let bucket = usize::from(phase == "after_encode") * 4
+            + usize::from(stage == "pixel") * 2 + usize::from(bad);
+        if LOGGED[bucket].fetch_add(1, Relaxed) >= 64 {
+            return;
+        }
+        let view_mip = match crate::descriptor::view_record(record) {
+            Some(View::Shader(_, Some(d))) if d[1] == 4 => Some((d[4], d[5])),
+            Some(View::Placed(false, _, d)) if d[1] == 4 => Some((d[4], d[5])),
+            _ => None,
+        };
+        let tracked = key.and_then(|key| {
+            let owner = self.owner_of(key);
+            self.textures.get(&self.sharing_object(owner).unwrap_or(owner))
+        });
+        tracing::info!(
+            phase, frame = crate::frame::current(), pipeline = %b.name, stage, ?source,
+            ?draw_record, address = format_args!("{address:#x}"), heap = format_args!("{:#x}", heap.start),
+            index, ?key, ?record, mirror, ?shown,
+            covered = key.is_some_and(|key| self.host.is_covered(key)),
+            generation = tracked.map(|t| t.serial), uploads = tracked.map(|t| t.uploads),
+            uploaded_mips = tracked.map(|t| t.uploaded_mips), dropped = tracked.map(|t| t.dropped),
+            size = ?tracked.map(|t| (t.info.width, t.info.height)), ?view_mip,
+            "table texture index"
+        );
+    }
+
     /// `BAREMETAL_TRACE_HEAP_DRAWS=<hash>[,<hash>...][,+all]` (diagnostics, off by default):
     /// inspects the heap indices a draw's root constants, root constant buffers, bound-table
     /// constant buffers and small parameter SRV buffers name right after `NativeHost::execute`
@@ -592,10 +698,23 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for lists in executed {
             for list in lists {
                 for cmd in &list.cmds {
-                    let Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), .. } = cmd else {
+                    let Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } = cmd else {
                         continue;
                     };
                     let named = hashes.iter().any(|h| b.name.contains(h.as_str()));
+                    if named && frame.is_multiple_of(17) {
+                        let roots = root.iter().enumerate().filter_map(|(i, r)| Some((i, r.as_ref()?)));
+                        for source in texture_index_sources(b) {
+                            if let Some(address) = texture_index_address(&self.host, source.1, roots.clone()) {
+                                let mut word = [0; 4];
+                                if read_title_bytes(&memory, address, &mut word) {
+                                    self.trace_table_texture_index(
+                                        "after_encode", b, heap, source, (address, texture_index(word)), *indirect,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let heap_reads = is_heap_draw(b);
                     let log_named = named && should_log_named_draw(&b.name, frame);
                     let log_scan = *scan_all && heap_reads && frame.is_multiple_of(15);

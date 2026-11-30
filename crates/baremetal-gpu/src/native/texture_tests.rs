@@ -2915,7 +2915,9 @@ fn a_depth_twin_and_its_depth_plane_hold_the_same_texels() {
 fn streamed_mips_across_scattered_pool_pages_upload_each_step_without_whole_rereads() {
     use baremetal_platform::mem::{Protect, protect};
 
-    let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+    let Some(metal) = baremetal_metal::msc::test_resource(baremetal_metal::metal::Metal::new()) else {
+        return;
+    };
     let mut t = Title::new(metal, Default::default());
     const TILE: usize = 64 << 10;
     const POOL_TILES: usize = 32;
@@ -3079,7 +3081,9 @@ fn bench_streamed_texture_sync_pool_reads_and_mip_probes() {
     use std::time::Instant;
     use baremetal_platform::mem::{Protect, next_region, page_size, protect};
 
-    let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+    let Some(metal) = baremetal_metal::msc::test_resource(baremetal_metal::metal::Metal::new()) else {
+        return;
+    };
     let mut t = Title::new(metal, Default::default());
     const N: usize = 32;
     const TILE: usize = 64 << 10;
@@ -4396,8 +4400,18 @@ fn a_texture_made_in_layout_undefined_is_gpu_owned_until_the_cpu_writes_it() {
 /// buffer (`sbuf0.3`).
 #[test]
 fn submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbufs() {
+    submission_sync_prepares_table_textures(false);
+}
+
+#[test]
+fn submission_sync_uploads_the_texture_named_by_a_mesh_stage_raw_buffer_load() {
+    submission_sync_prepares_table_textures(true);
+}
+
+fn submission_sync_prepares_table_textures(exact: bool) {
+    use super::super::textures::{bake::HeapDrawScan, switch};
     use crate::descriptor::View;
-    use crate::native::list::{Binding, NativeList, StageHeapAccess, StageHeapElem};
+    use crate::native::list::{Binding, NativeList, StageHeapAccess, StageHeapElem, StageTextureIndex};
     use baremetal_backend::resources::{
         Cull, RenderPipelineDesc, Topology, VertexAttr, VertexFormat, VertexStream,
     };
@@ -4449,11 +4463,16 @@ fn submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbu
     pool.write(0xc000, &cb_bytes);
     crate::descriptor::record(at + 10 * 32, View::Constant(pool.va(0xc000), 256));
 
-    let mut sb_bytes = [0u8; 288];
-    sb_bytes[0x11c..0x120].copy_from_slice(&50u32.to_le_bytes());
+    let buffer_size = if exact { 4096 } else { 288 };
+    let mut sb_bytes = vec![0u8; buffer_size];
+    let off = if exact { 0x818 } else { 0x11c };
+    sb_bytes[off..off + 4].copy_from_slice(&50u32.to_le_bytes());
+    if exact {
+        sb_bytes[off + 4..off + 8].copy_from_slice(&57u32.to_le_bytes());
+    }
     pool.write(0xd000, &sb_bytes);
     let sb_key = at as usize ^ 0x3311;
-    t.host.register_buffer(sb_key, pool.va(0xd000), 288);
+    t.host.register_buffer(sb_key, pool.va(0xd000), buffer_size as u64);
     crate::descriptor::record(at + 3 * 32, View::Shader(sb_key, None));
 
     let attrs = [
@@ -4480,16 +4499,37 @@ fn submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbu
     list.set_graphics_pipeline(&dummy_pso, Topology::Triangles);
     list.set_graphics_binding(Some(Rc::new(Binding {
         name: "gbuffer_test_230".into(),
-        heap: false,
-        ps: None,
-        ps_heap_access: Some(StageHeapAccess {
+        heap: exact,
+        texture_indices: if exact {
+            vec![StageTextureIndex { table: 0, entry: 3, constants: 4, dword: 1, mask: !3, byte_offset: 24 }]
+        } else {
+            Vec::new()
+        },
+        ps_heap_access: (!exact).then_some(StageHeapAccess {
             unbounded: true,
             unbounded_writes: false,
             bounded: vec![StageHeapElem::Table { slot: 0, offset: 3, writes: false }],
         }),
         ..Default::default()
     })));
+    if exact {
+        list.set_graphics_root_constants(4, &[0xaaaa, 0x801]);
+    }
     list.draw_instanced(3, 1, 0, 0).unwrap();
+
+    if exact {
+        let _legacy = switch::force_off(switch::TABLE_TEXTURE_INDICES);
+        t.keep_heap_draw_sources(std::iter::once(&list));
+        assert_eq!(heap.shows_at(50), None, "the old scan misses the mesh stage's index");
+    }
+    let _exact = exact.then(|| switch::force(switch::TABLE_TEXTURE_INDICES));
+    if exact {
+        let mut scan = HeapDrawScan::new(t.host.memory());
+        scan.visit_native_list(&t, &list);
+        let (indices, _) = scan.found();
+        assert!(indices.contains(&50));
+        assert!(!indices.contains(&57), "an adjacent word is not a sampled texture index");
+    }
 
     // `pool.va(...)` is an unmapped synthetic title VA backed only by `PoolInfo::base`, so this
     // also exercises `read_title_bytes`'s plain volatile loads through `with_linear_mapping`.

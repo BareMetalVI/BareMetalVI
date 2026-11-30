@@ -83,20 +83,29 @@ static NSString *number(double value, int precision) {
 }
 @end
 
+typedef enum {
+    BMHUDTopLeft, BMHUDTopRight, BMHUDBottomLeft, BMHUDBottomRight
+} BMHUDPosition;
+
 @interface BMStatsHUD : NSView {
     BMCornerButton *_corner;
     NSAttributedString *_machine, *_runtime;
     NSGradient *_accent;
     NSAttributedString *_frames, *_cpu, *_ram, *_cpuLabel, *_ramLabel;
-    double _load, _used, _total, _previousTime, _previousCPU;
-    BOOL _compact;
+    NSArray<NSLayoutConstraint *> *_positionConstraints;
+    BMHUDPosition _position;
+    double _fps, _load, _used, _total, _previousTime, _previousCPU;
+    BOOL _compact, _minimal;
 }
 - (void)sample:(double)fps;
+- (void)setMinimal:(BOOL)minimal;
+- (void)setPosition:(BMHUDPosition)position;
 @end
 
 @implementation BMStatsHUD
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(NSPoint)point {
+    if (_minimal) return nil;
     NSView *hit = [super hitTest:point];
     return hit == _corner ? hit : nil;
 }
@@ -133,6 +142,30 @@ static NSString *number(double value, int precision) {
     _compact = !_compact;
     [self refresh];
 }
+- (void)setMinimal:(BOOL)minimal {
+    if (_minimal == minimal) return;
+    _minimal = minimal;
+    _corner.hidden = minimal;
+    [self setFrameRate:_fps];
+    [self refresh];
+}
+
+- (void)setPosition:(BMHUDPosition)position {
+    if (_positionConstraints && _position == position) return;
+    if (_positionConstraints) [NSLayoutConstraint deactivateConstraints:_positionConstraints];
+    _position = position;
+    NSView *content = self.superview;
+    BOOL right = position == BMHUDTopRight || position == BMHUDBottomRight;
+    BOOL bottom = position == BMHUDBottomLeft || position == BMHUDBottomRight;
+    _positionConstraints = @[
+        right ? [self.rightAnchor constraintEqualToAnchor:content.rightAnchor constant:-10]
+              : [self.leftAnchor constraintEqualToAnchor:content.leftAnchor constant:10],
+        bottom ? [self.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-10]
+               : [self.topAnchor constraintEqualToAnchor:content.topAnchor constant:10],
+    ];
+    [NSLayoutConstraint activateConstraints:_positionConstraints];
+}
+
 - (void)sample:(double)fps {
     NSProcessInfo *process = NSProcessInfo.processInfo;
     double now = process.systemUptime;
@@ -151,13 +184,15 @@ static NSString *number(double value, int precision) {
 }
 - (BOOL)setFrameRate:(double)fps {
     if (fps < 0) fps = NAN;
-    NSColor *color = rgb(fps < 15 ? 0xffada4 : fps < 30 ? 0xffdc92 : 0x93ffe7, 1);
+    _fps = fps;
+    NSColor *color = _minimal ? NSColor.whiteColor :
+        rgb(fps < 15 ? 0xffada4 : fps < 30 ? 0xffdc92 : 0x93ffe7, 1);
     NSString *digits = number(fps, 1);
     if (_frames && [_frames.string isEqualToString:[digits stringByAppendingString:@" FPS"]] &&
         [[_frames attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL] isEqual:color]) {
         return NO;
     }
-    NSMutableAttributedString *frames = [label(digits, 24, color, YES) mutableCopy];
+    NSMutableAttributedString *frames = [label(digits, _minimal ? 13 : 24, color, YES) mutableCopy];
     [frames appendAttributedString:label(@" FPS", 13, color, YES)];
     if (frames.size.width != _frames.size.width) [self invalidateIntrinsicContentSize];
     _frames = frames;
@@ -167,15 +202,18 @@ static NSString *number(double value, int precision) {
     double fraction = _used / _total;
     NSColor *cpuColor = rgb(_load >= 90 ? 0xff9c9c : _load >= 75 ? 0xffd295 : 0xaad8ff, 1);
     NSColor *ramColor = rgb(fraction >= .9 ? 0xffacd1 : fraction >= .75 ? 0xffe6a3 : 0xeac2ff, 1);
-    _cpu = label([number(_load, 0) stringByAppendingString:@"%"], _compact ? 22 : 13, cpuColor, YES);
-    NSString *ram = _compact ? number(_used, 1) :
+    _cpu = label([number(_load, 0) stringByAppendingString:@"%"], _compact && !_minimal ? 22 : 13,
+                 _minimal ? NSColor.whiteColor : cpuColor, YES);
+    NSString *ram = _compact || _minimal ? number(_used, 1) :
         [NSString stringWithFormat:@"%@ / %@", number(_used, 1), number(_total, 1)];
-    _ram = label([ram stringByAppendingString:@" GB"], _compact ? 22 : 13, ramColor, YES);
+    _ram = label([ram stringByAppendingString:@" GB"], _compact && !_minimal ? 22 : 13,
+                 _minimal ? NSColor.whiteColor : ramColor, YES);
     [_corner setAccessibilityLabel:_compact ? @"Expand statistics" : @"Collapse statistics"];
     [self invalidateIntrinsicContentSize];
     self.needsDisplay = YES;
 }
 - (NSSize)intrinsicContentSize {
+    if (_minimal) return NSMakeSize(ceil(_frames.size.width + _cpu.size.width + _ram.size.width) + 32, 22);
     CGFloat width;
     if (_compact) {
         width = _frames.size.width + _cpu.size.width + _ram.size.width + 24;
@@ -188,9 +226,23 @@ static NSString *number(double value, int precision) {
 }
 - (void)layout {
     [super layout];
+    if (_minimal) return;
     _corner.frame = NSMakeRect(NSWidth(self.bounds)-32, NSHeight(self.bounds)-32, 32, 32);
 }
 - (void)drawRect:(NSRect)dirty {
+    if (_minimal) {
+        [NSGraphicsContext saveGraphicsState];
+        NSShadow *shadow = [NSShadow new];
+        shadow.shadowColor = NSColor.blackColor;
+        shadow.shadowOffset = NSMakeSize(0, -1);
+        shadow.shadowBlurRadius = 2;
+        [shadow set];
+        [_frames drawAtPoint:NSMakePoint(2, 2)];
+        [_cpu drawAtPoint:NSMakePoint(16 + _frames.size.width, 2)];
+        [_ram drawAtPoint:NSMakePoint(30 + _frames.size.width + _cpu.size.width, 2)];
+        [NSGraphicsContext restoreGraphicsState];
+        return;
+    }
     [rgb(0x453e53, .86) setFill];
     NSRectFillUsingOperation(self.bounds, NSCompositingOperationSourceOver);
     [_accent drawInRect:NSMakeRect(10, 0, NSWidth(self.bounds)-20, 2) angle:0];
@@ -218,13 +270,18 @@ void *bm_stats_attach(NSWindow *window) {
     BMStatsHUD *hud = [[BMStatsHUD alloc] initWithFrame:NSZeroRect];
     hud.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:hud];
-    [NSLayoutConstraint activateConstraints:@[
-        [hud.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:10],
-        [hud.topAnchor constraintEqualToAnchor:content.topAnchor constant:10]
-    ]];
+    [hud setPosition:BMHUDTopLeft];
     return (__bridge void *)hud;
 }
 
 void bm_stats_update(void *hud, double fps) {
     [(__bridge BMStatsHUD *)hud sample:fps];
+}
+
+void bm_stats_set_minimal(void *hud, int minimal) {
+    [(__bridge BMStatsHUD *)hud setMinimal:minimal != 0];
+}
+
+void bm_stats_set_position(void *hud, int position) {
+    [(__bridge BMStatsHUD *)hud setPosition:position];
 }
