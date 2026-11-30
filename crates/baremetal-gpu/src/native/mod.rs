@@ -41,6 +41,8 @@ pub mod descriptors;
 pub mod freed;
 mod entries;
 #[cfg(target_os = "macos")]
+pub(crate) mod ambient;
+#[cfg(target_os = "macos")]
 pub(crate) mod glue;
 #[cfg(target_os = "macos")]
 pub(crate) mod rec_trace;

@@ -617,6 +617,7 @@ pub(super) fn fast_recording_allowed() -> bool {
         && skipping().is_none()
         && !super::rec_trace::is_enabled()
         && !super::ic_trace::is_enabled()
+        && !super::ambient::on()
         && !tracing_record_writers()
         && record_writers_of().is_none()
         && !crate::list::trace_dispatch_flags()
@@ -3806,6 +3807,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
     with_compute_dispatch(this, 1, &how, ComputeDispatch::Groups, ComputeDispatch::translate, |t, l, pso, _| {
         match pso {
             Pipe::Compute(pso) => {
+                let previous_len = l.list.cmds_len();
                 trace_record_dispatch(t, l, "ran");
                 trace_compute_root(t, l, [x, y, z]);
                 if pass_on() {
@@ -3820,6 +3822,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                     tracing::warn!(error = %e, "dispatch");
                 }
                 super::ic_trace::after(t, l, &pso);
+                super::ambient::after(l, previous_len, Some(&pso), [x, y, z].contains(&0));
             }
             p => {
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
@@ -5054,6 +5057,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
     with_compute_dispatch(this, 1, &how, ComputeDispatch::Threads, ComputeDispatch::translate, |t, l, pso, _| {
         match pso {
             Pipe::Compute(pso) => {
+                let previous_len = l.list.cmds_len();
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", true, 1);
                 }
@@ -5065,6 +5069,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
                     tracing::warn!(error = %e, "dispatch of thread counts");
                 }
                 super::ic_trace::after(t, l, &pso);
+                super::ambient::after(l, previous_len, Some(&pso), threads.contains(&0));
             }
             p => {
                 dropped_for("a dispatch of thread counts without a host compute pipeline", refused_why(&p));
@@ -5496,6 +5501,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
         return;
     }
     with_list(this, |t, l| {
+        let previous_len = l.list.cmds_len();
         let made = graphics(t, l, false, false, 1);
         if flow_capturing() {
             trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("draw vertices {vertices} instances {instances} first {first} first_instance {first_instance}"));
@@ -5523,6 +5529,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
                 Ok(()) => {
                     ENCODED.fetch_add(1, Ordering::Relaxed);
                     trace_present_draw(t, l);
+                    super::ambient::after(l, previous_len, None, false);
                     l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
                 }
                 Err(e) => tracing::warn!(error = %e, "draw"),
@@ -5545,6 +5552,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
         return;
     }
     with_list(this, |t, l| {
+        let previous_len = l.list.cmds_len();
         let one = l.topology == 17 && one_rect_indices(l);
         let made = graphics(t, l, false, one, 1);
         if flow_capturing() {
@@ -5557,6 +5565,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
                     Ok(()) => {
                         ENCODED.fetch_add(1, Ordering::Relaxed);
                         trace_present_draw(t, l);
+                        super::ambient::after(l, previous_len, None, false);
                         l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
                     }
                     Err(e) => tracing::warn!(error = %e, "indexed rectangle draw"),
@@ -5577,6 +5586,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
                 Ok(()) => {
                     ENCODED.fetch_add(1, Ordering::Relaxed);
                     trace_present_draw(t, l);
+                    super::ambient::after(l, previous_len, None, false);
                     l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
                 }
                 Err(e) => tracing::warn!(error = %e, "indexed draw"),
@@ -5622,6 +5632,7 @@ pub(crate) fn execute_indirect(
             with_compute_dispatch(this, max, "indirect", ComputeDispatch::Groups, ComputeDispatch::translate, |t, l, pso, lookup_started| {
                 match pso {
                     Pipe::Compute(pso) => {
+                        let previous_len = l.list.cmds_len();
                         let timing = lookup_started.map(|start| (start, std::time::Instant::now()));
                         let _timed = Defer(|| {
                             if let Some((start, found)) = timing {
@@ -5681,6 +5692,7 @@ pub(crate) fn execute_indirect(
                             }
                         }
                         super::ic_trace::after(t, l, &pso);
+                        super::ambient::after(l, previous_len, Some(&pso), false);
                     }
                     p => {
                         // A zero maximum records no dispatch, so it cannot consume the hash's snapshot.
