@@ -3493,6 +3493,22 @@ impl<'a> Lower<'a> {
                     _ => Err(NOT),
                 };
             }
+            Operand::Const(253) => {
+                let x = inst.read(Reg::Scc).ok_or(NOT)?;
+                return match self.vals.get(&x) {
+                    Some(&Val::I32(x)) => Ok(x),
+                    Some(&Val::Bit(b)) if make => {
+                        let at = match self.def_block.get(&x) {
+                            None => self.s.entry,
+                            Some(&db) => self.tail[db].unwrap_or(self.cur),
+                        };
+                        Ok(self.s.m.cast(at, Cast::ZExt, b, self.s.t.i32))
+                    }
+                    Some(&Val::Bit(_)) => Ok(self.s.m.i32(0)),
+                    None if !make => Ok(self.s.m.i32(0)),
+                    _ => Err(NOT),
+                };
+            }
             Operand::Const(c) => crate::resource::inline(c).ok_or(NOT)?,
             Operand::Literal(x) => x,
             _ => return Err(NOT),
@@ -4132,20 +4148,33 @@ impl<'a> Lower<'a> {
             let first = bits.next().unwrap_or(Unknown);
             return if bits.all(|x| x == first) { first } else { Unknown };
         };
+        // The dword of a 64-bit scalar op `v` is (its high one, in a 32-lane program, is its own
+        // register: `structure::Lanes::pair_dword`): the operands' same dword decides it.
+        let h = match &inst.fields {
+            Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. }
+                if inst.name().ends_with("_b64") && inst.write(Reg::S(code + 1)) == Some(v) =>
+            {
+                1
+            }
+            _ => 0,
+        };
         let operand = |o: Option<&Operand>| -> LeftBit {
             match o {
                 Some(&Operand::Scalar { code, .. }) if code == EXEC || code == EXEC + 1 => Zero,
-                Some(&Operand::Scalar { code, .. }) => match inst.read(Reg::S(code)) {
+                Some(&Operand::Scalar { code, .. }) => match inst.read(Reg::S(code + h)) {
                     Some(x) => self.left_bit(x, body, assumed, depth + 1),
                     None => Unknown,
                 },
+                // Inline constants sign-extend to 64 bits.
                 Some(&Operand::Const(k)) => match crate::resource::inline(k) {
                     Some(0) => Zero,
                     Some(u32::MAX) => One,
+                    Some(x) if h == 1 && (x as i32) < 0 && (128..=208).contains(&k) => One,
+                    Some(_) if h == 1 && (128..=208).contains(&k) => Zero,
                     _ => Unknown,
                 },
-                Some(&Operand::Literal(0)) => Zero,
-                Some(&Operand::Literal(u32::MAX)) => One,
+                Some(&Operand::Literal(0)) if h == 0 => Zero,
+                Some(&Operand::Literal(u32::MAX)) if h == 0 => One,
                 _ => Unknown,
             }
         };
@@ -7895,9 +7924,45 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // A 32-lane program working on two registers at once with a 64-bit scalar op (`s_mov_b64`
+        // of a compare's mask beside a float, as `structure::Lanes::pair_dword` reads it, or a
+        // swap of such a pair by `s_xor_b64`): each dword is its own register (issue #12). In
+        // compute (`MaskData::Console`) a mask's number is the console's (a ballot on its lanes),
+        // so both dwords are worked out as numbers below, as before the rule, and SCC is of both
+        // (`nonzero`), not of the low dword's mask alone. Elsewhere a move's data dword is moved
+        // as data and its mask dword given no value: it is read as a mask, as any other is, never
+        // as a host ballot's number. The move writes no SCC.
+        let console_move = !self.x.native.wave64
+            && name.ends_with("_b64")
+            && self.mask_data == MaskData::Console
+            && inst.write(Reg::S(EXEC)).is_none()
+            && dst_code.is_some_and(|d| d + 1 < EXEC);
+        if !self.x.native.wave64
+            && name == "s_mov_b64"
+            && !console_move
+            && let Some(d) = dst_code.filter(|&d| d + 1 < EXEC)
+            && let Some(&Operand::Scalar { code: s, .. }) = src.first()
+            && s != NULL
+            && s + 1 < EXEC
+            && let (Some(w0), Some(w1)) = (inst.write(Reg::S(d)), inst.write(Reg::S(d + 1)))
+            && self.is_mask(Some(w0)) != self.is_mask(Some(w1))
+        {
+            for (h, w) in [(0, w0), (1, w1)] {
+                if self.is_mask(Some(w)) {
+                    self.vals.insert(w, Val::Missing(LANE_MASK));
+                } else {
+                    let x = match inst.read(Reg::S(s + h)) {
+                        Some(v) => self.i32_of(v).map_or_else(Val::Missing, Val::I32),
+                        None => Val::Missing("an unread operand"),
+                    };
+                    self.set(Some(w), x);
+                }
+            }
+            return Ok(());
+        }
         if inst.write(Reg::S(EXEC)).is_some()
             || (self.x.native.wave64 && inst.write(Reg::S(EXEC + 1)).is_some())
-            || self.is_mask(lo)
+            || self.is_mask(lo) && !console_move
         {
             if let Some(scc) = scc {
                 // The result is EXEC when written, else the destination.
@@ -14852,10 +14917,9 @@ impl<'a> Lower<'a> {
                     _ => None,
                 }
             };
-            // Whether the edge from `q` into `b` is the one a `s_cbranch_execz` takes
-            // (`s_cmp_eq_u64 exec, 0` and `s_cbranch_scc1` in the IR) with `exec` the EXEC it
-            // tests: that edge brings it empty.
-            let execz_empties = |q: usize, b: usize, exec: Value| -> bool {
+            // Whether the edge from `q` into `b` is the one a `s_cbranch_execz` takes with `exec`
+            // the EXEC it tests.
+            let execz_taken = |q: usize, b: usize, exec: Value| -> bool {
                 let insts = &p.blocks[q].insts;
                 if let Exit::Branch { taken, .. } = p.blocks[q].exit
                     && taken == b
@@ -14871,6 +14935,32 @@ impl<'a> Lower<'a> {
                         if src.get(1).copied().and_then(scalar_constant) == Some(0))
                 {
                     return true;
+                }
+                false
+            };
+            // Whether the edge from `q` into `b` brings `exec` empty: it is the one a
+            // `s_cbranch_execz` takes (`s_cmp_eq_u64 exec, 0` and `s_cbranch_scc1` in the IR)
+            // with `exec` the EXEC it tests, or `q` only relays that edge to `b` (its one way in
+            // is such an edge, and it jumps to `b`; the else part's `s_mov` before an if's
+            // join). Each block of the relay runs only after the skip, and `exec` is one SSA
+            // value, so it is that skip's empty EXEC where the readers see it. A relay block
+            // writes neither half of EXEC: `exec` is the low dword's value, and a wave64 block
+            // setting only `exec_hi` would give the upper lanes back.
+            let execz_empties = |q: usize, b: usize, exec: Value| -> bool {
+                let (mut q, mut b) = (q, b);
+                for _ in 0..8 {
+                    if execz_taken(q, b, exec) {
+                        return true;
+                    }
+                    let keeps_exec = || {
+                        p.blocks[q].insts.iter().all(|i| {
+                            i.write(Reg::S(EXEC)).is_none() && i.write(Reg::S(EXEC + 1)).is_none()
+                        })
+                    };
+                    match p.blocks[q].preds[..] {
+                        [r] if p.blocks[q].exit == Exit::Jump(b) && r != q && keeps_exec() => (q, b) = (r, q),
+                        _ => return false,
+                    }
                 }
                 false
             };
@@ -19225,8 +19315,12 @@ impl<'a> Lower<'a> {
         let exec = inst.read(Reg::S(EXEC)).and_then(|e| st.masks.get(&e));
         let mut fixed = Vec::new();
         let mut undecided = Vec::new();
+        let mut memo = Map::default();
+        let mut split = None;
         for a in st.bools.support(m) {
-            if !self.uniform_atom_on(a, self.cur_ir) {
+            if !self.uniform_atom_on(a, self.cur_ir)
+                && !self.uniform_mask_atom(a, false, &mut memo, &mut split)
+            {
                 let ex = *exec?;
                 if let Some(val) = st.bools.decides(&[(ex, true)], a) {
                     fixed.push((a, val));
@@ -19253,6 +19347,150 @@ impl<'a> Lower<'a> {
             }
         }
         None
+    }
+
+    /// Whether `a` is a wave-uniform lane-mask phi (or, when `in_phi` is set inside a phi's
+    /// incoming arguments, a non-loop-defined [`Self::uniform_atom`] leaf): an `Atom::Phi` at an
+    /// acyclic wave-uniform join ([`Self::uniform_phi_join`]) whose Wave64 high-dword phi matches
+    /// each incoming low dword (`pair_high`) and whose incoming masks are all wave-uniform.
+    fn uniform_mask_atom(
+        &self,
+        a: Atom,
+        in_phi: bool,
+        memo: &mut Map<Value, bool>,
+        split: &mut Option<Set<Value>>,
+    ) -> bool {
+        if in_phi && self.uniform_atom(a) {
+            // An atom defined inside a loop can take different values across iterations when lanes
+            // leave the loop on different passes.
+            let def_on_cycle = match a {
+                Atom::Uniform(u) | Atom::Lane(u) => {
+                    self.def_block.get(&u).is_some_and(|&db| self.on_cycle(db))
+                }
+                _ => false,
+            };
+            return !def_on_cycle;
+        }
+        let Atom::Phi(v) = a else {
+            return false;
+        };
+        if let Some(&ok) = memo.get(&v) {
+            return ok;
+        }
+        if memo.len() >= 32 {
+            return false;
+        }
+        memo.insert(v, false);
+        let Some(&(b, i)) = self.phi_at.get(&v) else {
+            return false;
+        };
+        let split_set = split.get_or_insert_with(|| split_scc(self.x.p, &Set::default()));
+        if !self.uniform_phi_join(b, split_set) {
+            return false;
+        }
+        let phis = &self.x.p.blocks[b].phis;
+        let phi = &phis[i];
+        let high_phi = if self.x.native.wave64 {
+            let Reg::S(c) = phi.reg else {
+                return false;
+            };
+            let Some(h) = phis.iter().find(|q| q.reg == Reg::S(c + 1)) else {
+                return false;
+            };
+            // Reject if any instruction pairs `v` with a different high dword than `h.value`
+            // (e.g. `s_mov_b32 vcc_hi, 0` after the join), since `Lanes::join` names both
+            // `(v, h.value)` and `(v, other_hi)` as `Atom::Phi(v)`.
+            let split_use = self.x.p.blocks.iter().any(|blk| {
+                blk.insts.iter().any(|inst| {
+                    inst.reads.iter().any(|&(r, x)| {
+                        x == v
+                            && matches!(r, Reg::S(rc) if rc
+                                .checked_add(1)
+                                .and_then(|hi_r| inst.read(Reg::S(hi_r)))
+                                .is_some_and(|hi| hi != h.value))
+                    })
+                })
+            });
+            if split_use {
+                return false;
+            }
+            Some(h)
+        } else {
+            None
+        };
+        let st = &self.x.st;
+        let ok = phi.args.iter().enumerate().all(|(n, &arg)| {
+            if let Some(h) = high_phi
+                && self.pair_high(arg) != Some(h.args[n])
+            {
+                return false;
+            }
+            st.masks
+                .get(&arg)
+                .or_else(|| st.other.get(&arg))
+                .is_some_and(|&m| {
+                    st.bools
+                        .support(m)
+                        .into_iter()
+                        .all(|x| self.uniform_mask_atom(x, true, memo, split))
+                })
+        });
+        memo.insert(v, ok);
+        ok
+    }
+
+    /// Whether every lane reaching acyclic join `b` must have entered along the same predecessor
+    /// edge (no single wave-wide assignment to non-split, non-loop-defined `Atom::Uniform` atoms
+    /// allows two distinct predecessor edges to be taken simultaneously, proved via
+    /// [`Bools::share_uniform`]).
+    fn uniform_phi_join(&self, b: usize, split: &Set<Value>) -> bool {
+        let st = &self.x.st;
+        let preds = &self.x.p.blocks[b].preds;
+        if preds.len() < 2 || self.rpo[b] == usize::MAX || self.on_cycle(b) {
+            return false;
+        }
+        let mut edges: Vec<Vec<(Bool, bool)>> = Vec::with_capacity(preds.len());
+        for &q in preds {
+            if self.rpo[q] == usize::MAX {
+                continue;
+            }
+            if self.rpo[q] >= self.rpo[b] || self.on_cycle(q) {
+                return false;
+            }
+            let edge = match st.exits[q] {
+                LaneExit::Jump(t) if t == b => vec![(st.reach[q], true)],
+                LaneExit::Branch { when, taken, not_taken } => {
+                    if taken == b && not_taken == b {
+                        vec![(st.reach[q], true)]
+                    } else if taken == b {
+                        vec![(st.reach[q], true), (when, true)]
+                    } else if not_taken == b {
+                        vec![(st.reach[q], true), (when, false)]
+                    } else {
+                        return false;
+                    }
+                }
+                _ => return false,
+            };
+            edges.push(edge);
+        }
+        let wave64 = self.x.native.wave64;
+        let is_uniform = |a: Atom| {
+            matches!(
+                a,
+                Atom::Uniform(v)
+                    if (!wave64 || !split.contains(&v))
+                        && !self.def_block.get(&v).is_some_and(|&db| self.on_cycle(db))
+            )
+        };
+        for i in 0..edges.len() {
+            for j in (i + 1)..edges.len() {
+                if st.bools.share_uniform(&edges[i], &edges[j], &is_uniform) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Whether `a` holds the same bit in every lane of a console wave: an SCC value, or a
@@ -19489,28 +19727,64 @@ impl<'a> Lower<'a> {
 
     /// The one value every edge into the joins of `phi` brings, through copies (`s_mov`, a
     /// swap's last XOR, an SGPR spill read back): the register holds it on every path, so on
-    /// every lane whichever edge it came by.
+    /// every lane whichever edge it came by. Expands the latest-in-RPO phi on the frontier first,
+    /// stopping as soon as every path collapses to one common dominating value (even if that value
+    /// is itself an earlier phi).
     fn copy_leaf(&self, phi: Value) -> Option<Value> {
         let p = self.x.p;
-        let (mut seen, mut todo, mut leaf) = (Set::default(), vec![phi], None);
-        while let Some(mut a) = todo.pop() {
-            while let Some(c) = self.copy_of(a) {
+        let strip = |mut a: Value| {
+            for _ in 0..64 {
+                let Some(c) = self.copy_of(a) else { break };
                 a = c;
             }
-            if !seen.insert(a) {
-                continue;
+            a
+        };
+        let mut expanded = Set::default();
+        let mut frontier: Vec<Value> = Vec::new();
+        let expand = |v: Value, expanded: &mut Set<Value>, frontier: &mut Vec<Value>| -> bool {
+            let Some(&(b, i)) = self.phi_at.get(&v) else { return false };
+            expanded.insert(v);
+            for &arg in &p.blocks[b].phis[i].args {
+                let a = strip(arg);
+                if !expanded.contains(&a) && !frontier.contains(&a) {
+                    frontier.push(a);
+                }
             }
+            true
+        };
+        let Some(&(phi_b, _)) = self.phi_at.get(&phi) else {
+            return Some(strip(phi));
+        };
+        expand(phi, &mut expanded, &mut frontier);
+        while frontier.len() > 1 {
             // shortcut: a bounded web, as `Lanes::unchanged` (spilled registers' joins are small).
-            if seen.len() > 64 {
+            if expanded.len() >= 64 {
                 return None;
             }
-            match self.phi_at.get(&a) {
-                Some(&(b, i)) => todo.extend(p.blocks[b].phis[i].args.iter().copied()),
-                None if leaf.is_none_or(|x| x == a) => leaf = Some(a),
-                None => return None,
-            }
+            let next = frontier
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &v)| {
+                    let &(b, _) = self.phi_at.get(&v)?;
+                    Some((idx, self.rpo[b]))
+                })
+                .max_by_key(|&(_, r)| r);
+            let (idx, _) = next?;
+            let v = frontier.swap_remove(idx);
+            expand(v, &mut expanded, &mut frontier);
         }
-        leaf
+        let &[root] = frontier.as_slice() else { return None };
+        // A surviving root must strictly precede `phi` in RPO so it dominates every expanded join
+        // and never comes from a same-block cycle or unreachable block.
+        let root_block = self
+            .phi_at
+            .get(&root)
+            .map(|&(b, _)| b)
+            .or_else(|| self.def_site(root).map(|(b, _)| b));
+        if root_block.is_some_and(|rb| self.rpo[rb] >= self.rpo[phi_b]) {
+            return None;
+        }
+        Some(root)
     }
 
     /// The value `v` copies (`s_mov`, a swap's last XOR, an SGPR spill read back), if it is a copy.
@@ -19870,6 +20144,13 @@ impl<'a> Lower<'a> {
                 let arg = p.blocks[b].phis[i].args[n];
                 if self.phi_at.contains_key(&arg) {
                     work.push((arg, k));
+                } else if matches!(self.vals.get(&arg), Some(Val::Missing(_)))
+                    && let Some(leaf) = self.copy_leaf(v)
+                    && self.phi_at.contains_key(&leaf)
+                {
+                    // `copied_number` may resolve this missing edge from `leaf`; keep `leaf`'s own
+                    // edges live so `fill_phis` validates and fills it rather than defaulting to 0.
+                    work.push((leaf, k));
                 } else if kept {
                     // A guarded write's result: its lanes outside every guard on the chain
                     // bring the phi it kept (#5), and only those lanes read that phi's edges.

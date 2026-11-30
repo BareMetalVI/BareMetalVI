@@ -873,6 +873,25 @@ a cycle. Of the 9,995 dumped pixel programs, 273 more translate (7,606 to 7,879)
 24 lane-mask joins stay refused (285 before); the vertex corpus is unchanged. Test:
 `emit::gfx_refusal_tests::a_pixel_program_joins_data_an_else_part_clears_with_its_exec`.
 
+**An EXEC skip through an else part (#11, 30 November).** The edge an `s_cbranch_execz` takes
+brings an empty EXEC, so a joined mask read only ANDed with that EXEC needs nothing from it
+(`execz_empties` in `Lower::unneeded_edges`). That held only when the skip jumped straight to the
+join. When the if has an else part, the skip lands on the else block, which (with no EXEC write of
+its own) falls into the join, and the edge into the join comes from that block. Now the check
+walks back through such relay blocks: each has the one way in, jumps to the next, and the EXEC the
+reader sees is the same SSA value the skip tested, so it is still empty. No relay block may write
+either half of EXEC: the readers' EXEC is the low dword's value, and in a wave64 program a block
+that sets only `exec_hi` would leave it the same while giving the upper lanes back. This is not a guess: an
+AND with an empty EXEC is 0 whatever the other operand holds. A block that writes EXEC makes it
+another value, and the edge stays needed. It is the shape of most of the world compute programs
+refused as "a descriptor read only as data": a sampler loaded from the sampler heap in one if
+leaves its dwords in a register a later if uses as a mask, and the skips of the later ifs bring
+those dwords to the joins (`BAREMETAL_STALE_JOINS` guessed 0 there). Sweep of the 40,644-container
+corpus against `dev` a84366f5: 115 more compute programs translate (506 to 391 refused), 34 of them refused in recent world runs, 0 regressions. 361 outputs change: lane-mask joins whose skip edge got a number's lane bit or a restored spill now get 0 there, which the AND with the empty EXEC hides. Tests:
+`gfx_refusal_tests::a_join_read_only_with_exec_needs_nothing_from_an_exec_skip_through_an_else_part`,
+`an_else_part_that_rewrites_exec_still_needs_the_data`,
+`an_else_part_that_rewrites_only_exec_hi_still_needs_the_data`.
+
 A join of SGPR data whose every edge brings copies of one value is that value, whatever edges
 the lanes took (`Lower::copy_leaf`, `copied_number`): the copies followed are `s_mov`, a swap's
 last XOR (`structure::xored_back`) and a spill read back that the structure proved is the same
@@ -2516,6 +2535,67 @@ Verified:
 - Full corpus sweep (40,648 containers, against `dev` `5094c66b`): **35 newly translated** (39,649 -> 39,684 ok; 999 -> 964 refused; all 35 are wave64 128-lane mesh programs and all 35 convert cleanly via Apple MSC), **0 regressions**, **0 refusal changes**, **7,208 changed outputs** (all 7,208 accounted for: 6,911 mesh programs with both constant-`EXEC` branch and guarded post-barrier `ds_read_b32 -> v_readfirstlane_b32`, including 6 newly translated on `dev` by #279; 203 mesh programs with guarded post-barrier `ds_read_b32 -> v_readfirstlane_b32`; 34 mesh programs with guarded constant-address `ds_read_b32`; 49 compute programs with constant-`EXEC` branches; 11 compute programs with predicated/guarded constant-address `ds_read_b32`; all 60 changed compute + 40 sampled changed mesh programs verified 100/100 via Apple MSC).
 - Tests: `structure::tests::nonzero_constant_exec_branch_is_not_per_lane`, `emit::graphics::tests::a_mesh_program_reading_first_lane_behind_a_constant_execz_branch_translates`, `emit::export_tests::guarded_post_barrier_lds_first_lane_read_in_wave_divergent_mesh_block_needs_no_wave_op` (including negative same-phase check), and real Metal GPU test `baremetal-gpu` `native::tests::mesh_tests::a_two_wave_meshlet_reads_wave0_counts_behind_const_execz` (344/344 lit pixels across 8 runs).
 
+## 64-bit scalar ops on two 32-bit registers, and masks swapped in half by half (#12)
+
+The title's programs sometimes work on two SGPRs at once with a 64-bit scalar op, where each dword is its own register. These rules follow the ISA's per-dword meaning of those ops, so they guess nothing about the console:
+
+1. **A 32-lane program's `s_mov_b64`** (`structure::Lanes::pair_dword`). An example is `s_mov_b64 s[24:25], s[58:59]` moving a compare's mask beside a float, or two masks.
+   - Each destination dword is a copy of the source's same dword, so a copied mask is that mask, as an `s_mov_b32` copy already was.
+   - Before, `Lanes::sop` took only `_b32` ops in a 32-lane program, so such a dword was `Atom::Opaque`. A pixel program then refused it ("an opaque lane mask"), and a compute program rebuilt the mask's number by ballots and tested its own bit of it.
+   - Only the move is taken. The bitwise 64-bit ops set SCC from both dwords, which a mask of one dword does not give (a-sheff's review, #339), and only the move was found in use across the 307 world-corpus programs the first form of the rule touched.
+2. **Moving a mask and data by one `s_mov_b64`** (`Lower::sop`) in pixel, vertex and mesh programs.
+   - The data dword is moved as data.
+   - The mask dword is given no value, so it is read as a mask, as any other is, and never as a host ballot's number.
+   - Before, with the mask in the low dword, the whole move was refused as a mask op, and the float became "a lane mask read as data".
+3. **In compute, a 32-lane 64-bit scalar op that writes no EXEC** (`Lower::sop`, `console_move`).
+   - Both dwords are worked out as numbers, and SCC is of both. With the console's lanes, a mask's number is the console's (a ballot on its lanes).
+   - Before, such an op was refused whole once its low dword was a mask. Its dwords lost their numbers, and its SCC was the low dword's mask alone.
+   - Without this, rule 1 regressed one world program (`1f55cd2d`). There, a pair of masks moved by `s_mov_b64` is swapped with VCC by three `s_xor_b64`, and the swapped high dword, a copy of a mask, is read only as a number.
+4. **A wave64 mask moved into VCC half by half** (`Lanes::unwrap_half_step`): the low dword is moved by `s_mov_b32` and the high one swapped in by three `s_xor_b32`. The swap's last XOR gives back the dword swapped out (`structure::xored_back`), so it is followed as the move is.
+5. **`Lower::left_bit`** evaluated a 64-bit op's high destination dword from the operands' low dword. It now reads the same dword: inline constants are sign-extended, and a literal's high dword is not known.
+
+Swept on the 40,617-container world corpus against `dev` ecf0c5fe (paired waves on).
+
+**50 newly translated, 0 regressions.** Refusals go from 503 to 453.
+- 32 pixel programs refused as "an opaque lane mask": 21 through rule 1, 4 through rules 1 and 2, and 7 through rule 4.
+- 15 pixel programs refused as "a lane-mask join of an untracked mask: a value the translation could not make": 13 through rule 1, 2 through rule 4.
+- 2 compute programs refused as "a lane mask read as data", through rules 1 and 3 together: an `s_mov_b64` of a mask beside data that a swap of masks by `s_xor_b64` follows.
+- 1 compute program refused as "a descriptor read only as data", through rule 1.
+
+**2 now stop at another reason**, both pixel, through rule 4: from "a lane-mask join of an untracked mask: data, on the host's lanes" to "a lane mask read after a loop its lanes leave at different passes".
+
+**350 outputs changed.** Each was attributed by sweeping with one change switched off; none comes from rule 5.
+
+| programs | stage | rules | what changed |
+|---:|---|---|---|
+| 329 | compute | 1 and/or 3 (6 from rule 3 alone) | see below |
+| 18 | pixel | 1 | a dword of an `s_mov_b64` read as a mask is now the source's mask, where it was an opaque number refused or tested per lane |
+| 3 | pixel, vertex | 4 | the same, for a mask moved and swapped into VCC half by half |
+
+In the 329 compute programs, a mask dword moved by `s_mov_b64` is read as the source's mask rather than as its own bit of a rebuilt ballot number, and a 64-bit op whose low dword is a mask now also gets each dword's number and SCC of both. The 6 compute programs changed by rule 3 alone hold `s_xor_b64` swaps of mask pairs only. Their dwords had no number before and were read only as masks, so they now get numbers as well.
+
+Metal value tests check that these new forms give the console's results. That each changed output is the same computation as before is reasoned here, not tested: a ballot on the console's lanes is that mask's register value bit for bit, and a compare's mask holds 0 outside the EXEC it was made under, as the console's register does.
+
+**Apple's converter:** the DXIL of all 400 programs newly translated or changed converts with `metal-shaderconverter`, with 0 failures.
+
+**How the new programs translate.** Join fills were logged on both trees, and each arm the new programs use that base never reached was recorded.
+- Most reach the edge whose value was missing through a now-tracked mask, or through the proof-based arms: unneeded edges, a lane function the structure knows, a uniform join's number.
+- 12 of the 50 also reach the existing `no_mask_lane_on_edge` rule ([native-host.md](native-host.md), "Three more forms of a per-lane join", partly a guess), now that the other edges' masks are tracked. No new guess is made.
+- `9fa6bb5d` (compute, "a descriptor read only as data" on base) translates because a now-tracked mask makes the edge that brought the descriptor dword unneeded.
+
+**Loop check.** A mask dword given a number by rule 3 is read as that number before `Lower::left_loop_mask` runs. Probed over the 400 programs: 20 hold such a read where that check would refuse the mask, and all 20 did so on base too, so that is not this change (#12, reported there). The two programs newly translated through rule 3 have none.
+
+Tests:
+- `emit::gfx_refusal_tests::a_32_lane_pixel_program_moving_a_mask_and_data_at_once_translates` (fails without rule 1 or rule 2).
+- `emit::gfx_refusal_tests::a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_translates` (fails without rule 4).
+- `structure::tests::a_32_lane_move_of_two_registers_copies_each_dword_and_bitwise_ops_stay_opaque`.
+- On Metal, in `baremetal-gpu`:
+  - `addr_tests::a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn`, where each colour channel checks one dword;
+  - `addr_tests::a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn` (pixel programs run as 32-lane host waves, so it checks that VCC is the compare's mask);
+  - `split_wave_tests::a_32_lane_pair_of_masks_swapped_with_vcc_keeps_each_dword` (the shape of `1f55cd2d`, refused without rule 3);
+  - `split_wave_tests::a_32_lane_scc_of_a_64_bit_op_on_a_mask_and_data_is_of_both_dwords` (in compute, `s_and_b64` and `s_not_b64` with a low dword of 0 and a high one that is not: SCC 1, as rule 3 works them out). It passes without this change too. Rule 1 takes only the move, so it never makes a bitwise op's low dword a mask, and in pixel programs such a dword read as a mask is refused today, so no test can read it there.
+- Rule 5 has no test of its own and changes no output in the corpus.
+
 ## On/off switches (#276)
 
 An on/off `BAREMETAL_*` switch is read by `baremetal_core::env_on!` (once per call site) or `baremetal_core::env_on(name)`. A non-zero number is on (`1`, `2`, `12`; whitespace ignored). Unset, empty and `0` are off. Any other value (`yes`, `true`, `12x`) leaves the switch at its default and prints one warning per variable on stderr: `baremetal: NAME="yes" is not a switch value (use 1 for on, 0 or unset for off); keeping it off`. Before, 24 sites compared the value with `"1"`, so `BAREMETAL_PASS_TIMING=12` and a typo looked the same as a switch that found nothing. `baremetal_core::env_flag(name, default)` is the same for a switch that is on by default (the texture switches `BAREMETAL_PLACED_SHARE` and the like): unset leaves the default, `0` or empty turn it off. One change there: an empty value used to leave a default-on texture switch on, and now turns it off, like `0`. Switches whose value means more than on/off keep their own reading: `BAREMETAL_TRACE_RECORDS` (`1` means every pipeline, otherwise a list of hashes), the `1` token in the bake list (`textures/bake.rs`), and `BAREMETAL_TITLE_QOS` (`frame`, `all` or `1`). Tests: `switch::tests` in `baremetal-core`.
@@ -2543,6 +2623,17 @@ Why the paired form is exact where it accepts a program (these are the checks it
 - Compute corpora, swept against `dev` 1bdb9cf2 (with #291 and #322), compute programs only, since the change gates on compute: r81 (2,763 programs) has **31** changed outputs and r57 (2,761) has **20** (1 in both). Neither has a regression or a newly refused program. Every changed output equals the one the same `dev` tree gives with `--no-comm-waves`. By construction it is `lockstep::retry`'s paired output, because the paired attempt returns nothing else that could differ from `dev`: an `emit_fast` success there is the fast path `dev` takes too. The changed programs use only plain LDS reads and writes (`ds_read*`, `ds_write*`, `ds_swizzle_b32`) and no atomics. In r81, 21 are acyclic and 10 have loops, with groups of 128 to 1,024 threads. The 4 programs the paired form refuses for an uneven `s_barrier` are unchanged, and so are the programs with atomics, LDS atomics included. Jason's House's exposure program `92298455bb30ed0e` is not among them; its output is unchanged.
 - After, headless, on the same route and switches with fresh copies, build a9b23fe8. Its output for `b0095eb50222e808` is the same as this rule's (fingerprint `261e96f09b8c17d8`). `b0095eb50222e808` drops out of the top 40 (each of its windows is under the 40th program's 9 ms), so it costs under ~0.4 ms a dispatch, against 10.86 ms. Total GPU time is 34.7 s against 36.6 s in the last 20 windows, last frame 2,298 against 2,179, 0 GPU errors, and the same refusals as `dev`. An earlier windowed A/B (build ea36d228, all 89 programs) showed the same picture as `dev` in matched scenes. Both runs translated cold, so the fps figures are approximate.
 - Test (Metal): `split_wave_tests::a_group_sharing_lds_takes_the_paired_form_before_the_communicating_schedule`. In a group of four console waves sharing LDS across a title barrier and then reading a first lane behind an EXEC branch, the host's translation is the paired one, and both forms give the console's values. `split_wave_tests::a_group_sharing_lds_with_an_atomic_keeps_the_communicating_schedule`: the same program with a `ds_append`, and with a `ds_add_u32` (an LDS atomic that the earlier name test missed), keeps the schedule.
+
+## Span refresh: null views and span entries only where something changed
+
+`NativeHost::refresh_spans` runs at the start of every submission and does its work once per change of the pool table, which the world makes before nearly every submission. Two of its steps did the same work at every such change, whatever had changed:
+
+- **Null views.** Every heap entry left with the null view because its buffer view's memory was not mapped (`NativeHeap::unmapped`, at most 4,096 a heap) was mirrored again, and almost all of them failed again. `NativeHeap::unmapped` now keeps each entry's view range, and an entry is tried again only when the pool table's change log (`PoolTable::changed_since`, as `follow_title_pages` and the pool-alias refresh use it) has a change over that range, rounded out to the title's 64 KiB pages (what `span` and `title_alias` look at). All of them are still tried when the log does not reach back to the last look, at the first look, and after the host registered a buffer in its own memory (`register_own_buffer`), which `own_buffer` may now resolve such a range through. A null-view entry resolves through the mappings over its own range and the host's own buffers only, so an entry with neither changed fails again as it did.
+- **Span entries.** Finding the entries that show an old span buffer went through every entry in `NativeHeap::spanned` (dense pages over the whole heap). An entry names the span buffer it was given, so it can name an old one only after a span was made again (`span`, counted by `spans_made`) or after a span's layout went stale in this look. The last look already wrote again every entry that named an older buffer. With neither, the entries are not gone through (`spans_looked`, which is taken before the mirrors of a look because those can make spans again).
+
+Measured before, on a diagnostic build of `dev` (M4 Pro 48 GB, Series S, 1280x720, upscaler 6, headless on the newgame2 route, `BAREMETAL_TRACE_FRAME_TIME=1 BAREMETAL_PROBE_PER_FRAME=1`, 889 world frames of 2,500 draws or more): `refresh_spans` took 7.4 ms median and 10.5 ms mean a world frame, in about 2 looks a frame. Of that, the null-view retries took 2.0 ms median and 5.4 ms mean (411 entries a frame on average; 98% failed again, and about 1% were over a range the log had changed), and going through about 8,600 span entries took 3.4 ms median and 3.2 ms mean, with about 6 entries a frame written again. The rest is the mirror cache check (0.9 ms) and span layouts (0.7 ms).
+
+Test: `mirror_tests::null_view_entries_are_tried_again_only_where_their_memory_changed`. A remap elsewhere tries no null view and goes through no span entry. A page mapped under three of four null views tries those three, and they resolve. A buffer registered in the host's own memory tries the one left, and it resolves. A page remapped under a span writes its entry again.
 
 ## Page-straddling root-view loads into pool chunk offset 0 (#14, #5)
 
@@ -2669,3 +2760,81 @@ Six Wave64 programs (five vertex-as-mesh `FSPG` stage 0: `0f2e7d548372d843`, `45
 Verified:
 - Full corpus sweep (40,648 containers, `--no-cache -j 4`, against `dev` `079c41ed`): **+6 newly translated** (`39,731 -> 39,737` ok, `917 -> 911` refused; clears all 6/6 `"a select on an untracked mask"` refusals to 0), **0 regressions**, **0 changed outputs**, **0 refusal changes**. All **6/6** newly translated outputs convert cleanly through Apple's Metal Shader Converter (`msc_fail=0`).
 - Tests: `emit::gfx_refusal_tests::two_wave64_masks_sharing_a_low_dword_are_not_taken_for_each_other` (two constant pairs sharing `s10`, `v_cmp` pair in select + carry-in with later `s11` overwrite, and negative refusal for selecting on the re-paired `Atom::Split`), and real Metal GPU execution `baremetal-gpu` `native::tests::split_wave_tests::wave64_paired_masks_sharing_a_low_dword_select_and_carry_accurately_on_metal` (all 64 lanes verified on both programs).
+
+## Trace readbacks of textures made without their top levels
+
+With `BAREMETAL_TEXTURE_DROP_TOP_MIP`, a large sampled texture's host texture has no title level 0
+(or levels 0 and 1, or more where the title has not mapped its top levels). Its level 0 holds
+title level `dropped` at that level's size (`NativeHost::dropped_count`). The trace readbacks read
+host textures by the title's level numbers and sizes, so on such a texture:
+
+- `PASSTEX ... mips_nonzero=[..]` read host level `n` for title level `n`. Each level came back
+  about a quarter filled (`0.250`: the next smaller level, read into a buffer of the title level's
+  size), and the last title level was past the host texture's levels. Metal logged "Specified
+  mipmap level OOB" once for each such texture (14 times in one window of a world run on `dev`
+  079c41ed).
+- The `PASSTEX` image, "flow: late texture" and "flow: late draw texture" and the content trace's
+  host image read host level 0 at the title's level 0 size: the image filled a quarter of the
+  buffer, and the statistics counted the rest as zero.
+
+Now each readback maps title level `n` to host level `n - dropped` and reads it at its own size.
+Two functions do this mapping, and no readback does it by itself: `NativeHost::host_level` (title
+level to host level) and `NativeHost::top_level` (host level 0's title level and size). Callers pass
+the title's size (`Title::title_desc` gives it). The first version of this fix passed the flow
+trace a host size (from `TextureInfo::host_desc`, now removed) and `top_level` halved it again, so a
+1024x1024 texture's 512x512 level 0 was read as 256x256. `host_desc` also counted only the
+setting's dropped levels, not top levels the title had not mapped.
+
+`mips_nonzero` shows a level the host texture lacks as `-`. A `PASSTEX` line of a texture with an
+image gets ` dropped=<n> image=<W>x<H>`: the image is title level `n`, the host texture's level 0.
+The flow lines get `dropped`, and "flow: late texture levels" names title levels.
+
+Tests (`baremetal-gpu`): `native::tests::texture_tests::the_pass_trace_reads_each_title_level_where_the_host_texture_has_it`,
+`native::tests::texture_tests::the_pass_trace_image_of_a_texture_without_its_top_level_is_its_level_1`
+and `native::tests::texture_tests::the_flow_trace_reads_a_texture_without_its_top_level_at_its_host_size`.
+
+## Spilling `src_scc` to a VGPR lane (`v_writelane_b32`, #13)
+
+Three Wave64 mesh programs (`678ca6e4dc2733d9`, `54e78d3a40bf3c11`, `e2761c91f974a6b0`) spill `src_scc` (`Operand::Const(253)`) to a VGPR lane via `v_writelane_b32 vN, src_scc, lane` and restore it later with `v_readlane_b32`. Both `Lanes::spilled` (`crates/baremetal-shader/src/structure.rs`) and `Lower::spill_slot` (`crates/baremetal-shader/src/emit/lower.rs`) looked up `Operand::Const(c)` only in `resource::inline(c)` (which returns `None` for `253`), leaving the restore untracked so `v_readlane_b32` fell through to reading the spill VGPR per-lane (`"a VGPR of spilled SGPRs read per lane"`) or cross-lane (`"a cross-lane operation in a mesh shader"`).
+
+- **`Lanes::spilled`** (`crates/baremetal-shader/src/structure.rs`): maps `Operand::Const(253)` to `Spilled::Value(inst.read(Reg::Scc)?)`, so single-path restores enter `st.restored` and zero-extend `Val::Bit` to `i32` via `i32_of`.
+- **`Lower::spill_slot`** (`crates/baremetal-shader/src/emit/lower.rs`): maps `Operand::Const(253)` to `inst.read(Reg::Scc)`, zero-extending `Val::Bit` at the defining block's tail (or `self.cur` while still inside it) when `make` is set for multi-path spill joins.
+
+Verified:
+- Full corpus sweep (40,648 containers, `--no-cache -j 4`, against `dev` `94acb3bf` / `a84366f5`): **+3 newly translated** (`40,145 -> 40,148` ok, `503 -> 500` refused: `678ca6e4dc2733d9` clearing **1/1** `"a VGPR of spilled SGPRs read per lane"` to 0, and `54e78d3a40bf3c11`, `e2761c91f974a6b0` clearing **2/2** `"a cross-lane operation in a mesh shader"` to 0), **0 regressions**, **0 refusal changes**, **23 changed outputs** (all **23/23** are Wave32 compute programs with `scc_writelane=2, scc_restored=2` that previously lowered the two `src_scc` spills via cross-lane `WaveReadLaneAt` and now resolve them directly through `st.restored`; `HostShader` metadata identical on 23/23, **0 unexplained**). All **26/26** (3 newly translated + 23 changed) convert cleanly through Apple's Metal Shader Converter (`msc_fail=0`).
+- Tests: `emit::graphics::tests::a_mesh_program_reads_back_spilled_src_scc_from_single_and_joined_paths`, and real Metal GPU execution `baremetal-gpu` `native::tests::mesh_tests::a_mesh_program_restores_spilled_src_scc_on_metal`.
+
+
+## Single-half `s_not_b32` on Wave64 lane masks (#13, #12)
+
+Two Wave64 compute programs (`0044833ae66f6413`, `3086c38965b5005e`) implement cross-half `ds_bpermute_b32` by computing `v_cmp_ge_u32 vcc, 31, vN`, inverting only the upper 32 lanes with `s_not_b32 vcc_hi, vcc_hi`, and masking `EXEC` with `s_andn2_b64 exec, s[8:9], vcc`. Because only one half was written by `s_not_b32`, `Lanes::split_wave64` returned `None` and emitted `Atom::Split(vcc_lo)`, refusing both programs as `"an opaque lane mask read with another high dword than its own"`.
+
+- **`Lanes::not_half`, `Lanes::split_wave64`, and `Lanes::derives_mask`** (`crates/baremetal-shader/src/structure.rs`): when `split_pair(k)` does not match both halves, unwraps a single-half `s_not_b32` on `k.1` (or `k.0`) when `(k.0, src)` (or `(src, k.1)`) resolves via `try_known` to `(m, d)`, returning `m ^ Atom::Constant(0xFFFF_FFFF_0000_0000)` (or `m ^ Atom::Constant(0x0000_0000_FFFF_FFFF)`). On host-lane pixel shaders, non-quad-periodic `Atom::Constant` masks continue to be refused by `Lower::atom`.
+
+Verified:
+- Full corpus sweep (40,648 containers, `--no-cache -j 4`, against `dev` `94acb3bf`): **+2 newly translated** (`40,145 -> 40,147` ok, `503 -> 501` refused: `0044833ae66f6413`, `3086c38965b5005e`, clearing all 2/2 `"an opaque lane mask read with another high dword than its own"` refusals to 0), **0 regressions**, **0 changed outputs**, **0 refusal changes**. Both (**2/2**) newly translated outputs convert cleanly through Apple's Metal Shader Converter (`msc_fail=0`).
+- Tests: `structure::tests::single_half_not_resolves_wave64_mask`, and real 64-lane Metal GPU execution `baremetal-gpu` `native::tests::split_wave_tests::wave64_single_half_not_flips_only_that_half_on_metal`.
+
+
+## Wave-uniform mask phis in mesh programs (#13, #12)
+
+Six wave64 vertex-as-mesh programs (`07d71b5447491335`, `0cee05dd9aed1ef6`, `7498fea7b6159359`, `ab4f3b4377059500`, `cd42456d7b5f22b4`, `f14342bf45633406`) compute a wave-uniform lane mask along both arms of an acyclic uniform diamond (`s_cselect_b64 vcc, -1, 0` on one arm and `s_mov_b64 vcc, -1` on the other) and test the joined `Atom::Phi` mask with `s_and_b64 ..., vcc, exec` + `s_mul_i32 ..., 1.0, src_scc`. `Lower::uniform_atom` rejected every `Atom::Phi`, refusing all six as `"a lane mask read as data"`.
+
+- **`Bools::share_uniform`** (`crates/baremetal-shader/src/structure.rs`): read-only memoized OBDD proof checking whether any wave-wide assignment to atoms matching `is_uniform` allows one lane to satisfy `a` and another lane (with possibly different non-uniform atoms) to satisfy `b` (conservatively returns `true` on `MAX_MEET` budget exhaustion).
+- **`Lower::uniform_mask_atom` & `Lower::uniform_phi_join`** (`crates/baremetal-shader/src/emit/lower.rs`): used by `uniform_with_exec` alongside `uniform_atom_on(a, cur_ir)` at the top level (leaving `uniform_atom` unchanged for DPP and inside incoming phi recursion). Accepts an `Atom::Phi(v)` at an acyclic forward join (`!on_cycle(b)`, every reachable predecessor `q` has `rpo[q] < rpo[b] && !on_cycle(q)` with a `Jump(b)` or `Branch` into `b`) where no two predecessor edges can be taken simultaneously in one console wave (`!share_uniform` over non-`split_scc`, non-loop-defined `Atom::Uniform` atoms on Wave64), every Wave64 incoming high-dword phi argument equals `pair_high(lo)` and no instruction pairs `v` with a different high dword, and every incoming mask's support atoms are recursively non-loop-defined wave-uniform atoms (cycle-safe memoized recursion capped at 32 phis).
+
+Verified:
+- Full corpus sweep (40,648 containers, `--no-cache -j 4`, against `dev` `94acb3bf` / `ecf0c5fe`): **+6 newly translated** (`40,145 -> 40,151` ok, `503 -> 497` refused: `07d71b5447491335`, `0cee05dd9aed1ef6`, `7498fea7b6159359`, `ab4f3b4377059500`, `cd42456d7b5f22b4`, `f14342bf45633406`, all `FSPG` stage 0 vertex-as-mesh programs formerly refused as `"a lane mask read as data"`), **0 regressions**, **0 changed outputs**, **0 refusal changes**. All **6/6** newly translated outputs convert cleanly through Apple's Metal Shader Converter (`msc_fail=0`).
+- Tests: `structure::tests::share_uniform_distinguishes_uniform_and_per_lane_joins`, `emit::graphics::tests::a_mesh_program_tests_a_uniform_mask_phi_at_a_uniform_join` (positive uniform diamond plus negative per-lane join, per-lane arm, split-wave `v_readfirstlane_b32` join, loop-enclosed `on_cycle` join, acyclic join fed by loop exits on a loop-defined SCC, and Wave64 rewritten `vcc_hi` before/after join counterexamples), and real Metal GPU execution `baremetal-gpu` `native::tests::mesh_tests::a_mesh_uniform_mask_phi_scales_output_on_metal`.
+
+
+## Common dominating phi in `Lower::copy_leaf` (#13)
+
+Four Wave64 mesh programs (`6f85a72819335f92`, `92543fca3c04c44c`, `cdd24d6936e160f5`, `fd85d9f076cf1f55`) join an earlier scalar phi `P` (with two distinct incoming edges) with a copy of `P` that a divergent arm spilled (`v_writelane_b32` / `v_readlane_b32`) and rotated through two chained three-XOR swaps (`s_xor_b64`) with lane masks. Because per-lane `Lanes` keeps the swapped copies in `st.masks` (protecting divergent scalar joins from per-lane phis), the swapped arm enters the join as `Val::Missing(LANE_MASK)` and relies on `Lower::copied_number` / `Lower::copy_leaf` to prove every incoming edge carries the same value. Previously, `copy_leaf` unconditionally expanded every phi it encountered, splitting the common earlier phi `P` into its own distinct inputs and returning `None` (refused as `"a lane mask read as data"`).
+
+- **`Lower::copy_leaf`** (`crates/baremetal-shader/src/emit/lower.rs`): maintains the frontier of stripped (`copy_of*`) values and expands the latest-in-RPO phi first, stopping as soon as every path collapses to one surviving common root `root` whose defining block strictly precedes `phi` in RPO (`rpo[root_block] < rpo[phi_b]`).
+- **`Lower::live_edges_from`** (`crates/baremetal-shader/src/emit/lower.rs`): when an incoming edge of a live phi holds `Val::Missing(_)` and `copy_leaf` resolves to an earlier phi `leaf`, pushes `(leaf, k)` onto the liveness worklist so `fill_phis` validates and populates `leaf`'s edges instead of defaulting an otherwise-unread `leaf` to `0`.
+
+Verified:
+- Full corpus sweep (40,648 containers, `--no-cache -j 4`, against `dev` `94acb3bf` / `d44716a8`): **+4 newly translated** (`40,145 -> 40,149` ok, `503 -> 499` refused: `6f85a72819335f92`, `92543fca3c04c44c`, `cdd24d6936e160f5`, `fd85d9f076cf1f55`), **0 regressions**, **101 changed outputs** (`90 Cs`, `6 Ps`, `4 Ms`, `1 Vs`; `101/101` have byte-for-byte identical `HostShader` metadata under `sweep --show`, and resolve a `Val::Missing` join edge via `copied_number` to its real common earlier phi instead of falling through to a `0` placeholder or retrying), and **1 refusal-offset shift** (`6980d8d74cd62c61`, still `#11` `"a descriptor read only as data"`, `0x8d84 -> 0x9cd0`). Apple `metal-shaderconverter`: **105/105 ok, 0 failures** across all 4 newly translated and 101 changed shaders.
+- Tests: `emit::graphics::tests::a_mesh_join_of_swapped_copies_of_an_earlier_phi_resolves_to_that_phi` (positive single-arm join to earlier phi, negative genuine two-value join, and positive/negative both-arms-missing `live_edges_from` validation), and real Metal GPU execution `baremetal-gpu` `native::tests::mesh_tests::a_mesh_join_of_swapped_copies_of_an_earlier_phi_preserves_value_on_metal`.

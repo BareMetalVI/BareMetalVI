@@ -184,6 +184,138 @@ fn a_texture_made_without_two_levels_gets_the_levels_below() {
     .unwrap();
 }
 
+/// `BAREMETAL_TRACE_PASSES`: `PASSTEX` reads each title level of a block-compressed texture
+/// (`mips_nonzero`) from the host texture. With `BAREMETAL_TEXTURE_DROP_TOP_MIP` the host texture
+/// has no title level 0, so title level `n` is host level `n - 1`. Read by the title's index, every
+/// level came back a quarter filled and the last was past the host texture's levels (Metal: "Specified
+/// mipmap level OOB"). The dropped level shows as `-`.
+#[test]
+fn the_pass_trace_reads_each_title_level_where_the_host_texture_has_it() {
+    use super::super::textures::force_drop_top_mip;
+    let _drop = force_drop_top_mip();
+    let Some(pool) = pool(9380, 64) else { return };
+    // DXGI 71 (BC1) 1024x1024, three levels: large enough to lose its top level.
+    let res = crate::resource::test_texture_at(pool.va(0), (1024, 1024), 3, 71, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    pool.write(0, &vec![0xA5u8; info.layout.size as usize]);
+    let key = res as usize;
+    let line = with_title(|t| {
+        assert!(t.realize(key));
+        assert_eq!(t.host.dropped_count(key), 1, "made without its top level");
+        t.sync_textures();
+        glue::pass_mips(t, key, &info)
+    })
+    .unwrap();
+    glue::resource_released(res);
+    assert!(line.contains(" mips_nonzero=[-,1.000,1.000] "), "{line}");
+}
+
+/// `PASSTEX`'s image of a texture made without its top level is the host texture's level 0 (the
+/// title's level 1), read at its own size. Read at the title's level 0 size, it filled a quarter
+/// of the image and the rest read as zero.
+#[test]
+fn the_pass_trace_image_of_a_texture_without_its_top_level_is_its_level_1() {
+    use super::super::textures::force_drop_top_mip;
+    let _drop = force_drop_top_mip();
+    let Some(pool) = pool(9381, 384) else { return };
+    // DXGI 28 (RGBA8) 1024x1024, two levels.
+    let res = crate::resource::test_texture_at(pool.va(0), (1024, 1024), 2, 28, Swizzle::SW_64KB_D.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    tile(&pool, 0, &info.layout);
+    let key = res as usize;
+    let (top, w, h, raw) = with_title(|t| {
+        assert!(t.realize(key));
+        t.sync_textures();
+        let tex = t.texture_of(key).unwrap();
+        glue::pass_read(t, key, &tex, [1024, 1024, 1], false, 4)
+    })
+    .unwrap();
+    glue::resource_released(res);
+    assert_eq!((top, w, h, raw.len()), (1, 512, 512, 512 * 512 * 4));
+    for (x, y) in [(0, 0), (511, 0), (0, 511), (511, 511), (256, 300)] {
+        let at = (y * w + x) * 4;
+        assert_eq!(raw[at..at + 4], texel(1, x as u32, y as u32), "at {x},{y}");
+    }
+}
+
+/// The `w`, `h` and `dropped` of each "flow: late draw texture" event.
+struct FlowLines(std::sync::Arc<std::sync::Mutex<Vec<(u64, u64, u64)>>>);
+
+impl tracing::Subscriber for FlowLines {
+    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event() && metadata.target() == "baremetal_gpu::native::glue"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        #[derive(Default)]
+        struct Fields {
+            message: String,
+            w: u64,
+            h: u64,
+            dropped: u64,
+        }
+        impl tracing::field::Visit for Fields {
+            fn record_u64(&mut self, field: &tracing::field::Field, v: u64) {
+                match field.name() {
+                    "w" => self.w = v,
+                    "h" => self.h = v,
+                    "dropped" => self.dropped = v,
+                    _ => {}
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.message = format!("{v:?}");
+                }
+            }
+        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        if fields.message == "flow: late draw texture" {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push((fields.w, fields.h, fields.dropped));
+        }
+    }
+}
+
+/// `BAREMETAL_TRACE_FLOW`: the late readback of a texture made without its top level reads the
+/// host texture's level 0 (the title's level 1) at its own size. The flow trace once took the
+/// host's size and halved it again, and read a 1024x1024 texture's 512x512 level 0 as 256x256.
+#[test]
+fn the_flow_trace_reads_a_texture_without_its_top_level_at_its_host_size() {
+    use super::super::textures::force_drop_top_mip;
+    let _drop = force_drop_top_mip();
+    let Some(pool) = pool(9382, 384) else { return };
+    // DXGI 28 (RGBA8) 1024x1024, two levels.
+    let res = crate::resource::test_texture_at(pool.va(0), (1024, 1024), 2, 28, Swizzle::SW_64KB_D.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    tile(&pool, 0, &info.layout);
+    let key = res as usize;
+    with_title(|t| {
+        assert!(t.realize(key));
+        assert_eq!(t.host.dropped_count(key), 1, "made without its top level");
+        t.sync_textures();
+    })
+    .unwrap();
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    tracing::dispatcher::with_default(&tracing::Dispatch::new(FlowLines(lines.clone())), || glue::flow_read_back_late(key));
+    glue::resource_released(res);
+    let lines = lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(lines, [(512, 512, 1)], "w, h and dropped of each \"flow: late draw texture\"");
+}
+
 /// Held by the tests that count on a texture staying hot: the many submissions of
 /// `a_texture_blank_for_thousands_of_submissions_is_still_probed` and
 /// `hot_textures_cool_by_submissions_even_when_probe_round_is_capped` cool every other test's
@@ -3696,6 +3828,43 @@ fn an_encoder_copy_into_a_level_left_off_gives_the_texture_every_level() {
     assert!(!arrived, "skipped without the switch");
 }
 
+fn setup_placed_compressed_view(
+    t: &mut Title<baremetal_metal::metal::Metal>,
+    pool: &Pool,
+    blocks: &[u8],
+) -> (This, usize, usize) {
+    // DXGI 3 4x4 for unordered access, and a description of DXGI 98 (BC7) 16x16 at the same memory.
+    let object = crate::resource::test_texture_at(pool.va(0), (4, 4), 1, 3, Swizzle::LINEAR.0, 4);
+    let object_info = crate::resource::texture_info(object).unwrap();
+    let bc7 = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 98, Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(bc7).unwrap();
+    let bc7_info = crate::resource::placed_info(pool.va(0), &words).unwrap();
+    glue::resource_released(bc7);
+
+    let obj_key = object as usize;
+    t.texture_created(obj_key, object_info);
+    assert!(t.realize(obj_key));
+    t.sync_textures();
+    let obj_tex = t.texture_of(obj_key).unwrap();
+    t.host.backend.upload_texture(&obj_tex, 0, 0, blocks, 64, 0);
+    t.gpu_written(obj_key);
+
+    let key = crate::native::textures::placed_key(pool.va(0), &words);
+    t.placed_view(pool.va(0), key, 9141, bc7_info, true);
+    (object, obj_key, key)
+}
+
+fn submit_and_wait_isolated(t: &mut Title<baremetal_metal::metal::Metal>, fence_value: u64) {
+    t.ensure_queue(0).unwrap();
+    t.submit(0, vec![(NativeList::default(), vec![])]);
+    t.signal_queue(0, 1, 0, fence_value);
+    let start = std::time::Instant::now();
+    while !t.try_wait(1, 0, fence_value) {
+        assert!(start.elapsed().as_secs() < 10, "the alias copy submission did not complete");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// `BAREMETAL_PLACED_SHARE=1`: a placed BC7 view over the memory of an RGBA32_UINT texture the GPU
 /// writes (one texel a block) cannot share its host texture (Metal views no block-compressed
 /// texture in another format), so the object's texture is copied into the view's after the
@@ -3705,51 +3874,86 @@ fn an_encoder_copy_into_a_level_left_off_gives_the_texture_every_level() {
 fn a_placed_compressed_view_over_plain_texels_the_gpu_writes_gets_them_copied() {
     use super::super::textures::switch;
     let _share = switch::force(switch::SHARE);
-    let Some(pool) = pool(9340, 4) else { return };
-    // DXGI 3 4x4 for unordered access, and a description of DXGI 98 (BC7) 16x16 at the same memory.
-    let object = crate::resource::test_texture_at(pool.va(0), (4, 4), 1, 3, Swizzle::LINEAR.0, 4);
-    let bc7 = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 98, Swizzle::LINEAR.0, 0);
-    let words = crate::resource::texture_desc(bc7).unwrap();
-    glue::resource_released(bc7);
+    let Some((mut t, pool)) = budget_title() else { return };
     let blocks: Vec<u8> = (0..256u32).map(|i| (i * 7 + 1) as u8).collect();
-    with_title(|t| {
-        assert!(t.realize(object as usize));
-        t.sync_textures();
-        let tex = t.texture_of(object as usize).unwrap();
-        t.host.backend.upload_texture(&tex, 0, 0, &blocks, 64, 0);
-        t.gpu_written(object as usize);
-    });
-    let heap = crate::descriptor::test_heap(false, 4);
-    let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
-    with_title(|t| {
-        t.host.heap(HeapKind::Resource, handle, 4).unwrap();
-    });
-    let key = placed_srv(pool.va(0), &words, handle);
-    with_title(|t| {
-        assert!(t.alias_copies.get(&(object as usize)).is_some_and(|(v, _)| v.contains(&key)), "a copy pair");
-        assert!(!std::rc::Rc::ptr_eq(&t.texture_of(key).unwrap(), &t.texture_of(object as usize).unwrap()), "no shared texture");
-    });
-    run_title_list(crate::list::test_list(false, std::ptr::null()));
-    let read = || {
-        with_title(|t| {
-            let tex = t.texture_of(key).unwrap();
-            let mut out = vec![0u8; 256];
-            t.host.backend.read_texture(&tex, 0, 0, &mut out, 64, 256);
-            out
-        })
-        .unwrap()
+    let (object, obj_key, key) = setup_placed_compressed_view(&mut t, &pool, &blocks);
+
+    assert!(t.alias_copies.get(&obj_key).is_some_and(|(v, _)| v.contains(&key)), "a copy pair");
+    assert!(!std::rc::Rc::ptr_eq(&t.texture_of(key).unwrap(), &t.texture_of(obj_key).unwrap()), "no shared texture");
+
+    submit_and_wait_isolated(&mut t, 1);
+    let read = |t: &mut Title<baremetal_metal::metal::Metal>| {
+        let tex = t.texture_of(key).unwrap();
+        let mut out = vec![0u8; 256];
+        t.host.backend.read_texture(&tex, 0, 0, &mut out, 64, 256);
+        out
     };
-    assert_eq!(read(), blocks, "the GPU's texels in the view");
+    assert_eq!(read(&mut t), blocks, "the GPU's texels in the view");
+
     // Title memory changes under the view: it holds the GPU's texels still.
     pool.write(0, &[0x5au8; 256]);
-    run_title_list(crate::list::test_list(false, std::ptr::null()));
-    assert_eq!(read(), blocks, "not filled from title memory again");
-    with_title(|t| {
-        t.host.release_resource(key);
-        t.texture_released(key);
-        assert!(!t.alias_copies.contains_key(&(object as usize)), "the pair goes with the view");
-    });
+    submit_and_wait_isolated(&mut t, 2);
+    assert_eq!(read(&mut t), blocks, "not filled from title memory again");
+
+    t.host.release_resource(key);
+    t.texture_released(key);
+    assert!(!t.alias_copies.contains_key(&obj_key), "the pair goes with the view");
     glue::resource_released(object);
+}
+
+#[test]
+fn placed_compressed_view_copy_keeps_its_own_sync_serial_and_expires_past_alias_due() {
+    use super::super::textures::switch;
+    let _share = switch::force(switch::SHARE);
+    let blocks: Vec<u8> = (0..256u32).map(|i| (i * 7 + 1) as u8).collect();
+
+    // (a) Advancing global `TITLE`'s `sync_serial` must not expire an isolated `Title`'s copy.
+    let Some((mut t1, pool1)) = budget_title() else { return };
+    let serial_before = t1.sync_serial;
+    let (object1, obj_key1, key1) = setup_placed_compressed_view(&mut t1, &pool1, &blocks);
+    let (_, due1) = t1.alias_copies[&obj_key1];
+    assert_eq!(due1, serial_before + 3);
+
+    with_title(|global| {
+        for _ in 0..10 {
+            global.sync_dirty();
+        }
+    });
+
+    submit_and_wait_isolated(&mut t1, 1);
+    let mut out1 = vec![0u8; 256];
+    let tex1 = t1.texture_of(key1).unwrap();
+    t1.host.backend.read_texture(&tex1, 0, 0, &mut out1, 64, 256);
+    assert_eq!(out1, blocks, "isolated Title copy must survive global sync_serial advances");
+    t1.host.release_resource(key1);
+    t1.texture_released(key1);
+    glue::resource_released(object1);
+
+    // (b) Advancing the isolated `Title`'s own `sync_serial` past `ALIAS_DUE` expires `alias_copy_list`.
+    let Some((mut t2, pool2)) = budget_title() else { return };
+    let serial2 = t2.sync_serial;
+    let (object2, obj_key2, key2) = setup_placed_compressed_view(&mut t2, &pool2, &blocks);
+    let (_, due2) = t2.alias_copies[&obj_key2];
+    assert_eq!(due2, serial2 + 3);
+
+    for _ in 0..3 {
+        t2.sync_dirty();
+    }
+    assert_eq!(t2.sync_serial, due2);
+    assert!(t2.alias_copy_list().is_some(), "copy remains due up through ALIAS_DUE syncs");
+
+    t2.sync_dirty();
+    assert_eq!(t2.sync_serial, due2 + 1);
+    assert!(t2.alias_copy_list().is_none(), "copy expires once sync_serial passes ALIAS_DUE");
+
+    submit_and_wait_isolated(&mut t2, 1);
+    let mut out2 = vec![0u8; 256];
+    let tex2 = t2.texture_of(key2).unwrap();
+    t2.host.backend.read_texture(&tex2, 0, 0, &mut out2, 64, 256);
+    assert!(out2.iter().all(|&b| b == 0), "expired copy leaves placed view zeroed");
+    t2.host.release_resource(key2);
+    t2.texture_released(key2);
+    glue::resource_released(object2);
 }
 
 /// The bindless draw-source scan asks `entry_texture` of every shader-resource view a heap-indexed
