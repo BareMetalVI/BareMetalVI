@@ -268,7 +268,7 @@ impl<'a> Prefix<'a> {
 mod tests {
     use super::*;
 
-    /// Whether the last store of a synthetic straight-line program can be ruled out.
+    /// Whether the last store in a synthetic program misses the word in phase zero.
     fn misses(words: &[u32], word: u32) -> bool {
         let code: Vec<_> = words
             .iter()
@@ -281,19 +281,18 @@ mod tests {
             rsrc2: 1 << 15,
             threads: [128, 1, 1],
         };
-        let block = &p.blocks[0];
-        let defs = block
-            .insts
-            .iter()
-            .enumerate()
-            .flat_map(|(i, inst)| inst.writes.iter().map(move |w| (w.1, (0, i))))
-            .collect();
-        let store = block
-            .insts
-            .iter()
-            .rposition(|inst| inst.name().starts_with("ds_write"))
-            .unwrap();
-        Prefix::new(&p, &st, &cs, &defs).misses(0, store, 0, word)
+        let mut defs = Map::default();
+        let mut store = None;
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                defs.extend(inst.writes.iter().map(|w| (w.1, (b, i))));
+                if inst.name().starts_with("ds_write") {
+                    store = Some((b, i));
+                }
+            }
+        }
+        let (b, i) = store.unwrap();
+        Prefix::new(&p, &st, &cs, &defs).misses(b, i, 0, word)
     }
 
     #[test]
@@ -317,6 +316,45 @@ mod tests {
         assert!(misses(&w, 0));
         w.extend([0xBEFE_04C1]); // s_mov_b64 exec, -1
         w.extend(write);
+        assert!(!misses(&w, 0));
+    }
+
+    #[test]
+    fn a_store_in_the_next_block_can_use_an_address_under_a_wider_defining_mask() {
+        // Branch on a user value after setting v1 only in threads below 40.
+        // On the fall-through edge the store narrows EXEC further, to threads below 20.
+        let mut w = [
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7DA8_00A8, // v_cmpx_gt_u32 40, v0
+            0x7E02_0288, // v_mov_b32 v1, 8
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF84_0003, // s_cbranch_scc0 end
+            0x7DA8_0094, // v_cmpx_gt_u32 20, v0
+            0xD834_0000,
+            0x0000_0001, // ds_write_b32 v1, v0
+        ];
+        assert!(misses(&w, 0));
+        w[5] = 0xBEFE_04C1; // s_mov_b64 exec, -1: includes lanes still holding zero.
+        assert!(!misses(&w, 0));
+    }
+
+    #[test]
+    fn every_incoming_edge_reachable_in_the_read_phase_contributes_to_the_address() {
+        // One path chooses byte 8. The other chooses byte 0 after crossing a barrier.
+        // Only the former can reach the store in phase zero.
+        let mut w = [
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF84_0002, // s_cbranch_scc0 other
+            0xBE88_0388, // s_mov_b32 s8, 8
+            0xBF82_0002, // s_branch join
+            0xBF8A_0000, // other: s_barrier
+            0xBE88_0380, // s_mov_b32 s8, 0
+            0x7E02_0208, // join: v_mov_b32 v1, s8
+            0xD834_0000,
+            0x0000_0001, // ds_write_b32 v1, v0
+        ];
+        assert!(misses(&w, 0));
+        w[4] = 0xBF80_0000; // s_nop 0: both predecessors can reach the store in phase zero.
         assert!(!misses(&w, 0));
     }
 }
