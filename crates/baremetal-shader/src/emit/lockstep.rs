@@ -747,4 +747,105 @@ mod tests {
         assert!(!group_blocks(&q, &st, &cs, &crate::emit::lower::once_blocks(&q))[1]);
         assert_eq!(split_branch(&q, &st, &[]), Some((0, LANE_SOURCE)));
     }
+
+    #[test]
+    fn lockstep_proves_first_active_lane_branch_nonzero() {
+        use crate::structure::Bool;
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        let exit_when = |words: &[u32], wave64: bool, thread_counts: bool| -> Bool {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut p = crate::ir::build(&code, wave64, 256).unwrap();
+            p.thread_counts = thread_counts;
+            let q = branches(&p);
+            let st = structure::lockstep(&q).unwrap();
+            match st.exits[0] {
+                LaneExit::Branch { when, .. } => when,
+                other => panic!("expected branch exit on B0, got {other:?}"),
+            }
+        };
+
+        // 1. Positive Wave32 (`s74 = exec_lo; exec_lo = wqm(exec_lo); s10 = s74 & exec_lo;
+        //    s11 = ff1(s10); v6 = lane_id; v_cmpx_eq_i32 exec_lo, s11, v6; s_cbranch_execz +1`).
+        let w32 = [
+            0xBECA_037Eu32, // s_mov_b32 s74, exec_lo
+            0xBEFE_097E,    // s_wqm_b32 exec_lo, exec_lo
+            0xD765_0006,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v6, -1, 0
+            0x870A_7E4A, // s_and_b32 s10, s74, exec_lo
+            0xBE8B_130A, // s_ff1_i32_b32 s11, s10
+            0x7D24_0C0B, // v_cmpx_eq_i32 exec_lo, s11, v6
+            0xBF88_0001, // s_cbranch_execz +1
+            0xBF80_0000, // s_nop 0
+            S_ENDPGM,
+        ];
+        assert_eq!(exit_when(&w32, false, false), Bool::FALSE);
+
+        // 2. Positive Wave32 with `s_cbranch_execnz` (always taken -> `Bool::TRUE`).
+        let mut w32_nz = w32;
+        w32_nz[7] = 0xBF89_0001; // s_cbranch_execnz +1
+        assert_eq!(exit_when(&w32_nz, false, false), Bool::TRUE);
+
+        // 3. Negative Wave32 under `thread_counts = true` (a multi-wave group can launch a wave
+        //    with `entry_exec == 0`, so `s_cbranch_execz` must stay a dynamic branch).
+        assert_ne!(exit_when(&w32, false, true), Bool::FALSE);
+
+        // 4. Positive Wave64 (`v_mbcnt_lo` + `v_mbcnt_hi`, `s_ff1_i32_b64 exec`, `v_cmpx_eq_i32`).
+        let w64 = [
+            0xD765_0006u32,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v6, -1, 0
+            0xD766_0006,
+            0x0002_0CC1, // v_mbcnt_hi_u32_b32 v6, -1, v6
+            0xBE8B_147E, // s_ff1_i32_b64 s11, exec
+            0x7D24_0C0B, // v_cmpx_eq_i32 exec, s11, v6
+            0xBF88_0001, // s_cbranch_execz +1
+            0xBF80_0000, // s_nop 0
+            S_ENDPGM,
+        ];
+        assert_eq!(exit_when(&w64, true, false), Bool::FALSE);
+        assert_ne!(exit_when(&w64, true, true), Bool::FALSE);
+
+        // 5. Negative: `M` does not cover `entry_exec` (compare mask can be 0 -> `ff1 == -1`).
+        let non_entry_m = [
+            0xD765_0006u32,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v6, -1, 0
+            0x7D84_0080, // v_cmp_eq_u32 vcc_lo, 0, v0 (may be 0)
+            0xBE8B_136A, // s_ff1_i32_b32 s11, vcc_lo
+            0x7D24_0C0B, // v_cmpx_eq_i32 exec_lo, s11, v6
+            0xBF88_0001, // s_cbranch_execz +1
+            0xBF80_0000, // s_nop 0
+            S_ENDPGM,
+        ];
+        assert_ne!(exit_when(&non_entry_m, false, false), Bool::FALSE);
+
+        // 6. Negative: `M` (`entry_exec`) is NOT a subset of `e_prev` (narrowed EXEC may omit
+        //    `ctz(M)`).
+        let narrowed_eprev = [
+            0xBECA_037Eu32, // s_mov_b32 s74, exec_lo
+            0xD765_0006,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v6, -1, 0
+            0x7DA4_0085, // v_cmpx_eq_u32 exec_lo, 5, v0 (narrowed EXEC, lane 0 off)
+            0xBE8B_134A, // s_ff1_i32_b32 s11, s74 (= 0, which is NOT in narrowed EXEC)
+            0x7D24_0C0B, // v_cmpx_eq_i32 exec_lo, s11, v6 (-> 0!)
+            0xBF88_0001, // s_cbranch_execz +1
+            0xBF80_0000, // s_nop 0
+            S_ENDPGM,
+        ];
+        assert_ne!(exit_when(&narrowed_eprev, false, false), Bool::FALSE);
+
+        // 7. Negative: `v_mbcnt_lo` written under narrower EXEC than `e_prev` (lane 0 never wrote
+        //    its lane index into `v6`).
+        let narrowed_mbcnt = [
+            0xBECA_037Eu32, // s_mov_b32 s74, exec_lo
+            0x7DA4_0085,    // v_cmpx_eq_u32 exec_lo, 5, v0 (lane 0 off)
+            0xD765_0006,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v6, -1, 0 (only lane 5 writes v6)
+            0xBEFE_034A, // s_mov_b32 exec_lo, s74 (restored EXEC wider than mbcnt's EXEC)
+            0xBE8B_137E, // s_ff1_i32_b32 s11, exec_lo
+            0x7D24_0C0B, // v_cmpx_eq_i32 exec_lo, s11, v6
+            0xBF88_0001, // s_cbranch_execz +1
+            0xBF80_0000, // s_nop 0
+            S_ENDPGM,
+        ];
+        assert_ne!(exit_when(&narrowed_mbcnt, false, false), Bool::FALSE);
+    }
 }
