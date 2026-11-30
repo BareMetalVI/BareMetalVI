@@ -1550,6 +1550,13 @@ A direct draw becomes `(4, instances, 0, first instance)`. An indirect record go
   vertex program to read its indices.
 * Shortcut: the one-rectangle variant's console vertex IDs are still the strip's,
   `3 * instance + corner`. The title's program of these draws does not read them.
+* Guessed pipelines too (#14): a program that fetches its corners from the vertex buffer itself
+  (no input layout) gets a guessed state whose streams are the bound strides times three, one
+  rectangle an instance. Until #14 the one-rectangle variant made only a described strip's
+  streams constant, so a guessed one still read instance `i`'s corners 60 bytes further along,
+  past the buffer's one rectangle: parallelograms and triangles of junk corners, drawn tile by
+  tile. In the prison walk this was the tiled draw (vertex `7cfab2bc54b2fc59`, records
+  `[4, N, 0, 0, 0]`) that blends a half-resolution texture into HDR: the "blocks" of old content.
 
 ## Gates of a pass together (#23)
 
