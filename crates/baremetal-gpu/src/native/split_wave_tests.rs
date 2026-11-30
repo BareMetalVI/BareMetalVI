@@ -2660,6 +2660,89 @@ fn a_per_lane_loop_sharing_lds_in_each_wave_of_a_group_runs_each_waves_trips() {
     assert_eq!(got, acc);
 }
 
+/// A group of four console waves that shares LDS across a title barrier, then reads its first
+/// lane behind an EXEC branch (threads below 200: waves 0 to 2 whole, wave 3 its lanes 0..7). Lane
+/// `i` stores what lane `i ^ 32` wrote plus what its wave's first lane read: `(i ^ 32) + 64w + 32`.
+fn first_lane_after_lds_in_four_waves() -> Vec<u32> {
+    let mut w = vec![
+        V_LSHLREV_V1_2_V0,
+        0x3A06_02FF,
+        0x0000_0080, // v_xor_b32 v3, 0x80, v1: lane i ^ 32's slot
+        DS_WRITE_V0_AT_V1[0],
+        DS_WRITE_V0_AT_V1[1],
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x7D88_00FF,
+        200, // v_cmp_gt_u32 vcc, 200, v0
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        skip_execz(7),
+        DS_READ_V2_AT_V3[0],
+        DS_READ_V2_AT_V3[1],
+        S_WAITCNT_LGKM,
+        0x7E0C_0502, // v_readfirstlane_b32 s6, v2
+        0x4A04_0406, // v_add_nc_u32 v2, s6, v2
+    ];
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.extend([0x88FE_047E, S_ENDPGM]); // s_or_b64 exec, exec, s[4:5]
+    w
+}
+
+/// The communicating schedule and lockstep's paired form both take
+/// [`first_lane_after_lds_in_four_waves`]. The host takes the paired form (`emit::paired_first`):
+/// the schedule makes each first-lane read a group rendezvous, which made a world reduction of
+/// this shape cost 10.86 ms a dispatch (#334). The values are the console's either way.
+#[test]
+fn a_group_sharing_lds_takes_the_paired_form_before_the_communicating_schedule() {
+    let w = first_lane_after_lds_in_four_waves();
+    let lds = 2 << 15; // 1 KiB: a word for each of the 256 lanes
+    let schedule = baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() };
+    let scheduled = try_translate_wave(&w, 5, lds, 256, true, schedule).expect("the communicating schedule takes it");
+    let host = translate_io(&w, 5, lds, 256, shaders::options());
+    let paired = translate_io(&w, 5, lds, 256, several_waves());
+    assert_ne!(scheduled.dxil, paired.dxil, "two different forms");
+    assert!(host.dxil == paired.dxil, "the host takes the paired form, not the communicating schedule");
+    let want: Vec<u32> = (0..256u32)
+        .map(|i| if i < 200 { (i ^ 32) + i / 64 * 64 + 32 } else { CANARY })
+        .collect();
+    let got = run_io(&w, lds, 256, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, want, "the host's form");
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    dispatch(&mut t, &scheduled, &[0, 0, c, d, 0], false);
+    assert_eq!(f.get(DST, 256), want, "the communicating schedule");
+}
+
+/// [`first_lane_after_lds_in_four_waves`] with an atomic before its store: a program with an
+/// atomic keeps the communicating schedule (`emit::paired_first`), whose atomics the Metal tests
+/// cover in groups of several waves. Both forms take each program, so the choice is the gate's.
+#[test]
+fn a_group_sharing_lds_with_an_atomic_keeps_the_communicating_schedule() {
+    let atomics: [(&str, [u32; 4]); 2] = [
+        // s_mov_b32 m0, 0; ds_append v4
+        ("ds_append", [0xBEFC_0380, 0xD8F8_0000, 0x0400_0000, S_WAITCNT_LGKM]),
+        // ds_add_u32 v1, v0 (an LDS atomic whose name says nothing of it); s_nop 0
+        ("ds_add_u32", [0xD800_0000, 0x0000_0001, S_WAITCNT_LGKM, 0xBF80_0000]),
+    ];
+    for (name, words) in atomics {
+        let mut w = first_lane_after_lds_in_four_waves();
+        let store = w.len() - 4;
+        w.splice(store..store, words);
+        let skip = w.iter().position(|&x| x == skip_execz(7)).expect("the EXEC branch");
+        w[skip] = skip_execz(11);
+        let lds = 2 << 15;
+        let schedule = baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() };
+        let scheduled = try_translate_wave(&w, 5, lds, 256, true, schedule).expect("the communicating schedule takes it");
+        let paired = translate_io(&w, 5, lds, 256, several_waves());
+        assert!(scheduled.dxil != paired.dxil, "{name}: two different forms");
+        let host = translate_io(&w, 5, lds, 256, shaders::options());
+        assert!(host.dxil == scheduled.dxil, "{name}: the host keeps the communicating schedule");
+    }
+}
+
 #[test]
 fn paired_lanes_of_one_thread_read_each_others_lds_after_one_lane_loops() {
     // Two console lanes of each host thread (`i` and `i ^ 32`) read each other's LDS word inside a
@@ -3933,6 +4016,56 @@ fn a_mask_a_loop_lanes_leave_apart_writes_read_after_it_is_the_waves() {
     }
 }
 
+/// A mask spilled to lane 0 of v7 and read back with `v_readlane_b32` in that loop (#147). A lane
+/// read's result is the same in every lane, also in a lane that has left. `~EXEC` read back and
+/// gathered in s8 each pass gives the console's s8: every lane that left before the last pass. The
+/// fast path took the read back as 0 in a lane that had left and gave 0 in every lane; it now
+/// refuses, and the wave32 lockstep retry gives the console's bits. The gathered exits spilled and
+/// read back are the mask itself: the fast path translates it, and every lane reads 1.
+#[test]
+fn a_mask_read_back_from_a_spill_in_a_loop_lanes_leave_apart_is_the_waves() {
+    let program = |spill: [u32; 6]| {
+        let mut w = vec![
+            0xBE88_0380, // s_mov_b32 s8, 0
+            0x3608_0087, // v_and_b32 v4, 7, v0
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+            0x7D8C_0905, // v_cmp_ge_u32 vcc_lo, v5, v4
+        ];
+        w.extend(spill);
+        w.extend([
+            0x8A7E_6A7E, // s_andn2_b32 exec_lo, exec_lo, vcc_lo
+            0xBF89_FFF6, // s_cbranch_execnz loop
+            0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+            0xD501_0001, 0x0021_0280, // v_cndmask_b32 v1, 0, 1, s8
+            0x3406_0082, 0xDC70_8000, 0x0002_0103, // v_lshlrev_b32 v3, 2, v0; global_store_dword v3, v1, s[2:3]
+            S_ENDPGM,
+        ]);
+        w
+    };
+    let not_exec = program([
+        0xBE89_077E, // s_not_b32 s9, exec_lo
+        0xD761_0007, 0x0001_0009, // v_writelane_b32 v7, s9, 0
+        0xD760_000A, 0x0001_0107, // v_readlane_b32 s10, v7, 0
+        0x8808_0A08, // s_or_b32 s8, s8, s10
+    ]);
+    let gathered = program([
+        0x8809_6A08, // s_or_b32 s9, s8, vcc_lo
+        0xD761_0007, 0x0001_0009, // v_writelane_b32 v7, s9, 0
+        0xD760_0008, 0x0001_0107, // v_readlane_b32 s8, v7, 0
+        0xBF80_0000, // s_nop 0
+    ]);
+    let console_bit: Vec<u32> = (0..32).map(|l| u32::from(l & 7 != 7)).collect();
+    for (w, want) in [(not_exec, console_bit), (gathered, vec![1; 32])] {
+        assert_eq!(refusal32(&w), None);
+        let got = run32(&w, 0);
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got, want);
+    }
+}
+
 /// The same in a wave64 group of one console wave: retried with console flow, which leaves the
 /// loop wave-wide, so every lane reads the console's register.
 #[test]
@@ -4198,6 +4331,71 @@ fn a_barrier_loop_counted_to_a_user_sgpr_runs_as_a_loop_and_sums_its_vote_on_the
 }
 
 #[test]
+fn a_loop_can_overwrite_its_shared_trip_count_after_the_first_barrier() {
+    // Lane 0 initializes the bound to three. On the first trip it stores the vote
+    // at byte 8; only after that barrier does the address change to byte 0.
+    // Each group reports the last vote (34) plus its completed trip count.
+    let words = [
+        0xBEA1_0380, // s_mov_b32 s33, 0
+        0xBEA2_0388, // s_mov_b32 s34, 8
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0283, // v_mov_b32 v2, 3
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0xD834_0000, 0x0000_0201, // ds_write_b32 v1, v2
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000, 0x0300_0001, // ds_read_b32 v3, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E46_0503, // v_readfirstlane_b32 s35, v3
+        0x7E0A_0222, // v_mov_b32 v5, s34
+        0xBE9C_047E, // s_mov_b64 s[28:29], exec
+        0x7DA8_00A8, // v_cmpx_gt_u32 40, v0
+        0xBF88_0006, // s_cbranch_execz skip write
+        0x7D82_0085, // v_cmp_lt_u32 vcc_lo, 5, v0
+        0xBE86_106A, // s_bcnt1_i32_b64 s6, vcc
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0xD834_0000, 0x0000_0205, // ds_write_b32 v5, v2
+        0xBEFE_041C, // s_mov_b64 exec, s[28:29]
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0xBEA2_0380, // s_mov_b32 s34, 0
+        0x8121_8121, // s_add_i32 s33, s33, 1
+        0xBF06_2321, // s_cmp_eq_u32 s33, s35
+        0xBF84_FFEF, // s_cbranch_scc0 loop
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0
+        0xD8D8_0000, 0x0200_0001, // ds_read_b32 v2, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A04_0421, // v_add_nc_u32 v2, s33, v2
+        0x7E02_0205, // v_mov_b32 v1, s5
+        0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+        0xDC70_8000, 0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    let options = shaders::options();
+    let rsrc2 = 1 << 15 | 1 << 7; // LDS and group id x in s5.
+    let mut overlaps = words;
+    overlaps[1] = 0xBEA2_0380; // s_mov_b32 s34, 0: the first write may race the bound read.
+    let err = try_translate_wave(&overlaps, 5, rsrc2, 128, true, options).expect_err("overlapping first trip");
+    assert!(err.to_string().contains("may reach unevenly"), "{err}");
+    let cs = try_translate_wave(&words, 5, rsrc2, 128, true, options).expect("phase-separated writes");
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "shared loop bound") else { panic!("pipeline: {:?}", t.shaders) };
+    let [lo, hi] = halves(VA_A + 0x4_0000);
+    let mut list = NativeList::default();
+    list.set_compute_pipeline(&pso);
+    list.set_compute_root_constants(0, &[0, 0, lo, hi, 0]);
+    list.dispatch(4096, 1, 1).unwrap();
+    super::run(&t.host, &[&list]);
+    assert_eq!(t.shaders.refusals(), 0);
+    for (group, result) in f.get(DST, 4096).into_iter().enumerate() {
+        assert_eq!(result, 37, "group {group}");
+    }
+}
+
+#[test]
 fn barrier_loops_that_halve_their_counter_are_unrolled_and_sum_their_vote_each_trip_on_the_gpu() {
     // The loop above with a counter halved each trip, as group reductions do (#288): from 512 by
     // `s_lshr_b32` until it is 0 (10 trips, more than the 8 the unroller took before), and from 48
@@ -4325,5 +4523,55 @@ fn a_mask_a_loop_lanes_leave_apart_writes_made_exec_after_it_is_the_waves() {
         return;
     }
     let want: Vec<u32> = (0..32).map(|l| u32::from(l & 7 != 7)).collect();
+    assert_eq!(got, want);
+}
+
+/// Wave64 selects and carry-ins resolve exact `(lo, hi)` pairs via `Structured::mask_or_other`
+/// even when the low dword is later re-paired with another high dword:
+/// 1. Two constant masks sharing `s10 = -4` (`s11 = 0`, then `s11 = -1`) give `0` in lanes 0..2,
+///    `2` in lanes 2..32, and `1` in lanes 32..64 (not confused for each other).
+/// 2. A `v_cmp_gt_u32 s[10:11], 40, v0` pair used in both `v_cndmask_b32` and `v_add_co_ci_u32`
+///    gives `11` in lanes 0..40 and `0` in lanes 40..64 even when `s11` is overwritten afterwards.
+#[test]
+fn wave64_paired_masks_sharing_a_low_dword_select_and_carry_accurately_on_metal() {
+    let const_pairs = [
+        0xBE8A_03C4u32, // s_mov_b32 s10, -4
+        0xBE8B_0380,    // s_mov_b32 s11, 0
+        0xD501_0001,
+        0x0029_0280, // v_cndmask_b32 v1, 0, 1, s[10:11]
+        0xBE8B_03C1, // s_mov_b32 s11, -1
+        0xD501_0002,
+        0x0029_0280, // v_cndmask_b32 v2, 0, 1, s[10:11]
+        0x4A04_0501, // v_add_nc_u32 v2, v1, v2
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run_io(&const_pairs, 0, 64, 0);
+    if got.is_empty() {
+        return;
+    }
+    let want: Vec<u32> = (0..64u32)
+        .map(|l| u32::from(l >= 2 && l < 32) + u32::from(l >= 2))
+        .collect();
+    assert_eq!(got, want);
+
+    let cmp_select_and_carry = [
+        0xD4C4_000Au32,
+        0x0002_00A8, // v_cmp_gt_u32_e64 s[10:11], 40, v0
+        0xD501_0001,
+        0x0029_1480, // v_cndmask_b32_e64 v1, 0, 10, s[10:11]
+        0xD528_0C02,
+        0x002A_0280, // v_add_co_ci_u32 v2, s[12:13], 0, v1, s[10:11]
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0x870E_7E0A, // s_and_b64 s[14:15], s[10:11], exec
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let got = run_io(&cmp_select_and_carry, 0, 64, 0);
+    let want: Vec<u32> = (0..64u32).map(|l| if l < 40 { 11 } else { 0 }).collect();
     assert_eq!(got, want);
 }

@@ -292,7 +292,12 @@ impl Bools {
     /// `b` where `holds`, its negation where not. Yes when the search grows
     /// too large to finish.
     pub fn meet(&self, all: &[(Bool, bool)]) -> bool {
-        let mut budget = MAX_MEET;
+        self.meet_bounded(all, MAX_MEET)
+    }
+
+    /// Like [`Self::meet`], but gives up conservatively (`true`) after at most `limit` splits.
+    pub fn meet_bounded(&self, all: &[(Bool, bool)], limit: usize) -> bool {
+        let mut budget = limit.min(MAX_MEET);
         self.meet_in(all.to_vec(), &mut budget, &mut HashSet::new())
     }
 
@@ -311,11 +316,15 @@ impl Bools {
         all.retain(|&(b, _)| b != Bool::FALSE && b != Bool::TRUE);
         all.sort_unstable();
         all.dedup();
-        if refuted.contains(&all) {
+        if all.windows(2).any(|w| w[0].0 == w[1].0) {
             return false;
         }
-        if all.is_empty() || *budget == 0 {
+        // Sound because `mk` folds `lo == hi`, so any single non-constant node can reach both `false` and `true`.
+        if all.len() <= 1 || *budget == 0 {
             return true;
+        }
+        if refuted.contains(&all) {
+            return false;
         }
         *budget -= 1;
         let top = |b: Bool| self.nodes[b.0 as usize].0;
@@ -336,6 +345,13 @@ impl Bools {
         met
     }
 
+    /// The node for `atom`, if it has been interned in this table.
+    pub fn atom_bool(&self, atom: Atom) -> Option<Bool> {
+        self.unique
+            .get(&(*self.ids.get(&atom)?, Bool::FALSE, Bool::TRUE))
+            .copied()
+    }
+
     /// The value `atom` has in every lane meeting `facts` (as [`Bools::meet`]
     /// takes them), if they decide it.
     pub fn decides(&self, facts: &[(Bool, bool)], atom: Atom) -> Option<bool> {
@@ -348,6 +364,63 @@ impl Bools {
             (true, false) => Some(false),
             _ => None,
         }
+    }
+
+    /// Whether `m` agrees with `m` under `fixed` in every lane where `exec` holds:
+    /// `exec => (m == m[fixed])` for every assignment to all atoms.
+    /// Returns `false` conservatively if the memo budget is exceeded.
+    pub fn agrees_on(&self, exec: Bool, m: Bool, fixed: &[(Atom, bool)]) -> bool {
+        let mut fixed_vars: Vec<(u32, bool)> = Vec::with_capacity(fixed.len());
+        for &(a, v) in fixed {
+            if let Some(&id) = self.ids.get(&a) {
+                fixed_vars.push((id, v));
+            }
+        }
+        fixed_vars.sort_unstable_by_key(|&(v, _)| v);
+        let mut budget = MAX_MEET;
+        let mut memo = Map::default();
+        self.agrees_in(exec, m, m, &fixed_vars, &mut budget, &mut memo)
+    }
+
+    fn agrees_in(
+        &self,
+        exec: Bool,
+        m: Bool,
+        m_ref: Bool,
+        fixed: &[(u32, bool)],
+        budget: &mut usize,
+        memo: &mut Map<(Bool, Bool, Bool), bool>,
+    ) -> bool {
+        if exec == Bool::FALSE {
+            return true;
+        }
+        if (m == Bool::FALSE || m == Bool::TRUE)
+            && (m_ref == Bool::FALSE || m_ref == Bool::TRUE)
+        {
+            return m == m_ref;
+        }
+        if let Some(&r) = memo.get(&(exec, m, m_ref)) {
+            return r;
+        }
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let top = |b: Bool| self.nodes[b.0 as usize].0;
+        let v = top(exec).min(top(m)).min(top(m_ref));
+        let (e_lo, e_hi) = self.split(exec, v);
+        let (m_lo, m_hi) = self.split(m, v);
+        let (r_lo, r_hi) = self.split(m_ref, v);
+        let ok = if let Ok(i) = fixed.binary_search_by_key(&v, |&(fv, _)| fv) {
+            let r_next = if fixed[i].1 { r_hi } else { r_lo };
+            self.agrees_in(e_lo, m_lo, r_next, fixed, budget, memo)
+                && self.agrees_in(e_hi, m_hi, r_next, fixed, budget, memo)
+        } else {
+            self.agrees_in(e_lo, m_lo, r_lo, fixed, budget, memo)
+                && self.agrees_in(e_hi, m_hi, r_hi, fixed, budget, memo)
+        };
+        memo.insert((exec, m, m_ref), ok);
+        ok
     }
 
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
@@ -495,6 +568,8 @@ pub struct Structured {
     pub other: Map<Value, Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
+    /// Exact Wave64 pairs for `other` masks at their uses (selects, carry-ins).
+    paired_other: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
     pub highs: Map<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
@@ -524,11 +599,36 @@ impl Structured {
         }
         .copied()
     }
+
+    /// The lane's bit of `(low, high)` from `masks` or `other`, matching the exact Wave64 pair
+    /// when `low` was omitted as ambiguous across different high dwords (provided the mask does not
+    /// carry an `Opaque`, `Split`, or `Phi` atom of an ambiguous low dword, whose lowering relies
+    /// on `pair_high`).
+    pub(crate) fn mask_or_other(&self, low: Value, high: Option<Value>) -> Option<Bool> {
+        if let Some(&m) = self.masks.get(&low).or_else(|| self.other.get(&low)) {
+            return Some(m);
+        }
+        let high = high?;
+        let m = *self
+            .paired_masks
+            .get(&(low, high))
+            .or_else(|| self.paired_other.get(&(low, high)))?;
+        if self.bools.support(m).into_iter().any(|a| {
+            matches!(
+                a,
+                Atom::Opaque(x) | Atom::Split(x) | Atom::Phi(x)
+                    if !self.masks.contains_key(&x) && !self.other.contains_key(&x)
+            )
+        }) {
+            return None;
+        }
+        Some(m)
+    }
 }
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true, false, false)
+    structure_as(program, true, false, false, false)
 }
 
 /// The per-lane form with a pixel's discarded lanes taken out of the live
@@ -536,13 +636,13 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// what a program needs whose discarded lanes would read values no
 /// surviving lane does (see [`Structured::discards`]).
 pub fn killing(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, false, false, false)
+    structure_as(program, false, false, false, false)
 }
 
 /// Every lane follows the console's wave-wide branches; EXEC guards vector work.
 /// A join cannot assume that arriving lanes have their EXEC bit set.
 pub fn structure_console(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, false, true, false)
+    structure_as(program, false, true, false, false)
 }
 
 /// The form a console wave run in lockstep takes (`emit/lockstep.rs`): every branch tests a
@@ -550,13 +650,22 @@ pub fn structure_console(program: &Program) -> Result<Structured, ShaderError> {
 /// whole mask first, [`crate::emit`]'s `lockstep_branches`), so every lane reaches every block
 /// and each vector instruction keeps EXEC as its guard.
 pub fn lockstep(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true, false, true)
+    structure_as(program, true, false, true, false)
 }
 
-fn structure_as(program: &Program, helpers: bool, console: bool, lockstep: bool) -> Result<Structured, ShaderError> {
+/// [`lockstep`] with a swap's last XOR taken for what it gives back ([`Lanes::swap_copy`]). Tried
+/// only where every other form refuses (`emit_kept`), so what translated before is unchanged.
+pub fn lockstep_swaps(program: &Program) -> Result<Structured, ShaderError> {
+    structure_as(program, true, false, true, true)
+}
+
+fn structure_as(
+    program: &Program, helpers: bool, console: bool, lockstep: bool, swaps: bool,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
     l.console = console;
     l.lockstep = lockstep;
+    l.swaps = swaps;
     if !helpers {
         l.kills.clear();
     }
@@ -567,10 +676,13 @@ fn structure_as(program: &Program, helpers: bool, console: bool, lockstep: bool)
         }
         let cond = l.paths()?;
         let wrong = l.wrong_joins(&cond);
-        if wrong.is_empty() {
+        // Once a loop's back edges are known: a swap's copy of such a join is a mask after all.
+        let loops = if swaps { l.new_loop_masks() } else { Vec::new() };
+        if wrong.is_empty() && loops.is_empty() {
             return l.finish(&execs, kill_lanes, &cond);
         }
         l.unresolved.extend(wrong);
+        l.loop_masks.extend(loops);
         l.reset();
     }
 }
@@ -691,6 +803,11 @@ struct Lanes<'a> {
     phis: Map<Value, (usize, usize)>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
     unresolved: HashSet<Value>,
+    /// In lockstep: joins at a loop header taken for data by their forward edges that a back
+    /// edge brings a lane mask to ([`Lanes::swap_copy`]).
+    loop_masks: Set<Value>,
+    /// [`lockstep_swaps`]: a swap's last XOR is what it gives back.
+    swaps: bool,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
@@ -774,6 +891,8 @@ impl<'a> Lanes<'a> {
             defs,
             phis,
             unresolved: HashSet::new(),
+            loop_masks: Set::default(),
+            swaps: false,
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -1148,7 +1267,7 @@ impl<'a> Lanes<'a> {
         }
         // Wave64: two pairs can share a low dword (`s_mov_b32 s11, ..` between two reads of
         // s[10:11]). `masks` and `other` are by low dword, so a dword whose pairs hold different
-        // masks is left out of both and its uses refuse (`paired_masks` keeps the pairs).
+        // masks is left out of both (`paired_masks` and `paired_other` keep the exact pairs).
         let mut by_low = Map::default();
         let mut ambiguous = Set::default();
         for (&(lo, _), &m) in self.masks.iter().chain(&self.other) {
@@ -1173,6 +1292,11 @@ impl<'a> Lanes<'a> {
                 .collect(),
             paired_masks: if self.p.wave64 {
                 self.masks
+            } else {
+                Map::default()
+            },
+            paired_other: if self.p.wave64 {
+                self.other
             } else {
                 Map::default()
             },
@@ -1243,6 +1367,72 @@ impl<'a> Lanes<'a> {
         let lo = copy(k.0)?;
         let hi = if p.wave64 { copy(k.1)? } else { lo };
         Some((lo, hi))
+    }
+
+    /// [`Self::copy_key`] in [`lockstep_swaps`], where a swap's last XOR is what it gives back, a lane mask
+    /// only if that is (see `mask`). Not where that judgement rests on a join at a loop header that
+    /// takes a mask round a back edge ([`Self::loop_judged`]): the copy is left to `sop`, which
+    /// counts it a mask as before.
+    fn swap_copy(&self, k: Key) -> Option<Key> {
+        let src = self.copy_key(k).filter(|_| self.swaps)?;
+        (!self.loop_judged(src)).then_some(src)
+    }
+
+    /// Whether taking `k` for a lane mask or data rests on one of [`Lanes::loop_masks`], whose
+    /// `join` looked at its forward edges alone. Follows what that judgement follows: phis'
+    /// arguments, spill restores and the scalar operands of lane-width scalar operations (`sop`).
+    fn loop_judged(&self, k: Key) -> bool {
+        if self.loop_masks.is_empty() {
+            return false;
+        }
+        let p = self.p;
+        let width = if p.wave64 { "_b64" } else { "_b32" };
+        let (mut seen, mut todo) = (Set::default(), vec![k.0, k.1]);
+        while let Some(v) = todo.pop() {
+            if self.loop_masks.contains(&v) {
+                return true;
+            }
+            if !seen.insert(v) {
+                continue;
+            }
+            // shortcut: a bounded walk, past which the judgement is taken as resting on one.
+            if seen.len() > 64 {
+                return true;
+            }
+            if let Some(&(b, i)) = self.phis.get(&v) {
+                todo.extend(&p.blocks[b].phis[i].args);
+            } else if let Some(&s) = self.restored.get(&v) {
+                todo.push(s);
+            } else if let Some(&(b, i)) = self.defs.get(&v)
+                && let inst = &p.blocks[b].insts[i]
+                && matches!(inst.fields, Fields::Sop { .. })
+                && inst.name().ends_with(width)
+            {
+                let scalar = |r: &&(Reg, Value)| matches!(r.0, Reg::S(c) if c != EXEC && c != EXEC + 1);
+                todo.extend(inst.reads.iter().filter(scalar).map(|r| r.1));
+            }
+        }
+        false
+    }
+
+    /// Joins at a loop header taken for data, by their forward edges (`join`), that a back edge
+    /// brings a lane mask to, not yet in [`Lanes::loop_masks`].
+    fn new_loop_masks(&self) -> Vec<Value> {
+        let p = self.p;
+        let masks: Set<Value> = self.masks.keys().flat_map(|&(lo, hi)| [lo, hi]).collect();
+        let mut found = Vec::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                let back = self.incoming[b]
+                    .iter()
+                    .zip(&phi.args)
+                    .any(|(&(q, _), a)| self.index[q] >= self.index[b] && masks.contains(a));
+                if back && !masks.contains(&phi.value) && !self.loop_masks.contains(&phi.value) {
+                    found.push(phi.value);
+                }
+            }
+        }
+        found
     }
 
     /// One step back across a 32-bit value-preserving copy or spill restore.
@@ -1684,7 +1874,15 @@ impl<'a> Lanes<'a> {
             // A mask spilled to VGPR lanes and read back: the same mask.
             (None, (Some(rlo), Some(rhi))) => self.mask((rlo, rhi)),
             (None, _) => {
-                if let (Some(at), Some(hi_at)) = (lo, hi)
+                if let Some(src) = self.swap_copy(k) {
+                    // In lockstep, the last XOR of a swap is what it gives back, a lane mask only
+                    // if that is: data swapped through a mask's register comes back data. The
+                    // per-lane form keeps counting it a mask (`sop`, below), which keeps a join
+                    // of it with other data off per-lane phis, where each lane would take its own
+                    // edge and not the one the wave ran last.
+                    let (m, d) = self.mask(src);
+                    (m, d || exec_w)
+                } else if let (Some(at), Some(hi_at)) = (lo, hi)
                     && at == hi_at
                     && let Some(r) = def(lo).and_then(|i| self.sop(i))
                     && let Some((_, m)) = r.dst
@@ -2052,6 +2250,13 @@ impl<'a> Lanes<'a> {
                     && let Some(r) = self.sop(inst).filter(|r| r.derived)
                 {
                     for (k, m) in r.dst.into_iter().chain(r.exec) {
+                        // In lockstep, a swap's last XOR gives back data that only passed a mask's
+                        // register (see `mask`).
+                        if r.exec.is_none_or(|e| e.0 != k)
+                            && self.swap_copy(k).is_some_and(|src| !self.mask(src).1)
+                        {
+                            continue;
+                        }
                         self.masks.insert(k, m);
                         // EXEC itself holds the lanes that run here.
                         if r.exec.is_some_and(|e| e.0 == k)
@@ -2062,6 +2267,16 @@ impl<'a> Lanes<'a> {
                     }
                     if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
                         self.scc_lane.insert(scc, m);
+                    }
+                } else if let Some(&Operand::Scalar { code, .. }) = dst.as_ref()
+                    && let Some(k) = self.key(|r| inst.write(r), code)
+                    && let Some(src) = self.swap_copy(k)
+                    && let (m, true) = self.mask(src)
+                {
+                    // In lockstep, the last XOR of a swap whose operands are data is still a copy
+                    // of the mask it gives back (`mask` takes it as that), within EXEC as it is.
+                    if exec.is_some_and(|e| self.b.implies(m, e)) {
+                        self.active.insert(k.0);
                     }
                 }
                 // Wave64: `s_or_b32 tmp, lo, hi` sets SCC iff `(lo | hi) != 0`
@@ -2528,6 +2743,82 @@ mod tests {
 
     fn guarded(s: &Structured) -> usize {
         s.guards.iter().flatten().filter(|g| g.is_some()).count()
+    }
+
+    /// A swap's last XOR giving back a register joined at a loop header: 0 from before the loop
+    /// (data, the only edge `join` judges by) and, on the back edge, the compare the swap left in
+    /// it. The copy (`s12`) is that mask from the second trip on, read as one by EXEC, so lockstep
+    /// keeps counting it a mask (`Lanes::loop_judged`) where a copy of data is data.
+    #[test]
+    fn a_swap_copy_of_a_loop_join_stays_a_mask_in_lockstep() {
+        let p = build(
+            &[
+                0xBE8A_0380, // s_mov_b32 s10, 0
+                0xBE8E_0380, // s_mov_b32 s14, 0
+                0xD4C4_000C,
+                0x0002_0090, // LOOP: v_cmp_gt_u32 s12, 16, v0
+                0x890A_0C0A, // s_xor_b32 s10, s10, s12
+                0x890C_0C0A, // s_xor_b32 s12, s10, s12 (s12: the join of s10)
+                0x890A_0C0A, // s_xor_b32 s10, s10, s12 (s10: the compare, round the back edge)
+                0x800E_810E, // s_add_u32 s14, s14, 1
+                0xBF0A_840E, // s_cmp_lt_u32 s14, 4
+                0xBF85_FFF8, // s_cbranch_scc1 LOOP
+                0xBE90_3C0C, // s_and_saveexec_b32 s16, s12
+                0x7E02_0281, // v_mov_b32 v1, 1
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let copy = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.machine.offset == 20)
+            .and_then(|i| i.write(Reg::S(12)))
+            .unwrap();
+        assert!(p.blocks.iter().any(|b| b.phis.iter().any(|f| f.reg == Reg::S(10))));
+        for s in [structure(&p).unwrap(), lockstep_swaps(&p).unwrap()] {
+            assert!(s.masks.contains_key(&copy), "lockstep {}", s.lockstep);
+        }
+    }
+
+    /// A compare swapped as a pair (`s_xor_b64`, which `sop` does not follow in a 32-lane
+    /// program) and then by three `s_xor_b32` with data: no operand of the last XOR is a mask the
+    /// pass recorded, yet it is a copy of the compare, so lockstep takes it for that mask and,
+    /// within EXEC as the compare is, marks it active (its number a ballot, not worked out through
+    /// XORs with the data, a descriptor dword with no host value in `c2d8053b05ea9ff9`).
+    #[test]
+    fn a_swap_copy_of_a_mask_through_data_is_that_mask_in_lockstep() {
+        let p = build(
+            &[
+                0xBE94_0381, // s_mov_b32 s20, 1
+                0xBE95_0382, // s_mov_b32 s21, 2
+                0xBE9E_0383, // s_mov_b32 s30, 3
+                0xD4C4_000C,
+                0x0002_0090, // v_cmp_gt_u32 s12, 16, v0
+                0x8994_0C14, // s_xor_b64 s[20:21], s[20:21], s[12:13]
+                0x898C_0C14, // s_xor_b64 s[12:13], s[20:21], s[12:13]
+                0x8994_0C14, // s_xor_b64 s[20:21], s[20:21], s[12:13] (s20: the compare)
+                0x891E_141E, // s_xor_b32 s30, s30, s20
+                0x8914_141E, // s_xor_b32 s20, s30, s20
+                0x891E_141E, // s_xor_b32 s30, s30, s20 (s30: the compare)
+                0xBE90_3C1E, // s_and_saveexec_b32 s16, s30
+                0x7E02_0281, // v_mov_b32 v1, 1
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let at = |offset: usize, r: Reg| {
+            let mut insts = p.blocks.iter().flat_map(|b| &b.insts);
+            insts.find(|i| i.machine.offset == offset).and_then(|i| i.write(r)).unwrap()
+        };
+        let (cmp, copy) = (at(12, Reg::S(12)), at(40, Reg::S(30)));
+        let s = lockstep_swaps(&p).unwrap();
+        assert_eq!(s.masks.get(&copy), s.masks.get(&cmp));
+        assert!(s.active.contains(&copy));
+        // The plain lockstep form, which the translation tries first, judges it as before: what
+        // translated before keeps its output (#221's review).
+        assert!(!lockstep(&p).unwrap().active.contains(&copy));
     }
 
     #[test]
@@ -3799,5 +4090,54 @@ mod tests {
                 given_old / given_new
             );
         }
+    }
+
+    #[test]
+    fn agrees_on_proves_uniform_equivalence_under_disjunctive_exec() {
+        let mut b = Bools::new();
+        let a = Atom::Lane(Value(1));
+        let lane = Atom::Lane(Value(2));
+        let u = Atom::Uniform(Value(3));
+        let c = Atom::Lane(Value(4));
+        let ba = b.atom(a, 0);
+        let bl = b.atom(lane, 0);
+        let bu = b.atom(u, 0);
+        let bc = b.atom(c, 0);
+        // exec = a & (!lane | !u): `lane` is not fixed by `exec == true`.
+        let nl = b.not(bl);
+        let nu = b.not(bu);
+        let disj = b.or(nl, nu);
+        let exec = b.and(ba, disj);
+        let m = b.and(exec, bc);
+        assert_eq!(b.decides(&[(exec, true)], a), Some(true));
+        assert_eq!(b.decides(&[(exec, true)], lane), None);
+        // Fixing (a=true, lane=false) makes m[fixed] = c, which agrees with m everywhere exec holds.
+        assert!(b.agrees_on(exec, m, &[(a, true), (lane, false)]));
+        // Fixing (a=true, lane=true) yields m[fixed] = !u & c, which disagrees when u=true, lane=false.
+        assert!(!b.agrees_on(exec, m, &[(a, true), (lane, true)]));
+        // A mask that genuinely depends on `lane` inside `exec` agrees for neither choice.
+        let per_lane = b.and(exec, bl);
+        assert!(!b.agrees_on(exec, per_lane, &[(a, true), (lane, false)]));
+        assert!(!b.agrees_on(exec, per_lane, &[(a, true), (lane, true)]));
+    }
+
+    #[test]
+    fn atom_bool_and_meet_bounded_shortcuts() {
+        let mut b = Bools::new();
+        let a0 = Atom::Constant(1);
+        let a1 = Atom::Constant(2);
+        assert_eq!(b.atom_bool(a0), None);
+        let x0 = b.atom(a0, 0);
+        let x1 = b.atom(a1, 0);
+        assert_eq!(b.atom_bool(a0), Some(x0));
+        assert_eq!(b.atom_bool(Atom::Constant(3)), None);
+        let conj = b.and(x0, x1);
+        // Contradiction on the same BDD node and single non-constant BDDs resolve in 0 splits.
+        assert!(!b.meet_bounded(&[(conj, false), (conj, true)], 0));
+        assert!(b.meet_bounded(&[(conj, true)], 0));
+        assert!(b.meet_bounded(&[(conj, false)], 0));
+        // Satisfiable vs unsatisfiable multi-BDD queries with budget > 0 vs conservative 0.
+        assert!(!b.meet_bounded(&[(conj, true), (x0, false)], 16));
+        assert!(b.meet_bounded(&[(conj, true), (x0, false)], 0));
     }
 }

@@ -26,6 +26,14 @@
 /// `this` is a live object of ours, writable, with such a first word.
 #[inline]
 pub unsafe fn expose<T>(this: *const T, len: usize, area: &'static str) -> *const T {
+    // Unit tests call our methods straight through the object's table. One test maps an image
+    // (`kernel::tests::native_module_paths_main_exports_dbghelp_and_callers`), and while it is
+    // mapped the objects that tests running beside it make would get a bridged table, whose
+    // stubs crash when a test calls them directly (#148).
+    if cfg!(test) {
+        let _ = (len, area);
+        return this;
+    }
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     // SAFETY: forwarded.
     unsafe {
@@ -621,5 +629,34 @@ pub mod arm64 {
             expose: expose_object,
             declare_win64,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// An object keeps its own table while another test has an image mapped: unit tests call
+    /// methods straight through it, and a bridge stub called that way crashes (#148).
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[test]
+    fn objects_keep_their_table_while_a_test_maps_an_image() {
+        use baremetal_loader::native::seh::unwind;
+        type Method = extern "system" fn(*const Object) -> u32;
+        #[repr(C)]
+        struct Object {
+            table: *const [Method; 1],
+        }
+        extern "system" fn answer(_: *const Object) -> u32 {
+            42
+        }
+        static TABLE: [Method; 1] = [answer];
+        let image = vec![0u8; 0x1000];
+        unwind::add_image(image.as_ptr() as usize, image.len(), None);
+        let mut object = Object { table: &TABLE };
+        // SAFETY: a live, writable object whose first word is a one-slot table.
+        unsafe { super::expose((&raw mut object).cast_const(), 1, "test object") };
+        unwind::remove_image(image.as_ptr() as usize);
+        assert!(std::ptr::eq(object.table, &TABLE), "the table was swapped for a bridged copy");
+        // SAFETY: the table's one method, called as a test calls it.
+        assert_eq!(unsafe { (*object.table)[0] }(&object), 42);
     }
 }
