@@ -146,6 +146,12 @@ thread_local! {
     static TEST_DEFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Serializes `glue.rs` unit tests that share process-global [`TITLE`], [`DEFERRED`],
+/// [`REFRESH_DUE`], or [`Title::covered_history`] across unlocked `TITLE` boundaries.
+/// Never held by background `holder` threads that only acquire [`TITLE`].
+#[cfg(test)]
+static TITLE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Clone, Copy)]
 enum DeferredOp {
     Created {
@@ -221,44 +227,53 @@ fn enqueue_deferred_many(ops: Vec<DeferredOp>) {
     }
 }
 
-fn drain_deferred(guard: &mut TitleGuard) {
+fn take_deferred() -> Vec<DeferredOp> {
     if !DEFERRED_ANY.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    DEFERRED_ANY.store(false, Ordering::Release);
+    std::mem::take(&mut *q)
+}
+
+fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
+    if queued.is_empty() {
         return;
     }
-    let queued = {
-        let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
-        DEFERRED_ANY.store(false, Ordering::Release);
-        std::mem::take(&mut *q)
-    };
+    t.host.begin_mirror_scope();
+    for op in queued {
+        match op {
+            DeferredOp::Created { handle, record, realize, in_heap } => {
+                apply_realize(t, realize, true);
+                if in_heap {
+                    mirror_slot_expected(t, handle, Some(record));
+                }
+            }
+            DeferredOp::Copied { handle, record, in_heap } => {
+                if in_heap && !t.host.slot_matches(handle, record) {
+                    continue;
+                }
+                let realize = crate::descriptor::view_records()
+                    .get(record)
+                    .ok()
+                    .map(crate::descriptor::view_realize)
+                    .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
+                apply_realize(t, realize, false);
+                if in_heap {
+                    mirror_slot_expected(t, handle, Some(record));
+                }
+            }
+        }
+    }
+}
+
+fn drain_deferred(guard: &mut TitleGuard) {
+    let queued = take_deferred();
     if queued.is_empty() {
         return;
     }
     if let Some(t) = guard.guard.as_mut() {
-        t.0.host.begin_mirror_scope();
-        for op in queued {
-            match op {
-                DeferredOp::Created { handle, record, realize, in_heap } => {
-                    apply_realize(&mut t.0, realize, true);
-                    if in_heap {
-                        mirror_slot_expected(&mut t.0, handle, Some(record));
-                    }
-                }
-                DeferredOp::Copied { handle, record, in_heap } => {
-                    if in_heap && !t.0.host.slot_matches(handle, record) {
-                        continue;
-                    }
-                    let realize = crate::descriptor::view_records()
-                        .get(record)
-                        .ok()
-                        .map(crate::descriptor::view_realize)
-                        .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
-                    apply_realize(&mut t.0, realize, false);
-                    if in_heap {
-                        mirror_slot_expected(&mut t.0, handle, Some(record));
-                    }
-                }
-            }
-        }
+        apply_deferred(&mut t.0, queued);
     }
 }
 
@@ -1239,10 +1254,67 @@ fn records_in(buffers: &std::collections::BTreeSet<(u64, u64)>, executions: &std
 }
 
 #[cfg(test)]
+struct TestDeferGuard;
+
+#[cfg(test)]
+impl TestDeferGuard {
+    fn enter() -> Self {
+        TEST_DEFER.with(|d| d.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDeferGuard {
+    fn drop(&mut self) {
+        TEST_DEFER.with(|d| d.set(false));
+    }
+}
+
+#[cfg(test)]
+struct DeferredTitleCleanup {
+    holder: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+    keys: Vec<usize>,
+    heap_start: Option<u64>,
+    pool_info: Option<super::memory::PoolInfo>,
+}
+
+#[cfg(test)]
+impl Drop for DeferredTitleCleanup {
+    fn drop(&mut self) {
+        use super::memory::PoolObserver;
+
+        TEST_DEFER.with(|d| d.set(false));
+        if let Some((done_tx, holder)) = self.holder.take() {
+            let _ = done_tx.send(());
+            let _ = holder.join();
+        }
+        let _ = take_deferred();
+        if !self.keys.is_empty() {
+            with_title(|t| {
+                for &key in &self.keys {
+                    t.host.release_resource(key);
+                    t.texture_released(key);
+                    crate::descriptor::forget(key);
+                }
+            });
+        }
+        if let Some(start) = self.heap_start.take() {
+            heap_released(start);
+        }
+        if let Some(info) = self.pool_info.take() {
+            pools().pool_released(&info);
+        }
+        with_title(|t| t.sync_dirty());
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_survive_staging_reuse() {
     use super::memory::{PoolInfo, PoolObserver};
 
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if with_title(|_| ()).is_none() {
         return;
     }
@@ -1252,8 +1324,6 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
     let base = region.ptr as usize;
     let pool_id = usize::MAX - 0x182;
     let pool_info = PoolInfo { id: pool_id, base, len: 0x10000, memory_entry: None };
-    pools().pool_created(&pool_info);
-    pools().mapped(base, 0x10000, &pool_info, 0);
 
     // Shader-visible view heap of four slots (`d0`, `d1`, `s_vis`, unused) plus a CPU-only staging
     // slot (`s_cpu` outside `HEAPS`) to cover both shader-visible and staging-only reuse.
@@ -1261,7 +1331,16 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
     let cpu_staging = Box::new([0u32; 8]);
     let start = slots.as_ptr() as u64;
     let s_cpu = cpu_staging.as_ptr() as u64;
+
+    pools().pool_created(&pool_info);
+    pools().mapped(base, 0x10000, &pool_info, 0);
     heap_created(start, false, 4, false);
+    let mut cleanup = DeferredTitleCleanup {
+        holder: None,
+        keys: Vec::new(),
+        heap_start: Some(start),
+        pool_info: Some(pool_info),
+    };
     with_title(|t| heap_of(t, start)).flatten().expect("a host heap");
     let (s_vis, d0, d1) = (start, start + 32, start + 64);
     let record = |h: u64| -> [u8; 12] {
@@ -1283,6 +1362,7 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
     (placed_srv[0], placed_srv[1], placed_srv[5], placed_srv[10], placed_srv[11]) =
         (28, 4, 1, base as u32, (base >> 32) as u32);
     let placed_key = super::textures::placed_key(base as u64, &placed_res);
+    cleanup.keys.push(placed_key);
 
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
@@ -1292,53 +1372,53 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
             let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
         });
     });
+    cleanup.holder = Some((done_tx, holder));
     held_rx.recv().unwrap();
 
-    TEST_DEFER.with(|d| d.set(true));
-    let asked = std::time::Instant::now();
-    // 1. Create CBV A in `s_vis`, copy `s_vis -> d0`, then overwrite `s_vis` with CBV B: neither
-    // creation nor copy waits for `TITLE`.
-    crate::descriptor::create_cbv(std::ptr::null_mut(), &[(base as u32), (base >> 32) as u32, 256, 0], s_vis);
-    let a = record(s_vis);
-    crate::descriptor::copy_simple(std::ptr::null_mut(), 1, d0, s_vis, 0);
-    crate::descriptor::create_cbv(std::ptr::null_mut(), &[((base + 256) as u32), ((base + 256) >> 32) as u32, 256, 0], s_vis);
-    let b = record(s_vis);
-    assert_ne!(a, b);
+    {
+        let _defer = TestDeferGuard::enter();
+        let asked = std::time::Instant::now();
+        // 1. Create CBV A in `s_vis`, copy `s_vis -> d0`, then overwrite `s_vis` with CBV B: neither
+        // creation nor copy waits for `TITLE`.
+        crate::descriptor::create_cbv(std::ptr::null_mut(), &[(base as u32), (base >> 32) as u32, 256, 0], s_vis);
+        let a = record(s_vis);
+        crate::descriptor::copy_simple(std::ptr::null_mut(), 1, d0, s_vis, 0);
+        crate::descriptor::create_cbv(std::ptr::null_mut(), &[((base + 256) as u32), ((base + 256) >> 32) as u32, 256, 0], s_vis);
+        let b = record(s_vis);
+        assert_ne!(a, b);
 
-    // 2. Create a placed texture SRV in CPU-only staging slot `s_cpu`, copy `s_cpu -> d1`, and
-    // immediately overwrite `s_cpu` with a CBV while `TITLE` is still held: the non-heap CBV needs
-    // no queue entry, while the placed texture's captured `CreatedRealize::Placed` stays queued!
-    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &placed_res, &placed_srv, s_cpu);
-    let tex_rec = record(s_cpu);
-    crate::descriptor::copy_simple(std::ptr::null_mut(), 1, d1, s_cpu, 0);
-    let queued_before_noop = DEFERRED.lock().unwrap().len();
-    crate::descriptor::create_cbv(std::ptr::null_mut(), &[(base as u32), (base >> 32) as u32, 256, 0], s_cpu);
-    let queued_after_noop = DEFERRED.lock().unwrap().len();
-    assert_eq!(queued_after_noop, queued_before_noop, "non-heap CBV creation should not enqueue work");
-    assert!(asked.elapsed() < std::time::Duration::from_secs(2), "creations or copies waited for TITLE");
-    assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d0 && op.record() == a));
-    assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == s_vis && op.record() == b));
-    assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d1 && op.record() == tex_rec));
-    TEST_DEFER.with(|d| d.set(false));
+        // 2. Create a placed texture SRV in CPU-only staging slot `s_cpu`, copy `s_cpu -> d1`, and
+        // immediately overwrite `s_cpu` with a CBV while `TITLE` is still held: the non-heap CBV needs
+        // no queue entry, while the placed texture's captured `CreatedRealize::Placed` stays queued!
+        crate::descriptor::create_placed_srv(std::ptr::null_mut(), &placed_res, &placed_srv, s_cpu);
+        let tex_rec = record(s_cpu);
+        crate::descriptor::copy_simple(std::ptr::null_mut(), 1, d1, s_cpu, 0);
+        let queued_before_noop = DEFERRED.lock().unwrap().len();
+        crate::descriptor::create_cbv(std::ptr::null_mut(), &[(base as u32), (base >> 32) as u32, 256, 0], s_cpu);
+        let queued_after_noop = DEFERRED.lock().unwrap().len();
+        assert_eq!(queued_after_noop, queued_before_noop, "non-heap CBV creation should not enqueue work");
+        assert!(asked.elapsed() < std::time::Duration::from_secs(2), "creations or copies waited for TITLE");
+        assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d0 && op.record() == a));
+        assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == s_vis && op.record() == b));
+        assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d1 && op.record() == tex_rec));
+        drop(_defer);
 
-    done_tx.send(()).unwrap();
-    holder.join().unwrap();
+        if let Some((done_tx, holder)) = cleanup.holder.take() {
+            done_tx.send(()).unwrap();
+            holder.join().unwrap();
+        }
 
-    // The next holder drains `DEFERRED` in order: `d0` shows A, `s_vis` shows B, the placed
-    // texture from reused `s_cpu` is registered, and `d1` shows that placed texture.
-    with_title(|t| {
-        assert_eq!(t.host.mirrored_record(d0), Some(a), "d0 shows view A");
-        assert_eq!(t.host.mirrored_record(s_vis), Some(b), "s_vis shows view B");
-        assert!(t.host.knows(placed_key), "placed texture from reused staging slot was realized");
-        assert_eq!(t.host.mirrored_record(d1), Some(tex_rec), "d1 shows the placed texture SRV");
-        t.host.release_resource(placed_key);
-        t.texture_released(placed_key);
-        crate::descriptor::forget(placed_key);
-    });
+        // The next holder drains `DEFERRED` in order: `d0` shows A, `s_vis` shows B, the placed
+        // texture from reused `s_cpu` is registered, and `d1` shows that placed texture.
+        with_title(|t| {
+            assert_eq!(t.host.mirrored_record(d0), Some(a), "d0 shows view A");
+            assert_eq!(t.host.mirrored_record(s_vis), Some(b), "s_vis shows view B");
+            assert!(t.host.knows(placed_key), "placed texture from reused staging slot was realized");
+            assert_eq!(t.host.mirrored_record(d1), Some(tex_rec), "d1 shows the placed texture SRV");
+        });
+    }
     assert!(DEFERRED.lock().unwrap().is_empty(), "the queue was drained");
-    heap_released(start);
-    pools().pool_released(&pool_info);
-    with_title(|t| t.sync_dirty());
+    drop(cleanup);
     drop(cpu_staging);
     drop(slots);
     drop(region);
@@ -1347,9 +1427,17 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
 #[cfg(test)]
 #[test]
 fn a_contended_timer_refresh_runs_when_the_current_holder_unlocks() {
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if with_title(|_| ()).is_none() {
         return;
     }
+    struct ResetRefresh;
+    impl Drop for ResetRefresh {
+        fn drop(&mut self) {
+            REFRESH_DUE.store(false, Ordering::Release);
+        }
+    }
+    let _reset = ResetRefresh;
     let iid = crate::object::guid(
         0x0a753dcf,
         0xc4d8,
@@ -1385,6 +1473,7 @@ fn a_contended_timer_refresh_runs_when_the_current_holder_unlocks() {
 fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_drain() {
     use super::memory::{PoolInfo, PoolObserver};
 
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if with_title(|_| ()).is_none() {
         return;
     }
@@ -1394,13 +1483,18 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
     let base = region.ptr as usize;
     let pool_id = usize::MAX - 0x149;
     let pool_info = PoolInfo { id: pool_id, base, len: 0x10000, memory_entry: None };
-    pools().pool_created(&pool_info);
-    pools().mapped(base, 0x10000, &pool_info, 0);
 
     let slots = Box::new([0u32; 8 * 4]);
     let start = slots.as_ptr() as u64;
+    pools().pool_created(&pool_info);
+    pools().mapped(base, 0x10000, &pool_info, 0);
     heap_created(start, false, 4, false);
-    with_title(|t| heap_of(t, start)).flatten().expect("a host heap");
+    let mut cleanup = DeferredTitleCleanup {
+        holder: None,
+        keys: Vec::new(),
+        heap_start: Some(start),
+        pool_info: Some(pool_info),
+    };
     let (s, d, cover_slot) = (start, start + 32, start + 64);
 
     let placed_desc = |addr: u64, size: u32| -> ([u32; 14], [u32; 16]) {
@@ -1416,14 +1510,21 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
     let (cov_res, cov_srv) = placed_desc((base + 0x800) as u64, 16);
     let old_key = super::textures::placed_key(base as u64, &old_res);
     let cov_key = super::textures::placed_key((base + 0x800) as u64, &cov_res);
+    cleanup.keys.extend([old_key, cov_key]);
 
-    // Place `old`, cover it with `cov`, and let `give_up_covered` release `old` as covered so
-    // `t.host.is_covered(old_key)` is true and `(cov_key, old_key)` is recorded in `released`.
-    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
-    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &cov_res, &cov_srv, cover_slot);
-    // Overwrite `d` before sweeping so `old_key` is no longer shown by any live heap entry.
-    crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 256, 0], d);
+    // Place `old`, cover it with `cov`, overwrite `d`, and sweep `old` inside one `TITLE` lock
+    // via `TEST_DEFER` so no concurrent `sync_dirty()` can call `give_up_covered()` in between.
     let copied_before = with_title(|t| {
+        heap_of(t, start).expect("a host heap");
+        {
+            let _defer = TestDeferGuard::enter();
+            crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
+            crate::descriptor::create_placed_srv(std::ptr::null_mut(), &cov_res, &cov_srv, cover_slot);
+            // Overwrite `d` before sweeping so `old_key` is no longer shown by any live heap entry.
+            crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 256, 0], d);
+        }
+        apply_deferred(t, take_deferred());
+
         assert!(t.covered.contains_key(&old_key), "cov must cover old before the sweep");
         for _ in 0..32 {
             t.give_up_covered();
@@ -1447,23 +1548,27 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
             let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
         });
     });
+    cleanup.holder = Some((done_tx, holder));
     held_rx.recv().unwrap();
 
-    // Copy `s` -> `d` while `TITLE` is held: queues `(d, cbv_record)`.
-    TEST_DEFER.with(|flag| flag.set(true));
-    unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, 32) };
-    mirror_ranges(&[(d, 1, 32)]);
-    assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d));
+    {
+        // Copy `s` -> `d` while `TITLE` is held: queues `(d, cbv_record)`.
+        let _defer = TestDeferGuard::enter();
+        unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, 32) };
+        mirror_ranges(&[(d, 1, 32)]);
+        assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d));
 
-    // Create placed view `old` directly in `d` while `TITLE` is still held: writes `old`'s record
-    // into `d` immediately and queues the creation without waiting for `TITLE`.
-    let create_asked = std::time::Instant::now();
-    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
-    assert!(create_asked.elapsed() < std::time::Duration::from_secs(2), "placed creation waited for TITLE");
-    TEST_DEFER.with(|flag| flag.set(false));
+        // Create placed view `old` directly in `d` while `TITLE` is still held: writes `old`'s record
+        // into `d` immediately and queues the creation without waiting for `TITLE`.
+        let create_asked = std::time::Instant::now();
+        crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
+        assert!(create_asked.elapsed() < std::time::Duration::from_secs(2), "placed creation waited for TITLE");
+    }
 
-    done_tx.send(()).unwrap();
-    holder.join().unwrap();
+    if let Some((done_tx, holder)) = cleanup.holder.take() {
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
+    }
 
     let old_record = unsafe { std::ptr::read_unaligned(d as *const [u8; 12]) };
     with_title(|t| {
@@ -1476,15 +1581,135 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
             t.covered_history.copied, copied_before,
             "overwritten deferred copy must not run placed_view(.., false) -> revived on the new view"
         );
-        for key in [old_key, cov_key] {
-            t.host.release_resource(key);
-            t.texture_released(key);
-            crate::descriptor::forget(key);
-        }
     });
-    heap_released(start);
-    pools().pool_released(&pool_info);
-    with_title(|t| t.sync_dirty());
+    drop(cleanup);
+    drop(slots);
+    drop(region);
+}
+
+#[cfg(test)]
+#[test]
+fn placed_cover_survives_concurrent_sync_dirty_until_sweep_and_skips_overwritten_copy() {
+    use super::memory::{PoolInfo, PoolObserver};
+
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+    let Some(region) = baremetal_metal::mem::Region::new(0x10000, None) else {
+        return;
+    };
+    let base = region.ptr as usize;
+    let pool_id = usize::MAX - 0x14a;
+    let pool_info = PoolInfo { id: pool_id, base, len: 0x10000, memory_entry: None };
+
+    let slots = Box::new([0u32; 8 * 4]);
+    let start = slots.as_ptr() as u64;
+    pools().pool_created(&pool_info);
+    pools().mapped(base, 0x10000, &pool_info, 0);
+    heap_created(start, false, 4, false);
+    let mut cleanup = DeferredTitleCleanup {
+        holder: None,
+        keys: Vec::new(),
+        heap_start: Some(start),
+        pool_info: Some(pool_info),
+    };
+    let (s, d, cover_slot) = (start, start + 32, start + 64);
+
+    let placed_desc = |addr: u64, size: u32| -> ([u32; 14], [u32; 16]) {
+        let mut res = [0u32; 14];
+        (res[0], res[4], res[6], res[7], res[8], res[9], res[11]) =
+            (3, size, size, 1 | (1 << 16), 28, 1, 1);
+        let mut srv = [0u32; 16];
+        (srv[0], srv[1], srv[5], srv[10], srv[11]) =
+            (28, 4, 1, addr as u32, (addr >> 32) as u32);
+        (res, srv)
+    };
+    let (old_res, old_srv) = placed_desc(base as u64, 32);
+    let (cov_res, cov_srv) = placed_desc((base + 0x800) as u64, 16);
+    let old_key = super::textures::placed_key(base as u64, &old_res);
+    let cov_key = super::textures::placed_key((base + 0x800) as u64, &cov_res);
+    cleanup.keys.extend([old_key, cov_key]);
+
+    // Stress `TITLE` with concurrent `sync_dirty()` calls throughout the test to verify no
+    // `begin_sync()` -> `give_up_covered()` can race between placement and sweep or drain.
+    let stop_sync = Arc::new(AtomicBool::new(false));
+    struct StopSync(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for StopSync {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            if let Some(h) = self.1.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let stop_flag = Arc::clone(&stop_sync);
+    let _sync_hammer = StopSync(
+        stop_sync,
+        Some(std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                with_title(|t| t.sync_dirty());
+                std::thread::yield_now();
+            }
+        })),
+    );
+
+    let copied_before = with_title(|t| {
+        heap_of(t, start).expect("a host heap");
+        {
+            let _defer = TestDeferGuard::enter();
+            crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
+            crate::descriptor::create_placed_srv(std::ptr::null_mut(), &cov_res, &cov_srv, cover_slot);
+            crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 256, 0], d);
+        }
+        apply_deferred(t, take_deferred());
+
+        assert!(t.covered.contains_key(&old_key), "old must stay covered until give_up_covered()");
+        assert!(!t.host.is_covered(old_key));
+        for _ in 0..32 {
+            t.give_up_covered();
+            if t.host.is_covered(old_key) {
+                break;
+            }
+        }
+        assert!(t.host.is_covered(old_key));
+        assert!(!t.covered.contains_key(&old_key));
+        t.covered_history.copied
+    })
+    .unwrap();
+
+    crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 512, 0], s);
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        with_title(|_| {
+            held_tx.send(()).unwrap();
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+    });
+    cleanup.holder = Some((done_tx, holder));
+    held_rx.recv().unwrap();
+
+    {
+        let _defer = TestDeferGuard::enter();
+        unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, 32) };
+        mirror_ranges(&[(d, 1, 32)]);
+        crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
+    }
+
+    if let Some((done_tx, holder)) = cleanup.holder.take() {
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
+    }
+
+    let old_record = unsafe { std::ptr::read_unaligned(d as *const [u8; 12]) };
+    with_title(|t| {
+        assert_eq!(t.host.mirrored_record(d), Some(old_record));
+        assert_eq!(t.covered_history.copied, copied_before);
+    });
+    drop(_sync_hammer);
+    drop(cleanup);
     drop(slots);
     drop(region);
 }
@@ -2288,6 +2513,7 @@ pub(crate) fn compile_failed(name: &str, error: &str) {
 #[cfg(test)]
 #[test]
 fn a_compiler_crash_spends_the_frame_budget() {
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fn whole_frame() {
         *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
     }
@@ -3401,6 +3627,7 @@ fn with_compute_dispatch(
 fn indirect_compute_translation_releases_title_and_list_locks() {
     use std::cell::Cell;
 
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let pipeline = crate::pipeline::test_compute(b"off-lock indirect test: refused synthetic shader");
     let list = crate::list::test_list(false, pipeline);
     let shader = crate::pipeline::compute_shader(pipeline).unwrap();
