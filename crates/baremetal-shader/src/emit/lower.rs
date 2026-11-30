@@ -4132,20 +4132,33 @@ impl<'a> Lower<'a> {
             let first = bits.next().unwrap_or(Unknown);
             return if bits.all(|x| x == first) { first } else { Unknown };
         };
+        // The dword of a 64-bit scalar op `v` is (its high one, in a 32-lane program, is its own
+        // register: `structure::Lanes::pair_dword`): the operands' same dword decides it.
+        let h = match &inst.fields {
+            Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. }
+                if inst.name().ends_with("_b64") && inst.write(Reg::S(code + 1)) == Some(v) =>
+            {
+                1
+            }
+            _ => 0,
+        };
         let operand = |o: Option<&Operand>| -> LeftBit {
             match o {
                 Some(&Operand::Scalar { code, .. }) if code == EXEC || code == EXEC + 1 => Zero,
-                Some(&Operand::Scalar { code, .. }) => match inst.read(Reg::S(code)) {
+                Some(&Operand::Scalar { code, .. }) => match inst.read(Reg::S(code + h)) {
                     Some(x) => self.left_bit(x, body, assumed, depth + 1),
                     None => Unknown,
                 },
+                // Inline constants sign-extend to 64 bits.
                 Some(&Operand::Const(k)) => match crate::resource::inline(k) {
                     Some(0) => Zero,
                     Some(u32::MAX) => One,
+                    Some(x) if h == 1 && (x as i32) < 0 && (128..=208).contains(&k) => One,
+                    Some(_) if h == 1 && (128..=208).contains(&k) => Zero,
                     _ => Unknown,
                 },
-                Some(&Operand::Literal(0)) => Zero,
-                Some(&Operand::Literal(u32::MAX)) => One,
+                Some(&Operand::Literal(0)) if h == 0 => Zero,
+                Some(&Operand::Literal(u32::MAX)) if h == 0 => One,
                 _ => Unknown,
             }
         };
@@ -7895,9 +7908,45 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // A 32-lane program working on two registers at once with a 64-bit scalar op (`s_mov_b64`
+        // of a compare's mask beside a float, as `structure::Lanes::pair_dword` reads it, or a
+        // swap of such a pair by `s_xor_b64`): each dword is its own register (issue #12). In
+        // compute (`MaskData::Console`) a mask's number is the console's (a ballot on its lanes),
+        // so both dwords are worked out as numbers below, as before the rule, and SCC is of both
+        // (`nonzero`), not of the low dword's mask alone. Elsewhere a move's data dword is moved
+        // as data and its mask dword given no value: it is read as a mask, as any other is, never
+        // as a host ballot's number. The move writes no SCC.
+        let console_move = !self.x.native.wave64
+            && name.ends_with("_b64")
+            && self.mask_data == MaskData::Console
+            && inst.write(Reg::S(EXEC)).is_none()
+            && dst_code.is_some_and(|d| d + 1 < EXEC);
+        if !self.x.native.wave64
+            && name == "s_mov_b64"
+            && !console_move
+            && let Some(d) = dst_code.filter(|&d| d + 1 < EXEC)
+            && let Some(&Operand::Scalar { code: s, .. }) = src.first()
+            && s != NULL
+            && s + 1 < EXEC
+            && let (Some(w0), Some(w1)) = (inst.write(Reg::S(d)), inst.write(Reg::S(d + 1)))
+            && self.is_mask(Some(w0)) != self.is_mask(Some(w1))
+        {
+            for (h, w) in [(0, w0), (1, w1)] {
+                if self.is_mask(Some(w)) {
+                    self.vals.insert(w, Val::Missing(LANE_MASK));
+                } else {
+                    let x = match inst.read(Reg::S(s + h)) {
+                        Some(v) => self.i32_of(v).map_or_else(Val::Missing, Val::I32),
+                        None => Val::Missing("an unread operand"),
+                    };
+                    self.set(Some(w), x);
+                }
+            }
+            return Ok(());
+        }
         if inst.write(Reg::S(EXEC)).is_some()
             || (self.x.native.wave64 && inst.write(Reg::S(EXEC + 1)).is_some())
-            || self.is_mask(lo)
+            || self.is_mask(lo) && !console_move
         {
             if let Some(scc) = scc {
                 // The result is EXEC when written, else the destination.

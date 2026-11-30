@@ -2516,6 +2516,67 @@ Verified:
 - Full corpus sweep (40,648 containers, against `dev` `5094c66b`): **35 newly translated** (39,649 -> 39,684 ok; 999 -> 964 refused; all 35 are wave64 128-lane mesh programs and all 35 convert cleanly via Apple MSC), **0 regressions**, **0 refusal changes**, **7,208 changed outputs** (all 7,208 accounted for: 6,911 mesh programs with both constant-`EXEC` branch and guarded post-barrier `ds_read_b32 -> v_readfirstlane_b32`, including 6 newly translated on `dev` by #279; 203 mesh programs with guarded post-barrier `ds_read_b32 -> v_readfirstlane_b32`; 34 mesh programs with guarded constant-address `ds_read_b32`; 49 compute programs with constant-`EXEC` branches; 11 compute programs with predicated/guarded constant-address `ds_read_b32`; all 60 changed compute + 40 sampled changed mesh programs verified 100/100 via Apple MSC).
 - Tests: `structure::tests::nonzero_constant_exec_branch_is_not_per_lane`, `emit::graphics::tests::a_mesh_program_reading_first_lane_behind_a_constant_execz_branch_translates`, `emit::export_tests::guarded_post_barrier_lds_first_lane_read_in_wave_divergent_mesh_block_needs_no_wave_op` (including negative same-phase check), and real Metal GPU test `baremetal-gpu` `native::tests::mesh_tests::a_two_wave_meshlet_reads_wave0_counts_behind_const_execz` (344/344 lit pixels across 8 runs).
 
+## 64-bit scalar ops on two 32-bit registers, and masks swapped in half by half (#12)
+
+The title's programs sometimes work on two SGPRs at once with a 64-bit scalar op, where each dword is its own register. These rules follow the ISA's per-dword meaning of those ops, so they guess nothing about the console:
+
+1. **A 32-lane program's `s_mov_b64`** (`structure::Lanes::pair_dword`). An example is `s_mov_b64 s[24:25], s[58:59]` moving a compare's mask beside a float, or two masks.
+   - Each destination dword is a copy of the source's same dword, so a copied mask is that mask, as an `s_mov_b32` copy already was.
+   - Before, `Lanes::sop` took only `_b32` ops in a 32-lane program, so such a dword was `Atom::Opaque`. A pixel program then refused it ("an opaque lane mask"), and a compute program rebuilt the mask's number by ballots and tested its own bit of it.
+   - Only the move is taken. The bitwise 64-bit ops set SCC from both dwords, which a mask of one dword does not give (a-sheff's review, #339), and only the move was found in use across the 307 world-corpus programs the first form of the rule touched.
+2. **Moving a mask and data by one `s_mov_b64`** (`Lower::sop`) in pixel, vertex and mesh programs.
+   - The data dword is moved as data.
+   - The mask dword is given no value, so it is read as a mask, as any other is, and never as a host ballot's number.
+   - Before, with the mask in the low dword, the whole move was refused as a mask op, and the float became "a lane mask read as data".
+3. **In compute, a 32-lane 64-bit scalar op that writes no EXEC** (`Lower::sop`, `console_move`).
+   - Both dwords are worked out as numbers, and SCC is of both. With the console's lanes, a mask's number is the console's (a ballot on its lanes).
+   - Before, such an op was refused whole once its low dword was a mask. Its dwords lost their numbers, and its SCC was the low dword's mask alone.
+   - Without this, rule 1 regressed one world program (`1f55cd2d`). There, a pair of masks moved by `s_mov_b64` is swapped with VCC by three `s_xor_b64`, and the swapped high dword, a copy of a mask, is read only as a number.
+4. **A wave64 mask moved into VCC half by half** (`Lanes::unwrap_half_step`): the low dword is moved by `s_mov_b32` and the high one swapped in by three `s_xor_b32`. The swap's last XOR gives back the dword swapped out (`structure::xored_back`), so it is followed as the move is.
+5. **`Lower::left_bit`** evaluated a 64-bit op's high destination dword from the operands' low dword. It now reads the same dword: inline constants are sign-extended, and a literal's high dword is not known.
+
+Swept on the 40,617-container world corpus against `dev` ecf0c5fe (paired waves on).
+
+**50 newly translated, 0 regressions.** Refusals go from 503 to 453.
+- 32 pixel programs refused as "an opaque lane mask": 21 through rule 1, 4 through rules 1 and 2, and 7 through rule 4.
+- 15 pixel programs refused as "a lane-mask join of an untracked mask: a value the translation could not make": 13 through rule 1, 2 through rule 4.
+- 2 compute programs refused as "a lane mask read as data", through rules 1 and 3 together: an `s_mov_b64` of a mask beside data that a swap of masks by `s_xor_b64` follows.
+- 1 compute program refused as "a descriptor read only as data", through rule 1.
+
+**2 now stop at another reason**, both pixel, through rule 4: from "a lane-mask join of an untracked mask: data, on the host's lanes" to "a lane mask read after a loop its lanes leave at different passes".
+
+**350 outputs changed.** Each was attributed by sweeping with one change switched off; none comes from rule 5.
+
+| programs | stage | rules | what changed |
+|---:|---|---|---|
+| 329 | compute | 1 and/or 3 (6 from rule 3 alone) | see below |
+| 18 | pixel | 1 | a dword of an `s_mov_b64` read as a mask is now the source's mask, where it was an opaque number refused or tested per lane |
+| 3 | pixel, vertex | 4 | the same, for a mask moved and swapped into VCC half by half |
+
+In the 329 compute programs, a mask dword moved by `s_mov_b64` is read as the source's mask rather than as its own bit of a rebuilt ballot number, and a 64-bit op whose low dword is a mask now also gets each dword's number and SCC of both. The 6 compute programs changed by rule 3 alone hold `s_xor_b64` swaps of mask pairs only. Their dwords had no number before and were read only as masks, so they now get numbers as well.
+
+Metal value tests check that these new forms give the console's results. That each changed output is the same computation as before is reasoned here, not tested: a ballot on the console's lanes is that mask's register value bit for bit, and a compare's mask holds 0 outside the EXEC it was made under, as the console's register does.
+
+**Apple's converter:** the DXIL of all 400 programs newly translated or changed converts with `metal-shaderconverter`, with 0 failures.
+
+**How the new programs translate.** Join fills were logged on both trees, and each arm the new programs use that base never reached was recorded.
+- Most reach the edge whose value was missing through a now-tracked mask, or through the proof-based arms: unneeded edges, a lane function the structure knows, a uniform join's number.
+- 12 of the 50 also reach the existing `no_mask_lane_on_edge` rule ([native-host.md](native-host.md), "Three more forms of a per-lane join", partly a guess), now that the other edges' masks are tracked. No new guess is made.
+- `9fa6bb5d` (compute, "a descriptor read only as data" on base) translates because a now-tracked mask makes the edge that brought the descriptor dword unneeded.
+
+**Loop check.** A mask dword given a number by rule 3 is read as that number before `Lower::left_loop_mask` runs. Probed over the 400 programs: 20 hold such a read where that check would refuse the mask, and all 20 did so on base too, so that is not this change (#12, reported there). The two programs newly translated through rule 3 have none.
+
+Tests:
+- `emit::gfx_refusal_tests::a_32_lane_pixel_program_moving_a_mask_and_data_at_once_translates` (fails without rule 1 or rule 2).
+- `emit::gfx_refusal_tests::a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_translates` (fails without rule 4).
+- `structure::tests::a_32_lane_move_of_two_registers_copies_each_dword_and_bitwise_ops_stay_opaque`.
+- On Metal, in `baremetal-gpu`:
+  - `addr_tests::a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn`, where each colour channel checks one dword;
+  - `addr_tests::a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn` (pixel programs run as 32-lane host waves, so it checks that VCC is the compare's mask);
+  - `split_wave_tests::a_32_lane_pair_of_masks_swapped_with_vcc_keeps_each_dword` (the shape of `1f55cd2d`, refused without rule 3);
+  - `split_wave_tests::a_32_lane_scc_of_a_64_bit_op_on_a_mask_and_data_is_of_both_dwords` (in compute, `s_and_b64` and `s_not_b64` with a low dword of 0 and a high one that is not: SCC 1, as rule 3 works them out). It passes without this change too. Rule 1 takes only the move, so it never makes a bitwise op's low dword a mask, and in pixel programs such a dword read as a mask is refused today, so no test can read it there.
+- Rule 5 has no test of its own and changes no output in the corpus.
+
 ## On/off switches (#276)
 
 An on/off `BAREMETAL_*` switch is read by `baremetal_core::env_on!` (once per call site) or `baremetal_core::env_on(name)`. A non-zero number is on (`1`, `2`, `12`; whitespace ignored). Unset, empty and `0` are off. Any other value (`yes`, `true`, `12x`) leaves the switch at its default and prints one warning per variable on stderr: `baremetal: NAME="yes" is not a switch value (use 1 for on, 0 or unset for off); keeping it off`. Before, 24 sites compared the value with `"1"`, so `BAREMETAL_PASS_TIMING=12` and a typo looked the same as a switch that found nothing. `baremetal_core::env_flag(name, default)` is the same for a switch that is on by default (the texture switches `BAREMETAL_PLACED_SHARE` and the like): unset leaves the default, `0` or empty turn it off. One change there: an empty value used to leave a default-on texture switch on, and now turns it off, like `0`. Switches whose value means more than on/off keep their own reading: `BAREMETAL_TRACE_RECORDS` (`1` means every pipeline, otherwise a list of hashes), the `1` token in the bake list (`textures/bake.rs`), and `BAREMETAL_TITLE_QOS` (`frame`, `all` or `1`). Tests: `switch::tests` in `baremetal-core`.
