@@ -735,6 +735,121 @@ fn a_pixel_wave_maximum_read_at_its_last_lane_is_drawn() {
     assert!(pixels.chunks(4).all(|p| p == [19, 39, 0, 255]), "{pixels:?}");
 }
 
+/// A 32-lane pixel program moving a compare's mask and a float in one `s_mov_b64`, either way
+/// round (issue #12): each dword is its own register, so the masks select and the floats scale
+/// as on the console. Drawn (1.0, 0.5, 0.25, 1.0); the
+/// program was refused before. Lowering test:
+/// `baremetal-shader`'s `gfx_refusal_tests::a_32_lane_pixel_program_moving_a_mask_and_data_at_once_translates`.
+#[test]
+fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn() {
+    let pixel = [
+        0xBE89_037E, // s_mov_b32 s9, exec_lo (a 32-lane program)
+        0x7E00_0289, // v_mov_b32_e32 v0, 9
+        0xD4C1_0004, 0x0002_0085, // v_cmp_lt_u32_e64 s4, 5, v0 (every lane)
+        0xBE85_03F0, // s_mov_b32 s5, 0.5
+        0xBE86_0404, // s_mov_b64 s[6:7], s[4:5]: mask low, data high
+        0xD4C4_000B, 0x0002_0085, // v_cmp_gt_u32_e64 s11, 5, v0 (no lane)
+        0xBE8A_03FF, 0x3E80_0000, // s_mov_b32 s10, 0.25
+        0xBE8C_040A, // s_mov_b64 s[12:13], s[10:11]: data low, mask high
+        0xD501_0001, 0x0019_E480, // v_cndmask_b32_e64 v1, 0, 1.0, s6: 1.0
+        0x1004_0207, // v_mul_f32_e32 v2, s7, v1: 0.5
+        0xD501_0003, 0x0035_E480, // v_cndmask_b32_e64 v3, 0, 1.0, s13: 0
+        0x0606_060C, // v_add_f32_e32 v3, s12, v3: 0.25
+        0x7E08_02F2, // v_mov_b32_e32 v4, 1.0
+        0xF800_180F, 0x0403_0201, // exp mrt0 v1, v2, v3, v4 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let translate = |stage, words: &[u32]| {
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let c = baremetal_shader::emit::graphics::container(stage, &bytes, &[0; 0x10]).unwrap();
+        shaders::translate(&c).unwrap()
+    };
+    let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
+    use baremetal_metal::msc::DEFAULT_DYLIB;
+    if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
+        eprintln!("skipped: Metal Shader Converter not installed");
+        return;
+    }
+    let Ok(metal) = Metal::new() else {
+        eprintln!("skipped the draw: no Metal device");
+        return;
+    };
+    let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "mask and data") else {
+        panic!("{:?}", t.shaders);
+    };
+    let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+    desc.render_target = true;
+    let color = t.host.texture(&desc).unwrap();
+    let mut list = NativeList::default();
+    list.set_render_targets(std::slice::from_ref(&color), None);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(binding);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    super::run(&t.host, &[&list]);
+    let mut pixels = [0; 8 * 8 * 4];
+    t.host.backend.read_texture(&color, 0, 0, &mut pixels, 8 * 4, 0);
+    assert!(pixels.chunks(4).all(|p| p == [255, 128, 64, 255]), "{pixels:?}");
+}
+
+/// A wave64 pixel program's compare mask copied into VCC half by half, the high dword swapped in
+/// by three `s_xor_b32` and the low one moved (issue #12): VCC is the compare's mask and selects
+/// in every lane. Drawn (1.0, 0.5, 0.5, 1.0); the program was refused as "an opaque lane mask"
+/// before. (Pixel programs run as 32-lane host waves whatever the console's wave size, so this
+/// checks that VCC is the compare's mask, not how a console wave's upper 32 lanes read it.) Lowering test:
+/// `baremetal-shader`'s `gfx_refusal_tests::a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_translates`.
+#[test]
+fn a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn() {
+    let pixel = [
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec (a wave64 program)
+        0x7E00_0289, // v_mov_b32_e32 v0, 9
+        0xD4C1_0004, 0x0002_0085, // v_cmp_lt_u32_e64 s[4:5], 5, v0 (every lane)
+        0xBEEB_0380, // s_mov_b32 vcc_hi, 0
+        0x896B_056B, // s_xor_b32 vcc_hi, vcc_hi, s5
+        0x8905_056B, // s_xor_b32 s5, vcc_hi, s5
+        0x896B_056B, // s_xor_b32 vcc_hi, vcc_hi, s5
+        0xBEEA_0304, // s_mov_b32 vcc_lo, s4
+        0x7E04_02F2, // v_mov_b32_e32 v2, 1.0
+        0x0202_0480, // v_cndmask_b32_e32 v1, 0, v2, vcc: 1.0
+        0x7E06_02F0, // v_mov_b32_e32 v3, 0.5
+        0xF800_180F, 0x0103_0301, // exp mrt0 v1, v3, v3, v1 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let translate = |stage, words: &[u32]| {
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let c = baremetal_shader::emit::graphics::container(stage, &bytes, &[0; 0x10]).unwrap();
+        shaders::translate(&c).unwrap()
+    };
+    let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
+    use baremetal_metal::msc::DEFAULT_DYLIB;
+    if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
+        eprintln!("skipped: Metal Shader Converter not installed");
+        return;
+    }
+    let Ok(metal) = Metal::new() else {
+        eprintln!("skipped the draw: no Metal device");
+        return;
+    };
+    let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "mask swapped into vcc") else {
+        panic!("{:?}", t.shaders);
+    };
+    let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+    desc.render_target = true;
+    let color = t.host.texture(&desc).unwrap();
+    let mut list = NativeList::default();
+    list.set_render_targets(std::slice::from_ref(&color), None);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(binding);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    super::run(&t.host, &[&list]);
+    let mut pixels = [0; 8 * 8 * 4];
+    t.host.backend.read_texture(&color, 0, 0, &mut pixels, 8 * 4, 0);
+    assert!(pixels.chunks(4).all(|p| p == [255, 128, 128, 255]), "{pixels:?}");
+}
+
 /// A guessed vertex shader reads its positions through a buffer descriptor built around the address
 /// in its root constants: the page table is bound for the vertex stage. Read as zeros (no table),
 /// the triangle would have no area and nothing would be drawn.

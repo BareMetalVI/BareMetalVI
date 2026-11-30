@@ -2074,6 +2074,80 @@ fn a_mesh_uniform_mask_under_disjunctive_exec_branches_cleanly_on_metal() {
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
 
+/// Mesh program spilling `src_scc` (`Operand::Const(253)`) to a VGPR lane with `v_writelane_b32`
+/// and reading it back via `v_readlane_b32` on both a single path (`st.restored`) and a two-path
+/// diamond (`spill_slot` phi joining `src_scc` with `s20 = 1`): verifies exact boolean output
+/// across all four `(bit0(s8), bit1(s8))` inputs on real Metal GPU hardware.
+#[test]
+fn a_mesh_program_restores_spilled_src_scc_on_metal() {
+    let words: &[u32] = &[
+        0xBEFE_0481, // s_mov_b64 exec, 1
+        0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xD765_0001, 0x0201_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001, 0x0202_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0x7E18_0280, // v_mov_b32 v12, 0.0
+        0xBE94_0381, // s_mov_b32 s20, 1
+        // Single-path spill/restore of bit 2 into s21 (must survive clobbering SCC).
+        0xBF0D_8208, // s_bitcmp1_b32 s8, 2
+        0xD761_000E, 0x0001_06FD, // v_writelane_b32 v14, src_scc, 3
+        // Two-path diamond spilling `bit 1` (via `src_scc`) on arm A and `s20 = 1` on arm B.
+        0xBF0D_8008, // s_bitcmp1_b32 s8, 0
+        0xBF85_0004, // s_cbranch_scc1 +4
+        0xBF0D_8108, // s_bitcmp1_b32 s8, 1
+        0xD761_000E, 0x0001_08FD, // v_writelane_b32 v14, src_scc, 4
+        0xBF82_0002, // s_branch +2
+        0xD761_000E, 0x0001_0814, // v_writelane_b32 v14, s20, 4
+        0xD760_0015, 0x0001_070E, // v_readlane_b32 s21, v14, 3 (bit 2)
+        0xD760_0016, 0x0001_090E, // v_readlane_b32 s22, v14, 4 (bit 0 | bit 1)
+        0x8716_1516, // s_and_b32 s22, s22, s21 (1 iff bit2 && (bit0 || bit1))
+        0xBF01_8016, // s_cmp_lg_i32 s22, 0
+        0xBF84_0001, // s_cbranch_scc0 +1
+        0x7E18_02F2, // v_mov_b32 v12, 1.0
+        0x7E14_02F3, // v_mov_b32 v10, -1.0
+        0x7E16_02FF, 0x4040_0000, // v_mov_b32 v11, 3.0
+        0x7D84_0281, // v_cmp_eq_u32 vcc, 1, v1
+        0x0204_170A, // v_cndmask_b32 v2, v10, v11, vcc
+        0x7D84_0282, // v_cmp_eq_u32 vcc, 2, v1
+        0x0206_170A, // v_cndmask_b32 v3, v10, v11, vcc
+        0x1004_1902, // v_mul_f32 v2, v2, v12
+        0x1006_1903, // v_mul_f32 v3, v3, v12
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0C_02F2, // v_mov_b32 v6, 1.0
+        0xF800_08CF, 0x0604_0302, // exp pos0 v2, v3, v4, v6 done
+        0x7E0E_02FF, 0x0020_0400, // v_mov_b32 v7, 0x200400 (corners 0, 1, 2)
+        0x7DA4_0280, // v_cmpx_eq_u32 0, v1
+        0xF800_0941, 0x0000_0007, // exp prim v7 done
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut meta = [0; 0x30];
+    meta[12..15].copy_from_slice(&[0x40, 0, 1]);
+    meta[0x10] = 0x41;
+    meta[0x14] = 2; // Root constant in slot 0 -> s8.
+    let (ms, ps) = (translate_with(HwStage::Vs, words, &meta), translate(HwStage::Ps, RED));
+    let Some(mut t) = title() else { return };
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "mesh-spill-scc") else {
+        panic!("{:?}", t.shaders);
+    };
+    for (s8, expect_red) in [
+        (0b011u32, false), // bit2 = 0 -> false
+        (0b100u32, false), // bit2 = 1, bit0|bit1 = 0 -> false
+        (0b101u32, true),  // bit2 = 1, arm B (s20 = 1) -> true
+        (0b110u32, true),  // bit2 = 1, arm A (bit1 = 1 via src_scc) -> true
+    ] {
+        let (color, mut list) = list_into(&t, &pso, binding.clone());
+        list.set_graphics_root_constants(0, &[s8]);
+        list.dispatch_mesh(1, 1, 1).unwrap();
+        super::run(&t.host, &[&list]);
+        let want = if expect_red { [255, 128, 128, 255] } else { [0, 0, 0, 0] };
+        let got = pixels(&t, &color);
+        assert!(got.iter().all(|p| *p == want), "s8={s8:#b}: expected {want:?}, got {:?}", got[0]);
+    }
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
+
 /// Mesh uniform mask phi joining `s_cselect_b64 vcc, -1, 0` (arm A, when `s8` bit 0 is 0) and
 /// `s_mov_b64 vcc, -1` (arm B, when `s8` bit 0 is 1) at an acyclic wave-uniform diamond before
 /// `s_and_b64 s[22:23], vcc, exec; s_mul_i32 s20, 1.0, src_scc` (the `07d71b5447491335` idiom):
