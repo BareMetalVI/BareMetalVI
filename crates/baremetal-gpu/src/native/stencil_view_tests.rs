@@ -13,8 +13,8 @@ use baremetal_shader::native::{
 };
 use baremetal_shader::{Container, io, ir, resource, structure};
 
-const W: usize = 16;
-const OUTPUT: usize = 0x6_0000; // Fixture: VA_A + 0x4_0000.
+pub(super) const W: usize = 16;
+pub(super) const OUTPUT: usize = 0x6_0000; // Fixture: VA_A + 0x4_0000.
 
 fn vop2(op: u32, dst: u32, src0: u32, vsrc1: u32) -> u32 {
     op << 25 | dst << 17 | vsrc1 << 9 | src0
@@ -69,7 +69,7 @@ fn program() -> NativeProgram {
     }
 }
 
-fn translate() -> HostShader {
+pub(super) fn translate() -> HostShader {
     let native = program();
     let mut p = ir::build(&native.code, true, native.vgprs).expect("stencil IR");
     let options = shaders::options();

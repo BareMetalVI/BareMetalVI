@@ -64,9 +64,9 @@ pub(super) struct CachedMirror<E> {
     span: Option<SpanRef>,
     title: Option<super::super::list::TitleView>,
     image: Option<usize>,
-    twin_uav: Option<usize>,
-    twin_srv: Option<usize>,
-    depth_srv: Option<usize>,
+    twin_uav: Option<(usize, u8)>,
+    twin_srv: Option<(usize, u8)>,
+    depth_srv: Option<(usize, u8)>,
     stride: u32,
     /// The view-stride table's minimum LOD clamp word (`descriptors::min_lod_word`).
     min_lod: u32,
@@ -118,9 +118,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut title = heap.title_views.borrow_mut();
             if !title.is_empty() { title.remove(&index); }
         }
-        if let Some(key) = c.twin_uav { heap.twin_uavs.borrow_mut().insert(index, key); }
-        if let Some(key) = c.twin_srv { heap.twin_srvs.borrow_mut().insert(index, key); }
-        if let Some(key) = c.depth_srv { heap.depth_srvs.borrow_mut().insert(index, key); }
+        if let Some((key, planes)) = c.twin_uav { heap.twin_uavs.borrow_mut().insert(index, key, planes); }
+        if let Some((key, planes)) = c.twin_srv { heap.twin_srvs.borrow_mut().insert(index, key, planes); }
+        if let Some((key, planes)) = c.depth_srv { heap.depth_srvs.borrow_mut().insert(index, key, planes); }
         heap.shows(index, c.image);
         heap.typed_pending.borrow_mut().set(index, c.pending.0, c.pending.1);
         heap.mark_mirrored(index, (*c.stamp).clone());
@@ -142,9 +142,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             span: heap.spanned.borrow().get(&index).copied(),
             title: heap.title_views.borrow().get(&index).copied(),
             image: heap.shown(index),
-            twin_uav: heap.twin_uavs.borrow().get(&index).copied(),
-            twin_srv: heap.twin_srvs.borrow().get(&index).copied(),
-            depth_srv: heap.depth_srvs.borrow().get(&index).copied(),
+            twin_uav: heap.twin_uavs.borrow().entry(&index),
+            twin_srv: heap.twin_srvs.borrow().entry(&index),
+            depth_srv: heap.depth_srvs.borrow().entry(&index),
             stride: self.stride_word(Some(view)),
             min_lod: super::super::descriptors::min_lod_word(view, &self.resources.borrow()),
             address: self.address_words(Some(view)),

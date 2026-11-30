@@ -159,12 +159,12 @@ pub struct NativeHeap<B: GraphicsBackend> {
     pub unmapped: std::cell::RefCell<std::collections::BTreeMap<usize, (u64, u64)>>,
     /// The entries that show a plane of a depth texture's writable twin (an unordered access
     /// view of the depth texture, `NativeHost::twin_plane`), with the depth texture's key.
-    pub twin_uavs: std::cell::RefCell<Entries<usize>>,
+    pub twin_uavs: std::cell::RefCell<super::entries::DepthEntries>,
     /// Colour reads that follow an existing twin, without marking it written.
-    pub twin_srvs: std::cell::RefCell<Entries<usize>>,
+    pub twin_srvs: std::cell::RefCell<super::entries::DepthEntries>,
     /// The entries that show a depth texture itself (a shader resource view), with its key:
     /// what a use reads once the texture has a twin.
-    pub depth_srvs: std::cell::RefCell<Entries<usize>>,
+    pub depth_srvs: std::cell::RefCell<super::entries::DepthEntries>,
     /// With `BAREMETAL_TRACE_HEAP_SET`: the frame (+1; 0: never) each entry was last inside a table a
     /// draw or dispatch bound (diagnostics).
     pub used: std::cell::RefCell<Vec<u32>>,
@@ -539,6 +539,11 @@ pub struct StageHeapAccess {
     pub unbounded: bool,
     /// Whether any unbounded resource-heap handle in this stage is an unordered-access view.
     pub unbounded_writes: bool,
+    /// Whether any of those is (or may be) a 2D, 2D-array or cube texture view: the kinds that
+    /// can show a plane of a depth texture's twin (`NativeHost::twin_copies_before`). A buffer,
+    /// 1D or 3D handle cannot: a view's dimension must match the handle's, on D3D12 as on the
+    /// console's image instructions, whose `dim` gives the translated handle's kind.
+    pub unbounded_texture_writes: bool,
     /// Deduplicated statically-bounded resource-heap accesses of this stage.
     pub bounded: Vec<StageHeapElem>,
 }
@@ -548,6 +553,7 @@ impl Default for StageHeapAccess {
         StageHeapAccess {
             unbounded: true,
             unbounded_writes: true,
+            unbounded_texture_writes: true,
             bounded: Vec::new(),
         }
     }
@@ -771,6 +777,7 @@ fn scan_dxil_info(
     let mut fn_raw_buf_load_f32: Option<u64> = None;
     let mut stage_unbounded = false;
     let mut stage_unbounded_writes = false;
+    let mut stage_unbounded_texture_writes = false;
     let mut stage_bounded: Vec<StageHeapElem> = Vec::new();
     let mut scratch = Vec::new();
     let mut ops = Vec::new();
@@ -977,8 +984,8 @@ fn scan_dxil_info(
                         let mut inst_id = inst_base;
                         let mut nodes: Vec<Node> = Vec::new();
                         let mut phi_args: Vec<u32> = Vec::new();
-                        // `(handle_val_id, raw_index_val_id, annotated, writes)`
-                        let mut heap_handles: Vec<(u32, u32, bool, bool)> = Vec::new();
+                        // `(handle_val_id, raw_index_val_id, annotated, writes, writes a 2D texture)`
+                        let mut heap_handles: Vec<(u32, u32, bool, bool, bool)> = Vec::new();
 
                         let const_raw = |id: u64| -> Option<u32> {
                             id.checked_sub(value_base)
@@ -1103,11 +1110,16 @@ fn scan_dxil_info(
                                             } else if Some(callee) == fn_annotate && ops.len() == 7 {
                                                 let h_val = u32::try_from(arg(1)?).ok()?;
                                                 let p_val = arg(2)?;
-                                                let is_uav = props_raw(p_val).is_none_or(|p| p & 0x1000 != 0);
+                                                let props = props_raw(p_val);
+                                                let is_uav = props.is_none_or(|p| p & 0x1000 != 0);
+                                                // `ResourceKind` 2 `Texture2D`, 5 `TextureCube`, 7
+                                                // `Texture2DArray`, 9 `TextureCubeArray`.
+                                                let is_2d = props.is_none_or(|p| matches!(p & 0xFF, 2 | 5 | 7 | 9));
                                                 for hh in &mut heap_handles {
                                                     if hh.0 == h_val {
                                                         hh.2 = true;
                                                         hh.3 |= is_uav;
+                                                        hh.4 |= is_uav && is_2d;
                                                     }
                                                 }
                                                 match node_at(h_val, &nodes) {
@@ -1134,11 +1146,11 @@ fn scan_dxil_info(
                                                     Some(1) => {}
                                                     Some(0) => {
                                                         let h_id = u32::try_from(inst_id).ok()?;
-                                                        heap_handles.push((h_id, idx_val, false, false));
+                                                        heap_handles.push((h_id, idx_val, false, false, false));
                                                     }
                                                     _ => {
                                                         let h_id = u32::try_from(inst_id).ok()?;
-                                                        heap_handles.push((h_id, idx_val, true, true));
+                                                        heap_handles.push((h_id, idx_val, true, true, true));
                                                     }
                                                 }
                                                 Node::Other
@@ -1348,9 +1360,10 @@ fn scan_dxil_info(
                         let mut visiting = Vec::new();
                         let mut seen = Vec::new();
                         let mut local = Vec::new();
-                        for &(_h_id, mut idx_id, annotated, mut writes) in &heap_handles {
+                        for &(_h_id, mut idx_id, annotated, mut writes, mut texture_writes) in &heap_handles {
                             if !annotated {
                                 writes = true;
+                                texture_writes = true;
                             }
                             if let Some(Node::Select(t, f)) = node_of(idx_id)
                                 && eval_const(t, 0, value_base, &const_int, inst_base, &nodes)
@@ -1378,6 +1391,7 @@ fn scan_dxil_info(
                             } else {
                                 stage_unbounded = true;
                                 stage_unbounded_writes |= writes;
+                                stage_unbounded_texture_writes |= texture_writes;
                             }
                         }
                     }
@@ -1393,6 +1407,7 @@ fn scan_dxil_info(
         heap_access: StageHeapAccess {
             unbounded: stage_unbounded,
             unbounded_writes: stage_unbounded_writes,
+            unbounded_texture_writes: stage_unbounded_texture_writes,
             bounded: stage_bounded,
         },
     })
@@ -1559,7 +1574,29 @@ pub enum Cmd<B: GraphicsBackend> {
         root: Vec<Option<Root<B>>>,
         sky: Option<Rc<B::Texture>>,
     },
+    /// The layouts the title's barriers give textures from here on ([`LayoutChange`]). Only
+    /// level 0 of slice 0 of each plane (what a depth twin holds) is followed. Encodes nothing
+    /// and orders nothing: the depth twin planner reads it (`NativeHost::twin_copies_before`).
+    Layouts(Vec<LayoutChange>),
 }
+
+/// A texture layout (or state) that allows shader resource reads ([`Cmd::Layouts`]).
+pub const LAYOUT_READS: u8 = 1;
+/// A texture layout (or state) that allows unordered access ([`Cmd::Layouts`]).
+pub const LAYOUT_WRITES: u8 = 2;
+/// Plane 0 of a texture: the depth of a depth-stencil texture ([`LayoutChange`]).
+pub const PLANE_DEPTH: u8 = 1;
+/// Plane 1 of a texture: the stencil of a depth-stencil texture ([`LayoutChange`]).
+pub const PLANE_STENCIL: u8 = 2;
+/// Both planes.
+pub const PLANES: u8 = PLANE_DEPTH | PLANE_STENCIL;
+
+/// A layout a barrier gives a texture ([`Cmd::Layouts`]): the texture's key, the planes of its
+/// level 0 of slice 0 that the barrier moves ([`PLANE_DEPTH`], [`PLANE_STENCIL`]), and what the
+/// new layout (or state) allows ([`LAYOUT_READS`], [`LAYOUT_WRITES`]). A barrier can move the
+/// stencil of a depth-stencil texture alone, and a shader can write it through an `R8_UINT`
+/// unordered view while the depth stays a depth target.
+pub type LayoutChange = (usize, u8, u8);
 
 impl<B: GraphicsBackend> Clone for Cmd<B> {
     fn clone(&self) -> Self {
@@ -1697,6 +1734,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 root: root.clone(),
                 sky: sky.clone(),
             },
+            Cmd::Layouts(l) => Cmd::Layouts(l.clone()),
         }
     }
 }
@@ -2007,11 +2045,23 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier))
+        !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier | Cmd::Layouts(_)))
     }
 
     pub fn barrier(&mut self) {
         self.cmds.push(Cmd::Barrier);
+    }
+
+    /// Texture layouts a barrier gives (`Cmd::Layouts`), joined to the previous ones if `join`
+    /// and nothing was recorded in between.
+    pub fn layouts(&mut self, layouts: &[LayoutChange], join: bool) {
+        if layouts.is_empty() {
+            return;
+        }
+        match self.cmds.last_mut() {
+            Some(Cmd::Layouts(l)) if join => l.extend_from_slice(layouts),
+            _ => self.cmds.push(Cmd::Layouts(layouts.to_vec())),
+        }
     }
 
     #[cfg(target_os = "macos")]

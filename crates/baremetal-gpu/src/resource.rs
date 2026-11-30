@@ -1656,6 +1656,19 @@ pub(crate) fn texture_desc(this: This) -> Option<[u32; 14]> {
     Some(words)
 }
 
+/// How many subresources each plane of texture `this` has (its levels times its array slices):
+/// the subresource index of level 0 of slice 0 of plane 1, the stencil. `None` for a buffer or
+/// a pointer that is no live resource object.
+#[cfg(target_os = "macos")]
+pub(crate) fn plane_subresources(this: This) -> Option<u32> {
+    if !is_resource(this) {
+        return None;
+    }
+    let desc = &resource(this).desc;
+    let slices = if desc.dimension == TEXTURE_3D { 1 } else { u32::from(desc.depth_or_array_size).max(1) };
+    (desc.dimension != BUFFER).then(|| mip_count(desc) * slices)
+}
+
 /// A texture's format as the title gave it.
 pub(crate) fn title_format(this: This) -> Option<u32> {
     (!this.is_null()).then(|| resource(this).desc.format)
@@ -2204,7 +2217,7 @@ pub(crate) extern "system" fn create_committed(
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
-    hand_out_resource(
+    let hr = hand_out_resource(
         desc,
         heap,
         heap_flags,
@@ -2213,7 +2226,20 @@ pub(crate) extern "system" fn create_committed(
         clear,
         iid,
         out,
-    )
+    );
+    #[cfg(target_os = "macos")]
+    created_in(hr, &desc, out, crate::list::state_access(state));
+    hr
+}
+
+/// A texture just handed out in `out` (if `hr` says so) was made in a layout or state that
+/// allows `access`: where a depth twin made for it starts (`NativeHost::note_created_layout`).
+#[cfg(target_os = "macos")]
+fn created_in(hr: HRESULT, desc: &ResourceDesc, out: *mut This, access: u8) {
+    if hr == S_OK && desc.dimension != BUFFER && !out.is_null() {
+        // SAFETY: handed out just now.
+        crate::native::glue::created_layout(unsafe { *out }, access);
+    }
 }
 
 /// Device method 0x3f8, inferred from the title's calls
@@ -2228,7 +2254,7 @@ pub(crate) extern "system" fn create_committed3(
     heap: *const HeapProperties,
     heap_flags: u32,
     desc: *const ResourceDesc,
-    _layout: u32,
+    layout: u32,
     clear: *const c_void,
     _protected: This,
     _castable_count: u32,
@@ -2237,7 +2263,15 @@ pub(crate) extern "system" fn create_committed3(
     out: *mut This,
 ) -> HRESULT {
     const COMMON: u32 = 0;
-    create_committed(this, heap, heap_flags, desc, COMMON, clear, iid, out)
+    let hr = create_committed(this, heap, heap_flags, desc, COMMON, clear, iid, out);
+    // SAFETY: create_committed read it already (null is tolerated).
+    #[cfg(target_os = "macos")]
+    if let Some(desc) = unsafe { desc.as_ref() } {
+        created_in(hr, desc, out, crate::list::layout_access(layout));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = layout;
+    hr
 }
 
 /// Registered page pools (64 KiB pages the title maps into tiled
@@ -2326,6 +2360,8 @@ pub(crate) extern "system" fn create_at_address(
         iid,
         out,
     );
+    #[cfg(target_os = "macos")]
+    created_in(hr, &desc, out, crate::list::layout_access(layout));
     // Made in layout `UNDEFINED`: its memory holds nothing yet, the GPU writes it first.
     #[cfg(target_os = "macos")]
     if hr == S_OK && layout == u32::MAX && desc.dimension != BUFFER && !out.is_null() && crate::native::textures::barrier_ownership() {
@@ -2439,7 +2475,7 @@ pub(crate) extern "system" fn create_placed(
     }
     object::add_ref(heap);
     let backing = Backing::Placed { heap, offset };
-    hand_out_resource(
+    let hr = hand_out_resource(
         desc,
         h.desc.properties,
         h.desc.flags,
@@ -2448,7 +2484,10 @@ pub(crate) extern "system" fn create_placed(
         clear,
         iid,
         out,
-    )
+    );
+    #[cfg(target_os = "macos")]
+    created_in(hr, &desc, out, crate::list::state_access(state));
+    hr
 }
 
 extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

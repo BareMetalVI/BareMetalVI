@@ -690,6 +690,60 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// The textures that `barriers`' transitions (kind 0; a split one's second half) move at level 0
+/// of slice 0, each with the planes there it moves (`subresource_planes`) and what its state
+/// after allows (`native::list::LAYOUT_READS`, `LAYOUT_WRITES`): `COMMON` (0) both,
+/// `UNORDERED_ACCESS` (0x8) unordered access, and the shader resource states (0x40, 0x80, and
+/// `GENERIC_READ`, which has them) reads. A transition's `second` holds the subresource and the
+/// state before, `last` the state after.
+#[cfg(target_os = "macos")]
+pub(crate) fn transition_layouts(barriers: &[Barrier]) -> Vec<crate::native::list::LayoutChange> {
+    const BEGIN_ONLY: u32 = 1;
+    barriers
+        .iter()
+        .filter(|b| b.kind == 0 && b.flags & BEGIN_ONLY == 0 && !b.first.is_null())
+        .filter_map(|b| {
+            let planes = subresource_planes(b.first, b.second as u32);
+            (planes != 0).then(|| (b.first as usize, planes, state_access(b.last as u32)))
+        })
+        .collect()
+}
+
+/// The planes of level 0 of slice 0 (`native::list::PLANE_DEPTH`, `PLANE_STENCIL`) that
+/// subresource `index` of texture `resource` is: both for all subresources (`u32::MAX`), the
+/// depth plane for 0, and the stencil plane for the first subresource of plane 1 (a plane's
+/// subresources are its levels times its slices, `crate::resource::plane_subresources`). Any
+/// other index (another level or slice) names neither.
+#[cfg(target_os = "macos")]
+fn subresource_planes(resource: This, index: u32) -> u8 {
+    use crate::native::list::{PLANE_DEPTH, PLANE_STENCIL, PLANES};
+    match index {
+        u32::MAX => PLANES,
+        0 => PLANE_DEPTH,
+        _ if crate::resource::plane_subresources(resource) == Some(index) => PLANE_STENCIL,
+        _ => 0,
+    }
+}
+
+/// A transition (`D3D12_RESOURCE_TRANSITION_BARRIER`) of subresource `subresource` of
+/// `resource` from state `before` to `after` (tests).
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn transition(resource: This, subresource: u32, before: u32, after: u32) -> Barrier {
+    Barrier { kind: 0, flags: 0, first: resource, second: u64::from(subresource) | u64::from(before) << 32, last: u64::from(after) }
+}
+
+/// What a resource state (`D3D12_RESOURCE_STATES`) allows (`native::list::LAYOUT_READS`,
+/// `LAYOUT_WRITES`): `COMMON` (0) both, to be safe; `UNORDERED_ACCESS` (0x8) unordered access;
+/// the shader resource states (0x40, 0x80, and `GENERIC_READ`, which has them) reads.
+#[cfg(target_os = "macos")]
+pub(crate) fn state_access(state: u32) -> u8 {
+    use crate::native::list::{LAYOUT_READS, LAYOUT_WRITES};
+    if state == 0 {
+        return LAYOUT_READS | LAYOUT_WRITES;
+    }
+    (if state & 0xC0 != 0 { LAYOUT_READS } else { 0 }) | (if state & 0x8 != 0 { LAYOUT_WRITES } else { 0 })
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(target_os = "macos")]
@@ -697,6 +751,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         const BEGIN_ONLY: u32 = 1;
         // SAFETY: the title passes `count` barriers.
         let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        crate::native::glue::layouts(this, &transition_layouts(slice));
         if slice.iter().any(|b| !(b.kind == 0 && b.flags & BEGIN_ONLY != 0)) {
             crate::native::glue::barrier(this);
         }
@@ -2355,6 +2410,41 @@ const _: () = assert!(size_of::<BarrierGroup>() == 16);
 #[cfg(target_os = "macos")]
 const _: () = assert!(size_of::<TextureBarrier>() == 64);
 
+/// The planes of level 0 of slice 0 (`native::list::PLANE_DEPTH`, `PLANE_STENCIL`) that a
+/// texture barrier's subresource range (`D3D12_BARRIER_SUBRESOURCE_RANGE`) of `resource` holds:
+/// for a subresource index (no level count), as `subresource_planes` says; for a range from
+/// level 0 and slice 0, its planes (at least the first).
+#[cfg(target_os = "macos")]
+fn texture_barrier_planes(resource: This, range: &[u32; 6]) -> u8 {
+    let [index_or_first_level, levels, first_slice, _, first_plane, planes] = *range;
+    if levels == 0 {
+        return subresource_planes(resource, index_or_first_level);
+    }
+    if index_or_first_level != 0 || first_slice != 0 {
+        return 0;
+    }
+    let end = first_plane.saturating_add(planes.max(1)).min(2);
+    (first_plane..end).fold(0, |m, p| m | 1 << p)
+}
+
+/// What an enhanced barrier layout (`D3D12_BARRIER_LAYOUT`) allows (`native::list::LAYOUT_READS`,
+/// `LAYOUT_WRITES`). Shader resource reads: `GENERIC_READ` (1), `DEPTH_STENCIL_READ` (5),
+/// `SHADER_RESOURCE` (6) and their direct (19, 21) and compute (25, 27) queue forms. Unordered
+/// access: `UNORDERED_ACCESS` (3) and its direct (20) and compute (26) queue forms. To be safe,
+/// the common layouts (0, 18, 24) count for both. `UNDEFINED` (all ones) allows nothing: a
+/// subresource left so has no layout until a later barrier gives it one. Any other layout is
+/// for render target, depth writes, copies or video only.
+#[cfg(target_os = "macos")]
+pub(crate) fn layout_access(layout: u32) -> u8 {
+    use crate::native::list::{LAYOUT_READS, LAYOUT_WRITES};
+    match layout {
+        0 | 18 | 24 => LAYOUT_READS | LAYOUT_WRITES,
+        1 | 5 | 6 | 19 | 21 | 25 | 27 => LAYOUT_READS,
+        3 | 20 | 26 => LAYOUT_WRITES,
+        _ => 0,
+    }
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
@@ -2370,6 +2460,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         const FLAG_DISCARD: u32 = 0x1;
         let ownership = crate::native::textures::barrier_ownership();
         let mut orders = false;
+        let mut layouts: Vec<crate::native::list::LayoutChange> = Vec::new();
         // SAFETY: the title passes `count` 16-byte barrier groups.
         let groups = unsafe { std::slice::from_raw_parts(_groups.cast::<BarrierGroup>(), count as usize) };
         for g in groups {
@@ -2390,11 +2481,16 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                         if ownership && (tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & FLAG_DISCARD) != 0) {
                             crate::native::glue::barrier_gpu_owned(tb.resource);
                         }
+                        let planes = if tb.resource.is_null() { 0 } else { texture_barrier_planes(tb.resource, &tb.subresources) };
+                        if planes != 0 {
+                            layouts.push((tb.resource as usize, planes, layout_access(tb.layout_after)));
+                        }
                     }
                 }
                 _ => orders = true,
             }
         }
+        crate::native::glue::layouts(this, &layouts);
         if orders {
             crate::native::glue::barrier(this);
         }
@@ -3004,5 +3100,70 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod barrier_layout_tests {
+    use super::*;
+
+    use crate::native::list::{LAYOUT_READS as R, LAYOUT_WRITES as W, PLANE_DEPTH as D, PLANE_STENCIL as S, PLANES as DS};
+
+    /// Transitions give their textures' states after at level 0 of slice 0, with the planes they
+    /// move; begin-only halves, other subresources and other barrier kinds give none.
+    #[test]
+    fn transitions_give_what_the_state_after_allows() {
+        let t = |first: usize, flags: u32, sub: u32, before: u32, after: u32| Barrier { flags, ..transition(first as This, sub, before, after) };
+        let barriers = [
+            t(0x100, 0, 0, 0x10, 0x8),          // DEPTH_WRITE to UNORDERED_ACCESS
+            t(0x200, 0, u32::MAX, 0x8, 0x20),   // all subresources to DEPTH_READ
+            t(0x210, 0, 0, 0x8, 0x20 | 0x80),   // DEPTH_READ | PIXEL_SHADER_RESOURCE
+            t(0x220, 0, 0, 0x8, 0xAC3),         // GENERIC_READ
+            t(0x300, 2, 0, 0x8, 0),             // end of a split one, to COMMON
+            t(0x400, 1, 0, 0x10, 0x8),          // begin only: not yet
+            t(0x500, 0, 1, 0x10, 0x8),          // subresource 1 of no texture the host knows
+            Barrier { kind: 2, flags: 0, first: 0x600 as This, second: 0, last: 0 }, // UAV barrier
+        ];
+        assert_eq!(transition_layouts(&barriers), [(0x100, D, W), (0x200, DS, 0), (0x210, D, R), (0x220, D, R), (0x300, D, R | W)]);
+    }
+
+    /// A `D32_FLOAT_S8X24_UINT` texture of 3 levels and 2 slices: the stencil's level 0 of
+    /// slice 0 is subresource 6 (3 x 2). A transition of it alone moves the stencil plane, and a
+    /// transition of another level or slice of either plane moves neither.
+    #[test]
+    fn a_stencil_only_transition_moves_the_stencil_plane() {
+        let object = crate::resource::test_texture_array_at(0x4000_0000, (8, 8), 3, 2, 20, baremetal_formats::texture::Swizzle::LINEAR.0, 2);
+        assert_eq!(crate::resource::plane_subresources(object), Some(6));
+        let key = object as usize;
+        let barriers = [
+            transition(object, 6, 0x10, 0x8), // the stencil, DEPTH_WRITE to UNORDERED_ACCESS
+            transition(object, 0, 0x10, 0x80), // the depth to PIXEL_SHADER_RESOURCE
+            transition(object, 1, 0x10, 0x8), // level 1 of the depth
+            transition(object, 7, 0x10, 0x8), // level 1 of the stencil
+            transition(object, 3, 0x10, 0x8), // slice 1 of the depth
+        ];
+        assert_eq!(transition_layouts(&barriers), [(key, S, W), (key, D, R)]);
+        // The enhanced form: a subresource index, or a range of planes from level 0 of slice 0.
+        assert_eq!(texture_barrier_planes(object, &[6, 0, 0, 0, 0, 0]), S, "subresource 6");
+        assert_eq!(texture_barrier_planes(object, &[7, 0, 0, 0, 0, 0]), 0, "subresource 7");
+        assert_eq!(texture_barrier_planes(object, &[0, 1, 0, 1, 1, 1]), S, "the stencil plane");
+        assert_eq!(texture_barrier_planes(object, &[0, 3, 0, 2, 0, 2]), DS, "both planes");
+        crate::descriptor::forget(key);
+    }
+
+    #[test]
+    fn enhanced_layouts_and_ranges_that_reach_a_depth_twin() {
+        let both = R | W;
+        for (layout, access) in [(0, both), (1, R), (2, 0), (3, W), (4, 0), (5, R), (6, R), (7, 0), (8, 0), (18, both), (20, W), (21, R), (26, W), (27, R), (u32::MAX, 0)] {
+            assert_eq!(layout_access(layout), access, "layout {layout}");
+        }
+        let none = std::ptr::null_mut();
+        assert_eq!(texture_barrier_planes(none, &[u32::MAX, 0, 0, 0, 0, 0]), DS, "all subresources");
+        assert_eq!(texture_barrier_planes(none, &[0, 0, 0, 0, 0, 0]), D, "subresource 0");
+        assert_eq!(texture_barrier_planes(none, &[3, 0, 0, 0, 0, 0]), 0, "subresource 3 of no texture");
+        assert_eq!(texture_barrier_planes(none, &[0, 1, 0, 1, 0, 1]), D, "level 0, slice 0, plane 0");
+        assert_eq!(texture_barrier_planes(none, &[1, 2, 0, 1, 0, 1]), 0, "levels 1 and 2");
+        assert_eq!(texture_barrier_planes(none, &[0, 1, 0, 1, 1, 1]), S, "the stencil plane");
+        assert_eq!(texture_barrier_planes(none, &[0, 1, 1, 1, 0, 2]), 0, "slice 1");
     }
 }

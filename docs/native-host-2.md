@@ -2795,6 +2795,98 @@ Tests (`baremetal-gpu`): `native::tests::texture_tests::the_pass_trace_reads_eac
 `native::tests::texture_tests::the_pass_trace_image_of_a_texture_without_its_top_level_is_its_level_1`
 and `native::tests::texture_tests::the_flow_trace_reads_a_texture_without_its_top_level_at_its_host_size`.
 
+## Depth twin uses through views a shader takes from the heap itself (#4)
+
+Extends native-host.md's depth twin section (`native/twin.rs`). The title's shaders also take
+views from the resource heap themselves, at fixed indices or at indices they compute, and no
+table names those uses. They used to move nothing: a pixel or compute shader that read a twin
+plane after draws into (or a clear of) its depth texture read what compute had last left in the
+twin, and a depth-format view read after compute wrote the twin read the depth texture from
+before. The heap entries that show a depth texture or a twin plane are now counted by key
+(`DepthEntries`), and the planner adds, from each stage's `Binding::heap_access`:
+- At a fixed heap index: that entry's use, a write if the stage writes there.
+- At indices a shader computes: the use of every twinned texture the heap shows, its depth side
+  if an entry shows the depth texture and its twin side if one shows a plane. The host cannot
+  tell which entry such a write hits, so a stage that writes through a computed index may have
+  written any twin with a plane's unordered view in the heap: such a twin becomes the newer
+  side, and its depth texture is copied back before its next depth use. Only a 2D, 2D-array or
+  cube texture write handle counts (`StageHeapAccess::unbounded_texture_writes`; an unannotated
+  handle counts too). A buffer, 1D or 3D handle cannot show a plane, since a view's dimension
+  must match the handle's (the image instruction's `dim` gives the translated handle's kind).
+- Each of these computed-index uses counts only while the layout of a plane its entries show
+  allows it (`Twin::layout`, per plane): reads through a shader resource view in a layout that
+  allows reads, and unordered access in one that allows it. A view of a texture in another
+  layout cannot be used, on D3D12 as on the console. The title gives the layouts when it makes a
+  texture (its initial layout or state, for both planes) and in its barriers (an enhanced texture
+  barrier's layout after, or a transition's state after, at level 0 of slice 0 of the planes it
+  names). The common layouts count for both, and `UNDEFINED` for neither: a subresource left so
+  has no layout until a later barrier gives it one. The list keeps the barriers' layouts in order
+  as `Cmd::Layouts`, which encodes nothing, and the host keeps each texture's last ones
+  (`NativeHost::texture_layouts`), so a twin made later starts from them. A plane whose layout is
+  not known allows both.
+- Layouts are followed per plane (depth, then stencil), since a barrier can move one plane
+  alone: a title can leave the depth in `DEPTH_WRITE` and move only the stencil to
+  `UNORDERED_ACCESS`, then write the stencil through its plane's `R8_UINT` view. A transition
+  names a plane by its subresource index: 0 is the depth's level 0 of slice 0, levels times
+  slices (`resource::plane_subresources`) the stencil's, all ones both. An enhanced barrier's
+  range names it by its first plane and plane count, or by the same index. The heap's entries
+  keep the plane they show (`DepthEntries`). An unordered or colour view of a twin plane follows
+  that plane's layout, and a view of the depth texture itself, whose plane the host does not
+  follow, the union of both planes' layouts. Before, a barrier of the stencil alone was dropped
+  and the depth's layout gated both planes: a computed-index stencil write in that case did not
+  make the twin newer, and a later stencil use missed it.
+
+The twins a heap shows are listed once per submission. A shader that reads no twin still waits
+for the copy. Copies a frame, measured:
+- Every stage with an unordered heap handle, buffers included (run leo4-C, 28-nov, setup
+  screens): about 36,000, where dev made none.
+- Texture write handles only (leo4-D, 29-nov, setup screens, 108 twins): about 1,400.
+- With the write side gated on the barriers' layouts (leo4-E, the dev5 route to the cell, 900 s):
+  about 340 on average and 580 late in the run, against 2.8 for dev 30f06d17 on the same route
+  (leo4-Edev); fps the same (4.1 and 4.0 overall). Diagnostic runs showed the copies going back
+  and forth on three twins: two whose textures had no barrier after the twin was made, and one
+  whose barriers ended in `UNDEFINED`. The material depth itself alternates
+  `DEPTH_STENCIL_WRITE` and `UNORDERED_ACCESS`.
+- As described above, reads gated too, twins starting from their texture's layout, `UNDEFINED`
+  allowing nothing (leo4-G, same route): 3.6 (10,696 in 3,008 frames, 104 of them copies back
+  after a computed-index write), against dev's 2.8; fps 4.1 against 4.0, no GPU errors, and the
+  same picture at the cell.
+
+Counters in the "native draws so far" line: `twin_heap_copies` counts the copies before a
+command for its heap uses, and `twin_heap_write_copies` the copies back into a depth texture
+whose twin is newer only because of a computed-index write (both are part of `twin_copies`).
+`BAREMETAL_TWIN_HEAP_USES=0` leaves the heap's own uses out, as before, to compare runs.
+
+Tests (`native::tests::twin_heap_tests`, a 4x4 `D32_FLOAT` texture with a twin holding 0.25,
+cleared to 0.5, its plane's `R32_FLOAT` unordered view at heap entry 0 and its `R32_FLOAT` shader
+view at entry 1):
+- `a_fixed_heap_index_read_of_a_twin_follows_the_depth_texture` and
+  `a_computed_heap_index_read_of_a_twin_follows_the_depth_texture`: a pixel shader with a fixed
+  index and a compute program that takes the index from memory read entry 1: 0.5; before, 0.25
+  and no copy.
+- `a_computed_heap_index_write_of_a_twin_reaches_the_depth_texture`: after a barrier to an
+  unordered access layout, a compute program stores 0.75 through entry 0, at an index it takes
+  from memory, and the depth texture is then copied to memory: texel (0, 0) is 0.75; before, 0.5
+  (the write stayed in the twin).
+- `a_computed_heap_index_write_leaves_a_twin_in_a_read_layout_alone`: the same after a barrier
+  to a shader resource layout copies nothing back.
+- `a_twin_starts_in_its_texture_s_creation_layout`: the same with the texture made in a shader
+  resource layout and no barrier copies nothing back.
+- `list::barrier_layout_tests`: which barrier layouts, states and subresource ranges count, and
+  which planes a subresource index or range names (`a_stencil_only_transition_moves_the_stencil_plane`).
+- On a 16x16 `D32_FLOAT_S8X24_UINT` texture cleared to depth 0.5 and stencil 3, with the title's
+  transitions read as `crate::list::barrier` reads them, a computed-index store, and then a read
+  of the stencil through a stencil view and a copy of the depth:
+  - `a_stencil_only_transition_lets_a_computed_index_write_reach_the_stencil`: the depth left in
+    `DEPTH_WRITE`, only the stencil to `UNORDERED_ACCESS`, 7 stored through the stencil plane's
+    `R8_UINT` view: the stencil read gives 7 at texel (0, 0); before, the cleared 3.
+  - `a_depth_only_transition_lets_a_computed_index_write_reach_the_depth`: only the depth to
+    `UNORDERED_ACCESS`, 0.75 stored through the depth plane's view: the depth copy gives 0.75.
+  - `a_depth_only_transition_leaves_the_stencil_plane_s_view_alone`: the same transition with
+    only the stencil plane's view in the heap: no copy; before, the write was taken.
+- `a_computed_heap_index_buffer_write_leaves_the_twins_alone`: the same store through a buffer
+  descriptor taken at a computed index copies nothing back.
+
 ## Spilling `src_scc` to a VGPR lane (`v_writelane_b32`, #13)
 
 Three Wave64 mesh programs (`678ca6e4dc2733d9`, `54e78d3a40bf3c11`, `e2761c91f974a6b0`) spill `src_scc` (`Operand::Const(253)`) to a VGPR lane via `v_writelane_b32 vN, src_scc, lane` and restore it later with `v_readlane_b32`. Both `Lanes::spilled` (`crates/baremetal-shader/src/structure.rs`) and `Lower::spill_slot` (`crates/baremetal-shader/src/emit/lower.rs`) looked up `Operand::Const(c)` only in `resource::inline(c)` (which returns `None` for `253`), leaving the restore untracked so `v_readlane_b32` fell through to reading the spill VGPR per-lane (`"a VGPR of spilled SGPRs read per lane"`) or cross-lane (`"a cross-lane operation in a mesh shader"`).
