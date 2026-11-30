@@ -83,7 +83,7 @@ pub(crate) struct HeapDesc {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ResourceDesc {
     dimension: u32,
     alignment: u64,
@@ -145,6 +145,8 @@ pub fn kit_layout(layout: u32) {
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
     use texture::{Dimension, Swizzle, TextureDesc};
+    #[cfg(test)]
+    LAYOUTS_BUILT.with(|n| n.set(n.get() + 1));
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
     const RENDER_TARGET: u32 = 1;
@@ -1968,6 +1970,40 @@ pub(crate) fn texture_info(this: This) -> Option<crate::native::textures::Textur
     native_info(&r.desc, r.data())
 }
 
+/// Whether [`texture_info`] is `Some` for title resource object `this`, without building the
+/// layout it would build each time. The answer depends on the description alone, which never
+/// changes, so it is kept per description: the bindless draw-source scan asks it of every
+/// shader-resource view a heap-indexed draw's words name, a few hundred a world frame, and the
+/// layout took about 80 us each under Rosetta (#345).
+#[cfg(target_os = "macos")]
+pub(crate) fn is_texture_described(this: This) -> bool {
+    /// Descriptions answered; cleared when full (they are a few thousand in a world run).
+    static DESCRIBED: std::sync::Mutex<std::collections::BTreeMap<ResourceDesc, bool>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    const KEPT: usize = 1 << 16;
+    if this.is_null() {
+        return false;
+    }
+    let desc = resource(this).desc;
+    if let Some(&known) = DESCRIBED.lock().unwrap_or_else(|e| e.into_inner()).get(&desc) {
+        return known;
+    }
+    // Outside the lock: the layout is the slow part.
+    let known = native_info(&desc, std::ptr::null()).is_some();
+    let mut described = DESCRIBED.lock().unwrap_or_else(|e| e.into_inner());
+    if described.len() >= KEPT {
+        described.clear();
+    }
+    described.insert(desc, known);
+    known
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Layouts [`texture_layout`] built on this thread (tests: what a cache saves).
+    pub(crate) static LAYOUTS_BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The texture of resource description `words` placed at `address` (a view of memory the title
 /// laid out itself).
 #[cfg(target_os = "macos")]
@@ -2651,6 +2687,45 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `is_texture_described` answers as `texture_info(..).is_some()` does: a 2D texture with
+    /// mips, an array, a volume, a buffer and a texture whose layout field the host does not know
+    /// (#345).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn is_texture_described_agrees_with_texture_info() {
+        let memory = vec![0u8; 1 << 20];
+        let at = memory.as_ptr() as u64;
+        let unknown = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0x700,
+            flags: 0,
+        };
+        let objects = [
+            test_texture_at(at, (256, 128), 9, 28, texture::Swizzle::SW_64KB_D.0, 0),
+            test_texture_array_at(at, (64, 64), 1, 6, 71, texture::Swizzle::SW_4KB_S.0, 0),
+            test_volume_at(at, [32, 32, 8], 1, 28),
+            test_buffer_at(at, 4096),
+            test_texture_desc_at(at, &unknown),
+        ];
+        let answers: Vec<bool> = objects.iter().map(|&o| is_texture_described(o)).collect();
+        assert_eq!(answers, objects.iter().map(|&o| texture_info(o).is_some()).collect::<Vec<_>>());
+        assert_eq!(answers, [true, true, true, false, false], "both kinds are covered");
+        // Asked again (the kept answer): the same.
+        assert_eq!(answers, objects.iter().map(|&o| is_texture_described(o)).collect::<Vec<_>>());
+        for o in objects {
+            crate::native::glue::resource_released(o);
+        }
+        drop(memory);
+    }
 
     /// The texture budget counts a copy by its layout's size (`texture_layout(..).size`); what the
     /// title is told to allocate (`footprint`) is never less, so the count never runs past the

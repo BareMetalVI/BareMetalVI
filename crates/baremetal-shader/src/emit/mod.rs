@@ -772,6 +772,58 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, ShaderError> {
+    if paired_first(native, p, st, &options) {
+        // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
+        // Only the fast translation or the paired form itself is taken here, never the rest of
+        // `emit_retried`'s chain (the per-lane scalar join shortcut, unrolled loops, lockstep with
+        // barriers in group loops): for anything else the options as given decide, as before.
+        let paired = Options { no_comm_waves: true, ..options };
+        match emit_fast(c, native, p, st, io, res, paired, keep, fit) {
+            Ok(s) => return Ok(s),
+            Err(ShaderError::Unsupported { .. }) => {
+                if let Ok(s) = lockstep::retry(c, native, p, io, res, paired, false) {
+                    return Ok(s);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    emit_retried(c, native, p, st, io, res, options, keep, fit)
+}
+
+/// Whether a program the communicating schedule may take (round 3: LDS, title barriers or
+/// atomics in a wave64 group of several console waves on a 32-lane host) tries lockstep's paired
+/// form first. Both run every console wave's branches alike, but the schedule makes each
+/// exchange between the two host halves of a console wave a group rendezvous (two barriers and a
+/// slot store and load per thread), while the paired form holds both halves in one host thread
+/// and needs no barrier of its own: one 16x16 world reduction with 22 first-lane reads took
+/// 10.86 ms a dispatch through the schedule (#334; docs/native-host-2.md, "Paired form before the
+/// communicating schedule"). The schedule stays the fallback for what the paired form refuses
+/// (a title barrier its waves may reach unevenly, for one).
+///
+/// Programs with an atomic keep the schedule (`lower::atomic`: buffer, global and image atomics,
+/// and every LDS instruction other than a plain read, write, swizzle or permute, so LDS atomics
+/// such as `ds_add_u32`, `ds_append`/`ds_consume`, GWS and ordered count): no Metal test covers
+/// the paired form's atomics in a group of several console waves yet, and none of them was
+/// measured slow.
+fn paired_first(native: &NativeProgram, p: &ir::Program, st: &structure::Structured, options: &Options) -> bool {
+    let crate::native::StageIo::Cs(cs) = &native.io else { return false };
+    let lanes = cs.threads.iter().product::<u32>();
+    !options.no_comm_waves
+        && options.paired_waves
+        && native.wave64
+        && lanes > 64
+        && lockstep::fits(native, st, options)
+        && lower::communicates(native, p)
+        && !p.blocks.iter().flat_map(|b| &b.insts).any(lower::atomic)
+}
+
+/// [`emit_kept`] with `options` as they are: [`emit_plain`], then lockstep's swap retry.
+#[allow(clippy::too_many_arguments)]
+fn emit_retried(
+    c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
+    io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
+) -> Result<HostShader, ShaderError> {
     let r = emit_plain(c, native, p, st, io, res, options, keep, fit);
     // Last, swaps judged by what they give back (`structure::lockstep_swaps`), only where every
     // other way refuses, so what translated without it keeps its output (#221's review). Still
@@ -784,7 +836,7 @@ fn emit_kept(
     }
 }
 
-/// [`emit_kept`] without its swap retry: the fast path, lockstep, and the barrier fallbacks.
+/// [`emit_retried`] without its swap retry: the fast path, lockstep, and the barrier fallbacks.
 #[allow(clippy::too_many_arguments)]
 fn emit_plain(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
@@ -814,7 +866,7 @@ fn emit_plain(
         {
             // Last, when the unroller cannot take the loop (a trip count that is not made of
             // constants): lockstep with barriers in loops the whole group runs alike (#273). The
-            // refusal stays the earlier one when that is refused too.
+            // first unproved barrier stays the diagnostic if this retry also refuses a barrier.
             unrolled(c, native, options, keep, fit).map_or_else(
                 || {
                     if what != lockstep::UNEVEN_BARRIER || lockstep::GROUP_LOOPS.get() {
@@ -823,7 +875,12 @@ fn emit_plain(
                     lockstep::GROUP_LOOPS.set(true);
                     let looped = lockstep::retry(c, native, p, io, res, options, false);
                     lockstep::GROUP_LOOPS.set(false);
-                    looped.or(r)
+                    // Once all the barriers are proved, report any remaining lowering
+                    // failure at its own instruction. Keep the first unproved barrier otherwise.
+                    match looped {
+                        Err(ShaderError::Unsupported { what: lockstep::UNEVEN_BARRIER, .. }) => r,
+                        result => result,
+                    }
                 },
                 Ok,
             )

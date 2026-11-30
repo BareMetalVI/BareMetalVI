@@ -366,6 +366,63 @@ impl Bools {
         }
     }
 
+    /// Whether `m` agrees with `m` under `fixed` in every lane where `exec` holds:
+    /// `exec => (m == m[fixed])` for every assignment to all atoms.
+    /// Returns `false` conservatively if the memo budget is exceeded.
+    pub fn agrees_on(&self, exec: Bool, m: Bool, fixed: &[(Atom, bool)]) -> bool {
+        let mut fixed_vars: Vec<(u32, bool)> = Vec::with_capacity(fixed.len());
+        for &(a, v) in fixed {
+            if let Some(&id) = self.ids.get(&a) {
+                fixed_vars.push((id, v));
+            }
+        }
+        fixed_vars.sort_unstable_by_key(|&(v, _)| v);
+        let mut budget = MAX_MEET;
+        let mut memo = Map::default();
+        self.agrees_in(exec, m, m, &fixed_vars, &mut budget, &mut memo)
+    }
+
+    fn agrees_in(
+        &self,
+        exec: Bool,
+        m: Bool,
+        m_ref: Bool,
+        fixed: &[(u32, bool)],
+        budget: &mut usize,
+        memo: &mut Map<(Bool, Bool, Bool), bool>,
+    ) -> bool {
+        if exec == Bool::FALSE {
+            return true;
+        }
+        if (m == Bool::FALSE || m == Bool::TRUE)
+            && (m_ref == Bool::FALSE || m_ref == Bool::TRUE)
+        {
+            return m == m_ref;
+        }
+        if let Some(&r) = memo.get(&(exec, m, m_ref)) {
+            return r;
+        }
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let top = |b: Bool| self.nodes[b.0 as usize].0;
+        let v = top(exec).min(top(m)).min(top(m_ref));
+        let (e_lo, e_hi) = self.split(exec, v);
+        let (m_lo, m_hi) = self.split(m, v);
+        let (r_lo, r_hi) = self.split(m_ref, v);
+        let ok = if let Ok(i) = fixed.binary_search_by_key(&v, |&(fv, _)| fv) {
+            let r_next = if fixed[i].1 { r_hi } else { r_lo };
+            self.agrees_in(e_lo, m_lo, r_next, fixed, budget, memo)
+                && self.agrees_in(e_hi, m_hi, r_next, fixed, budget, memo)
+        } else {
+            self.agrees_in(e_lo, m_lo, r_lo, fixed, budget, memo)
+                && self.agrees_in(e_hi, m_hi, r_hi, fixed, budget, memo)
+        };
+        memo.insert((exec, m, m_ref), ok);
+        ok
+    }
+
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
         let nb = self.not(b);
         self.and(a, nb) == Bool::FALSE
@@ -4001,6 +4058,35 @@ mod tests {
                 given_old / given_new
             );
         }
+    }
+
+    #[test]
+    fn agrees_on_proves_uniform_equivalence_under_disjunctive_exec() {
+        let mut b = Bools::new();
+        let a = Atom::Lane(Value(1));
+        let lane = Atom::Lane(Value(2));
+        let u = Atom::Uniform(Value(3));
+        let c = Atom::Lane(Value(4));
+        let ba = b.atom(a, 0);
+        let bl = b.atom(lane, 0);
+        let bu = b.atom(u, 0);
+        let bc = b.atom(c, 0);
+        // exec = a & (!lane | !u): `lane` is not fixed by `exec == true`.
+        let nl = b.not(bl);
+        let nu = b.not(bu);
+        let disj = b.or(nl, nu);
+        let exec = b.and(ba, disj);
+        let m = b.and(exec, bc);
+        assert_eq!(b.decides(&[(exec, true)], a), Some(true));
+        assert_eq!(b.decides(&[(exec, true)], lane), None);
+        // Fixing (a=true, lane=false) makes m[fixed] = c, which agrees with m everywhere exec holds.
+        assert!(b.agrees_on(exec, m, &[(a, true), (lane, false)]));
+        // Fixing (a=true, lane=true) yields m[fixed] = !u & c, which disagrees when u=true, lane=false.
+        assert!(!b.agrees_on(exec, m, &[(a, true), (lane, true)]));
+        // A mask that genuinely depends on `lane` inside `exec` agrees for neither choice.
+        let per_lane = b.and(exec, bl);
+        assert!(!b.agrees_on(exec, per_lane, &[(a, true), (lane, false)]));
+        assert!(!b.agrees_on(exec, per_lane, &[(a, true), (lane, true)]));
     }
 
     #[test]

@@ -3742,6 +3742,34 @@ fn a_placed_compressed_view_over_plain_texels_the_gpu_writes_gets_them_copied() 
     glue::resource_released(object);
 }
 
+/// The bindless draw-source scan asks `entry_texture` of every shader-resource view a heap-indexed
+/// draw's words name, a few hundred a world frame (#345). It answers as `texture_info` does, and
+/// builds a description's console layout once, not at each question (about 80 us each under
+/// Rosetta, 27 ms a world frame).
+#[test]
+fn entry_texture_of_a_shader_view_builds_its_layout_once() {
+    use crate::descriptor::View;
+    let Some((t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 2 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 2).unwrap();
+    let texture = crate::resource::test_texture_at(pool.va(0), (512, 256), 10, 28, Swizzle::SW_64KB_D.0, 0);
+    let buffer = crate::resource::test_buffer_at(pool.va(0x8000), 256);
+    crate::descriptor::record(at, View::Shader(texture as usize, None));
+    crate::descriptor::record(at + 32, View::Shader(buffer as usize, None));
+    assert_eq!(t.host.entry_texture(&heap, 0), Some((texture as usize, None)), "a texture");
+    assert_eq!(t.host.entry_texture(&heap, 1), None, "a buffer");
+    let built = crate::resource::LAYOUTS_BUILT.with(std::cell::Cell::get);
+    for _ in 0..8 {
+        assert_eq!(t.host.entry_texture(&heap, 0), Some((texture as usize, None)));
+    }
+    assert_eq!(crate::resource::LAYOUTS_BUILT.with(std::cell::Cell::get) - built, 0, "no layout built again");
+    for res in [texture, buffer] {
+        glue::resource_released(res);
+    }
+    drop(views);
+}
+
 /// `BAREMETAL_BAKE_SOURCES=1`: a draw that takes views from the heap at indices in its constants
 /// names a placed copy covered-clear gave up (its entry null): before the draw it is made again,
 /// its entry shows it, and it is kept from being given up again while such draws name it.
