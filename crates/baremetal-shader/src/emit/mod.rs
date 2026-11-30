@@ -465,12 +465,49 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// The `dx.op.barrier` form of a group barrier that orders both LDS and UAV memory (an `s_barrier`
+/// in a program that writes UAVs, and the barriers the translator adds there). Apple's Metal Shader
+/// Converter lowers the combined mode `1|2|8` to an atomic fence on device, thread-group and
+/// texture memory, then an execution-only rendezvous; `1|8` to a rendezvous with the thread-group
+/// memory flag (#323, `docs/native-host-2.md`). An A/B switch: the native host sets it from
+/// `BAREMETAL_BARRIER_FENCE`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BarrierFence {
+    /// `1|2|8`, except LDS-only `1|8` for the barriers of the console schedule reached by the
+    /// split-LDS retry (#313).
+    #[default]
+    Translator,
+    /// `1|2|8` at every such barrier, the split-LDS retry's included (as before #313).
+    Combined,
+    /// `1|8` at every such barrier: no UAV fence.
+    LdsOnly,
+    /// A UAV fence alone (`2`), then `1|8`: the device fence before a rendezvous that keeps the
+    /// thread-group memory flag, with no second rendezvous.
+    Split,
+}
+
+impl BarrierFence {
+    /// The form a switch value names: unset or empty is [`Self::Translator`]; `combined`, `lds`
+    /// and `split` the others. Another value is an error naming it.
+    pub fn from_switch(value: Option<&str>) -> Result<BarrierFence, String> {
+        match value.map(str::trim) {
+            None | Some("") => Ok(BarrierFence::Translator),
+            Some("combined") => Ok(BarrierFence::Combined),
+            Some("lds") => Ok(BarrierFence::LdsOnly),
+            Some("split") => Ok(BarrierFence::Split),
+            Some(other) => Err(format!("{other:?} is not combined, lds or split")),
+        }
+    }
+}
+
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
     /// Disable the acyclic multi-console-wave if-conversion fallback (round 1).
     /// Kept in Options so a cached success cannot bypass the refusal switch.
     pub no_if_convert: bool,
+    /// The form of group barriers that fence both LDS and UAVs ([`BarrierFence`]).
+    pub barrier_fence: BarrierFence,
     /// Disable the noncommunicating multi-wave loop fallback (round 2).
     pub no_sync_loops: bool,
     /// Disable the LDS/extended-atomic/large-group fallback (round 3).

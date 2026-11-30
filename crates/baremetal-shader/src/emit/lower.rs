@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use super::BarrierFence;
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
 use super::container::SigElement;
@@ -123,6 +124,9 @@ pub(crate) struct Lowered {
     /// those for narrow waves).
     #[cfg(test)]
     pub barriers: usize,
+    /// The modes of the `dx.op.barrier` calls, in the order written.
+    #[cfg(test)]
+    pub barrier_modes: Vec<i64>,
     #[cfg(test)]
     pub uav_fences: usize,
     /// Whether the DXIL holds the group-shared array host waves exchange in.
@@ -245,14 +249,14 @@ enum Flow {
 pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::Options) -> Result<Lowered, ShaderError> {
     // A lockstep retry already rewrote the branches and checked their uniformity.
     if parts.st.lockstep {
-        return lower_program(parts, guessed, Flow::Host, keep);
+        return lower_program_with(parts, guessed, Flow::Host, keep, options.barrier_fence);
     }
     // `BAREMETAL_NO_CONSOLE_FLOW=1`: upstream's lowering alone, never our console-flow one (a GPU
     // value test, `a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`, shows it
     // can compute wrong lane values). The switch is part of the translation cache key.
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| baremetal_core::env_on("BAREMETAL_NO_CONSOLE_FLOW")) {
-        return lower_program(parts, guessed, Flow::Host, keep);
+        return lower_program_with(parts, guessed, Flow::Host, keep, options.barrier_fence);
     }
     let eligible = console::eligible(parts);
     // `BAREMETAL_TRACE_CONSOLE_FLOW=1`: one line on stderr for each program lowered with the
@@ -263,7 +267,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     // in the other half. Select console flow before lowering those programs.
     let mut why = "preferred (a named lane access outside whole-wave sections)";
     if !eligible || !console::preferred(parts) {
-        match lower_program(parts, guessed, Flow::Host, keep) {
+        match lower_program_with(parts, guessed, Flow::Host, keep, options.barrier_fence) {
             Err(ShaderError::Unsupported { what, .. })
                 if eligible && console::retry_reason(what) => why = what,
             Err(original @ ShaderError::Unsupported { what: reason @ (DIVERGENT_EXCHANGE | SPLIT_LDS), .. })
@@ -273,7 +277,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
                     let mut converted = parts.clone();
                     converted.st = &st;
                     let flow = if reason == SPLIT_LDS { Flow::SplitLdsRetry } else { Flow::Console };
-                    lower_program(&converted, guessed, flow, keep)
+                    lower_program_with(&converted, guessed, flow, keep, options.barrier_fence)
                 });
                 if trace {
                     let kind = if predicate::scheduled(parts.p) { "schedule" } else { "if-conversion" };
@@ -298,7 +302,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     let st = crate::structure::structure_console(parts.p)?;
     let mut parts = parts.clone();
     parts.st = &st;
-    let lowered = lower_program(&parts, guessed, Flow::Console, keep);
+    let lowered = lower_program_with(&parts, guessed, Flow::Console, keep, options.barrier_fence);
     if trace {
         eprintln!("console flow: {} bytes of code, {why}: {}", parts.native.code.len(), match &lowered {
             Ok(_) => "translated".to_string(),
@@ -308,7 +312,15 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     lowered
 }
 
+#[cfg(test)]
 fn lower_program(parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOutputs>) -> Result<Lowered, ShaderError> {
+    lower_program_with(parts, guessed, flow, keep, BarrierFence::Translator)
+}
+
+/// [`lower_program`] with group barriers that fence LDS and UAVs in the form `fence`.
+fn lower_program_with(
+    parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOutputs>, fence: BarrierFence,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     #[cfg(test)]
     PASSES.set(0);
@@ -327,6 +339,7 @@ fn lower_program(parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOut
         PASSES.set(PASSES.get() + 1);
         let mut lower = Lower::new(parts, &bad, console, guessed, keep, !matches!(flow, Flow::Host));
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
+        lower.barrier_fence = fence;
         lower.barycentrics = barycentrics;
         match lower.run() {
             Ok(l) => return Ok(l),
@@ -688,6 +701,8 @@ struct Lower<'a> {
     split_barriers: Set<(usize, usize)>,
     /// The multi-wave schedule reached by the split-LDS retry uses LDS-only fences.
     split_lds_schedule: bool,
+    /// [`Options::barrier_fence`](super::Options).
+    barrier_fence: BarrierFence,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1599,6 +1614,7 @@ impl<'a> Lower<'a> {
             no_barrier,
             split_barriers,
             split_lds_schedule: false,
+            barrier_fence: BarrierFence::Translator,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -2668,6 +2684,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             barriers: self.s.m.written_calls("dx.op.barrier"),
             #[cfg(test)]
+            barrier_modes: self.s.m.written_barrier_modes(),
+            #[cfg(test)]
             uav_fences: self.s.m.uav_fence_count(),
             #[cfg(test)]
             exchanges: self.s.xchg_used(),
@@ -2796,7 +2814,7 @@ impl<'a> Lower<'a> {
                         .op(at, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
                 }
                 if self.split_barriers.contains(&(b, i)) {
-                    self.group_barrier(self.writes_uavs && !self.split_lds_schedule);
+                    self.split_barrier();
                     if self.order_fences.contains(&(b, i)) {
                         self.s.m.mark_order_fence(self.cur);
                     }
@@ -2824,7 +2842,7 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
-                self.group_barrier(self.writes_uavs && !self.split_lds_schedule);
+                self.split_barrier();
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
@@ -7638,13 +7656,27 @@ impl<'a> Lower<'a> {
     }
 
     /// Synchronize the group and fence LDS. Console waits before an s_barrier
-    /// also make UAV writes visible, so those barriers can request a UAV fence.
+    /// also make UAV writes visible, so those barriers can request a UAV fence,
+    /// in the form [`Options::barrier_fence`](super::Options) names.
     fn group_barrier(&mut self, fence_uavs: bool) {
-        let mode = if fence_uavs { 1 | 2 | 8 } else { 1 | 8 };
-        let mode = self.s.m.i32(mode);
-        let void = self.s.t.void;
-        self.s
-            .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let modes: &[u32] = match (fence_uavs, self.barrier_fence) {
+            (false, _) | (true, BarrierFence::LdsOnly) => &[1 | 8],
+            (true, BarrierFence::Split) => &[2, 1 | 8],
+            (true, BarrierFence::Translator | BarrierFence::Combined) => &[1 | 2 | 8],
+        };
+        for &mode in modes {
+            let mode = self.s.m.i32(mode);
+            let void = self.s.t.void;
+            self.s
+                .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+    }
+
+    /// A barrier of [`split_wave_barriers`] or the console schedule's LDS order: LDS-only in the
+    /// schedule reached by the split-LDS retry (#313) unless a form is asked for.
+    fn split_barrier(&mut self) {
+        let lds_only = self.split_lds_schedule && self.barrier_fence == BarrierFence::Translator;
+        self.group_barrier(self.writes_uavs && !lds_only);
     }
 
     // ---- instructions ----
@@ -22655,6 +22687,50 @@ mod tests {
             assert_eq!(lowered.barriers, 2);
             assert_eq!(lowered.uav_fences, 2);
         }
+    }
+
+    /// `BAREMETAL_BARRIER_FENCE`'s values (#323).
+    #[test]
+    fn barrier_fence_switch_values() {
+        use super::super::BarrierFence;
+        assert_eq!(BarrierFence::from_switch(None), Ok(BarrierFence::Translator));
+        assert_eq!(BarrierFence::from_switch(Some(" ")), Ok(BarrierFence::Translator));
+        assert_eq!(BarrierFence::from_switch(Some("combined")), Ok(BarrierFence::Combined));
+        assert_eq!(BarrierFence::from_switch(Some("lds")), Ok(BarrierFence::LdsOnly));
+        assert_eq!(BarrierFence::from_switch(Some(" split\n")), Ok(BarrierFence::Split));
+        assert!(BarrierFence::from_switch(Some("1")).is_err());
+    }
+
+    /// `Options::barrier_fence` (#323): each form changes only the group barriers that fence LDS
+    /// and UAVs, the title's own and the console schedule's, in both the ordinary schedule and the
+    /// one the split-LDS retry reaches (#313).
+    #[test]
+    fn barrier_forms_change_only_the_barriers_that_fence_lds_and_uavs() {
+        use super::super::BarrierFence::{Combined, LdsOnly, Split, Translator};
+        let mut body = vec![V_LSHLREV_V1_2_V0];
+        body.extend(DS_WRITE_V1_V0);
+        body.extend(DS_READ_V2_V1_4);
+        body.push(0xBF8A_0000); // s_barrier
+        super::super::console_tests::with_body_parts(&body, 128, 512, |parts| {
+            let st = structure::structure_console(parts.p).unwrap();
+            let mut converted = parts.clone();
+            converted.st = &st;
+            let modes = |flow, form| super::lower_program_with(&converted, false, flow, None, form).unwrap().barrier_modes;
+            let ordinary = modes(super::Flow::Console, Translator);
+            let retry = modes(super::Flow::SplitLdsRetry, Translator);
+            assert!(ordinary.iter().filter(|&&m| m == 11).count() > 1, "{ordinary:?}");
+            assert_eq!(retry.iter().filter(|&&m| m == 11).count(), 1, "{retry:?}");
+            // In place of each combined barrier: itself, an LDS-only one, or a UAV fence then one.
+            let each = |of: &[i64], to: &[i64]| -> Vec<i64> {
+                of.iter().flat_map(|&m| if m == 11 { to.to_vec() } else { vec![m] }).collect()
+            };
+            for flow in [super::Flow::Console, super::Flow::SplitLdsRetry] {
+                // Combined is the translator's form before #313, in the retry too.
+                assert_eq!(modes(flow, Combined), ordinary);
+                assert_eq!(modes(flow, LdsOnly), each(&ordinary, &[9]));
+                assert_eq!(modes(flow, Split), each(&ordinary, &[2, 9]));
+            }
+        }).unwrap();
     }
 
     #[test]
