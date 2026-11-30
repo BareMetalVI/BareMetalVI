@@ -10,6 +10,7 @@
 //! work and fence values along.
 
 use super::memory::{PoolObserver, PoolTable};
+use super::pipeline_trace::{self, Skip, Work};
 use super::state::Graphics;
 use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
@@ -1876,7 +1877,8 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     if tracing_targets() {
         trace_present(resource, planes);
     }
-    PRESENTS.fetch_add(1, Ordering::Relaxed);
+    let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
+    pipeline_trace::present(frame);
     note_present_gap();
     pass_present(resource);
     let shown = with_title(|t| {
@@ -3699,6 +3701,9 @@ fn with_compute_dispatch(
                 ComputeDispatch::Threads => thread_pipe(t, l.pipeline),
             }
         };
+        if let Pipe::Refused(reason) = &pso {
+            pipeline_trace::record(Work::Compute, Skip::from_reason(reason), count);
+        }
         record.take().unwrap()(t, l, pso, lookup_started);
         None
     }) {
@@ -3929,9 +3934,15 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                 }
                 MeshRefusal::NoPipeline
             }
-            Pipe::MeshRefused(r) => r,
-            Pipe::Refused(why) if why::is_put_off(why) => {
-                PUT_OFF_DRAWS.fetch_add(records, Ordering::Relaxed);
+            Pipe::MeshRefused(r) => {
+                pipeline_trace::record(Work::Mesh, Skip::Refused, n);
+                r
+            }
+            Pipe::Refused(reason) => {
+                pipeline_trace::record(Work::Mesh, Skip::from_reason(reason), n);
+                if why::is_put_off(reason) {
+                    PUT_OFF_DRAWS.fetch_add(records, Ordering::Relaxed);
+                }
                 MeshRefusal::NoPipeline
             }
             Pipe::Skipped => {
@@ -5175,12 +5186,12 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool, one:
 /// `mesh`: the call is a mesh dispatch, which only a mesh pipeline runs (and a draw only a vertex
 /// pipeline).
 /// `one`: an indexed rectangle-list draw of one rectangle ([`one_rect_indices`]).
-fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) -> Option<bool> {
+fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, records: u32) -> Option<bool> {
     if !pass_on() {
-        return graphics_inner(t, l, mesh, one);
+        return graphics_inner(t, l, mesh, one, records);
     }
     LAST_WHY.with(|w| w.set(""));
-    let r = graphics_inner(t, l, mesh, one);
+    let r = graphics_inner(t, l, mesh, one, records);
     let why = LAST_WHY.with(|w| w.get());
     let out = match r {
         Some(true) => "ran-rect",
@@ -5194,6 +5205,10 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) -> Opt
 
 /// Presents so far ([`skipped_draw`]).
 static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
 
 /// `BAREMETAL_SKIP_DRAWS=<16-digit hash>,...` (diagnostics): whether a draw whose pipeline has
 /// one of those shaders is dropped; with `BAREMETAL_SKIP_DRAWS_ALTERNATE=1`, only in frames after
@@ -5324,7 +5339,7 @@ fn skip_hashes(v: &str) -> Vec<String> {
         .collect()
 }
 
-fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) -> Option<bool> {
+fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, records: u32) -> Option<bool> {
     if skipped_pipeline(l.pipeline) {
         dropped("a draw skipped by BAREMETAL_SKIP_PIPELINES");
         trace_drop(l);
@@ -5361,8 +5376,14 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) 
     };
     let Pipe::Render(pso, binding) = made else {
         dropped_for("a draw without a host render pipeline", match made {
-            Pipe::Refused(why) => why,
-            Pipe::MeshRefused(_) => "a mesh pipeline the host refused",
+            Pipe::Refused(reason) => {
+                pipeline_trace::record(Work::Draw, Skip::from_reason(reason), records);
+                reason
+            }
+            Pipe::MeshRefused(_) => {
+                pipeline_trace::record(Work::Draw, Skip::Refused, records);
+                "a mesh pipeline the host refused"
+            }
             Pipe::Compute(_) => "a compute pipeline",
             _ => "a guessed pipeline that made none",
         });
@@ -5428,7 +5449,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
         return;
     }
     with_list(this, |t, l| {
-        let made = graphics(t, l, false, false);
+        let made = graphics(t, l, false, false, 1);
         if flow_capturing() {
             trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("draw vertices {vertices} instances {instances} first {first} first_instance {first_instance}"));
         }
@@ -5478,7 +5499,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
     }
     with_list(this, |t, l| {
         let one = l.topology == 17 && one_rect_indices(l);
-        let made = graphics(t, l, false, one);
+        let made = graphics(t, l, false, one, 1);
         if flow_capturing() {
             trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("indexed indices {indices} instances {instances} first {first} base {base}"));
         }
@@ -5633,7 +5654,7 @@ pub(crate) fn execute_indirect(
             }
             let mut start = std::time::Instant::now();
             let one = |l: &MetalList| command == Command::DrawIndexed && l.topology == 17 && one_rect_indices(l);
-            with_list(this, |t, l| match (start = std::time::Instant::now(), graphics(t, l, false, one(l))).1 {
+            with_list(this, |t, l| match (start = std::time::Instant::now(), graphics(t, l, false, one(l), max)).1 {
                 // shortcut: an indexed rectangle list is drawn only when its index buffer holds one
                 // rectangle (`one_rect_indices`), as directly.
                 Some(rect) if (rect || l.topology == 17) && command == Command::DrawIndexed && !(rect && one(l)) => {
