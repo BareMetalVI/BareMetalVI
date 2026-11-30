@@ -135,12 +135,16 @@ super::switches! {
         "Scripted input: <seconds>:<key>,... holds each key 0.2 s at that time after input starts";
     KEYS_FILE: String = "unset", Hle, Stable, Value,
         "File path: each key name appended while the title runs is held 0.2 s (live input for headless runs)";
+    MOUSE: Bool = "off", Hle, Experimental, Value,
+        "Gives the title a mouse from the macOS window; a click captures the cursor, F12 frees it; empty, 0 or off is off";
     READ_CACHE: String = "unset", Hle, Experimental, Value,
         "<dir>:<prefix>: keeps 64 KiB DirectStorage read blocks of files under <prefix> in <dir> across runs";
     RELAUNCHED_FROM: Int = "unset", Hle, Deprecated, Value,
         "Internal: handle of the process a relaunched run replaces; it waits up to 30 s for it (Windows host only)";
     REPORT_HDR: Bool = "off", Hle, Experimental, OnlyOne,
         "Reports HDR to the title and presents 10-bit output as PQ/BT.2020";
+    STAND_IN_PAD: Bool = "on", Hle, KillSwitch, UnlessZero,
+        "The keyboard drives a stand-in gamepad while no real pad is connected; 0 leaves the title the keyboard alone";
     STICK_DEADZONE: Float = "unset", Hle, Experimental, Value,
         "Stick dead zone share from 0 to below 0.9; empty, 0 or off disables it; other values warn";
     TRACE_DSP: Bool = "off", Hle, Diagnostic, Set,
