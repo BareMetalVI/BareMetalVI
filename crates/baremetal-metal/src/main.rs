@@ -25,7 +25,7 @@ fn main() {
             corpus::run(&files[1..]);
         } else if files.first().map(String::as_str) == Some("--dxc") {
             // --dxc <in.hlsl> <out.dxil> <profile>: an x86_64 build under Rosetta, BAREMETAL_DXC_DYLIB set.
-            let dylib = std::env::var("BAREMETAL_DXC_DYLIB").expect("set BAREMETAL_DXC_DYLIB");
+            let dylib = baremetal_core::switches::DXC_DYLIB.var().expect("set BAREMETAL_DXC_DYLIB");
             let hlsl = std::fs::read_to_string(&files[1]).expect("read hlsl");
             let dxil = dxc::hlsl_to_dxil(&dylib, &hlsl, &files[3]).expect("dxc");
             std::fs::write(&files[2], &dxil).expect("write dxil");

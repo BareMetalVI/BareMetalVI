@@ -749,8 +749,8 @@ const MS_CASES: &[(&str, u32, &str)] = &[
 ];
 
 fn tools() -> Option<(PathBuf, PathBuf)> {
-    let console = PathBuf::from(std::env::var_os("BAREMETAL_CONSOLE_DXC")?);
-    let pc = match std::env::var_os("BAREMETAL_PC_DXC") {
+    let console = PathBuf::from(baremetal_core::switches::CONSOLE_DXC.var_os()?);
+    let pc = match baremetal_core::switches::PC_DXC.var_os() {
         Some(p) => PathBuf::from(p),
         None => super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
     };
@@ -776,7 +776,7 @@ fn compile(dxc: &Path, dir: &Path, src: &str, entry: &str, profile: &str) -> Vec
         // `CONSOLE` marks the console compile (cases spell console-only
         // intrinsics there).
         .args(
-            std::env::var_os("BAREMETAL_CONSOLE_DXC")
+            baremetal_core::switches::CONSOLE_DXC.var_os()
                 .is_some_and(|c| Path::new(&c) == dxc)
                 .then_some("-DCONSOLE"),
         )
@@ -878,7 +878,7 @@ fn translated_shaders_draw_as_pc_ones() {
         mesh_groups: 0,
     };
     let mut failures = Vec::new();
-    let only = std::env::var("BAREMETAL_DIFF_ONLY").ok();
+    let only = baremetal_core::switches::DIFF_ONLY.var().ok();
     for (name, src) in CASES
         .iter()
         .filter(|c| only.as_ref().is_none_or(|o| o == c.0))
@@ -893,7 +893,7 @@ fn translated_shaders_draw_as_pc_ones() {
                 continue;
             }
         };
-        if let Ok(out) = std::env::var("BAREMETAL_EMIT_DUMP") {
+        if let Ok(out) = baremetal_core::switches::EMIT_DUMP.var() {
             let stem = name.replace([' ', ','], "_");
             std::fs::write(
                 format!("{out}/{stem}.ps.cdxil"),
@@ -1000,7 +1000,7 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
         mesh_groups,
     };
     let mut failures = Vec::new();
-    let only = std::env::var("BAREMETAL_DIFF_ONLY").ok();
+    let only = baremetal_core::switches::DIFF_ONLY.var().ok();
     for &(name, groups, src) in MS_CASES
         .iter()
         .filter(|c| only.as_ref().is_none_or(|o| o == c.0))
@@ -1014,7 +1014,7 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
             }
         };
         let ps_c = translate(&compile(&console, &dir, src, "mps", "ps_6_5")).unwrap();
-        if let Ok(out) = std::env::var("BAREMETAL_EMIT_DUMP") {
+        if let Ok(out) = baremetal_core::switches::EMIT_DUMP.var() {
             let stem = name.replace([' ', ','], "_");
             std::fs::write(format!("{out}/{stem}.ms.cdxil"), &console_ms).unwrap();
             std::fs::write(format!("{out}/{stem}.ms.dxil"), &ms_c.dxil).unwrap();
@@ -1445,15 +1445,15 @@ fn translated_compute_matches_pc() {
         groups: [2, 2, 1],
     };
     let mut failures = Vec::new();
-    let only = std::env::var("BAREMETAL_DIFF_ONLY").ok();
-    let warp = baremetal_core::env_on("BAREMETAL_WARP");
+    let only = baremetal_core::switches::DIFF_ONLY.var().ok();
+    let warp = baremetal_core::switches::WARP.on();
     for (name, src) in CS_CASES
         .iter()
         .filter(|c| only.as_ref().is_none_or(|o| o == c.0))
         .filter(|c| warp || !c.0.starts_with("terminates"))
     {
         let console_cs = compile(&console, &dir, src, "cs", "cs_6_5");
-        if let Ok(out) = std::env::var("BAREMETAL_EMIT_DUMP") {
+        if let Ok(out) = baremetal_core::switches::EMIT_DUMP.var() {
             let stem = name.replace([' ', ','], "_");
             std::fs::write(format!("{out}/{stem}.cs.cdxil"), &console_cs).unwrap();
         }
@@ -1464,7 +1464,7 @@ fn translated_compute_matches_pc() {
                 continue;
             }
         };
-        if let Ok(out) = std::env::var("BAREMETAL_EMIT_DUMP") {
+        if let Ok(out) = baremetal_core::switches::EMIT_DUMP.var() {
             let stem = name.replace([' ', ','], "_");
             std::fs::write(format!("{out}/{stem}.cs.dxil"), &cs_c.dxil).unwrap();
         }
@@ -1477,7 +1477,7 @@ fn translated_compute_matches_pc() {
         let (root_t, pso_t) = match host.compute_pipeline(&cs_c) {
             Ok(p) => p,
             // WARP runs no fixed wave size of 64.
-            Err(e) if baremetal_core::env_on("BAREMETAL_WARP") => {
+            Err(e) if baremetal_core::switches::WARP.on() => {
                 eprintln!("{name}: skipped on WARP ({e})");
                 continue;
             }

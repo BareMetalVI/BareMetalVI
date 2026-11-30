@@ -31,7 +31,7 @@ impl Lower<'_> {
             return Err(unsupported(offset, why));
         }
         self.schedule_has_barriers = title_barriers != 0;
-        if std::env::var_os("BAREMETAL_TRACE_CONSOLE_FLOW").is_some() {
+        if baremetal_core::switches::TRACE_CONSOLE_FLOW.on() {
             let mut lds = [0usize; 2];
             for &b in order {
                 let mut scheduled = b != order[0];
@@ -99,7 +99,7 @@ impl Lower<'_> {
         if self.communicating {
             let fences = self.s.m.elide_order_fences();
             let removed = self.s.m.elide_exchange_releases();
-            if std::env::var_os("BAREMETAL_TRACE_CONSOLE_FLOW").is_some() {
+            if baremetal_core::switches::TRACE_CONSOLE_FLOW.on() {
                 eprintln!("console schedule: {removed} scratch release barriers and {fences} atomic order fences replaced by existing rendezvous");
             }
         }

@@ -78,7 +78,7 @@ fn hdr_source(enabled: bool, format: MTLPixelFormat) -> bool {
 
 fn reporting_hdr() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_REPORT_HDR").as_deref() == Ok("1"))
+    *ON.get_or_init(|| baremetal_core::switches::REPORT_HDR.on())
 }
 
 /// Apple's direct PQ presentation path: preserve encoded values in a 10-bit
@@ -117,7 +117,7 @@ pub struct Surface {
 /// two, and the green frames in that second and so far. Costs one small blit per frame.
 fn counting_green() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_COUNT_GREEN").is_some())
+    *ON.get_or_init(|| baremetal_core::switches::COUNT_GREEN.on())
 }
 
 type Probe = (Retained<ProtocolObject<dyn MTLCommandBuffer>>, Retained<ProtocolObject<dyn MTLBuffer>>, bool);

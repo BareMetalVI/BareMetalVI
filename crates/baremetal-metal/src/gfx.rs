@@ -1261,7 +1261,7 @@ impl Metal {
             kind,
             count,
             trace_mirrors: frame_time::enabled(),
-            fast_buffers: std::env::var("BAREMETAL_BUFFER_FAST").as_deref() != Ok("0"),
+            fast_buffers: baremetal_core::switches::BUFFER_FAST.on(),
             raw_buffers: RefCell::default(),
             refs: RefCell::default(),
             typed_views: Cell::new(0),
@@ -1757,7 +1757,7 @@ impl ResourceBackend for Metal {
     type Sampler = Sampler;
 
     fn create_heap(&self, kind: HeapKind, count: usize) -> Result<Heap, String> {
-        self.create_heap_as(kind, count, std::env::var("BAREMETAL_DENSE_ENTRIES").as_deref() != Ok("0"))
+        self.create_heap_as(kind, count, baremetal_core::switches::DENSE_ENTRIES.on())
     }
 
     fn heap_address(&self, heap: &Heap, index: usize) -> u64 {
@@ -2491,7 +2491,7 @@ impl GraphicsBackend for Metal {
         // before.
         static FENCE_ON_BARRIER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let fence_on_barrier = *FENCE_ON_BARRIER.get_or_init(|| {
-            std::env::var("BAREMETAL_FENCE_ON_BARRIER").as_deref() == Ok("1")
+            baremetal_core::switches::FENCE_ON_BARRIER.on()
         });
         let set_on_queue = queue.1.get();
         let order = set_on_queue.then(|| {
@@ -3918,7 +3918,7 @@ fn wake_and_drain(
 /// finishes is the one committed and never done (#79).
 fn commits_traced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_COMMITS"))
+    *ON.get_or_init(|| baremetal_core::switches::TRACE_COMMITS.on())
 }
 
 /// The completion line of [`commits_traced`].
@@ -4874,13 +4874,13 @@ impl Metal {
         static CONCURRENT_COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static BUFFER_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let batch_gates = *BATCH_GATES.get_or_init(|| {
-            std::env::var("BAREMETAL_COMPUTE_BATCH_GATES").as_deref() != Ok("0")
+            baremetal_core::switches::COMPUTE_BATCH_GATES.on()
         });
         let concurrent = *CONCURRENT_COMPUTE.get_or_init(|| {
-            std::env::var("BAREMETAL_CONCURRENT_COMPUTE").as_deref() != Ok("0")
+            baremetal_core::switches::CONCURRENT_COMPUTE.on()
         });
         let buffer_barriers = concurrent && *BUFFER_BARRIERS.get_or_init(|| {
-            std::env::var("BAREMETAL_COMPUTE_BUFFER_BARRIERS").as_deref() != Ok("0")
+            baremetal_core::switches::COMPUTE_BUFFER_BARRIERS.on()
         });
         let dispatch_type = if concurrent {
             MTLDispatchType::Concurrent
@@ -5795,7 +5795,7 @@ impl crate::metal::Compiler {
         // Debugging (`BAREMETAL_DEBUG_MESH_DEPTH_ONLY=1`): mesh pipelines with a pixel stage are
         // refused, so only depth-only mesh passes (shadows) draw, as before the mesh+pixel pairs
         // compiled. To tell whether the main view's draws are what empties the shadow maps.
-        if d.ps.is_some() && std::env::var_os("BAREMETAL_DEBUG_MESH_DEPTH_ONLY").is_some() {
+        if d.ps.is_some() && baremetal_core::switches::DEBUG_MESH_DEPTH_ONLY.on() {
             return Err("debug: mesh pipelines with a pixel stage are off".into());
         }
         let has_stencil = d.depth == Some(Format::D32FloatS8);
@@ -5863,7 +5863,7 @@ impl crate::metal::Compiler {
         // `BAREMETAL_DUMP_MESH_PAIRS=<dir>`: the converted libraries and the descriptor's
         // essentials of every mesh pipeline with a pixel stage and no amplification stage,
         // by outcome, so that a pair Metal's compiler fails on can be built outside the game.
-        if let (Some(dir), Some(ps), None) = (std::env::var_os("BAREMETAL_DUMP_MESH_PAIRS"), d.ps, ms.amplification)
+        if let (Some(dir), Some(ps), None) = (baremetal_core::switches::DUMP_MESH_PAIRS.var_os(), d.ps, ms.amplification)
             && let (Ok((mesh_lib, stage)), Ok((_, pixel_lib))) = (
                 self.msc.convert_mesh_with(ms.mesh, ms.layout, false),
                 self.msc.convert_with(ps, None, d.ps_layout, d.needs_dual_source()),
@@ -8349,7 +8349,7 @@ mod typed_view_tests {
 /// for every pipeline (`1`, or no hash in the value). Read once.
 pub(crate) fn indirect_trace() -> Option<&'static Vec<String>> {
     static FILTER: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
-    FILTER.get_or_init(|| std::env::var("BAREMETAL_TRACE_INDIRECT_GPU").ok().filter(|v| !v.is_empty() && v != "0").map(|v| IndirectTally::filter_of(&v))).as_ref()
+    FILTER.get_or_init(|| baremetal_core::switches::TRACE_INDIRECT_GPU.var().ok().filter(|v| !v.is_empty() && v != "0").map(|v| IndirectTally::filter_of(&v))).as_ref()
 }
 
 /// `BAREMETAL_TRACE_INDIRECT_GPU`'s count of indirect dispatches as the GPU left them (the record's

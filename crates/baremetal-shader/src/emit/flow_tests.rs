@@ -20,8 +20,8 @@ use super::valu_tests::ONE_AT_A_TIME;
 use super::{HostShader, RootType, translate, validator};
 
 fn tools() -> Option<(PathBuf, PathBuf)> {
-    let console = PathBuf::from(std::env::var_os("BAREMETAL_CONSOLE_DXC")?);
-    let pc = match std::env::var_os("BAREMETAL_PC_DXC") {
+    let console = PathBuf::from(baremetal_core::switches::CONSOLE_DXC.var_os()?);
+    let pc = match baremetal_core::switches::PC_DXC.var_os() {
         Some(p) => PathBuf::from(p),
         None => validator::Validator::default_path()?.with_file_name("dxc.exe"),
     };
@@ -381,7 +381,7 @@ fn run(pick: &dyn Fn(&str) -> bool) -> Vec<String> {
         View::RawUav(lanes * 4),
     ];
     let mut failures = Vec::new();
-    let only = std::env::var("BAREMETAL_DIFF_ONLY").ok();
+    let only = baremetal_core::switches::DIFF_ONLY.var().ok();
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {label} device; skipped");

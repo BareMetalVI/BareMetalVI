@@ -117,7 +117,7 @@ pub(crate) fn residency_timed<R>(
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[allow(clippy::type_complexity)]
     static SUM: Mutex<(f64, BTreeMap<&'static str, (u64, f64, f64)>, u64, usize)> = Mutex::new((0.0, BTreeMap::new(), 0, 0));
-    if !*ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_RESIDENCY")) {
+    if !*ON.get_or_init(|| baremetal_core::switches::TRACE_RESIDENCY.on()) {
         return f();
     }
     let t = std::time::Instant::now();
@@ -501,7 +501,7 @@ impl Metal {
     pub fn new() -> Result<Metal, String> {
         let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
         let pass_timing = crate::pass_timing::PassTiming::new(&dev);
-        let asked = std::env::var("BAREMETAL_METAL_RESIDENCY_SETS").ok();
+        let asked = baremetal_core::switches::METAL_RESIDENCY_SETS.var().ok();
         let memory = physical_memory();
         let (residency_sets, pool_sets) = residency_mode(asked.as_deref(), sets_supported(&dev), memory);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -515,7 +515,7 @@ impl Metal {
                 mode,
                 memory_gb = memory >> 30,
                 switch = asked.as_deref().unwrap_or("unset"),
-                request_residency = baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
+                request_residency = baremetal_core::switches::METAL_REQUEST_RESIDENCY.on(),
                 "metal: residency of what descriptor heaps name (BAREMETAL_METAL_RESIDENCY_SETS: 0, heap or 1)"
             );
         });
@@ -524,7 +524,7 @@ impl Metal {
         if dev.respondsToSelector(objc2::sel!(setShouldMaximizeConcurrentCompilation:)) {
             dev.setShouldMaximizeConcurrentCompilation(true);
         }
-        let gate_stats = baremetal_core::env_on("BAREMETAL_TRACE_GATE")
+        let gate_stats = baremetal_core::switches::TRACE_GATE.on()
             .then(|| dev.newBufferWithLength_options(4 * crate::gfx::GATE_STATS_WORDS, MTLResourceOptions::StorageModeShared))
             .flatten()
             .map(|b| {
@@ -544,14 +544,14 @@ impl Metal {
             compiling_render: Default::default(),
             trace_fails: {
                 since_start();
-                std::env::var_os("BAREMETAL_TRACE_GPU_FAILS").is_some()
+                baremetal_core::switches::TRACE_GPU_FAILS.is_set()
             },
-            encoder_status: std::env::var("BAREMETAL_TRACE_GPU_FAILS").map_or(true, |v| v.trim() != "names"),
-            passes_per_buffer: std::env::var("BAREMETAL_PASSES_PER_BUFFER")
+            encoder_status: baremetal_core::switches::TRACE_GPU_FAILS.var().map_or(true, |v| v.trim() != "names"),
+            passes_per_buffer: baremetal_core::switches::PASSES_PER_BUFFER.var()
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(PASSES_PER_BUFFER),
-            request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
+            request_residency: baremetal_core::switches::METAL_REQUEST_RESIDENCY.on(),
             committed: Default::default(),
             ambient: Default::default(),
             pipe_names: Default::default(),
@@ -1195,7 +1195,7 @@ mod tests {
 
     fn backend() -> Option<Metal> {
         if !std::path::Path::new(crate::msc::DEFAULT_DYLIB).exists()
-            && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
+            && !baremetal_core::switches::MSC_DYLIB.is_set()
         {
             eprintln!("skipped: Metal Shader Converter not installed");
             return None;

@@ -38,7 +38,7 @@ const TOP_PROGRAMS: usize = 40;
 
 /// Whether the switch is on.
 pub(crate) fn asked() -> bool {
-    asked_value(std::env::var("BAREMETAL_PASS_TIMING").ok().as_deref())
+    asked_value(baremetal_core::switches::PASS_TIMING.var().ok().as_deref())
 }
 
 /// Whether the switch is on for `v`, its value: anything but unset, empty or `0`. A value meant as

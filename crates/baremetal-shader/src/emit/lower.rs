@@ -265,14 +265,14 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     // value test, `a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`, shows it
     // can compute wrong lane values). The switch is part of the translation cache key.
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFF.get_or_init(|| baremetal_core::env_on("BAREMETAL_NO_CONSOLE_FLOW")) {
+    if *OFF.get_or_init(|| baremetal_core::switches::NO_CONSOLE_FLOW.on()) {
         return lower_program_with(parts, guessed, Flow::Host, keep, options.barrier_fence);
     }
     let eligible = console::eligible(parts);
     // `BAREMETAL_TRACE_CONSOLE_FLOW=1`: one line on stderr for each program lowered with the
     // console flow, and why (for `baremetal translate` of single containers).
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let trace = *TRACE.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_CONSOLE_FLOW").is_some());
+    let trace = *TRACE.get_or_init(|| baremetal_core::switches::TRACE_CONSOLE_FLOW.on());
     // A successful per-lane translation can still skip scalar lane accesses
     // in the other half. Select console flow before lowering those programs.
     let mut why = "preferred (a named lane access outside whole-wave sections)";
@@ -506,7 +506,7 @@ fn stale_joins() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_STALE_JOINS"))
+    *ON.get_or_init(|| baremetal_core::switches::STALE_JOINS.on())
 }
 
 #[cfg(test)]
@@ -3606,7 +3606,7 @@ impl<'a> Lower<'a> {
             return res.map(Val::Bit);
         }
         if let Some(Val::Missing(w)) = found {
-            if std::env::var_os("BAREMETAL_DEBUG_MISSING").is_some() {
+            if baremetal_core::switches::DEBUG_MISSING.on() {
                 let i = &self.x.p.blocks[self.cur_ir].insts[self.here];
                 eprintln!("READ {} {w}", i.name());
             }
@@ -9478,7 +9478,7 @@ impl<'a> Lower<'a> {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         self.s.pixel
             && self.x.zero_copy_memory
-            && !*OFF.get_or_init(|| baremetal_core::env_on("BAREMETAL_NO_ORDERED_ATOMICS"))
+            && !*OFF.get_or_init(|| baremetal_core::switches::NO_ORDERED_ATOMICS.on())
             && super::ordered::own_pixel(self.x.p, &self.x.io.inputs, inst)
     }
 
@@ -18252,7 +18252,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
-            let x = if !self.s.pixel && !mesh && el_kind == 3 && col < 2 && std::env::var_os("BAREMETAL_DEBUG_VS_TRI").is_some() {
+            let x = if !self.s.pixel && !mesh && el_kind == 3 && col < 2 && baremetal_core::switches::DEBUG_VS_TRI.on() {
                 // Debug: a triangle covering the target, from the vertex id.
                 let Ok(Val::I32(vid)) = self.get_input_vertex_id() else { return Err("a vertex id") };
                 let c = self.cur;
@@ -18272,12 +18272,12 @@ impl<'a> Lower<'a> {
             // parameters (the guessed signature's row n).
             let forced = !self.s.pixel
                 && !mesh
-                && std::env::var("BAREMETAL_DEBUG_VS_PARAM").is_ok_and(|v| {
+                && baremetal_core::switches::DEBUG_VS_PARAM.var().is_ok_and(|v| {
                     v.split(',').filter_map(|p| p.parse::<u32>().ok()).any(|p| elements(self, primitive)[id].row == Some(p) && el_kind == 0)
                 });
             // Debug: BAREMETAL_DEBUG_VS_POS=1 positions from the raw vertex xy (scale 1/32768).
             let x = match (self.debug_pos, el_kind == 3 && col < 2 && !self.s.pixel && !mesh) {
-                (Some((vx, vy)), true) if std::env::var_os("BAREMETAL_DEBUG_VS_POS").is_some() => {
+                (Some((vx, vy)), true) if baremetal_core::switches::DEBUG_VS_POS.on() => {
                     let raw = self.as_float(if col == 0 { vx } else { vy });
                     let k = self.s.m.f32(if col == 0 { 3.0517578e-5f32.to_bits() } else { (-3.0517578e-5f32).to_bits() });
                     self.s.m.bin(self.cur, Bin::Mul, raw, k)
@@ -18286,7 +18286,7 @@ impl<'a> Lower<'a> {
             };
             let x = if forced && suffix == ".f32" { self.s.m.f32(1.0f32.to_bits()) } else { x };
             // Debug (`BAREMETAL_DEBUG_PS_RED`; `BAREMETAL_DEBUG_PS=white|alpha`): constant colours.
-            let x = match (self.s.pixel && suffix == ".f32", std::env::var("BAREMETAL_DEBUG_PS").ok().as_deref()) {
+            let x = match (self.s.pixel && suffix == ".f32", baremetal_core::switches::DEBUG_PS.var().ok().as_deref()) {
                 (true, Some(m)) if m.starts_with("in") && m[2..].parse::<u8>().is_ok() => {
                     // Debug: the raw pixel input of that row as the colour (channel = the export's).
                     let row = m[2..].parse::<u8>().unwrap_or(0);
@@ -18306,14 +18306,14 @@ impl<'a> Lower<'a> {
                     self.s.m.f32(v.to_bits())
                 }
                 (true, Some("alpha")) if col == 3 => self.s.m.f32(1.0f32.to_bits()),
-                (true, _) if std::env::var_os("BAREMETAL_DEBUG_PS_RED").is_some() => {
+                (true, _) if baremetal_core::switches::DEBUG_PS_RED.on() => {
                     self.s.m.f32(if col == 0 || col == 3 { 1.0f32.to_bits() } else { 0 })
                 }
                 _ => x,
             };
             // Debugging (`BAREMETAL_EXPORT_INTERLEAVED=1`, with a cache folder of its own): the old
             // order, each store right after its value, to compare pictures against.
-            if self.rect_pass.is_none() && std::env::var_os("BAREMETAL_EXPORT_INTERLEAVED").is_some() {
+            if self.rect_pass.is_none() && baremetal_core::switches::EXPORT_INTERLEAVED.on() {
                 let mut args = vec![self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(col), x];
                 args.extend(thread);
                 let void = self.s.t.void;

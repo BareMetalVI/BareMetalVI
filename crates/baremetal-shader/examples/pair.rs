@@ -23,13 +23,13 @@ fn rows(dxil: &[u8], part: baremetal_shader::FourCC) -> Vec<String> {
 }
 
 fn main() {
-    let read = |k: &str| std::fs::read(std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"))).expect("readable");
+    let read = |s: baremetal_core::switches::Switch| std::fs::read(s.var().unwrap_or_else(|_| panic!("{} is not set", s.name))).expect("readable");
     let base = baremetal_shader::emit::Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
-    let ps = baremetal_shader::emit::translate_with(&read("BAREMETAL_PS"), base).expect("pixel shader");
+    let ps = baremetal_shader::emit::translate_with(&read(baremetal_core::switches::PS), base).expect("pixel shader");
     println!("PS splits {:?}", ps.splits);
     println!("PS ISG1 {:?}", rows(&ps.dxil, baremetal_shader::FourCC::ISG1));
     println!("PS OSG1 {:?}", rows(&ps.dxil, baremetal_shader::FourCC::OSG1));
-    let vs0 = baremetal_shader::emit::translate_with(&read("BAREMETAL_VS"), base).expect("vertex shader");
+    let vs0 = baremetal_shader::emit::translate_with(&read(baremetal_core::switches::VS), base).expect("vertex shader");
     println!("VS OSG1 (plain) {:?}", rows(&vs0.dxil, baremetal_shader::FourCC::OSG1));
     // As the host widens it: the pixel inputs the vertex shader lacks, written with the split's values.
     let mut copy = [0u8; 32];
@@ -38,6 +38,6 @@ fn main() {
         copy[n as usize] = o as u8 + 1;
         extra |= 1 << n;
     }
-    let vs = baremetal_shader::emit::translate_with(&read("BAREMETAL_VS"), baremetal_shader::emit::Options { extra_params: extra, copy_params: copy, ..base }).expect("widened vertex shader");
+    let vs = baremetal_shader::emit::translate_with(&read(baremetal_core::switches::VS), baremetal_shader::emit::Options { extra_params: extra, copy_params: copy, ..base }).expect("widened vertex shader");
     println!("VS OSG1 (widened) {:?}", rows(&vs.dxil, baremetal_shader::FourCC::OSG1));
 }

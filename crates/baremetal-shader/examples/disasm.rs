@@ -6,13 +6,13 @@
 //! `BAREMETAL_SHADER=<file>` the first program in a dumped shader's `DXIL` part (a sweep corpus file).
 
 fn main() {
-    let mut wave64 = std::env::var_os("BAREMETAL_WAVE32").is_none();
-    let code = if let Ok(path) = std::env::var("BAREMETAL_SHADER") {
+    let mut wave64 = !baremetal_core::switches::WAVE32.on();
+    let code = if let Ok(path) = baremetal_core::switches::SHADER.var() {
         let bytes = std::fs::read(path).expect("readable shader");
         let c = baremetal_shader::Container::parse(&bytes).expect("a container");
         let part = c.part(baremetal_shader::FourCC::DXIL).expect("a DXIL part");
         baremetal_shader::native_programs(part.data).expect("native programs")[0].patched_code()
-    } else if let Ok(path) = std::env::var("BAREMETAL_CONTAINER") {
+    } else if let Ok(path) = baremetal_core::switches::CONTAINER.var() {
         let bytes = std::fs::read(path).expect("readable container");
         let c = baremetal_shader::Container::parse(&bytes).expect("a container");
         if let Some(dxil) = c.part(baremetal_shader::FourCC::DXIL) {
@@ -38,7 +38,7 @@ fn main() {
             part.data[16..16 + word(8)].to_vec()
         }
     } else {
-        let path = std::env::var("BAREMETAL_PIECE").expect("BAREMETAL_PIECE names a dumped code piece");
+        let path = baremetal_core::switches::PIECE.var().expect("BAREMETAL_PIECE names a dumped code piece");
         std::fs::read(path).expect("readable piece")
     };
     match baremetal_shader::gfx10::decode(&code) {

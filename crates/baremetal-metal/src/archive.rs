@@ -200,7 +200,7 @@ pub fn save_pipeline_archives(budget: Duration) -> usize {
 /// `BAREMETAL_TRACE_ARCHIVE=1`: one line per writer round, with what was added and what is left.
 fn trace_archive() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_ARCHIVE"))
+    *ON.get_or_init(|| baremetal_core::switches::TRACE_ARCHIVE.on())
 }
 
 /// A pipeline queued for the archive: adds it, saying whether Metal took it. It is kept until it
@@ -292,7 +292,7 @@ impl Archive {
     pub(crate) fn open(dev: &Dev) -> Option<Arc<Archive>> {
         // Keep the regular library cache available on hosts where Metal cannot safely
         // open or populate a binary pipeline archive.
-        if baremetal_core::env_on("BAREMETAL_NO_PIPELINE_ARCHIVE") {
+        if baremetal_core::switches::NO_PIPELINE_ARCHIVE.on() {
             return None;
         }
         Self::open_in(dev, crate::disk::dir()?)

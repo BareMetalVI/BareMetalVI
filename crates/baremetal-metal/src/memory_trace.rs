@@ -15,7 +15,7 @@ static ACTIVITY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 pub(crate) fn record(activity: Activity) {
     static ON: OnceLock<bool> = OnceLock::new();
-    if *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_MEMORY").is_ok()) {
+    if *ON.get_or_init(|| baremetal_core::switches::TRACE_MEMORY.var().is_ok()) {
         ACTIVITY[activity as usize].fetch_add(1, Relaxed);
     }
 }

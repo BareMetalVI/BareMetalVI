@@ -8,7 +8,7 @@ use baremetal_metal::metal::{Buffer, Metal};
 /// `None` (and a note on stderr) when Apple's Metal Shader Converter is not installed.
 pub fn backend() -> Option<Metal> {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
+        && !baremetal_core::switches::MSC_DYLIB.is_set()
     {
         eprintln!("skipped: Metal Shader Converter not installed");
         return None;

@@ -20,11 +20,11 @@ void main(uint3 id : SV_DispatchThreadID) { dst.Store(id.x * 4, src.Load(id.x * 
 
 pub fn run() {
     let dxc_path =
-        std::env::var("BAREMETAL_DXC_DYLIB").expect("set BAREMETAL_DXC_DYLIB to libdxcompiler.dylib");
+        baremetal_core::switches::DXC_DYLIB.var().expect("set BAREMETAL_DXC_DYLIB to libdxcompiler.dylib");
     let dxil = crate::dxc::hlsl_to_dxil(&dxc_path, HLSL, "cs_6_0").expect("dxc");
     println!("HLSL -> DXIL container: {} B", dxil.len());
     // Regenerates `tests/affine.dxil`, the fixture of `metal.rs`'s tests.
-    if let Ok(p) = std::env::var("BAREMETAL_WRITE_DXIL") {
+    if let Ok(p) = baremetal_core::switches::WRITE_DXIL.var() {
         std::fs::write(p, &dxil).expect("write fixture");
     }
     let msc = baremetal_metal::msc::Msc::open_default();

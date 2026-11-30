@@ -72,7 +72,7 @@ impl Module {
     }
 
     pub(crate) fn trace_schedule_costs(&self, loops: &[ScheduleLoop]) {
-        if std::env::var_os("BAREMETAL_TRACE_CONSOLE_FLOW").is_none() { return; }
+        if !baremetal_core::switches::TRACE_CONSOLE_FLOW.on() { return; }
         let live = self.live();
         let mut repeating = std::collections::HashSet::new();
         let mut costs = Vec::new();
@@ -101,7 +101,7 @@ impl Module {
         if regions.len() < 2 || regions.len().saturating_sub(1) > MAX_ADDED / 4 {
             return Err("a synchronized loop beyond the code-growth bound");
         }
-        let trace = std::env::var_os("BAREMETAL_TRACE_CONSOLE_FLOW").is_some();
+        let trace = baremetal_core::switches::TRACE_CONSOLE_FLOW.on();
         if trace {
             let mut entry = std::collections::HashSet::new();
             let mut work = vec![regions[0].0];
@@ -131,7 +131,7 @@ impl Module {
         let private = self.private_exchange_barriers();
         let hoisted = self.hoist_exchanges(regions[0].1);
         let live = self.live();
-        if std::env::var_os("BAREMETAL_TRACE_CONSOLE_FLOW").is_some() {
+        if baremetal_core::switches::TRACE_CONSOLE_FLOW.on() {
             eprintln!(
                 "console schedule: {} regions, {} live instructions, {hoisted} hoisted exchanges, {unused} unused exchanges removed",
                 regions.len(),
@@ -537,7 +537,7 @@ impl Module {
                     })
                     .count();
                 loop_costs.push(barriers + if together { 2 } else { 0 });
-                if std::env::var_os("BAREMETAL_TRACE_CONSOLE_FLOW").is_some() {
+                if baremetal_core::switches::TRACE_CONSOLE_FLOW.on() {
                     costs.push(
                         self.schedule_cost(
                             component
@@ -582,7 +582,7 @@ impl Module {
         if self.insts.len() - insts.len() > MAX_ADDED {
             return Err("a synchronized loop beyond the code-growth bound");
         }
-        if std::env::var_os("BAREMETAL_TRACE_CONSOLE_FLOW").is_some() {
+        if baremetal_core::switches::TRACE_CONSOLE_FLOW.on() {
             eprintln!("console schedule: component loop barriers per traversal {loop_costs:?}");
             eprintln!("console schedule: component loop collectives {loop_ops:?}");
             eprintln!(

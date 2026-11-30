@@ -127,7 +127,7 @@ impl Host {
     /// A software default adapter (a machine without a GPU, as CI) is
     /// refused, so hardware-only checks never run on WARP.
     pub fn new(warp: bool) -> Result<Self, String> {
-        let warp = warp || baremetal_core::env_on("BAREMETAL_WARP");
+        let warp = warp || baremetal_core::switches::WARP.on();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             let mut device: Option<ID3D12Device> = None;

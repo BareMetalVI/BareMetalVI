@@ -317,7 +317,7 @@ pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         if cfg!(feature = "diagnostics") {
-            parse_loop_limit(std::env::var("BAREMETAL_SHADER_LOOP_LIMIT").ok().as_deref())
+            parse_loop_limit(baremetal_core::switches::SHADER_LOOP_LIMIT.var().ok().as_deref())
         } else {
             lower::LOOP_LIMIT
         }
@@ -331,16 +331,16 @@ pub fn loop_limit() -> u32 {
 /// does nothing, and a translation made with one is served to later runs
 /// without it.
 pub const TRANSLATION_SWITCHES: &[&str] = &[
-    "BAREMETAL_DEBUG_PS",
-    "BAREMETAL_DEBUG_PS_RED",
-    "BAREMETAL_DEBUG_VS_PARAM",
-    "BAREMETAL_DEBUG_VS_POS",
-    "BAREMETAL_DEBUG_VS_TRI",
-    "BAREMETAL_NO_LOCKSTEP",
-    "BAREMETAL_NO_CONSOLE_FLOW",
-    "BAREMETAL_NO_ORDERED_ATOMICS",
-    "BAREMETAL_EXPORT_INTERLEAVED",
-    "BAREMETAL_STALE_JOINS",
+    baremetal_core::switches::DEBUG_PS.name,
+    baremetal_core::switches::DEBUG_PS_RED.name,
+    baremetal_core::switches::DEBUG_VS_PARAM.name,
+    baremetal_core::switches::DEBUG_VS_POS.name,
+    baremetal_core::switches::DEBUG_VS_TRI.name,
+    baremetal_core::switches::NO_LOCKSTEP.name,
+    baremetal_core::switches::NO_CONSOLE_FLOW.name,
+    baremetal_core::switches::NO_ORDERED_ATOMICS.name,
+    baremetal_core::switches::EXPORT_INTERLEAVED.name,
+    baremetal_core::switches::STALE_JOINS.name,
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -1219,11 +1219,16 @@ mod tests {
     fn the_translation_switches_list_only_those_set() {
         use super::switches_from;
         assert_eq!(switches_from(|_| None), "");
-        let set = |name: &str| match name {
-            "BAREMETAL_DEBUG_PS_RED" => Some("1".into()),
-            "BAREMETAL_NO_LOCKSTEP" => Some("".into()),
-            "BAREMETAL_DEBUG_ELSEWHERE" => Some("1".into()),
-            _ => None,
+        let set = |name: &str| {
+            if name == baremetal_core::switches::DEBUG_PS_RED.name {
+                Some("1".into())
+            } else if name == baremetal_core::switches::NO_LOCKSTEP.name {
+                Some("".into())
+            } else if name == "BAREMETAL_DEBUG_ELSEWHERE" {
+                Some("1".into())
+            } else {
+                None
+            }
         };
         assert_eq!(
             switches_from(set),
@@ -1238,14 +1243,16 @@ mod tests {
     #[test]
     fn every_environment_switch_the_translator_reads_is_keyed() {
         // Keyed by `loop_limit`; a D3D12 device choice; paths of tools and
-        // test programs.
+        // test programs; a trace that changes no translation.
         const NOT_TRANSLATION: &[&str] = &[
-            "BAREMETAL_SHADER_LOOP_LIMIT",
-            "BAREMETAL_TRACE_CONSOLE_FLOW",
-            "BAREMETAL_WARP",
-            "BAREMETAL_PC_DXC",
-            "BAREMETAL_DXIL",
-            "BAREMETAL_DEBUG_MISSING",
+            baremetal_core::switches::SHADER_LOOP_LIMIT.name,
+            baremetal_core::switches::TRACE_CONSOLE_FLOW.name,
+            baremetal_core::switches::WARP.name,
+            baremetal_core::switches::PC_DXC.name,
+            baremetal_core::switches::DXIL.name,
+            baremetal_core::switches::DEBUG_MISSING.name,
+            baremetal_core::switches::REF_PS.name,
+            baremetal_core::switches::REF_VS.name,
         ];
         fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
@@ -1264,21 +1271,26 @@ mod tests {
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/emit"),
             &mut paths,
         );
+        // Every read goes through a registry constant, whichever accessor it uses.
         let mut read = Vec::new();
         for path in &paths {
             for line in std::fs::read_to_string(path).unwrap().lines() {
-                let Some(at) = line.find("env::var") else {
-                    continue;
-                };
-                let rest = &line[at..];
-                if let Some(start) = rest.find("\"BAREMETAL_") {
-                    let name = &rest[start + 1..];
-                    read.push(name[..name.find('"').unwrap()].to_string());
+                let mut rest = line;
+                while let Some(at) = rest.find("switches::") {
+                    rest = &rest[at + "switches::".len()..];
+                    let len = rest
+                        .bytes()
+                        .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+                        .count();
+                    // `switches::Switch` is the type, not a switch.
+                    if len > 0 && !rest[len..].starts_with(|c: char| c.is_ascii_lowercase()) {
+                        read.push(format!("BAREMETAL_{}", &rest[..len]));
+                    }
                 }
             }
         }
         assert!(
-            read.iter().any(|n| n == "BAREMETAL_DEBUG_PS_RED"),
+            read.iter().any(|n| n == baremetal_core::switches::DEBUG_PS_RED.name),
             "the scan finds the reads: {read:?}"
         );
         for name in &read {
@@ -1822,8 +1834,8 @@ mod tests {
             heap_writes: false,
             view_marks: false,
         };
-        let file = |var: &str, stage| {
-            std::env::var(var).ok().map(|p| super::HostShader {
+        let file = |switch: baremetal_core::switches::Switch, stage| {
+            switch.var().ok().map(|p| super::HostShader {
                 splits: Vec::new(),
                 table_entries: Vec::new(),
                 stage,
@@ -1842,8 +1854,8 @@ mod tests {
                 view_marks: false,
             })
         };
-        let ps = file("BAREMETAL_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
-        let vs = file("BAREMETAL_REF_VS", crate::HwStage::Vs)
+        let ps = file(baremetal_core::switches::REF_PS, crate::HwStage::Ps).unwrap_or(ps);
+        let vs = file(baremetal_core::switches::REF_VS, crate::HwStage::Vs)
             .unwrap_or_else(|| super::host::stub_vs(&ps).unwrap());
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),
@@ -2612,7 +2624,7 @@ mod tests {
     /// is installed.
     #[cfg(windows)]
     fn dump_dxil(container: &[u8]) -> Option<String> {
-        let dxc = match std::env::var_os("BAREMETAL_PC_DXC") {
+        let dxc = match baremetal_core::switches::PC_DXC.var_os() {
             Some(p) => std::path::PathBuf::from(p),
             None => super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
         };

@@ -84,3 +84,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod switch_rules_tests;

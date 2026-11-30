@@ -141,7 +141,7 @@ fn lowered(
         view_marks: false,
     })?;
     // BAREMETAL_DUMP_DXIL=<dir>: keep the containers, to run Apple's converter on.
-    if let (Some(dir), true) = (std::env::var_os("BAREMETAL_DUMP_DXIL"), wave32_host) {
+    if let (Some(dir), true) = (baremetal_core::switches::DUMP_DXIL.var_os(), wave32_host) {
         let hash = words.iter().fold(0u32, |h, w| h.rotate_left(5) ^ w);
         let name = format!("{hash:08x}_{lanes}.dxil");
         std::fs::write(std::path::Path::new(&dir).join(name), &l.dxil).unwrap();

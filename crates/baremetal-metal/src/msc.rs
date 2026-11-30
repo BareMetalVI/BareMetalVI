@@ -246,7 +246,7 @@ fn dylib_path(var: Option<String>) -> (String, bool) {
 /// and a warning when it is not the installed default. The library exposes no version to log:
 /// its Mach-O current version is 0.0.0 and the C API has no version call.
 fn load_note(path: &str, from_var: bool, id: &str) -> (String, Option<String>) {
-    let source = if from_var { "BAREMETAL_MSC_DYLIB" } else { "the installed default" };
+    let source = if from_var { baremetal_core::switches::MSC_DYLIB.name } else { "the installed default" };
     let note = format!("metal: shader converter {id} (from {source})");
     let warn = (path != DEFAULT_DYLIB).then(|| {
         format!(
@@ -287,7 +287,7 @@ impl Msc {
     /// Logs, once per run, which converter it loaded (#295: a non-Apple copy drew no loading art),
     /// or why none was.
     pub fn try_open_default() -> Result<Msc, String> {
-        let (path, from_var) = dylib_path(std::env::var("BAREMETAL_MSC_DYLIB").ok());
+        let (path, from_var) = dylib_path(baremetal_core::switches::MSC_DYLIB.var().ok());
         let opened = Msc::open(&path);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| match &opened {
@@ -344,7 +344,7 @@ impl Msc {
     /// shader then ignores the element offset, as before 27 November).
     fn unaligned_typed(&self, dxil: &[u8]) -> bool {
         static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let wanted = *WANTED.get_or_init(|| std::env::var_os("BAREMETAL_MSC_UNALIGNED_TYPED").is_none_or(|v| v != "0"));
+        let wanted = *WANTED.get_or_init(|| baremetal_core::switches::MSC_UNALIGNED_TYPED.on());
         // SAFETY: `h` is a live dlopen handle.
         wanted
             && !unsafe { libc::dlsym(self.h, UNALIGNED_TYPED.as_ptr()) }.is_null()

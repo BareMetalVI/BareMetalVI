@@ -32,9 +32,9 @@ fn main() {
     let mut cache_dir = std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache/baremetal-sweep-cache"));
     let mut options = Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
     // BAREMETAL_PAIRED_WAVES as the game reads it (`native::shaders::paired_waves`): on unless 0.
-    options.paired_waves = std::env::var("BAREMETAL_PAIRED_WAVES").ok().is_none_or(|v| v.trim() != "0");
+    options.paired_waves = baremetal_core::switches::PAIRED_WAVES.var().ok().is_none_or(|v| v.trim() != "0");
     // BAREMETAL_BARRIER_FENCE as the game reads it (`native::shaders::barrier_fence`).
-    options.barrier_fence = baremetal_shader::emit::BarrierFence::from_switch(std::env::var("BAREMETAL_BARRIER_FENCE").ok().as_deref())
+    options.barrier_fence = baremetal_shader::emit::BarrierFence::from_switch(baremetal_core::switches::BARRIER_FENCE.var().ok().as_deref())
         .unwrap_or_else(|e| panic!("BAREMETAL_BARRIER_FENCE: {e}"));
     while let Some(a) = args.next() {
         let mut number = || args.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| usage());
@@ -504,7 +504,7 @@ mod tests {
         assert_eq!(key, cache_key("a", &options, env(&[])), "a variable the translator does not read");
         assert_ne!(key, cache_key("b", &options, env(&[])));
         assert_ne!(key, cache_key("a", &Options { no_if_convert: true, ..options }, env(&[])));
-        assert_ne!(key, cache_key("a", &options, env(&[("BAREMETAL_NO_LOCKSTEP", "1")])));
+        assert_ne!(key, cache_key("a", &options, env(&[(baremetal_core::switches::NO_LOCKSTEP.name, "1")])));
     }
 
     #[test]

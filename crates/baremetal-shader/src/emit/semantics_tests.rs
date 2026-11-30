@@ -563,7 +563,7 @@ fn check(probes: &[Probe]) -> Vec<String> {
         .filter_map(|(label, warp)| Host::new(warp).ok().map(|h| (label, warp, h)))
         .collect();
     assert!(!hosts.is_empty(), "no SM 6.6 device");
-    let report = std::env::var("BAREMETAL_SEMANTICS_REPORT").ok();
+    let report = baremetal_core::switches::SEMANTICS_REPORT.var().ok();
     let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref());
     let mut failures = Vec::new();
     for p in probes {

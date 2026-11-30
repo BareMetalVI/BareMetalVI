@@ -119,7 +119,7 @@ unsafe impl Send for Validator {}
 impl Validator {
     /// Where `dxil.dll` is looked for.
     pub fn default_path() -> Option<PathBuf> {
-        if let Some(p) = std::env::var_os("BAREMETAL_DXIL") {
+        if let Some(p) = baremetal_core::switches::DXIL.var_os() {
             return Some(p.into());
         }
         let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
