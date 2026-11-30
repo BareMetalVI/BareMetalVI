@@ -3,6 +3,7 @@
 //! jump back into title code with a `CONTEXT`.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,6 +42,90 @@ struct Vectored {
 static VECTORED: Mutex<Vec<Vectored>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 static UNHANDLED: Mutex<Option<Handler>> = Mutex::new(None);
+
+/// How many first-chance faults are kept. A fatal fault is often the second one, a fraction of a
+/// millisecond after a first one on another thread that a title handler took: the fault that
+/// started it must still be readable when the process gives up.
+const RECENT_FAULTS: usize = 8;
+
+/// A first-chance fault as it was seen, for the fatal report.
+struct RecentFault {
+    tid: std::thread::ThreadId,
+    line: String,
+}
+
+static RECENT: Mutex<VecDeque<RecentFault>> = Mutex::new(VecDeque::new());
+
+/// `module+offset` for an address in an image the title mapped, the address itself otherwise.
+fn location(pc: usize) -> String {
+    match unwind::image_base_of(pc) {
+        Some(base) => {
+            let name = super::super::dll::find_base(base).map_or("image", |d| d.name.as_str());
+            format!("{name}+{:#x}", pc - base)
+        }
+        None => format!("{pc:#x}"),
+    }
+}
+
+/// Up to 16 bytes at `pc`, hex, and nothing outside an image: the instruction that faulted stays
+/// readable after the fact, without the binary.
+fn code_bytes(pc: usize) -> String {
+    if unwind::image_base_of(pc).is_none() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(32);
+    for i in 0..16 {
+        // Two 8-byte reads: a read that runs past the image stops the copy.
+        let Some(word) = super::super::dump::read_checked(pc + (i & !7)) else { break };
+        let byte = (word >> (8 * (i & 7))) as u8;
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// One line on a fault: where, what it named, and the bytes it tried to run.
+fn fault_line(c: &Context, r: &ExceptionRecord) -> String {
+    let g = &c.gpr;
+    let words = if (0x10000..0x7fff_ffff_0000).contains(&g[1]) {
+        let mut w = Vec::with_capacity(8);
+        for i in 0..8 {
+            let word = super::super::dump::read_checked(g[1] as usize + 8 * i);
+            w.push(word.map_or_else(|| "-".to_string(), |v| format!("{v:x}")));
+        }
+        format!(" [rcx]={w:?}")
+    } else {
+        String::new()
+    };
+    format!(
+        "code={:#010x} at={} info={:x?} rax={:#x} rcx={:#x} rdx={:#x} rsp={:#x} r8={:#x} r10={:#x} bytes={}{words}",
+        r.code,
+        location(c.rip as usize),
+        &r.information[..2],
+        g[0],
+        g[1],
+        g[2],
+        g[4],
+        g[8],
+        g[10],
+        code_bytes(c.rip as usize),
+    )
+}
+
+fn remember(line: String) {
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    if recent.len() == RECENT_FAULTS {
+        recent.pop_front();
+    }
+    recent.push_back(RecentFault {
+        tid: std::thread::current().id(),
+        line,
+    });
+}
+
+/// The faults kept, oldest first. Empties the list.
+fn recent_faults() -> Vec<RecentFault> {
+    std::mem::take(&mut *RECENT.lock().unwrap_or_else(|e| e.into_inner())).into()
+}
 
 /// `AddVectoredExceptionHandler`: `first` puts it ahead of the others.
 /// Returns the handle to remove it with.
@@ -497,8 +582,11 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
     unsafe {
         let (c, r) = (&*ctx, &*rec);
         if r.code != 0x406d_1388 && r.code != 0xe06d_7363 {
+            let line = fault_line(c, r);
+            remember(line.clone());
             let g = &c.gpr;
             tracing::warn!(
+                tid = format_args!("{:?}", std::thread::current().id()),
                 code = format_args!("{:#010x}", r.code),
                 at = format_args!("{:#x}", c.rip),
                 image = format_args!("{:#x?}", unwind::image_base_of(c.rip as usize).map(|b| c.rip as usize - b)),
@@ -508,6 +596,8 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
                 r8 = format_args!("{:#x}", g[8]), r10 = format_args!("{:#x}", g[10]),
                 "first-chance exception"
             );
+            // Where, what it named, and the bytes, without the summary's abbreviations.
+            tracing::warn!("fault {line}");
             // BAREMETAL_DUMP_THREADS=0: at a breakpoint (the title's asserts). An access violation
             // waits for `unhandled`: the title's handlers take some and go on.
             #[cfg(target_arch = "x86_64")]
@@ -725,6 +815,10 @@ unsafe fn unhandled(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
     let filter = *UNHANDLED.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: valid for the whole dispatch.
     let (code, address) = unsafe { ((*rec).code, (*rec).address) };
+    let information = unsafe { (*rec).information };
+    // SAFETY: as above.
+    let line = unsafe { fault_line(&*ctx, &*rec) };
+    let tid = std::thread::current().id();
     // Before the filter, which may end the process.
     #[cfg(target_arch = "x86_64")]
     super::super::dump::report_at_fault(code, true);
@@ -744,13 +838,15 @@ unsafe fn unhandled(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
         AfterFilter::Exit => std::process::exit(code as i32),
         AfterFilter::Abort => {}
     }
-    let place = match unwind::image_base_of(address) {
-        Some(base) => format!("image+{:#x}", address - base),
-        None => format!("{address:#x}"),
-    };
+    let place = location(address);
     // SAFETY: valid for the whole dispatch.
-    let information = unsafe { (*rec).information };
     eprintln!("baremetal: unhandled exception {code:#010x} at {place} {information:x?}");
+    // The fatal path is often a later fault of its own (a null read in the title's error path):
+    // the one that started it is in the line here and in the faults kept before it.
+    eprintln!("baremetal: fault on {tid:?}: {line}");
+    for f in recent_faults() {
+        eprintln!("baremetal: earlier fault on {:?}: {}", f.tid, f.line);
+    }
     std::process::abort();
 }
 
@@ -1086,5 +1182,40 @@ mod fatal_hook_tests {
         }
         super::run_fatal_hook();
         assert_eq!(RUNS.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+mod recent_fault_tests {
+    /// The faults kept are the last ones, oldest first, and reading them empties the list: a fault
+    /// that comes right after another one must be in the fatal report, and only once.
+    #[test]
+    fn the_fatal_report_keeps_the_last_faults_in_order() {
+        for i in 0..super::RECENT_FAULTS + 2 {
+            super::remember(format!("fault {i}"));
+        }
+        let kept: Vec<String> = super::recent_faults().into_iter().map(|f| f.line).collect();
+        let want: Vec<String> =
+            (2..super::RECENT_FAULTS + 2).map(|i| format!("fault {i}")).collect();
+        assert_eq!(kept, want);
+        assert!(super::recent_faults().is_empty());
+    }
+
+    /// An address in no image is printed as it is, not as an offset from a base it has not got.
+    #[test]
+    fn an_address_outside_the_images_is_printed_as_it_is() {
+        assert_eq!(super::location(0x1234_5678), "0x12345678");
+    }
+
+    /// Code bytes are read where the image keeps them, and nothing is read outside an image.
+    #[test]
+    fn code_bytes_are_read_from_the_faulting_image() {
+        let mem = vec![0x55u8, 0x48, 0x89, 0xe5, 0xe8, 0xc6, 0x2f, 0x40, 0x09, 0x90];
+        let base = mem.as_ptr() as usize;
+        super::unwind::add_image(base, 0x1000, None);
+        let got = super::code_bytes(base);
+        assert!(got.starts_with("554889e5e8c62f400990"), "got {got:?} at {base:#x}");
+        assert_eq!(super::code_bytes(0x1000_0000_0000), "");
+        super::unwind::remove_image(base);
     }
 }

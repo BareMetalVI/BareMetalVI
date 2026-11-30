@@ -216,7 +216,7 @@ fn page_span(at: usize, len: usize, page: usize) -> (usize, usize) {
 }
 
 /// Reads `out.len()` qwords from `at`, if the kernel can.
-fn read_into(at: usize, out: &mut [u64]) -> bool {
+pub(crate) fn read_into(at: usize, out: &mut [u64]) -> bool {
     unsafe extern "C" {
         static mach_task_self_: u32;
         fn mach_vm_read_overwrite(
@@ -242,17 +242,7 @@ fn read_into(at: usize, out: &mut [u64]) -> bool {
     r == 0 && got == size
 }
 
-/// A qword at `at`, if the kernel says it can be read.
-pub(crate) fn read_checked(at: usize) -> Option<usize> {
-    unsafe extern "C" {
-        static mach_task_self_: u32;
-        fn mach_vm_read_overwrite(task: u32, address: u64, size: u64, data: u64, out: *mut u64) -> i32;
-    }
-    let (mut v, mut got) = (0usize, 0u64);
-    // SAFETY: `v` is 8 writable bytes; the kernel checks the source.
-    let r = unsafe { mach_vm_read_overwrite(mach_task_self_, at as u64, 8, &raw mut v as u64, &mut got) };
-    (r == 0 && got == 8).then_some(v)
-}
+pub(crate) use super::read_checked;
 
 fn read(teb: usize, off: usize) -> usize {
     // SAFETY: inside a live TEB block.
@@ -569,14 +559,14 @@ impl Handle {
 /// A pool descriptor as the lookup reads it (#9, from runs): the slots' base at +0, the slot
 /// stride at +8 and the generation words (32-bit, one a slot) through the pointer at +0x28.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PoolDesc {
-    at: usize,
-    base: usize,
-    stride: usize,
-    generations: usize,
+pub(crate) struct PoolDesc {
+    pub(crate) at: usize,
+    pub(crate) base: usize,
+    pub(crate) stride: usize,
+    pub(crate) generations: usize,
 }
 
-fn pool_desc(at: usize, read: &dyn Fn(usize) -> Option<usize>) -> Option<PoolDesc> {
+pub(crate) fn pool_desc(at: usize, read: &dyn Fn(usize) -> Option<usize>) -> Option<PoolDesc> {
     if at < 0x1_0000 || !at.is_multiple_of(8) {
         return None;
     }
@@ -614,7 +604,7 @@ fn lookups(values: &[usize], read: &dyn Fn(usize) -> Option<usize>) -> Vec<(u32,
 }
 
 /// Image offsets of the qwords in the image that hold `value`.
-fn image_refs(value: usize, (base, len): (usize, usize)) -> Vec<usize> {
+pub(crate) fn image_refs(value: usize, (base, len): (usize, usize)) -> Vec<usize> {
     let mut found = Vec::new();
     let mut chunk = vec![0u64; 0x2_0000];
     let mut at = base;
