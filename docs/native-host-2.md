@@ -1550,11 +1550,10 @@ All of it is in `native::pool_trace` and logs numbers and addresses only.
   trapped at frames 1,767 to 1,799, before that release. So the pool is not leaking: the next area streams in
   before the previous one is released, and at a few frames a second the release can come too late. It did not
   rise when Metal began ignoring the title's work (flat for 40 s after it).
-- **The frame rate decides it (M1 Max, Series S):** with the guest clock at half speed after world entry
-  (`BAREMETAL_CLOCK_SLOW=0.5 BAREMETAL_CLOCK_SLOW_AFTER=55`) +0x10 peaked at 9,621 (43%); at about 1.5 fps instead
-  of 0.6-0.9 (`BAREMETAL_ATOMIC_LOCKS=0`, #7), at 10,235 (45%). Neither kind of run trapped; at full speed with the
-  locks the prologue peaked at 89-99% or trapped. The overlap grows with title time per frame: the next area streams
-  in by the title's clock, the previous one is released by frames.
+- **Two runs stayed under half full (M1 Max, Series S), one each:** guest clock at half speed after world entry
+  (`BAREMETAL_CLOCK_SLOW=0.5 BAREMETAL_CLOCK_SLOW_AFTER=55`): 9,621 (43%). `BAREMETAL_ATOMIC_LOCKS=0`, about 1.7 fps:
+  10,235 (45%), with 18 programs' draws dropped as well. The five runs before them trapped (0.69-0.82 fps) or peaked at
+  89-99% (1.04-1.08 fps). This fits an overlap that grows with title time per frame; it is not proven.
 - **Guess** (from #9's runs): a live slot's generation word has its low 17 bits all set; a free one
   holds a free-list link there. A pool whose words are all live has an empty free list.
 - Tests: `native::pool_trace::tests` (counting, the switches' forms and refusals, the two-number
