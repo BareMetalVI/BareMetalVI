@@ -4869,7 +4869,7 @@ impl Metal {
             std::env::var("BAREMETAL_CONCURRENT_COMPUTE").as_deref() != Ok("0")
         });
         let buffer_barriers = concurrent && *BUFFER_BARRIERS.get_or_init(|| {
-            std::env::var("BAREMETAL_COMPUTE_BUFFER_BARRIERS").as_deref() == Ok("1")
+            std::env::var("BAREMETAL_COMPUTE_BUFFER_BARRIERS").as_deref() != Ok("0")
         });
         let dispatch_type = if concurrent {
             MTLDispatchType::Concurrent
