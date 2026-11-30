@@ -2649,6 +2649,11 @@ impl<'a> Lower<'a> {
                 return Err(unsupported(0, "a value outside the dispatch guard"));
             }
         }
+        // Metal's converter refuses a pipeline over 32 KiB of thread-group memory. The title's
+        // LDS can fill all of it, and the exchange slots come on top (#183).
+        if self.x.native.stage == HwStage::Cs && self.s.group_shared_bytes() > METAL_GROUP_SHARED_BYTES {
+            return Err(unsupported(0, GROUP_SHARED_OVER_METAL));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -20490,6 +20495,11 @@ pub(crate) const PAIRED_THREAD_COUNTS: &str =
 
 /// The refusal of LDS a split console wave shares in divergent code.
 pub(crate) const SPLIT_LDS: &str = "LDS shared in a wave the host splits, in divergent code";
+/// The most thread-group memory Metal takes for a compute pipeline on Apple GPUs.
+pub(crate) const METAL_GROUP_SHARED_BYTES: u32 = 32 * 1024;
+/// The refusal of a compute program whose group-shared memory (the title's LDS and the exchange
+/// slots, [`Shader::group_shared_bytes`]) is over [`METAL_GROUP_SHARED_BYTES`].
+pub(crate) const GROUP_SHARED_OVER_METAL: &str = "group-shared memory over Metal's 32 KiB";
 /// A lane mask's bit in a lane that has left a loop, after a later pass ([`Lower::left_bit`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeftBit {

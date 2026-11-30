@@ -1,7 +1,7 @@
 // Coordinator: include this from baremetal-gpu/src/native/split_wave_tests.rs.
 // Run on arm64: cargo test -j4 --offline --release -p baremetal-gpu communicating_multi_wave -- --nocapture
 mod communicating_multi_wave {
-    use super::{Fixture, VA_A, dispatch, halves, run_io, shaders, title, translate_io};
+    use super::{Fixture, VA_A, dispatch, halves, run_io, shaders, title, translate_io, try_translate_wave};
     mod cases {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -41,6 +41,24 @@ mod communicating_multi_wave {
                 }
             }
         }
+    }
+
+    /// #183: with 31 KiB of LDS, a group of 1024 lanes and its 1 KiB of exchange slots fill
+    /// Metal's 32 KiB of thread-group memory exactly. The converter takes the pipeline and the
+    /// values are right. With 32 KiB of LDS the translation refuses the program.
+    #[test]
+    fn title_lds_and_exchange_slots_fill_metals_32_kib() {
+        let got = run(&cases::producer(false), 1024, 31 * 1024);
+        if got.is_empty() {
+            return;
+        }
+        for (id, &value) in got.iter().enumerate() {
+            let other = id as u32 ^ 64;
+            let want = if other % 64 < 32 { 0 } else { other / 64 * 64 + 41 };
+            assert_eq!(value, want, "lane {id}");
+        }
+        let refused = try_translate_wave(&words(&cases::producer(false)), 5, 64 << 15, 1024, true, shaders::options());
+        assert!(refused.is_err_and(|e| e.to_string().contains("over Metal's 32 KiB")));
     }
 
     fn check_tickets(threads: u32, iterations: u32) -> bool {
