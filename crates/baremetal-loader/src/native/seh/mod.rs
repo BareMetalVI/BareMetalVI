@@ -37,6 +37,7 @@ pub mod unwind;
 mod step_over;
 
 mod dispatch;
+pub mod fault_stack;
 #[cfg(target_arch = "x86_64")]
 pub mod signal;
 
