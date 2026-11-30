@@ -437,8 +437,8 @@ fn count_of_exec(wave64: bool) -> Vec<u32> {
 #[test]
 fn a_dispatch_of_thread_counts_starts_the_lanes_past_them_off() {
     // 100 threads in groups of 64: the second group's lanes from 36 on are not launched. They
-    // store nothing and the group's count of EXEC is 36 (the ray-tracing node writers of Grand
-    // Theft Auto VI count their nodes so; run as 100 groups they wrote 6,400).
+    // store nothing and the group's count of EXEC is 36 (the ray-tracing node writers of the
+    // title count their nodes so; run as 100 groups they wrote 6,400).
     let w = count_of_exec(true);
     let got = run_threads(&w, true, 64, 100, 192);
     if got.is_empty() {

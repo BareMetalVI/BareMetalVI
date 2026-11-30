@@ -29,7 +29,7 @@ sed -e "s/@ESC@/$(printf '\033')/g" -e "s|@HOME@|$home|g" -e "s/@HOST@/$host/g" 
 # macOS 99.1, Apple M9 Test, 16 GB, console=series-s
 # commit 0000000
 console        Series S
-@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::run: image path=@HOME@/Games/game_scarlett_master.exe user=@USER@
+@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::run: image path=@HOME@/Games/title.exe user=@USER@
 @ESC@[2m2026-01-01T00:00:00.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_metal::msc: metal: shader converter 3.0.4 (from BAREMETAL_MSC_DYLIB)
 @ESC@[2m2026-01-01T00:00:00.100100Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_metal::msc: metal: the shader converter is not /usr/local/lib/libmetalirconverter.dylib; a copy other than Apple's package may convert shaders differently
 @ESC@[2m2026-01-01T00:00:01.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_hle::host: host=@HOST@ name="@COMPUTER@" bonjour=@LOCAL@.local release build
@@ -56,7 +56,7 @@ for secret in "$home" "$user" "$host" "$computer" "$local_host"; do
     if grep -F -- "$secret" "$root/$f" >/dev/null; then fail "'$secret' survived in the $f"; fi
   done
 done
-grep -F 'path=<home>/Games/game_scarlett_master.exe user=<user>' "$root/scrubbed" >/dev/null || fail "home or user placeholder missing"
+grep -F 'path=<home>/Games/title.exe user=<user>' "$root/scrubbed" >/dev/null || fail "home or user placeholder missing"
 grep -F 'host=<host> name="<host>" bonjour=<host>.local release build' "$root/scrubbed" >/dev/null || fail "host placeholders or word boundaries wrong"
 
 # Every template section, and the facts the maintainer asks for.
