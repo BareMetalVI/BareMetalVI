@@ -46,6 +46,14 @@ pub struct Metal {
     /// The most passes of a submission in one command buffer (`BAREMETAL_PASSES_PER_BUFFER`;
     /// default 0: no limit).
     pub(crate) passes_per_buffer: usize,
+    /// `BAREMETAL_NATIVE_COLD_SPLIT=<passes>` (0 or unset: off): a submission that runs a pipeline
+    /// no earlier submission ran goes in command buffers of at most that many passes, keeping
+    /// `BAREMETAL_NATIVE_DEPENDENCY_SYNC`. A first world frame runs many pipelines for the first
+    /// time, and one command buffer of it can run past the macOS GPU watchdog
+    /// (`kIOGPUCommandBufferCallbackErrorTimeout`). Later submissions stay whole.
+    pub(crate) cold_split: usize,
+    /// Pipelines (by object address) a submission has run, for `cold_split`.
+    pub(crate) ran_pipelines: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// `BAREMETAL_METAL_REQUEST_RESIDENCY=1`: each heap's set asks to stay resident between the
     /// command buffers that use it (`requestResidency` after each commit), instead of being made
     /// resident again for each one.
@@ -558,6 +566,11 @@ impl Metal {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(PASSES_PER_BUFFER),
+            cold_split: std::env::var("BAREMETAL_NATIVE_COLD_SPLIT")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0),
+            ran_pipelines: Default::default(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
             pipe_names: Default::default(),
@@ -600,6 +613,12 @@ impl Metal {
     }
 
     /// At most `n` passes of a submission in one command buffer (0: no limit).
+    /// [`Metal::cold_split`] for tests.
+    pub fn with_cold_split(mut self, n: usize) -> Metal {
+        self.cold_split = n;
+        self
+    }
+
     pub fn with_passes_per_buffer(mut self, n: usize) -> Metal {
         self.passes_per_buffer = n;
         self

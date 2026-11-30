@@ -2,6 +2,9 @@
 //! conflicts. The conflict rules themselves are CPU tests in `crate::dependencies`.
 
 use super::*;
+use crate::backend::Dispatch;
+use crate::metal::Pipeline;
+use objc2_foundation::NSString;
 
 fn backend() -> (Metal, Queue) {
     let mut metal = Metal::new().unwrap().with_passes_per_buffer(0);
@@ -220,4 +223,65 @@ fn disjoint_copy_cannot_pass_a_title_queue_wait() {
     assert!(!reached_early && !copied_early);
     // SAFETY: the final signal covers all preceding work and the buffer stays mapped.
     assert_eq!(unsafe { *dst.base }, 0xab);
+}
+
+/// `BAREMETAL_NATIVE_COLD_SPLIT`: a submission that runs a pipeline for the first time goes in
+/// pieces and keeps dependency sync. A copy chain that crosses the piece boundary still sees each
+/// copy in order, and the same submission again (its pipeline has run) stays in one command buffer.
+#[test]
+fn a_cold_submission_splits_and_keeps_its_copy_chain_in_order() {
+    let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+    let (metal, queue) = backend();
+    let metal = metal.with_cold_split(2);
+    let lib = metal
+        .dev
+        .newLibraryWithSource_options_error(
+            &NSString::from_str("kernel void noop(uint i [[thread_position_in_grid]]) {}"),
+            None,
+        )
+        .unwrap();
+    let f = lib.newFunctionWithName(&NSString::from_str("noop")).unwrap();
+    let pipeline = Pipeline(metal.dev.newComputePipelineStateWithFunction_error(&f).unwrap(), None);
+    let noop = [Dispatch {
+        pipeline: &pipeline,
+        root: RootArgs::default(),
+        resources: vec![],
+        heaps: Heaps::default(),
+        heap_access: HeapAccess::default(),
+        groups: [1, 1, 1],
+        threads_per_group: [1, 1, 1],
+        indirect: None,
+        count: None,
+        barrier_before: false,
+    }];
+    let (src, a, b, out) = (
+        untracked_buffer(&metal),
+        untracked_buffer(&metal),
+        untracked_buffer(&metal),
+        untracked_buffer(&metal),
+    );
+    fn copy<'a>(from: &'a Buffer, to: &'a Buffer) -> Pass<'a, Metal> {
+        Pass::Blit(vec![BlitOp::Copy { src: (from, from.base), dst: (to, to.base), len: 1024 }])
+    }
+    let fence = metal.create_fence(0).unwrap();
+    for (round, value) in [(1u64, 0x5au8), (2, 0xa5)] {
+        // SAFETY: the four buffers own 1024 mapped bytes and the GPU is idle.
+        unsafe {
+            src.base.cast_mut().write_bytes(value, 1024);
+            for buffer in [&a, &b, &out] {
+                buffer.base.cast_mut().write_bytes(0, 1024);
+            }
+        }
+        let passes = [Pass::Compute(&noop), copy(&src, &a), copy(&a, &b), copy(&b, &out)];
+        let before = metal.command_buffers();
+        metal
+            .submit_passes(&queue, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, round)] })
+            .unwrap();
+        assert!(metal.wait(&fence, round, 5000), "round {round}: the last piece signals");
+        let expected = if round == 1 { 2 } else { 1 };
+        assert_eq!(metal.command_buffers() - before, expected, "round {round}: command buffers");
+        // SAFETY: the GPU is done with the buffer.
+        let bytes = unsafe { std::slice::from_raw_parts(out.base, 1024) };
+        assert!(bytes.iter().all(|&x| x == value), "round {round}: the chain ran out of order");
+    }
 }

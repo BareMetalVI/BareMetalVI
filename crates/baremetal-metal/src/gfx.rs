@@ -2625,7 +2625,7 @@ impl GraphicsBackend for Metal {
         // (the title queues a signal again; the host pays the fills). Made after the queue's order
         // value was raised, a failure lost that value, and every later command buffer of the
         // queue waited for it until `recover_lost` paid it 30 s later (#10).
-        let per = self.passes_per_buffer;
+        let per = self.pieces_of(work.passes);
         let pieces = if per > 0 && work.passes.len() > per {
             #[cfg(test)]
             let event = if FAIL_PIECE_EVENT.with(|f| f.replace(false)) { None } else { self.dev.newSharedEvent() };
@@ -3202,6 +3202,47 @@ impl<E: Message + MTLCommandEncoder> Drop for Encoding<E> {
 }
 
 impl Metal {
+    /// The most passes of this submission in one command buffer (0: all in one):
+    /// `BAREMETAL_PASSES_PER_BUFFER` if set, else [`Metal::cold_split`] when a pass runs a
+    /// pipeline no earlier submission ran. Every submission's pipelines are noted as run.
+    pub(crate) fn pieces_of(&self, passes: &[Pass<'_, Metal>]) -> usize {
+        if self.passes_per_buffer > 0 || self.cold_split == 0 {
+            return self.passes_per_buffer;
+        }
+        let mut ran = self.ran_pipelines.borrow_mut();
+        let mut cold = false;
+        for pass in passes {
+            match pass {
+                Pass::Compute(dispatches) => {
+                    for d in dispatches.iter() {
+                        cold |= ran.insert(Retained::as_ptr(&d.pipeline.0) as *const u8 as usize);
+                    }
+                }
+                Pass::Render(rp) => {
+                    for d in &rp.draws {
+                        cold |= ran.insert(Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize);
+                    }
+                }
+                Pass::Blit(_) | Pass::ClearColorRects { .. } => {}
+            }
+        }
+        if cold && passes.len() > self.cold_split {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    submissions = n,
+                    passes = passes.len(),
+                    per = self.cold_split,
+                    "metal: submissions with first-run pipelines split so far (BAREMETAL_NATIVE_COLD_SPLIT)"
+                );
+            }
+            self.cold_split
+        } else {
+            0
+        }
+    }
+
     /// `BAREMETAL_NATIVE_DEPENDENCY_SYNC` applies to this queue's submissions: with residency
     /// sets, and not with `BAREMETAL_PASSES_PER_BUFFER` (whose split recovery orders its pieces).
     pub(crate) fn dependency_sync_enabled(&self, queue: &Queue) -> bool {
