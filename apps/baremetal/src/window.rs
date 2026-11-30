@@ -96,15 +96,28 @@ unsafe extern "C" {
     fn pthread_main_np() -> i32;
 }
 
+fn app_display_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        // SAFETY: the main bundle provides the display name from its Info.plist.
+        let name: Option<Retained<NSString>> = unsafe {
+            let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
+            msg_send![bundle, objectForInfoDictionaryKey: &*NSString::from_str("CFBundleDisplayName")]
+        };
+        name.map_or_else(|| "baremetal".into(), |name| name.to_string())
+    })
+}
+
 /// Header prefix for the window title (`baremetal  |  Series S (41d6563)`).
 fn window_prefix(console: baremetal_hle::console::Console, commit: &str) -> String {
+    let app_name = app_display_name();
     let model = match console {
         baremetal_hle::console::Console::SeriesX => "Series X",
         baremetal_hle::console::Console::SeriesS => "Series S",
     };
     match commit {
-        "" | "unknown" => format!("baremetal  |  {model}"),
-        short => format!("baremetal  |  {model} ({short})"),
+        "" | "unknown" => format!("{app_name}  |  {model}"),
+        short => format!("{app_name}  |  {model} ({short})"),
     }
 }
 
@@ -134,8 +147,11 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
         let _: Bool = msg_send![app, setActivationPolicy: 0isize]; // regular: a Dock icon and menu
         let menubar: Retained<AnyObject> = msg_send![class!(NSMenu), new];
         let item: Retained<AnyObject> = msg_send![class!(NSMenuItem), new];
+        let app_name = app_display_name();
+        let _: () = msg_send![&*item, setTitle: &*NSString::from_str(app_name)];
         let _: () = msg_send![&*menubar, addItem: &*item];
         let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
+        let _: () = msg_send![&*menu, setTitle: &*NSString::from_str(app_name)];
         unsafe extern "C" {
             fn bm_settings_add_menu_item(
                 menu: *const AnyObject,
@@ -150,7 +166,7 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
         );
         let quit: Retained<AnyObject> = msg_send![
             msg_send![class!(NSMenuItem), alloc],
-            initWithTitle: &*NSString::from_str("Quit baremetal"),
+            initWithTitle: &*NSString::from_str(&format!("Quit {app_name}")),
             action: objc2::sel!(terminate:),
             keyEquivalent: &*NSString::from_str("q")
         ];
@@ -844,7 +860,7 @@ unsafe fn event_loop(
                         if bar.as_ref().is_none_or(|b| b.1.elapsed().as_millis() >= 100) {
                             let b = bar.take().map_or_else(|| Bar::new(layer), |b| b.0);
                             b.show(layer, &text, fraction);
-                            let _: () = msg_send![window, setTitle: &*NSString::from_str(&format!("baremetal  |  {text}"))];
+                            let _: () = msg_send![window, setTitle: &*NSString::from_str(&format!("{}  |  {text}", app_display_name()))];
                             bar = Some((b, std::time::Instant::now()));
                         }
                     }
