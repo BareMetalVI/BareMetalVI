@@ -1719,7 +1719,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return None;
         }
         match crate::descriptor::view_record(record)? {
-            View::Shader(r, _) => texture_info_of(r).map(|_| (r, None)),
+            // What `texture_info_of` would answer, without building the layout each time (#345).
+            View::Shader(r, _) => {
+                let r_obj = r as crate::object::This;
+                (crate::resource::is_resource(r_obj) && crate::resource::is_texture_described(r_obj)).then_some((r, None))
+            }
             View::Placed(false, res, d) if res[0] > 1 => {
                 let address = u64::from(d[10]) | u64::from(d[11]) << 32;
                 Some((super::textures::placed_key(address, &res), Some((address, res))))
