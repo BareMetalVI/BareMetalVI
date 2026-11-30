@@ -292,7 +292,12 @@ impl Bools {
     /// `b` where `holds`, its negation where not. Yes when the search grows
     /// too large to finish.
     pub fn meet(&self, all: &[(Bool, bool)]) -> bool {
-        let mut budget = MAX_MEET;
+        self.meet_bounded(all, MAX_MEET)
+    }
+
+    /// Like [`Self::meet`], but gives up conservatively (`true`) after at most `limit` splits.
+    pub fn meet_bounded(&self, all: &[(Bool, bool)], limit: usize) -> bool {
+        let mut budget = limit.min(MAX_MEET);
         self.meet_in(all.to_vec(), &mut budget, &mut HashSet::new())
     }
 
@@ -311,11 +316,15 @@ impl Bools {
         all.retain(|&(b, _)| b != Bool::FALSE && b != Bool::TRUE);
         all.sort_unstable();
         all.dedup();
-        if refuted.contains(&all) {
+        if all.windows(2).any(|w| w[0].0 == w[1].0) {
             return false;
         }
-        if all.is_empty() || *budget == 0 {
+        // Sound because `mk` folds `lo == hi`, so any single non-constant node can reach both `false` and `true`.
+        if all.len() <= 1 || *budget == 0 {
             return true;
+        }
+        if refuted.contains(&all) {
+            return false;
         }
         *budget -= 1;
         let top = |b: Bool| self.nodes[b.0 as usize].0;
@@ -334,6 +343,13 @@ impl Bools {
             refuted.insert(all);
         }
         met
+    }
+
+    /// The node for `atom`, if it has been interned in this table.
+    pub fn atom_bool(&self, atom: Atom) -> Option<Bool> {
+        self.unique
+            .get(&(*self.ids.get(&atom)?, Bool::FALSE, Bool::TRUE))
+            .copied()
     }
 
     /// The value `atom` has in every lane meeting `facts` (as [`Bools::meet`]
@@ -3985,5 +4001,25 @@ mod tests {
                 given_old / given_new
             );
         }
+    }
+
+    #[test]
+    fn atom_bool_and_meet_bounded_shortcuts() {
+        let mut b = Bools::new();
+        let a0 = Atom::Constant(1);
+        let a1 = Atom::Constant(2);
+        assert_eq!(b.atom_bool(a0), None);
+        let x0 = b.atom(a0, 0);
+        let x1 = b.atom(a1, 0);
+        assert_eq!(b.atom_bool(a0), Some(x0));
+        assert_eq!(b.atom_bool(Atom::Constant(3)), None);
+        let conj = b.and(x0, x1);
+        // Contradiction on the same BDD node and single non-constant BDDs resolve in 0 splits.
+        assert!(!b.meet_bounded(&[(conj, false), (conj, true)], 0));
+        assert!(b.meet_bounded(&[(conj, true)], 0));
+        assert!(b.meet_bounded(&[(conj, false)], 0));
+        // Satisfiable vs unsatisfiable multi-BDD queries with budget > 0 vs conservative 0.
+        assert!(!b.meet_bounded(&[(conj, true), (x0, false)], 16));
+        assert!(b.meet_bounded(&[(conj, true), (x0, false)], 0));
     }
 }
