@@ -60,12 +60,26 @@ pub fn leaving(what: &'static str, at: usize, len: usize) {
     if left > 0 {
         let n = TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 50 {
-            tracing::warn!(what, at = format!("{at:#x}"), len, open, left, "unmap drain: limit reached ({n} so far)");
+            tracing::warn!(
+                what,
+                at = format!("{at:#x}"),
+                len,
+                open,
+                left,
+                "unmap drain: limit reached ({n} so far)"
+            );
         }
     } else if took >= Duration::from_millis(50) {
         static SLOW: AtomicU64 = AtomicU64::new(0);
         if SLOW.fetch_add(1, Ordering::Relaxed) < 100 {
-            tracing::warn!(what, at = format!("{at:#x}"), len, open, ms = took.as_secs_f64() * 1e3, "unmap drain: slow wait");
+            tracing::warn!(
+                what,
+                at = format!("{at:#x}"),
+                len,
+                open,
+                ms = took.as_secs_f64() * 1e3,
+                "unmap drain: slow wait"
+            );
         }
     }
     if waited % 200 == 0 {

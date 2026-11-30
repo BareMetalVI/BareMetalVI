@@ -41,7 +41,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Whether the submission about to sync in frame `frame` takes the frame's census, and if so
     /// the previous census's names, to hand to [`Self::let_named_go`] before the new one.
     pub(super) fn census_due(&mut self, frame: u64) -> Option<HashSet<usize>> {
-        self.census.due(frame).then(|| std::mem::take(&mut self.census.kept))
+        self.census
+            .due(frame)
+            .then(|| std::mem::take(&mut self.census.kept))
     }
 
     /// Keeps `named` (the frame's census) until the next census.

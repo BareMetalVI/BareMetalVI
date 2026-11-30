@@ -22,8 +22,8 @@
 //! Still under `TITLE`: list destruction, resource and heap creation and release, fence queries,
 //! and the replay itself (the recording's former holds, moved to the submission).
 
-use super::*;
 use super::super::title::Op;
+use super::*;
 
 /// Whether recordings begun now are split (read once).
 pub(super) fn on() -> bool {
@@ -74,7 +74,9 @@ pub(super) fn deferred(this: This, op: impl Fn(This) + 'static) -> bool {
     if !on() || this.is_null() || !TITLE_READY.load(Ordering::Acquire) || replaying().is_some() {
         return false;
     }
-    let mut list = crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = crate::list::native(this)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let split = match list.split {
         Some(split) => split,
         // A recording made directly so far stays direct until its next reset.
@@ -99,7 +101,9 @@ pub(super) fn reset(this: This) -> bool {
     if !seen() || this.is_null() || replaying().is_some() {
         return false;
     }
-    let mut list = crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = crate::list::native(this)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if list.split == Some(true) && list.is_pristine() {
         list.ops.clear();
         list.split = None;
@@ -110,15 +114,23 @@ pub(super) fn reset(this: This) -> bool {
 
 /// The ops of a split recording, copied; `None` for a direct one. Takes only the list's mutex.
 pub(super) fn split_ops(this: This) -> Option<Vec<Op>> {
-    let list = crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner());
+    let list = crate::list::native(this)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     (list.split == Some(true)).then(|| list.ops.clone())
 }
 
 /// Whether any of `lists` records split.
 pub(super) fn any(lists: &[This]) -> bool {
-    seen() && lists.iter().any(|&l| {
-        !l.is_null() && crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner()).split == Some(true)
-    })
+    seen()
+        && lists.iter().any(|&l| {
+            !l.is_null()
+                && crate::list::native(l)
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .split
+                    == Some(true)
+        })
 }
 
 /// The ops of every list when all of `lists` record split (`None` otherwise): what the host
@@ -131,7 +143,9 @@ pub(super) fn all_ops(lists: &[This]) -> Option<Vec<(usize, Vec<Op>)>> {
     if live.is_empty() {
         return None;
     }
-    live.iter().map(|&l| split_ops(l).map(|ops| (l as usize, ops))).collect()
+    live.iter()
+        .map(|&l| split_ops(l).map(|ops| (l as usize, ops)))
+        .collect()
 }
 
 /// Makes a split recording's ops into a fresh list under the held title and returns its
@@ -147,7 +161,11 @@ pub(super) fn replay(t: &mut MetalTitle, this: This, ops: &[Op]) -> host_thread:
     }
     {
         let previous = REPLAY.with(|r| {
-            r.replace((this as usize, &mut list as *mut MetalList as usize, t as *mut MetalTitle as usize))
+            r.replace((
+                this as usize,
+                &mut list as *mut MetalList as usize,
+                t as *mut MetalTitle as usize,
+            ))
         });
         let _restore = Restore(previous);
         for op in ops {
@@ -156,7 +174,13 @@ pub(super) fn replay(t: &mut MetalTitle, this: This, ops: &[Op]) -> host_thread:
     }
     let segments = super::super::list_local::build_segments(t, &list);
     static FIRST: std::sync::Once = std::sync::Once::new();
-    FIRST.call_once(|| tracing::info!(ops = ops.len(), segments = segments.len(), "BAREMETAL_NATIVE_LOCK_SPLIT: first replay"));
+    FIRST.call_once(|| {
+        tracing::info!(
+            ops = ops.len(),
+            segments = segments.len(),
+            "BAREMETAL_NATIVE_LOCK_SPLIT: first replay"
+        )
+    });
     segments
 }
 
@@ -168,7 +192,9 @@ pub(super) fn lists_segments(t: &mut MetalTitle, lists: &[This]) -> host_thread:
         match seen().then(|| split_ops(l)).flatten() {
             Some(ops) => segments.extend(replay(t, l, &ops)),
             None => {
-                let list = crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner());
+                let list = crate::list::native(l)
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 segments.extend(super::super::list_local::build_segments(t, &list));
             }
         }
@@ -195,7 +221,16 @@ mod tests {
         root_view(this, true, 1, 0x1000);
         copy_memory(this, 0x2000, 0x3000, 64);
         barrier(this);
-        wait_value(this, Wait { address: 0x4000, bytes: 4, comparison: 3, reference: 7, mask: u64::MAX });
+        wait_value(
+            this,
+            Wait {
+                address: 0x4000,
+                bytes: 4,
+                comparison: 3,
+                reference: 7,
+                mask: u64::MAX,
+            },
+        );
         write_value(this, 0x5000, 9, 4);
         copy_memory(this, 0x6000, 0x7000, 32);
         viewports(this, Some([0.0, 0.0, 64.0, 64.0, 0.0, 1.0]));
@@ -203,7 +238,10 @@ mod tests {
     }
 
     fn shape(segments: &host_thread::Segments) -> Vec<(usize, Vec<Wait>)> {
-        segments.iter().map(|(l, w)| (l.cmd_count(), w.clone())).collect()
+        segments
+            .iter()
+            .map(|(l, w)| (l.cmd_count(), w.clone()))
+            .collect()
     }
 
     fn release(list: This) {
@@ -264,8 +302,13 @@ mod tests {
         let list = crate::list::test_list(false, std::ptr::null());
         record_plain_calls(list);
         FORCE.with(|f| f.set(false));
-        let (first, second) =
-            with_title(|t| (shape(&lists_segments(t, &[list])), shape(&lists_segments(t, &[list])))).unwrap();
+        let (first, second) = with_title(|t| {
+            (
+                shape(&lists_segments(t, &[list])),
+                shape(&lists_segments(t, &[list])),
+            )
+        })
+        .unwrap();
         assert_eq!(first, second);
         assert!(first.iter().map(|(n, _)| n).sum::<usize>() > 0);
         // The direct recording stayed empty: the calls live in the ops only.

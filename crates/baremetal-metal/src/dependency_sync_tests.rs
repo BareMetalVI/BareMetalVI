@@ -240,8 +240,16 @@ fn a_cold_submission_splits_and_keeps_its_copy_chain_in_order() {
             None,
         )
         .unwrap();
-    let f = lib.newFunctionWithName(&NSString::from_str("noop")).unwrap();
-    let pipeline = Pipeline(metal.dev.newComputePipelineStateWithFunction_error(&f).unwrap(), None);
+    let f = lib
+        .newFunctionWithName(&NSString::from_str("noop"))
+        .unwrap();
+    let pipeline = Pipeline(
+        metal
+            .dev
+            .newComputePipelineStateWithFunction_error(&f)
+            .unwrap(),
+        None,
+    );
     let noop = [Dispatch {
         pipeline: &pipeline,
         root: RootArgs::default(),
@@ -261,7 +269,11 @@ fn a_cold_submission_splits_and_keeps_its_copy_chain_in_order() {
         untracked_buffer(&metal),
     );
     fn copy<'a>(from: &'a Buffer, to: &'a Buffer) -> Pass<'a, Metal> {
-        Pass::Blit(vec![BlitOp::Copy { src: (from, from.base), dst: (to, to.base), len: 1024 }])
+        Pass::Blit(vec![BlitOp::Copy {
+            src: (from, from.base),
+            dst: (to, to.base),
+            len: 1024,
+        }])
     }
     let fence = metal.create_fence(0).unwrap();
     for (round, value) in [(1u64, 0x5au8), (2, 0xa5)] {
@@ -272,16 +284,38 @@ fn a_cold_submission_splits_and_keeps_its_copy_chain_in_order() {
                 buffer.base.cast_mut().write_bytes(0, 1024);
             }
         }
-        let passes = [Pass::Compute(&noop), copy(&src, &a), copy(&a, &b), copy(&b, &out)];
+        let passes = [
+            Pass::Compute(&noop),
+            copy(&src, &a),
+            copy(&a, &b),
+            copy(&b, &out),
+        ];
         let before = metal.command_buffers();
         metal
-            .submit_passes(&queue, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, round)] })
+            .submit_passes(
+                &queue,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &passes,
+                    signals: &[(&fence, round)],
+                },
+            )
             .unwrap();
-        assert!(metal.wait(&fence, round, 5000), "round {round}: the last piece signals");
+        assert!(
+            metal.wait(&fence, round, 5000),
+            "round {round}: the last piece signals"
+        );
         let expected = if round == 1 { 2 } else { 1 };
-        assert_eq!(metal.command_buffers() - before, expected, "round {round}: command buffers");
+        assert_eq!(
+            metal.command_buffers() - before,
+            expected,
+            "round {round}: command buffers"
+        );
         // SAFETY: the GPU is done with the buffer.
         let bytes = unsafe { std::slice::from_raw_parts(out.base, 1024) };
-        assert!(bytes.iter().all(|&x| x == value), "round {round}: the chain ran out of order");
+        assert!(
+            bytes.iter().all(|&x| x == value),
+            "round {round}: the chain ran out of order"
+        );
     }
 }

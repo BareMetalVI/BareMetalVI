@@ -68,7 +68,10 @@ pub(super) fn post(job: impl FnOnce() + Send + 'static) {
         Mutex::new(tx)
     });
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-    let _ = sender.lock().unwrap_or_else(|e| e.into_inner()).send(Box::new(job));
+    let _ = sender
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .send(Box::new(job));
 }
 
 /// Waits until every posted job has run; returns at once on the host thread itself or with
@@ -101,13 +104,17 @@ pub(super) fn post_submit(queue: This, lists: &[This]) -> bool {
     if let Some(ops) = super::split::all_ops(lists) {
         let queue = queue as usize;
         post(move || {
-            if let Some(copied) = with_title_kind(Metric::HoldSubmit, |t| UnderTitle(super::split::replay_all(t, &ops))) {
+            if let Some(copied) = with_title_kind(Metric::HoldSubmit, |t| {
+                UnderTitle(super::split::replay_all(t, &ops))
+            }) {
                 submit_from(queue as This, &[], Some(copied));
             }
         });
         return true;
     }
-    let Some(copied) = with_title_kind(Metric::HoldSubmit, |t| UnderTitle(super::split::lists_segments(t, lists))) else {
+    let Some(copied) = with_title_kind(Metric::HoldSubmit, |t| {
+        UnderTitle(super::split::lists_segments(t, lists))
+    }) else {
         return false;
     };
     let queue = queue as usize;
@@ -150,7 +157,10 @@ pub(super) fn post_present(queue: This, planes: &[This]) -> bool {
         }
         *posted += 1;
     }
-    let (queue, planes) = (queue as usize, planes.iter().map(|&p| p as usize).collect::<Vec<_>>());
+    let (queue, planes) = (
+        queue as usize,
+        planes.iter().map(|&p| p as usize).collect::<Vec<_>>(),
+    );
     post(move || {
         // Counted down even if the present unwinds, or the title would wait for it forever.
         struct Ran;
