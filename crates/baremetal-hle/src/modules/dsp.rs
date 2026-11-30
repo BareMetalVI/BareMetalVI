@@ -104,6 +104,10 @@ pub struct Stream {
 static DUMP_ID: AtomicU32 = AtomicU32::new(0);
 
 fn dump_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = tests::DUMP_DIR.with(|d| d.borrow().clone()) {
+        return Some(dir);
+    }
     std::env::var_os("BAREMETAL_DUMP_DSP").map(PathBuf::from)
 }
 
@@ -548,9 +552,13 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
 
 /// Whether the synthetic convolution tail (module docs) is turned on; off by
 /// default since it is unverified against a real run, leaving the title's
-/// reverb silent as before. Checked fresh each call, not cached, so tests
-/// can toggle it.
+/// reverb silent as before. Checked fresh each call, not cached; a test turns
+/// it on for its own thread (`tests::GUESS`).
 fn guess_dsp() -> bool {
+    #[cfg(test)]
+    if tests::GUESS.with(std::cell::Cell::get) {
+        return true;
+    }
     std::env::var_os("BAREMETAL_GUESS_DSP").is_some()
 }
 
@@ -752,10 +760,17 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// `BAREMETAL_DUMP_DSP` and `BAREMETAL_GUESS_DSP` for the test on this thread only. The
+        /// environment is the whole process's, so a test that set it also changed the streams
+        /// of the tests running beside it (#148).
+        pub(super) static DUMP_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        pub(super) static GUESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     #[test]
     fn convolution_stream_as_the_title_drives_it() {
-        // SAFETY: no other test reads BAREMETAL_GUESS_DSP.
-        unsafe { std::env::set_var("BAREMETAL_GUESS_DSP", "1") };
+        GUESS.with(|g| g.set(true));
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
@@ -823,8 +838,7 @@ mod tests {
         );
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
-        // SAFETY: set at the top of this test; nothing else reads it.
-        unsafe { std::env::remove_var("BAREMETAL_GUESS_DSP") };
+        GUESS.with(|g| g.set(false));
     }
 
     #[test]
@@ -893,8 +907,7 @@ mod tests {
         // The dump captures whatever the stream actually wrote, so this
         // test does not touch BAREMETAL_GUESS_DSP, which the other test
         // toggles.
-        // SAFETY: no other test reads BAREMETAL_DUMP_DSP.
-        unsafe { std::env::set_var("BAREMETAL_DUMP_DSP", &dir) };
+        DUMP_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
@@ -921,6 +934,10 @@ mod tests {
         };
         let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
         assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        // Every dumped stream of the process takes the next number (`DUMP_ID`), so the files
+        // are named by this stream's own.
+        // SAFETY: the stream `XDspActivate` just made.
+        let n = unsafe { &*stream }.dump.as_ref().map(|d| d.1).expect("a dumped stream");
         let mut output = vec![0f32; 0x800];
         let input = vec![0.5f32; 0x800];
         let command = Command {
@@ -941,16 +958,15 @@ mod tests {
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect()
         };
-        assert_eq!(read_f32("stream0_ir.f32"), ir);
-        let blocks = read_f32("stream0_blocks.f32");
+        assert_eq!(read_f32(&format!("stream{n}_ir.f32")), ir);
+        let blocks = read_f32(&format!("stream{n}_blocks.f32"));
         assert_eq!(&blocks[..2], &[1.0, 0.5]);
         assert_eq!(&blocks[2..], &input[..]);
-        assert_eq!(read_f32("stream0_out.f32"), output);
+        assert_eq!(read_f32(&format!("stream{n}_out.f32")), output);
 
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
-        // SAFETY: set at the top of this test; nothing else reads it.
-        unsafe { std::env::remove_var("BAREMETAL_DUMP_DSP") };
+        DUMP_DIR.with(|d| *d.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

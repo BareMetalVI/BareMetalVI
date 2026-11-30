@@ -98,7 +98,7 @@ pub use baremetal_metal::save_pipeline_archives;
 
 /// The window's visibility, for its presents (`baremetal_metal::present::set_window_hidden`).
 #[cfg(target_os = "macos")]
-pub use baremetal_metal::present::{displayed_frames, enable_display_stats, set_window_hidden};
+pub use baremetal_metal::present::set_window_hidden;
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, title_memory_aliased, title_memory_remapped,
