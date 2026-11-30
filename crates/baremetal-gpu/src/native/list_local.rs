@@ -1509,24 +1509,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn root_table_reset_and_interleaved_commands_record_while_title_is_held() {
-        let Some(_) = glue::with_title(|_| ()) else {
-            return;
-        };
-        let srv_heap = crate::descriptor::test_heap(false, 16);
-        let samp_heap = crate::descriptor::test_heap(true, 8);
-        let srv_start = slot::<extern "system" fn(This) -> u64>(srv_heap, 0x48)(srv_heap);
-        let samp_start = slot::<extern "system" fn(This) -> u64>(samp_heap, 0x48)(samp_heap);
-        assert!(
-            glue::with_title(|t| glue::realize_heap_for_test(t, srv_start)).flatten().is_some(),
-            "shader-visible view heap realized and published"
-        );
-        assert!(
-            glue::with_title(|t| glue::realize_heap_for_test(t, samp_start)).flatten().is_some(),
-            "shader-visible sampler heap realized and published"
-        );
-
+    fn install_recording_pipelines() -> (usize, usize) {
         let dxil_path =
             format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
         let dxil = std::fs::read(&dxil_path).expect("read affine.dxil");
@@ -1549,6 +1532,77 @@ mod tests {
         };
         let gfx_key = 0xDEAD_BEEF_1270usize;
         glue::install_test_render_pipeline(gfx_key, gfx_pso);
+
+        (pso_key, gfx_key)
+    }
+
+    #[test]
+    fn fast_path_drops_oversized_direct_dispatches_and_draws() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let (compute, graphics) = install_recording_pipelines();
+        let list = crate::list::new_for_native_test();
+        let before = capped();
+
+        glue::set_pipeline(list, compute as This);
+        assert!(try_dispatch(list, u32::MAX, 1, 1));
+        assert!(try_dispatch_threads(list, [u32::MAX, 1, 1]));
+        assert!(try_dispatch(list, 4, 1, 1));
+        assert!(try_dispatch_threads(list, [65, 1, 1]));
+
+        glue::set_pipeline(list, graphics as This);
+        glue::topology(list, 4);
+        glue::index_buffer(list, Some((0x6000, 64, false)));
+        assert!(try_draw_instanced(list, 3, u32::MAX, 0, 0));
+        assert!(try_draw_indexed(list, u32::MAX, 1, 0, 0, 0));
+        assert!(try_draw_instanced(list, 3, 1, 0, 0));
+        assert!(try_draw_indexed(list, 3, 1, 0, 0, 0));
+
+        let after = capped();
+        let commands = glue::with_title(|t| {
+            glue::with_plain_list_inner(list, |l| {
+                let segments = build_segments(t, l);
+                assert_eq!(segments.len(), 1);
+                segments[0].0.cmds.iter().map(|cmd| match cmd {
+                    Cmd::Dispatch { groups: [4, 1, 1], indirect: None, .. } => "dispatch",
+                    Cmd::Dispatch { threads: [65, 1, 1], groups: [2, 1, 1], indirect: None, .. } => "thread-counted dispatch",
+                    Cmd::Draw { call: DrawCall::Arrays { vertex_count: 3, instance_count: 1, .. }, indirect: None, .. } => "array draw",
+                    Cmd::Draw { call: DrawCall::Indexed { index_count: 3, instance_count: 1, .. }, indirect: None, .. } => "indexed draw",
+                    _ => "unexpected",
+                }).collect::<Vec<_>>()
+            })
+        })
+        .flatten()
+        .expect("submission segments");
+        glue::pipeline_released(compute as This);
+        glue::pipeline_released(graphics as This);
+        crate::list::free_for_native_test(list);
+
+        assert_eq!(after[Capped::Dispatch as usize] - before[Capped::Dispatch as usize], 2);
+        assert_eq!(after[Capped::Draw as usize] - before[Capped::Draw as usize], 2);
+        assert_eq!(commands, ["dispatch", "thread-counted dispatch", "array draw", "indexed draw"]);
+    }
+
+    #[test]
+    fn root_table_reset_and_interleaved_commands_record_while_title_is_held() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let srv_heap = crate::descriptor::test_heap(false, 16);
+        let samp_heap = crate::descriptor::test_heap(true, 8);
+        let srv_start = slot::<extern "system" fn(This) -> u64>(srv_heap, 0x48)(srv_heap);
+        let samp_start = slot::<extern "system" fn(This) -> u64>(samp_heap, 0x48)(samp_heap);
+        assert!(
+            glue::with_title(|t| glue::realize_heap_for_test(t, srv_start)).flatten().is_some(),
+            "shader-visible view heap realized and published"
+        );
+        assert!(
+            glue::with_title(|t| glue::realize_heap_for_test(t, samp_start)).flatten().is_some(),
+            "shader-visible sampler heap realized and published"
+        );
+
+        let (pso_key, gfx_key) = install_recording_pipelines();
 
         let rtv_heap = crate::descriptor::test_heap(false, 4);
         let rtv_handle = slot::<extern "system" fn(This) -> u64>(rtv_heap, 0x48)(rtv_heap);
@@ -1587,10 +1641,6 @@ mod tests {
             glue::root_table(la, true, 1, srv_start + 32 * 5);
             // Overwriting slot 1 with constants must clear the pending table without `TITLE`.
             glue::root_constants(la, true, 1, 0, &[0xdead_beef]);
-            // Hit the warm fast path explicitly. The later segment checks verify no command escaped.
-            let before = capped();
-            assert!(try_dispatch(la, u32::MAX, 1, 1));
-            assert!(try_dispatch_threads(la, [u32::MAX, 1, 1]));
             glue::dispatch(la, 4, 1, 1);
             glue::wait_value(
                 la,
@@ -1608,11 +1658,6 @@ mod tests {
             glue::topology(la, 4);
             glue::index_buffer(la, Some((0x6000, 64, false)));
             glue::root_table(la, false, 0, srv_start + 32 * 2);
-            assert!(try_draw_instanced(la, 3, u32::MAX, 0, 0));
-            assert!(try_draw_indexed(la, u32::MAX, 1, 0, 0, 0));
-            let after = capped();
-            assert_eq!(after[Capped::Dispatch as usize] - before[Capped::Dispatch as usize], 2);
-            assert_eq!(after[Capped::Draw as usize] - before[Capped::Draw as usize], 2);
             glue::draw(la, 3, 1, 0, 0);
             assert!(glue::execute_indirect(
                 la,
