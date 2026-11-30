@@ -4618,7 +4618,7 @@ fn wave64_paired_masks_sharing_a_low_dword_select_and_carry_accurately_on_metal(
         return;
     }
     let want: Vec<u32> = (0..64u32)
-        .map(|l| u32::from(l >= 2 && l < 32) + u32::from(l >= 2))
+        .map(|l| u32::from((2..32).contains(&l)) + u32::from(l >= 2))
         .collect();
     assert_eq!(got, want);
 
