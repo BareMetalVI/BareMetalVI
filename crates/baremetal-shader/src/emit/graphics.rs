@@ -2207,6 +2207,40 @@ mod tests {
         assert!(e.to_string().contains("lane mask"), "{e}");
     }
 
+    /// Same mesh `s_andn2_b64` / `src_scc` test, but under a disjunctive EXEC
+    /// (`exec = (s8 > v0) & (!bit0(s8) | !(v1 > 0))`) where `v1 > 0` is not decided by
+    /// `exec == true` alone yet cancels out of `exec & cmp` on every active lane.
+    #[test]
+    fn a_mesh_program_tests_a_uniform_mask_under_a_disjunctive_exec() {
+        let program = |cmp: [u32; 2]| {
+            [
+                0xBEFE_0481, // s_mov_b64 exec, 1
+                0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+                0xBF0D_8008, // s_bitcmp1_b32 s8, 0
+                0x8598_80C1, // s_cselect_b64 s[24:25], -1, 0
+                0xD404_006A, 0x0001_0101, // v_cmp_gt_f32 vcc, v1, 0 (per-lane)
+                0x87EA_186A, // s_and_b64 vcc, vcc, s[24:25]
+                0x8AFE_6A7E, // s_andn2_b64 exec, exec, vcc (disjunctive EXEC)
+                0xBF88_0008, // s_cbranch_execz 8
+                cmp[0], cmp[1], // v_cmp_ge_f32 vcc, <src0>, 0
+                0x8A96_6A7E, // s_andn2_b64 s[22:23], exec, vcc
+                0xBE94_03FD, // s_mov_b32 s20, src_scc
+                0xBF01_8014, // s_cmp_lg_i32 s20, 0
+                0xBF84_0001, // s_cbranch_scc0 1
+                0x7E00_02F2, // v_mov_b32 v0, 1.0
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+                0xF800_0941, 0x0000_0001, // exp prim v1 done
+                ENDPGM,
+            ]
+        };
+        mesh(&program([0xD406_006A, 0x0001_0008])).unwrap(); // src0 s8: uniform
+        let e = mesh(&program([0xD406_006A, 0x0001_0101])).unwrap_err(); // src0 v1: per-lane
+        assert!(e.to_string().contains("lane mask"), "{e}");
+    }
+
     /// The NGG vertex programs ahead of the G-buffer spill SGPRs to VGPR lanes on two paths
     /// into a join and read the lane back after it (was refused: "a cross-lane operation in a
     /// mesh shader"): the read is a phi of the SGPRs written.

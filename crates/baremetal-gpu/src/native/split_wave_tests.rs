@@ -2660,6 +2660,89 @@ fn a_per_lane_loop_sharing_lds_in_each_wave_of_a_group_runs_each_waves_trips() {
     assert_eq!(got, acc);
 }
 
+/// A group of four console waves that shares LDS across a title barrier, then reads its first
+/// lane behind an EXEC branch (threads below 200: waves 0 to 2 whole, wave 3 its lanes 0..7). Lane
+/// `i` stores what lane `i ^ 32` wrote plus what its wave's first lane read: `(i ^ 32) + 64w + 32`.
+fn first_lane_after_lds_in_four_waves() -> Vec<u32> {
+    let mut w = vec![
+        V_LSHLREV_V1_2_V0,
+        0x3A06_02FF,
+        0x0000_0080, // v_xor_b32 v3, 0x80, v1: lane i ^ 32's slot
+        DS_WRITE_V0_AT_V1[0],
+        DS_WRITE_V0_AT_V1[1],
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x7D88_00FF,
+        200, // v_cmp_gt_u32 vcc, 200, v0
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        skip_execz(7),
+        DS_READ_V2_AT_V3[0],
+        DS_READ_V2_AT_V3[1],
+        S_WAITCNT_LGKM,
+        0x7E0C_0502, // v_readfirstlane_b32 s6, v2
+        0x4A04_0406, // v_add_nc_u32 v2, s6, v2
+    ];
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.extend([0x88FE_047E, S_ENDPGM]); // s_or_b64 exec, exec, s[4:5]
+    w
+}
+
+/// The communicating schedule and lockstep's paired form both take
+/// [`first_lane_after_lds_in_four_waves`]. The host takes the paired form (`emit::paired_first`):
+/// the schedule makes each first-lane read a group rendezvous, which made a world reduction of
+/// this shape cost 10.86 ms a dispatch (#334). The values are the console's either way.
+#[test]
+fn a_group_sharing_lds_takes_the_paired_form_before_the_communicating_schedule() {
+    let w = first_lane_after_lds_in_four_waves();
+    let lds = 2 << 15; // 1 KiB: a word for each of the 256 lanes
+    let schedule = baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() };
+    let scheduled = try_translate_wave(&w, 5, lds, 256, true, schedule).expect("the communicating schedule takes it");
+    let host = translate_io(&w, 5, lds, 256, shaders::options());
+    let paired = translate_io(&w, 5, lds, 256, several_waves());
+    assert_ne!(scheduled.dxil, paired.dxil, "two different forms");
+    assert!(host.dxil == paired.dxil, "the host takes the paired form, not the communicating schedule");
+    let want: Vec<u32> = (0..256u32)
+        .map(|i| if i < 200 { (i ^ 32) + i / 64 * 64 + 32 } else { CANARY })
+        .collect();
+    let got = run_io(&w, lds, 256, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, want, "the host's form");
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    dispatch(&mut t, &scheduled, &[0, 0, c, d, 0], false);
+    assert_eq!(f.get(DST, 256), want, "the communicating schedule");
+}
+
+/// [`first_lane_after_lds_in_four_waves`] with an atomic before its store: a program with an
+/// atomic keeps the communicating schedule (`emit::paired_first`), whose atomics the Metal tests
+/// cover in groups of several waves. Both forms take each program, so the choice is the gate's.
+#[test]
+fn a_group_sharing_lds_with_an_atomic_keeps_the_communicating_schedule() {
+    let atomics: [(&str, [u32; 4]); 2] = [
+        // s_mov_b32 m0, 0; ds_append v4
+        ("ds_append", [0xBEFC_0380, 0xD8F8_0000, 0x0400_0000, S_WAITCNT_LGKM]),
+        // ds_add_u32 v1, v0 (an LDS atomic whose name says nothing of it); s_nop 0
+        ("ds_add_u32", [0xD800_0000, 0x0000_0001, S_WAITCNT_LGKM, 0xBF80_0000]),
+    ];
+    for (name, words) in atomics {
+        let mut w = first_lane_after_lds_in_four_waves();
+        let store = w.len() - 4;
+        w.splice(store..store, words);
+        let skip = w.iter().position(|&x| x == skip_execz(7)).expect("the EXEC branch");
+        w[skip] = skip_execz(11);
+        let lds = 2 << 15;
+        let schedule = baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() };
+        let scheduled = try_translate_wave(&w, 5, lds, 256, true, schedule).expect("the communicating schedule takes it");
+        let paired = translate_io(&w, 5, lds, 256, several_waves());
+        assert!(scheduled.dxil != paired.dxil, "{name}: two different forms");
+        let host = translate_io(&w, 5, lds, 256, shaders::options());
+        assert!(host.dxil == scheduled.dxil, "{name}: the host keeps the communicating schedule");
+    }
+}
+
 #[test]
 fn paired_lanes_of_one_thread_read_each_others_lds_after_one_lane_loops() {
     // Two console lanes of each host thread (`i` and `i ^ 32`) read each other's LDS word inside a
