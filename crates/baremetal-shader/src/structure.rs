@@ -982,6 +982,10 @@ impl<'a> Lanes<'a> {
                 .read(Reg::S(code))
                 .map(|v| Some(Spilled::Value(v)))
                 .ok_or(()),
+            Operand::Const(253) => inst
+                .read(Reg::Scc)
+                .map(|v| Some(Spilled::Value(v)))
+                .ok_or(()),
             Operand::Const(c) => crate::resource::inline(c)
                 .map(|x| Some(Spilled::Const(x)))
                 .ok_or(()),
@@ -1459,6 +1463,12 @@ impl<'a> Lanes<'a> {
             ("s_or_b32" | "s_xor_b32", [a, c]) if Self::half_const(c) == Some(0) => scalar(a),
             ("s_or_b32" | "s_xor_b32", [a, c]) if Self::half_const(a) == Some(0) => scalar(c),
             ("s_andn2_b32", [a, c]) if Self::half_const(c) == Some(0) => scalar(a),
+            // The last XOR of a swap by three gives back the dword swapped out (`xored_back`):
+            // a wave64 mask moved half by half, one half by `s_mov_b32`, the other swapped
+            // through another register (`s_xor_b32 vcc_hi, vcc_hi, s65` three times, #12).
+            ("s_xor_b32", _) => {
+                xored_back(inst, 0, |x| self.defs.get(&x).map(|&(b, i)| &self.p.blocks[b].insts[i]))
+            }
             _ => None,
         }
     }
@@ -1879,6 +1889,41 @@ impl<'a> Lanes<'a> {
         }
     }
 
+    /// A 32-lane program moving two registers at once (`s_mov_b64 s[24:25], s[58:59]`, a
+    /// compare's mask beside a float, or two masks): each destination dword is its own register,
+    /// a copy of the source's same dword, so `v` is that dword's mask (as an `s_mov_b32` copy is),
+    /// not an opaque number (issue #12). Only the move: the bitwise 64-bit ops' SCC is of both
+    /// dwords, which a mask of one does not give, and the title's programs were found to need
+    /// only the move (world corpus, #12). `None` for anything else.
+    fn pair_dword(&mut self, v: Value) -> Option<(Bool, bool)> {
+        let p = self.p;
+        if p.wave64 {
+            return None;
+        }
+        let &(b, i) = self.defs.get(&v)?;
+        let inst = &p.blocks[b].insts[i];
+        let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), src, .. } = &inst.fields else {
+            return None;
+        };
+        if inst.name() != "s_mov_b64" || *code >= EXEC - 1 {
+            return None;
+        }
+        let h = if inst.write(Reg::S(*code)) == Some(v) {
+            0
+        } else if inst.write(Reg::S(code + 1)) == Some(v) {
+            1
+        } else {
+            return None;
+        };
+        match *src.first()? {
+            Operand::Scalar { code, .. } if code != NULL && code < EXEC - 1 => {
+                let x = inst.read(Reg::S(code + h))?;
+                Some(self.mask((x, x)))
+            }
+            _ => None,
+        }
+    }
+
     fn exec(&mut self, inst: &Inst) -> Bool {
         match self.key(|r| inst.read(r), EXEC) {
             Some(k) => self.mask(k).0,
@@ -1940,6 +1985,10 @@ impl<'a> Lanes<'a> {
                     // The last XOR of a swap (also of a pair a 32-lane program swaps with
                     // `s_xor_b64`): the mask it gives back, bit for bit. (Moves are `sop`'s.)
                     let (m, d) = self.mask(src);
+                    (m, d || exec_w)
+                } else if !p.wave64
+                    && let Some((m, d)) = self.pair_dword(k.0)
+                {
                     (m, d || exec_w)
                 } else {
                     // A wave64 pair whose high dword is not the low dword's own (#236).
@@ -2820,6 +2869,41 @@ mod tests {
         for s in [structure(&p).unwrap(), lockstep_swaps(&p).unwrap()] {
             assert!(s.masks.contains_key(&copy), "lockstep {}", s.lockstep);
         }
+    }
+
+    /// A 32-lane program's `s_mov_b64` moves each dword as its own register: the low dword of
+    /// the copy is the compare's own mask (`Lanes::pair_dword`, #12). The bitwise 64-bit ops are
+    /// not read so: their SCC is of both dwords, which a mask of one does not give, so
+    /// `s_not_b64`'s low dword stays the opaque number it was.
+    #[test]
+    fn a_32_lane_move_of_two_registers_copies_each_dword_and_bitwise_ops_stay_opaque() {
+        let p = build(
+            &[
+                0xD4C1_0004, 0x0002_0085, // v_cmp_lt_u32_e64 s4, 5, v0
+                0xBE85_0381, // s_mov_b32 s5, 1
+                0xBE86_0404, // s_mov_b64 s[6:7], s[4:5]
+                0xBE88_0804, // s_not_b64 s[8:9], s[4:5]
+                0xBE8A_3C06, // s_and_saveexec_b32 s10, s6
+                0xBE8B_3C08, // s_and_saveexec_b32 s11, s8
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let written = |offset: usize, reg: u8| {
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.machine.offset == offset)
+                .and_then(|i| i.write(Reg::S(reg)))
+                .unwrap()
+        };
+        let (cmp, copy, not) = (written(0, 4), written(12, 6), written(16, 8));
+        let s = structure(&p).unwrap();
+        assert_eq!(s.masks.get(&copy), s.masks.get(&cmp));
+        assert!(s.masks.contains_key(&cmp));
+        let m = s.masks.get(&not).or(s.other.get(&not)).copied().expect("s8 read as a mask");
+        assert!(s.bools.support(m).iter().any(|a| matches!(a, Atom::Opaque(_))), "{:?}", s.bools.support(m));
     }
 
     /// A compare swapped as a pair (`s_xor_b64`, which `sop` does not follow in a 32-lane
