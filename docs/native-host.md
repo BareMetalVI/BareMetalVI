@@ -576,6 +576,7 @@ read depth, so this list should be empty or explained.
 Off by default, environment variables of the host process. The native host's switches that draws and submissions check are read once, at their first check (`env_set!`, and `BAREMETAL_TRACE_CONTENT`'s options), so setting one after the process started has no effect:
 
 - `BAREMETAL_COUNT_GREEN=1`: each presented frame has nine pixels copied out after it is drawn (`baremetal_metal::present`); a frame whose pixels are mostly pure green (zero YCbCr planes, a movie frame sampled blank) is counted. Once a second stderr gets `present pacing t=<s> presents=<n> longest_ms=<gap> green=<n> partly_green=<n> green_total=<n>`: presents in that second, the longest gap between two, and green frames. Costs one small blit a frame.
+- `BAREMETAL_STATS_HUD=1` shows the window title's game FPS in the [macOS stats overlay](native-host-2.md#macos-stats-overlay).
 - `BAREMETAL_TITLE_QOS=0|frame|all`: on macOS, opt-in `QOS_CLASS_USER_INTERACTIVE` promotion (#29; default `0`/`off`, `frame` promotes `title-main` and `queue::present`, `all`/`1` promotes `CreateThread` workers too; [native-host-2.md](native-host-2.md#game-mode-bundle-hud-commit-and-opt-in-title-qos-29)).
 - `BAREMETAL_TRACE_FAILS=1`: every title-to-host call of a bridged method table (the COM-style objects) whose result in `eax` is negative is logged with the object area, the slot offset, `this` and the title's calling address as an offset into the image (`from`). A method returning a pointer or a count shows up as noise. `=2` logs every such call.
 - `BAREMETAL_PROFILE=<secs>`: times every title-to-host call (imports and the methods of bridged objects: count, total and longest, by `rdtsc` in the bridge) and logs the 40 with the longest total every that many seconds. Time inside a call includes waiting for the host's locks and any title code it calls back, so methods that are long everywhere (all of `0x118`, `0x428`, `0xc0` at about 150 ms) point at a lock someone else holds (here the native host's `TITLE` lock, held by `sync_textures`).
@@ -641,7 +642,7 @@ Off by default, environment variables of the host process. The native host's swi
 - `BAREMETAL_DUMP_WRITERS=<substr>,...` (with `BAREMETAL_DUMP_TARGETS` set, since it works through the same capture): a buffer written by a pipeline whose shader hash contains one of the substrings has its first 64 MiB read when it is first bound, and the present logs how many of its dwords the pipeline changed and how many are not zero; such a pipeline's textures are dumped with the frame it first runs in (`baremetal-gpu/src/capture.rs`).
 - Diagnostics build only (`--features diagnostics`), also: `BAREMETAL_PIPELINE_LOG=<file>` creates the file and writes one tab-separated line per pipeline key first seen — `created` (its shaders and the state it describes), `used` (its first draw or dispatch) and `built` (its host library's name, also from the pre-build) — so what a run creates can be compared with what the pre-build makes; `BAREMETAL_TRACE_SHADERS=<hash substring>,...` logs a noted command whose shader hash contains one of the substrings with everything it binds (all of them in a listed capture frame, the first 500 elsewhere); and `BAREMETAL_GPU_TIMING=1` reports, since the last frame-rate line, GPU time per kind of command and pipeline (ms and commands) and each list's wall time against the sum of its commands', and names the commands of a list during which the device was found removed.
 
-The first-chance log (`seh::dispatch`) shows a breakpoint's `rip` as the `int3` itself, as Windows x64 does.
+The first-chance log (`seh::dispatch`) shows a breakpoint's `rip` as the `int3` itself, as Windows x64 does; each fault also logs module+offset, `[rcx]` and its bytes, and the abort prints the last 8, so the fatal null read cannot hide the fault behind it.
 
 `NativeImage::finalize` (`rosetta_loops`, on by default; `BAREMETAL_PATCH_ROSETTA_LOOPS=0` opts out, details in [native-host-2.md](native-host-2.md#load-time-patching-of-rosetta-cache-line-loops-110)) patches `clwb`/`clflushopt` flush loops to `nop` and `clzero` clearing loops to per-site stubs. Anything unpatched (`=0`, standalone hints or `clzero`, `monitorx`/`mwaitx`, SSE4a `insertq`/`extrq`) goes through `seh::signal`: a whole `clwb [p]; add p, 0x40; cmp p, limit; jbe/jb` flush loop is skipped in one signal, `clzero` zeroes the line or the whole clearing loop, `mwaitx` yields, and `insertq`/`extrq` run on the saved XMM registers.
 
@@ -649,101 +650,11 @@ The first-chance log (`seh::dispatch`) shows a breakpoint's `rip` as the `int3` 
 
 Moved to [native-host-2.md](native-host-2.md#sweeping-a-shader-corpus) (the corpus, the sweep, its result cache and `compare.sh`).
 
+[Lockstep loop bounds (#288)](native-host-2.md#shared-loop-bounds-in-lockstep-compute-288).
+
 ## Lane masks joined with data
 
-A lane mask joined at a block entry with a register that holds data on one edge (the BVH walks
-pop masks from memory) is, in a lane, that lane's bit of the number the edge brings: bit `i` of a
-mask is lane `i` (RDNA2 ISA, EXEC and VCC). It is taken only where the wave takes one edge (a
-uniform join) and with the console's lanes. Wave64 programs now take it too, the low dword for
-lanes below 32 and the high dword above, from the high register's join on the same edge; they
-were refused as "a lane-mask join of an untracked mask". What stays refused says why, after that
-text and a colon: "data, on the host's lanes", "data, at a join of several edges", "data whose
-high dword is not known", "a value the translation could not make", "an SCC or lane bit" or "no
-value on that edge". `addr_tests::a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`
-(`baremetal-gpu`) runs such a loop on Metal with the host's options (a console wave as two host
-waves): lanes 32 to 35 take their bit from the high dword. The story-load log of issue #110
-(Series S) has three compute programs refused with the old message; whether they are this wave64
-form is not known.
-One kind of data is a lane bit on the host's lanes too: a constant of every lane or none
-(`s_mov_b64 s, -1` or `0`, both dwords in wave64), whose bit is the same in every lane
-(`Lower::all_or_none`). The G-buffer's pixel programs carry such a mask round a loop. It is
-SCC's all-or-nothing (`s_cselect_b64 s, -1, 0`) on entry and -1 on the way round, which the
-structure cannot join because it is no function of fixed lane bits. Of the 9,995 dumped pixel
-programs, 338 more translate (7,172 to 7,510), and none regress. Test:
-`emit::gfx_refusal_tests::a_pixel_program_joins_a_loop_mask_of_all_lanes_or_none_on_the_hosts_lanes`.
-Data an edge brings is not needed at all where no lane of that edge reads its bit
-(`Lower::unneeded_edges`). That now covers the else part of an if that reuses a data register as
-a mask: the then part writes the mask, the lanes that skipped it bring the data to the join, and
-the else part, a block further down, first clears its own lanes' bits (`s_andn2` by EXEC, where
-every lane of the edge is in EXEC). A read in another block counts only where neither block is on
-a cycle. Of the 9,995 dumped pixel programs, 273 more translate (7,606 to 7,879), none regress and
-24 lane-mask joins stay refused (285 before); the vertex corpus is unchanged. Test:
-`emit::gfx_refusal_tests::a_pixel_program_joins_data_an_else_part_clears_with_its_exec`.
-
-A join of SGPR data whose every edge brings copies of one value is that value, whatever edges
-the lanes took (`Lower::copy_leaf`, `copied_number`): the copies followed are `s_mov`, a swap's
-last XOR (`structure::xored_back`) and a spill read back that the structure proved is the same
-value on every path (`restored`). This follows from the instructions alone: a copy keeps every
-bit, so the register holds the one number on each path. With console lanes (compute) a lane mask
-leaf gives its ballot. The 32-lane programs that rotate a value through a mask's register by two
-XOR swaps hit it: the second swap's last XOR gives back the first one's, which the structure
-counts as a mask (it XORed the mask's register), so the copy had no number and the join was
-refused as "a lane mask read as data". Joins of two different values stay refused. On the
-tmi-agent corpus (21,600, `local/pr-stack` 4cd9e726 with the tile-class commits): 9 more
-translate (compute `28a2afab9c479d55`, `825365a94651e7ea`, `9171e6576a99ef14`,
-`b797dd042ea5b43c`, three pixel and two vertex programs), none regress, 3 outputs change (joins
-now numbers: copies of an EXEC mask in `0ef1184e45342d20`, of a constant-buffer dword in two
-vertex programs), and 137 compute programs move on to "a descriptor read only as data". Tests: `gfx_refusal_tests::a_join_of_swapped_copies_of_one_value_is_that_value`,
-`a_join_of_copies_of_two_values_is_refused_on_the_fast_path_and_runs_in_lockstep` (two values stay refused where each lane takes its own edge; a 32-lane program now runs them in lockstep, below).
-
-Three more forms of a per-lane join, ported from VIctory-macOS 6f8fe556 (the ray-traced shadow
-traces' BVH walks, `CS_RTShadowTrace32*`):
-- An edge that brings a join of masks (a loop's back edge carrying what an inner region left in
-  the register: that region's compare for the lanes that ran it, the header's mask for the
-  others), or a mask spilled to VGPR lanes and read back, is that join (`Lower::restored_mask`).
-- An edge whose lanes are in none of the masks the other edges bring, those masks being joins of
-  masks a region made, reads 0 (`no_mask_lane_through_joins`): `no_mask_lane_on_edge` through
-  joins, with the same reasoning (the compiler merges no value for those lanes, so where the
-  whole wave skips the region the data there is a reused register).
-- In compute, wave32, data written along the edge only (a region the other lanes skip reused
-  the register for a constant-buffer or descriptor-table dword) is no mask for that edge's lanes:
-  with the console's lanes, the lane's bit of the number, as at a uniform join, else 0. Only data
-  made from no mask counts (`made_without_masks`: loads, inputs, and scalar work on them); data
-  from before the region (it dominates the join, `dominates_join`) stays refused, and so does a
-  mask XORed with data (`split_wave_tests::a_mask_swapped_into_a_pair_by_64_bit_xors_in_a_32_lane_wave_is_that_mask_at_a_join`).
-Guesses: in the second form, where the whole wave skips the region, the data the skipping lanes
-bring is never read as a mask; in the third, the mask was dead where the compiler reused its
-register, so what the other edges' lanes read from it (their mask here; on the console, where the
-region's write is the whole wave's, the data's bits) changes no result. Neither was checked on the
-GPU against the console.
-On the r81 corpus (19,127 containers, Series S, the native host's options), 22 more compute
-programs translate (19,011 to 19,033): 19 by the first form (`0a5ecfee6b79e13b`,
-`17af15c4015cb4b6`, `a53a7977fe762268`, ...) and 3 of the 7 traces, which need all three
-(`534b3645dd344ab2`, `d50c03da6d935d87`, `ffd9788ba9fec033`); none regress and no output
-changes. Two other traces now stop at a later join. Tests (`emit::lower::tests`):
-`a_loops_mask_its_back_edge_brings_as_a_join_of_masks_lowers`,
-`a_join_of_masks_a_region_made_is_no_mask_for_the_lanes_that_skipped_it`,
-`a_mask_register_reused_for_data_a_region_loads_is_no_mask_for_its_lanes` (each fails without its
-arm), and `a_mask_joined_with_a_reused_registers_data_lowers` (data from before the region stays
-refused).
-
-The resource tracer follows a descriptor spilled to VGPR lanes the same way (`Tracer::restored`,
-`spilled`). When the VGPR is a phi, its edges agree when the values they spilled have one origin
-in the copy propagation, not only when they are one value. The title's compiler restores a
-spilled descriptor inside a loop and spills it again, so the loop's edge spills the restored copy:
-another value with the same dwords. Comparing values refused all of these as "a descriptor
-neither loaded nor built" (#400): 309 shaders of a 21,556-shader corpus (305 compute, 4 vertex).
-With origins, 8 vertex programs translate (4 of these and 4 that were "a descriptor outside the
-heaps"), none regress and no output changes. The 305 compute programs move on to "a view address
-field the table gives as 0: a buffer's stride or swizzle" (290), "a descriptor's address or
-format read as data" (14) and "a register joining a lane mask and data, read as data" (1). Test:
-`resource::tests::a_descriptor_spilled_again_in_a_loop_is_still_the_load`.
-
-In a mesh shader, a uniform branch can skip a block that replaces a scalar mask with a
-vector compare result. At the join each mesh thread uses its group index modulo the console
-wave size to read its bit. Wave64 takes lanes 32–63 from the high dword on the same edge.
-A branch or operand that depends on a first-lane read can differ between the host waves and
-stays refused.
+Moved to [native-host-2.md](native-host-2.md#lane-masks-joined-with-data) (lane masks joined with data at a block entry, and the forms ported from VIctory-macOS).
 
 ## Liveness of phi edges: a bound on the paths walked
 
@@ -952,7 +863,7 @@ Why the wired memory flips (#79, 48 GB M5 Pro, `BAREMETAL_METAL_REQUEST_RESIDENC
 
 * The boot movie (Bink, about 40 to 55 s with `BAREMETAL_KEYS`) is one draw a frame into a 3840x2160 sRGB target (DXGI 29), sampling three `R8_UNORM` planes (Y 3840x2160, U and V 1920x1080), three sets of them in turn. Each plane was realized and uploaded blank (all zero) about 3 s before the title decoded into it; the scanner then saw the change one round later, and by then a round over every watched texture took about 2 s (900 textures, 2.4 GB). So the first frames of each set showed zero planes, which convert to solid (0, 193, 0), and later frames an old set: the green screens and flicker.
 * Fix: a texture whose memory changed after its first upload, or that was blank at it, is hot for the next 600 submissions: each submission probes 8 pages spread over its memory (`textures::probe`) and syncs it when they changed. A movie's planes, rewritten whole, are caught at the submission that samples them. A hot texture of at most 4 MiB that changed more than once (a glyph cache) is probed whole instead, so a few new glyphs are seen at the next submission too; one written once after a blank upload (streaming) is sampled, as probing all of those whole cost frames. Shortcut: a small write into a sampled texture still waits for the scanner's round. The probes of one submission are bounded by time (`PROBE_BUDGET`, 2 ms, at least 32 textures, the cursor resuming where the last submission stopped), not by a count: a limit of 32 probes a submission came back as green flicker, because the boot movie runs with 500 to 700 hot textures (blank uploads of textures the title streams in), so a plane written after its blank upload waited 16 to 20 submissions to be seen; thousands of hot textures later in the load are what the bound is for. With it, no dump from 36 to 55 s has a green pixel and the movie plays (scratchpad `movie_t3_41_c655e0000.png`).
-* Glyph caches stay hot (#229, not yet checked in a run): a UI text atlas gets new glyphs in place, minutes apart (a control-hint box about four minutes into the world showed most of its letters missing). After its 600 submissions it went cold, and its next glyphs waited for the scanner, whose round takes many seconds in the world. Now each upload after the first whose write the probe's samples missed counts as a partial rewrite (`Tracked::partial_rewrites`). From two on (`GLYPH_CACHE_REWRITES`, a guess: a streamed texture is written whole, and its samples see that), a texture of at most 4 MiB that is neither a target nor kept from memory renews its hot window instead of cooling (`Tracked::stay_hot`). For the renewed windows it is read whole only now and then (`sampled_sees_writes`: every `WHOLE_EVERY` probes, backing off to 256), not at every probe, so a 4 MiB atlas costs a few MiB every few hundred probes. A new glyph found that way is uploaded, which makes it read whole at every probe again for one window. Worst case for a glyph after a long quiet spell: 256 probes, about 8 frames at 30 submissions a frame. Test: `a_glyph_cache_stays_hot_after_its_window`.
+* Glyph caches stay hot and are probed whole once per frame (#229): a single-mip 2D texture of at most 4 MiB with `GLYPH_CACHE_REWRITES` (2) missed-sample rewrites, or a single-mip 2D `A8_UNORM` atlas of `256 KiB..=4 MiB` (`MIN_ALPHA_ATLAS..=PROBE_WHOLE`, guesses), renews its hot window (`Tracked::stay_hot`), sits in `Title::glyph_keys` (`glyph_cursor`), and is probed whole at most once per frame (`MAX_GLYPH_PROBES = 16`, `GLYPH_PROBE_BUDGET = 16 MiB`) outside `hot_keys`/`blank_keys`'s `PROBE_BUDGET` (`probe_nonzero_whole` while blank). Periodic `sampled_sees_writes` backoff left 5,379 glyph pixels missing in world traces; with once-per-frame whole probes, mid-world glyph additions match the host texture with 0 missing pixels ([native-host-2.md](native-host-2.md), "UI glyph atlases"). Tests: `a_glyph_cache_stays_hot_after_its_window`, `glyph_probes_run_once_per_frame_rotate_cursor_and_leave_round_budgets_intact`, `a_glyph_written_into_a_4_mib_atlas_long_after_its_last_change_uploads_next_submission`.
 * Tests: the `native::texture_tests` share one `Title`, and two things in it broke the hot-texture tests' "at once" and "at the next submission" asserts now and then (8% of full-suite runs under a parallel build for `a_texture_rewritten_whole_is_read_whole_only_now_and_then`, 1.5% for `a_texture_uploaded_blank_is_probed_at_each_submission`). First, hot textures outlive the test that made them (the 200 of `a_hot_texture_is_probed_at_each_submission_among_hundreds` stay hot for `HOT` submissions after it releases `AGING`): under load a round cut short by `PROBE_BUDGET` after 32 probes skipped the test's texture (traced: 215 hot keys, 61 probed, 154 not, that one among them). Second, other tests' submissions run between a test's own `with_title` calls and probe its texture too: one uploaded the write the samples missed, the test's next submission spent the follow-up whole read on it (unchanged, so back to `WHOLE_EVERY`), and the next write then waited. A test that asserts what its next submission sees holds the title lock from its first write to its last assert and syncs with `sync_dirty_without_probe_deadline`; holding `AGING` longer would not help, since the textures stay hot after it and the tests that submit in between do not take it.
 * Came back (Series S, 2026-11): the planes are realized and uploaded blank 25 to 40 s before the movie decodes into them (the movie starts anywhere from 34 to 65 s, and in some runs not within 2 minutes), so by then they had spent their 600 hot submissions and gone cold, and the first frames waited for the scanner again: 35 green frames counted at the movie's start (`BAREMETAL_COUNT_GREEN=1`), with the planes' first content in memory 1.5 and 2.5 s before it was uploaded (a plane trace comparing memory changes with uploads). Fix: a texture uploaded blank is kept in a list of its own (`Title::blank_keys`) until it is written, however long that takes, and probed at every submission after the hot ones with a budget of its own (2 ms, at least 32), by one 256-byte read in its middle (`probe_nonzero`), so a few hundred blank textures are all reached in one submission. Shortcut: a first write that misses the middle of a blank texture waits for the scanner.
 * Cooling by submission serial (`Title::sync_serial`, `Tracked::hot_until`): when world streaming puts thousands of textures into `Title::hot_keys` (18,900 observed), decrementing a per-texture counter only when `probe_round` reached it kept each texture hot for `600 * (hot_keys / probed)` submissions (minutes to over an hour). Each non-blank re-upload now records `sync_serial + HOT`, and `probe_round` evicts entries whose `hot_until < sync_serial` without reading memory or spending a probe while keeping wrapped removals inside the unvisited prefix (`native::texture_tests::hot_textures_cool_by_submissions_even_when_probe_round_is_capped`).
@@ -3443,73 +3354,6 @@ What each merge of upstream `main` had to reconcile with this branch, the follow
 merges and "Replaying descriptor content" are in [upstream-integrations.md](upstream-integrations.md)
 (moved there to keep this file under the asset policy's size limit).
 
-## Output stores follow their values (#181)
-
-The export lowering (`Lower::export`) makes every channel's value first and then emits the
-`storeOutput`, `storeVertexOutput` or `storePrimitiveOutput` calls of the export back to back. It
-used to store each channel as soon as its value was made, so a float cast or a 16-bit conversion
-of the next channel sat between two stores of one output. Apple's Metal Shader Converter gathers
-the component stores of one output into a vector at the first of them, and the library it wrote
-then used that later value before its definition: `metal-as` refuses such a module ("Instruction
-does not dominate all uses"), and Metal's compiler failed on mesh programs whose outputs a pixel
-stage reads. Only the order of instructions inside the export's block changes, so the DXIL of
-most programs with exports differs byte for byte from before while what they compute does not.
-Tests: `emit::export_tests` (the order, for pixel, vertex and mesh programs) and
-`native::mesh_tests::a_converted_mesh_program_with_run_time_parameters_is_valid_ir` (a converted
-mesh program listed with `metal-objdump` and assembled again with `metal-as`; skipped without the
-converter or the Metal toolchain).
-
-## Vertex-ID rectangle lists (#360)
-
-When `Options::rect_list` translates a guessed vertex program whose `Reg::V(0)` (`SV_VertexID`)
-input is read outside the ignored vertex-index operand of a `VERTEX_TABLE` stage-in fetch
-(`Lower::rect_vertex_id`, `emit/lower/rect.rs`), the program has no fetched position from which
-`Lower::vertex_fetch` alone can extrapolate the fourth corner, and strip instances past the first
-would otherwise see `SV_VertexID = 0..3` again. `Lower::run_rect_by_id` lowers the program body
-three times in one invocation - with `v0 = 3 * SV_InstanceID + 0..2` and `v3` (`SV_InstanceID`)
-fixed at `0` as on the console's non-instanced rectangle list - finds the right-angle corner
-opposite the longest `SV_Position.xy` side, extrapolates the missing fourth corner `p + q - r`
-across every exported float channel (keeping bitwise-equal shared corner values exact), and emits
-the `storeOutput` calls back to back after all values are computed. Programs with unordered-access
-writes are refused rather than replaying side effects.
-
-Tests: `baremetal-shader` `emit::export_tests::a_vertex_id_rect_list_export_makes_every_value_before_its_first_store`,
-`baremetal-gpu` `native::tests::mesh_tests::a_rectangle_of_a_vertex_id_program_covers_half_its_rectangle`
-(64 of 64 texels) and `vertex_id_rectangle_lists_draw_half_tiles_multiple_rects_and_interpolated_params`
-(32 of 64 half-tile, multi-rectangle direct and indirect draws, and interpolated `TEXCOORD` across
-the fourth corner).
-
-
-## Mip-aware texture probes and pool-coalesced partial reads (#179)
-
-In GFX10 `Addr2` layouts (`Layout::tiled` and `Layout::linear`), mips are packed smallest-first:
-`[0..64 KiB)` holds the mip tail (with bytes `0..1024` left as zero padding for 2D surfaces),
-followed by coarse-to-fine standard mips, with mip 0 occupying the top ~75% of the range. When
-world streaming maps physical pages for coarse mips while fine mips stay unmapped (`NO_ACCESS`):
-
-* `probe_nonzero` previously checked only `(size / 2) & !4095` (inside mip 0), missing coarse-mip
-  writes into blank textures until the scanner's round; `probe_read` sampled `0..256` (zero tail
-  padding) and seven offsets mostly inside mip 1 and mip 0, so coarse-mip updates left
-  `sampled_sees_writes = false` and forced immediate whole-texture re-reads (`every = 1`, up to
-  `WHOLE_BUDGET = 8 MiB` per submission). `probe_nonzero` now also checks the coarsest and
-  first-tail mip centers on multi-mip layouts, and `probe_read` adds one `256`-byte center sample
-  per mip level (`Layout::offset` with XOR and pipe-bank XOR applied), while resetting `skipped`
-  whenever a whole read runs.
-* `PoolTable::read_mapped_with` coalesces adjacent mapped title-address pages across pools and
-  out-of-order 64 KiB physical pages into one `safe_read` per contiguous resident span and zeroes
-  unmapped fine-mip gaps without `mach_vm_region` traps (`read_texture_chunk` also coalesces
-  adjacent readable VM regions for non-pool ranges).
-* `detile_changed` (`Tracked::uploaded_mips`) skips staging allocations, CPU detiling, and
-  `replaceRegion` uploads for never-uploaded blank textures and all-zero non-tail mips (guess:
-  fresh `MTLStorageMode::Shared` textures start zeroed; Metal does not document it), and sampled textures enter `WATCH` once their
-  first submission read populates `seen` rather than being hashed twice at realization.
-
-Tests (`baremetal-gpu`): `native::memory::tests::read_mapped_with_coalesces_adjacent_pages_across_pools_and_zeroes_gaps`,
-`native::textures::tests::mip_aware_probes_catch_tail_and_coarse_mips_in_reverse_mip_layout`,
-`native::textures::tests::read_texture_chunk_coalesces_adjacent_readable_regions`, and
-`native::tests::texture_tests::streamed_mips_across_scattered_pool_pages_upload_each_step_without_whole_rereads`.
-
-
 ## World geometry drawn as shards (open)
 
 The world's G-buffer base colour (1280x720, sRGB) is right for most meshes, but some are long
@@ -3574,5 +3418,6 @@ up, a garden wall), not the cell.
 
 To keep this file under the repository's size limit for one file, these sections are in
 [native-host-2.md](native-host-2.md): the shader and pipeline cache on disk, the ray-tracing
-structure builder's defaults, the native loader, the shader corpus sweep, and the shapes the
-translator accepted and computed wrongly (#5).
+structure builder's defaults, the native loader, the shader corpus sweep, the shapes the
+translator accepted and computed wrongly (#5), output store order (#181), vertex-ID rectangle
+lists (#360) and mip-aware texture probes (#179).

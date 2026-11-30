@@ -13,7 +13,7 @@ static ORIGIN: OnceLock<Instant> = OnceLock::new();
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("BAREMETAL_TRACE_FRAME_TIME").is_some_and(|v| v == "1");
+        let on = baremetal_core::env_on("BAREMETAL_TRACE_FRAME_TIME");
         if on {
             let _ = ORIGIN.set(Instant::now());
         }

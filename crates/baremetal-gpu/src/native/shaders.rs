@@ -26,7 +26,7 @@ use baremetal_shader::emit::{HostShader, Options};
 pub(crate) fn builder_runs() -> bool {
     static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *RUNS.get_or_init(|| {
-        let runs = builder_requested(std::env::var_os("BAREMETAL_BVH_BUILDER").as_deref());
+        let runs = baremetal_core::env_on("BAREMETAL_BVH_BUILDER");
         if !runs {
             tracing::info!("ray-tracing structure builder off (BAREMETAL_BVH_BUILDER=1 runs it)");
         }
@@ -34,8 +34,9 @@ pub(crate) fn builder_runs() -> bool {
     })
 }
 
+#[cfg(test)]
 fn builder_requested(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| v == "1")
+    baremetal_core::switch::parse(value) == baremetal_core::switch::Switch::On
 }
 
 /// The translation settings of the native host.
@@ -44,16 +45,32 @@ pub fn options() -> Options {
         wave32_host: true,
         zero_copy_memory: true,
         bvh_no_hit: !builder_runs(),
-        no_if_convert: std::env::var_os("BAREMETAL_NO_IF_CONVERT").is_some_and(|v| v == "1"),
-        no_sync_loops: std::env::var_os("BAREMETAL_NO_SYNC_LOOPS").is_some_and(|v| v == "1"),
-        no_comm_waves: std::env::var_os("BAREMETAL_NO_COMM_WAVES").is_some_and(|v| v == "1"),
+        no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
+        no_sync_loops: baremetal_core::env_on("BAREMETAL_NO_SYNC_LOOPS"),
+        no_comm_waves: baremetal_core::env_on("BAREMETAL_NO_COMM_WAVES"),
         // Lockstep in the paired form as the retry for compute groups of several console waves
         // that the other forms refuse (#376, #2); BAREMETAL_PAIRED_WAVES=0 turns it off. Part of
         // the options, so of the shader cache key.
         paired_waves: paired_waves(std::env::var("BAREMETAL_PAIRED_WAVES").ok().as_deref()),
         atomic_locks: atomic_locks(),
+        barrier_fence: barrier_fence(),
         ..Options::default()
     }
+}
+
+/// `BAREMETAL_BARRIER_FENCE`: the form of group barriers that fence both LDS and UAVs (`emit`'s
+/// `BarrierFence`, #323): `combined`, `lds` or `split`; unset, the translator's own. An A/B for the
+/// converter's lowering of the combined barrier; another value warns once and is ignored. Part of
+/// the options, so of the shader cache key.
+fn barrier_fence() -> baremetal_shader::emit::BarrierFence {
+    static FORM: std::sync::OnceLock<baremetal_shader::emit::BarrierFence> = std::sync::OnceLock::new();
+    *FORM.get_or_init(|| {
+        let value = std::env::var("BAREMETAL_BARRIER_FENCE").ok();
+        baremetal_shader::emit::BarrierFence::from_switch(value.as_deref()).unwrap_or_else(|e| {
+            tracing::warn!("BAREMETAL_BARRIER_FENCE: {e}; the translator's own barriers are kept");
+            Default::default()
+        })
+    })
 }
 
 /// Whether the paired retry is on for `BAREMETAL_PAIRED_WAVES` set to `value`: unless it is `0`.
@@ -442,7 +459,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     Err(e) => {
                         failed += 1;
                         // Read at each failure: they are few (`failed=` of the warm-up line).
-                        if std::env::var_os("BAREMETAL_TRACE_WARM_FAILS").is_some_and(|v| v == "1") {
+                        if baremetal_core::env_on("BAREMETAL_TRACE_WARM_FAILS") {
                             tracing::warn!("warm: compute pipeline {name} failed before the title: {e}");
                         }
                         false
@@ -644,6 +661,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 Pipe::Render(Rc::new(p), Some(Rc::new(Binding {
                     ps: ps_binding.map(Rc::new),
                     rect_strip,
+                    split_mesh: !more.is_empty(),
                     ..vs_binding
                 })))
             }
@@ -695,12 +713,14 @@ mod builder_tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn builder_switch_requires_exact_opt_in() {
+    fn builder_switch_is_off_unless_a_non_zero_number() {
         assert!(!builder_requested(None));
-        for value in ["", "0", "true", "yes", "01", "1 ", " 1", "2"] {
+        for value in ["", "0", "00", "true", "yes"] {
             assert!(!builder_requested(Some(OsStr::new(value))), "{value:?}");
         }
-        assert!(builder_requested(Some(OsStr::new("1"))));
+        for value in ["1", "01", "1 ", " 1", "2"] {
+            assert!(builder_requested(Some(OsStr::new(value))), "{value:?}");
+        }
     }
 
     #[test]

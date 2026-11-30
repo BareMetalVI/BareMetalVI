@@ -3147,10 +3147,12 @@ impl crate::metal::Compiler {
             pd.setRasterSampleCount(targetless_samples(&self.dev));
         }
         let crash_key = crash_key(d);
-        match &self.archive {
+        let pso = match &self.archive {
             Some(a) => a.render(&self.dev, &pd, &crash_key),
             None => crate::archive::compile_render(&self.dev, &pd, &crash_key, None),
-        }
+        }?;
+        crate::memory_trace::record(crate::memory_trace::Activity::Render);
+        Ok(pso)
     }
 }
 
@@ -3661,7 +3663,7 @@ fn wake_and_drain(
 /// finishes is the one committed and never done (#79).
 fn commits_traced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_COMMITS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_COMMITS"))
 }
 
 /// The completion line of [`commits_traced`].
@@ -5632,6 +5634,7 @@ impl crate::metal::Compiler {
         }
         let pso = built
             .map_err(|e| format!("{e} [mesh outputs {bytes} of {METAL_MESH_OUTPUT_BYTES} bytes, {} vertices, {} primitives, pixel stage {}]", info.max_vertices, info.max_primitives, d.ps.is_some()))?;
+        crate::memory_trace::record(crate::memory_trace::Activity::Mesh);
         Ok((pso, dispatch))
     }
 }

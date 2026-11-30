@@ -13,6 +13,7 @@
 //! run asks for by how a shader is drawn (rectangle lists, extra parameters, thread counts) and
 //! the render pipelines, which need a run's state, are still the run's.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -106,7 +107,15 @@ pub struct Progress {
     done: AtomicUsize,
     refused: AtomicUsize,
     since: Mutex<Option<Instant>>,
+    /// `(when, done)` every [`SAMPLE`], back to [`WINDOW`]: the time left follows the recent rate.
+    marks: Mutex<VecDeque<(Instant, usize)>>,
 }
+
+/// The first shaders of a cold cache are the big ones (17 to 95 s each, about 4 a second against
+/// about 150 later, 29/11): a rate averaged from the start overstates the time left for minutes,
+/// then collapses, which read as the warm-up speeding up when the window came to the front.
+const SAMPLE: Duration = Duration::from_secs(5);
+const WINDOW: Duration = Duration::from_secs(30);
 
 pub static PROGRESS: Progress = Progress::new();
 
@@ -118,11 +127,13 @@ impl Progress {
             done: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
             since: Mutex::new(None),
+            marks: Mutex::new(VecDeque::new()),
         }
     }
 
     fn start(&self, step: usize, total: usize) {
         *self.since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.marks.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.done.store(0, Ordering::Relaxed);
         self.refused.store(0, Ordering::Relaxed);
         self.total.store(total, Ordering::Relaxed);
@@ -134,17 +145,30 @@ impl Progress {
         let elapsed = (*self.since.lock().unwrap_or_else(|e| e.into_inner()))?.elapsed();
         let [step, done, total, refused] =
             [&self.step, &self.done, &self.total, &self.refused].map(|a| a.load(Ordering::Relaxed));
-        progress_text(step, done, total, refused, elapsed)
+        let now = Instant::now();
+        let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+        if marks.back().is_none_or(|m| now - m.0 >= SAMPLE) {
+            marks.push_back((now, done));
+        }
+        // The oldest mark kept is the newest one at least WINDOW old.
+        while marks.get(1).is_some_and(|m| now - m.0 >= WINDOW) {
+            marks.pop_front();
+        }
+        let recent = marks.front().map(|m| (done.saturating_sub(m.1), now - m.0));
+        progress_text(step, done, total, refused, elapsed, recent)
     }
 }
 
-/// "Preparing shaders: 5000 / 21596, 12 refused, about 40 s left": the ETA once a fiftieth is done.
+/// "Preparing shaders: 5000 / 21596, 12 refused, about 40 s left": the ETA once a fiftieth is done,
+/// from `recent` (done in the last stretch, and how long it was) once it covers 10 s with some
+/// done, else from the average since the start.
 fn progress_text(
     step: usize,
     done: usize,
     total: usize,
     refused: usize,
     elapsed: Duration,
+    recent: Option<(usize, Duration)>,
 ) -> Option<(String, f64)> {
     let what = match step {
         1 => "Preparing shaders",
@@ -157,7 +181,11 @@ fn progress_text(
         text += &format!(", {refused} refused");
     }
     if done > 0 && done < total && done * 50 >= total {
-        let left = elapsed.as_secs_f64() * (total - done) as f64 / done as f64;
+        let (n, span) = match recent {
+            Some((n, span)) if n > 0 && span >= Duration::from_secs(10) => (n, span),
+            _ => (done, elapsed),
+        };
+        let left = span.as_secs_f64() * (total - done) as f64 / n as f64;
         text += &format!(", about {} s left", left.ceil() as u64);
     }
     Some((
@@ -239,12 +267,16 @@ pub fn before_title() {
     );
     let compiling = Instant::now();
     PROGRESS.start(2, compute.len());
-    let (made, failed) = baremetal_gpu::native::prepare_compute(&compute, &PROGRESS.done);
+    let p = baremetal_gpu::native::prepare_compute(&compute, &PROGRESS.done);
     *PROGRESS.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
     tracing::info!(
         shaders = compute.len(),
-        made,
-        failed,
+        made = p.made,
+        failed = p.failed,
+        conversions_hit = p.conversions_hit,
+        conversions_miss = p.conversions_miss,
+        archive_hit = p.archive_hit,
+        archive_miss = p.archive_miss,
         secs = compiling.elapsed().as_secs(),
         total_secs = started.elapsed().as_secs(),
         "compute pipelines made before the title; starting it"
@@ -440,25 +472,38 @@ mod tests {
     #[test]
     fn progress_counts_shows_refusals_and_a_time_left() {
         let secs = Duration::from_secs;
-        assert_eq!(progress_text(0, 0, 0, 0, secs(0)), None);
+        assert_eq!(progress_text(0, 0, 0, 0, secs(0), None), None);
         // No time left before a fiftieth is done.
         assert_eq!(
-            progress_text(1, 10, 1000, 0, secs(1)).unwrap(),
+            progress_text(1, 10, 1000, 0, secs(1), None).unwrap(),
             ("Preparing shaders: 10 / 1000".to_owned(), 0.01)
         );
         assert_eq!(
-            progress_text(1, 250, 1000, 3, secs(10)).unwrap(),
+            progress_text(1, 250, 1000, 3, secs(10), None).unwrap(),
             (
                 "Preparing shaders: 250 / 1000, 3 refused, about 30 s left".to_owned(),
                 0.25
             )
         );
+        // A slow start then a fast stretch: the time left follows the last stretch.
         assert_eq!(
-            progress_text(2, 40, 40, 0, secs(5)).unwrap(),
+            progress_text(1, 1500, 21500, 0, secs(120), Some((3000, secs(20)))).unwrap().0,
+            "Preparing shaders: 1500 / 21500, about 134 s left",
+            "20000 left at 150 a second, not at the 12.5 a second of the whole run"
+        );
+        // A stretch too short, or with nothing done (one big shader), falls back to the average.
+        for recent in [Some((100, secs(5))), Some((0, secs(30)))] {
+            assert_eq!(
+                progress_text(1, 250, 1000, 0, secs(10), recent).unwrap().0,
+                "Preparing shaders: 250 / 1000, about 30 s left"
+            );
+        }
+        assert_eq!(
+            progress_text(2, 40, 40, 0, secs(5), None).unwrap(),
             ("Compiling compute pipelines: 40 / 40".to_owned(), 1.0)
         );
         assert_eq!(
-            progress_text(2, 0, 0, 0, secs(0)).unwrap().1,
+            progress_text(2, 0, 0, 0, secs(0), None).unwrap().1,
             1.0,
             "nothing to compile is done"
         );

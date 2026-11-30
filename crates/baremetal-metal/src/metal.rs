@@ -119,7 +119,7 @@ pub(crate) fn residency_timed<R>(
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[allow(clippy::type_complexity)]
     static SUM: Mutex<(f64, BTreeMap<&'static str, (u64, f64, f64)>, u64, usize)> = Mutex::new((0.0, BTreeMap::new(), 0, 0));
-    if !*ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_RESIDENCY").is_ok_and(|v| v.trim() == "1")) {
+    if !*ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_RESIDENCY")) {
         return f();
     }
     let t = std::time::Instant::now();
@@ -511,7 +511,7 @@ impl Metal {
                 mode,
                 memory_gb = memory >> 30,
                 switch = asked.as_deref().unwrap_or("unset"),
-                request_residency = std::env::var("BAREMETAL_METAL_REQUEST_RESIDENCY").is_ok_and(|v| v.trim() == "1"),
+                request_residency = baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
                 "metal: residency of what descriptor heaps name (BAREMETAL_METAL_RESIDENCY_SETS: 0, heap or 1)"
             );
         });
@@ -520,8 +520,7 @@ impl Metal {
         if dev.respondsToSelector(objc2::sel!(setShouldMaximizeConcurrentCompilation:)) {
             dev.setShouldMaximizeConcurrentCompilation(true);
         }
-        let gate_stats = std::env::var("BAREMETAL_TRACE_GATE")
-            .is_ok_and(|v| v.trim() == "1")
+        let gate_stats = baremetal_core::env_on("BAREMETAL_TRACE_GATE")
             .then(|| dev.newBufferWithLength_options(4 * crate::gfx::GATE_STATS_WORDS, MTLResourceOptions::StorageModeShared))
             .flatten()
             .map(|b| {
@@ -548,7 +547,7 @@ impl Metal {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(PASSES_PER_BUFFER),
-            request_residency: std::env::var("BAREMETAL_METAL_REQUEST_RESIDENCY").is_ok_and(|v| v.trim() == "1"),
+            request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
             pipe_names: Default::default(),
             pass_timing,
@@ -640,7 +639,9 @@ pub(crate) fn load_library(dev: &Dev, lib: &[u8]) -> Result<Retained<ProtocolObj
         let url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()));
         let l = dev.newLibraryWithURL_error(&url);
         let _ = std::fs::remove_file(&file);
-        l.map_err(|e| e.localizedDescription().to_string())
+        let library = l.map_err(|e| e.localizedDescription().to_string())?;
+        crate::memory_trace::record(crate::memory_trace::Activity::Library);
+        Ok(library)
     }
 }
 
@@ -837,10 +838,12 @@ impl Compiler {
         let f = l.newFunctionWithName(&name).ok_or("no function")?;
         let d = MTLComputePipelineDescriptor::new();
         d.setComputeFunction(Some(&f));
-        match &self.archive {
+        let pso = match &self.archive {
             Some(a) => a.compute(&self.dev, &d, &crash_key),
             None => crate::archive::compile_compute(&self.dev, &d, &crash_key, None),
-        }
+        }?;
+        crate::memory_trace::record(crate::memory_trace::Activity::Compute);
+        Ok(pso)
     }
 }
 

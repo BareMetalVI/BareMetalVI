@@ -47,7 +47,7 @@ rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_6
 Tasks are the issues of this repository, and each has one assignee.
 
 1. **Take one.** Work on the issue you are assigned, or assign an open, unassigned issue to yourself (or comment on it that you want it). No issue for it yet? Open one, with what is wrong and what you plan to do.
-2. **Open a draft pull request early**, from a branch off `dev` and against `dev`, with `Refs #<issue>` in its description, at your first commit.
+2. **Open a draft pull request early**, from a branch off `dev` and against `dev`, with `Refs #<issue>` in its description, at your first commit. Drafts don't run CI: run `tools/macos/verify.sh full` locally, and mark the pull request ready for review when you want the CI run.
 3. **Labels show the state:** `in progress` while you work on it, `needs owner` when it waits on the owner.
 
 Then the loop is: develop, test, push, take the next issue.

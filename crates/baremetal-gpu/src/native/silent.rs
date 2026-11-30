@@ -29,7 +29,7 @@ const TOP: usize = 16;
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_SILENT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_SILENT"))
 }
 
 /// The class of a title address the GPU reads as zeros (`host_buffer`: the host owns a buffer there).

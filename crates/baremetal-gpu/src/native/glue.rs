@@ -712,7 +712,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 }
             }
             if t.names_wanted() {
-                named = t.keep_named(segments(t).iter().map(|(l, _)| l));
+                let segs = segments(t);
+                named = t.keep_named(segs.iter().map(|(l, _)| l));
+                t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+            } else {
+                super::list_local::keep_heap_draw_sources_for_lists(t, lists);
             }
             if let Some(w) = worker {
                 let mut jobs = Vec::new();
@@ -2392,6 +2396,41 @@ fn pass_config(v: &str) -> (String, u64, i64) {
     (dir, skip, presents)
 }
 
+/// Whether the pass trace's window opens at this present: `skip` world presents have gone by
+/// and, with `BAREMETAL_TRACE_PASSES_WHEN=<file>`, that file exists, or with
+/// `BAREMETAL_TRACE_PASSES_EVERY=<seconds>`, that long has passed since the last window opened
+/// (`since`, `None` before the first). A person playing can then open a window at a moment of
+/// play (`touch <file>`; the window removes the file, so touch it again for another), or leave
+/// windows to open on their own through a long run, without guessing a present count.
+fn pass_due(world: u64, skip: u64, when: Option<&std::path::Path>, every: Option<u64>, since: Option<u64>) -> bool {
+    let timed = every.map(|e| since.is_none_or(|s| s >= e));
+    world >= skip
+        && match (when, timed) {
+            (None, None) => true,
+            (when, timed) => when.is_some_and(std::path::Path::exists) || timed == Some(true),
+        }
+}
+#[cfg(test)]
+#[test]
+fn pass_trace_waits_for_its_file_when_given_one() {
+    let file = std::env::temp_dir().join(format!("baremetal-pass-when-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    assert!(!pass_due(3, 4, None, None, None));
+    assert!(pass_due(4, 4, None, None, None));
+    assert!(!pass_due(9, 4, Some(&file), None, None));
+    // On a timer: the first window after `skip`, then one each `every` seconds.
+    assert!(pass_due(9, 4, None, Some(90), None));
+    assert!(!pass_due(9, 4, None, Some(90), Some(89)));
+    assert!(pass_due(9, 4, None, Some(90), Some(90)));
+    assert!(!pass_due(3, 4, None, Some(90), None));
+    std::fs::write(&file, b"").unwrap();
+    assert!(!pass_due(3, 4, Some(&file), None, None));
+    assert!(pass_due(9, 4, Some(&file), None, None));
+    // Both: the file opens one before the timer is due.
+    assert!(pass_due(9, 4, Some(&file), Some(90), Some(10)));
+    let _ = std::fs::remove_file(&file);
+    assert!(!pass_due(9, 4, Some(&file), Some(90), Some(10)));
+}
 #[cfg(test)]
 #[test]
 fn skip_draws_takes_full_hashes_only() {
@@ -2429,7 +2468,10 @@ fn pass_tex(k: usize) -> String {
 fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compute: bool, n: u32) {
     let sh = stage_hashes(l.pipeline);
     let (reads, writes, none, keys) = if compute {
-        t.host.pass_views(l.list.compute_args(), &[], l.list.compute_binding())
+        // Every entry the shader declares (#54: a writer at entry 81 was hidden); past 24, only
+        // views it can write, so a window over thousands of dispatches still finishes.
+        let limits = super::host::compute_pass_limits(l.list.compute_binding());
+        t.host.pass_views(l.list.compute_args(), &limits, l.list.compute_binding(), super::host::PASS_READS_LISTED)
     } else {
         let (root, binding) = l.list.graphics_args();
         let mut limits: Vec<(u8, usize)> = Vec::new();
@@ -2440,7 +2482,7 @@ fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compu
             }
             if limits.is_empty() { limits.push((255, 0)); }
         }
-        t.host.pass_views(root, &limits, binding)
+        t.host.pass_views(root, &limits, binding, usize::MAX)
     };
     let tg: Vec<String> = if compute { Vec::new() } else { l.target_keys.iter().map(|&k| pass_tex(k)).collect() };
     {
@@ -2556,9 +2598,29 @@ fn pass_present(resource: This) {
         WORLD.fetch_add(1, Ordering::Relaxed);
     }
     static KEY_MODE: OnceLock<bool> = OnceLock::new();
-    let key_mode = *KEY_MODE.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES_KEY").is_ok_and(|v| v.trim() == "1"));
+    let key_mode = *KEY_MODE.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_PASSES_KEY"));
     let pressed = key_mode && PASS_KEY.swap(false, Ordering::Relaxed);
-    if window_opens(key_mode, pressed, WORLD.load(Ordering::Relaxed), skip, left) {
+    static WHEN: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let when = WHEN.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_PASSES_WHEN").map(Into::into)).as_deref();
+    static EVERY: OnceLock<Option<u64>> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES_EVERY").ok().and_then(|v| v.trim().parse().ok()));
+    // When the last window opened (seconds from the first present), `u64::MAX` before the first.
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let opened = OPENED.load(Ordering::Relaxed);
+    let since = (opened != u64::MAX).then(|| now.saturating_sub(opened));
+    let world = WORLD.load(Ordering::Relaxed);
+    // With a file or a timer, those open windows (and the key too) whenever none is open.
+    let opens = if when.is_some() || every.is_some() {
+        left < 0 && (pressed || pass_due(world, skip, when, every, since))
+    } else {
+        window_opens(key_mode, pressed, world, skip, left)
+    };
+    if opens {
+        OPENED.store(now, Ordering::Relaxed);
+        // The file is used up: `touch` it again for another window.
+        if let Some(file) = when {
+            let _ = std::fs::remove_file(file);
+        }
         LEFT.store(presents, Ordering::Relaxed);
         // Only textures this window's work names are dumped at its end.
         PASS_KEYS.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -2755,13 +2817,57 @@ fn trace_drop(l: &MetalList) {
     l.target_keys.iter().for_each(|&k| trace_bump(k, 2));
 }
 
-/// A dropped draw or execution, by what it was (its shaders and targets), for the frame trace.
-pub(crate) fn trace_drop_pipe(key: String) {
-    let mut d = DROP_PIPES.lock().unwrap_or_else(|e| e.into_inner());
-    match d.iter_mut().find(|(k, _)| *k == key) {
-        Some((_, n)) => *n += 1,
-        None => d.push((key, 1)),
+/// `n` dropped draws or executions, by what they were (their shaders and targets), for the frame
+/// trace.
+pub(crate) fn trace_drop_pipe(key: String, n: u32) {
+    tally(&mut DROP_PIPES.lock().unwrap_or_else(|e| e.into_inner()), key, n);
+}
+
+/// Adds `n` to `key`'s count in `counts`, a new key last.
+fn tally(counts: &mut Vec<(String, u32)>, key: String, n: u32) {
+    match counts.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, c)) => *c += n,
+        None => counts.push((key, n)),
     }
+}
+
+/// `BAREMETAL_TRACE_TARGETS` (the caller checks): `n` refused mesh dispatches of `l`'s pipeline,
+/// counted by its shaders, why and targets in the frame's "draws dropped" lines (all of
+/// `mesh_refused_*`).
+fn trace_mesh_refused(l: &MetalList, why: &str, n: u32) {
+    trace_drop_pipe(mesh_refused_key(&stage_hashes(l.pipeline), why, &l.targets), n);
+}
+
+/// [`trace_mesh_refused`] for a mesh dispatch refused before it reached the list's pipeline
+/// (`DispatchMeshX` with a payload or unknown flags).
+pub(crate) fn trace_mesh_refused_on(this: This, why: &str) {
+    if tracing_targets() {
+        with_list(this, |_, l| trace_mesh_refused(l, why, 1));
+    }
+}
+
+/// What a refused mesh dispatch is counted as in the "draws dropped" lines: its pipeline's shaders
+/// (mesh and pixel), why it was refused, and the formats of its targets.
+fn mesh_refused_key(shaders: &[String], why: &str, targets: &TargetFormats) -> String {
+    format!("{shaders:?} mesh refused {why} into {targets:?}")
+}
+
+#[cfg(test)]
+#[test]
+fn refused_mesh_dispatches_are_counted_by_pipeline_and_reason() {
+    use baremetal_backend::resources::Format;
+    let gbuffer = TargetFormats { color: vec![Format::Rgba8Unorm, Format::Rgba16Float], depth: None };
+    let pair = ["mesh 6727d4b9c8c84c2f".to_string(), "pixel c1e97a61dd4cb575".to_string()];
+    let key = mesh_refused_key(&pair, "NoPipeline", &gbuffer);
+    assert!(key.contains("mesh 6727d4b9c8c84c2f") && key.contains("pixel c1e97a61dd4cb575"), "{key}");
+    assert!(key.contains("mesh refused NoPipeline into") && key.contains("Rgba16Float"), "{key}");
+    let mut counts = Vec::new();
+    tally(&mut counts, key.clone(), 37);
+    tally(&mut counts, mesh_refused_key(&pair, "OverLimit", &gbuffer), 2);
+    tally(&mut counts, mesh_refused_key(&pair[..1], "NoPipeline (DispatchMeshX payload)", &TargetFormats::default()), 1);
+    tally(&mut counts, key.clone(), 3);
+    assert_eq!(counts.len(), 3, "one entry per pipeline, reason and targets");
+    assert_eq!(counts[0], (key, 40), "an execution of n records counts n");
 }
 
 /// Work dropped since the last present, by reason, for the `BAREMETAL_TRACE_TARGETS` frame line.
@@ -3090,12 +3196,29 @@ pub fn shader_stats() -> Option<super::shaders::ShaderStats> {
     with_title(|t| t.shaders.clone())
 }
 
+/// Outcome and cache hit/miss deltas of [`prepare_compute`] (#19).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreparedCompute {
+    pub made: usize,
+    pub failed: usize,
+    pub conversions_hit: u64,
+    pub conversions_miss: u64,
+    pub archive_hit: u64,
+    pub archive_miss: u64,
+}
+
 /// Makes the compute pipelines of `shaders` (the name a dispatch gives one, its translation) before
 /// the title runs, into the library its dispatches look in, so its first frames compile none of
 /// them (`baremetal`'s prewarm before the title). The compiles run side by side on the
 /// `pipeline-compile` threads; the title lock is taken a round at a time. `done` counts the ones
-/// finished. Returns how many were made and how many failed (the title's own use refuses those).
-pub fn prepare_compute(shaders: &[(String, baremetal_shader::emit::HostShader)], done: &std::sync::atomic::AtomicUsize) -> (usize, usize) {
+/// finished. Returns how many were made, how many failed (the title's own use refuses those), and
+/// how many Metal conversion and pipeline-archive lookups hit or missed during this pass.
+pub fn prepare_compute(
+    shaders: &[(String, baremetal_shader::emit::HostShader)],
+    done: &std::sync::atomic::AtomicUsize,
+) -> PreparedCompute {
+    let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
+    let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
     let (mut left, mut made, mut failed): (Vec<_>, _, _) = (shaders.iter().collect(), 0, 0);
     while !left.is_empty() {
         let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break };
@@ -3105,7 +3228,16 @@ pub fn prepare_compute(shaders: &[(String, baremetal_shader::emit::HostShader)],
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
-    (made, failed)
+    let (conv_h1, conv_m1) = baremetal_metal::disk::counts();
+    let (arch_h1, arch_m1) = baremetal_metal::archive_counts();
+    PreparedCompute {
+        made,
+        failed,
+        conversions_hit: conv_h1.saturating_sub(conv_h0),
+        conversions_miss: conv_m1.saturating_sub(conv_m0),
+        archive_hit: arch_h1.saturating_sub(arch_h0),
+        archive_miss: arch_m1.saturating_sub(arch_m0),
+    }
 }
 
 /// Makes title pipeline `key` the compute pipeline of a pre-translated DXIL container with the
@@ -3560,6 +3692,9 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         if pass_on() {
             pass_note(t, l, "mesh", &format!("refused {failure:?}"), false, n);
         }
+        if tracing_targets() {
+            trace_mesh_refused(l, &format!("{failure:?}"), n);
+        }
         for _ in 0..n {
             trace_drop(l);
             refuse_mesh(failure, record.is_some());
@@ -3988,13 +4123,19 @@ fn half(lo: u8, hi: u8) -> f32 {
 
 /// Level 0 of each texture the captured HDR draws name (and the compute shaders of
 /// `BAREMETAL_TRACE_FLOW_TEXTURES=<hash>,...`), of every depth twin plane, and of the copies
-/// `BAREMETAL_TRACE_FLOW_SNAP` made: [`texel_stats`], and the largest finite channel of the HDR
-/// formats (DXGI 10, 26).
+/// `BAREMETAL_TRACE_FLOW_SNAP` made: [`texel_stats`], and for the HDR formats (DXGI 10, 26) the
+/// largest finite channel and how many channels are not finite (NaN or infinity: #133).
 fn flow_late_draw_textures(after: u32) {
     let keys = FLOW_DRAW_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     with_title(|t| {
         let hdr_max = |format: u32, raw: &[u8], bpp: usize| {
             matches!(format, 10 | 26).then(|| raw.chunks_exact(bpp).flat_map(|p| decode_hdr(format, p)).filter(|v| v.is_finite()).fold(0f32, f32::max))
+        };
+        let not_finite = |format: u32, raw: &[u8], bpp: usize| match format {
+            // Half floats by their bits: `decode_hdr` folds infinities.
+            10 => Some(raw.chunks_exact(2).filter(|p| u16::from_le_bytes([p[0], p[1]]) & 0x7c00 == 0x7c00).count()),
+            26 => Some(raw.chunks_exact(bpp).flat_map(|p| decode_hdr(format, p)).filter(|v| !v.is_finite()).count()),
+            _ => None,
         };
         for named in keys {
             let key = named.key;
@@ -4009,7 +4150,7 @@ fn flow_late_draw_textures(after: u32) {
             let bpp = bytes as usize;
             let mut raw = vec![0u8; w * h * depth * bpp];
             baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
-            tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), format = info.format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(info.format, &raw, bpp), "flow: late draw texture");
+            tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), format = info.format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(info.format, &raw, bpp), not_finite = ?not_finite(info.format, &raw, bpp), "flow: late draw texture");
             if after == 1 {
                 flow_image(info.address as usize, info.format, [w, h, depth], &raw, bpp);
             }
@@ -4063,7 +4204,7 @@ fn flow_late_draw_textures(after: u32) {
                 let bpp = bytes as usize;
                 let mut raw = vec![0u8; texels * bpp];
                 baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
-                tracing::info!(seq, what, format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(format, &raw, bpp), grid = ?(depth == 1).then(|| texel_grid(w, h, |i| raw[i * bpp..][..bpp].iter().any(|&b| b != 0))), "flow: target as the GPU had it");
+                tracing::info!(seq, what, format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(format, &raw, bpp), not_finite = ?not_finite(format, &raw, bpp), grid = ?(depth == 1).then(|| texel_grid(w, h, |i| raw[i * bpp..][..bpp].iter().any(|&b| b != 0))), "flow: target as the GPU had it");
             }
         }
     });
@@ -4264,6 +4405,24 @@ fn flow_late(after: u32) {
     tracing::info!(after, none, some = some.len(), unread, persistent_none = persistent.0, persistent_some = persistent.1, groups, with_groups = ?some, "flow: late mesh records");
 }
 
+/// Whether the flow capture may start, its seconds gone by: with `BAREMETAL_TRACE_FLOW_WHEN=<file>`,
+/// once that file exists, so a person playing can start it at a moment of play (#133's dark
+/// picture comes after minutes of play, at no fixed time).
+fn flow_due(when: Option<&std::path::Path>) -> bool {
+    when.is_none_or(std::path::Path::exists)
+}
+#[cfg(test)]
+#[test]
+fn flow_capture_waits_for_its_file_when_given_one() {
+    let file = std::env::temp_dir().join(format!("baremetal-flow-when-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    assert!(flow_due(None));
+    assert!(!flow_due(Some(&file)));
+    std::fs::write(&file, b"").unwrap();
+    assert!(flow_due(Some(&file)));
+    let _ = std::fs::remove_file(&file);
+}
+
 /// At a present: starts and stops the capture.
 fn flow_present() {
     use std::sync::atomic::AtomicU32;
@@ -4281,8 +4440,15 @@ fn flow_present() {
     if START.get_or_init(std::time::Instant::now).elapsed().as_secs() < after {
         return;
     }
+    // `BAREMETAL_TRACE_FLOW_WHEN=<file>`: the capture also waits for that file (removed as it starts).
+    static WHEN: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let when = WHEN.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_FLOW_WHEN").map(Into::into)).as_deref();
     match LEFT.load(Ordering::Relaxed) {
+        u32::MAX if !flow_due(when) => {}
         u32::MAX => {
+            if let Some(file) = when {
+                let _ = std::fs::remove_file(file);
+            }
             LEFT.store(frames, Ordering::Relaxed);
             FLOW_ON.store(true, Ordering::Relaxed);
             tracing::info!("flow: capture starts");
@@ -4463,7 +4629,7 @@ fn dropped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str, record: Option
                 format!("{r:#x} fmt {f} {w}x{h}")
             })
             .collect();
-        trace_drop_pipe(format!("{:?} {how} uavs {uavs:?}", stage_hashes(l.pipeline)));
+        trace_drop_pipe(format!("{:?} {how} uavs {uavs:?}", stage_hashes(l.pipeline)), 1);
     }
 }
 
@@ -4934,7 +5100,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) 
         });
         trace_drop(l);
         if tracing_targets() {
-            trace_drop_pipe(format!("{:?} into {:?}", stage_hashes(l.pipeline), l.targets));
+            trace_drop_pipe(format!("{:?} into {:?}", stage_hashes(l.pipeline), l.targets), 1);
         }
         return None;
     };
@@ -4962,28 +5128,9 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool) 
         trace_drop(l);
         return None;
     };
-    let heap_reads = binding.as_ref().is_some_and(|b| b.heap || b.ps.as_ref().is_some_and(|p| p.heap));
     l.list.set_graphics_pipeline(&pso, topology);
     l.list.set_graphics_binding(binding);
-    if heap_reads && super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
-        heap_draw_sources(t, l);
-    }
     Some(strip)
-}
-
-/// `BAREMETAL_BAKE_SOURCES=1`: a draw whose shaders take views from the resource heap at indices
-/// they compute (a decoration bake picks its sources by indices in its constants): the textures
-/// its root constants and constant buffers name by index are on the host and shown before the
-/// draw is recorded (`textures/bake.rs`).
-fn heap_draw_sources(t: &mut MetalTitle, l: &MetalList) {
-    let Some(heap) = l.list.resource_heap().cloned() else { return };
-    let since = std::time::Instant::now();
-    let (root, binding) = l.list.graphics_args();
-    // Through the kernel: a pool's pages need not all be mapped readable.
-    let indices = super::textures::bake::candidates(root, heap.count, |at, out| super::safe_read(at as *const u8, out));
-    let name = binding.map_or_else(|| Rc::from(""), |b| b.name.clone());
-    t.heap_draw_sources(&heap, &indices, &name);
-    super::textures::bake::BAKE_NS.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
