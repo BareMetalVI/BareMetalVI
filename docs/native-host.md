@@ -3164,12 +3164,20 @@ R32_UINT texture read back 2^24, the bits of 1.5 in R32_FLOAT a billion, 0x40 in
 255). `glue::uint_clear_color` turns the bits into the clear colour that writes them back in the
 attachment's host format: an integer channel's as the integer (clear colours are now doubles,
 as Metal's, which hold every 32-bit integer), a normalized or float channel's as the value they
-encode. Formats it does not know (sRGB, BGRA, packed or shared-exponent floats) are not cleared
-(warned once). shortcut: an SNORM channel's 0x80 pattern is written as 0x81 (-1.0 either way). A
+encode. A depth texture's view is cleared on its twin's plane in the plane's own format
+(`NativeHost::twin_clear_format`; before, in the view's, so an R32_UINT view of a float plane
+got the integer's value and an R16_UINT view of a unorm plane 0xffff); an R16_UNORM view of a
+float plane (the console's 16-bit depth) takes the 16 bits as their unorm value. All zeros clear
+any view, whatever its format, and a uint clear's all ones any buffer. Other values in formats
+it does not know (sRGB, BGRA, packed or shared-exponent floats; a texture the title did not
+describe) are not cleared (warned once). shortcut: an SNORM channel's 0x80 pattern is written as
+0x81 (-1.0 either way); a NaN is as Metal's clear writes it (seen on Apple GPUs: a quiet NaN's
+payload kept, a signalling one quieted, 0x7f800001 to 0x7fc00001; half 0x7e01 to 0x7e00). A
 buffer fill (`glue::buffer_clear_byte`) takes the first value alone for raw and structured views
 (D3D12), and every channel's low bits for a typed one; still only an element of one repeated
 byte. Tests: `native::tests::texture_tests::unordered_access_uint_clears_copy_the_values_bits`
-(title list to read back, eight formats), `native::glue::unordered_access_uint_clears_keep_the_low_bits`.
+(title list to read back: eight colour formats, BGRA zeros, four twin planes),
+`native::glue::unordered_access_uint_clears_keep_the_low_bits`.
 
 `list::tests::unordered_access_clears_have_the_same_slots_in_both_layouts` also checks the
 unchanged clear/discard slots in old and new list tables. Its release-build failure at

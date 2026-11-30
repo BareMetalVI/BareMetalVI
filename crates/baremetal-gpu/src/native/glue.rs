@@ -2062,9 +2062,10 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
 /// `ClearUnorderedAccessViewUint` / `...Float` of the view at descriptor slot `cpu` (ignored on
 /// the native host before): a texture view's level is cleared as a render pass's load action
 /// does, if the texture is also a render target; a depth texture's on the plane of its
-/// writable twin the view names; a buffer view is filled, when its element is one byte repeated
-/// (what a fill can write). The uint clear copies each value's low bits into its channel, with
-/// no format conversion (D3D12): [`uint_clear_color`], [`buffer_clear_byte`]. The title was not
+/// writable twin the view names, in the plane's own format; a buffer view is filled, when its
+/// element is one byte repeated (what a fill can write). The uint clear copies each value's low
+/// bits into its channel, with no format conversion (D3D12): [`uint_clear_color`],
+/// [`buffer_clear_byte`]. All zeros clear any view, whatever its format. The title was not
 /// seen calling these in its first world frames (2026-11-27), so this is exercised by the GPU
 /// tests only.
 /// shortcut: the whole view, whatever the rectangles; slice 0 of an array; a texture that is
@@ -2096,6 +2097,10 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
             }
         }
         match target {
+            // Zero bits are 0.0 in every format, known or not (the commonest clear).
+            super::host::ClearTarget::Texture(texture, _) if values == [0; 4] => {
+                l.list.clear_render_target_exact(&texture, [0.0; 4]);
+            }
             super::host::ClearTarget::Texture(texture, _) if float => {
                 l.list.clear_render_target(&texture, values.map(f32::from_bits));
             }
@@ -2167,7 +2172,9 @@ fn clear_channels(format: baremetal_backend::resources::Format) -> Option<(Chann
 /// Metal's clear writes back as those bits. `None` for a format [`clear_channels`] does not
 /// know.
 /// shortcut: a signed normalized channel's most negative pattern (0x80 for 8 bits) becomes the
-/// next one, -1.0 either way through a normalized view; a float NaN's payload is Metal's to keep.
+/// next one, -1.0 either way through a normalized view; a NaN is as Metal's clear writes it
+/// (seen on Apple GPUs: a quiet NaN's payload kept, a signalling one quieted, 0x7f800001 to
+/// 0x7fc00001; half 0x7e01 to 0x7e00).
 pub(crate) fn uint_clear_color(format: baremetal_backend::resources::Format, values: [u32; 4]) -> Option<[f64; 4]> {
     let (kind, widths) = clear_channels(format)?;
     let mut color = [0.0; 4];
@@ -2186,7 +2193,7 @@ pub(crate) fn uint_clear_color(format: baremetal_backend::resources::Format, val
                 f64::from(signed.max(-max)) / f64::from(max)
             }
             Channels::Float if n == 32 => f64::from(f32::from_bits(bits)),
-            Channels::Float => half_to_f64(bits as u16),
+            Channels::Float => f64::from(super::ic_trace::half(bits as u16)),
         };
     }
     Some(color)
@@ -2197,32 +2204,27 @@ fn low_bits(v: u32, n: u32) -> u32 {
     if n >= 32 { v } else { v & ((1 << n) - 1) }
 }
 
-/// The value of half float `h`, exactly.
-fn half_to_f64(h: u16) -> f64 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let man = f64::from(h & 0x3ff);
-    sign * match (h >> 10) & 0x1f {
-        0 => man * 2f64.powi(-24),
-        31 if man == 0.0 => f64::INFINITY,
-        31 => f64::NAN,
-        e => (1024.0 + man) * 2f64.powi(i32::from(e) - 25),
-    }
-}
-
 /// The byte an unordered access clear of buffer `view` writes to every byte of its range, when
 /// its element is one byte repeated (what a fill can write). A raw or structured view, or one
 /// without a description, takes the first value's 32 bits alone (D3D12); a typed view each
 /// value's low bits in its channel of the view's format, as a texture's ([`clear_channels`]);
 /// a float clear of a typed view the float values' bits in 32-bit float channels, or zero in
-/// any format.
+/// any format. All zeros, or a uint clear's all ones, fill any view whatever its format.
 fn buffer_clear_byte(view: &crate::descriptor::View, values: [u32; 4], float: bool) -> Option<u8> {
     use crate::descriptor::View;
     // D3D12_UAV_DIMENSION_BUFFER, and D3D12_BUFFER_UAV_FLAG_RAW.
     const BUFFER: u32 = 1;
     const RAW: u32 = 1;
+    if values == [0; 4] {
+        return Some(0);
+    }
+    if !float && values == [u32::MAX; 4] {
+        return Some(0xff);
+    }
+    // The view description's dimension (word 1) for a placed view too, as `descriptor::kit_view`.
     let typed = match view {
         View::Unordered(_, _, Some(d)) if d[1] == BUFFER && d[5] == 0 && d[8] & RAW == 0 && d[0] != 0 => Some(d[0]),
-        View::Placed(true, res, d) if res[0] == BUFFER && d[5] == 0 && d[8] & RAW == 0 && d[0] != 0 => Some(d[0]),
+        View::Placed(true, _, d) if d[1] == BUFFER && d[5] == 0 && d[8] & RAW == 0 && d[0] != 0 => Some(d[0]),
         _ => None,
     };
     let element: Vec<u8> = match typed {
@@ -2288,6 +2290,20 @@ fn unordered_access_uint_clears_keep_the_low_bits() {
     assert_eq!(buffer_clear_byte(&typed(41), [0.0f32.to_bits(), 9, 9, 9], true), Some(0));
     assert_eq!(buffer_clear_byte(&typed(42), [(-0.0f32).to_bits(), 9, 9, 9], true), Some(0));
     assert_eq!(buffer_clear_byte(&typed(42), [1.0f32.to_bits(), 0, 0, 0], true), None);
+    // All zeros, and a uint clear's all ones, whatever the format: R32G32B32_UINT (6) and
+    // R32_SINT (43), which `descriptors::format` does not map, and a placed typed view.
+    for dxgi in [6, 43] {
+        assert_eq!(buffer_clear_byte(&typed(dxgi), [0; 4], false), Some(0));
+        assert_eq!(buffer_clear_byte(&typed(dxgi), [0; 4], true), Some(0));
+        assert_eq!(buffer_clear_byte(&typed(dxgi), [u32::MAX; 4], false), Some(0xff));
+        assert_eq!(buffer_clear_byte(&typed(dxgi), [u32::MAX; 4], true), None, "a NaN");
+        assert_eq!(buffer_clear_byte(&typed(dxgi), [0x0101_0101; 4], false), None);
+    }
+    let mut placed = [0u32; 16];
+    (placed[0], placed[1], placed[4]) = (30, 1, 64);
+    let placed = View::Placed(true, [0; 14], placed);
+    assert_eq!(buffer_clear_byte(&placed, [0x1ab, 0xab, 0x2ab, 0xab], false), Some(0xab));
+    assert_eq!(buffer_clear_byte(&placed, [0xab, 0xab, 0xab, 0xac], false), None);
 }
 
 /// `ClearRenderTargetView` against the attachment named by the descriptor.
