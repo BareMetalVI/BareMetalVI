@@ -901,6 +901,70 @@ fn a_heap_record_the_title_zeroes_with_plain_stores_reads_the_null_view_at_the_n
     assert_eq!((t.host.unset_roots(), t.host.unmapped(), t.host.failed()), (0, 0, 0));
 }
 
+/// A compute program that stores 1.0 at bytes 0 and 8 of the raw buffer UAV its table (user
+/// data 4) names first.
+const CS_TABLE_STORE: &[u32] = &[
+    0xBE8A_0304, // s_mov_b32 s10, s4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+    0x7E08_02F2, // v_mov_b32 v4, 1.0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xE070_0000, 0x8003_0400, // buffer_store_dword v4, off, s[12:15], 0
+    0xE070_0008, 0x8003_0400, // buffer_store_dword v4, off, s[12:15], 0 offset:8
+    0xBF81_0000, // s_endpgm
+];
+
+/// #14: a null buffer UAV (no resource) written over a table entry that showed a buffer drops the
+/// program's stores, as the console's NUM_RECORDS 0 does: nothing lands in the buffer the entry
+/// showed before, nor in the host's null view.
+#[test]
+fn stores_through_a_null_buffer_uav_in_a_table_are_dropped() {
+    let mut uav = [0u8; 32];
+    uav[0] = 0x41;
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[16] = 1;
+    uav[20..23].copy_from_slice(&[4, 4, 0]);
+    let c = crate::pipeline::test_compute_container(CS_TABLE_STORE, &[uav], 7);
+    let cs = shaders::translate(&c).unwrap();
+    let Some(mut t) = title() else { return };
+    let f = super::addr_tests::Fixture::new(&t);
+    let records = vec![0u32; 8];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 1).unwrap();
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "table store") else { panic!("{:?}", t.shaders) };
+    let canary = super::addr_tests::CANARY;
+    let run = |t: &Title<Metal>| {
+        f.put(0x2_0000, &[canary; 3]);
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_table(0, &heap, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        f.get(0x2_0000, 3)
+    };
+    // A raw UAV of 64 dwords of a buffer at `VA_A`.
+    let key = 0x57D_0014;
+    t.host.register_buffer(key, super::addr_tests::VA_A, 256);
+    let mut desc = [0u32; 10];
+    (desc[1], desc[4], desc[8]) = (1, 64, 1);
+    crate::descriptor::create_uav(std::ptr::null(), key as _, std::ptr::null(), &desc, start);
+    assert!(t.host.mirror(start).unwrap());
+    assert_eq!(run(&t), [0x3F80_0000, canary, 0x3F80_0000]);
+    // The title writes a null UAV (no resource, the same description) over it.
+    crate::descriptor::create_uav(std::ptr::null(), std::ptr::null(), std::ptr::null(), &desc, start);
+    // Its result is `tests::a_null_buffer_uav_replaces_the_view_the_slot_held`'s; here, the stores.
+    let _ = t.host.mirror(start);
+    assert_eq!(run(&t), [canary; 3], "no store in the buffer the entry showed before");
+    let null = t.host.null_view().unwrap();
+    // SAFETY: the null view's buffer is at least a page; nothing else writes it during the test.
+    let words = unsafe { std::slice::from_raw_parts(null.ptr().cast::<u32>(), 4) };
+    assert_eq!(words, [0; 4], "no store in the null view either");
+    assert_eq!((t.host.unset_roots(), t.host.unmapped(), t.host.failed()), (0, 0, 0));
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    drop(records);
+}
+
 /// A compute program asking a writable image for its size: a table at user data 4 holds the raw
 /// output UAV (dwords 0-3) and a texture UAV (dwords 8-15), as the title's metadata declares them.
 /// `image_get_resinfo` at level 0 (v0) returns width and height, which go to the output's dwords 0
