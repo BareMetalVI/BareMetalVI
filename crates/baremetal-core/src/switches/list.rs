@@ -165,6 +165,36 @@ super::switches! {
         "Directory where the context words and input buffer of the first 32 enabled XMA voices are saved";
 
     // Gpu
+    AMBIENT: Enum = "unset", Gpu, Experimental,
+        "1 or estimate: a stand-in for indirect light when the ray-tracing structure builder is off";
+    AMBIENT_AIR: Float = "1.5", Gpu, Experimental,
+        "Limit of atmospheric scattering in estimate mode", requires AMBIENT;
+    AMBIENT_AIR_PASS: String = "unset", Gpu, Experimental,
+        "<hash>:<table>.<entry>: the compute pass that writes the scattering volume (estimate mode)", requires AMBIENT;
+    AMBIENT_FLOOR: Float = "0.1", Gpu, Experimental,
+        "Light estimate mode gives when few bright surfaces are visible", requires AMBIENT;
+    AMBIENT_KEEP: Bool = "off", Gpu, Experimental,
+        "Uses the stand-in as a floor under the existing indirect light", requires AMBIENT;
+    AMBIENT_KEEP_CAP: Float = "0", Gpu, Experimental,
+        "Luminance limit of the existing indirect light that keep mode preserves", requires AMBIENT;
+    AMBIENT_LEVEL: Float = "0.6", Gpu, Experimental,
+        "Intensity of the ambient stand-in light", requires AMBIENT;
+    AMBIENT_PASS: String = "unset", Gpu, Experimental,
+        "<hash>:<table>.<entry>: the compute pass that writes indirect diffuse light", requires AMBIENT;
+    AMBIENT_RADIANCE_PASS: String = "unset", Gpu, Experimental,
+        "<hash>:<table>.<entry>: the compute pass that updates the radiance cache (estimate mode)", requires AMBIENT;
+    AMBIENT_REFLECT: Float = "0.5", Gpu, Experimental,
+        "Bound on the intensity of the reflection history", requires AMBIENT;
+    AMBIENT_REFLECT_FLOOR: Float = "0.15", Gpu, Experimental,
+        "Minimum reflection of surfaces when the structure builder is off (at most AMBIENT_REFLECT)", requires AMBIENT;
+    AMBIENT_REFLECT_PASS: String = "unset", Gpu, Experimental,
+        "<hash>:<table>.<entry>: the compute pass that last writes the reflection history", requires AMBIENT;
+    AMBIENT_SHADE: List = "1,0.6,0.1,0.45", Gpu, Experimental,
+        "Four numbers: how the depth image darkens ambient light near corners and creases", requires AMBIENT;
+    AMBIENT_SKY: List = "0.36,0.05,0.4", Gpu, Experimental,
+        "Three numbers for light sampled from the sky reflection image, or off", requires AMBIENT;
+    AMBIENT_SKY_PASS: String = "unset", Gpu, Experimental,
+        "Shader hash of the draw that writes the sky reflection image", requires AMBIENT;
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them", translation = true;
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch,
@@ -189,18 +219,8 @@ super::switches! {
         "Answers the console compute pipeline method 0x218 even when CONSOLE_PIPELINES=0";
     CONSOLE_PIPELINES: Bool = "on", Gpu, KillSwitch,
         "Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines";
-    COPIES_IN_VIDEO_MEMORY: Bool = "off", Gpu, Deprecated,
-        "Puts host copies of title memory in CPU-mapped video memory to measure bus reads (Windows host only)";
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
-    D3D12_DEBUG: Bool = "off", Gpu, Deprecated,
-        "Enables the D3D12 debug layer at device creation (Windows host only)";
-    D3D12_DRED: Bool = "off", Gpu, Deprecated,
-        "Turns on device-removed breadcrumbs and page-fault data and names objects for it (Windows host only)";
-    D3D12_GBV: Bool = "off", Gpu, Deprecated,
-        "Turns on GPU-based validation in the D3D12 debug layer (Windows host only)", requires D3D12_DEBUG;
-    D3D12_WARP: Bool = "off", Gpu, Deprecated,
-        "Creates the device on the WARP software adapter, so a wild shader access crashes here (Windows host only)";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic,
         "Comma list of shader hash suffixes, `+w` also writes depth: their pipelines draw with depth test ALWAYS";
     DEBUG_FILL_INPUT: String = "unset", Gpu, Diagnostic,
@@ -235,8 +255,6 @@ super::switches! {
         "0 stops following heap buffer views of a pool run when the title maps other pool pages under them";
     GFX_PAGE_TABLE: Bool = "on", Gpu, KillSwitch,
         "0 refuses described graphics pipelines whose shaders read title memory at computed addresses";
-    GPU_TIMING: Bool = "off", Gpu, Deprecated,
-        "Runs and times each list of a submission alone and logs slow ones with their commands (Windows host only)";
     GUESS_BLEND_ONLY: Bool = "off", Gpu, Diagnostic,
         "Guessed pipeline state takes only the blend from the register image; the rest stays guessed", requires GUESS_GRAPHICS;
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental,
@@ -287,8 +305,6 @@ super::switches! {
         "Reads a placed texture description again at the next submission when its memory differs from the host copy";
     PLACED_SHARE: Bool = "off", Gpu, Experimental,
         "A placed view over GPU-written texture memory shows that texture when one host texture can show both";
-    PRESENT_COMPOSITE: Bool = "off", Gpu, Deprecated,
-        "Composites the overlay plane over the picture in a compute pass at present (Windows host only)";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic,
         "Milliseconds to sleep at every present, to tell frame-driven from time-driven triggers; non-number means 0";
     PRESENT_PLANE: Int = "unset", Gpu, Diagnostic,
