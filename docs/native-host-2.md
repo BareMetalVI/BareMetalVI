@@ -1940,20 +1940,31 @@ events). A lost Signal left the title waiting until its watchdog ended the run, 
 log. Now (`title.rs`):
 
 - A queue Signal is held at its queue's head as `QueuedAction::Unmade` (queue, fence, initial value,
-  value). `Title::make_unmade`, at the start of each pump, makes both again; once it can, the Signal
-  goes on like any held Signal. Work behind it on its queue waits, as behind a Signal the backend
-  refused (it is never broken).
-- A queue Wait whose fence cannot be made is held as usual (`unmade_waits`: token, fence, initial
-  value), read at its initial value until `make_unmade` makes the fence. `BAREMETAL_HOLD_LIMIT` can
-  break it like any fence wait.
+  value). Work behind it on its queue waits, as behind a Signal the backend refused (it is never
+  broken). Once its queue and fence exist, it goes on like any held Signal.
+- A queue Wait whose fence cannot be made is held as usual (`Unmade::waits`), read at the fence's
+  initial value until the fence exists. `BAREMETAL_HOLD_LIMIT` can break it like any fence wait.
+- A CPU `Signal` of such a fence is kept (`Unmade::cpu`): `fence_value` returns it, so
+  `GetCompletedValue` does not undo the title's own Signal; held Waits read it; the fence is made
+  at it.
+- `Title::make_unmade`, at the start of a pump, binds held items to a queue or fence made since by
+  another call, and asks the backend again at most every 4 ms (`UNMADE_RETRY`): the title polls
+  fences in a loop, and each poll pumps.
+- The title releasing a fence (`forget_fence`) before it was made drops its held Signals and leaves
+  its Waits at the value it had, for good, as for a fence nobody signals. Without that they would
+  bind to a new fence at the same address (the made path keeps the `Rc` of the fence for the same
+  reason).
 - `ExecuteCommandLists` with no queue still drops its lists: a held piece runs once, so it cannot be
   held for a later try.
-- A CPU `Signal` with no fence is still lost.
 
-Each kind logs one warning with the backend's error, the first time only (`... (logged once)`).
-Tests: `title::timer_cpu_tests::a_signal_whose_fence_or_queue_was_not_made_is_kept_until_it_can_be`,
-`title::timer_cpu_tests::a_wait_whose_fence_was_not_made_holds_its_queue_until_signalled` (the
-`Recording` backend's `refuse_queues` / `refuse_fences`).
+Each case logs one warning with the backend's error, the first time only (`... (logged once)`). A
+Wait not made yet shows as `... (fence not made yet)` or `... (fence released before it was
+made)` in `BAREMETAL_TRACE_HOLD`, the stuck report and the hold-limit error. Tests in
+`title::timer_cpu_tests`: `a_signal_whose_fence_or_queue_was_not_made_is_kept_until_it_can_be`,
+`a_wait_whose_fence_was_not_made_holds_its_queue_until_signalled`,
+`an_unmade_wait_is_not_released_by_a_new_fence_at_its_address`,
+`a_cpu_signal_of_an_unmade_fence_is_kept` (the `Recording` backend's `refuse_queues` /
+`refuse_fences`).
 
 #### `BAREMETAL_TRACE_RECORDS`: indirect work as the GPU has it at the dispatch
 

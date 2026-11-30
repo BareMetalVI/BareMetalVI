@@ -6,6 +6,11 @@ use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
 
 #[derive(Default)]
 pub(in crate::native) struct Recording {
+    /// While set, `create_queue` / `create_fence` fail (#486).
+    pub(in crate::native) refuse_queues: Cell<bool>,
+    pub(in crate::native) refuse_fences: Cell<bool>,
+    /// The value of every fence signal submitted, in order.
+    pub(in crate::native) signalled: RefCell<Vec<u64>>,
     textures: std::cell::Cell<usize>,
     writes: std::cell::Cell<u64>,
     replays: std::cell::Cell<u64>,
@@ -22,11 +27,6 @@ pub(in crate::native) struct Recording {
     retired_bufs: RefCell<HashMap<usize, Vec<Rc<ReleaseToken>>>>,
     kept_until_done: RefCell<std::collections::VecDeque<(Option<u64>, Vec<Rc<ReleaseToken>>)>>,
     flushes: Cell<u64>,
-    /// While set, `create_queue` / `create_fence` fail (#486).
-    pub(in crate::native) refuse_queues: Cell<bool>,
-    pub(in crate::native) refuse_fences: Cell<bool>,
-    /// The value of every fence signal submitted, in order.
-    pub(in crate::native) signalled: RefCell<Vec<u64>>,
 }
 struct ReleaseToken(Arc<AtomicBool>);
 impl Drop for ReleaseToken {

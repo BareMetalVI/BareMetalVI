@@ -19,6 +19,7 @@ use crate::hold::{Held, HoldKind, Item, ValueWait, World};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use baremetal_backend::resources::{Format, GraphicsBackend, PresentBackend};
 #[cfg(target_os = "macos")]
 use baremetal_metal::frame_time::{Metric, Timer};
@@ -254,34 +255,90 @@ enum QueuedAction<B: PresentBackend + super::host::DescriptorBackend> {
     Unmade(usize, usize, u64, u64),
 }
 
-/// What the backend could not make for a title call: logged once per kind, with the error (#486).
-#[derive(Clone, Copy)]
-pub(crate) enum Unmade {
-    /// A queue Signal's queue or fence: the Signal is held and made again at each pump.
-    Signal,
-    /// A queue Wait's fence: the Wait holds its queue until the fence is made and reaches it.
-    Wait,
-    /// A CPU Signal's fence: nothing to signal (the fence, made later, starts at its initial value).
-    CpuSignal,
-    /// `ExecuteCommandLists`' queue: the lists are dropped (`glue::submit`, macOS only).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Lists,
+/// Queue Signals and Waits, and CPU Signals, whose queue or fence the backend could not make
+/// when the title asked (#486). [`Title::make_unmade`] makes them at a later pump.
+#[derive(Default)]
+struct Unmade {
+    /// Tokens of [`QueuedAction::Unmade`] Signals.
+    signals: Vec<usize>,
+    /// Fence Waits by wait token.
+    waits: HashMap<usize, UnmadeWait>,
+    /// The value a CPU Signal set, by title fence: the fence is made at it.
+    cpu: HashMap<usize, u64>,
+    /// When the backend may be asked again (not at every poll the title spins on).
+    retry_at: Option<std::time::Instant>,
 }
 
-/// Logs the first failure of each [`Unmade`] kind; later ones of the kind are not logged.
-pub(crate) fn note_unmade(kind: Unmade, error: &str) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static LOGGED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
-    if LOGGED[kind as usize].swap(true, Ordering::Relaxed) {
-        return;
+/// A fence Wait whose fence is not made yet.
+struct UnmadeWait {
+    key: usize,
+    initial: u64,
+    /// The title released the fence first: the Wait is never bound to a new fence at its
+    /// address, and stays at the value the old one had (`initial`), as no one signals it.
+    released: bool,
+}
+
+/// How long after the backend failed to make a queue or fence it is asked again.
+const UNMADE_RETRY: std::time::Duration = std::time::Duration::from_millis(4);
+
+impl Unmade {
+    fn value(&self, w: &UnmadeWait) -> u64 {
+        match self.cpu.get(&w.key) {
+            Some(&v) if !w.released => v,
+            _ => w.initial,
+        }
     }
-    let what = match kind {
-        Unmade::Signal => "a queue Signal's queue or fence could not be made; held, made again at each pump",
-        Unmade::Wait => "a queue Wait's fence could not be made; its queue is held until the fence is made",
-        Unmade::CpuSignal => "a CPU fence Signal's fence could not be made; the signal is lost",
-        Unmade::Lists => "command lists were dropped: their queue could not be made",
+
+    /// The title released fence `key`: its Signals are dropped (nothing can wait on that fence
+    /// now but its Waits) and its Waits stay at its value for good.
+    fn forget<B: PresentBackend + super::host::DescriptorBackend>(
+        &mut self,
+        key: usize,
+        actions: &mut HashMap<usize, QueuedAction<B>>,
+    ) {
+        let at = self.cpu.remove(&key);
+        for w in self
+            .waits
+            .values_mut()
+            .filter(|w| w.key == key && !w.released)
+        {
+            w.initial = at.unwrap_or(w.initial);
+            w.released = true;
+        }
+        self.signals.retain(|n| {
+            let ours = matches!(actions.get(n), Some(QueuedAction::Unmade(_, f, ..)) if *f == key);
+            if ours {
+                actions.remove(n);
+            }
+            !ours
+        });
+    }
+}
+
+/// Logs `what` with `error` the first time `flag` is set.
+pub(crate) fn warn_once_with(flag: &AtomicBool, what: &str, error: &dyn std::fmt::Display) {
+    if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(%error, "{what} (logged once)");
+    }
+}
+
+/// The title fence wait token `token` waits on, its value, and a note when its backend fence is
+/// not made ([`Unmade`]).
+fn wait_fence<B: PresentBackend + super::host::DescriptorBackend>(
+    backend: &B,
+    waiting: &HashMap<usize, (usize, Rc<B::Fence>)>,
+    unmade: &Unmade,
+    token: usize,
+) -> Option<(usize, u64, &'static str)> {
+    if let Some((key, f)) = waiting.get(&token) {
+        return Some((*key, backend.completed(f), ""));
+    }
+    let w = unmade.waits.get(&token)?;
+    let note = match w.released {
+        false => " (fence not made yet)",
+        true => " (fence released before it was made)",
     };
-    tracing::warn!(error, "{what} (logged once)");
+    Some((w.key, unmade.value(w), note))
 }
 
 type FlowSnap<T> = (u32, String, Rc<T>, u32, [usize; 3]);
@@ -416,10 +473,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Unique wait tokens retain fence instances independently of title address reuse, with the
     /// title fence key they were made for (diagnostics).
     waiting: HashMap<usize, (usize, Rc<B::Fence>)>,
-    /// Tokens of [`QueuedAction::Unmade`] Signals, and wait tokens whose fence could not be made
-    /// yet (title fence key, initial value): made at the start of each pump (#486).
-    unmade_signals: Vec<usize>,
-    unmade_waits: HashMap<usize, (usize, u64)>,
+    /// What the backend could not make yet (#486).
+    unmade: Unmade,
     /// How long a queue head may stay held before its wait is broken (`BAREMETAL_HOLD_LIMIT`,
     /// seconds; unset or `0`, the default, never breaks). See [`Self::pump`].
     pub(super) hold_limit: Option<std::time::Duration>,
@@ -439,9 +494,12 @@ fn parse_hold_limit(value: Option<&str>) -> Option<std::time::Duration> {
     }
 }
 
+/// A wait token's title fence, its value and a note ([`wait_fence`]).
+type FenceOf<'a> = &'a dyn Fn(usize) -> Option<(usize, u64, &'static str)>;
+
 /// What holds a queue head, for the log: a value wait's address, comparison, reference, mask and
 /// current value; a fence wait's title fence, value and how far the GPU got.
-fn hold_text(kind: &HoldKind, read: &dyn Fn(u64, u8) -> Option<u64>, fence: &dyn Fn(usize) -> Option<(usize, u64)>) -> String {
+fn hold_text(kind: &HoldKind, read: &dyn Fn(u64, u8) -> Option<u64>, fence: FenceOf) -> String {
     match kind {
         HoldKind::Value(waits) => {
             let waits: Vec<String> = waits
@@ -460,7 +518,9 @@ fn hold_text(kind: &HoldKind, read: &dyn Fn(u64, u8) -> Option<u64>, fence: &dyn
             format!("value wait {waits:?}")
         }
         HoldKind::Fence { token, value } => match fence(*token) {
-            Some((key, done)) => format!("fence {key:#x} wait for {value}, GPU at {done}"),
+            Some((key, done, note)) => {
+                format!("fence {key:#x} wait for {value}, GPU at {done}{note}")
+            }
             None => format!("fence wait for {value} (fence gone)"),
         },
         HoldKind::Action { .. } => "a signal or present not queued yet".to_string(),
@@ -529,8 +589,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             fences: HashMap::new(),
             requested: HashMap::new(),
             waiting: HashMap::new(),
-            unmade_signals: Vec::new(),
-            unmade_waits: HashMap::new(),
+            unmade: Unmade::default(),
             hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
             held: Held::new(),
             actions: HashMap::new(),
@@ -553,7 +612,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if let Some(f) = self.fences.get(&key) {
             return Ok(f.clone());
         }
-        let f = Rc::new(self.host.backend.create_fence(initial)?);
+        // At the value a CPU Signal gave it while it could not be made (#486).
+        let at = self.unmade.cpu.get(&key).copied().unwrap_or(initial);
+        let f = Rc::new(self.host.backend.create_fence(at)?);
+        self.unmade.cpu.remove(&key);
         self.fences.insert(key, f.clone());
         Ok(f)
     }
@@ -562,6 +624,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn forget_fence(&mut self, key: usize) {
         self.fences.remove(&key);
         self.requested.remove(&key);
+        self.unmade.forget(key, &mut self.actions);
     }
 
     /// The title released queue `key`; held work stays held (the title does not do it).
@@ -593,7 +656,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn fence_value(&mut self, key: usize, initial: u64) -> u64 {
         let value = match self.fence(key, initial) {
             Ok(f) => self.host.backend.completed(&f),
-            Err(_) => initial,
+            Err(_) => self.unmade.cpu.get(&key).copied().unwrap_or(initial),
         };
         // As in `completed`: read first, then copy back.
         self.copy_back();
@@ -604,7 +667,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn signal_cpu(&mut self, key: usize, initial: u64, value: u64) {
         match self.fence(key, initial) {
             Ok(f) => self.host.backend.signal(&f, value),
-            Err(e) => note_unmade(Unmade::CpuSignal, &e),
+            // Kept: the title reads it back, Waits for it go on, the fence is made at it (#486).
+            Err(e) => {
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                let what = "a CPU Signal's fence could not be made; kept, made again at each pump";
+                warn_once_with(&LOGGED, what, &e);
+                self.unmade.cpu.insert(key, value);
+            }
         }
         self.pump();
     }
@@ -656,8 +725,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let action = match (self.queue(queue), self.fence(fence, initial)) {
             (Ok(q), Ok(f)) => QueuedAction::Signal(q, f, value),
             (Err(e), _) | (_, Err(e)) => {
-                note_unmade(Unmade::Signal, &e);
-                self.unmade_signals.push(n);
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                let what = "a queue Signal's queue or fence could not be made; held until made";
+                warn_once_with(&LOGGED, what, &e);
+                self.unmade.signals.push(n);
+                self.unmade.retry_at = Some(std::time::Instant::now() + UNMADE_RETRY);
                 QueuedAction::Unmade(queue, fence, initial, value)
             }
         };
@@ -674,8 +746,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let done = match &made {
             Ok(f) => self.host.backend.completed(f),
             Err(e) => {
-                note_unmade(Unmade::Wait, e);
-                initial
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                let what = "a queue Wait's fence could not be made; its queue is held until it is";
+                warn_once_with(&LOGGED, what, e);
+                self.unmade.retry_at = Some(std::time::Instant::now() + UNMADE_RETRY);
+                self.unmade.cpu.get(&fence).copied().unwrap_or(initial)
             }
         };
         if self.held.holds_work(queue) || done < value {
@@ -684,33 +759,58 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if let Ok(f) = made {
                 self.waiting.insert(token, (fence, f));
             } else {
-                self.unmade_waits.insert(token, (fence, initial));
+                let w = UnmadeWait {
+                    key: fence,
+                    initial,
+                    released: false,
+                };
+                self.unmade.waits.insert(token, w);
             }
             self.held.push(queue, Item::FenceWait(token, value));
         }
         self.pump();
     }
 
-    /// Makes the queues and fences of held Signals and Waits the backend could not make when the
-    /// title asked ([`QueuedAction::Unmade`], `unmade_waits`); those it still cannot stay held.
-    fn make_unmade(&mut self) {
-        for n in std::mem::take(&mut self.unmade_signals) {
-            let Some(&QueuedAction::Unmade(queue, fence, initial, value)) = self.actions.get(&n) else {
+    /// Binds held Signals and Waits the backend could not make when the title asked
+    /// ([`Unmade`]) to their queue and fence once those exist; with `create`, asks the backend to
+    /// make them (else only those made since, by another call, are taken). The rest stay held.
+    fn make_unmade(&mut self, create: bool) {
+        for n in std::mem::take(&mut self.unmade.signals) {
+            let Some(&QueuedAction::Unmade(queue, fence, initial, value)) = self.actions.get(&n)
+            else {
                 continue;
             };
-            match (self.queue(queue), self.fence(fence, initial)) {
-                (Ok(q), Ok(f)) => {
+            let made = if create {
+                (self.queue(queue).ok(), self.fence(fence, initial).ok())
+            } else {
+                (
+                    self.queues.get(&queue).cloned(),
+                    self.fences.get(&fence).cloned(),
+                )
+            };
+            match made {
+                (Some(q), Some(f)) => {
                     self.actions.insert(n, QueuedAction::Signal(q, f, value));
                 }
-                _ => self.unmade_signals.push(n),
+                _ => self.unmade.signals.push(n),
             }
         }
-        let waits: Vec<(usize, usize, u64)> = self.unmade_waits.iter().map(|(&t, &(k, i))| (t, k, i)).collect();
+        let waits: Vec<(usize, usize, u64)> = (self.unmade.waits.iter())
+            .filter(|(_, w)| !w.released)
+            .map(|(&token, w)| (token, w.key, w.initial))
+            .collect();
         for (token, key, initial) in waits {
-            if let Ok(f) = self.fence(key, initial) {
-                self.unmade_waits.remove(&token);
+            let made = match create {
+                true => self.fence(key, initial).ok(),
+                false => self.fences.get(&key).cloned(),
+            };
+            if let Some(f) = made {
+                self.unmade.waits.remove(&token);
                 self.waiting.insert(token, (key, f));
             }
+        }
+        if create {
+            self.unmade.retry_at = Some(std::time::Instant::now() + UNMADE_RETRY);
         }
     }
 
@@ -728,14 +828,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.held.is_empty() {
             return;
         }
-        if !self.unmade_signals.is_empty() || !self.unmade_waits.is_empty() {
-            self.make_unmade();
+        if !self.unmade.signals.is_empty() || !self.unmade.waits.is_empty() {
+            let create = self
+                .unmade
+                .retry_at
+                .is_none_or(|at| std::time::Instant::now() >= at);
+            self.make_unmade(create);
         }
         let Title {
             host,
             queues,
             waiting,
-            unmade_waits,
+            unmade,
             held,
             hold_limit,
             actions,
@@ -753,9 +857,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         } = self;
         let memory = host.memory();
         let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
-        let fence_of = |token: usize, waiting: &HashMap<usize, (usize, Rc<B::Fence>)>| {
-            waiting.get(&token).map(|(key, f)| (*key, host.backend.completed(f)))
-        };
+        let fence_of =
+            |token: usize, waiting: &HashMap<usize, (usize, Rc<B::Fence>)>, unmade: &Unmade| {
+                wait_fence(&host.backend, waiting, unmade, token)
+            };
         // A last resort, set by hand, against a wait nothing will satisfy (a GPU that stopped
         // reporting, a value write that was lost): the title's watchdog ends the run some 25 s
         // after its fences stop moving (#10), so a head held past `hold_limit` goes on as if its
@@ -771,18 +876,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     b.held_for,
                     b.queue,
                     b.items,
-                    hold_text(&b.kind, &read, &|t| fence_of(t, waiting))
+                    hold_text(&b.kind, &read, &|t| fence_of(t, waiting, unmade))
                 );
                 if let HoldKind::Fence { token, .. } = b.kind {
                     waiting.remove(&token);
-                    unmade_waits.remove(&token);
+                    unmade.waits.remove(&token);
                 }
             }
         }
         let fence = |f: usize| match waiting.get(&f) {
             Some((_, fence)) => host.backend.completed(fence),
-            // Not made yet ([`Self::make_unmade`]): at its initial value.
-            None => unmade_waits.get(&f).map_or(0, |&(_, initial)| initial),
+            // Not made yet ([`Unmade`]): at its initial value or a CPU Signal's.
+            None => unmade.waits.get(&f).map_or(0, |w| unmade.value(w)),
         };
         #[cfg(target_os = "macos")]
         let trace_heap = super::textures::bake::tracing_heap_draws();
@@ -894,20 +999,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // second: a present waits for a drawable most frames, and those lines would bury the
             // rest (a headless run of 3,200 frames had 3,202 of them against 31 value waits).
             for (queue, kind) in done.held.iter().filter(|(_, k)| !matches!(k, HoldKind::Action { .. })) {
-                let what = hold_text(kind, &read, &|t| fence_of(t, waiting));
+                let what = hold_text(kind, &read, &|t| fence_of(t, waiting, unmade));
                 tracing::info!("hold: queue {queue:#x} held on {what}");
             }
             for (queue, kind, held_for) in &done.released {
                 if matches!(kind, HoldKind::Action { .. }) && *held_for < TRACE_ACTION_HOLD {
                     continue;
                 }
-                let what = hold_text(kind, &read, &|t| fence_of(t, waiting));
+                let what = hold_text(kind, &read, &|t| fence_of(t, waiting, unmade));
                 tracing::info!("hold: queue {queue:#x} released after {held_for:.1?} ({what})");
             }
         }
         for token in done.retired_waits {
             waiting.remove(&token);
-            unmade_waits.remove(&token);
+            unmade.waits.remove(&token);
         }
         #[cfg(target_os = "macos")]
         if !executed.is_empty() {
@@ -935,7 +1040,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .collect();
         let memory = self.host.memory();
         let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
-        let fence = |token: usize| self.waiting.get(&token).map(|(key, f)| (*key, self.host.backend.completed(f)));
+        let fence = |t: usize| wait_fence(&self.host.backend, &self.waiting, &self.unmade, t);
         out.extend(self
             .held
             .holds(&read)
@@ -1134,18 +1239,26 @@ mod timer_cpu_tests {
     }
 
     /// A queue Signal whose fence or queue the backend could not make is held at its queue's
-    /// head and made at a later pump, then signalled; it was dropped unlogged (#486).
+    /// head, work behind it waits, and it is made at a later pump, then signalled; it was dropped
+    /// unlogged (#486).
     #[test]
     fn a_signal_whose_fence_or_queue_was_not_made_is_kept_until_it_can_be() {
         let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
         t.host.backend.refuse_fences.set(true);
         t.signal_queue(1, 2, 0, 3);
+        t.held
+            .push(1, Item::Segment(Rc::new(NativeList::default()), Vec::new()));
         t.pump();
         assert!(t.holds(), "the Signal is held for retry, not dropped");
+        assert_eq!(t.stats.pieces, 0, "the work behind it waits");
         assert!(t.host.backend.signalled.borrow().is_empty());
         t.host.backend.refuse_fences.set(false);
         t.pump();
+        assert!(t.holds(), "the backend is not asked again at once");
+        t.unmade.retry_at = None;
+        t.pump();
         assert!(!t.holds());
+        assert_eq!(t.stats.pieces, 1);
         assert_eq!(*t.host.backend.signalled.borrow(), [3]);
 
         t.host.backend.refuse_queues.set(true);
@@ -1153,6 +1266,7 @@ mod timer_cpu_tests {
         t.pump();
         assert!(t.holds(), "no queue: held as well");
         t.host.backend.refuse_queues.set(false);
+        t.unmade.retry_at = None;
         t.pump();
         assert!(!t.holds());
         assert_eq!(*t.host.backend.signalled.borrow(), [3, 5]);
@@ -1167,12 +1281,70 @@ mod timer_cpu_tests {
         t.host.backend.refuse_fences.set(true);
         t.wait_queue(1, 2, 0, 5);
         assert!(t.holds(), "the Wait is held, not dropped");
-        t.signal_cpu(2, 0, 5); // Still refused: nothing to signal.
-        assert!(t.holds());
+        let line = &t.stuck(std::time::Duration::ZERO)[0];
+        assert!(
+            line.ends_with("fence 0x2 wait for 5, GPU at 0 (fence not made yet)"),
+            "{line}"
+        );
         t.host.backend.refuse_fences.set(false);
+        t.unmade.retry_at = None;
+        t.pump();
+        assert!(t.unmade.waits.is_empty() && t.holds(), "made, at 0");
         t.signal_cpu(2, 0, 5);
-        assert!(!t.holds(), "made, signalled, released");
-        assert!(t.waiting.is_empty() && t.unmade_waits.is_empty());
+        assert!(!t.holds(), "signalled, released");
+        assert!(t.waiting.is_empty());
+    }
+
+    /// A Wait on a fence not made yet stays with that fence when the title releases it: a new
+    /// fence at the same address does not release it, and the released fence's held Signal is
+    /// dropped rather than signalling the new one (#486).
+    #[test]
+    fn an_unmade_wait_is_not_released_by_a_new_fence_at_its_address() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.hold_limit = None;
+        t.ensure_queue(2).unwrap();
+        t.host.backend.refuse_fences.set(true);
+        t.wait_queue(1, 10, 0, 5);
+        t.signal_queue(2, 10, 0, 7);
+        t.forget_fence(10);
+        t.host.backend.refuse_fences.set(false);
+        t.signal_cpu(10, 0, 5); // A new fence at the same title address.
+        assert!(
+            t.held.holds_work(1),
+            "the new fence must not release the old wait"
+        );
+        assert!(
+            !t.held.holds_work(2),
+            "the old fence's Signal is dropped, not held"
+        );
+        assert!(
+            t.host.backend.signalled.borrow().is_empty(),
+            "nor given the new fence"
+        );
+        let lines = t.stuck(std::time::Duration::ZERO);
+        let note = "(fence released before it was made)";
+        assert!(lines.iter().any(|l| l.ends_with(note)), "{lines:?}");
+    }
+
+    /// A CPU Signal of a fence not made yet is kept: the title reads it back, a held Wait for it
+    /// goes on, and the fence is made at that value (#486).
+    #[test]
+    fn a_cpu_signal_of_an_unmade_fence_is_kept() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.hold_limit = None;
+        t.host.backend.refuse_fences.set(true);
+        t.signal_cpu(10, 0, 5);
+        assert_eq!(
+            t.fence_value(10, 0),
+            5,
+            "the title's own Signal is not undone"
+        );
+        t.wait_queue(1, 11, 0, 3);
+        assert!(t.held.holds_work(1));
+        t.signal_cpu(11, 0, 3);
+        assert!(!t.held.holds_work(1), "released by the CPU Signal");
+        t.host.backend.refuse_fences.set(false);
+        assert_eq!(t.fence_value(10, 0), 5, "made at the value signalled");
     }
 
     #[test]

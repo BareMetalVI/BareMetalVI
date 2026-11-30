@@ -820,7 +820,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         // No backend queue: the lists cannot be held for later (a held piece runs once), so they
         // are dropped, logged once; Signals and Waits behind them are held and made again (#486).
         if let Err(e) = t.ensure_queue(queue as usize) {
-            super::title::note_unmade(super::title::Unmade::Lists, &e);
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            let what = "command lists were dropped: their queue could not be made";
+            super::title::warn_once_with(&LOGGED, what, &e);
             t.let_named_go(named);
             return;
         }
