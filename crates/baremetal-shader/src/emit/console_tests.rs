@@ -24,9 +24,12 @@ pub(super) fn lower_body_options(
     if options.paired_waves {
         // Lockstep's paired form, as `lockstep::retry` takes it for a group of several waves.
         let q = super::lockstep::branches(&p);
-        let mut st = structure::lockstep(&q)?;
-        st.paired = true;
-        return lower_structured(&native, &q, &st, options);
+        let lower = |mut st: structure::Structured| {
+            st.paired = true;
+            lower_structured(&native, &q, &st, options)
+        };
+        // Swaps judged by what they give back only where the plain form refuses (`emit_kept`).
+        return lower(structure::lockstep(&q)?).or_else(|_| lower(structure::lockstep_swaps(&q)?));
     }
     lower_native_options(&native, &p, options)
 }

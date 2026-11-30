@@ -772,9 +772,27 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, ShaderError> {
+    let r = emit_plain(c, native, p, st, io, res, options, keep, fit);
+    // Last, swaps judged by what they give back (`structure::lockstep_swaps`), only where every
+    // other way refuses, so what translated without it keeps its output (#221's review). Still
+    // refused: the earlier reason.
+    match r {
+        Err(e @ ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
+            lockstep::retry(c, native, p, io, res, options, true).map_err(|_| e)
+        }
+        r => r,
+    }
+}
+
+/// [`emit_kept`] without its swap retry: the fast path, lockstep, and the barrier fallbacks.
+#[allow(clippy::too_many_arguments)]
+fn emit_plain(
+    c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
+    io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
+) -> Result<HostShader, ShaderError> {
     let r = match emit_fast(c, native, p, st, io, res, options, keep, fit) {
         Err(ShaderError::Unsupported { what, .. }) if lockstep::fits(native, st, &options) => {
-            let r = lockstep::retry(c, native, p, io, res, options);
+            let r = lockstep::retry(c, native, p, io, res, options, false);
             if r.is_err() && what == lower::SCALAR_LANE_JOIN {
                 // shortcut: lanes that skipped an arm keep their own edge's scalar there, which
                 // is not the console's; until lockstep takes these programs it is what they had.
@@ -803,7 +821,7 @@ fn emit_kept(
                         return r;
                     }
                     lockstep::GROUP_LOOPS.set(true);
-                    let looped = lockstep::retry(c, native, p, io, res, options);
+                    let looped = lockstep::retry(c, native, p, io, res, options, false);
                     lockstep::GROUP_LOOPS.set(false);
                     looped.or(r)
                 },
@@ -827,7 +845,8 @@ fn unrolled(
     let st = st.ok()?;
     let res = resource::track_graphics(&p, &native.layout, native.stage, Some(&st), options.zero_copy_memory).ok()?;
     let io = io::raise_graphics(&p, &native, graphics::is_guessed(c)).ok()?;
-    emit_kept(c, &native, &p, &st, &io, &res, options, keep, fit).ok()
+    // The swap retry stays `emit_kept`'s last step, after this and #273's loop rule.
+    emit_plain(c, &native, &p, &st, &io, &res, options, keep, fit).ok()
 }
 
 /// [`emit_with`] without the lockstep fallback, preserving linked signatures.
