@@ -2658,14 +2658,9 @@ fn pass_present(resource: This) {
                 eprintln!("PASSTEX present={num} key={key:#x} fmt={} {w}x{h} no host texture", info.format);
                 continue;
             };
-            let mut raw = vec![0u8; w * h * d * bpp];
-            if array {
-                for (layer, out) in raw.chunks_exact_mut(w * h * bpp).enumerate() {
-                    baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, layer, out, w * bpp, w * h * bpp);
-                }
-            } else {
-                baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
-            }
+            // The line keeps the title's size; the image is of what the host texture has.
+            let (tw, th) = (w, h);
+            let (top, w, h, raw) = pass_read(t, key, &tex, [w, h, d], array, bpp);
             let nonzero = raw.chunks_exact(bpp).filter(|p| p.iter().any(|&b| b != 0)).count() as f64 / (w * h * d) as f64;
             let mut slices = String::new();
             if d > 1 {
@@ -2704,7 +2699,8 @@ fn pass_present(resource: This) {
                 }
             }
             write_dump(dir, &name, &out);
-            eprintln!("PASSTEX present={num} key={key:#x} fmt={} {w}x{h} at={:#x} nonzero={nonzero:.4}{slices}{extra} file={name}", info.format, info.memory as usize);
+            let dropped = if top > 0 { format!(" dropped={top} image={w}x{h}") } else { String::new() };
+            eprintln!("PASSTEX present={num} key={key:#x} fmt={} {tw}x{th}{dropped} at={:#x} nonzero={nonzero:.4}{slices}{extra} file={name}", info.format, info.memory as usize);
         }
     });
 }
@@ -2755,11 +2751,44 @@ fn pass_hdr_coverage_excludes_nonfinite_texels_and_ignores_alpha() {
     assert!(stats.ends_with(" finite_nonzero_texels=1 nonfinite_texels=0"));
 }
 
+/// Where title level `mip` of `key` is on its host texture: level `mip - dropped` of one made
+/// without its top `dropped` levels (`BAREMETAL_TEXTURE_DROP_TOP_MIP`, or top levels the title had
+/// not mapped), which has the title level's size. `None` for a level the host texture lacks.
+/// Read by the title's index, such a texture gave the trace the next smaller level, and past its
+/// last level Metal asserted ("Specified mipmap level OOB").
+fn host_level(t: &MetalTitle, key: usize, mip: usize) -> Option<usize> {
+    mip.checked_sub(t.host.dropped_count(key))
+}
+
+/// What `PASSTEX` reads for the image of title texture `key` (`w` x `h`, `d` slices, `bpp` bytes
+/// a texel): the host texture's level 0, each layer of an array in turn (a 3D texture whole).
+/// Returns the title level that is (`NativeHost::top_level`), its size and its texels.
+pub(super) fn pass_read(
+    t: &MetalTitle,
+    key: usize,
+    tex: &<Metal as baremetal_backend::resources::ResourceBackend>::Texture,
+    [w, h, d]: [usize; 3],
+    array: bool,
+    bpp: usize,
+) -> (usize, usize, usize, Vec<u8>) {
+    let (top, w, h) = t.host.top_level(key, w, h);
+    let mut raw = vec![0u8; w * h * d * bpp];
+    if array {
+        for (layer, out) in raw.chunks_exact_mut(w * h * bpp).enumerate() {
+            baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, tex, 0, layer, out, w * bpp, w * h * bpp);
+        }
+    } else {
+        baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
+    }
+    (top, w, h, raw)
+}
+
 /// For a single 2D texture `PASSTEX` decodes no image of (block-compressed ones): the share of
-/// non-zero elements (blocks) in each mip of the host texture, and in the title memory the
-/// host read it from (mips in the tail, which share a block, are left out), so a trace shows
-/// which mips the title had not filled and which the host had not uploaded.
-fn pass_mips(t: &mut MetalTitle, key: usize, info: &super::textures::TextureInfo) -> String {
+/// non-zero elements (blocks) in each mip of the host texture (`-` for a level it was made
+/// without, [`host_level`]), and in the title memory the host read it from (mips in the tail,
+/// which share a block, are left out), so a trace shows which mips the title had not filled and
+/// which the host had not uploaded.
+pub(super) fn pass_mips(t: &mut MetalTitle, key: usize, info: &super::textures::TextureInfo) -> String {
     let l = &info.layout;
     let n = l.desc.element_bytes as usize;
     if info.depth_or_layers > 1 || info.dimension != baremetal_formats::texture::Dimension::Tex2d || n == 0 {
@@ -2773,9 +2802,14 @@ fn pass_mips(t: &mut MetalTitle, key: usize, info: &super::textures::TextureInfo
     let (mut host, mut title) = (Vec::new(), Vec::new());
     for (mip, m) in l.mips.iter().enumerate() {
         let (w, h) = (m.width as usize, m.height as usize);
-        let mut out = vec![0u8; w * h * n];
-        baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, mip, 0, &mut out, w * n, w * h * n);
-        host.push(format!("{:.3}", share(&out)));
+        host.push(host_level(t, key, mip).map_or_else(
+            || "-".to_owned(),
+            |level| {
+                let mut out = vec![0u8; w * h * n];
+                baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, level, 0, &mut out, w * n, w * h * n);
+                format!("{:.3}", share(&out))
+            },
+        ));
         if (mip as u32) < l.first_tail_mip {
             let bytes = super::textures::read_memory(info.memory.wrapping_add(m.offset as usize), (m.pitch * m.rows) as usize * n);
             title.push(format!("{:.3}", share(&bytes)));
@@ -3864,7 +3898,9 @@ fn flow_late_textures(after: u32) {
             let key = named.key;
             let Some(tex) = t.texture_of(key).or_else(|| t.host.texture_at(key)) else { continue };
             let Some(info) = flow_texture_info(t, named) else { continue };
-            let (w, h, depth) = (info.width, info.height, info.depth);
+            // The host texture's level 0 is title level `top` (`NativeHost::top_level`).
+            let (top, w, h) = t.host.top_level(key, info.width, info.height);
+            let depth = info.depth;
             if info.format != 41 || flow_texels([w, h, depth]).is_none() {
                 continue;
             }
@@ -3899,17 +3935,19 @@ fn flow_late_textures(after: u32) {
                 })
                 .collect();
             let n = (w * h * depth) as f64;
-            tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), w, h, depth = format!("depth {depth}"), min, max, zero = zero as f64 / n, one_or_more = one as f64 / n, ?grid, "flow: late texture");
+            tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), w, h, depth = format!("depth {depth}"), dropped = top, min, max, zero = zero as f64 / n, one_or_more = one as f64 / n, ?grid, "flow: late texture");
             // The other levels (a depth pyramid's coarse levels are what large objects are tested
-            // against): each level's range, and its texels where there are 32 or fewer.
+            // against): each level's range, and its texels where there are 32 or fewer. Named by
+            // the title's level; the host's is `top` less.
             let levels = crate::resource::is_resource(key as This)
                 .then(|| crate::resource::texture_info(key as This)).flatten()
                 .map_or(1, |i| i.layout.mips.len().min(12));
             let mut ranges = Vec::new();
-            for mip in 1..levels {
-                let (mw, mh, md) = ((w >> mip).max(1), (h >> mip).max(1), (depth >> mip).max(1));
+            for level in 1..levels.saturating_sub(top) {
+                let mip = level + top;
+                let (mw, mh, md) = ((w >> level).max(1), (h >> level).max(1), (depth >> level).max(1));
                 let mut raw = vec![0u8; mw * mh * md * 4];
-                baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, mip, 0, &mut raw, mw * 4, mw * mh * 4);
+                baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, level, 0, &mut raw, mw * 4, mw * mh * 4);
                 let px: Vec<f32> = raw.chunks_exact(4).map(|p| f32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
                 let lo = px.iter().copied().fold(f32::INFINITY, f32::min);
                 let hi = px.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -4138,7 +4176,9 @@ fn flow_late_draw_textures(after: u32) {
             let key = named.key;
             let Some(tex) = t.texture_of(key).or_else(|| t.host.texture_at(key)) else { continue };
             let Some(info) = flow_texture_info(t, named) else { continue };
-            let (w, h, depth) = (info.width, info.height, info.depth);
+            // The host texture's level 0 is title level `top` (`NativeHost::top_level`).
+            let (top, w, h) = t.host.top_level(key, info.width, info.height);
+            let depth = info.depth;
             let Some((bytes, block)) = crate::resource::element(info.format) else { continue };
             // Depth cannot be read back this way; block formats are source art.
             if block != 1 || matches!(info.format, 19 | 20 | 39 | 40 | 44..=47 | 53 | 55 | 118..=120) || flow_texels([w, h, depth]).is_none() {
@@ -4147,7 +4187,7 @@ fn flow_late_draw_textures(after: u32) {
             let bpp = bytes as usize;
             let mut raw = vec![0u8; w * h * depth * bpp];
             baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
-            tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), format = info.format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(info.format, &raw, bpp), not_finite = ?not_finite(info.format, &raw, bpp), "flow: late draw texture");
+            tracing::info!(after, key = format!("{key:#x}"), at = format!("{:#x}", info.address), format = info.format, w, h, depth = format!("depth {depth}"), dropped = top, stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(info.format, &raw, bpp), not_finite = ?not_finite(info.format, &raw, bpp), "flow: late draw texture");
             if after == 1 {
                 flow_image(info.address as usize, info.format, [w, h, depth], &raw, bpp);
             }

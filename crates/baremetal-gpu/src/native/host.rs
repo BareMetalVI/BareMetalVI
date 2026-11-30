@@ -1674,6 +1674,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.dropped.borrow().get(&key).map_or(0, |&(d, _)| d)
     }
 
+    /// `key`'s host level 0 for a readback, the title's level 0 being `w` x `h`: the title level it
+    /// holds ([`Self::dropped_count`]) and that level's size. Reading the title's size from a
+    /// texture made without its top level filled only a quarter of the image.
+    pub(crate) fn top_level(&self, key: usize, w: usize, h: usize) -> (usize, usize, usize) {
+        let top = self.dropped_count(key);
+        (top, (w >> top).max(1), (h >> top).max(1))
+    }
+
     /// Writes again every heap entry that shows texture `key`, and every entry cleared when the
     /// texture last at that key was given up, from the record the title has there now. Entries
     /// are otherwise written only when the title writes their record or a bound table spans
@@ -4093,6 +4101,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     }
                     if let Some(Res::Texture(t)) = self.resources.borrow().get(&key) {
+                        let (_, w, hh) = self.top_level(key, w, hh);
+                        let mut px = vec![0u8; w * hh];
                         self.backend.read_texture(t, 0, 0, &mut px, w, w * hh);
                         ppm(format!("{key:x}_host.ppm"), w, hh, &grey(&px), false);
                     }
@@ -4113,6 +4123,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     ppm(format!("c{n}_{k}_title.ppm"), w, hh, &px, bgra);
                 }
                 if let Some(Res::Texture(t)) = self.resources.borrow().get(&key) {
+                    let (_, w, hh) = self.top_level(key, w, hh);
+                    let mut px = vec![0u8; w * hh * 4];
                     self.backend.read_texture(t, 0, 0, &mut px, w * 4, w * hh * 4);
                     ppm(format!("c{n}_{k}_host.ppm"), w, hh, &px, bgra);
                 }

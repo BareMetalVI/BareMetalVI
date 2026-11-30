@@ -2532,3 +2532,28 @@ Tests (`baremetal-gpu`): `native::memory::tests::read_mapped_with_coalesces_adja
 `native::textures::tests::mip_aware_probes_catch_tail_and_coarse_mips_in_reverse_mip_layout`,
 `native::textures::tests::read_texture_chunk_coalesces_adjacent_readable_regions`, and
 `native::tests::texture_tests::streamed_mips_across_scattered_pool_pages_upload_each_step_without_whole_rereads`.
+
+## Trace readbacks of textures made without their top levels
+
+With `BAREMETAL_TEXTURE_DROP_TOP_MIP`, a large sampled texture's host texture has no title level 0
+(or levels 0 and 1, or more where the title has not mapped its top levels). Its level 0 holds
+title level `dropped` at that level's size (`NativeHost::dropped_count`). The trace readbacks read
+host textures by the title's level numbers and sizes, so on such a texture:
+
+- `PASSTEX ... mips_nonzero=[..]` read host level `n` for title level `n`. Each level came back
+  about a quarter filled (`0.250`: the next smaller level, read into a buffer of the title level's
+  size), and the last title level was past the host texture's levels. Metal logged "Specified
+  mipmap level OOB" once for each such texture (14 times in one window of a world run on `dev`
+  079c41ed).
+- The `PASSTEX` image, "flow: late texture" and "flow: late draw texture" and the content trace's
+  host image read host level 0 at the title's level 0 size: the image filled a quarter of the
+  buffer, and the statistics counted the rest as zero.
+
+Now each readback maps title level `n` to host level `n - dropped` (`glue::host_level`,
+`NativeHost::top_level`) and reads it at its own size. `mips_nonzero` shows a level the host
+texture lacks as `-`. A `PASSTEX` line of a texture with an image gets
+` dropped=<n> image=<W>x<H>`: the image is title level `n`, the host texture's level 0. The flow
+lines get `dropped`, and "flow: late texture levels" names title levels.
+
+Tests (`baremetal-gpu`): `native::tests::texture_tests::the_pass_trace_reads_each_title_level_where_the_host_texture_has_it`
+and `native::tests::texture_tests::the_pass_trace_image_of_a_texture_without_its_top_level_is_its_level_1`.

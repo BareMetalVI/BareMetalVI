@@ -178,6 +178,60 @@ fn a_texture_made_without_two_levels_gets_the_levels_below() {
     .unwrap();
 }
 
+/// `BAREMETAL_TRACE_PASSES`: `PASSTEX` reads each title level of a block-compressed texture
+/// (`mips_nonzero`) from the host texture. With `BAREMETAL_TEXTURE_DROP_TOP_MIP` the host texture
+/// has no title level 0, so title level `n` is host level `n - 1`. Read by the title's index, every
+/// level came back a quarter filled and the last was past the host texture's levels (Metal: "Specified
+/// mipmap level OOB"). The dropped level shows as `-`.
+#[test]
+fn the_pass_trace_reads_each_title_level_where_the_host_texture_has_it() {
+    use super::super::textures::force_drop_top_mip;
+    let _drop = force_drop_top_mip();
+    let Some(pool) = pool(9380, 64) else { return };
+    // DXGI 71 (BC1) 1024x1024, three levels: large enough to lose its top level.
+    let res = crate::resource::test_texture_at(pool.va(0), (1024, 1024), 3, 71, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    pool.write(0, &vec![0xA5u8; info.layout.size as usize]);
+    let key = res as usize;
+    let line = with_title(|t| {
+        assert!(t.realize(key));
+        assert_eq!(t.host.dropped_count(key), 1, "made without its top level");
+        t.sync_textures();
+        glue::pass_mips(t, key, &info)
+    })
+    .unwrap();
+    glue::resource_released(res);
+    assert!(line.contains(" mips_nonzero=[-,1.000,1.000] "), "{line}");
+}
+
+/// `PASSTEX`'s image of a texture made without its top level is the host texture's level 0 (the
+/// title's level 1), read at its own size. Read at the title's level 0 size, it filled a quarter
+/// of the image and the rest read as zero.
+#[test]
+fn the_pass_trace_image_of_a_texture_without_its_top_level_is_its_level_1() {
+    use super::super::textures::force_drop_top_mip;
+    let _drop = force_drop_top_mip();
+    let Some(pool) = pool(9381, 384) else { return };
+    // DXGI 28 (RGBA8) 1024x1024, two levels.
+    let res = crate::resource::test_texture_at(pool.va(0), (1024, 1024), 2, 28, Swizzle::SW_64KB_D.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    tile(&pool, 0, &info.layout);
+    let key = res as usize;
+    let (top, w, h, raw) = with_title(|t| {
+        assert!(t.realize(key));
+        t.sync_textures();
+        let tex = t.texture_of(key).unwrap();
+        glue::pass_read(t, key, &tex, [1024, 1024, 1], false, 4)
+    })
+    .unwrap();
+    glue::resource_released(res);
+    assert_eq!((top, w, h, raw.len()), (1, 512, 512, 512 * 512 * 4));
+    for (x, y) in [(0, 0), (511, 0), (0, 511), (511, 511), (256, 300)] {
+        let at = (y * w + x) * 4;
+        assert_eq!(raw[at..at + 4], texel(1, x as u32, y as u32), "at {x},{y}");
+    }
+}
+
 /// Held by the tests that count on a texture staying hot: the many submissions of
 /// `a_texture_blank_for_thousands_of_submissions_is_still_probed` and
 /// `hot_textures_cool_by_submissions_even_when_probe_round_is_capped` cool every other test's
