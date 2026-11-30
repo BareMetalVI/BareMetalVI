@@ -2895,6 +2895,300 @@ impl<'a> Lanes<'a> {
         None
     }
 
+    /// Whether `scc` is written by `s_cmp_{eq,lg}` comparing a proved non-zero `WaveIsFirstLane`
+    /// lane mask against 0 (`Some(false)` for `== 0`, `Some(true)` for `!= 0`). Used in lockstep,
+    /// where `lockstep::branches` lowers `s_cbranch_exec{z,nz}` into `s_cmp_{eq,lg} exec, 0`.
+    fn nonzero_first_lane_cmp_scc(&self, scc: Value) -> Option<bool> {
+        let &(b, i) = self.defs.get(&scc)?;
+        let def = &self.p.blocks[b].insts[i];
+        let width = if self.p.wave64 { "64" } else { "32" };
+        let eq = match def.name().strip_prefix("s_cmp_").and_then(|r| r.strip_suffix(width))? {
+            "eq_u" => true,
+            "lg_u" => false,
+            "eq_i" if !self.p.wave64 => true,
+            "lg_i" if !self.p.wave64 => false,
+            _ => return None,
+        };
+        let Fields::Sop { src, .. } = &def.fields else { return None };
+        let code = match src.as_slice() {
+            [Operand::Scalar { code, .. }, z] | [z, Operand::Scalar { code, .. }]
+                if *code != NULL && Self::half_const(z) == Some(0) =>
+            {
+                *code
+            }
+            _ => return None,
+        };
+        let mask = self.key(|r| def.read(r), code)?;
+        self.nonzero_first_lane_mask(mask).then_some(!eq)
+    }
+
+    /// Whether `mask` is `v_cmpx_eq_{i,u}32` / `v_cmp_eq_{i,u}32` comparing `s_ff1_i32(M)` against
+    /// the hardware lane index (`v_mbcnt`) under an `EXEC` (`e_prev`) where `entry_exec ⊆ M ⊆ e_prev`
+    /// and `e_prev ⊆ lane_exec`. When `!p.thread_counts`, every launched wave has `entry_exec != 0`
+    /// (all lanes active), so `k = ctz(M)` is an active lane of `e_prev` with `lane_id[k] == k` and
+    /// bit `k` is guaranteed set in `mask`.
+    fn nonzero_first_lane_mask(&self, mask: (Value, Value)) -> bool {
+        if self.p.thread_counts {
+            return false;
+        }
+        let mask = self.unwrap_mask_copy(mask);
+        let Some(&(b, i)) = self.defs.get(&mask.0) else { return false };
+        if self.p.wave64 && self.defs.get(&mask.1) != Some(&(b, i)) {
+            return false;
+        }
+        let inst = &self.p.blocks[b].insts[i];
+        if !matches!(
+            inst.name(),
+            "v_cmpx_eq_i32" | "v_cmpx_eq_u32" | "v_cmp_eq_i32" | "v_cmp_eq_u32"
+        ) {
+            return false;
+        }
+        let Fields::Valu(v) = &inst.fields else { return false };
+        if v.neg != 0 || v.abs != 0 || v.opsel != 0 || v.sdwa.is_some() || v.dpp.is_some() {
+            return false;
+        }
+        let dst = match v.dst {
+            Some(Operand::Scalar { code, .. }) if code != NULL => code,
+            _ => return false,
+        };
+        if inst.write(Reg::S(dst)) != Some(mask.0)
+            || (self.p.wave64 && inst.write(Reg::S(dst + 1)) != Some(mask.1))
+        {
+            return false;
+        }
+        let (s_code, v_reg) = match v.src.as_slice() {
+            [Operand::Scalar { code, dwords: 1 }, Operand::Vector { reg, dwords: 1 }]
+            | [Operand::Vector { reg, dwords: 1 }, Operand::Scalar { code, dwords: 1 }]
+                if *code != NULL =>
+            {
+                (*code, *reg)
+            }
+            _ => return false,
+        };
+        let Some(e_prev) = self.key(|r| inst.read(r), EXEC) else { return false };
+        let Some(lane_v) = inst.read(Reg::V(v_reg)) else { return false };
+        let Some(idx_v) = inst.read(Reg::S(s_code)) else { return false };
+        if !self.is_lane_id_on(lane_v, e_prev) {
+            return false;
+        }
+        let Some(m) = self.ff1_source_mask(idx_v) else { return false };
+        let Some(entry_exec) = self.key(
+            |r| self.p.inputs.iter().find(|&&(ir, _)| ir == r).map(|&(_, val)| val),
+            EXEC,
+        ) else {
+            return false;
+        };
+        self.mask_covers_entry(m, entry_exec, 0) && self.mask_subset(m, e_prev, 0)
+    }
+
+    /// Unwraps `s_mov_b32` / `s_mov_b64` scalar copies of a mask pair.
+    fn unwrap_mask_copy(&self, mut k: (Value, Value)) -> (Value, Value) {
+        let mov = if self.p.wave64 { "s_mov_b64" } else { "s_mov_b32" };
+        for _ in 0..16 {
+            let Some(&(b, i)) = self.defs.get(&k.0) else { break };
+            if self.p.wave64 && self.defs.get(&k.1) != Some(&(b, i)) {
+                break;
+            }
+            let inst = &self.p.blocks[b].insts[i];
+            if inst.name() != mov {
+                break;
+            }
+            let Fields::Sop { dst: Some(Operand::Scalar { code: d, .. }), src, .. } = &inst.fields
+            else {
+                break;
+            };
+            if inst.write(Reg::S(*d)) != Some(k.0)
+                || (self.p.wave64 && inst.write(Reg::S(*d + 1)) != Some(k.1))
+            {
+                break;
+            }
+            let [Operand::Scalar { code, .. }] = src.as_slice() else { break };
+            if *code == NULL {
+                break;
+            }
+            let Some(next) = self.key(|r| inst.read(r), *code) else { break };
+            k = next;
+        }
+        k
+    }
+
+    /// Whether `lane_v` equals the hardware lane index `0..(wave_size - 1)` in every lane of `e_prev`.
+    fn is_lane_id_on(&self, lane_v: Value, e_prev: (Value, Value)) -> bool {
+        let is_mbcnt_lo = |v: Value| -> Option<(Value, Value)> {
+            let &(b, i) = self.defs.get(&v)?;
+            let inst = &self.p.blocks[b].insts[i];
+            if inst.name() != "v_mbcnt_lo_u32_b32" {
+                return None;
+            }
+            let Fields::Valu(f) = &inst.fields else { return None };
+            if f.neg != 0 || f.abs != 0 || f.opsel != 0 || f.sdwa.is_some() || f.dpp.is_some() {
+                return None;
+            }
+            let [s0, s1] = f.src.as_slice() else { return None };
+            (Self::half_const(s0) == Some(u32::MAX) && Self::half_const(s1) == Some(0))
+                .then(|| self.key(|r| inst.read(r), EXEC))
+                .flatten()
+        };
+        if !self.p.wave64 {
+            return is_mbcnt_lo(lane_v).is_some_and(|e| self.mask_subset(e_prev, e, 0));
+        }
+        let Some(&(b, i)) = self.defs.get(&lane_v) else { return false };
+        let inst = &self.p.blocks[b].insts[i];
+        if inst.name() != "v_mbcnt_hi_u32_b32" {
+            return false;
+        }
+        let Fields::Valu(f) = &inst.fields else { return false };
+        if f.neg != 0 || f.abs != 0 || f.opsel != 0 || f.sdwa.is_some() || f.dpp.is_some() {
+            return false;
+        }
+        let [s0, Operand::Vector { reg, dwords: 1 }] = f.src.as_slice() else { return false };
+        if Self::half_const(s0) != Some(u32::MAX) {
+            return false;
+        }
+        let Some(e_hi) = self.key(|r| inst.read(r), EXEC) else { return false };
+        let Some(lo_v) = inst.read(Reg::V(*reg)) else { return false };
+        let Some(e_lo) = is_mbcnt_lo(lo_v) else { return false };
+        self.mask_subset(e_prev, e_hi, 0) && self.mask_subset(e_prev, e_lo, 0)
+    }
+
+    /// Mask operand `M` when `idx_v` (through `s_mov_b32`) is `s_ff1_i32_b{32,64}(M)`.
+    fn ff1_source_mask(&self, mut idx_v: Value) -> Option<(Value, Value)> {
+        let ff1 = if self.p.wave64 { "s_ff1_i32_b64" } else { "s_ff1_i32_b32" };
+        for _ in 0..16 {
+            let &(b, i) = self.defs.get(&idx_v)?;
+            let inst = &self.p.blocks[b].insts[i];
+            let Fields::Sop { src, .. } = &inst.fields else { return None };
+            match (inst.name(), src.as_slice()) {
+                ("s_mov_b32", [Operand::Scalar { code, .. }]) if *code != NULL => {
+                    idx_v = inst.read(Reg::S(*code))?;
+                }
+                (n, [Operand::Scalar { code, .. }]) if n == ff1 && *code != NULL => {
+                    return self.key(|r| inst.read(r), *code);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Proves `entry_exec ⊆ k` (so `k != 0` on every launched wave).
+    fn mask_covers_entry(&self, k: (Value, Value), entry_exec: (Value, Value), depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let k = self.unwrap_mask_copy(k);
+        if k == entry_exec {
+            return true;
+        }
+        let Some(&(b, i)) = self.defs.get(&k.0) else { return false };
+        if self.p.wave64 && self.defs.get(&k.1) != Some(&(b, i)) {
+            return false;
+        }
+        let inst = &self.p.blocks[b].insts[i];
+        let Fields::Sop { dst: Some(Operand::Scalar { code: d, .. }), src, .. } = &inst.fields
+        else {
+            return false;
+        };
+        if inst.write(Reg::S(*d)) != Some(k.0)
+            || (self.p.wave64 && inst.write(Reg::S(*d + 1)) != Some(k.1))
+        {
+            return false;
+        }
+        let wqm = if self.p.wave64 { "s_wqm_b64" } else { "s_wqm_b32" };
+        let and = if self.p.wave64 { "s_and_b64" } else { "s_and_b32" };
+        let or = if self.p.wave64 { "s_or_b64" } else { "s_or_b32" };
+        match (inst.name(), src.as_slice()) {
+            (n, [Operand::Scalar { code, .. }]) if n == wqm && *code != NULL => {
+                self.key(|r| inst.read(r), *code)
+                    .is_some_and(|x| self.mask_covers_entry(x, entry_exec, depth + 1))
+            }
+            (n, [Operand::Scalar { code: a, .. }, Operand::Scalar { code: c, .. }])
+                if n == and && *a != NULL && *c != NULL =>
+            {
+                let Some(ka) = self.key(|r| inst.read(r), *a) else { return false };
+                let Some(kc) = self.key(|r| inst.read(r), *c) else { return false };
+                self.mask_covers_entry(ka, entry_exec, depth + 1)
+                    && self.mask_covers_entry(kc, entry_exec, depth + 1)
+            }
+            (n, [Operand::Scalar { code: a, .. }, Operand::Scalar { code: c, .. }])
+                if n == or && *a != NULL && *c != NULL =>
+            {
+                let Some(ka) = self.key(|r| inst.read(r), *a) else { return false };
+                let Some(kc) = self.key(|r| inst.read(r), *c) else { return false };
+                self.mask_covers_entry(ka, entry_exec, depth + 1)
+                    || self.mask_covers_entry(kc, entry_exec, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Proves every set bit of `sub` is set in `sup` (`sub ⊆ sup`).
+    fn mask_subset(&self, sub: (Value, Value), sup: (Value, Value), depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let sub = self.unwrap_mask_copy(sub);
+        let sup = self.unwrap_mask_copy(sup);
+        if sub == sup {
+            return true;
+        }
+        let and = if self.p.wave64 { "s_and_b64" } else { "s_and_b32" };
+        let wqm = if self.p.wave64 { "s_wqm_b64" } else { "s_wqm_b32" };
+        if let Some(&(b, i)) = self.defs.get(&sub.0)
+            && (!self.p.wave64 || self.defs.get(&sub.1) == Some(&(b, i)))
+        {
+            let inst = &self.p.blocks[b].insts[i];
+            if inst.name() == and
+                && let Fields::Sop {
+                    dst: Some(Operand::Scalar { code: d, .. }),
+                    src,
+                    ..
+                } = &inst.fields
+                && let [Operand::Scalar { code: a, .. }, Operand::Scalar { code: c, .. }] =
+                    src.as_slice()
+                && *a != NULL
+                && *c != NULL
+                && inst.write(Reg::S(*d)) == Some(sub.0)
+                && (!self.p.wave64 || inst.write(Reg::S(*d + 1)) == Some(sub.1))
+            {
+                if self
+                    .key(|r| inst.read(r), *a)
+                    .is_some_and(|ka| self.mask_subset(ka, sup, depth + 1))
+                {
+                    return true;
+                }
+                if self
+                    .key(|r| inst.read(r), *c)
+                    .is_some_and(|kc| self.mask_subset(kc, sup, depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(&(b, i)) = self.defs.get(&sup.0)
+            && (!self.p.wave64 || self.defs.get(&sup.1) == Some(&(b, i)))
+        {
+            let inst = &self.p.blocks[b].insts[i];
+            if inst.name() == wqm
+                && let Fields::Sop {
+                    dst: Some(Operand::Scalar { code: d, .. }),
+                    src,
+                    ..
+                } = &inst.fields
+                && let [Operand::Scalar { code: a, .. }] = src.as_slice()
+                && *a != NULL
+                && inst.write(Reg::S(*d)) == Some(sup.0)
+                && (!self.p.wave64 || inst.write(Reg::S(*d + 1)) == Some(sup.1))
+                && self
+                    .key(|r| inst.read(r), *a)
+                    .is_some_and(|ka| self.mask_subset(sub, ka, depth + 1))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The per-lane condition under which a block's closing branch is taken.
     fn branch(&mut self, inst: &Inst) -> Bool {
         let exec = self.exec(inst);
@@ -2931,6 +3225,11 @@ impl<'a> Lanes<'a> {
                 };
                 let set = match self.scc_lane.get(&scc) {
                     Some(&m) if !self.lockstep => m,
+                    _ if self.lockstep
+                        && let Some(c) = self.nonzero_first_lane_cmp_scc(scc) =>
+                    {
+                        if c { Bool::TRUE } else { Bool::FALSE }
+                    }
                     _ => {
                         let born = self.born(scc);
                         self.b.atom(Atom::Uniform(scc), born)
