@@ -29,6 +29,8 @@ pub mod guest;
 #[cfg(target_arch = "x86_64")]
 pub mod pool_watch;
 #[cfg(target_arch = "x86_64")]
+pub mod pool_trace;
+#[cfg(target_arch = "x86_64")]
 pub mod lookup_exit;
 pub mod teb;
 pub mod threadctl;
