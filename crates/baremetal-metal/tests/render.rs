@@ -973,6 +973,6 @@ fn a_depth_target_is_read_through_a_blit() {
         assert_eq!(out.iter().any(|&b| b != 0), format == Format::D32Float, "{format:?}");
         out.fill(0);
         assert_eq!(m.debug_read_depth(&depth, &mut out), Some(4), "{format:?}");
-        assert!(out.chunks_exact(4).all(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0.25), "{format:?}");
+        assert!(out.as_chunks::<4>().0.iter().all(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0.25), "{format:?}");
     }
 }

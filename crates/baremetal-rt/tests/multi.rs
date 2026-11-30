@@ -50,7 +50,7 @@ fn images_call_each_other_by_import_pointer_and_getprocaddress() {
     assert!(report_title_imports(&main) > 0);
     arm64::install();
 
-    // SAFETY (for every call): exports of the exe with the arguments they take.
+    // SAFETY: for every call, exports of the exe with the arguments they take.
     let call = |name: &str, x: u64| unsafe { arm64::call_win64(main.export(name).unwrap(), &[x]) };
     // exe -> pb by import table.
     assert_eq!(call("probe_import", 5), 15);

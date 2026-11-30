@@ -49,10 +49,11 @@ fn real_vcruntime140_throws_and_catches() {
     // SAFETY: bound images.
     assert!(unsafe { baremetal_loader::native::attach_dll(r, 1, 1) });
 
-    // SAFETY (for every call): exports of the test images with the arguments they take.
+    // SAFETY: for every call, exports of the test images with the arguments they take.
     let call = |name: &str, args: &[u64]| unsafe { arm64::call_win64(main.export(name).unwrap(), args) } as u32 as i32;
     let log_of = |name: &str, args: &[u64]| -> (i32, Vec<i32>) {
         let (reset, get) = (l.export("vc_log_reset").unwrap(), l.export("vc_log_get").unwrap());
+        // SAFETY: the test runtime's log exports; `get` takes a pointer to 64 words.
         unsafe {
             arm64::call_win64(reset, &[]);
             let r = call(name, args);

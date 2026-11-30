@@ -1371,7 +1371,6 @@ fn depth_plane_srvs_and_render_sampled_twins_read_compute_and_depth_writes() {
 #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_draw_with_no_render_target_is_dropped_alone() {
     let Some(h) = host() else { return };
-    const W: usize = 16;
     let pool = Pool::new(&h, 2);
     pool.write(
         0,
@@ -2041,7 +2040,7 @@ fn an_indirect_mesh_reads_a_record_written_earlier_on_the_gpu() {
     l.copy_buffer_region(pool.va(64), pool.va(128), 12);
     l.set_graphics_pipeline(&pso, Topology::Triangles);
     l.set_graphics_root_constants(0, &[0f32, 1., 0., 1.].map(f32::to_bits));
-    l.set_render_targets(&[color.clone()], None);
+    l.set_render_targets(std::slice::from_ref(&color), None);
     l.clear_render_target(&color, [0.; 4]);
     l.set_vertex_buffer(0, 0xDEAD_0000);
     l.set_index_buffer(0xDEAD_0000, true);
@@ -2053,7 +2052,7 @@ fn an_indirect_mesh_reads_a_record_written_earlier_on_the_gpu() {
     let mut pixels = vec![0u8; 16 * 16 * 4];
     h.backend.read_texture(&color, 0, 0, &mut pixels, 64, 0);
     assert!(
-        pixels.chunks_exact(4).all(|p| p == [0, 255, 0, 255]),
+        pixels.as_chunks::<4>().0.iter().all(|p| *p == [0, 255, 0, 255]),
         "center {:?}",
         &pixels[544..548]
     );

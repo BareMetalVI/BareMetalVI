@@ -170,7 +170,8 @@ mod tests {
     }
 }
 
-/// A decoded masked store, enough to redo it with plain stores.
+/// A decoded masked store, enough to redo it with plain stores. The patch is Windows-only.
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Store {
     /// Instruction length in bytes.
@@ -194,6 +195,7 @@ pub(crate) struct Store {
     pub plain: Option<(u8, u8, u8, u8, u8)>,
 }
 
+#[cfg(any(windows, test))]
 impl Store {
     fn lanes(&self) -> usize {
         match (self.ymm, self.wide_lanes) {
@@ -202,6 +204,7 @@ impl Store {
             (false, true) => 2,
         }
     }
+    #[cfg(windows)]
     fn lane_bytes(&self) -> u8 {
         if self.wide_lanes { 8 } else { 4 }
     }
@@ -210,6 +213,7 @@ impl Store {
         self.modrm >> 6 == 0 && self.modrm & 7 == 5
     }
     /// A SIB with no base (mod 0, base 5): an absolute disp32.
+    #[cfg(windows)]
     fn no_base(&self) -> bool {
         self.modrm >> 6 == 0 && self.sib.is_some_and(|s| s & 7 == 5)
     }
@@ -220,6 +224,7 @@ impl Store {
 }
 
 /// Decodes the whole masked store at `at`: its operands and length.
+#[cfg(any(windows, test))]
 pub(crate) fn decode_store(code: &[u8], at: usize) -> Option<Store> {
     let (kind, ymm) = decode(code, at)?;
     let (b1, b2, modrm) = (code[at + 1], code[at + 2], code[at + 4]);
@@ -273,12 +278,14 @@ pub(crate) fn decode_store(code: &[u8], at: usize) -> Option<Store> {
 }
 
 /// Bytes the stack moves before the trampoline's `lea`: rax, rcx, flags.
+#[cfg(windows)]
 const PUSHED: i32 = 24;
 
 /// The trampoline for `s`, placed at `at`, for the store at `site`: the
 /// same stores done one lane at a time with plain `mov`s (which Rosetta
 /// can resume after a fault), then a jump back past the store. Flags,
 /// rax, rcx and the vector registers are kept.
+#[cfg(windows)]
 pub(crate) fn trampoline(s: &Store, site: u64, at: u64) -> Option<Vec<u8>> {
     let mut c = vec![0x50, 0x51, 0x9c]; // push rax; push rcx; pushfq
     // lea rax, [operand]
@@ -364,6 +371,7 @@ pub(crate) fn trampoline(s: &Store, site: u64, at: u64) -> Option<Vec<u8>> {
 }
 
 /// Restores flags, rcx and rax, and jumps back past the store.
+#[cfg(windows)]
 fn tail(mut c: Vec<u8>, site: u64, len: usize, at: u64) -> Option<Vec<u8>> {
     c.extend_from_slice(&[0x9d, 0x59, 0x58]); // popfq; pop rcx; pop rax
     let back = (site as i64) + len as i64;
@@ -375,6 +383,7 @@ fn tail(mut c: Vec<u8>, site: u64, len: usize, at: u64) -> Option<Vec<u8>> {
 
 /// The bytes that replace the store at `site`: a jump to `to`, then
 /// `nop`s to the store's length.
+#[cfg(any(windows, test))]
 pub(crate) fn jump(site: u64, len: usize, to: u64) -> Option<Vec<u8>> {
     let rel = i32::try_from(to as i64 - (site as i64 + 5)).ok()?;
     let mut c = vec![0xe9];

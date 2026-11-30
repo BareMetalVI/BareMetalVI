@@ -116,6 +116,10 @@ jobs:
 
       - name: Clippy for the Windows target, the merge gate
         run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings
+      # The runner's own target (arm64 macOS): the native host's code, which the Windows build
+      # leaves out (#514).
+      - name: Clippy (macOS host)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
     name: Tests (no GPU, no converter)

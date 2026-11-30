@@ -77,7 +77,7 @@ pub use run::{
 /// a test starts calls the thread callbacks of every image another test registered, and that test
 /// may unmap the image or free what its callbacks write to. `run_entry` sets the write watch's
 /// image range, which decides what the watch's tests count as a site.
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) fn title_state_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())

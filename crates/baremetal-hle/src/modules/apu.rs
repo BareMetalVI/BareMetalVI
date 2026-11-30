@@ -24,6 +24,7 @@ use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 #[cfg(not(windows))]
 use crate::host_posix::{CloseHandle, CreateEventW, SetEvent};
 #[cfg(not(windows))]
+#[allow(clippy::upper_case_acronyms)] // the Windows name, as `windows_sys` spells it
 type HANDLE = *mut c_void;
 
 use super::xasync::E_INVALIDARG;
@@ -152,6 +153,7 @@ fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
     c.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg_attr(not(windows), allow(unused_unsafe, reason = "the POSIX host's event functions are safe Rust"))]
 pub extern "system" fn XApuConnect(
     input: *const ConnectInput,
     output: *mut ConnectOutput,
@@ -232,6 +234,7 @@ pub extern "system" fn XApuConnect(
     S_OK
 }
 
+#[cfg_attr(not(windows), allow(unused_unsafe, reason = "the POSIX host's event functions are safe Rust"))]
 pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     if handle.is_null() {
         return E_INVALIDARG;
@@ -247,6 +250,7 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     S_OK
 }
 
+#[cfg_attr(not(windows), allow(unused_unsafe, reason = "the POSIX host's event functions are safe Rust"))]
 pub extern "system" fn XApuEnqueueCommand(
     handle: *mut Connection,
     command: *const CommandId,

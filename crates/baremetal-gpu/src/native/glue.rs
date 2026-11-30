@@ -1041,10 +1041,10 @@ fn write_dump(dir: &str, name: &str, bytes: &[u8]) -> bool {
     static WARNED: AtomicBool = AtomicBool::new(false);
     let dir = std::path::Path::new(dir);
     let result = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(name), bytes));
-    if let Err(e) = &result {
-        if !WARNED.swap(true, Ordering::Relaxed) {
-            tracing::warn!(error = %e, "dump image {} not written (later failures are not logged)", dir.join(name).display());
-        }
+    if let Err(e) = &result
+        && !WARNED.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!(error = %e, "dump image {} not written (later failures are not logged)", dir.join(name).display());
     }
     result.is_ok()
 }
@@ -1139,7 +1139,7 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                 let mut raw = vec![0u8; w * h * 4];
                 baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * 4, w * h * 4);
                 let (mut sum, mut max) = ([0f64; 2], [0f32; 2]);
-                for (i, p) in raw.chunks_exact(2).enumerate() {
+                for (i, p) in raw.as_chunks::<2>().0.iter().enumerate() {
                     let v = half(p[0], p[1]).abs();
                     if v.is_finite() {
                         sum[i % 2] += f64::from(v);
@@ -1583,6 +1583,7 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
     {
         // Copy `s` -> `d` while `TITLE` is held: queues `(d, cbv_record)`.
         let _defer = TestDeferGuard::enter();
+        // SAFETY: `s` and `d` are disjoint 32-byte slots of `slots`, which outlives the test.
         unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, 32) };
         mirror_ranges(&[(d, 1, 32)]);
         assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d));
@@ -1599,6 +1600,9 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
         holder.join().unwrap();
     }
 
+    // SAFETY: `d` is a 32-byte slot of `slots`, which is still alive.
+
+    // SAFETY: `d` is a 32-byte slot of `slots`, which is still alive.
     let old_record = unsafe { std::ptr::read_unaligned(d as *const [u8; 12]) };
     with_title(|t| {
         assert_eq!(t.host.mirrored_record(d), Some(old_record));
@@ -1722,6 +1726,7 @@ fn placed_cover_survives_concurrent_sync_dirty_until_sweep_and_skips_overwritten
 
     {
         let _defer = TestDeferGuard::enter();
+        // SAFETY: `s` and `d` are disjoint 32-byte slots of `slots`, which outlives the test.
         unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, 32) };
         mirror_ranges(&[(d, 1, 32)]);
         crate::descriptor::create_placed_srv(std::ptr::null_mut(), &old_res, &old_srv, d);
@@ -1732,6 +1737,9 @@ fn placed_cover_survives_concurrent_sync_dirty_until_sweep_and_skips_overwritten
         holder.join().unwrap();
     }
 
+    // SAFETY: `d` is a 32-byte slot of `slots`, which is still alive.
+
+    // SAFETY: `d` is a 32-byte slot of `slots`, which is still alive.
     let old_record = unsafe { std::ptr::read_unaligned(d as *const [u8; 12]) };
     with_title(|t| {
         assert_eq!(t.host.mirrored_record(d), Some(old_record));
@@ -1861,7 +1869,7 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
         }
     }
     let n = N.fetch_add(1, Ordering::Relaxed);
-    if n % every != 0 || n / every >= 12 {
+    if !n.is_multiple_of(every) || n / every >= 12 {
         return;
     }
     let shaders = stage_hashes(l.pipeline);
@@ -2133,7 +2141,7 @@ pub(crate) fn clear_rtv(this: This, handle: u64, color: [f32; 4], rects: &[crate
 fn trace_clear_dsv(flags: u32, depth: f32) {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    if n < 6 || (n % 40 == 0 && n < 3000) {
+    if n < 6 || (n.is_multiple_of(40) && n < 3000) {
         tracing::info!(flags, depth, n, "ClearDepthStencilView");
     }
 }
@@ -2169,11 +2177,14 @@ pub(crate) fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil
     });
 }
 
+/// A shader-visible heap in [`HEAPS`]: start, end, samplers, count, and whether it owns its memory.
+type HeapRange = (u64, u64, bool, usize, bool);
+
 /// Shader-visible descriptor heaps by address range: start, end, sampler heap, count. The host
 /// heap is made when a list first names the heap, from what the title wrote by then.
 /// The title's shader-visible heaps: start, end, samplers, count, and whether the heap object
 /// owns the descriptor memory (the title did not place it).
-static HEAPS: RwLock<Vec<(u64, u64, bool, usize, bool)>> = RwLock::new(Vec::new());
+static HEAPS: RwLock<Vec<HeapRange>> = RwLock::new(Vec::new());
 
 pub(crate) fn heap_created(start: u64, samplers: bool, count: usize, owned: bool) {
     let step = if samplers { 16 } else { 32 };
@@ -2956,21 +2967,21 @@ fn pass_present(resource: This) {
                     let rgb: Vec<[f32; 3]> = raw.chunks_exact(bpp).map(|p| decode_hdr(info.format, p)).collect();
                     // Keep the existing raw half-component count, including alpha.
                     let infnan16 = if info.format == 10 {
-                        raw.chunks_exact(2).filter(|p| u16::from_le_bytes([p[0], p[1]]) & 0x7c00 == 0x7c00).count()
+                        raw.as_chunks::<2>().0.iter().filter(|p| u16::from_le_bytes([p[0], p[1]]) & 0x7c00 == 0x7c00).count()
                     } else {
                         0
                     };
                     extra = pass_hdr_stats(&rgb, infnan16);
                     // A few texels of 32-bit floats (exposure and histogram results): every channel, alpha too.
                     if info.format == 2 && w * h <= 16 {
-                        let v: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                        let v: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
                         extra += &format!(" values={v:?}");
                     }
                     out.extend(rgb.iter().flat_map(|c| c.map(|v| if v.is_finite() && v > 0.0 { ((v / (1.0 + v)).sqrt() * 255.0) as u8 } else { 0 })));
                 }
                 28 | 29 | 87 | 91 => {
                     let bgra = matches!(info.format, 87 | 91);
-                    out.extend(raw.chunks_exact(4).flat_map(|p| if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] }));
+                    out.extend(raw.as_chunks::<4>().0.iter().flat_map(|p| if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] }));
                 }
                 _ => {
                     // Any other: the low byte of up to three channels, as grey or colour.
@@ -3543,6 +3554,7 @@ pub fn prepare_compute(
 
 /// Makes title pipeline `key` the compute pipeline of a pre-translated DXIL container with the
 /// given group size (what a translated shader's pipeline is made of); for diagnostics and tests.
+#[cfg(test)]
 pub fn install_compute_pipeline(key: usize, dxil: &[u8], threads: [usize; 3]) -> Result<(), String> {
     with_title(|t| {
         let pso = t.host.compute_pipeline(dxil, threads)?;
@@ -3850,6 +3862,11 @@ pub(crate) fn refuse_mesh(reason: super::title::MeshRefusal, indirect: bool) {
     MESH_COUNTS[i].fetch_add(1, Ordering::Relaxed);
 }
 
+/// A direct mesh dispatch (`DispatchMesh`, or `DispatchMeshX` without an argument address): the
+/// bound mesh pipeline runs `[x, y, z]` groups, as an indirect one runs its record's (#353). With
+/// no mesh pipeline it is dropped for the reason `graphics` gives, and counted in the frame line's
+/// `mesh=` as before.
+///
 /// Mesh work uses graphics root arguments and targets, with counts kept on the GPU for indirect work.
 pub(crate) fn dispatch_mesh(this: This, groups: [u32; 3], record: Option<u64>) {
     dispatch_mesh_from(this, groups, record, None, (0, 1));
@@ -3895,7 +3912,7 @@ fn trace_mesh_counts(groups: [u32; 3], record: Option<u64>, count: Option<(u64, 
     if n <= 24 {
         tracing::info!(n, ?asked, record = record.map(|r| format!("{r:#x}")), count_value = ?limit, index = count.map(|c| c.1), "mesh dispatch asked");
     }
-    if n % 20_000 == 0 {
+    if n.is_multiple_of(20_000) {
         tracing::info!(
             dispatches = n,
             no_groups = EMPTY.load(Ordering::Relaxed),
@@ -4190,7 +4207,7 @@ fn flow_late_textures(after: u32) {
             }
             let mut raw = vec![0u8; w * h * depth * 4];
             baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * 4, w * h * 4);
-            let px: Vec<f32> = raw.chunks_exact(4).map(|p| f32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
+            let px: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|p| f32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
             let (mut min, mut max, mut zero, mut one) = (f32::INFINITY, f32::NEG_INFINITY, 0usize, 0usize);
             for &v in &px {
                 min = min.min(v);
@@ -4233,7 +4250,7 @@ fn flow_late_textures(after: u32) {
                 let (mw, mh, md) = ((w >> level).max(1), (h >> level).max(1), (depth >> level).max(1));
                 let mut raw = vec![0u8; mw * mh * md * 4];
                 baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, level, 0, &mut raw, mw * 4, mw * mh * 4);
-                let px: Vec<f32> = raw.chunks_exact(4).map(|p| f32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
+                let px: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|p| f32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
                 let lo = px.iter().copied().fold(f32::INFINITY, f32::min);
                 let hi = px.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let zero = px.iter().filter(|v| **v == 0.0).count() as f64 / px.len().max(1) as f64;
@@ -4274,7 +4291,7 @@ fn flow_buffer_words(hashes: &[String], views: &[String], limit: u64) {
         }
         let mut bytes = vec![0u8; len.min(384) as usize];
         if super::safe_read(at as *const u8, &mut bytes) {
-            let words: Vec<String> = bytes.chunks_exact(4).map(|b| format!("{:08x}", u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect();
+            let words: Vec<String> = bytes.as_chunks::<4>().0.iter().map(|b| format!("{:08x}", u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect();
             tracing::info!(shader = ?hashes, view = name, at = format!("{at:#x}"), words = words.join(" "), "flow: buffer words");
         }
     }
@@ -4453,7 +4470,7 @@ fn flow_late_draw_textures(after: u32) {
         };
         let not_finite = |format: u32, raw: &[u8], bpp: usize| match format {
             // Half floats by their bits: `decode_hdr` folds infinities.
-            10 => Some(raw.chunks_exact(2).filter(|p| u16::from_le_bytes([p[0], p[1]]) & 0x7c00 == 0x7c00).count()),
+            10 => Some(raw.as_chunks::<2>().0.iter().filter(|p| u16::from_le_bytes([p[0], p[1]]) & 0x7c00 == 0x7c00).count()),
             26 => Some(raw.chunks_exact(bpp).flat_map(|p| decode_hdr(format, p)).filter(|v| !v.is_finite()).count()),
             _ => None,
         };
@@ -4476,7 +4493,7 @@ fn flow_late_draw_textures(after: u32) {
             }
             // The title's material number is the low five bits of a G-buffer target's alpha.
             if after == 1 && matches!(info.format, 28 | 29) && w * h > 1 << 16 {
-                tracing::info!(key = format!("{key:#x}"), format = info.format, alpha = top_values(raw.chunks_exact(4).map(|p| u64::from(p[3]))), alpha_low5 = top_values(raw.chunks_exact(4).map(|p| u64::from(p[3] & 31))), "flow: late draw texture alpha");
+                tracing::info!(key = format!("{key:#x}"), format = info.format, alpha = top_values(raw.as_chunks::<4>().0.iter().map(|p| u64::from(p[3]))), alpha_low5 = top_values(raw.as_chunks::<4>().0.iter().map(|p| u64::from(p[3] & 31))), "flow: late draw texture alpha");
             }
             if after == 1 && depth == 1 && matches!(info.format, 10) && w * h > 1 << 16 {
                 tracing::info!(key = format!("{key:#x}"), w, h, grid = ?texel_grid(w, h, |i| raw[i * bpp..][..bpp].iter().any(|&b| b != 0)), "flow: late draw texture where not zero");
@@ -5167,7 +5184,9 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool, one:
     let spent = frame_left().is_zero();
     if spent && rect && !g.vs_source.rect_ready() {
         let s = g.vs_source.clone();
-        put_off(format!("{} rect", s.hash), move || drop(s.native_rect()));
+        put_off(format!("{} rect", s.hash), move || {
+            let _ = s.native_rect();
+        });
         return Pipe::Refused(why::PUT_OFF_TRANSLATION);
     }
     let rect_vs = if rect {
@@ -5319,7 +5338,7 @@ fn trace_compute_root(t: &MetalTitle, l: &MetalList, groups: [u32; 3]) {
             Some(super::list::Root::View(address)) => {
                 let mut bytes = [0u8; 32];
                 let read = super::safe_read(*address as *const u8, &mut bytes);
-                let head: Vec<String> = bytes.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
+                let head: Vec<String> = bytes.as_chunks::<4>().0.iter().map(|c| format!("{:08x}", u32::from_le_bytes(*c))).collect();
                 tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, address = format!("{address:#x}"), mapped = memory.resolve(*address, 32).is_some(), read, ?head, "compute root");
             }
             Some(super::list::Root::Table(_, index)) => tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, table = index, "compute root"),
@@ -5380,7 +5399,7 @@ fn skipping() -> Option<&'static [String]> {
         let v = baremetal_core::switches::SKIP_DRAWS.var().unwrap_or_default();
         (skip_hashes(&v), baremetal_core::switch_on!(baremetal_core::switches::SKIP_DRAWS_ALTERNATE))
     });
-    (!hashes.is_empty() && (!alternate || PRESENTS.load(Ordering::Relaxed) % 2 == 0)).then_some(&hashes[..])
+    (!hashes.is_empty() && (!alternate || PRESENTS.load(Ordering::Relaxed).is_multiple_of(2))).then_some(&hashes[..])
 }
 
 /// The 16-digit hex hashes of a comma list, lower case; anything else is left out.
@@ -5485,7 +5504,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
         static START: OnceLock<std::time::Instant> = OnceLock::new();
         let late = START.get_or_init(std::time::Instant::now).elapsed().as_secs() >= 26;
         let n = N.fetch_add(1, Ordering::Relaxed);
-        if n < 8 || (late && n % 7 == 0 && n < 4000) {
+        if n < 8 || (late && n.is_multiple_of(7) && n < 4000) {
             with_list(this, |_, l| {
                 let mut head = [0u8; 72];
                 let at = l.list.vertex_buffer_address(0);
@@ -5511,13 +5530,13 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
             if rect && baremetal_core::switch_on!(baremetal_core::switches::TRACE_RECTS) {
                 static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
                 let mut seen = SEEN.lock().unwrap();
-                if seen.iter().filter(|&&p| p == l.pipeline as usize).count() < 3 {
-                    seen.push(l.pipeline as usize);
+                if seen.iter().filter(|&&p| p == l.pipeline).count() < 3 {
+                    seen.push(l.pipeline);
                     let stride = l.strides.first().copied().unwrap_or(0) as usize;
                     let mut head = vec![0u8; (stride * 3).clamp(12, 192)];
                     let at = l.list.vertex_buffer_address(0).map(|a| a + (first as u64) * stride as u64);
                     let ok = at.is_some_and(|a| super::safe_read(a as *const u8, &mut head));
-                    let floats: Vec<f32> = head.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+                    let floats: Vec<f32> = head.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
                     tracing::info!(pipeline = ?l.pipeline, vertices, first, strides = ?l.strides, ok, ?floats, "rect draw");
                 }
             }
@@ -5538,11 +5557,6 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
         }
     });
 }
-
-/// A direct mesh dispatch (`DispatchMesh`, or `DispatchMeshX` without an argument address): the
-/// bound mesh pipeline runs `[x, y, z]` groups, as an indirect one runs its record's (#353). With
-/// no mesh pipeline it is dropped for the reason `graphics` gives, and counted in the frame line's
-/// `mesh=` as before.
 
 pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     RECORDED.fetch_add(1, Ordering::Relaxed);
@@ -5662,13 +5676,13 @@ pub(crate) fn execute_indirect(
                             if crate::list::trace_dispatch_flags() {
                                 static SEEN: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
                                 let mut seen = SEEN.lock().unwrap();
-                                let key = (l.pipeline as usize, count.is_some());
+                                let key = (l.pipeline, count.is_some());
                                 if seen.iter().filter(|k| **k == key).count() < 3 {
                                     seen.push(key);
                                     // What title memory holds now, not what the GPU will read.
                                     let now: Vec<u32> = super::textures::read_memory(at(i) as *const u8, 12)
-                                        .chunks_exact(4)
-                                        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                                        .as_chunks::<4>().0.iter()
+                                        .map(|w| u32::from_le_bytes(*w))
                                         .collect();
                                     tracing::warn!(shader = ?stage_hashes(l.pipeline), ?command, counted = count.is_some(), stride, record = format_args!("{:#x}", at(i)), ?now, "an indirect dispatch (the first three of each pipeline)");
                                 }
@@ -5993,7 +6007,9 @@ fn copied(t: &mut MetalTitle, what: &str, src: This, dst: Option<This>) {
         trace_bump(d as usize, 0);
     }
     if tracing_targets() {
-        static KINDS: Mutex<Vec<(String, Option<baremetal_backend::resources::Format>, Option<baremetal_backend::resources::Format>)>> = Mutex::new(Vec::new());
+        // What was copied, and the source and destination formats.
+        type Kind = (String, Option<baremetal_backend::resources::Format>, Option<baremetal_backend::resources::Format>);
+        static KINDS: Mutex<Vec<Kind>> = Mutex::new(Vec::new());
         let kind = (what.to_owned(), t.format_of(src as usize), dst.and_then(|d| t.format_of(d as usize)));
         let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
         if !kinds.contains(&kind) {
@@ -6340,6 +6356,7 @@ pub(crate) fn locked<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Counters of the host for tests and the frame line.
+#[cfg(test)]
 pub fn stats() -> Option<super::title::Stats> {
     with_title(|t| t.stats.clone())
 }

@@ -18,6 +18,10 @@ type LibBytes = unsafe extern "C" fn(*const c_void, *mut u8) -> usize;
 type ErrCode = unsafe extern "C" fn(*mut c_void) -> u32;
 type SetEntry = unsafe extern "C" fn(*mut c_void, *const c_char);
 type Payload = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+
+/// A resource's place in the top-level argument buffer: (resource type, space, register, byte
+/// offset, size), as [`Msc::locations`] gives it.
+pub type ResourceLocation = (u32, u32, u32, u32, u64);
 type MakeSignature = unsafe extern "C" fn(*const Descriptor, *mut *mut c_void) -> *mut c_void;
 type SetSignature = unsafe extern "C" fn(*mut c_void, *const c_void);
 type SetFlags = unsafe extern "C" fn(*mut c_void, u32);
@@ -376,7 +380,7 @@ impl Msc {
 
     /// Where the converter lays out `l` in the top-level argument buffer: (resource type, space,
     /// register, byte offset, size) per resource, as `IRRootSignatureGetResourceLocations` gives.
-    pub fn locations(&self, l: &RootLayout) -> Result<Vec<(u32, u32, u32, u32, u64)>, ConvError> {
+    pub fn locations(&self, l: &RootLayout) -> Result<Vec<ResourceLocation>, ConvError> {
         let h = self.h;
         // SAFETY: the converter's documented C API; the signature is destroyed below.
         unsafe {
@@ -709,8 +713,8 @@ impl Msc {
 fn decode_mesh_cache(bytes: &[u8], wanted: i32) -> Option<(MeshStage, Vec<u8>)> {
     let words: Vec<u32> = bytes
         .get(..36)?
-        .chunks_exact(4)
-        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .as_chunks::<4>().0.iter()
+        .map(|w| u32::from_le_bytes(*w))
         .collect();
     if words[0] != wanted as u32 || words[5..8].contains(&0) {
         return None;

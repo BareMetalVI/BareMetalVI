@@ -1880,7 +1880,7 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// The resource heap `SetDescriptorHeaps` bound last: the one a shader that takes views
     /// from the heap at indices it computes reads.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn resource_heap(&self) -> Option<&Rc<NativeHeap<B>>> {
         self.state.heaps.0.as_ref()
     }
@@ -2644,7 +2644,7 @@ mod cap_tests {
         let after = capped();
         assert!(after[Capped::Dispatch as usize] >= before[Capped::Dispatch as usize] + 3);
         assert!(after[Capped::Draw as usize] >= before[Capped::Draw as usize] + 3);
-        assert!(after[Capped::Mesh as usize] >= before[Capped::Mesh as usize] + 1);
+        assert!(after[Capped::Mesh as usize] > before[Capped::Mesh as usize]);
     }
 
     #[test]

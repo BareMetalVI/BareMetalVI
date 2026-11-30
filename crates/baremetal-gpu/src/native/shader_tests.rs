@@ -245,7 +245,7 @@ fn render_pipelines_come_from_the_translated_shaders_and_the_streams_state() {
     // and a later use picks it up.
     t.compile_wait = std::time::Duration::ZERO;
     let mut asks = 0;
-    let pipe = loop {
+    let _pipe = loop {
         let pipe = t.render_pipe(&vs, Some(&ps), &g, "tri");
         if matches!(pipe, Pipe::Render(..)) {
             break pipe;
@@ -339,8 +339,8 @@ fn known_16bit_halves_draw_across_mix_pack_joins_and_odd_compressed_exports() {
         super::run(&t.host, &[&list]);
         let mut raw = [0u8; 8 * 8 * 4];
         t.host.backend.read_texture(&color, 0, 0, &mut raw, 8 * 4, 0);
-        for px in raw.chunks_exact(4) {
-            assert_eq!(px, want, "s0={s0}");
+        for px in raw.as_chunks::<4>().0 {
+            assert_eq!(*px, want, "s0={s0}");
         }
     }
 }

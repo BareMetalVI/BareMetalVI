@@ -73,6 +73,7 @@ impl Ambient {
             return Ok(texture.clone());
         }
         // The kernels skip these reads when the corresponding input is absent.
+        // SAFETY: plain sizes; Metal validates them at creation.
         let desc = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 MTLPixelFormat::R32Float,

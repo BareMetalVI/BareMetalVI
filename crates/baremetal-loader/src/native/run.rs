@@ -67,6 +67,7 @@ fn disabled_set() -> std::sync::MutexGuard<'static, Vec<usize>> {
     DISABLED_THREAD_CALLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(target_arch = "x86_64")]
 pub(super) fn forget_image(base: usize) {
     disabled_set().retain(|&b| b != base);
     notices().retain(|n| n.base != base);

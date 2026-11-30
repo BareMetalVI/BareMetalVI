@@ -1021,7 +1021,7 @@ fn a_pixel_program_writes_compressed_16bit_halves_to_integer_targets() {
     let mut p4 = [0u8; 8 * 8 * 8];
     t.host.backend.read_texture(&u4, 0, 0, &mut p4, 8 * 8, 0);
     let px4: Vec<[u16; 4]> = p4
-        .chunks_exact(8)
+        .as_chunks::<8>().0.iter()
         .map(|c| {
             [
                 u16::from_le_bytes([c[0], c[1]]),
@@ -1036,7 +1036,7 @@ fn a_pixel_program_writes_compressed_16bit_halves_to_integer_targets() {
     let mut p1 = [0u8; 8 * 8 * 2];
     t.host.backend.read_texture(&u1, 0, 0, &mut p1, 8 * 2, 0);
     let px1: Vec<u16> = p1
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     assert!(px1.iter().all(|&p| p == 0x8055), "{px1:x?}");
@@ -1083,7 +1083,7 @@ fn exported_input(ena: u32, v: u32) -> Option<Vec<u32>> {
 #[cfg_attr(not(feature = "gpu-tests"), ignore = "needs GPU + MSC: run with --features gpu-tests")]
 fn a_pixel_program_reads_its_fixed_point_position_where_the_register_image_says() {
     let Some(words) = exported_input(0x8080, 1) else { return };
-    let want: Vec<u32> = (0..64u32).map(|i| i % 8 | (i / 8) << 16).collect();
+    let want: Vec<u32> = (0..64u32).map(|i| (i % 8) | ((i / 8) << 16)).collect();
     assert_eq!(words, want);
 }
 
@@ -1169,7 +1169,7 @@ fn pull_model_barycentrics_and_pixel_pos_w_match_perspective_weights() {
         super::run(&t.host, &[&list]);
         let mut raw = [0u8; 8 * 8 * 16];
         t.host.backend.read_texture(&out, 0, 0, &mut raw, 8 * 16, 0);
-        for (n, texel) in raw.chunks_exact(16).enumerate() {
+        for (n, texel) in raw.as_chunks::<16>().0.iter().enumerate() {
             let got: [f32; 4] = std::array::from_fn(|k| {
                 f32::from_le_bytes(texel[k * 4..k * 4 + 4].try_into().unwrap())
             });
@@ -1333,7 +1333,7 @@ mod over_limit {
     /// differ from pixel to pixel.
     fn covered(bytes: &[u8]) -> Vec<bool> {
         let pixels: Vec<[f32; 4]> = bytes
-            .chunks_exact(16)
+            .as_chunks::<16>().0.iter()
             .map(|p| std::array::from_fn(|c| f32::from_le_bytes(p[4 * c..4 * c + 4].try_into().unwrap())))
             .collect();
         assert!(pixels.iter().flatten().all(|v| v.is_finite()));
@@ -1350,7 +1350,7 @@ mod over_limit {
         let covered = covered(&bytes);
         let count = covered.iter().filter(|c| **c).count();
         assert!((120..=160).contains(&count), "the grid covers 4/7 of the target: {count} of 256 pixels");
-        let distinct: std::collections::HashSet<&[u8]> = bytes.chunks_exact(16).collect();
+        let distinct: std::collections::HashSet<&[u8; 16]> = bytes.as_chunks::<16>().0.iter().collect();
         assert!(distinct.len() > count / 2, "interpolated values differ: {} distinct", distinct.len());
         bytes
     }
@@ -1464,7 +1464,7 @@ mod over_limit {
         let passes: Vec<&HostShader> = l.passes.iter().map(|p| &**p).collect();
         let ps = l.pixel.as_deref().unwrap();
         let state = Graphics::guess_base().for_draw(vec![Format::Rgba32Float], None, vec![], &[], false);
-        let mut made = |t: &mut Title<Metal>, passes: &[&HostShader]| match t.render_pipe_passes(passes[0], &passes[1..], Some(ps), &state, "passes") {
+        let made = |t: &mut Title<Metal>, passes: &[&HostShader]| match t.render_pipe_passes(passes[0], &passes[1..], Some(ps), &state, "passes") {
             Pipe::Render(pso, _) => pso.mesh_passes(),
             _ => panic!("{:?}", t.shaders),
         };

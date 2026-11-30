@@ -49,6 +49,11 @@ thread_local! {
 /// last used, and the buffer.
 type TitleAliases<Buf> = RefCell<HashMap<(u64, u64), (u64, u64, u64, Rc<Buf>)>>;
 
+/// What [`NativeHost::entry_texture`] finds: the texture's key, and for a texture the title placed
+/// itself its address and description.
+#[cfg(target_os = "macos")]
+type EntryTexture = (usize, Option<(u64, [u32; 14])>);
+
 /// Count of live or pending tracked no-copy `own_buffer` wraps across hosts: lets `Memory::drop`
 /// skip locking `TITLE` when no host-memory buffer has been wrapped for the GPU.
 static OWN_WRAPS_LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -1979,7 +1984,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// and for a texture the title placed itself the address and description. `None` for any
     /// other record (a buffer, an unordered access view, nothing).
     #[cfg(target_os = "macos")]
-    pub(crate) fn entry_texture(&self, heap: &NativeHeap<B>, index: usize) -> Option<(usize, Option<(u64, [u32; 14])>)> {
+    pub(crate) fn entry_texture(&self, heap: &NativeHeap<B>, index: usize) -> Option<EntryTexture> {
         use crate::descriptor::View;
         if index >= heap.count {
             return None;

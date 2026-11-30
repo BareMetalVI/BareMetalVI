@@ -1895,8 +1895,8 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
                 41 | 16 => {
                     // The float shader writes (x, y, 64, 255) / 255. Read every channel
                     // present in the texture, including both displacement components.
-                    for (channel, want) in pixel.chunks_exact(4).zip([x, y]) {
-                        let actual = f32::from_le_bytes(channel.try_into().unwrap());
+                    for (channel, want) in pixel.as_chunks::<4>().0.iter().zip([x, y]) {
+                        let actual = f32::from_le_bytes(*channel);
                         assert!((actual - want as f32 / 255.0).abs() < 1e-6, "{label} at {x},{y}: {actual}");
                     }
                 }
@@ -2423,7 +2423,7 @@ fn a_direct_dispatch_mesh_draws_its_groups() {
 #[test]
 fn a_drawn_target_is_not_filled_from_title_memory_again() {
     use super::mesh_tests::{RED, TRIANGLE, translate};
-    use baremetal_backend::backend::ComputeBackend;
+    
     use baremetal_shader::native::HwStage;
     let Some(pool) = pool(9503, 4) else { return };
     let (ms, ps) = (translate(HwStage::Vs, TRIANGLE), translate(HwStage::Ps, RED));
@@ -2608,7 +2608,9 @@ fn check_rectangular_color_clear(
     let queue = crate::queue::test_queue(false);
     let mut fence = std::ptr::null();
     assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), 0);
-    let cases: [(&str, &[[i32; 4]], &[usize]); 6] = [
+    // (what, rectangles, pixels of the view the clear changes)
+    type Case<'a> = (&'a str, &'a [[i32; 4]], &'a [usize]);
+    let cases: [Case<'_>; 6] = [
         ("interior", &[[1, 1, 3, 2]], &[5, 6]),
         ("bounded", &[[-2, 1, 2, 2]], &[4, 5]),
         ("empty and inverted", &[[1, 1, 1, 2], [3, 1, 1, 2]], &[]),
@@ -2954,7 +2956,9 @@ fn streamed_mips_across_scattered_pool_pages_upload_each_step_without_whole_rere
     }
 
     let mut va = 0u64;
+    // SAFETY: no arguments; the task port of this process.
     let task = unsafe { super::mach_task_self() };
+    // SAFETY: `va` is written with the new allocation's address.
     assert_eq!(unsafe { super::mach_vm_allocate(task, &mut va, info.size as u64, 1) }, 0);
     // SAFETY: `va..va + info.size` is our freshly allocated reservation.
     unsafe { protect(va as *mut u8, info.size, Protect::NO_ACCESS) }.unwrap();
@@ -3112,10 +3116,13 @@ fn bench_streamed_texture_sync_pool_reads_and_mip_probes() {
             .unwrap();
     }
 
+    // SAFETY: no arguments; the task port of this process.
     let task = unsafe { super::mach_task_self() };
     let mut va = 0u64;
     let total_va = N * TILES_PER_TEX * TILE;
+    // SAFETY: `va` is written with the new allocation's address.
     assert_eq!(unsafe { super::mach_vm_allocate(task, &mut va, total_va as u64, 1) }, 0);
+    // SAFETY: `va..va + total_va` is our freshly allocated reservation.
     unsafe { protect(va as *mut u8, total_va, Protect::NO_ACCESS) }.unwrap();
 
     // Realize all 32 textures blank first.
@@ -3142,6 +3149,8 @@ fn bench_streamed_texture_sync_pool_reads_and_mip_probes() {
             let pool_slot = (N * RESIDENT_TILES - 1) - (i * RESIDENT_TILES + r);
             let pool_off = pool_slot * TILE;
             let src_off = r * TILE;
+            // SAFETY: `pool_off + TILE` is within `mem`'s primary view (N * RESIDENT_TILES pages),
+            // and the remap target is a page of our reservation `va..va + total_va`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     tiled_template[src_off..src_off + TILE].as_ptr(),
@@ -3252,6 +3261,7 @@ fn bench_streamed_texture_sync_pool_reads_and_mip_probes() {
         t.texture_released(k);
     }
     t.host.memory().pool_released(&pool_info);
+    // SAFETY: our allocation, which nothing uses any more.
     assert_eq!(unsafe { super::mach_vm_deallocate(task, va, total_va as u64) }, 0);
 }
 

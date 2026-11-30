@@ -2193,8 +2193,8 @@ fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() 
     // Decoy at VA_A + 0x800 (pool 0x2_0800), 8-byte elements at VA_A + 0x1000 (pool 0x2_1000),
     // 12-byte elements at VA_A + 0x2000 (pool 0x2_2000).
     let decoy: Vec<u32> = vec![0xBAD0_BAD0; 64];
-    let elem8: Vec<u32> = (0..48u32).map(|i| 0x8000_0000 | i * 13 + 7).collect();
-    let elem12: Vec<u32> = (0..60u32).map(|i| 0xC000_0000 | i * 17 + 9).collect();
+    let elem8: Vec<u32> = (0..48u32).map(|i| 0x8000_0000 | (i * 13 + 7)).collect();
+    let elem12: Vec<u32> = (0..60u32).map(|i| 0xC000_0000 | (i * 17 + 9)).collect();
     f.put(0x2_0800, &decoy);
     f.put(0x2_1000, &elem8);
     f.put(0x2_2000, &elem12);
@@ -3633,9 +3633,10 @@ fn formatted_and_dword_stores_through_structured_and_typed_buffer_views() {
     let Some(mut t) = title() else { return };
     let f = super::addr_tests::Fixture::new(&t);
     let want: Vec<u32> = (0..32u32).flat_map(|l| [0x100 + l, 0x200 + l, 0x300 + l, 0x400 + l]).collect();
+    type Stores<'a> = &'a [(&'a str, &'a [u32])];
     // (what, DXGI format, structure stride, view flags, elements, stores)
     let idx: &[(&str, &[u32])] = &[("buffer_store_format_xyzw", &STORE_FORMAT_XYZW), ("buffer_store_dwordx4", &STORE_DWORDX4)];
-    let views: [(&str, u32, u32, u32, u32, &[(&str, &[u32])]); 3] = [
+    let views: [(&str, u32, u32, u32, u32, Stores<'_>); 3] = [
         ("raw (control)", 0, 0, 1, 128, &[("buffer_store_dwordx4 offen", &STORE_DWORDX4_OFFEN)]),
         ("structured 16-byte", 0, 16, 0, 32, idx),
         ("typed R32G32B32A32_UINT", 3, 0, 0, 32, idx),

@@ -122,7 +122,7 @@ fn triangle_direct_and_indirect(amplified: bool) {
                 [255, 0, 0, 255]
             };
             assert!(
-                pixels.chunks_exact(4).all(|p| p == expected),
+                pixels.as_chunks::<4>().0.iter().all(|p| *p == expected),
                 "amplified={amplified} indirect={indirect} residency_sets={}: center {:?}",
                 m.residency_sets(),
                 &pixels[544..548]
@@ -256,7 +256,7 @@ fn mesh_uav_proves_execution_without_rasterization() {
                 );
             }
             assert!(
-                pixels.chunks_exact(4).all(|p| p == [0, 0, 255, 255]),
+                pixels.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 255, 255]),
                 "zero-output mesh must preserve the blue clear"
             );
         }
@@ -339,7 +339,7 @@ fn mesh_fullscreen_constant_fragment_without_stage_in() {
             draw.state.viewport = viewport;
             let pixels = submit_mesh(&m, &color, draw, vec![]);
             assert!(
-                pixels.chunks_exact(4).all(|p| p == [255, 0, 0, 255]),
+                pixels.as_chunks::<4>().0.iter().all(|p| *p == [255, 0, 0, 255]),
                 "constant fragment: viewport={viewport:?} residency_sets={} center={:?}",
                 m.residency_sets(),
                 &pixels[544..548]
@@ -397,7 +397,7 @@ fn mesh_culling_matches_winding() {
                 m.residency_sets(),
                 &pixels[544..548]
             );
-            outcomes.push(pixels.chunks_exact(4).all(|p| p == expected));
+            outcomes.push(pixels.as_chunks::<4>().0.iter().all(|p| *p == expected));
         }
         assert!(
             outcomes.iter().all(|v| *v),
@@ -494,10 +494,10 @@ fn a_mesh_pipeline_of_passes_draws_every_pass() {
                     len: 12,
                 }]);
                 let pixels = submit_mesh(&m, &color, draw, if indirect { vec![copy] } else { vec![] });
-                for (i, p) in pixels.chunks_exact(4).enumerate() {
+                for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
                     let drawn = i % 16 < 8 || passes == 2;
                     assert_eq!(
-                        p,
+                        *p,
                         if drawn { [255, 0, 0, 255] } else { [0, 0, 255, 255] },
                         "pixel {i}: passes={passes} indirect={indirect} residency_sets={}",
                         m.residency_sets()
@@ -559,7 +559,7 @@ fn mesh_outputs_at_metals_limit_draw_and_over_it_are_refused_with_metals_count()
         let color = color_target(&m);
         let pixels = submit_mesh(&m, &color, mesh_draw(&pipe), vec![]);
         assert!(
-            pixels.chunks_exact(4).all(|p| p == [0, 255, 0, 255]),
+            pixels.as_chunks::<4>().0.iter().all(|p| *p == [0, 255, 0, 255]),
             "residency_sets={}: center {:?}",
             m.residency_sets(),
             &pixels[544..548]

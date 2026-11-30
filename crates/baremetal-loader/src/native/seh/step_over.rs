@@ -106,6 +106,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(unused_assignments, reason = "the last write is read through the image's address")]
     fn pool_recovery_is_bounded_and_advances_only_rip() {
         let mut code = [0xccu8, 0x48, 0x31, 0xc0, 0xcc];
         let base = code.as_mut_ptr() as usize;

@@ -5073,6 +5073,7 @@ mod tests {
 
     /// The trace's counts: a target's first reading is its baseline, a texture's first is a change.
     #[test]
+    #[allow(unused_assignments, reason = "the last write is read through the address the scanner watches")]
     fn a_scanner_round_counts_targets_apart_from_textures() {
         let mut target = [3u8; 4];
         let texture = [5u8; 2];
@@ -5103,6 +5104,7 @@ mod tests {
     /// What a submission read whole is what the scanner compares with: it reports the write after
     /// it, not that content once more.
     #[test]
+    #[allow(unused_assignments, reason = "the last write is read through the address the scanner watches")]
     fn scanner_compares_with_what_a_submission_read() {
         let mut bytes = [3u8];
         let w = watched([(1, (bytes.as_ptr() as usize, bytes.len(), false, 0))]);
@@ -5119,6 +5121,7 @@ mod tests {
     /// again) starts over: its first sight is its baseline. Compared with the old texture's hash
     /// it counted as written, and its memory was uploaded over what the GPU had drawn into it.
     #[test]
+    #[allow(unused_assignments, reason = "the last write is read through the address the scanner watches")]
     fn scanner_starts_over_for_a_render_target_made_again_under_a_released_key() {
         let mut bytes = [3u8];
         let entry = |serial| (bytes.as_ptr() as usize, bytes.len(), true, serial);
@@ -5753,6 +5756,7 @@ mod tests {
         let mut scratch = Vec::new();
         let mut textures: Textures<Capture> = (0..N)
             .map(|i| {
+                // SAFETY: `i < N`, so the offset stays inside `backing` (`N * SIZE` bytes).
                 let ptr = unsafe { backing.as_ptr().add(i * SIZE) };
                 let probe = probe_hash(
                     Some(&pools),

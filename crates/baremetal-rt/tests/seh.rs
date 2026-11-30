@@ -28,7 +28,7 @@ fn faults_and_raised_exceptions_are_handled_by_the_images_try_blocks() {
     assert!(report.missing.is_empty(), "every exception function is served: {:?}", report.missing);
     arm64::install();
 
-    // SAFETY (for every call): exports of the lifted image with the arguments they take; a null or
+    // SAFETY: for every call, exports of the lifted image with the arguments they take; a null or
     // small pointer is only ever stored to inside a `__try`.
     let call = |name: &str, args: &[u64]| unsafe { arm64::call_win64(image.export(name).unwrap(), args) };
     let mut ok = 0i32;

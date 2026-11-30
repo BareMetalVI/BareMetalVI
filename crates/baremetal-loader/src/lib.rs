@@ -30,6 +30,7 @@ pub mod masked;
 #[cfg(target_os = "macos")]
 pub mod native;
 pub mod prepare;
+#[cfg(any(windows, test))]
 pub(crate) mod publish;
 pub mod resolve;
 pub mod resolution;

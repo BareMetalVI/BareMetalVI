@@ -16,11 +16,11 @@ chmod +x "$root/bin/uname" "$root/bin/rustup"
 # verify.sh stops early on a Mac without the shader converter (#379): give it a stand-in.
 touch "$root/msc.dylib"
 
-check() { # check <fake-os> <expected-substring> <forbidden-substring>
-  local os="$1" want="$2" forbid="$3"
+check() { # check <fake-os> <expected-substring> <forbidden-substring> [gate]
+  local os="$1" want="$2" forbid="$3" gate="${4:-quick}"
   : > "$root/marker"
   PATH="$root/bin:$PATH" FAKE_UNAME="$os" MARKER="$root/marker" BAREMETAL_MSC_DYLIB="$root/msc.dylib" \
-    sh "$scripts/verify.sh" quick >/dev/null 2>&1 || true
+    sh "$scripts/verify.sh" "$gate" >/dev/null 2>&1 || true
   if ! grep -qF -- "$want" "$root/marker"; then
     echo "FAIL: $os: no '$want' in:" >&2; cat "$root/marker" >&2; exit 1
   fi
@@ -42,5 +42,9 @@ check Darwin "cargo test -p baremetal-rt" ""
 check Darwin "cargo test -p baremetal-shader --locked" "-p baremetal-shader -p baremetal-hle"
 check Darwin "cargo test -p baremetal-hle --locked" ""
 check Linux "cargo test -p baremetal-hle -p baremetal-loader -p baremetal" "cargo test -p baremetal-hle --locked"
+# `full` adds the clippy gates: the Windows target everywhere, the host target on a Mac (#514).
+check Darwin "cargo clippy --workspace --all-targets --locked -- -D warnings" "" full
+check Darwin "--target x86_64-pc-windows-gnullvm -- -D warnings" "" full
+check Linux "--target x86_64-pc-windows-gnullvm -- -D warnings" "cargo clippy --workspace --all-targets --locked -- -D warnings" full
 
 echo "verify host target: ok"

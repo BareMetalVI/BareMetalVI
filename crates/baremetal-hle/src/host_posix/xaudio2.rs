@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
+#[cfg(not(test))]
 use baremetal_loader::native;
 
 use super::coreaudio::{self, Opener, Output};
@@ -27,7 +28,7 @@ use super::mixer::{
     self, Buffer, Event, Format, MASTER, Mixer, Notice, VoiceId,
 };
 
-type HRESULT = i32;
+use crate::modules::xgameruntime::HRESULT;
 
 const S_OK: HRESULT = 0;
 const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
@@ -68,7 +69,7 @@ struct Callbacks {
 }
 
 #[repr(C)]
-struct Engine {
+pub(super) struct Engine {
     vtable: *const usize,
     refs: AtomicU32,
     inner: Arc<Inner>,

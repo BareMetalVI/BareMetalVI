@@ -6,7 +6,8 @@
 #
 #   quick  the test suites: CONTRIBUTING.md's two, and baremetal-gpu, baremetal-metal and
 #          baremetal-rt natively, with the GPU tests on (`--features gpu-tests`, #514)
-#   full   quick + cargo xtask policy + the CI clippy gate for the Windows target (default)
+#   full   quick + cargo xtask policy + the CI clippy gates: the Windows target, and on a Mac
+#          the host target (default)
 #
 # Prints one PASS/FAIL line per gate and exits non-zero if any gate failed,
 # so a caller (CI, a hook, a human) can gate a pull request on it.
@@ -90,6 +91,11 @@ if [ "$GATE" = "full" ]; then
         "$RUNNER cargo xtask policy"
     run_gate "clippy-win" sh -c \
         "$RUNNER cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings"
+    # The native host's code, which the Windows build leaves out (#514).
+    if [ "$(uname)" = "Darwin" ]; then
+        run_gate "clippy-mac" sh -c \
+            "$RUNNER cargo clippy --workspace --all-targets --locked -- -D warnings"
+    fi
 fi
 
 echo "== gate $([ $fail -eq 0 ] && echo PASSED || echo FAILED) =="

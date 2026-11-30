@@ -76,21 +76,17 @@ pub(crate) fn commit_if_reserved(
     let g_end = end.next_multiple_of(GRANULE);
     for (u_start, u_end) in super::xmem_physical::unbacked_ranges(g_start, g_end) {
         if super::xmem_physical::back_with_pool(u_start, u_end - u_start) {
-            if u_start < start {
+            if u_start < start
                 // SAFETY: uncommitted prefix of the newly backed granule inside our reservation.
-                if let Err(e) =
-                    unsafe { mem::protect(u_start as *mut u8, start - u_start, Protect::NO_ACCESS) }
-                {
-                    return Some(Err(e));
-                }
+                && let Err(e) = unsafe { mem::protect(u_start as *mut u8, start - u_start, Protect::NO_ACCESS) }
+            {
+                return Some(Err(e));
             }
-            if end < u_end {
+            if end < u_end
                 // SAFETY: uncommitted tail of the newly backed granule inside our reservation.
-                if let Err(e) =
-                    unsafe { mem::protect(end as *mut u8, u_end - end, Protect::NO_ACCESS) }
-                {
-                    return Some(Err(e));
-                }
+                && let Err(e) = unsafe { mem::protect(end as *mut u8, u_end - end, Protect::NO_ACCESS) }
+            {
+                return Some(Err(e));
             }
         }
     }

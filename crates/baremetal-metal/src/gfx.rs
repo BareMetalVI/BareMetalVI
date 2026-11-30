@@ -1784,9 +1784,11 @@ impl ResourceBackend for Metal {
             let same = dense.is_raw(index, id);
             // SAFETY: the slot is in bounds; the title excludes descriptor writes during use.
             let p = unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(index) };
+            // SAFETY: `p` is the in-bounds slot above, in the heap's live buffer.
             if same && unsafe { p.read_volatile() } == words {
                 if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
             } else {
+                // SAFETY: as for the read; the title excludes descriptor writes during use.
                 unsafe { p.write_volatile(words); }
                 self.count(|c| c.entry_writes += 1);
                 if heap.trace_mirrors { frame_time::count(kind, 1); }
@@ -1835,9 +1837,11 @@ impl ResourceBackend for Metal {
                 // residency-set mutation is needed. commit_set still reconciles every change.
                 // SAFETY: the slot is in bounds; the title excludes descriptor writes during use.
                 let p = unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(index) };
+                // SAFETY: `p` is the in-bounds slot above, in the heap's live buffer.
                 if unsafe { p.read_volatile() } == words {
                     if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
                 } else {
+                    // SAFETY: as for the read; the title excludes descriptor writes during use.
                     unsafe { p.write_volatile(words); }
                     self.count(|c| c.entry_writes += 1);
                     if heap.trace_mirrors { frame_time::count(kind, 1); }
@@ -2643,7 +2647,7 @@ impl GraphicsBackend for Metal {
                         // committed piece's passes have run on the GPU (#80): the console's
                         // order kept, where paying at submit time would let a waiter go on
                         // before those passes ran. They count as refused for the caller's log.
-                        let mut lost: Vec<usize> = refused.iter().copied().collect();
+                        let mut lost: Vec<usize> = refused.to_vec();
                         lost.extend(first..work.passes.len());
                         let mut refund = std::mem::take(&mut refused_fills);
                         for n in &lost {
@@ -3005,7 +3009,7 @@ impl Metal {
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         owed: Owed,
         piece: u64,
-        tinfo: Option<(String, Vec<(String, usize, usize)>)>,
+        tinfo: Option<(String, Gates)>,
     ) -> std::sync::Arc<Owed> {
         let owed = std::sync::Arc::new(owed);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3947,10 +3951,12 @@ std::thread_local! {
 /// Tracing: command buffers committed and not yet completed, by serial: when, and what they carry.
 static IN_FLIGHT: std::sync::Mutex<std::collections::BTreeMap<u64, (std::time::Instant, String)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// A command buffer's gate buffers, for tracing: what each gates, its contents address, words.
+type Gates = Vec<(String, usize, usize)>;
 /// Tracing: the gate buffers of a command buffer's indirect dispatches and draws (pipeline name or
 /// the draw's place in its pass, contents address, words), by serial. The command buffer keeps
 /// the buffers alive while it is in flight.
-static GATED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<(String, usize, usize)>>> =
+static GATED: std::sync::Mutex<std::collections::BTreeMap<u64, Gates>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// The group counts the GPU gave command buffer `serial`'s indirect dispatches, as its gates
@@ -4145,7 +4151,7 @@ impl Metal {
             if (is_depth(t.tex.pixelFormat()) && !matches!(t.format, Format::D32FloatS8 | Format::D32Float | Format::D16Unorm))
                 || !fits_region(&t.tex, mip, slice, at, sz)
                 || buf_off % align != 0
-                || row_pitch % align != 0
+                || !row_pitch.is_multiple_of(align)
                 || buf_off.saturating_add(len) > buf.0.buf.length()
                 || !rows_fit
             {
@@ -5062,6 +5068,7 @@ impl Metal {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)] // the clear's own arguments and the encoder's state
     fn encode_color_clear_rects(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -6814,6 +6821,7 @@ mod owed_tests {
         // SAFETY: inside the region.
         assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr, 8) }, [0x11; 8], "the refunded fill");
         assert_eq!(event.signaledValue(), 3, "the refunded signal");
+        // SAFETY: offset 8 is inside the page-sized region.
         owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, unsafe { region.ptr.add(8) } as *const u8), len: 8, value: 0x22 }], vec![(event.clone(), 4)]);
         // SAFETY: inside the region.
         assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr.add(8), 8) }, [0x22; 8], "paid at once after the recovery");
@@ -6844,6 +6852,7 @@ mod owed_tests {
         assert_eq!(&bytes[8..], &[0xEE; 8], "and only the attached range");
 
         // An attach that races a finished completion pays at once (the order is the same).
+        // SAFETY: offset 8 is inside the page-sized region.
         owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, unsafe { region.ptr.add(8) } as *const u8), len: 8, value: 0x22 }], Vec::new());
         // SAFETY: inside the region.
         let bytes = unsafe { std::slice::from_raw_parts(region.ptr, 16) };
@@ -7831,6 +7840,7 @@ mod heap_set_tests {
         assert_ne!(entry_words(0)[1], 0, "aligned typed buffer writes textureViewID");
         // SAFETY: `1024` and `4` are inside the 64 KiB `arena` allocation.
         let second = unsafe { arena.primary.add(1024) };
+        // SAFETY: as above.
         let unaligned = unsafe { arena.primary.add(4) };
         assert!(m.write_typed_buffer(&heap, 1, &buf, second, 1024, Format::Rgba32Float, true));
         assert_eq!(m.heap_typed_views(&heap), 2);

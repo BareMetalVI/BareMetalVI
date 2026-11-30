@@ -34,6 +34,7 @@ struct MacTm {
     zone: *const u8,
 }
 
+#[allow(clashing_extern_declarations, reason = "`MacTm` and `system::Tm` are both macOS's `struct tm`")]
 unsafe extern "C" {
     fn localtime_r(t: *const i64, out: *mut MacTm) -> *mut MacTm;
     fn mktime(t: *mut MacTm) -> i64;

@@ -816,6 +816,7 @@ unsafe fn unhandled(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
     let filter = *UNHANDLED.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: valid for the whole dispatch.
     let (code, address) = unsafe { ((*rec).code, (*rec).address) };
+    // SAFETY: as above.
     let information = unsafe { (*rec).information };
     // SAFETY: as above.
     let line = unsafe { fault_line(&*ctx, &*rec) };
@@ -953,6 +954,9 @@ const RAX: usize = super::context::RAX;
 /// The functions title code calls, as the host's System V ABI sees them
 /// (through the bridge), except the two that read the caller's registers.
 pub mod api {
+    // Title code calls these through its import table, passing pointers the real API would trust.
+    #![allow(clippy::not_unsafe_ptr_arg_deref)]
+
     use super::*;
 
     #[cfg(target_arch = "x86_64")]

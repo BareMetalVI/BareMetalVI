@@ -30,10 +30,11 @@ The native host tests translate shaders and need a GPU and Apple's Metal Shader 
 tools/macos/test-native.sh -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask --features baremetal-gpu/gpu-tests
 ```
 
-The merge gate is a strict clippy run for Windows, which you can run on a Mac:
+The merge gate is two strict clippy runs: one for Windows and one for the Mac itself, which checks the native host's code that the Windows build leaves out. Run both on a Mac:
 
 ```bash
 rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings
+rustup run 1.98.1 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 ## Find something to work on
@@ -60,7 +61,7 @@ One issue is one task. If an issue covers several pieces of work (a tracking iss
 
 | Job | What it checks |
 | --- | --- |
-| Lint | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, the switch registry check (advisory, `cargo xtask switches --check`), the Bash 3.2 self-tests of the scripts in `tools/`, and the merge gate: `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings` |
+| Lint | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, the switch registry check (advisory, `cargo xtask switches --check`), the Bash 3.2 self-tests of the scripts in `tools/`, and the merge gate: `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings` and `cargo clippy --workspace --all-targets --locked -- -D warnings` (the runner's arm64 macOS target) |
 | Tests | `cargo test` for the crates that need no Metal device and no Metal Shader Converter, the unit tests of `baremetal-recomp`, `cargo test` for `baremetal-gpu`, `baremetal-metal` and `baremetal-rt`, and `baremetal-hle --lib`. The tests that need a GPU or the converter show as ignored (the lists are in `ci-macos.yml`) |
 
 CI does not cover:
@@ -102,7 +103,7 @@ Every diagnostic is an environment variable. [docs/switches.md](docs/switches.md
 - Branch from `dev` (name the branch `<your login>/<short-slug>`) and open the pull request against `dev`. Collaborators push branches here; everyone else uses a fork.
 - Never push to `dev` or `main` directly, and never push to someone else's branch.
 - Keep each pull request to one change, with a test where it is testable without the game.
-- Run the tests and the clippy gate above.
+- Run the tests and the clippy gates above.
 - Gate new diagnostics behind a `BAREMETAL_*` variable. Add it to the registry in `crates/baremetal-core/src/switches/list.rs` and run `cargo xtask switches`, which rewrites `docs/switches.md`. Put a longer note in `docs/switches/<NAME>.md`.
 - When you guess at undocumented console behaviour, say so in a comment and in native-host.md's list of guesses.
 - By contributing, you agree to license your work under the GPL-3.0.

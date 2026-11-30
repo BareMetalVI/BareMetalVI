@@ -880,6 +880,7 @@ mod tests {
         assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
     }
 
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
     fn w(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
     }

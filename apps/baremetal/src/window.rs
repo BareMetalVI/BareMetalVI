@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 // No binding crate links AppKit or GameController, so their classes would not be registered
 // without this.
 #[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
 #[link(name = "GameController", kind = "framework")]
 unsafe extern "C" {}
 

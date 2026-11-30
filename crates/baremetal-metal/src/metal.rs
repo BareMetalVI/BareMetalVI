@@ -259,10 +259,12 @@ impl FenceEpoch {
     }
 }
 
+type SharedEvent = Retained<ProtocolObject<dyn MTLSharedEvent>>;
+
 struct FenceState {
     epochs: std::collections::VecDeque<FenceEpoch>,
     /// `(event, raw, want)` from superseded epochs whose waiters still wait on `event`.
-    carry_waiters: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64, u64)>,
+    carry_waiters: Vec<(SharedEvent, u64, u64)>,
 }
 
 impl FenceState {
@@ -325,7 +327,7 @@ impl Fence {
         &self,
         dev: &ProtocolObject<dyn MTLDevice>,
         value: u64,
-    ) -> Result<Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>, &'static str> {
+    ) -> Result<Vec<(SharedEvent, u64)>, &'static str> {
         let mut s = self.1.lock().unwrap_or_else(|e| e.into_inner());
         s.gc_and_completed();
         let needs_new_epoch = s
@@ -397,6 +399,10 @@ pub struct Pipeline(
     pub(crate) Option<crate::gfx::StaticSamplers>,
 );
 
+/// A buffer's texture views by offset, fitted width, pixel format and writable usage.
+type BufferViews =
+    std::collections::HashMap<(usize, usize, usize, bool), Retained<ProtocolObject<dyn MTLTexture>>>;
+
 /// A wrapped range of title memory.
 pub struct Buffer {
     pub(crate) buf: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -411,9 +417,7 @@ pub struct Buffer {
     pub(crate) resident: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// Texture-buffer views by offset, fitted width, pixel format and writable usage. Metal's
     /// views retain `buf`, but `buf` does not retain them; the Rust owner is not a retain cycle.
-    pub(crate) views: std::cell::RefCell<std::collections::HashMap<
-        (usize, usize, usize, bool), Retained<ProtocolObject<dyn MTLTexture>>,
-    >>,
+    pub(crate) views: std::cell::RefCell<BufferViews>,
 }
 
 impl Drop for Buffer {

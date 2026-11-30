@@ -36,7 +36,7 @@ fn tables() -> MutexGuard<'static, Vec<Table>> {
 }
 
 /// Holds the tables' lock, as a thread in the middle of a lookup does (for the dump's test).
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) fn hold_tables() -> impl Sized {
     tables()
 }

@@ -154,10 +154,12 @@ fn read_title_bytes(memory: &PoolTable, addr: u64, out: &mut [u8]) -> bool {
             // `[u8; 4]` has alignment 1; volatile reads avoid assuming title stores are absent.
             let (words, tail) = out.as_chunks_mut::<4>();
             for (i, dst) in words.iter_mut().enumerate() {
+                // SAFETY: as above; word `i` lies within the `out.len()` mapped bytes at `ptr`.
                 *dst = unsafe { ptr.add(i * 4).cast::<[u8; 4]>().read_volatile() };
             }
             let base = words.len() * 4;
             for (j, b) in tail.iter_mut().enumerate() {
+                // SAFETY: as above; byte `base + j` lies within the `out.len()` mapped bytes.
                 *b = unsafe { ptr.add(base + j).read_volatile() };
             }
         })
@@ -219,6 +221,9 @@ enum TableSource {
     Parameters(View),
 }
 
+/// A heap's draws in a scan: the heap, the entries they name, the pipeline's name, and the count.
+type HeapDraws<B> = (Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64);
+
 pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     memory: std::sync::Arc<PoolTable>,
     buf: Vec<u8>,
@@ -228,7 +233,7 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     seen_buffers: HashSet<(u64, u64, usize), FxBuild>,
     seen_tables: HashSet<(u64, u64, usize, usize, u64), FxBuild>,
     seen_indices: HashSet<(u64, usize), FxBuild>,
-    by_heap: HashMap<u64, (Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64), FxBuild>,
+    by_heap: HashMap<u64, HeapDraws<B>, FxBuild>,
     since: Option<std::time::Instant>,
 }
 
@@ -861,8 +866,9 @@ fn heap_draw_trace_spec() -> Option<&'static (Vec<String>, bool)> {
 }
 
 fn should_log_named_draw(name: &str, frame: u64) -> bool {
-    static STATE: std::sync::Mutex<Option<HashMap<String, (Option<u64>, u8, u32)>>> =
-        std::sync::Mutex::new(None);
+    // By name: the frame last logged, the frames logged, and the logs in that frame.
+    type Logged = HashMap<String, (Option<u64>, u8, u32)>;
+    static STATE: std::sync::Mutex<Option<Logged>> = std::sync::Mutex::new(None);
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_default();
     let entry = map.entry(name.to_owned()).or_insert((None, 0, 0));

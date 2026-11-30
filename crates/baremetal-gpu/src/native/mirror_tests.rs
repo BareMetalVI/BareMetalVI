@@ -20,9 +20,11 @@ pub(in crate::native) struct Recording {
     /// Per-heap tracked buffer ownership mirroring Metal's `dense` / `retired` / `kept_until_done`.
     heap_bufs: RefCell<HashMap<(usize, usize), Rc<ReleaseToken>>>,
     retired_bufs: RefCell<HashMap<usize, Vec<Rc<ReleaseToken>>>>,
-    kept_until_done: RefCell<std::collections::VecDeque<(Option<u64>, Vec<Rc<ReleaseToken>>)>>,
+    kept_until_done: RefCell<std::collections::VecDeque<Kept>>,
     flushes: Cell<u64>,
 }
+/// Tokens kept until the work submitted before them (its mark, when tracked) is done.
+type Kept = (Option<u64>, Vec<Rc<ReleaseToken>>);
 struct ReleaseToken(Arc<AtomicBool>);
 impl Drop for ReleaseToken {
     fn drop(&mut self) {
@@ -2788,7 +2790,7 @@ fn register_texture_keeps_gone_entries_until_remirror_shown_rewrites_them() {
 fn execute_remirrors_bindless_depth_srv_after_first_twin() {
     use crate::descriptor::View;
     let h = NativeHost::new(Recording::default());
-    let q = h.backend.create_queue().unwrap();
+    h.backend.create_queue().unwrap();
     let records = [0u32; 64];
     let start = records.as_ptr() as u64;
     let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
@@ -2813,7 +2815,7 @@ fn execute_remirrors_bindless_depth_srv_after_first_twin() {
 
     // Execute with no bound tables: `flush_twin_remirror` still updates bindless slot 5 (#230).
     let empty = NativeList::default();
-    h.execute(&q, &[&empty], &[], &[]).unwrap();
+    h.execute(&(), &[&empty], &[], &[]).unwrap();
     assert_eq!(heap.heap.borrow()[&5].0, twin_id);
     assert_eq!(heap.twin_srvs.borrow().get(&5), Some(&key));
     assert!(!heap.depth_srvs.borrow().contains_key(&5));
@@ -2826,7 +2828,7 @@ fn execute_remirrors_bindless_depth_srv_after_first_twin() {
 fn releasing_a_queued_twin_remirror_preserves_gone_entries_for_recreated_texture() {
     use crate::descriptor::View;
     let h = NativeHost::new(Recording::default());
-    let q = h.backend.create_queue().unwrap();
+    h.backend.create_queue().unwrap();
     let records = [0u32; 64];
     let start = records.as_ptr() as u64;
     let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
@@ -2846,7 +2848,7 @@ fn releasing_a_queued_twin_remirror_preserves_gone_entries_for_recreated_texture
     assert!(!heap.gone_of(key).is_empty());
 
     let empty = NativeList::default();
-    h.execute(&q, &[&empty], &[], &[]).unwrap();
+    h.execute(&(), &[&empty], &[], &[]).unwrap();
     assert_eq!(
         heap.gone_of(key),
         vec![0, 5],
@@ -2947,7 +2949,7 @@ fn releasing_an_own_buffer_clears_its_heap_entries_and_bypasses_mirror_cache() {
         h.fast_buffers = fast_buffers;
         h.cache_mirrors = true;
         h.backend.capture_details.set(true);
-        let records = vec![0u32; 8 * 4];
+        let records = [0u32; 8 * 4];
         let start = records.as_ptr() as u64;
         let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
         let own = vec![0u8; 2 << 16];
@@ -2988,7 +2990,7 @@ fn releasing_an_own_buffer_clears_its_heap_entries_and_bypasses_mirror_cache() {
 #[test]
 fn own_buffer_backing_memory_waits_for_in_flight_work_and_idle_heap_flush() {
     let h = NativeHost::new(Recording::default());
-    let records = vec![0u32; 8 * 4];
+    let records = [0u32; 8 * 4];
     let start = records.as_ptr() as u64;
     let _heap = h.heap(HeapKind::Resource, start, 4).unwrap();
 

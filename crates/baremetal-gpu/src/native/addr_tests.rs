@@ -1863,7 +1863,7 @@ fn a_descriptor_with_its_stride_cleared_reads_the_view_raw_on_the_gpu() {
     f.put(0x2_1000, &src);
     f.put(0x2_2000, &[0u32; 64]);
     // The title's heap: a structured SRV of 16-byte elements, then a raw UAV.
-    let records = vec![0u32; 8 * 2];
+    let records = [0u32; 8 * 2];
     let start = records.as_ptr() as u64;
     let heap = t.host.heap(HeapKind::Resource, start, 2).unwrap();
     let (rs, rd) = (0x57D_0001usize, 0x57D_0002usize);
@@ -2182,7 +2182,7 @@ fn a_compute_buffer_descriptor_around_a_computed_address_loads_title_memory() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
     // Source dwords at VA_A + 0x1000 + 16 (pool offset 0x2_1010).
-    let src: Vec<u32> = (0..32u32).map(|i| 0x5000_0000 | i * 7 + 3).collect();
+    let src: Vec<u32> = (0..32u32).map(|i| 0x5000_0000 | (i * 7 + 3)).collect();
     f.put(0x2_1010, &src);
     let [a, b] = halves(VA_A + 0x1000);
     let [c, d] = halves(VA_A + 0x4_0000);
@@ -2242,7 +2242,7 @@ fn a_compute_buffer_descriptor_honours_stride_and_mode_zero_bounds_on_the_gpu() 
     constants[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
-    let src: Vec<u32> = (0..64u32).map(|i| 0x6000_0000 | i * 11 + 5).collect();
+    let src: Vec<u32> = (0..64u32).map(|i| 0x6000_0000 | (i * 11 + 5)).collect();
     f.put(0x2_1010, &src);
     let [a, b] = halves(VA_A + 0x1000);
     let [c, d] = halves(VA_A + 0x4_0000);

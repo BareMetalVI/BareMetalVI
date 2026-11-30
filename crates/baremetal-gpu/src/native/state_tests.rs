@@ -624,7 +624,7 @@ fn depth_a_compute_shader_writes_is_what_draws_test_equal_against() {
     l.set_graphics_root_constants(0, &[0.25f32.to_bits(), 0, 0, 0]);
     r.draw(&mut l, &pso, 0, &whole([0.0, 1.0, 0.0, 1.0]));
     run(&r.h, &[&l]);
-    assert!(r.read(&color).chunks_exact(4).all(|p| p == blue));
+    assert!(r.read(&color).as_chunks::<4>().0.iter().all(|p| *p == blue));
     drop(slots);
 }
 
@@ -705,9 +705,9 @@ fn unordered_access_clears_write_the_view() {
     assert!(out.iter().all(|&b| b == 255), "{:?}", &out[..8]);
     let mut out = vec![0u8; W * W * 4];
     r.h.backend.read_texture(&ids, 0, 0, &mut out, W * 4, 0);
-    assert!(out.chunks_exact(4).all(|p| p == [7, 0, 0, 0]), "{:?}", &out[..8]);
+    assert!(out.as_chunks::<4>().0.iter().all(|p| *p == [7, 0, 0, 0]), "{:?}", &out[..8]);
     r.h.backend.read_texture(&plane, 0, 0, &mut out, W * 4, 0);
-    assert!(out.chunks_exact(4).all(|p| p == 0.5f32.to_le_bytes()), "{:?}", &out[..8]);
+    assert!(out.as_chunks::<4>().0.iter().all(|p| *p == 0.5f32.to_le_bytes()), "{:?}", &out[..8]);
     assert_eq!(r.pool.read::<u32>(0, 80), [vec![0xffff_ffff; 64], vec![0x1234_5678; 16]].concat());
     assert_eq!(px(&r.read(&color), 8, 8), [0, 255, 0, 255], "the draw passes where the twin's cleared depth arrived");
     drop(slots);

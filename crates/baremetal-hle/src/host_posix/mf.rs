@@ -17,7 +17,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-type HRESULT = i32;
+use crate::modules::xgameruntime::HRESULT;
 
 const S_OK: HRESULT = 0;
 const MF_E_UNSUPPORTED_BYTESTREAM_TYPE: HRESULT = 0xC00D_36C4_u32 as i32;
@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn the_platform_starts_and_nothing_can_be_created() {
         assert_eq!(MFStartup(0x0002_0070, 0), S_OK);
-        let mut object = 1usize as *mut c_void;
+        let mut object = std::ptr::dangling_mut::<c_void>();
         let none = std::ptr::null_mut();
         let results = [
             MFCreateAttributes(&mut object, 4),

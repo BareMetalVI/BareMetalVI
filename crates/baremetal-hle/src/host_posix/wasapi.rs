@@ -33,7 +33,7 @@ use super::xaudio2::{parse_format, table};
 
 mod spatial;
 
-type HRESULT = i32;
+use crate::modules::xgameruntime::HRESULT;
 
 const S_OK: HRESULT = 0;
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;

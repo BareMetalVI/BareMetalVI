@@ -202,11 +202,7 @@ pub fn resolve_mapped_export(
         return Some(dll.resolve_export(symbol, inner));
     }
     let current = super::image::export_at(base, symbol)?;
-    let mut seen = HashSet::new();
-    while let super::image::MappedExport::Forward(forward) = current {
-        if !seen.insert(forward.clone()) {
-            return Some(Resolution::Missing);
-        }
+    if let super::image::MappedExport::Forward(forward) = current {
         let Some((dll, target)) = forward_target(&forward) else {
             return Some(Resolution::Missing);
         };

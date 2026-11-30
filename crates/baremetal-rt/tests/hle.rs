@@ -137,9 +137,11 @@ fn lifted_code_calls_the_real_hle_on_arm64() {
     let (last_error, teb_self, thread_id) =
         (export("guest_last_error"), export("guest_teb_self"), export("guest_thread_id"));
     let (other_thread, other_last) = std::thread::spawn(move || {
-        // SAFETY (for each): an export of the lifted image taking these integer arguments.
+        // SAFETY: for each call, an export of the lifted image taking these integer arguments.
         let last = unsafe { arm64::call_win64(last_error, &[99]) };
+        // SAFETY: as above.
         assert_eq!(unsafe { arm64::call_win64(teb_self, &[]) }, teb::current() as u64);
+        // SAFETY: as above.
         (unsafe { arm64::call_win64(thread_id, &[]) }, last)
     })
     .join()

@@ -36,8 +36,6 @@ fn pool(id: usize, pages: usize) -> Pool {
     Pool { mem }
 }
 
-use crate::native::memory::PoolObserver as _;
-
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {

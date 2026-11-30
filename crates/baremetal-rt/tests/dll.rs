@@ -17,7 +17,7 @@ use baremetal_loader::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, UnimplementedPoli
 
 #[test]
 fn a_title_dll_starts_with_tls_callbacks_and_dllmain() {
-    let (pe, dylib) = common::build("dllprobe", "dllprobe.c", &[], &["-fno-emulated-tls"]);
+    let (_pe, dylib) = common::build("dllprobe", "dllprobe.c", &[], &["-fno-emulated-tls"]);
     baremetal_rt::open(&dylib).expect("open");
     // The loader's own path: found in the title's folder, mapped, its TLS registered.
     let dir = dylib.parent().unwrap();
@@ -39,10 +39,11 @@ fn a_title_dll_starts_with_tls_callbacks_and_dllmain() {
         let n = unsafe { arm64::call_win64(export("probe_events"), &[out.as_mut_ptr() as u64]) } as usize;
         out[..n].to_vec()
     };
-    // SAFETY (for every call below): exports of the lifted DLL with the arguments they take.
+    // SAFETY: for every call below, exports of the lifted DLL with the arguments they take.
     let call = |name, args: &[u64]| unsafe { arm64::call_win64(export(name), args) } as u32;
 
     // DLL_PROCESS_ATTACH: TLS callbacks first, then DllMain.
+    // SAFETY: the DLL's imports are bound above and it stays mapped.
     assert!(unsafe { attach_dll(image, DLL_PROCESS_ATTACH, 1) });
     assert_eq!(events(), [0x101, 0x201]);
 
@@ -71,6 +72,7 @@ fn a_title_dll_starts_with_tls_callbacks_and_dllmain() {
     // arguments), process detach.
     // SAFETY: the image is bound; it lives for the process (leaked: `run_entry_with` wants 'static).
     let main: &'static _ = unsafe { &*std::ptr::from_ref(image) };
+    // SAFETY: as above; no other DLLs.
     assert_eq!(unsafe { run_entry_with(main, &[]) }.expect("run"), 1);
     assert_eq!(events()[6..], [0x101, 0x200, 0x100]);
     assert_eq!(DLL_PROCESS_DETACH, 0);

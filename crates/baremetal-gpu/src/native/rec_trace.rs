@@ -192,7 +192,7 @@ mod tests {
         use super::{Row, UNWRITTEN, WORDS, read_rows};
         let row = |rec_skip, count_skip| Row { hash: String::new(), state: "ran", rec_skip, count_skip };
         let rows = [row(1, None), row(0, Some(2)), row(0, Some(0))];
-        let mut words = vec![UNWRITTEN; WORDS * 3];
+        let mut words = [UNWRITTEN; WORDS * 3];
         // Row 0: record at dword 1 (16, 2, 1), no count.
         words[1..4].copy_from_slice(&[16, 2, 1]);
         // Row 1: record (4, 4, 1), count still unwritten.

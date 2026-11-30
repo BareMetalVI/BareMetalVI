@@ -53,7 +53,7 @@ fn cxx_throw_catch_rethrow_and_destructors_across_lifted_images() {
     }
     arm64::install();
 
-    // SAFETY (for every call): exports of the exe with the arguments they take.
+    // SAFETY: for every call, exports of the exe with the arguments they take.
     let call = |name: &str, args: &[u64]| unsafe { arm64::call_win64(main.export(name).unwrap(), args) } as u32 as i32;
     let log_of = |name: &str, args: &[u64]| -> (i32, Vec<i32>) {
         let (reset, get) = (v.export("vc_log_reset").unwrap(), v.export("vc_log_get").unwrap());

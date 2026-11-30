@@ -562,7 +562,8 @@ pub mod arm64 {
     }
 
     /// Raw table to its copy, and the set of copies.
-    static TABLES: Mutex<Option<(HashMap<usize, usize>, HashSet<usize>)>> = Mutex::new(None);
+    type Tables = (HashMap<usize, usize>, HashSet<usize>);
+    static TABLES: Mutex<Option<Tables>> = Mutex::new(None);
 
     /// The copy of the method table at `raw` that has thunks for slots, made on first use: `len` slots then
     /// [`SPARE_SLOTS`] spare ones. The copy is leaked.

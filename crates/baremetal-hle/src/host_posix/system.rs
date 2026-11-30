@@ -1829,10 +1829,13 @@ struct FlsSlot {
     callback: usize,
 }
 
+/// A thread's fiber-local values: `(index, value)`.
+type FlsValues = Arc<Mutex<Vec<(u32, usize)>>>;
+
 #[derive(Default)]
 struct FlsTable {
     slots: Vec<FlsSlot>,
-    threads: std::collections::HashMap<u64, Arc<Mutex<Vec<(u32, usize)>>>>,
+    threads: std::collections::HashMap<u64, FlsValues>,
 }
 
 static FLS: LazyLock<Mutex<FlsTable>> = LazyLock::new(Default::default);
