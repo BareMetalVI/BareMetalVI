@@ -2739,14 +2739,20 @@ fn pass_tex(k: usize) -> String {
     }
 }
 
+enum PassStage<'a> {
+    Graphics,
+    Compute(Option<&'a super::list::Binding>),
+}
+
 /// One piece of work, as it is recorded: its shaders, targets and the textures its tables name.
-fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compute: bool, n: u32) {
+fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, stage: PassStage, n: u32) {
     let sh = stage_hashes(l.pipeline);
-    let (reads, writes, none, keys) = if compute {
+    let compute = matches!(stage, PassStage::Compute(_));
+    let (reads, writes, none, keys) = if let PassStage::Compute(binding) = stage {
         // Every entry the shader declares (#54: a writer at entry 81 was hidden); past 24, only
         // views it can write, so a window over thousands of dispatches still finishes.
-        let limits = super::host::compute_pass_limits(l.list.compute_binding());
-        t.host.pass_views(l.list.compute_args(), &limits, l.list.compute_binding(), super::host::PASS_READS_LISTED)
+        let limits = super::host::compute_pass_limits(binding);
+        t.host.pass_views(l.list.compute_args(), &limits, binding, super::host::PASS_READS_LISTED)
     } else {
         let (root, binding) = l.list.graphics_args();
         let mut limits: Vec<(u8, usize)> = Vec::new();
@@ -3798,6 +3804,40 @@ fn indirect_compute_translation_releases_title_and_list_locks() {
     }
 }
 
+#[test]
+fn a_dispatch_trace_uses_the_incoming_pipelines_table_span() {
+    use super::list::Binding;
+
+    let pipeline = crate::pipeline::test_compute(b"pass trace binding test");
+    let list = crate::list::test_list(false, pipeline);
+    let slots = [0u32; 8];
+    with_list(list, |t, l| {
+        let fixture = include_bytes!("../../../baremetal-metal/tests/affine.dxil");
+        let mut pso = t.host.compute_pipeline(fixture, [64, 1, 1]).unwrap();
+        Rc::get_mut(&mut pso).unwrap().binding = Some(Binding {
+            table_entries: vec![(0, 7)], ..Binding::default()
+        });
+        t.pipelines.insert(pipeline as usize, Pipe::Compute(pso));
+        let heap = t.host.heap(HeapKind::Resource, slots.as_ptr() as u64, 1).unwrap();
+        l.list.set_compute_root_table(0, &heap, 0);
+    }).unwrap();
+
+    let was_on = super::PASS_ON.swap(true, Ordering::Relaxed);
+    let reset = Defer(|| super::PASS_ON.store(was_on, Ordering::Relaxed));
+    dispatch(list, 1, 1, 1);
+    drop(reset);
+    let note = with_list(list, |t, l| {
+        t.host.drop_heap(slots.as_ptr() as u64);
+        l.list.notes.last().unwrap().1.clone()
+    }).unwrap();
+    for object in [list, pipeline] {
+        let release: extern "system" fn(This) -> u32 = crate::object::slot(object, 0x10);
+        release(object);
+    }
+    // The one-entry heap exposes the span the trace actually tried to inspect.
+    assert!(note.contains("0.past-heap=6@0/1"), "{note}");
+}
+
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
     if super::list_local::try_dispatch(this, x, y, z) {
         return;
@@ -3809,7 +3849,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 trace_record_dispatch(t, l, "ran");
                 trace_compute_root(t, l, [x, y, z]);
                 if pass_on() {
-                    pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1);
+                    pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", PassStage::Compute(pso.binding.as_ref()), 1);
                 }
                 if flow_capturing() {
                     trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &how, None);
@@ -3961,7 +4001,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                 let found = std::time::Instant::now();
                 let _timed = Defer(|| if record.is_some() { note_indirect(n, start, found) });
                 if pass_on() {
-                    pass_note(t, l, &format!("mesh{groups:?} record={record:?}"), "ran", false, n);
+                    pass_note(t, l, &format!("mesh{groups:?} record={record:?}"), "ran", PassStage::Graphics, n);
                 }
                 let [x, y, z] = groups;
                 let result = match record {
@@ -4000,7 +4040,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         };
         // The frame trace's "dropped" of the targets this dispatch would have drawn into.
         if pass_on() {
-            pass_note(t, l, "mesh", &format!("refused {failure:?}"), false, n);
+            pass_note(t, l, "mesh", &format!("refused {failure:?}"), PassStage::Graphics, n);
         }
         if tracing_targets() {
             trace_mesh_refused(l, &format!("{failure:?}"), n);
@@ -4941,7 +4981,7 @@ fn dropped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str, record: Option
     dropped_for("a dispatch without a host compute pipeline", refused_why(p));
     trace_flow_compute(t, l, None, "dropped", how, record);
     if pass_on() {
-        pass_note(t, l, &format!("dispatch {how}"), "a dispatch without a host compute pipeline", true, 1);
+        pass_note(t, l, &format!("dispatch {how}"), "a dispatch without a host compute pipeline", PassStage::Compute(None), 1);
     }
     trace_record_dispatch(t, l, "dropped");
     if tracing_targets() {
@@ -5038,7 +5078,7 @@ fn skipped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str) -> bool {
     }
     dropped("a dispatch skipped by BAREMETAL_SKIP_PIPELINES");
     if pass_on() {
-        pass_note(t, l, &format!("dispatch {how}"), "skipped by BAREMETAL_SKIP_PIPELINES", true, 1);
+        pass_note(t, l, &format!("dispatch {how}"), "skipped by BAREMETAL_SKIP_PIPELINES", PassStage::Compute(None), 1);
     }
     true
 }
@@ -5055,7 +5095,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
         match pso {
             Pipe::Compute(pso) => {
                 if pass_on() {
-                    pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", true, 1);
+                    pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", PassStage::Compute(pso.binding.as_ref()), 1);
                 }
                 if flow_capturing() {
                     trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &how, None);
@@ -5069,7 +5109,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
             p => {
                 dropped_for("a dispatch of thread counts without a host compute pipeline", refused_why(&p));
                 if pass_on() {
-                    pass_note(t, l, &format!("dispatch-threads{threads:?}"), "a dispatch of thread counts without a host compute pipeline", true, 1);
+                    pass_note(t, l, &format!("dispatch-threads{threads:?}"), "a dispatch of thread counts without a host compute pipeline", PassStage::Compute(None), 1);
                 }
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
             }
@@ -5246,7 +5286,7 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, record
         None if why.is_empty() => "dropped: a mesh pipeline without a vertex stage",
         None => why,
     };
-    pass_note(t, l, if mesh { "mesh" } else { "draw" }, out, false, 1);
+    pass_note(t, l, if mesh { "mesh" } else { "draw" }, out, PassStage::Graphics, 1);
     r
 }
 
@@ -5630,7 +5670,7 @@ pub(crate) fn execute_indirect(
                         });
                         trace_record_dispatch(t, l, "ran");
                         if pass_on() {
-                            pass_note(t, l, "indirect dispatch", "ran", true, max);
+                            pass_note(t, l, "indirect dispatch", "ran", PassStage::Compute(pso.binding.as_ref()), max);
                         }
                         trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", "indirect", Some(records));
                         super::rec_trace::note(t, l, &stage_hashes(l.pipeline), records, count, "ran");

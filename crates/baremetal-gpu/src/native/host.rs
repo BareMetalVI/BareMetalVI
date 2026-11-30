@@ -4285,7 +4285,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn pass_at_submit(&self, exec: u64, notes: &[(usize, String)], li: usize, ci: usize, c: &Cmd<B>) {
         // Only work that ran: a dropped draw's note reads its tables to other limits.
         let Some((_, note)) = notes.iter().find(|(at, n)| *at == ci && n.contains("out=\"ran")) else { return };
-        let (root, limits, binding) = match c {
+        let (root, limits, binding, reads_past) = match c {
             Cmd::Draw { root, binding, .. } => {
                 let mut limits: Vec<(u8, usize)> = Vec::new();
                 // As the `PASS` note read them (`glue::pass_note`).
@@ -4298,12 +4298,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         limits.push((255, 0));
                     }
                 }
-                (root, limits, binding.as_deref())
+                (root, limits, binding.as_deref(), usize::MAX)
             }
-            Cmd::Dispatch { root, pso, .. } => (root, Vec::new(), pso.binding.as_ref()),
+            Cmd::Dispatch { root, pso, .. } => {
+                let binding = pso.binding.as_ref();
+                (root, compute_pass_limits(binding), binding, PASS_READS_LISTED)
+            }
             _ => return,
         };
-        let (reads, writes, _, _) = self.pass_views(root, &limits, binding, usize::MAX);
+        let (reads, writes, _, _) = self.pass_views(root, &limits, binding, reads_past);
         let changed = changed_entries(note, reads.iter().chain(&writes));
         if !changed.is_empty() {
             eprintln!("PASSSUB exec={exec} li={li} ci={ci} changed={changed:?}");
