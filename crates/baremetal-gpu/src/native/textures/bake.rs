@@ -205,9 +205,19 @@ pub(crate) fn candidates<B: GraphicsBackend>(
     out
 }
 
+/// A buffer a bound table's record names for the scan: a constant buffer's address and the bytes
+/// scanned, or a parameter buffer's view (decoded once the view table is unlocked).
+enum TableSource {
+    Constant(u64, usize),
+    Parameters(View),
+}
+
 pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     memory: std::sync::Arc<PoolTable>,
     buf: Vec<u8>,
+    /// Scratch of a bound table's span: its records and the buffers they name.
+    records: Vec<[u8; 12]>,
+    found: Vec<TableSource>,
     seen_buffers: HashSet<(u64, u64, usize), FxBuild>,
     seen_tables: HashSet<(u64, u64, usize, usize, u64), FxBuild>,
     seen_indices: HashSet<(u64, usize), FxBuild>,
@@ -220,6 +230,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         Self {
             memory,
             buf: Vec::new(),
+            records: Vec::new(),
+            found: Vec::new(),
             seen_buffers: HashSet::default(),
             seen_tables: HashSet::default(),
             seen_indices: HashSet::default(),
@@ -247,6 +259,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         let Self {
             memory,
             buf,
+            records,
+            found,
             seen_buffers,
             seen_tables,
             seen_indices,
@@ -310,35 +324,57 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     if !seen_tables.insert((heap_start, th.start, *at, end, sbuf_mask)) {
                         continue;
                     }
-                    for e in *at..end {
-                        let k = e - *at;
-                        let (rec, _) = host.entry_mirror_status(th, e, None);
-                        if &rec[..4] != b"vVIE" {
-                            continue;
+                    // The span's records, then their views under one lock of the view table, as
+                    // `NativeHost::classify` reads a bound table's: a lock and a copy of the view
+                    // for each record were most of this loop's time (#345). Buffers are read
+                    // after the lock is dropped.
+                    records.clear();
+                    records.extend((*at..end).map(|e| host.entry_record(th, e)));
+                    found.clear();
+                    {
+                        let views = crate::descriptor::view_records();
+                        for (k, rec) in records.iter().enumerate() {
+                            let Ok(view) = views.get(*rec) else { continue };
+                            match view {
+                                View::Constant(cb_addr, cb_size) if *cb_addr != 0 && *cb_size != 0 => {
+                                    found.push(TableSource::Constant(*cb_addr, (*cb_size as usize).min(CBV_BYTES)));
+                                }
+                                _ if is_ps_bounded_table_sbuf(b, slot, k) => {
+                                    found.push(TableSource::Parameters(view.clone()));
+                                }
+                                _ => {}
+                            }
                         }
-                        if let Some(View::Constant(cb_addr, cb_size)) =
-                            crate::descriptor::view_record(rec)
-                            && cb_addr != 0
-                            && cb_size != 0
-                        {
-                            scan_bytes(
-                                &mut entry.1,
-                                seen_indices,
-                                cb_addr,
-                                (cb_size as usize).min(CBV_BYTES),
-                                false,
-                            );
-                        } else if is_ps_bounded_table_sbuf(b, slot, k)
-                            && let Some((sb_addr, sb_size)) = host.entry_buffer(th, e)
-                            && (sb_size as usize) <= SBUF_BYTES
-                        {
-                            scan_bytes(&mut entry.1, seen_indices, sb_addr, sb_size as usize, false);
+                    }
+                    for source in found.drain(..) {
+                        match source {
+                            TableSource::Constant(cb_addr, len) => {
+                                scan_bytes(&mut entry.1, seen_indices, cb_addr, len, false);
+                            }
+                            TableSource::Parameters(view) => {
+                                if let Some((sb_addr, sb_size)) = host.view_buffer(&view)
+                                    && (sb_size as usize) <= SBUF_BYTES
+                                {
+                                    scan_bytes(&mut entry.1, seen_indices, sb_addr, sb_size as usize, false);
+                                }
+                            }
                         }
                     }
                 }
                 _ => {}
             }
         }
+    }
+
+    /// The candidate indices found so far, sorted, and the buffers read for them (address and
+    /// bytes asked for), sorted.
+    #[cfg(test)]
+    pub(crate) fn found(&self) -> (Vec<usize>, Vec<(u64, usize)>) {
+        let mut indices: Vec<usize> = self.by_heap.values().flat_map(|e| e.1.iter().copied()).collect();
+        indices.sort_unstable();
+        let mut buffers: Vec<(u64, usize)> = self.seen_buffers.iter().map(|&(_, a, n)| (a, n)).collect();
+        buffers.sort_unstable();
+        (indices, buffers)
     }
 
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
