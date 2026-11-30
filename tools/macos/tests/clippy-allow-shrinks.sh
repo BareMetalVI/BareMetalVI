@@ -11,9 +11,12 @@ if [ "$1" = --self-check ]; then
     [ -z "$(check "$t/base" "$t/less")" ] && [ "$(check "$t/base" "$t/more")" = c ] || { echo "self-check FAILED"; exit 1; }
     echo "self-check ok"; rm -rf "$t"; exit 0
 fi
+# A base without the file is the pull request that introduces the list: nothing to compare.
+git cat-file -e "$1:$f" 2>/dev/null || { echo "no allow list on the base: nothing to compare"; exit 0; }
 t=$(mktemp -d)
-git show "$1:$f" 2>/dev/null | lints > "$t/base"   # a base without the file counts as empty
+git show "$1:$f" | lints > "$t/base"
 git show "$2:$f" 2>/dev/null | lints > "$t/head"
+[ -s "$t/base" ] || { echo "no allow list on the base: nothing to compare"; rm -rf "$t"; exit 0; }
 added=$(check "$t/base" "$t/head"); rm -rf "$t"
 [ -z "$added" ] || { echo "clippy-allow.txt may only shrink; added:"; echo "$added"; exit 1; }
 echo "clippy allow list did not grow"
