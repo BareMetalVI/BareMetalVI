@@ -30,8 +30,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// Set in a child: the index of the case it runs (an internal switch of this test only).
-const CASE: &str = "BAREMETAL_TEST_STORE_RESTART_CASE";
+/// Marks a child on its command line; the next argument is the case it runs (`17`, or
+/// `17:complete` for [`Mode::Complete`]). With `--exact`, neither matches a test name, so the
+/// child runs only the test it names.
+const CHILD: &str = "rosetta-store-restart-child";
 /// The protected and the writable region: 16 KiB, the host page, so the protection is exact
 /// whatever page size Rosetta reports (4 KiB).
 const REGION: usize = 16 << 10;
@@ -919,8 +921,14 @@ fn run_case(test: &str, index: usize, mode: Mode) -> Outcome {
         Mode::Complete => format!("{index}:complete"),
     };
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture", "--include-ignored"])
-        .env(CASE, which)
+        .args([
+            "--exact",
+            test,
+            CHILD,
+            &which,
+            "--nocapture",
+            "--include-ignored",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1163,6 +1171,11 @@ fn rosetta_restarts_what_it_did_when_measured() {
         return;
     }
     let rosetta = translated();
+    if !rosetta && !is_x86_feature_detected!("avx2") {
+        // An x86-64 Mac without AVX2: most cases would end in SIGILL, which says nothing of #559.
+        println!("skipped: not under Rosetta and the CPU has no AVX2");
+        return;
+    }
     let cases = cases();
     let runs: Vec<(usize, Mode)> = (0..cases.len()).map(|c| (c, Mode::Restart)).collect();
     let outcomes = run_cases("rosetta_restarts_what_it_did_when_measured", &runs);
@@ -1187,11 +1200,14 @@ fn rosetta_restarts_what_it_did_when_measured() {
     );
 }
 
-/// In a child: runs the case `CASE` names and returns true.
+/// In a child: runs the case named after [`CHILD`] on the command line and returns true.
 fn as_child() -> bool {
-    let Ok(which) = std::env::var(CASE) else {
+    let mut args = std::env::args().skip_while(|arg| arg != CHILD);
+    if args.next().is_none() {
         return false;
-    };
+    }
+    // A marked child never falls through to the parent's loop, which would spawn children itself.
+    let which = args.next().expect("a case after the child marker");
     let (index, mode) = match which.split_once(':') {
         Some((index, "complete")) => (index, Mode::Complete),
         _ => (which.as_str(), Mode::Restart),
