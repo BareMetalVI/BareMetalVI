@@ -244,19 +244,15 @@ mod tests {
     fn emitted_stub_preserves_store_bytes_flags_and_marks_only_the_named_slot() {
         use std::sync::atomic::{AtomicU8, AtomicUsize};
 
-        let mut translated: libc::c_int = 0;
-        let mut size = std::mem::size_of_val(&translated);
-        // SAFETY: the C name is terminated and the output length matches the output buffer.
-        let status = unsafe {
-            libc::sysctlbyname(
-                c"sysctl.proc_translated".as_ptr(),
-                std::ptr::from_mut(&mut translated).cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        let rosetta = status == 0 && translated == 1;
+        let rosetta = std::process::Command::new("/usr/bin/arch")
+            .args([
+                "-x86_64",
+                "/usr/sbin/sysctl",
+                "-n",
+                "sysctl.proc_translated",
+            ])
+            .output()
+            .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"1");
         if !rosetta && !std::arch::is_x86_feature_detected!("avx") {
             return;
         }
