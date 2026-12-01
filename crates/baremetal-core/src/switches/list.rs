@@ -182,7 +182,7 @@ super::switches! {
     BUFFER_FAST: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Fast buffer path in the host-lock pass and the Metal heap; 0 restores the old path";
     BVH_BUILDER: Bool = "off", Gpu, Experimental, Number,
-        "Runs the title's ray-tracing structure builder; off, it is suppressed and rays report no hit";
+        "Runs the title's ray-tracing structure builder; off, ray tests use the empty scene fallback";
     CAPTURE: String = "unset", Gpu, Deprecated, Value,
         "Folder where power-of-two and listed presented frames are saved as PNG at half size (Windows host only)";
     CAPTURE_FRAMES: List = "unset", Gpu, Deprecated, Value,
@@ -341,6 +341,10 @@ super::switches! {
         "1: Apple10+ min/max reduction for fully linear dynamic samplers (#528, expires 14 days after merge)";
     SAMPLE_MASK: Bool = "off", Gpu, Experimental, Number,
         "Applies the console's quad sample mask to Metal fragment shaders (audit tracker #528; review by 2026-12-15)";
+    SHADER_PARTICLE_LOCAL_WAVES: Bool = "off", Gpu, Experimental, Number,
+        "Uses each Metal SIMD group to reduce its own lights for the particle light atlas (#12; review by 2026-12-15)";
+    SHADER_SHADOW_OCCLUSION: Bool = "off", Gpu, Experimental, Number,
+        "Uses a synthetic occluder for shadow rays when the BVH builder is off (#54; review by 2026-12-15)";
     SCAN_TARGETS: Bool = "off", Gpu, Experimental, SetNotEmptyNotZero,
         "The texture scanner also reads render targets, as it did before";
     SKIP_DRAWS: List = "unset", Gpu, Diagnostic, Value,
