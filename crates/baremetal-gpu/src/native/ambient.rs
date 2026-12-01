@@ -116,8 +116,11 @@ impl Settings {
         // Pass selectors for each console pipeline profile, measured in game
         // (docs/switches/BAREMETAL_AMBIENT.md). With `BAREMETAL_CONSOLE_PIPELINES=0` the
         // title uses its stream pipelines, whose passes are other containers. An explicit
-        // switch replaces each one.
-        let stream = get("BAREMETAL_CONSOLE_PIPELINES").is_some_and(|value| value.trim() == "0");
+        // switch replaces each one. The registry's rule for the switch decides, as it does for
+        // the pipeline selector (`pipeline::console_pipelines`), so both pick the same profile.
+        let console = get("BAREMETAL_CONSOLE_PIPELINES");
+        let stream = !baremetal_core::switches::CONSOLE_PIPELINES
+            .on_for(console.as_deref().map(std::ffi::OsStr::new));
         let pick = |console: &str, streamed: &str| {
             Some(if stream { streamed } else { console }.to_owned())
         };
@@ -434,6 +437,10 @@ mod tests {
             Some(Role::Resolve)
         );
         assert_eq!(console.sky_hash.as_deref(), Some("816c71f1835ba589"));
+        // The renderer keeps the console pipelines for anything but exactly "0", so the
+        // ambient light keeps their passes too.
+        let padded = Settings::read(profile(" 0 ")).unwrap();
+        assert_eq!(padded.sky_hash.as_deref(), Some("816c71f1835ba589"));
         let explicit = Settings::read(|key| match key {
             "BAREMETAL_CONSOLE_PIPELINES" => Some("0".into()),
             "BAREMETAL_AMBIENT_PASS" => Some("546300fd7f197dfe:5.22".into()),
