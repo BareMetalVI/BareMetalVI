@@ -467,7 +467,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) stale: super::textures::StaleAudit,
     /// Resource objects whose host texture placed views name too: each view's address, key and
     /// description.
-    pub(super) shared: HashMap<usize, Vec<(u64, usize, super::textures::TextureInfo)>>,
+    pub(super) shared: super::textures::shared_views::SharedViews,
     queues: HashMap<usize, Rc<B::Queue>>,
     fences: HashMap<usize, Rc<B::Fence>>,
     pub(super) held: Held<Rc<NativeList<B>>>,
@@ -574,7 +574,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             surface: None,
             pending: HashMap::new(),
             placed: Default::default(),
-            shared: HashMap::new(),
+            shared: Default::default(),
             placed_reach: 0,
             copies_of: HashMap::new(),
             at_memory: HashMap::new(),
