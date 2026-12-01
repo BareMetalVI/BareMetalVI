@@ -95,6 +95,8 @@ super::switches! {
         "File that receives the STACKS dumps as raw addresses, taking no locks (Windows host only)", requires STACKS;
     STEP_OVER: List = "unset", Loader, Experimental, Value,
         "Comma list of workarounds; only pool: resumes past a title int3; xor r,r trap with a null result";
+    TIME_STEP_MAX: Float = "unset", Loader, Experimental, Value,
+        "Raises the known build's simulation time step to the nearest supported value over 1/15 and up to 0.25 seconds (Rosetta, #627)";
     TRACE_CALLBACKS: Bool = "off", Loader, Diagnostic, Set,
         "Records title code addresses passed to host calls; the thread dump lists those never called back";
     TRACE_FAILS: Enum = "unset", Loader, Diagnostic, Value,
