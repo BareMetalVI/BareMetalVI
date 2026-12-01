@@ -188,6 +188,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The hle tests build their stand-in title with tools/macos/build-native-probe.sh (#661).
+      - name: Cross tools (CONTRIBUTING.md, "Set up")
+        run: brew install llvm lld mingw-w64
       - name: Toolchain
         run: |
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
