@@ -40,6 +40,7 @@ pub(crate) mod descriptor_trace;
 pub mod descriptors;
 pub mod freed;
 mod entries;
+pub(super) mod exposure;
 #[cfg(target_os = "macos")]
 pub(crate) mod ambient;
 #[cfg(target_os = "macos")]

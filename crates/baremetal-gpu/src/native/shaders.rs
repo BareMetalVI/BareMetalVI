@@ -131,7 +131,7 @@ pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, Stri
 /// Whether [`translate`]'s translation is in the disk cache already.
 pub fn cached(container: &[u8]) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{:?}", options()));
+    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, options())));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = container;
@@ -201,6 +201,7 @@ fn translate_cached_on_miss(
     o: Options,
     on_miss: impl Fn() + Send + Sync,
 ) -> Result<HostShader, String> {
+    let o = super::exposure::configure(container, o);
     let translate = |c: &[u8]| {
         on_miss();
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())

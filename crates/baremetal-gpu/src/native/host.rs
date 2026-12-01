@@ -3792,6 +3792,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     args.set_dword(block, u.index as usize, threads.get(u.dword as usize).copied().unwrap_or(u32::MAX));
                     continue;
                 }
+                if u.slot == baremetal_shader::emit::FRAME_SECONDS {
+                    args.set_dword(block, u.index as usize, super::exposure::step_bits());
+                    continue;
+                }
                 if u.slot == QUAD_SAMPLE_MASK {
                     args.set_dword(block, u.index as usize, u32::from(quad_sample_mask.unwrap_or(0xf)));
                     continue;
@@ -6071,7 +6075,7 @@ mod tests {
         let root = vec![Some(Root::View(0x7000_0180)), Some(Root::Constants(vec![7, 8]))];
         let ud = |index, slot, root, dword| UserData { index, slot, root, dword };
         let b = Binding {
-            dwords: 8,
+            dwords: 9,
             user_data: vec![
                 ud(0, 1, RootType::Constants, 1),
                 ud(1, 0, RootType::Descriptor, ROOT_SRV_VIEW),
@@ -6081,6 +6085,7 @@ mod tests {
                 ud(5, 0, RootType::Descriptor, 0),
                 ud(6, 0, RootType::Descriptor, 1),
                 ud(7, DISPATCH_THREADS, RootType::Constants, 1),
+                ud(8, baremetal_shader::emit::FRAME_SECONDS, RootType::Constants, 0),
             ],
             ..Binding::default()
         };
@@ -6102,7 +6107,7 @@ mod tests {
         h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut p).unwrap();
         assert_eq!(ROOT_VIEWS.with(Cell::get), 1, "one pair lookup for the root view's three dwords");
         let view = addr::pair_index(8, 1);
-        let want = RootArgs::default().constants(&[8, view, view + 1, 0x2180, 0b1010, 0x7000_0180, 0, 5]);
+        let want = RootArgs::default().constants(&[8, view, view + 1, 0x2180, 0b1010, 0x7000_0180, 0, 5, super::super::exposure::step_bits()]);
         assert_eq!(p.root.0, want.0);
     }
 
