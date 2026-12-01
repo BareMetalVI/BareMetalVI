@@ -9107,14 +9107,6 @@ impl<'a> Lower<'a> {
         if srv || root_uav {
             let tail = self.raw_view_tail(src, addr, 4 * count, false);
             let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
-            // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
-            if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
-                for (k, x) in self.wide_dwords(h, addr, count, tail).into_iter().enumerate() {
-                    self.write(inst, Reg::S(code + k as u8), x, None);
-                }
-                return Ok(());
-            }
-            let c = self.cur;
             let frame_word = frame_seconds_word(
                 self.frame_seconds_at,
                 table_constants && extra.is_none() && matches!(soffset, Operand::Scalar { code: NULL, .. }),
@@ -9122,6 +9114,15 @@ impl<'a> Lower<'a> {
                 base,
                 count,
             );
+            // A live frame interval replaces the read at its offset. Keep that load on the
+            // per-dword path even when wide loads are enabled.
+            if count > 1 && frame_word.is_none() && shader_opt::on(shader_opt::WIDE_LOADS) {
+                for (k, x) in self.wide_dwords(h, addr, count, tail).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
+            let c = self.cur;
             for k in 0..count {
                 if frame_word == Some(k) {
                     let index = self.x.native.layout.iter()

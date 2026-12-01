@@ -114,6 +114,58 @@ fn check(l: &Lowered, name: &str) -> (usize, usize) {
 }
 
 #[test]
+fn wide_scalar_load_keeps_the_live_frame_interval_override() {
+    use crate::native::{ResourceType, RootParam, RootType, UsedResource};
+    let words: [u32; 15] = [
+        0xBE84_0300, 0xBE85_0380, // s_mov_b32 s4, s0; s_mov_b32 s5, 0
+        0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF428_0404, 0xFA00_03A0, // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x3a0
+        0xBF8C_C07F,
+        0x7E00_0210, 0x7E02_0211, 0x7E04_0212, 0x7E06_0213, // v_mov_b32 v[0:3], s[16:19]
+        0xF800_180F, 0x0302_0100, // exp mrt0 v0, v1, v2, v3 done vm
+        0xBF81_0000,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Cbv, root: RootType::Table, table_offset_dwords: 0,
+            lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot: 0,
+        }],
+        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native, p: &p, st: &st, io: &io, res: &res,
+        inputs: vec![], outputs: vec![element("SV_Target", 0, 16, 0, 4, false)], prims: vec![],
+        mesh_stride: 0, mesh_fit: Default::default(), atomic_locks: false, bvh_no_hit: false,
+        bias_as_gradients: false, narrow_waves: false, wave32_host: false, zero_copy_memory: false,
+        volume_uav_range: false, view_marks: false, rect_list: false, copy_params: [0; 32],
+    };
+    let emit = |bits, frame_seconds_at| {
+        let old = lower::SHADER_OPT_BITS.replace(Some(bits));
+        let result = lower::lower_graphics_pruned(&parts, false, None, super::Options { frame_seconds_at, ..Default::default() });
+        lower::SHADER_OPT_BITS.set(old);
+        result.expect("synthetic pixel shader lowers")
+    };
+    let narrow = emit(0, Some(0x3a4));
+    let wide = emit(64, Some(0x3a4));
+    assert!(narrow.user_data.iter().any(|u| u.slot == super::FRAME_SECONDS));
+    assert_eq!(wide.dxil, narrow.dxil);
+    let eligible = emit(64, None);
+    assert!(eligible.raw_loads.iter().any(|(_, args)| args[4] == Some(15)));
+}
+
+#[test]
 fn a_pixel_export_makes_every_value_before_its_first_store() {
     let words = [
         0x7E00_02F2, // v_mov_b32 v0, 1.0
