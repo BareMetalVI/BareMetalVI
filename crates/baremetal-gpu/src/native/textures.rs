@@ -4045,45 +4045,6 @@ fn probe_one(memory: &PoolTable, round: usize, job: &ProbeJob, scratch: &mut Vec
     }
 }
 
-/// A round's probes on the kept helpers and the calling thread at once, with the round's time
-/// budget divided by the number of threads: the round costs the CPU time it did on one thread,
-/// in a fraction of the submitting thread's time. `None` (nothing probed) when the helpers are
-/// busy. The probed jobs are a prefix of `entries`, as on one thread: the probes past the first
-/// one not probed in time are dropped, and the round resumes there next time.
-#[cfg(target_os = "macos")]
-fn spread_round(
-    memory: &PoolTable,
-    round: usize,
-    entries: &[ProbeJob],
-    budget: std::time::Duration,
-) -> Option<Vec<ProbeSample>> {
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    let until = std::time::Instant::now() + budget / helpers::threads() as u32;
-    let next = AtomicUsize::new(0);
-    let samples = std::sync::Mutex::new(Vec::with_capacity(entries.len()));
-    let work = || {
-        let mut scratch = Vec::new();
-        let mut mine = Vec::new();
-        loop {
-            let i = next.fetch_add(1, Relaxed);
-            let Some(job) = entries.get(i) else { break };
-            if i >= MIN_SYNC_HOT && std::time::Instant::now() >= until {
-                break;
-            }
-            mine.push((i, probe_one(memory, round, job, &mut scratch)));
-        }
-        samples.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
-    };
-    if !helpers::run(&work) {
-        return None;
-    }
-    let mut samples = samples.into_inner().unwrap_or_else(|e| e.into_inner());
-    samples.sort_unstable_by_key(|&(i, _)| i);
-    let prefix = samples.iter().enumerate().take_while(|&(k, &(i, _))| k == i).count();
-    samples.truncate(prefix);
-    Some(samples.into_iter().map(|(_, s)| s).collect())
-}
-
 /// [`read_probes`], its rounds spread over the kept helpers or not.
 #[cfg(target_os = "macos")]
 fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
@@ -4114,7 +4075,7 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
         let started = std::time::Instant::now();
         if spread
             && entries.len() >= SPREAD_PROBES
-            && let Some(samples) = spread_round(&jobs.memory, round, &entries, jobs.budget)
+            && let Some(samples) = helpers::spread_round(&jobs.memory, round, &entries, jobs.budget)
         {
             rounds[round] = entries.into_iter().zip(samples).collect();
             elapsed[round] += started.elapsed();

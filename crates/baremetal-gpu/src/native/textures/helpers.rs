@@ -11,6 +11,8 @@
 //! One piece of work runs at a time. [`run`] answers false when the helpers are busy with
 //! another caller's work or could not be started; the caller then does the work its own way.
 
+#[cfg(target_os = "macos")]
+use super::{MIN_SYNC_HOT, PoolTable, ProbeJob, ProbeSample, probe_one};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
@@ -36,6 +38,7 @@ struct State {
     task: Option<Task>,
     /// Helpers that have not finished the current piece of work.
     running: usize,
+    panicked: bool,
 }
 
 struct Pool {
@@ -59,7 +62,12 @@ fn pool() -> Option<&'static Pool> {
     static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
     *POOL.get_or_init(|| {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { epoch: 0, task: None, running: 0 }),
+            state: Mutex::new(State {
+                epoch: 0,
+                task: None,
+                running: 0,
+                panicked: false,
+            }),
             wake: Condvar::new(),
             done: Condvar::new(),
             busy: Mutex::new(()),
@@ -74,7 +82,10 @@ fn pool() -> Option<&'static Pool> {
             })
             .count();
         pool.helpers.store(started, Ordering::Release);
-        tracing::info!(helpers = started, "texture reads: kept helper threads (BAREMETAL_TEXTURE_HELPERS)");
+        tracing::info!(
+            helpers = started,
+            "texture reads: kept helper threads (BAREMETAL_TEXTURE_HELPERS)"
+        );
         (started > 0).then_some(pool)
     })
 }
@@ -91,12 +102,15 @@ fn help(pool: &'static Pool) {
             seen = s.epoch;
             s.task
         };
-        if let Some(Task(work)) = task {
+        let panicked = if let Some(Task(work)) = task {
             // A panic must not end the helper: `run` would wait for it for good.
             // SAFETY: `run` keeps the work alive until `running` reaches 0 below.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work)() }));
-        }
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work)() })).is_err()
+        } else {
+            false
+        };
         let mut s = pool.state();
+        s.panicked |= panicked;
         s.running -= 1;
         if s.running == 0 {
             pool.done.notify_all();
@@ -117,10 +131,13 @@ pub(crate) fn run(work: &(dyn Fn() + Sync)) -> bool {
     // SAFETY: only the lifetime changes. `Finish` (below) waits for every helper to be done with
     // the work before this function returns or unwinds, so the reference outlives every use.
     let task = unsafe {
-        std::mem::transmute::<*const (dyn Fn() + Sync + '_), *const (dyn Fn() + Sync + 'static)>(work)
+        std::mem::transmute::<*const (dyn Fn() + Sync + '_), *const (dyn Fn() + Sync + 'static)>(
+            work,
+        )
     };
     {
         let mut s = pool.state();
+        s.panicked = false;
         s.task = Some(Task(task));
         s.epoch += 1;
         s.running = pool.helpers.load(Ordering::Acquire);
@@ -137,14 +154,63 @@ pub(crate) fn run(work: &(dyn Fn() + Sync)) -> bool {
             s.task = None;
         }
     }
-    let _finish = Finish(pool);
+    let finish = Finish(pool);
     work();
+    drop(finish);
+    let panicked = pool.state().panicked;
+    assert!(!panicked, "a texture read helper panicked");
     true
 }
 
 /// Threads a [`run`] spreads its work over: the helpers and the caller.
 pub(crate) fn threads() -> usize {
     pool().map_or(1, |p| p.helpers.load(Ordering::Acquire) + 1)
+}
+
+/// A round's probes on the kept helpers and the calling thread at once, with the round's time
+/// budget divided by the number of threads: the round costs the CPU time it did on one thread,
+/// in a fraction of the submitting thread's time. `None` (nothing probed) when the helpers are
+/// busy. The probed jobs are a prefix of `entries`, as on one thread: the probes past the first
+/// one not probed in time are dropped, and the round resumes there next time.
+#[cfg(target_os = "macos")]
+pub(super) fn spread_round(
+    memory: &PoolTable,
+    round: usize,
+    entries: &[ProbeJob],
+    budget: std::time::Duration,
+) -> Option<Vec<ProbeSample>> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let until = std::time::Instant::now() + budget / threads() as u32;
+    let next = AtomicUsize::new(0);
+    let samples = std::sync::Mutex::new(Vec::with_capacity(entries.len()));
+    let work = || {
+        let mut scratch = Vec::new();
+        let mut mine = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            let Some(job) = entries.get(i) else { break };
+            if i >= MIN_SYNC_HOT && std::time::Instant::now() >= until {
+                break;
+            }
+            mine.push((i, probe_one(memory, round, job, &mut scratch)));
+        }
+        samples
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(mine);
+    };
+    if !run(&work) {
+        return None;
+    }
+    let mut samples = samples.into_inner().unwrap_or_else(|e| e.into_inner());
+    samples.sort_unstable_by_key(|&(i, _)| i);
+    let prefix = samples
+        .iter()
+        .enumerate()
+        .take_while(|&(k, &(i, _))| k == i)
+        .count();
+    samples.truncate(prefix);
+    Some(samples.into_iter().map(|(_, s)| s).collect())
 }
 
 #[cfg(test)]
@@ -162,8 +228,16 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_micros(200));
             };
             assert!(run(&work));
-            assert_eq!(calls.load(Ordering::Relaxed), threads(), "every helper and the caller, once");
-            assert_eq!(ids.lock().unwrap().len(), threads(), "each on its own thread");
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                threads(),
+                "every helper and the caller, once"
+            );
+            assert_eq!(
+                ids.lock().unwrap().len(),
+                threads(),
+                "each on its own thread"
+            );
         }
     }
 
@@ -177,18 +251,21 @@ mod tests {
         assert!(run(&work));
         let nested = nested.into_inner().unwrap();
         assert_eq!(nested.len(), threads());
-        assert!(nested.iter().all(|&ran| !ran), "the helpers are busy with the outer work");
+        assert!(
+            nested.iter().all(|&ran| !ran),
+            "the helpers are busy with the outer work"
+        );
     }
 
     #[test]
-    fn a_panicking_helper_does_not_hang_the_caller() {
+    fn a_panicking_helper_fails_the_batch_and_the_pool_can_run_again() {
         let caller = std::thread::current().id();
         let work = || {
             if std::thread::current().id() != caller {
                 panic!("a helper's work fails");
             }
         };
-        assert!(run(&work));
+        assert!(std::panic::catch_unwind(|| run(&work)).is_err());
         let calls = AtomicUsize::new(0);
         let count = || {
             calls.fetch_add(1, Ordering::Relaxed);
@@ -206,8 +283,15 @@ mod tests {
 
         fn layout() -> Layout {
             Layout::new(&Desc {
-                dimension: Dimension::Tex2d, width: 8, height: 8, depth: 1, mips: 1,
-                element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
+                dimension: Dimension::Tex2d,
+                width: 8,
+                height: 8,
+                depth: 1,
+                mips: 1,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
             })
             .unwrap()
         }
@@ -215,7 +299,17 @@ mod tests {
         /// 200 textures of 256 bytes; every fifth one blank.
         fn memory() -> Vec<Vec<u8>> {
             (0..200u32)
-                .map(|k| (0..256u32).map(|i| if k % 5 == 0 { 0 } else { (i * 31 + k * 7) as u8 }).collect())
+                .map(|k| {
+                    (0..256u32)
+                        .map(|i| {
+                            if k % 5 == 0 {
+                                0
+                            } else {
+                                (i * 31 + k * 7) as u8
+                            }
+                        })
+                        .collect()
+                })
                 .collect()
         }
 
@@ -225,13 +319,24 @@ mod tests {
                     .iter()
                     .enumerate()
                     .map(|(key, m)| ProbeJob {
-                        key, serial: 1, last: None, uploads: 0, at: m.as_ptr() as usize, size: m.len(),
-                        layout: layout(), partial: false, blank,
+                        key,
+                        serial: 1,
+                        last: None,
+                        uploads: 0,
+                        at: m.as_ptr() as usize,
+                        size: m.len(),
+                        layout: layout(),
+                        partial: false,
+                        blank,
                     })
                     .collect::<Vec<_>>()
             };
             ProbeJobs {
-                memory: Arc::new(PoolTable::default()), serial: 3, frame: 0, budget, glyphs: Vec::new(),
+                memory: Arc::new(PoolTable::default()),
+                serial: 3,
+                frame: 0,
+                budget,
+                glyphs: Vec::new(),
                 rounds: [round(false), round(true)],
             }
         }
@@ -248,10 +353,22 @@ mod tests {
             let spread = read_probes_with(probe_jobs(&memory, ample), true);
             for round in 0..2 {
                 assert_eq!(samples(&one, round).len(), memory.len());
-                assert_eq!(samples(&spread, round), samples(&one, round), "round {round}");
+                assert_eq!(
+                    samples(&spread, round),
+                    samples(&one, round),
+                    "round {round}"
+                );
             }
-            assert!(samples(&spread, 1).iter().any(|&(_, s)| s == ProbeSample::Blank(false)));
-            assert!(samples(&spread, 1).iter().any(|&(_, s)| s == ProbeSample::Blank(true)));
+            assert!(
+                samples(&spread, 1)
+                    .iter()
+                    .any(|&(_, s)| s == ProbeSample::Blank(false))
+            );
+            assert!(
+                samples(&spread, 1)
+                    .iter()
+                    .any(|&(_, s)| s == ProbeSample::Blank(true))
+            );
         }
 
         /// Out of time, a spread round still probes `MIN_SYNC_HOT` textures, and what it probed is
@@ -262,7 +379,11 @@ mod tests {
             let spread = read_probes_with(probe_jobs(&memory, std::time::Duration::ZERO), true);
             for round in 0..2 {
                 let keys: Vec<usize> = spread.rounds[round].iter().map(|(j, _)| j.key).collect();
-                assert!(keys.len() >= MIN_SYNC_HOT, "round {round}: {} probed", keys.len());
+                assert!(
+                    keys.len() >= MIN_SYNC_HOT,
+                    "round {round}: {} probed",
+                    keys.len()
+                );
                 assert_eq!(keys, (0..keys.len()).collect::<Vec<_>>(), "round {round}");
             }
         }
@@ -274,13 +395,25 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(key, m)| Job {
-                    key, serial: 1, pools: Arc::new(PoolTable::default()), memory: m.as_ptr() as usize,
-                    size: m.len(), format: 28, dimension: Dimension::Tex2d, layout: layout(), last: None,
-                    uploaded_mips: 0, partial: false, skip: 0,
+                    key,
+                    serial: 1,
+                    pools: Arc::new(PoolTable::default()),
+                    memory: m.as_ptr() as usize,
+                    size: m.len(),
+                    format: 28,
+                    dimension: Dimension::Tex2d,
+                    layout: layout(),
+                    last: None,
+                    uploaded_mips: 0,
+                    partial: false,
+                    skip: 0,
                 })
                 .collect();
             let summary = |p: Prepared| -> Vec<_> {
-                p.ready.into_iter().map(|r| (r.key, r.hash, r.probe, r.blank, r.unreadable)).collect()
+                p.ready
+                    .into_iter()
+                    .map(|r| (r.key, r.hash, r.probe, r.blank, r.unreadable))
+                    .collect()
             };
             let own = summary(prepare_with(&jobs, false));
             let kept = summary(prepare_with(&jobs, true));

@@ -210,7 +210,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TABLE_CLEAN` | bool | on | unless 0 | kill switch | 0: disables the check that skips re-reading descriptor tables found clean within one submission |
 | `BAREMETAL_TEXTURE_BACK` | enum | unset | value | experimental | Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one |
 | `BAREMETAL_TEXTURE_DROP_TOP_MIP` | enum | unset | value | experimental | Host drops top mips of large sampled textures: 1 drops level 0 (side &gt;= 1024), 2 also level 1 (&gt;= 4096) |
-| `BAREMETAL_TEXTURE_HELPERS` | bool | off | number | experimental | Texture reads (a submission's batches and its off-lock probe rounds) run on kept helper threads instead of threads made per batch and the submitting thread alone |
+| `BAREMETAL_TEXTURE_HELPERS` | bool | off | number | experimental | Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15) |
 | `BAREMETAL_TEXTURE_SCAN_MBPS` | int | 300 | value | experimental | MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit |
 | `BAREMETAL_TIMER_IDLE` | bool | on | unless 0 | kill switch | 0: the 1 ms host timer refreshes on every tick even when nothing is pending |
 | `BAREMETAL_TIMER_NONBLOCK` | bool | on | unless 0 | kill switch | 0: the 1 ms timer tick blocks on the title lock again instead of leaving the refresh to the lock holder |
