@@ -553,9 +553,9 @@ pub struct StageHeapAccess {
     /// Whether any unbounded resource-heap handle in this stage is an unordered-access view.
     pub unbounded_writes: bool,
     /// Whether any of those is (or may be) a 2D, 2D-array or cube texture view: the kinds that
-    /// can show a plane of a depth texture's twin (`NativeHost::twin_copies_before`). A buffer,
-    /// 1D or 3D handle cannot: a view's dimension must match the handle's, on D3D12 as on the
-    /// console's image instructions, whose `dim` gives the translated handle's kind.
+    /// can show a plane of a depth texture's twin (`NativeHost::twin_copies_before`). An image
+    /// instruction's `dim` gives the translated handle's kind. Guess (#4): on the console, as on
+    /// D3D12, a view's dimension must match it, so a buffer, 1D or 3D handle cannot show a plane.
     pub unbounded_texture_writes: bool,
     /// Deduplicated statically-bounded resource-heap accesses of this stage.
     pub bounded: Vec<StageHeapElem>,
