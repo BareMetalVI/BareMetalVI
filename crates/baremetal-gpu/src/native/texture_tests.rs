@@ -2095,7 +2095,7 @@ fn a_render_target_view_selects_its_mip_and_slice() {
                 [28, 5, 2, 0, 1, 0], // Out-of-range mip.
                 [28, 5, 0, 2, 1, 0], // Out-of-range slice.
                 [28, 5, 0, 0, 0, 0], // Empty array view.
-                [28, 5, 0, 0, 2, 0], // Unsupported layered view.
+                [28, 5, 0, 0, 3, 0], // Array range extends past the texture.
                 [28, 5, 0, 0, 1, 1], // Unsupported plane.
                 [28, 2, 0, 0, 0, 0], // 1D view of a 2D resource.
                 [28, 6, 0, 0, 0, 0], // Multisampled view of a single-sampled resource.
@@ -2737,6 +2737,61 @@ fn check_rectangular_color_clear(
             }
         }).expect("Metal title");
         println!("DXGI {view_format}, {name}: {} changed / {} preserved in view, adjacent subresources unchanged", required.len(), 12 - required.len());
+    }
+}
+
+#[test]
+fn layered_rtv_clears_only_the_selected_uint_view_of_typeless_storage() {
+    use crate::list::Rect;
+    let pool = pool(9593, 16).expect("Metal device and generated texture pool");
+    let mut slots = [0u64; 16];
+    let handle = slots.as_mut_ptr() as u64;
+    let resource = crate::resource::test_texture_array_at(
+        pool.va(0), (8, 8), 2, 3, 39, Swizzle::LINEAR.0, 1,
+    );
+    let key = resource as usize;
+    let clear_color = [91.0, 0.0, 0.0, 0.0];
+    let rect = Rect { left: 1, top: 0, right: 2, bottom: 1 };
+    for (array_size, rect_count) in [(2, 0), (u32::MAX, 1)] {
+        with_title(|title| {
+            let texture = title.texture_of(key).unwrap();
+            for layer in 0..3 {
+                for mip in 0..2 {
+                    let w = 8 >> mip;
+                    let initial = (layer as u32 + 1).to_ne_bytes().repeat(w * w);
+                    title.host.backend.upload_texture(&texture, mip, layer, &initial, w * 4, 0);
+                }
+            }
+        }).unwrap();
+        let desc = [42, 5, 1, 1, array_size, 0];
+        crate::descriptor::create_rtv(std::ptr::null(), resource, &desc, handle);
+        let list = crate::list::test_list(false, std::ptr::null());
+        glue::targets(list, &[handle], 0);
+        with_list(list, |_, l| {
+            assert!(l.targets_ready);
+            assert_eq!(l.targets.color, [Format::R32Uint]);
+        }).unwrap();
+        let clear = slot::<extern "system" fn(This, u64, *const [f32; 4], u32, *const Rect)>(list, 0x1a0);
+        clear(list, handle, &clear_color, rect_count, &rect);
+        run_title_list(list);
+        with_title(|title| {
+            let texture = title.texture_of(key).unwrap();
+            for layer in 0..3 {
+                for mip in 0..2 {
+                    let w = 8 >> mip;
+                    let mut data = vec![0; w * w * 4];
+                    title.host.backend.read_texture(&texture, mip, layer, &mut data, w * 4, 0);
+                    for (index, pixel) in data.as_chunks::<4>().0.iter().enumerate() {
+                        let expected = if mip == 1 && layer >= 1 && (rect_count == 0 || index == 1) {
+                            91
+                        } else {
+                            layer as u32 + 1
+                        };
+                        assert_eq!(u32::from_ne_bytes(*pixel), expected, "mip {mip}, layer {layer}, pixel {index}");
+                    }
+                }
+            }
+        }).unwrap();
     }
 }
 

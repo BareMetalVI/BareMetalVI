@@ -2325,15 +2325,21 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let key = self.owner_of(key);
         let t = self.textures.get_mut(&key)?;
         let desc = t.info.desc()?;
-        let (mip, slice) = record.native_rtv_subresource(
+        let (mip, slice, layers) = record.native_rtv_subresource(
             t.info.dimension,
             t.info.depth_or_layers,
             desc.mips,
             t.info.layout.desc.samples,
         )?;
-        let base = (mip, slice) == (0, 0);
+        let base = (mip, slice, layers) == (0, 0, 1);
         let own = desc.format;
-        let twin = format(record.format()).filter(|&f| srgb_twin(own) == Some(f));
+        let extended = baremetal_core::switch_on!(baremetal_core::switches::RTV_VIEWS);
+        let requested = crate::resource::pc_format(record.format());
+        let twin = format(requested).filter(|&f| {
+            srgb_twin(own) == Some(f)
+                || (extended && own != f && own.color_castable(f)
+                    && crate::resource::family(crate::resource::pc_format(t.info.format)) == crate::resource::family(requested))
+        });
         // A failed format reinterpretation can fall back to the resource format, but must
         // keep the same mip and slice.
         for format in twin.into_iter().chain([own]) {
@@ -2343,20 +2349,30 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let view = ViewDesc {
                 format,
                 dim: None,
-                mips: if base { (0, usize::MAX) } else { (mip, 1) },
-                slices: if base { (0, usize::MAX) } else { (slice, 1) },
+                mips: if base && !extended { (0, usize::MAX) } else { (mip, 1) },
+                slices: if base && !extended { (0, usize::MAX) } else { (slice, layers) },
                 swizzle: ViewDesc::IDENTITY,
             };
             if let Some((_, texture)) = t.target_views.iter().find(|(cached, _)| *cached == view) {
                 return Some((texture.clone(), format));
             }
-            match self.host.backend.create_texture_view(&t.texture, &view) {
+            let made = if layers > 1 {
+                self.host.backend.create_layered_target_view(&t.texture, &view)
+            } else {
+                self.host.backend.create_texture_view(&t.texture, &view)
+            };
+            match made {
                 Ok(texture) => {
                     let texture = Rc::new(texture);
                     t.target_views.push((view, texture.clone()));
                     return Some((texture, format));
                 }
-                Err(e) => tracing::warn!(error = %e, ?view, "no host view for a render target view"),
+                Err(e) => {
+                    tracing::warn!(error = %e, ?view, "no host view for a render target view");
+                    if extended {
+                        return None;
+                    }
+                }
             }
         }
         None
