@@ -37,6 +37,8 @@ super::switches! {
         "Patches the lookup miss path in the known build to exit, not loop; trimmed 0 leaves the code, 1 on";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
         "Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program";
+    NATIVE_NO_APPNAP: Bool = "off", App, Experimental, Number,
+        "Holds a latency-critical activity for the windowed process, including while macOS would apply App Nap (#627)";
     NO_HANG_WATCHDOG: Bool = "on", App, KillSwitch, UnlessZero,
         "Patches out the title's hang watchdog in the known build; 0 keeps the watchdog";
     PAIRS: List = "unset", App, Deprecated, Value,
