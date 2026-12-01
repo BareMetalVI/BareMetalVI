@@ -2084,8 +2084,14 @@ pub(crate) fn texture_created(res: This) {
 pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
     with_list_raw(this, |t, l| {
         let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
-        let depth_key = crate::descriptor::dsv_record(depth).map(|r| r.resource as usize);
-        let depth = depth_key.and_then(|k| t.texture_of(k));
+        let depth_view = crate::descriptor::dsv_record(depth);
+        let depth_key = depth_view.map(|r| r.resource as usize);
+        let subresources = baremetal_core::switch_on!(baremetal_core::switches::DSV_SUBRESOURCES);
+        let depth = if subresources {
+            depth_view.and_then(|record| t.depth_target_of(record))
+        } else {
+            depth_key.and_then(|key| t.texture_of(key).zip(t.format_of(key)))
+        };
         l.target_keys = views.iter().flatten().map(|r| r.resource as usize).chain(depth_key).collect();
         // A view the host cannot make keeps its slot: binding the rest would move every later
         // target down one, and `SV_TargetN` would write a surface this pass does not own.
@@ -2093,7 +2099,7 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
             .iter()
             .map(|slot| slot.and_then(|r| t.target_of(r)))
             .collect();
-        let Some(made) = made else {
+        let Some(made) = made.filter(|_| !subresources || depth_view.is_none() || depth.is_some()) else {
             l.targets_ready = false;
             l.targets = TargetFormats::default();
             l.target_keys.clear();
@@ -2105,7 +2111,7 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
         l.targets_ready = true;
         l.targets = TargetFormats {
             color: made.iter().map(|(_, format)| *format).collect(),
-            depth: depth_key.and_then(|k| t.format_of(k)),
+            depth: depth.as_ref().map(|(_, format)| *format),
         };
         let color: Vec<_> = made.into_iter().map(|(texture, _)| texture).collect();
         // Debugging: no depth attachment at all.
@@ -2113,7 +2119,7 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
         if drop_depth {
             l.targets.depth = None;
         }
-        l.list.set_render_targets(&color, depth.as_ref().filter(|_| !drop_depth));
+        l.list.set_render_targets(&color, depth.as_ref().filter(|_| !drop_depth).map(|(texture, _)| texture));
         super::list_local::sync_targets(l);
     });
 }
@@ -2121,19 +2127,20 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
 /// `ClearUnorderedAccessViewUint` / `...Float` of the view at descriptor slot `cpu` (ignored on
 /// the native host before): a texture view's level is cleared as a render pass's load action
 /// does, if the texture is also a render target; a depth texture's on the plane of its
-/// writable twin the view names, in the plane's own format; a buffer view is filled, when its
-/// element is one byte repeated (what a fill can write). The uint clear copies each value's low
-/// bits into its channel, with no format conversion (D3D12): [`super::uav_clear`] (#528).
-/// All zeros clear any view, whatever its format. The title was not seen calling these in its
-/// first world frames (2026-11-27), so this is exercised by the GPU tests only.
-/// shortcut: the whole view, whatever the rectangles; slice 0 of an array; a texture that is
-/// unordered access alone is not cleared (`NativeHost::unordered_clear_target`).
-pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: bool) {
+/// writable twin the view names. The uint clear copies each value's low bits into its channel
+/// (D3D12), and a buffer clear requires an element of repeated bytes: [`super::uav_clear`] (#528).
+/// All zeros clear any supported target, even when its format is unknown.
+pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: bool, rects: &[crate::list::Rect]) {
     let Some(view) = crate::descriptor::view(cpu) else {
         warn_once("an unordered access clear of a slot without a view");
         return;
     };
     with_list(this, |t, l| {
+        let regions = baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS);
+        let placed = regions.then(|| super::uav_clear_regions::placed_texture(&view)).flatten();
+        if let Some((address, desc)) = placed {
+            apply_realize(t, crate::descriptor::CreatedRealize::Placed(address, *desc), false);
+        }
         // The texture the view names is realized first (the host only knows realized ones).
         if let crate::descriptor::View::Unordered(r, ..) = &view
             && crate::resource::is_resource(*r as This)
@@ -2154,19 +2161,40 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
                 seen.push((what, values, float));
             }
         }
+        use super::host::ClearTarget;
+        let staged = matches!(target, ClearTarget::StagedTexture(..));
         match target {
-            // Zero bits are 0.0 in every format, known or not (the commonest clear).
-            super::host::ClearTarget::Texture(texture, _) if values == [0; 4] => {
-                l.list.clear_render_target_exact(&texture, [0.0; 4]);
+            ClearTarget::Texture(texture, format) | ClearTarget::StagedTexture(texture, format) => {
+                let color = if values == [0; 4] {
+                    [0.0; 4]
+                } else if float {
+                    values.map(|v| f64::from(f32::from_bits(v)))
+                } else if let Some(color) = format.and_then(|f| super::uav_clear::uint_clear_color(f, values)) {
+                    color
+                } else {
+                    warn_once("an unordered access uint clear of a texture whose format no clear colour sets to those bits: not done");
+                    return;
+                };
+                if regions {
+                    match view {
+                        crate::descriptor::View::Unordered(resource, ..) => trace_bump(resource, 1),
+                        _ => {
+                            if let Some((address, desc)) = placed {
+                                trace_bump(super::textures::placed_key(address, desc), 1);
+                            }
+                        }
+                    }
+                }
+                if regions && !rects.is_empty() {
+                    l.list.clear_render_target_rects_exact(&texture, color, rects);
+                } else if staged {
+                    let whole = crate::list::Rect { left: 0, top: 0, right: i32::MAX, bottom: i32::MAX };
+                    l.list.clear_render_target_rects_exact(&texture, color, &[whole]);
+                } else {
+                    l.list.clear_render_target_exact(&texture, color);
+                }
             }
-            super::host::ClearTarget::Texture(texture, _) if float => {
-                l.list.clear_render_target(&texture, values.map(f32::from_bits));
-            }
-            super::host::ClearTarget::Texture(texture, format) => match format.and_then(|f| super::uav_clear::uint_clear_color(f, values)) {
-                Some(color) => l.list.clear_render_target_exact(&texture, color),
-                None => warn_once("an unordered access uint clear of a texture whose format no clear colour sets to those bits: not done"),
-            },
-            super::host::ClearTarget::Buffer(addr, len) => match super::uav_clear::buffer_clear_byte(&view, values, float) {
+            ClearTarget::Buffer(addr, len) => match super::uav_clear::buffer_clear_byte(&view, values, float) {
                 Some(byte) => l.list.fill(addr, len, byte),
                 None => warn_once("an unordered access clear of a buffer to an element that is not one byte repeated: not done"),
             },
@@ -2207,19 +2235,27 @@ pub(crate) fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil
     if tracing_targets() {
         trace_clear_dsv(flags, depth);
     }
-    // Neither rectangle bounds nor attachment mip/layer selection are represented by
-    // NativeList's clear command. Do not widen an unsupported clear to the base texture.
+    // Rectangle depth clears remain unsupported.
     if count != 0 || flags & 3 == 0 {
         return;
     }
-    let Some(record) = crate::descriptor::dsv_record(handle).filter(|r| r.native_dsv_base_view()) else {
+    let Some(record) = crate::descriptor::dsv_record(handle) else {
         return;
     };
-    if !crate::resource::native_dsv_clear_supported(record.resource) {
+    let subresources = baremetal_core::switch_on!(baremetal_core::switches::DSV_SUBRESOURCES);
+    let flags = if subresources { flags & record.writable_dsv_planes() } else { flags };
+    if flags & 3 == 0 || (!subresources && (!record.native_dsv_base_view()
+        || !crate::resource::native_dsv_clear_supported(record.resource)))
+    {
         return;
     }
     with_list_raw(this, |t, l| {
-        if let Some(tex) = t.texture_of(record.resource as usize) {
+        let tex = if subresources {
+            t.depth_target_of(record).map(|(texture, _)| texture)
+        } else {
+            t.texture_of(record.resource as usize)
+        };
+        if let Some(tex) = tex {
             trace_bump(record.resource as usize, 1);
             if pass_on() {
                 pass_note_op(l, &format!("clear-dsv flags={flags} depth={depth}"), None, Some(record.resource as usize));
@@ -4212,8 +4248,23 @@ fn flow_dxgi_format(format: baremetal_backend::resources::Format) -> u32 {
         Bgr5a1Unorm => 86,
         Abgr4Unorm => 115,
         Bc6hSigned => 96,
-        // Formats only buffer views use have no texture statistics.
-        _ => 0,
+        Rgba16Uint => 12,
+        Rgb10a2Uint => 25,
+        Rgba8Snorm => 31,
+        Rg16Snorm => 37,
+        R16Snorm => 58,
+        R8Snorm => 63,
+        Rgba32Sint => 4,
+        Rgba16Sint => 14,
+        Rg32Sint => 18,
+        Rgba8Sint => 32,
+        Rg16Sint => 38,
+        R32Sint => 43,
+        Rg8Sint => 52,
+        R16Sint => 59,
+        R8Sint => 64,
+        Bc4Snorm => 81,
+        Bc5Snorm => 84,
     }
 }
 

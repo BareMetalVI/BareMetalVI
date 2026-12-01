@@ -48,6 +48,7 @@ pub(super) fn sample_mask_on() -> bool {
 pub fn options() -> Options {
     Options {
         wave32_host: true,
+        volume_uav_range: baremetal_core::switch_on!(baremetal_core::switches::VOLUME_UAV_RANGE),
         zero_copy_memory: true,
         bvh_no_hit: !builder_runs(),
         no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),

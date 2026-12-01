@@ -200,6 +200,7 @@ pub(crate) struct Parts<'a> {
     pub wave32_host: bool,
     /// See [`Options::zero_copy_memory`](super::Options).
     pub zero_copy_memory: bool,
+    pub volume_uav_range: bool,
     /// See [`Options::rect_list`](super::Options).
     pub rect_list: bool,
     /// See [`Options::copy_params`](super::Options).
@@ -15789,6 +15790,64 @@ impl<'a> Lower<'a> {
         self.end_guarded(at, &[]);
     }
 
+    /// Metal 3D texture views keep the physical mip depth. The descriptor
+    /// table supplies the W offset and count, in the word SRVs use for LOD.
+    fn volume_uav_bounds(&mut self, handle: V, dimensions: Option<V>) -> Option<(V, V)> {
+        if !self.x.volume_uav_range {
+            return None;
+        }
+        let index = *self.s.view_index.get(&handle)?;
+        let c = self.cur;
+        let offset = self.s.m.i32(super::HEAP_VIEWS);
+        let at = self.s.m.bin(c, Bin::Add, index, offset);
+        let word = self.view_word(at);
+        let zero = self.s.m.i32(0);
+        let max = self.s.m.i32(u16::MAX.into());
+        let shift = self.s.m.i32(16);
+        let first = self.s.m.bin(c, Bin::And, word, max);
+        let count = self.s.m.bin(c, Bin::LShr, word, shift);
+        let unwritten = self.s.m.cmp(c, pred::EQ, word, zero);
+        let count = self.s.m.select(c, unwritten, max, count);
+        let dimensions = dimensions.unwrap_or_else(|| {
+            let dims = self.s.m.named_struct("dx.types.Dimensions", vec![self.s.t.i32; 4]);
+            self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[handle, zero])
+        });
+        let depth = self.s.m.extract(c, dimensions, 2);
+        let remaining = self.s.m.bin(c, Bin::Sub, depth, first);
+        let past = self.s.m.cmp(c, pred::IUGE, first, depth);
+        let remaining = self.s.m.select(c, past, zero, remaining);
+        let smaller = self.s.m.cmp(c, pred::IULT, count, remaining);
+        let count = self.s.m.select(c, smaller, count, remaining);
+        Some((first, count))
+    }
+
+    fn volume_uav_z(&mut self, kind: u32, handle: V, z: &mut V) -> Option<V> {
+        if kind != 4 {
+            return None;
+        }
+        let (first, count) = self.volume_uav_bounds(handle, None)?;
+        let c = self.cur;
+        let valid = self.s.m.cmp(c, pred::IULT, *z, count);
+        let physical = self.s.m.bin(c, Bin::Add, *z, first);
+        let zero = self.s.m.i32(0);
+        *z = self.s.m.select(c, valid, physical, zero);
+        Some(valid)
+    }
+
+    fn volume_uav_atomic_guard(&mut self, kind: u32, handle: V, z: &mut V, active: Option<V>, old: &mut [V]) -> Option<V> {
+        let Some(valid) = self.volume_uav_z(kind, handle, z) else {
+            return active;
+        };
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        for value in old {
+            // An inactive lane keeps the VGPR. An active lane outside the view reads zero.
+            let invalid = self.s.m.select(c, valid, *value, zero);
+            *value = active.map_or(invalid, |active| self.s.m.select(c, active, invalid, *value));
+        }
+        Some(active.map_or(valid, |active| self.s.m.bin(c, Bin::And, active, valid)))
+    }
+
     fn image_op(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Image {
             data,
@@ -15970,6 +16029,7 @@ impl<'a> Lower<'a> {
                 let compare = (code == u32::MAX).then(|| value_at(self, 1));
                 self.s.flags |= flags::ROVS | flags::TYPED_UAV_LOADS | flags::INT64;
                 let h = self.handle(site, src, false, (kind | 0x1000 | 0x2000, 0x205))?;
+                let guard = self.volume_uav_atomic_guard(kind, h, &mut cs[2], guard, &mut old);
                 let at = self.begin_guarded(guard);
                 let (lo, hi) = self.read_modify_write64(self.cur, h, &cs, op, value, compare);
                 let r = self.end_guarded(at, &[(lo, old[0]), (hi, old[1])]);
@@ -15983,6 +16043,7 @@ impl<'a> Lower<'a> {
             if wide && self.x.atomic_locks {
                 let compare = (code == u32::MAX).then(|| value_at(self, 1));
                 let h = self.handle(site, src, false, (kind | 0x1000 | 0x4000, 0x205))?;
+                let guard = self.volume_uav_atomic_guard(kind, h, &mut cs[2], guard, &mut old);
                 let at = self.begin_guarded(guard);
                 let (lo, hi) = self.locked_atomic64(h, &cs, coords, op, value, compare);
                 let r = self.end_guarded(at, &[(lo, old[0]), (hi, old[1])]);
@@ -15999,6 +16060,7 @@ impl<'a> Lower<'a> {
                 self.s.flags |= flags::INT64 | flags::ATOMIC64_TYPED | flags::ATOMIC64_HEAP;
             }
             let h = self.handle(site, src, false, (kind | 0x1000, 0x105))?;
+            let guard = self.volume_uav_atomic_guard(kind, h, &mut cs[2], guard, &mut old);
             let at = self.begin_guarded(guard);
             let (ty, suffix) = if wide {
                 (i64t, "i64")
@@ -16099,6 +16161,9 @@ impl<'a> Lower<'a> {
                 k += 1;
             }
             let h = self.handle(site, src, false, props)?;
+            let guard = self.volume_uav_z(kind, h, &mut cs[2]).map_or(guard, |valid| {
+                Some(guard.map_or(valid, |active| self.s.m.bin(c, Bin::And, active, valid)))
+            });
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
             args.extend(cs);
@@ -16161,6 +16226,11 @@ impl<'a> Lower<'a> {
             let d = self
                 .s
                 .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+            let volume_depth = if uav && kind == 4 {
+                self.volume_uav_bounds(h, Some(d)).map(|(_, count)| count)
+            } else {
+                None
+            };
             let one = self.s.m.i32(1);
             let present = match kind {
                 1 => [true, false, false, true],
@@ -16173,6 +16243,8 @@ impl<'a> Lower<'a> {
             for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
                 let x = if ch == 3 && uav || !present[ch as usize] {
                     one
+                } else if let Some(depth) = volume_depth.filter(|_| ch == 2) {
+                    depth
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
@@ -16186,6 +16258,7 @@ impl<'a> Lower<'a> {
         let h = self.handle(site, src, false, props)?;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
+        let mut valid_z = None;
         let r = if sample {
             let ss = self
                 .descriptors
@@ -16560,6 +16633,9 @@ impl<'a> Lower<'a> {
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
                 *slot = addr_val(self, k)?;
             }
+            if uav {
+                valid_z = self.volume_uav_z(kind, h, &mut cs[2]);
+            }
             let mip = if name == "image_load_mip" {
                 addr_val(self, coords)?
             } else if uav {
@@ -16617,6 +16693,10 @@ impl<'a> Lower<'a> {
                 .collect();
         }
         for (k, x) in xs.into_iter().enumerate() {
+            let x = valid_z.map_or(x, |valid| {
+                let zero = self.s.m.i32(0);
+                self.s.m.select(c, valid, x, zero)
+            });
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
@@ -22458,6 +22538,7 @@ mod tests {
             narrow_waves: false,
             wave32_host: false,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -22528,6 +22609,7 @@ mod tests {
             narrow_waves: false,
             wave32_host,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -22903,6 +22985,7 @@ mod tests {
             narrow_waves: false,
             wave32_host: false,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -23297,6 +23380,7 @@ mod tests {
             narrow_waves: false,
             wave32_host: true,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -24830,6 +24914,7 @@ mod tests {
             narrow_waves: false,
             wave32_host: true,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -25179,6 +25264,7 @@ mod tests {
             narrow_waves,
             wave32_host,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -25516,6 +25602,7 @@ mod tests {
                 narrow_waves: false,
                 wave32_host: true,
                 zero_copy_memory: false,
+                volume_uav_range: false,
                 rect_list: false,
                 copy_params: [0; 32],
                 bvh_no_hit: false,
@@ -25600,6 +25687,7 @@ mod tests {
             narrow_waves: false,
             wave32_host: true,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
         })

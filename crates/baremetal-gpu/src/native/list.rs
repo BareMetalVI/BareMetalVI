@@ -2452,6 +2452,11 @@ impl<B: GraphicsBackend> NativeList<B> {
         &self.state.targets.color
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn depth_target(&self) -> Option<&Rc<B::Texture>> {
+        self.state.targets.depth.as_ref()
+    }
+
     /// `ClearRenderTargetView`. shortcut: each clear is a render pass of its own (load action
     /// clear); folding it into the following draws' pass saves one pass per clear.
     pub fn clear_render_target(&mut self, target: &Rc<B::Texture>, color: [f32; 4]) {
@@ -2473,8 +2478,17 @@ impl<B: GraphicsBackend> NativeList<B> {
         color: [f32; 4],
         rects: &[ClearRect],
     ) {
+        self.clear_render_target_rects_exact(target, color.map(f64::from), rects);
+    }
+
+    pub fn clear_render_target_rects_exact(
+        &mut self,
+        target: &Rc<B::Texture>,
+        color: [f64; 4],
+        rects: &[ClearRect],
+    ) {
         self.cmds.push(Cmd::Clear {
-            color: Some((target.clone(), color.map(f64::from))),
+            color: Some((target.clone(), color)),
             depth: None,
             rects: Some(Rc::from(rects)),
         });

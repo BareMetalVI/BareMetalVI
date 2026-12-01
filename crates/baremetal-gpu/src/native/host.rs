@@ -809,25 +809,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let resources = self.resources.borrow();
         match decode(view, &resources)? {
             Decoded::Buffer { addr, size, .. } => Some((ClearTarget::Buffer(addr, size as usize), "buffer".into(), (size, 0))),
-            Decoded::Image { resource, mips, .. } => {
+            Decoded::Image { resource, mips, slices, .. } => {
                 let Some(Res::Texture(texture)) = resources.get(&resource) else { return None };
                 let texture = texture.clone();
-                let info = texture_info_of(resource);
-                let (format, size) = info.map_or((0, (0, 0)), |i| (i.format, (i.width, i.height)));
+                let regions = baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS);
+                let info = texture_info_of(resource).or_else(|| {
+                    let (address, desc) = regions.then(|| super::uav_clear_regions::placed_texture(view)).flatten()?;
+                    crate::resource::placed_info(address, desc)
+                });
+                let (format, size) = info.as_ref().map_or((0, (0, 0)), |i| (i.format, (i.width, i.height)));
                 if let Some((plane, _)) = self.twin_plane(resource, &texture, view) {
                     return Some((ClearTarget::Texture(plane.clone(), self.twin_clear_format(resource, &plane, view)), format!("depth twin of format {format}"), size));
                 }
                 if self.depths.borrow().contains_key(&resource) {
                     return None;
                 }
-                // shortcut: only a texture that is also a render target can be an attachment;
-                // one that is unordered access alone is not cleared (a blit from a filled
-                // buffer would do it). Upgrade when a title's clear of such a texture is seen
-                // (`glue::clear_unordered` warns once).
-                if !self.clearable.borrow().contains(&resource) {
+                let attachable = self.clearable.borrow().contains(&resource);
+                let mip = mips.map_or(0, |m| m.0 as usize);
+                if regions
+                    && let Some(desc) = info.and_then(|i| i.desc())
+                    && desc.dim != TexDim::D3
+                {
+                    let target = super::uav_clear_regions::target(&self.backend, texture, &desc, mip, slices, attachable)?;
+                    return Some((target, format!("texture of format {format} level {mip}"), size));
+                }
+                if !attachable {
                     return None;
                 }
-                let mip = mips.map_or(0, |m| m.0 as usize);
                 let own = info_format(resource);
                 let target = if mip == 0 {
                     texture
@@ -898,7 +906,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let Res::Texture(texture) = resources.get(&resource)? else { return None };
         if let Some((plane, format)) = self.twin_plane(resource, texture, &view) {
-            let desc = ViewDesc { format, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY };
+            let desc = twin::plane_view(format, mips, swizzle);
             return self.backend.create_texture_view(&plane, &desc).ok().map(Rc::new);
         }
         let (Some(format), Some((first, count))) = (format.or_else(|| info_format(resource)), mips) else {
@@ -970,7 +978,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             _ => return None,
         };
         let (mip, plane) = if unordered { (d[2], d[3]) } else { (d[4], d[6]) };
-        if d[1] != 4 || mip != 0 {
+        if d[1] != 4 || (mip != 0 && (unordered || !twin::preserve_view())) {
             return None;
         }
         // Only these view formats can show a plane (the match below), and a view in a depth
@@ -3212,8 +3220,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 match (mips, format) {
                     _ if plane.is_some() => {
                         let (texture, format) = plane.as_ref().expect("a plane");
-                        let v = self.backend.create_texture_view(texture, &ViewDesc { format: *format, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY })?;
-                        self.backend.write_texture(&heap.heap, index, &v, 0.0);
+                        let v = self.backend.create_texture_view(texture, &twin::plane_view(*format, mips, swizzle))?;
+                        self.backend.write_texture(&heap.heap, index, &v, if twin::preserve_view() { min_lod } else { 0.0 });
                     }
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
@@ -3230,6 +3238,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 swizzle,
                             },
                         )?;
+                        let min_lod = super::descriptors::host_min_lod(min_lod, first, dropped);
                         self.backend.write_texture(&heap.heap, index, &v, min_lod);
                     }
                     _ => self.backend.write_texture(&heap.heap, index, tex, min_lod),
@@ -3894,19 +3903,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Writes entry `index`'s dwords of the view-stride table: its stride, and past the first
-    /// `HEAP_VIEWS` its minimum LOD clamp ([`super::descriptors::min_lod_word`]).
+    /// `HEAP_VIEWS` its image metadata ([`super::descriptors::image_word`]).
     fn write_strides(&self, pages: &Pages<B>, index: usize, view: Option<&crate::descriptor::View>) {
-        let lod = view.map_or(0, |v| super::descriptors::min_lod_word(v, &self.resources.borrow()));
-        Self::write_stride_words(pages, index, self.stride_word(view), lod);
+        let image = view.map_or(0, |v| self.image_word(v));
+        Self::write_stride_words(pages, index, self.stride_word(view), image);
+    }
+
+    fn image_word(&self, view: &crate::descriptor::View) -> u32 {
+        super::descriptors::image_word(view, &self.resources.borrow(), |key| self.dropped_count(key))
     }
 
     /// [`Self::write_strides`] with the two dwords given.
-    pub(super) fn write_stride_words(pages: &Pages<B>, index: usize, stride: u32, lod: u32) {
-        // Shaders read no index past `HEAP_VIEWS`; the clamps follow there.
+    pub(super) fn write_stride_words(pages: &Pages<B>, index: usize, stride: u32, image: u32) {
+        // Shaders read no view index past `HEAP_VIEWS`; the image words follow there.
         let views = baremetal_shader::emit::HEAP_VIEWS as usize;
         if index < views {
             pages.write_at(index, &[stride]);
-            pages.write_at(views + index, &[lod]);
+            pages.write_at(views + index, &[image]);
         }
     }
 
@@ -3914,7 +3927,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// takes a buffer view from the resource heap itself looks up before it reads the entry).
     /// One dword for every index a shader can compute (`HEAP_VIEWS`): the buffer view's element
     /// size at the title's entries, 0 elsewhere (the shader then reads the null buffer view); then
-    /// as many for the texture views' minimum LOD clamps (0 elsewhere).
+    /// as many for the image view metadata (minimum LOD clamps and 3D UAV ranges).
     /// Made at first use from the heap as the title's memory has it now and kept current by
     /// [`Self::mirror`] (also for a bound table's record the title zeroed with stores,
     /// [`Self::remirror_tables`]). shortcut: an entry the title copied or zeroed as bytes outside
@@ -3924,7 +3937,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Ok(made.clone());
         }
         self.write_null_buffers(heap)?;
-        // A stride, then a LOD clamp, for every index a shader can compute.
+        // A stride, then image metadata, for every index a shader can compute.
         let pages = Rc::new(Pages::new(&self.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8)?);
         let step = Self::step(heap.kind);
         for index in 0..heap.count {
@@ -4770,7 +4783,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !twins.values().any(Option::is_some) {
             return Vec::new();
         }
-        let of_texture = |t: &Rc<B::Texture>| twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t)).cloned();
+        let of_texture = |t: &Rc<B::Texture>| {
+            twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t) || self.backend.is_texture_view_of(t, &w.depth)).cloned()
+        };
         let mut pre: Vec<Vec<(Rc<Twin<B>>, bool)>> = vec![Vec::new(); cmds.len()];
         for (k, c) in cmds.iter().enumerate() {
             let mut out = Vec::new();
@@ -5764,6 +5779,8 @@ pub(crate) enum ClearTarget<B: GraphicsBackend> {
     /// The attachment and the host format a clear writes it in (`None`: not known, a texture
     /// the title did not describe).
     Texture(Rc<B::Texture>, Option<Format>),
+    /// Clear through a scratch attachment and blit into this texture.
+    StagedTexture(Rc<B::Texture>, Option<Format>),
     /// Title address and length.
     Buffer(u64, usize),
 }
