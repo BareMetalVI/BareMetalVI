@@ -2020,6 +2020,12 @@ fn is_placed_key(key: usize) -> bool {
     key >> 63 != 0
 }
 
+/// The frame the per-frame probe limits key on: the frame begun, or 0 (none, so no per-frame
+/// limit) until the title's first present, while it loads (#230).
+fn probe_frame_now() -> u64 {
+    if crate::queue::presented() == 0 { 0 } else { crate::frame::current() }
+}
+
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Turns the broad texture readback diagnostic on or off.
     pub fn set_texture_back(&mut self, on: bool) {
@@ -3370,9 +3376,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Per-round probe time left in `frame` (`BAREMETAL_PROBE_PER_FRAME`, on unless `0`: two rounds share
     /// `2 * budget` across all submissions of a presented frame; subsequent submissions probe only
-    /// the `MIN_SYNC_HOT` minimum).
+    /// the `MIN_SYNC_HOT` minimum). Frame 0 ([`probe_frame_now`] before the first present:
+    /// loading) keeps the budget per submission: no frame ends there, so a spent budget would
+    /// never refill and streamed textures would wait (#230).
     fn round_probe_budget(&mut self, frame: u64, budget: std::time::Duration) -> std::time::Duration {
-        if !switch::on(switch::PROBE_PER_FRAME) {
+        if !switch::on(switch::PROBE_PER_FRAME) || frame == 0 {
             return budget;
         }
         if self.probe_frame.0 != frame {
@@ -3396,7 +3404,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// [`Self::sync_jobs`] with `budget` of time for each round of probes (none: every hot and
     /// blank texture is probed).
     pub(super) fn sync_jobs_within(&mut self, budget: Option<std::time::Duration>) -> Vec<Job> {
-        self.sync_jobs_within_for_frame(budget, crate::frame::current())
+        self.sync_jobs_within_for_frame(budget, probe_frame_now())
     }
 
     pub(super) fn sync_jobs_within_for_frame(
@@ -3642,7 +3650,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// next `probe_jobs` runs, so two off-lock rounds never overlap.
     #[cfg(target_os = "macos")]
     pub(super) fn probe_jobs(&mut self) -> (Vec<Job>, ProbeJobs) {
-        self.probe_jobs_for_frame(crate::frame::current())
+        self.probe_jobs_for_frame(probe_frame_now())
     }
 
     #[cfg(target_os = "macos")]
@@ -6251,6 +6259,32 @@ mod offlock_probe_tests {
         assert_eq!(next_frame.rounds[1].len(), count);
         assert_eq!(next_frame.rounds[0][0].key, t.hot_keys[t.hot_cursor]);
         assert_eq!(next_frame.rounds[1][0].key, t.blank_keys[t.blank_cursor]);
+    }
+
+    /// Before the first present (loading, frame 0 for `probe_frame_now`), every submission gets the
+    /// whole budget: no frame ends there, so a spent budget would leave blank textures 32 a round
+    /// for good (#230).
+    #[test]
+    fn offlock_probe_per_frame_spares_the_frames_before_the_first_present() {
+        let mem = [0u8; 256];
+        let count = MIN_SYNC_HOT * 4;
+        let mut t = fixture(&mem, 0);
+        for key in 0..count {
+            let mut tr = tracked(&mem, key);
+            tr.hot_until = 0;
+            tr.blank = true;
+            t.textures.insert(key, tr);
+            t.blank_keys.push(key);
+        }
+        let _guard = switch::force(switch::PROBE_PER_FRAME);
+        for _ in 0..3 {
+            let (_, jobs) = t.probe_jobs_for_frame(0);
+            assert_eq!(jobs.budget, PROBE_BUDGET);
+            assert_eq!(jobs.rounds[1].len(), count);
+            let mut res = read_probes(jobs);
+            res.elapsed = [PROBE_BUDGET, PROBE_BUDGET];
+            t.apply_probes(res);
+        }
     }
 }
 
