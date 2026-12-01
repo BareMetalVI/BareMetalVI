@@ -199,6 +199,8 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_RECORD_LOADS` | bool | on | unless 0 | kill switch | 0: reads descriptor table records through kernel calls again instead of plain loads |
 | `BAREMETAL_RECT_STAGE_IN` | bool | on | unless 0 | kill switch | 0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before |
 | `BAREMETAL_REMIRROR` | bool | on | number | kill switch | 0: a texture made again is no longer shown again by every heap entry that showed it |
+| `BAREMETAL_RTV_VIEWS` | bool | on | unless 0 | kill switch | 0: disables layered and same-family color attachment views (#528, expires 7 days after merge) |
+| `BAREMETAL_SAMPLER_REDUCTION` | bool | off | only 1 | experimental | 1: use Metal minimum and maximum reduction for fully linear dynamic samplers on Apple10 and newer (#528, expires 14 days after merge) |
 | `BAREMETAL_SCAN_TARGETS` | bool | off | set, not empty, not 0 | experimental | The texture scanner also reads render targets, as it did before |
 | `BAREMETAL_SKIP_DRAWS` | list | unset | value | diagnostic | Comma list of 16-digit shader hashes; drops every draw whose pipeline uses one; other entries are ignored |
 | `BAREMETAL_SKIP_DRAWS_ALTERNATE` | bool | off | set | diagnostic | Drops the SKIP_DRAWS draws only in frames after an even number of presents (needs `BAREMETAL_SKIP_DRAWS`) |

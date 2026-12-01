@@ -179,6 +179,57 @@ impl<B: GraphicsBackend> Twin<B> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn writable_twin_blits_every_packed_depth_and_stencil_mip() {
+        use baremetal_backend::backend::ComputeBackend;
+        use baremetal_metal::metal::Metal;
+
+        let metal = Metal::new().expect("Metal device");
+        let desc = TextureDesc {
+            mips: 3,
+            render_target: true,
+            ..TextureDesc::d2(Format::D32FloatS8, 8, 8)
+        };
+        let depth = Rc::new(metal.create_texture(&desc).unwrap());
+        let twin = Twin::new(&metal, &depth, &desc).unwrap();
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let submit = |passes: &[Pass<'_, Metal>], value| {
+            metal.submit_passes(&queue, &PassSubmission {
+                waits: &[], passes, signals: &[(&fence, value)],
+            }).unwrap();
+            assert!(metal.wait(&fence, value, 10_000));
+        };
+        for mip in 0..3 {
+            let side = 8 >> mip;
+            let depth_value = (mip + 1) as f32 / 8.0;
+            let stencil_value = 80 + mip as u8;
+            metal.upload_texture(&twin.planes[0].texture, mip, 0,
+                &depth_value.to_ne_bytes().repeat(side * side), side * 4, 0);
+            metal.upload_texture(&twin.planes[1].texture, mip, 0,
+                &vec![stencil_value; side * side], side, 0);
+        }
+        submit(&[Pass::Blit(twin.copy(true))], 1);
+        for mip in 0..3 {
+            let side = 8 >> mip;
+            metal.upload_texture(&twin.planes[0].texture, mip, 0,
+                &vec![0u8; side * side * 4], side * 4, 0);
+            metal.upload_texture(&twin.planes[1].texture, mip, 0,
+                &vec![0u8; side * side], side, 0);
+        }
+        submit(&[Pass::Blit(twin.copy(false))], 2);
+        for mip in 0..3 {
+            let side = 8 >> mip;
+            let mut d = vec![0; side * side * 4];
+            let mut s = vec![0; side * side];
+            metal.read_texture(&twin.planes[0].texture, mip, 0, &mut d, side * 4, 0);
+            metal.read_texture(&twin.planes[1].texture, mip, 0, &mut s, side, 0);
+            assert!(d.as_chunks::<4>().0.iter().all(|p| f32::from_ne_bytes(*p) == (mip + 1) as f32 / 8.0));
+            assert!(s.iter().all(|&p| p == 80 + mip as u8));
+        }
+    }
+
     #[test]
     fn every_host_depth_format_has_twin_planes_of_its_own_texels() {
         assert_eq!(plane_formats(Format::D32FloatS8).unwrap(), &[(Format::R32Float, 4), (Format::R8Uint, 1)]);

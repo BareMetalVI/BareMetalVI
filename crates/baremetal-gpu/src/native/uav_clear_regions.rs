@@ -58,10 +58,23 @@ fn scratch_format(format: Format) -> bool {
     use Format::*;
     matches!(
         format,
-        R8Unorm | R8Uint | R8Sint | R16Float | R16Uint | R16Sint
-            | R32Float | R32Uint | R32Sint
-            | Rgba8Unorm | Rgba8Uint | Rgba8Sint
-            | Rgba16Float | Rgba16Uint | Rgba16Sint
-            | Rgba32Float | Rgba32Uint | Rgba32Sint
+        R8Unorm
+            | R8Uint
+            | R8Sint
+            | R16Float
+            | R16Uint
+            | R16Sint
+            | R32Float
+            | R32Uint
+            | R32Sint
+            | Rgba8Unorm
+            | Rgba8Uint
+            | Rgba8Sint
+            | Rgba16Float
+            | Rgba16Uint
+            | Rgba16Sint
+            | Rgba32Float
+            | Rgba32Uint
+            | Rgba32Sint
     )
 }

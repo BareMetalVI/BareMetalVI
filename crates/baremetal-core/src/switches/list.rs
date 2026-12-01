@@ -329,16 +329,16 @@ super::switches! {
         "0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
         "0: a texture made again is no longer shown again by every heap entry that showed it";
+    RTV_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: disables layered and same-family color attachment views (#528, expires 7 days after merge)";
+    SAMPLER_REDUCTION: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: use Metal minimum and maximum reduction for fully linear dynamic samplers on Apple10 and newer (#528, expires 14 days after merge)";
     SCAN_TARGETS: Bool = "off", Gpu, Experimental, SetNotEmptyNotZero,
         "The texture scanner also reads render targets, as it did before";
     SKIP_DRAWS: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw whose pipeline uses one; other entries are ignored";
     SKIP_DRAWS_ALTERNATE: Bool = "off", Gpu, Diagnostic, Set,
         "Drops the SKIP_DRAWS draws only in frames after an even number of presents", requires SKIP_DRAWS;
-    RTV_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0: disables layered and same-family color attachment views (#528, expires 7 days after merge)";
-    SAMPLER_REDUCTION: Bool = "off", Gpu, Experimental, OnlyOne,
-        "1: use Metal minimum and maximum reduction for fully linear dynamic samplers on Apple10 and newer (#528, expires 14 days after merge)";
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,

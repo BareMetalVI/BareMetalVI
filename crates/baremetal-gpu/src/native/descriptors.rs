@@ -434,6 +434,9 @@ pub(super) fn image_word<T>(
 }
 
 fn volume_uav_word(first: u32, count: u32) -> u32 {
+    if !baremetal_core::switch_on!(baremetal_core::switches::VOLUME_UAV_RANGE) {
+        return 0;
+    }
     let max = u32::from(u16::MAX);
     // Word zero means that the whole mip is visible. An empty range must stay
     // distinct from it even when the first slice is zero.
