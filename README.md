@@ -8,6 +8,7 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 <p align="center">
 <img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
 <img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
+<img alt="Overall progress about 65 percent" src="https://img.shields.io/badge/progress-~65%25-orange">
 <a href="https://discord.gg/GfhqdQ37Gu"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white"></a>
 </p>
 
@@ -18,9 +19,28 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 
 The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and reaches the open world: you can walk and drive, and on Macs with plenty of memory a run can stay in the world for over half an hour. Outdoors looks close to right; indoors is still dark. It is not playable yet: the world runs at a few frames a second, with picture faults, some crashes, no mouse, and 16 GB Macs run out of memory.
 
-Numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. They appear nowhere else. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md).
+Measured numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. The progress table below is our own estimate, not a measurement. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Credit: the lead for the probe tracer and the structure builder came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him.
+
+### Progress
+
+The percentages are our own estimates, not measurements. We update them when something lands. Last update: 1 December 2026.
+
+| Area | Progress | | What is left |
+| --- | --- | --- | --- |
+| Boot, movies, menus, setup screens | `██████████` | 100% | Nothing known |
+| System calls (Windows and console APIs) | `█████████░` | 90% | A few gaps: handle duplication, thread exit, module paths |
+| Input (keyboard and controllers) | `████████░░` | 85% | No mouse yet (#611); taps get lost at very low frame rates |
+| Audio | `████████░░` | 80% | Reverb and convolution effects are silent (#26) |
+| Shader translation | `██████████` | 99% | A few hundred shaders still refused, most of them "a descriptor read only as data" (#11). Translating does not prove a shader is correct |
+| Loading into the world | `███████░░░` | 70% | Minutes to the first world frame (#19); pipeline builds can starve the frame (#605) |
+| Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry (#533), objects black in some runs (#230), missing bodies and hair (#308), some draws dropped (#13) |
+| Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#11), and bounced light needs the structure builder, which crashes during loading (#54, #227) |
+| Stability in the world | `██████░░░░` | 60% | Runs can last over half an hour on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run out of GPU memory (#8) |
+| Frame rate in the world | `█░░░░░░░░░` | 15% | A few frames a second against a 30 fps target. One host thread's serial work is the limit (#23); descriptor re-checks (#280, #537) and texture sync (#128) are being cut |
+| Running without Rosetta (arm64 recompile) | `██████░░░░` | 55% | Runs the world and is faster than Rosetta in first measurements; crashes and memory limits are being hunted down (#196) |
+| **Overall, toward a playable first hour** | `███████░░░` | **~65%** | |
 
 ### What works
 
