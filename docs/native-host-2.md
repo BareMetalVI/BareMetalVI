@@ -2951,6 +2951,18 @@ Corpus of 21,589 containers, `main` f0657bb4 plus the carried-heap inference (`n
 - **"a descriptor outside the heaps" (4 mesh).** The G-buffer record loads at user data 14 (see "Mesh programs: a waterfall over descriptors at an address passed in root constants").
 - **"an s_barrier the console waves of a lockstep group may reach unevenly" (5 compute, wave64).** The loop around the second barrier runs `(n + 1023) >> 10` times, `n` a `v_readfirstlane_b32` of a `buffer_load_dword` with no `offen` or `idxen` (one address for every lane and wave) after the first barrier. `group_split` takes only scalar loads as alike. The same program writes that address (thread 0, after the loop), and with `n` 0 it gets there with no barrier after its read, so another wave could read the new value: alike holds only through what the value is (0 again), not through an order of barriers.
 
+## Wave64 mesh masks restored from scalar copies (#11)
+
+Two paths can spill different SGPR copies of the same mask to the same VGPR
+slot. The mesh translator retries an unmade mask join and follows each slot's
+incoming `s_mov` copies to one SSA definition. The proof requires the definition
+to execute at most once. Each dword of a Wave64 mask must resolve on its own.
+`BAREMETAL_PROVE_MESH_SPILL_COPIES=0` disables the retry.
+
+The remaining linked mirror mesh refusal has incoming scalar data instead
+of a second copy. Its pixel stage reads `TEXCOORD4.y`, so pruning that channel
+cannot skip the join. The join must be resolved before Metal output fitting.
+
 ## Guessed vertex stages: trailing root constants
 
 Guessed vertex metadata gives only the first SGPR of the final root constant block. Extend the block through consecutive scalar inputs. Stop at the first gap or the next inferred parameter. This keeps the draw's strand record index and width constants in the vertex shader's user data. Set `BAREMETAL_GUESS_VERTEX_CONSTANT_TAIL=0` to restore the previous layout. The switch is part of the translation cache key. Test: `a_guessed_vertex_program_binds_its_trailing_draw_constants`.

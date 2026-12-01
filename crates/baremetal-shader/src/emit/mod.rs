@@ -342,6 +342,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_EXPORT_INTERLEAVED",
     "BAREMETAL_STALE_JOINS",
     "BAREMETAL_PROVE_DESCRIPTOR_RELAYS",
+    "BAREMETAL_PROVE_MESH_SPILL_COPIES",
     "BAREMETAL_GUESS_VERTEX_CONSTANT_TAIL",
 ];
 
@@ -716,6 +717,8 @@ fn pixel_input_reads(dxil: &[u8]) -> Result<lower::KeptOutputs, ShaderError> {
     Ok(reads)
 }
 
+const UNMADE_MASK_JOIN: &str = "a lane-mask join of an untracked mask: a value the translation could not make";
+
 fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptOutputs>, stage: Option<HwStage>, fit: MeshFit) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -742,12 +745,22 @@ fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptO
     let guessed = graphics::is_guessed(&c);
     let computed_buffers =
         (guessed || native.stage == HwStage::Cs) && options.zero_copy_memory;
-    let res = resource::track_graphics(
-        &p, &native.layout, native.stage, st.as_ref().ok(), computed_buffers,
-    )?;
-    let io = io::raise_graphics(&p, &native, guessed)?;
-    let st = st?;
-    emit_kept(&c, &native, &p, &st, &io, &res, options, keep, fit)
+    let emit = |st: Result<structure::Structured, ShaderError>| {
+        let res = resource::track_graphics(
+            &p, &native.layout, native.stage, st.as_ref().ok(), computed_buffers,
+        )?;
+        let io = io::raise_graphics(&p, &native, guessed)?;
+        emit_kept(&c, &native, &p, &st?, &io, &res, options, keep, fit)
+    };
+    let result = emit(st);
+    if native.stage == HwStage::Ms
+        && native.wave64
+        && matches!(&result, Err(ShaderError::Unsupported { what: UNMADE_MASK_JOIN, .. }))
+        && baremetal_core::env_flag("BAREMETAL_PROVE_MESH_SPILL_COPIES", true)
+    {
+        return emit(structure::structure_spill_copies(&p)).or(result);
+    }
+    result
 }
 
 /// Emits a program whose earlier stages already ran, without write marks.

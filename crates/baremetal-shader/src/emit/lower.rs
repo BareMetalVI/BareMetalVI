@@ -21471,8 +21471,7 @@ impl<'a> Lower<'a> {
                     "a lane-mask join of an untracked mask: data, at a join of several edges";
                 const HIGH: Why =
                     "a lane-mask join of an untracked mask: data whose high dword is not known";
-                const MISSING: Why =
-                    "a lane-mask join of an untracked mask: a value the translation could not make";
+                const MISSING: Why = super::UNMADE_MASK_JOIN;
                 const BIT: Why = "a lane-mask join of an untracked mask: an SCC or lane bit";
                 const NONE: Why = "a lane-mask join of an untracked mask: no value on that edge";
                 // Data joined with masks where the wave takes one edge (the BVH
