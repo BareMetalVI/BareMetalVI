@@ -43,6 +43,8 @@ mod entries;
 #[cfg(target_os = "macos")]
 pub(crate) mod ambient;
 #[cfg(target_os = "macos")]
+pub(crate) mod bvh_copy_trace;
+#[cfg(target_os = "macos")]
 pub(crate) mod glue;
 #[cfg(target_os = "macos")]
 pub(crate) mod rec_trace;
@@ -163,3 +165,6 @@ mod tests;
 
 #[cfg(test)]
 mod vertex_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod refusal_tests;

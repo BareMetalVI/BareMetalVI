@@ -13,8 +13,24 @@ pub struct RootArgs(pub Vec<u8>);
 
 impl RootArgs {
     pub fn constants(mut self, words: &[u32]) -> Self {
-        words.iter().for_each(|w| self.0.extend(w.to_le_bytes()));
+        self.0.reserve(words.len() * 4);
+        words.iter().for_each(|w| self.0.extend_from_slice(&w.to_le_bytes()));
         self
+    }
+
+    /// Appends `dwords` zeroed root-constant dwords and returns their byte offset, for a caller
+    /// that writes them in place with [`Self::set_dword`] (no scratch vector, no second copy).
+    pub fn zeroed_dwords(&mut self, dwords: usize) -> usize {
+        let at = self.0.len();
+        self.0.resize(at + dwords * 4, 0);
+        at
+    }
+
+    /// Writes dword `index` of the block [`Self::zeroed_dwords`] put at byte offset `at`.
+    /// Panics if `index` lies past the end of the arguments.
+    pub fn set_dword(&mut self, at: usize, index: usize, value: u32) {
+        let from = at + index * 4;
+        self.0[from..from + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     /// A root view (SRV, UAV or CBV): a GPU address, 8-byte aligned.
@@ -167,9 +183,6 @@ pub trait ComputeBackend {
         released.store(true, std::sync::atomic::Ordering::Release);
         Ok(buf)
     }
-    /// Lets go of backend objects retained for command buffers that have since finished, so their
-    /// deallocators can run even when no new submission is made.
-    fn reclaim_completed(&self) {}
     /// A buffer over `len` bytes (a multiple of 64 KiB) that no single mapping holds: zero-filled
     /// memory in which each piece `(at, src, n)` (64 KiB multiples) shows the `n` bytes mapped at
     /// `src`, the same physical pages and not a copy, at offset `at`. Returns the buffer and
@@ -180,6 +193,12 @@ pub trait ComputeBackend {
     /// views across them).
     fn wrap_title_span(&self, _len: usize, _pieces: &[(usize, *mut u8, usize)]) -> Result<(Self::Buffer, *mut u8), String> {
         Err("this backend wraps single mappings only".into())
+    }
+    /// Wrap a transient title-address alias `ptr..ptr+len` (page-aligned) without copying: unlike
+    /// [`Self::wrap_title_memory`] for long-lived physical-page pools, aliases stay encoder-named
+    /// instead of joining a queue residency set so each command buffer retains them directly.
+    fn wrap_title_alias(&self, ptr: *mut u8, len: usize) -> Result<Self::Buffer, String> {
+        self.wrap_title_memory(ptr, len)
     }
     /// The bytes of GPU memory the device holds for this process now, where the backend knows
     /// (Metal's `currentAllocatedSize`), for memory measurements.
@@ -196,6 +215,9 @@ pub trait ComputeBackend {
     fn work_done(&self, _mark: u64) -> bool {
         true
     }
+    /// Lets go of backend objects retained for command buffers that have since finished, so their
+    /// deallocators can run even when no new submission is made.
+    fn reclaim_completed(&self) {}
     /// Whether [`Self::note_fill`] keeps what it is told (`BAREMETAL_TRACE_GATE=1` on Metal).
     fn traces_fills(&self) -> bool {
         false

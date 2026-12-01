@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use super::bridge::traced_name;
+use super::bridge::{RCX_BELOW_RBP, traced_name};
 use super::seh::context::{Context, RBP, RSP};
 use super::seh::unwind;
 use super::teb::{
@@ -86,8 +86,9 @@ pub fn start() {
 const FAULT_WAIT: Duration = Duration::from_secs(60);
 
 /// With `BAREMETAL_DUMP_THREADS=0`, the dump is taken once: when the title first hits a breakpoint
-/// (its asserts, at the first chance) or an access violation that no handler took (its
-/// fatal-error path writes to address 0). `unhandled` says the dispatch is past every handler.
+/// (its asserts, at the first chance) or an access violation (its fatal-error path writes to
+/// address 0) or stack overflow that no handler took. `unhandled` says the dispatch is past
+/// every handler.
 pub fn report_at_fault(code: u32, unhandled: bool) {
     static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if seconds() != Some(0) || !claim(&TAKEN, code, unhandled) {
@@ -110,7 +111,8 @@ pub fn report_at_fault(code: u32, unhandled: bool) {
 fn claim(taken: &std::sync::atomic::AtomicBool, code: u32, unhandled: bool) -> bool {
     let wanted = match code {
         0x8000_0003 => true,
-        0xC000_0005 => unhandled,
+        // An access violation or a stack overflow nobody took (#541).
+        0xC000_0005 | 0xC000_00FD => unhandled,
         _ => false,
     };
     wanted && !taken.swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -284,7 +286,7 @@ fn snapshot(teb: usize, port: super::threadctl::ThreadPort, raw: &mut [u64]) -> 
     let mut ctx = Context::zeroed();
     let have = in_host[0] == 0 && port.context(&mut ctx);
     // In a host call: from below the bridge's frame (the registers and arguments it pushed).
-    let sp = if in_host[0] != 0 { in_host[3].wrapping_sub(0x100) } else { ctx.gpr[RSP] as usize } & !7;
+    let sp = if in_host[0] != 0 { in_host[3].wrapping_sub(RCX_BELOW_RBP) } else { ctx.gpr[RSP] as usize } & !7;
     let mut words = 0;
     if (limit..base).contains(&sp) {
         let n = ((base - sp) / 8).min(raw.len());
@@ -370,7 +372,7 @@ fn describe(id: u32, s: &Snapshot) -> String {
                     })
                     .collect();
                 let arg = |off: usize| s.word(rbp - off).unwrap_or(0);
-                line += &format!(" args {:#x} {:#x} regs {}", arg(0x100), arg(0xF8), regs.join(" "));
+                line += &format!(" args {:#x} {:#x} regs {}", arg(RCX_BELOW_RBP), arg(RCX_BELOW_RBP - 8), regs.join(" "));
             }
             // BAREMETAL_DUMP_STACK=1: the title's stack words above the call, and 4 qwords behind
             // each that points at data (not at the image's code).
@@ -966,6 +968,15 @@ mod tests {
         assert!(!claim(&taken, 0x8000_0003, false));
         // A breakpoint dumps at the first chance.
         assert!(claim(&AtomicBool::new(false), 0x8000_0003, false));
+    }
+
+    /// A stack overflow nobody takes is as fatal as such an access violation (#541).
+    #[test]
+    fn an_unhandled_stack_overflow_takes_the_dump() {
+        let taken = AtomicBool::new(false);
+        assert!(!claim(&taken, 0xC000_00FD, false));
+        assert!(claim(&taken, 0xC000_00FD, true));
+        assert!(!claim(&taken, 0xC000_00FD, true));
     }
 
     #[test]

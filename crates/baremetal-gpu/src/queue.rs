@@ -129,11 +129,10 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    #[cfg(target_os = "macos")]
-    if !this.is_null() && object::refs(this) == 1 {
+    object::release_boxed_with::<Queue>(this, |_| {
+        #[cfg(target_os = "macos")]
         crate::native::glue::queue_released(this);
-    }
-    object::release_boxed::<Queue>(this)
+    })
 }
 
 /// Queues the lists' host lists behind what the queue holds, and runs what
@@ -1032,8 +1031,8 @@ mod tests {
     /// Another test may switch layouts while this one runs, so the queue's
     /// own table decides.
     fn signal_slot(q: This) -> usize {
-        // SAFETY: one of our queues; its first field is the table.
-        let table = unsafe { *q.cast::<*const *const ()>() };
+        // SAFETY: one of our queues.
+        let table = unsafe { (*q).functions() };
         if table == NEWER_FUNCTIONS.f.as_ptr() {
             0x80
         } else {
