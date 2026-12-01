@@ -61,12 +61,13 @@ pub(super) mod switch {
     /// that showed it ([`super::Title::realize`], #230).
     pub const REMIRROR: u32 = 8;
     /// Switches on unless their variable is `0`.
-    const DEFAULT_ON: u32 = COPY_FULL | BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES | LOAD_BEFORE_WRITE;
+    const DEFAULT_ON: u32 =
+        COPY_FULL | BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES | LOAD_BEFORE_WRITE | PROBE_PER_FRAME;
     /// `BAREMETAL_BARRIER_OWNERSHIP=1`: enhanced texture barriers from `UNDEFINED` or with
     /// `DISCARD` mark the texture GPU-owned so `Watch` and `unloaded` do not upload stale title memory.
     pub const BARRIER_OWNERSHIP: u32 = 16;
-    /// `BAREMETAL_PROBE_PER_FRAME=1`: the hot and blank texture probes share one budget per
-    /// presented frame instead of per submission (`Title::round_probe_budget`).
+    /// `BAREMETAL_PROBE_PER_FRAME` (on unless `0`): the hot and blank texture probes share one
+    /// budget per presented frame instead of per submission (`Title::round_probe_budget`).
     pub const PROBE_PER_FRAME: u32 = 32;
     /// `BAREMETAL_TABLE_TEXTURE_INDICES` (on unless `0`): follow exact texture indices loaded from
     /// raw table SRVs using draw constants, so their textures are made before the draw (#230).
@@ -3367,7 +3368,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.sync_jobs_within(Some(PROBE_BUDGET))
     }
 
-    /// Per-round probe time left in `frame` (`BAREMETAL_PROBE_PER_FRAME=1`: two rounds share
+    /// Per-round probe time left in `frame` (`BAREMETAL_PROBE_PER_FRAME`, on unless `0`: two rounds share
     /// `2 * budget` across all submissions of a presented frame; subsequent submissions probe only
     /// the `MIN_SYNC_HOT` minimum).
     fn round_probe_budget(&mut self, frame: u64, budget: std::time::Duration) -> std::time::Duration {
@@ -3430,7 +3431,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // a time budget so world streaming (thousands of blank textures) never stalls submissions;
         // the ones that changed lately first, then the blank ones.
         let started = std::time::Instant::now();
-        // BAREMETAL_PROBE_PER_FRAME=1: the probes' time is a budget per presented frame (two of
+        // BAREMETAL_PROBE_PER_FRAME (on unless 0): the probes' time is a budget per presented frame (two of
         // `PROBE_BUDGET`, one per round) instead of per submission: a world frame makes ~17
         // submissions, and the probes under the host lock cost about 55 ms of it. A submission
         // after the frame's budget is spent probes only the `MIN_SYNC_HOT` minimum.
@@ -6200,7 +6201,7 @@ mod offlock_probe_tests {
             t.blank_keys.push(key);
         }
 
-        // Default (`BAREMETAL_PROBE_PER_FRAME` off): prior frame time does not throttle snapshots.
+        // `BAREMETAL_PROBE_PER_FRAME=0`: prior frame time does not throttle snapshots.
         let off = switch::force_off(switch::PROBE_PER_FRAME);
         t.probe_frame = (10, PROBE_BUDGET * 2);
         let (_, unthrottled) = t.probe_jobs_for_frame(10);
@@ -6216,7 +6217,7 @@ mod offlock_probe_tests {
         t.apply_probes(capped_read);
         drop(off);
 
-        // `BAREMETAL_PROBE_PER_FRAME=1`: first submission of frame 11 gets full `PROBE_BUDGET`,
+        // `BAREMETAL_PROBE_PER_FRAME` on: first submission of frame 11 gets full `PROBE_BUDGET`,
         // subsequent submissions after the frame's 2 * `PROBE_BUDGET` is spent snapshot and probe
         // only `MIN_SYNC_HOT` while advancing the round-robin cursor, and frame 12 restores the
         // full budget.

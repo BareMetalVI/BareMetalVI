@@ -101,7 +101,7 @@ and GPU ownership reject results invalidated during the unlocked interval.
 counts rejected results. The hot and blank working sets are capped at 1,024
 snapshots each per submission, with the existing separate 2 ms budgets, minimum
 32 visits, whole-read budgets, and round-robin continuation. With
-`BAREMETAL_PROBE_PER_FRAME=1`, `Title::probe_jobs` shares one `2 * PROBE_BUDGET`
+`BAREMETAL_PROBE_PER_FRAME` (on by default since 1 December; `=0` turns it off), `Title::probe_jobs` shares one `2 * PROBE_BUDGET`
 budget across all submissions of a presented frame (`Title::round_probe_budget`,
 fed back from `read_probes` through `Title::apply_probes`) and caps post-budget
 snapshots at `MIN_SYNC_HOT` (32), matching the locked reference path (#111).
