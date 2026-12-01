@@ -459,6 +459,9 @@ pub const ROOT_VIEW_OFFSET: u32 = 4;
 /// there ([`Options::thread_counts`]).
 pub const DISPATCH_THREADS: u8 = u8::MAX;
 
+/// [`UserData::slot`] for the four coverage bits of the draw's 2×2 pixel quad.
+pub const QUAD_SAMPLE_MASK: u8 = u8::MAX - 1;
+
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserData {
@@ -513,6 +516,10 @@ impl BarrierFence {
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
+    /// Guard console LDS reads, writes and atomics against the declared LDS allocation.
+    pub lds_bounds: bool,
+    /// Translated pixel shaders read and apply the draw's quad sample mask.
+    pub quad_sample_mask: bool,
     /// Disable the acyclic multi-console-wave if-conversion fallback (round 1).
     /// Kept in Options so a cached success cannot bypass the refusal switch.
     pub no_if_convert: bool,
@@ -2246,7 +2253,7 @@ mod tests {
         isg1: &[u8],
         osg1: &[u8],
     ) -> Result<HostShader, ShaderError> {
-        emit_pixel_kept(words, inputs, input_addr, isg1, osg1, None)
+        emit_pixel_kept(words, inputs, input_addr, isg1, osg1, None, Options::default())
     }
 
     /// [`emit_pixel`] linked to a producer: only the inputs in `keep` stay in the signature.
@@ -2257,6 +2264,7 @@ mod tests {
         isg1: &[u8],
         osg1: &[u8],
         keep: Option<&lower::KeptOutputs>,
+        options: Options,
     ) -> Result<HostShader, ShaderError> {
         let native = super::NativeProgram {
             stage: super::HwStage::Ps,
@@ -2278,7 +2286,7 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native)?;
-        let out = emit_kept(&c, &native, &p, &st, &io, &res, Options::default(), keep, MeshFit::default())
+        let out = emit_kept(&c, &native, &p, &st, &io, &res, options, keep, MeshFit::default())
             .map_err(|failure| failure.error)?;
         // dxil.dll, where there is one, checks the module.
         #[cfg(windows)]
@@ -2288,6 +2296,32 @@ mod tests {
             v.validate(&mut out.dxil.clone()).unwrap();
         }
         Ok(out)
+    }
+
+    #[test]
+    fn quad_sample_mask_adds_position_and_host_data_to_the_pixel_shader() {
+        let has = |data: &[u8], name: &[u8]| data.windows(name.len()).any(|w| w == name);
+        let words = [
+            0x7E00_02F2, // v_mov_b32 v0, 1.0
+            0xF800_180F, 0, // exp mrt0, v0, v0, v0, v0 done vm
+            0xBF81_0000,
+        ];
+        let osg1 = rows(&[("SV_Target", 16, false)], false);
+        for has_position in [false, true] {
+            let inputs = if has_position { &[("SV_Position", 3, false)][..] } else { &[] };
+            let isg1 = rows(inputs, true);
+            let off = emit_pixel(&words, vec![], 0, &isg1, &osg1).unwrap();
+            let on = emit_pixel_kept(
+                &words, vec![], 0, &isg1, &osg1, None,
+                Options { quad_sample_mask: true, ..Options::default() },
+            ).unwrap();
+            assert!(off.user_data.is_empty());
+            assert_eq!(on.user_data, [UserData {
+                index: 0, slot: QUAD_SAMPLE_MASK, root: crate::native::RootType::Constants, dword: 0,
+            }]);
+            assert!(has(&on.dxil, b"SV_Position"));
+            assert_ne!(on.dxil, off.dxil);
+        }
     }
 
     /// A float4 element per row (16-bit ones declared so in the part).
@@ -2359,7 +2393,7 @@ mod tests {
         let full = emit_pixel(&words, inputs(), 1 << 1, &isg1, &osg1).unwrap();
         let keep = reads(&full);
         assert_eq!(keep, [(("TEXCOORD".to_string(), 1), 1)].into_iter().collect());
-        let linked = emit_pixel_kept(&words, inputs(), 1 << 1, &isg1, &osg1, Some(&keep)).unwrap();
+        let linked = emit_pixel_kept(&words, inputs(), 1 << 1, &isg1, &osg1, Some(&keep), Options::default()).unwrap();
         // The linked program reads the same element, now alone in its signature.
         assert_eq!(reads(&linked), keep);
         let c = Container::parse(&linked.dxil).unwrap();

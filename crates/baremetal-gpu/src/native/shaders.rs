@@ -39,6 +39,11 @@ fn builder_requested(value: Option<&std::ffi::OsStr>) -> bool {
     baremetal_core::switch::parse(value) == baremetal_core::switch::Switch::On
 }
 
+pub(super) fn sample_mask_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::SAMPLE_MASK.on())
+}
+
 /// The translation settings of the native host.
 pub fn options() -> Options {
     Options {
@@ -54,6 +59,8 @@ pub fn options() -> Options {
         paired_waves: paired_waves(std::env::var("BAREMETAL_PAIRED_WAVES").ok().as_deref()),
         atomic_locks: atomic_locks(),
         barrier_fence: barrier_fence(),
+        lds_bounds: baremetal_core::switches::LDS_BOUNDS.on(),
+        quad_sample_mask: sample_mask_on(),
         ..Options::default()
     }
 }

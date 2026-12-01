@@ -723,6 +723,8 @@ pub struct DrawState {
     /// `RSSetScissorRects`: left, top, right, bottom (texels); clipped to the target.
     pub scissor: Option<[i32; 4]>,
     pub stencil_ref: u32,
+    /// Four single-sample coverage bits for each 2×2 pixel quad. `None` keeps every pixel.
+    pub quad_sample_mask: Option<u8>,
     pub blend_factor: [f32; 4],
 }
 

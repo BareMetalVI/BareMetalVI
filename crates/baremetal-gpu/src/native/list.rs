@@ -2515,6 +2515,13 @@ impl<B: GraphicsBackend> NativeList<B> {
         self.state.draw.stencil_ref = reference;
     }
 
+    /// `OMSetSampleMaskX`: the single-sample Metal target uses sample 0 of each pixel.
+    #[cfg(target_os = "macos")]
+    pub fn set_sample_mask(&mut self, mask: u64) {
+        let pixels = (0..4).fold(0, |bits, pixel| bits | (((mask >> (16 * pixel)) & 1) as u8) << pixel);
+        self.state.draw.quad_sample_mask = (pixels != 0xf).then_some(pixels);
+    }
+
     /// `OMSetBlendFactor`.
     pub fn set_blend_factor(&mut self, factor: [f32; 4]) {
         self.state.draw.blend_factor = factor;
@@ -2750,6 +2757,27 @@ mod cap_tests {
         l.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
         l.set_index_buffer(0x1000, true);
         l
+    }
+
+    #[test]
+    fn quad_sample_mask_is_captured_per_draw_and_reset_with_the_list() {
+        let mut l = list();
+        l.set_sample_mask(0x0000_ffff_0000_ffff);
+        l.draw_instanced(3, 1, 0, 0).unwrap();
+        l.set_sample_mask(0xffff_0000_ffff_0000);
+        l.draw_indexed_instanced(3, 1, 0, 0, 0).unwrap();
+        l.set_sample_mask(0x0002_0002_0002_0002);
+        l.dispatch_mesh(1, 1, 1).unwrap();
+        l.set_sample_mask(u64::MAX);
+        l.draw_instanced(3, 1, 0, 0).unwrap();
+        let masks: Vec<_> = l.cmds.iter().map(|cmd| match cmd {
+            Cmd::Draw { state, .. } => state.quad_sample_mask,
+            _ => panic!("expected a draw"),
+        }).collect();
+        assert_eq!(masks, [Some(0b0101), Some(0b1010), Some(0), None]);
+        l.set_sample_mask(0);
+        l.reset();
+        assert_eq!(l.state.draw.quad_sample_mask, None);
     }
 
     #[test]

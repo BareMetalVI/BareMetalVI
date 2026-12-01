@@ -2544,18 +2544,22 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 59 { slot + 2 } else { slot }
 }
 
+extern "system" fn sample_mask_x(_this: This, _mask: u64) {
+    #[cfg(target_os = "macos")]
+    crate::native::glue::sample_mask(_this, _mask);
+}
+
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
 /// called from the title's state flush with its result unused: the GDK reference's
 /// OMSetSampleMaskX, a quad sample mask.
-/// shortcut: the sample mask is ignored.
 /// Guess: in the 2026.10 reference Barrier is 0x488 and AllocateFromCommandAllocatorX 0x498, one
 /// slot before where the title calls them (0x490, 0x4a0). So the title's layout has one method
 /// more between OMSetSampleMaskX (0x470) and Barrier, and its OMSetFrontAndBackStencilRef would
 /// be 0x498 (not bound: a call to it logs as a missing method).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

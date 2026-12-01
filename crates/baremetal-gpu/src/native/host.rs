@@ -3767,9 +3767,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         b: &Binding,
         heap: Option<&Rc<NativeHeap<B>>>,
         threads: [u32; 3],
+        quad_sample_mask: Option<u8>,
         p: &mut Prep<B>,
     ) -> Result<(), String> {
-        use baremetal_shader::emit::{DISPATCH_THREADS, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
+        use baremetal_shader::emit::{DISPATCH_THREADS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
         use baremetal_shader::RootType;
         let set = |slot: u8| {
             root.get(usize::from(slot))
@@ -3789,6 +3790,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for u in &b.user_data {
                 if u.slot == DISPATCH_THREADS {
                     args.set_dword(block, u.index as usize, threads.get(u.dword as usize).copied().unwrap_or(u32::MAX));
+                    continue;
+                }
+                if u.slot == QUAD_SAMPLE_MASK {
+                    args.set_dword(block, u.index as usize, u32::from(quad_sample_mask.unwrap_or(0xf)));
                     continue;
                 }
                 let value = match (u.root, set(u.slot)?) {
@@ -4925,7 +4930,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 match &pso.binding {
                 Some(b) => {
-                    self.translated_args(root, b, heaps.0.as_ref(), *threads, &mut p)?;
+                    self.translated_args(root, b, heaps.0.as_ref(), *threads, None, &mut p)?;
                     if b.memory {
                         self.memory_args(heaps.0.as_ref(), &mut p)?;
                     } else if let Some(h) = p.heap.clone() {
@@ -4965,6 +4970,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 targets,
                 indirect,
                 count,
+                state,
                 ..
             } => {
                 if let Some(a) = indirect {
@@ -4984,7 +4990,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.trace_content(root, vertex, call, binding.as_deref(), targets);
                 match binding {
                     Some(b) => {
-                        self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
+                        self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, &mut p)?;
                         if b.memory {
                             self.memory_args(heaps.0.as_ref(), &mut p)?;
                         }
@@ -4996,7 +5002,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         if let Some(ps) = &b.ps {
                             let vs_args = std::mem::take(&mut p.root);
-                            self.translated_args(root, ps, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
+                            self.translated_args(
+                                root, ps, heaps.0.as_ref(), [u32::MAX; 3], state.quad_sample_mask, &mut p,
+                            )?;
                             if ps.memory {
                                 self.memory_args(heaps.0.as_ref(), &mut p)?;
                             }
@@ -6054,7 +6062,7 @@ mod tests {
     #[test]
     fn translated_args_write_user_data_in_place_with_one_lookup_per_root_view() {
         use super::super::memory::{PoolInfo, PoolObserver};
-        use baremetal_shader::emit::{DISPATCH_THREADS, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET, UserData};
+        use baremetal_shader::emit::{DISPATCH_THREADS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET, UserData};
         use baremetal_shader::RootType;
         let h = NativeHost::new(super::super::vertex_tests::Capture::default());
         let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
@@ -6069,6 +6077,7 @@ mod tests {
                 ud(1, 0, RootType::Descriptor, ROOT_SRV_VIEW),
                 ud(2, 0, RootType::Descriptor, ROOT_UAV_VIEW),
                 ud(3, 0, RootType::Descriptor, ROOT_VIEW_OFFSET),
+                ud(4, QUAD_SAMPLE_MASK, RootType::Constants, 0),
                 ud(5, 0, RootType::Descriptor, 0),
                 ud(6, 0, RootType::Descriptor, 1),
                 ud(7, DISPATCH_THREADS, RootType::Constants, 1),
@@ -6090,10 +6099,10 @@ mod tests {
             heap_ranges: (0, 0),
         };
         ROOT_VIEWS.with(|n| n.set(0));
-        h.translated_args(&root, &b, Some(&heap), [4, 5, 6], &mut p).unwrap();
+        h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut p).unwrap();
         assert_eq!(ROOT_VIEWS.with(Cell::get), 1, "one pair lookup for the root view's three dwords");
         let view = addr::pair_index(8, 1);
-        let want = RootArgs::default().constants(&[8, view, view + 1, 0x2180, 0, 0x7000_0180, 0, 5]);
+        let want = RootArgs::default().constants(&[8, view, view + 1, 0x2180, 0b1010, 0x7000_0180, 0, 5]);
         assert_eq!(p.root.0, want.0);
     }
 
