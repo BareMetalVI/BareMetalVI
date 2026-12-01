@@ -356,6 +356,7 @@ fn lower_program_with(
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
         lower.lds_bounds = options.lds_bounds;
+        lower.shadow_occlusion = options.shadow_occlusion;
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
         }
@@ -760,6 +761,8 @@ struct Lower<'a> {
     split_lds_schedule: bool,
     /// [`Options::barrier_fence`](super::Options).
     barrier_fence: BarrierFence,
+    /// Whether the disabled BVH returns synthetic hits for the shadow pass.
+    shadow_occlusion: bool,
     lds_bounds: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
@@ -1689,6 +1692,7 @@ impl<'a> Lower<'a> {
             split_lds_schedule: false,
             barrier_fence: BarrierFence::Translator,
             lds_bounds: false,
+            shadow_occlusion: false,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,

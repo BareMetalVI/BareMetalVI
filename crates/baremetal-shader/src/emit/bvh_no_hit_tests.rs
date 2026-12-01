@@ -3,7 +3,7 @@ use super::{Options, translate_with};
 use crate::native::tests::{fspx, fspx_resource};
 use crate::{FourCC, dxbc};
 
-fn program(wide: bool, node: u32) -> Vec<u8> {
+fn program(wide: bool, node: u32, name: &[u8]) -> Vec<u8> {
     let mut code = vec![
         0xBE85_0380, // s5 = 0; output UAV from the table at s4
         0xF408_0302,
@@ -16,7 +16,7 @@ fn program(wide: bool, node: u32) -> Vec<u8> {
         0x8900_03FF,
     ];
     for reg in 0u32..12 {
-        code.extend([0x7E00_02FF | reg << 17, if reg == 0 { node } else { 0 }]);
+        code.extend([0x7E00_02FF | reg << 17, if reg == 0 { node } else if reg == 1 + u32::from(wide) { 10.0_f32.to_bits() } else { 0 }]);
     }
     let rest = 20 << 8 | (8 >> 2) << 16; // result v[20:23], descriptor s[8:11]
     if wide {
@@ -32,14 +32,14 @@ fn program(wide: bool, node: u32) -> Vec<u8> {
     let code: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
     let table = [fspx_resource(3, 3, 0, 0, 4, 0)];
     let part = fspx(&code, 5 << 1, [32, 1, 1], true, &table);
-    dxbc::build(&[(FourCC::ACCC, &part)])
+    dxbc::build(&[(FourCC::ACCC, &part), (FourCC::ILDB, name)])
 }
 
 #[test]
 fn both_bvh_instructions_emit_no_node_reads_in_no_hit_mode() {
     for wide in [false, true] {
         for node_type in 0..8 {
-            let bytes = program(wide, 0xffff_ff00 | node_type);
+            let bytes = program(wide, 0xffff_ff00 | node_type, b"");
             let options = Options {
                 wave32_host: true,
                 zero_copy_memory: true,
@@ -59,6 +59,34 @@ fn both_bvh_instructions_emit_no_node_reads_in_no_hit_mode() {
             assert!(!off.memory_writes);
             assert_ne!(off.dxil, on.dxil);
             assert!(!off.dxil.is_empty());
+        }
+    }
+}
+
+#[test]
+fn only_shadow_rays_change_when_synthetic_occlusion_is_enabled() {
+    for wide in [false, true] {
+        for kind in 0..8 {
+            let shadow = program(wide, kind, b"CS_RaytraceShadows_Test");
+            let probe = program(wide, kind, b"CS_ProbeRays_Test");
+            let full = Options { zero_copy_memory: true, ..Options::default() };
+            let occlusion = Options { shadow_occlusion: true, ..full };
+            let miss = Options { bvh_no_hit: true, ..full };
+            let fallback = Options { bvh_no_hit: true, ..occlusion };
+            let shadow_hit = translate_with(&shadow, fallback).unwrap();
+            let shadow_miss = translate_with(&shadow, miss).unwrap();
+            assert!(!shadow_hit.memory, "the synthetic hit reads no node memory");
+            if kind < 6 {
+                assert_ne!(shadow_hit.dxil, shadow_miss.dxil);
+            }
+            assert_eq!(
+                translate_with(&probe, fallback).unwrap().dxil,
+                translate_with(&probe, miss).unwrap().dxil
+            );
+            assert_eq!(
+                translate_with(&shadow, occlusion).unwrap().dxil,
+                translate_with(&shadow, full).unwrap().dxil
+            );
         }
     }
 }

@@ -532,6 +532,8 @@ pub struct Options {
     /// Return misses from BVH node tests without reading node memory. Hosts that suppress
     /// the builder must enable this too; ordinary translation keeps full intersection tests.
     pub bvh_no_hit: bool,
+    /// Synthesize an occluder for shadow-ray programs when the BVH builder is suppressed.
+    pub shadow_occlusion: bool,
     /// Writes through buffer views mark the pages they write (module notes,
     /// "Write marks"); the host must then bind the view-mark table and the
     /// bitmap ([`HostShader::view_marks`]).
@@ -799,6 +801,32 @@ fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptO
     result.map_err(|failure| failure.error)
 }
 
+// Some containers carry the program's name in debug data. Restrict name matching to
+// parsed parts so trailing bytes cannot opt an unrelated program into a fallback.
+fn contains_program_name(container: &Container<'_>, name: &[u8]) -> bool {
+    container.parts.iter().any(|part| part.data.windows(name.len()).any(|w| w == name))
+}
+
+/// Shadow trace passes write a packed occlusion result rather than surface
+/// attributes (#54). The compute-pieces API drops debug names, so match
+/// the code digests of the two variants that set bit 15 in each stored ray
+/// entry after reaching a hit. The digests cover the code and survive
+/// reconstruction with a different root signature or metadata.
+fn is_shadow_trace(c: &Container<'_>, native: &NativeProgram) -> bool {
+    if native.stage != HwStage::Cs {
+        return false;
+    }
+    if contains_program_name(c, b"CS_RaytraceShadows_") {
+        return true;
+    }
+    let expected = match native.code.len() {
+        11_176 => 0xe8f1_c7c7_9c08_c0d8_e730_989f_59ff_cdb5,
+        8_000 => 0x6a50_c054_de47_8db6_2482_c0b8_27d7_abb0,
+        _ => return false,
+    };
+    u128::from_be_bytes(container::md5(&native.code)) == expected
+}
+
 /// Emits a program whose earlier stages already ran, without write marks.
 pub fn emit(
     c: &Container,
@@ -830,6 +858,12 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, EmitFailure> {
+    let options = Options {
+        shadow_occlusion: options.bvh_no_hit
+            && options.shadow_occlusion
+            && is_shadow_trace(c, native),
+        ..options
+    };
     if paired_first(native, p, st, &options) {
         // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
         // Only the fast translation or the paired form itself is taken here, never the rest of

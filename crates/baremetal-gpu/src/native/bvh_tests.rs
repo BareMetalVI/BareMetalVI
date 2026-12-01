@@ -150,12 +150,30 @@ fn rays() -> Vec<Ray> {
 
 /// Walks the rays on the GPU, translated with node tests answering "no hit" when `no_hit`;
 /// returns the 32 lanes' eight result dwords, and the rays.
-fn walk(no_hit: bool) -> Option<Vec<[u32; 8]>> {
+fn walk(no_hit: bool, name: &[u8]) -> Option<Vec<[u32; 8]>> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut t = title()?;
     let fx = Fixture::new(&t);
-    let cs = translate_wave(WALK, 6, 0, 32, false, baremetal_shader::emit::Options { bvh_no_hit: no_hit, ..shaders::options() });
+    let options = baremetal_shader::emit::Options {
+        bvh_no_hit: no_hit,
+        shadow_occlusion: true,
+        ..shaders::options()
+    };
+    let cs = if name.is_empty() {
+        translate_wave(WALK, 6, 0, 32, false, options)
+    } else {
+        use baremetal_shader::{Container, FourCC, dxbc};
+        let mut root = [0u8; 32];
+        root[0] = 0x41;
+        root[4..6].copy_from_slice(&[2, 0]); // CBV, root constants
+        root[16] = 1;
+        root[20] = 6;
+        let fixture = crate::pipeline::test_compute_container_of(WALK, &[root], 6, 32, false);
+        let c = Container::parse(&fixture).unwrap();
+        let parts = [(FourCC::ACCC, c.part(FourCC::ACCC).unwrap().data), (FourCC::ILDB, name)];
+        baremetal_shader::emit::translate_with(&dxbc::build(&parts), options).unwrap()
+    };
     assert!(cs.memory, "the program reads title memory");
     let rays = rays();
     let mut data = vec![0u32; 32 * 16];
@@ -211,7 +229,7 @@ fn check(n: usize, got: &[u32; 8]) -> Result<(), String> {
 /// pointer above 32 bits and a descriptor made in code with base 0.
 #[test]
 fn node_tests_find_the_hits_of_a_structure_in_title_memory_on_the_gpu() {
-    let Some(lanes) = walk(false) else { return };
+    let Some(lanes) = walk(false, b"") else { return };
     let wrong: Vec<String> = lanes.iter().enumerate().filter_map(|(n, l)| check(n, l).err()).collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -220,13 +238,30 @@ fn node_tests_find_the_hits_of_a_structure_in_title_memory_on_the_gpu() {
 /// root test enters no child, and the probes' rays all miss.
 #[test]
 fn with_no_hit_the_probe_rays_find_nothing_on_the_gpu() {
-    let Some(lanes) = walk(true) else { return };
+    let Some(lanes) = walk(true, b"") else { return };
     for (n, l) in lanes.iter().enumerate() {
         assert_eq!(l, &[INVALID; 8], "lane {n}");
         let rays = rays();
         if rays[n % rays.len()].3 != [INVALID; 4] {
             assert!(check(n, l).is_err(), "lane {n} must miss its hit");
         }
+    }
+}
+
+#[test]
+fn shadow_rays_enter_a_synthetic_triangle_with_the_builder_off() {
+    let Some(lanes) = walk(true, b"CS_RaytraceShadows_Test") else { return };
+    let rays = rays();
+    for (n, lane) in lanes.iter().enumerate() {
+        assert_eq!(lane[..4], [8, INVALID, INVALID, INVALID], "lane {n}");
+        let extent = rays[n % rays.len()].2;
+        let t = f32::from_bits(lane[4]);
+        assert!(t.is_finite() && t > 0.0 && t < extent, "lane {n}: {t} outside {extent}");
+        assert_eq!(lane[5..], [f(1.0), f(0.25), f(0.25)], "lane {n}");
+    }
+    let real = walk(false, b"CS_RaytraceShadows_Test").expect("same fixture");
+    for (n, lane) in real.iter().enumerate() {
+        check(n, lane).unwrap();
     }
 }
 
