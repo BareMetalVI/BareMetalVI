@@ -582,13 +582,37 @@ pub(crate) fn with_list<R>(
     this: This,
     f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
 ) -> Option<R> {
+    with_bound_list(this, true, f)
+}
+
+/// Recording fallbacks need the current binds. Earlier commands can stay in the list's pending
+/// stream when diagnostics are off, so a cold pipeline does not merge the list under TITLE.
+#[track_caller]
+fn with_recording_list<R>(
+    this: This,
+    f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
+) -> Option<R> {
+    let merge = !super::ambient::list_local() || !fast_recording_allowed();
+    with_bound_list(this, merge, f)
+}
+
+#[track_caller]
+fn with_bound_list<R>(
+    this: This,
+    merge: bool,
+    f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
+) -> Option<R> {
     if this.is_null() {
         return None;
     }
     with_title_kind(Metric::HoldList, |t| {
         let list = crate::list::native(this);
         let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
-        super::list_local::materialize(t, &mut list);
+        if merge {
+            super::list_local::materialize(t, &mut list);
+        } else {
+            super::list_local::materialize_state(t, &mut list);
+        }
         let out = f(t, &mut list);
         super::list_local::dematerialize_state(t, &mut list);
         out
@@ -643,7 +667,9 @@ pub(super) fn fast_recording_allowed() -> bool {
         && skipping().is_none()
         && !super::rec_trace::is_enabled()
         && !super::ic_trace::is_enabled()
-        && !super::ambient::on() && !super::metalfx::on()
+        && (!super::ambient::on()
+            || (super::ambient::list_local() && !super::bvh_copy_trace::is_enabled()))
+        && !super::metalfx::on()
         && !tracing_record_writers()
         && record_writers_of().is_none()
         && !crate::list::trace_dispatch_flags()
@@ -2177,7 +2203,7 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
         warn_once("an unordered access clear of a slot without a view");
         return;
     };
-    with_list(this, |t, l| {
+    with_recording_list(this, |t, l| {
         let regions = baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS);
         let placed = regions.then(|| super::uav_clear_regions::placed_texture(&view)).flatten();
         if let Some((address, desc)) = placed {
@@ -2621,7 +2647,7 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
         let (made, _) = make_pipe(t, key, targets, false, false);
         t.compile_wait = wait;
         let made = builder_made(key, made, t.shaders.put_off != put_off, "group counts");
-        super::list_local::publish_direct_pipe(t, key, &made);
+        super::list_local::publish_direct_pipe(t, key, &made, super::list_local::recording_role(key));
         t.pipelines.insert(key, made.clone());
         return made;
     }
@@ -2652,7 +2678,7 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
         super::list_local::publish_console_pipe(t, key, targets, &made);
         t.console_pipes.insert(console_key, made.clone());
     } else {
-        super::list_local::publish_direct_pipe(t, key, &made);
+        super::list_local::publish_direct_pipe(t, key, &made, super::list_local::recording_role(key));
         t.pipelines.insert(key, made.clone());
     }
     made
@@ -3718,7 +3744,7 @@ pub fn install_compute_pipeline(key: usize, dxil: &[u8], threads: [usize; 3]) ->
         let pso = t.host.compute_pipeline(dxil, threads)?;
         let made = Pipe::Compute(pso);
         super::list_local::forget_pipeline(key);
-        super::list_local::publish_direct_pipe(t, key, &made);
+        super::list_local::publish_direct_pipe(t, key, &made, None);
         t.pipelines.insert(key, made);
         Ok(())
     })
@@ -3836,7 +3862,7 @@ pub(crate) fn install_test_render_pipeline(
     with_title(|t| {
         let made = Pipe::Render(pso, None);
         super::list_local::forget_pipeline(key);
-        super::list_local::publish_direct_pipe(t, key, &made);
+        super::list_local::publish_direct_pipe(t, key, &made, None);
         t.pipelines.insert(key, made);
     });
 }
@@ -3880,7 +3906,7 @@ fn with_compute_dispatch(
     record: impl FnOnce(&mut MetalTitle, &mut MetalList, Pipe<Metal>, Option<std::time::Instant>),
 ) {
     let mut record = Some(record);
-    while let Some(Some(shader)) = with_list(this, |t, l| {
+    while let Some(Some(shader)) = with_recording_list(this, |t, l| {
         if skip_builder_dispatches(l.pipeline, count) {
             if count != 0 {
                 flow_snap_compute_missed(l, "dropped (builder policy)");
@@ -4101,7 +4127,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         return;
     }
     let mut prepared = None;
-    while let Some(Some((identity, preparation))) = with_list(this, |t, l| {
+    while let Some(Some((identity, preparation))) = with_recording_list(this, |t, l| {
         use super::title::MeshRefusal;
         let start = std::time::Instant::now();
         let identity = (l.pipeline, l.targets.clone());
@@ -5697,7 +5723,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
         let late = START.get_or_init(std::time::Instant::now).elapsed().as_secs() >= 26;
         let n = N.fetch_add(1, Ordering::Relaxed);
         if n < 8 || (late && n % 7 == 0 && n < 4000) {
-            with_list(this, |_, l| {
+            with_plain_list(this, |l| {
                 let mut head = [0u8; 72];
                 let at = l.list.vertex_buffer_address(0);
                 let ok = at.is_some_and(|a| super::safe_read(a as *const u8, &mut head));
@@ -5712,7 +5738,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
     if super::list_local::try_draw_instanced(this, vertices, instances, first, first_instance) {
         return;
     }
-    with_list(this, |t, l| {
+    with_recording_list(this, |t, l| {
         let previous_len = l.list.cmds_len();
         let made = graphics(t, l, false, false, 1);
         if flow_capturing() {
@@ -5763,7 +5789,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
     if super::list_local::try_draw_indexed(this, indices, instances, first, base, first_instance) {
         return;
     }
-    with_list(this, |t, l| {
+    with_recording_list(this, |t, l| {
         let previous_len = l.list.cmds_len();
         let one = l.topology == 17 && one_rect_indices(l);
         let made = graphics(t, l, false, one, 1);
@@ -5925,7 +5951,7 @@ pub(crate) fn execute_indirect(
             }
             let mut start = std::time::Instant::now();
             let one = |l: &MetalList| command == Command::DrawIndexed && l.topology == 17 && one_rect_indices(l);
-            with_list(this, |t, l| match (start = std::time::Instant::now(), graphics(t, l, false, one(l), max)).1 {
+            with_recording_list(this, |t, l| match (start = std::time::Instant::now(), graphics(t, l, false, one(l), max)).1 {
                 // shortcut: an indexed rectangle list is drawn only when its index buffer holds one
                 // rectangle (`one_rect_indices`), as directly.
                 Some(rect) if (rect || l.topology == 17) && command == Command::DrawIndexed && !(rect && one(l)) => {
@@ -6030,7 +6056,7 @@ pub(crate) fn root_table(this: This, compute: bool, slot: u32, handle: u64) {
     if super::list_local::try_root_table(this, compute, slot, handle) {
         return;
     }
-    with_list(this, |t, l| {
+    with_recording_list(this, |t, l| {
         let Some((heap, index)) = heap_of(t, handle) else {
             return;
         };
@@ -6047,7 +6073,7 @@ pub(crate) fn set_heaps(this: This, heaps: &[This]) {
     if super::list_local::try_set_heaps(this, heaps) {
         return;
     }
-    with_list(this, |t, l| {
+    with_recording_list(this, |t, l| {
         let (mut views, mut samplers) = (None, None);
         for &h in heaps {
             let Some((start, sampler, _)) = crate::descriptor::span(h) else {
