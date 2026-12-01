@@ -726,6 +726,105 @@ fn kept_snapshots_match_the_dropping_host_through_random_changes() {
     assert!(kept > dropped + 500, "the keeping host must replay where the other decodes: {kept} against {dropped}");
 }
 
+/// The steady world's descriptor work a frame, in the mix measured on an M5 Air (#537): about
+/// 9,400 tables checked over 16 entries, 8 of them fresh records in a ring heap: half plain buffer
+/// views (the quick path), a fifth bytes that are no view, the rest views the general path
+/// writes (typed buffer views, textures, the null view) drawn from about 3,000 that repeat, so
+/// most replay from the mirror cache. The pool table changes twice a frame over a range no view
+/// is in (`BENCH_POOL_CHANGES`), and the frame is timed without and with
+/// `BAREMETAL_MIRROR_CACHE_KEEP`. The title's stores are plain copies of records made before the
+/// timed part. `BENCH_FRAMES` sets the frames timed (8).
+#[test]
+#[ignore = "CPU benchmark: run --release --ignored --nocapture"]
+fn world_mix_mirror_benchmark() {
+    use crate::descriptor::View;
+    use std::{hint::black_box, time::Instant};
+    const TABLES: usize = 9_400;
+    const SLOTS: usize = 1_245_184;
+    const BUFFERS: usize = 65_536;
+    const GENERAL: usize = 3_000;
+    const A: u64 = 0x7000_0000;
+    let frames: usize = std::env::var("BENCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    // The pool table changes this often a frame over a range no view is in (the world streams):
+    // without `BAREMETAL_MIRROR_CACHE_KEEP` each change drops every snapshot.
+    let changes: usize = std::env::var("BENCH_POOL_CHANGES").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+    for keep in [false, true] {
+    let mut h = NativeHost::new(Recording::default());
+    (h.dense_entries, h.record_loads, h.fast_buffers, h.cache_mirrors, h.table_clean, h.cache_keep) = (true, true, true, true, true, keep);
+    let elsewhere = PoolInfo { id: 2, base: 0x4000_0000, len: 0x20000, memory_entry: None };
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: BUFFERS * 256, memory_entry: None };
+    h.memory.mapped(A as usize, pool.len, &pool, 0);
+    let mut records = vec![0u32; SLOTS * 8];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, SLOTS).unwrap();
+    // The records the title copies from: made once, as its own view calls would.
+    let mut staging = vec![[0u32; 3]; BUFFERS + GENERAL];
+    let at = |i: usize, staging: &mut Vec<[u32; 3]>| staging.as_mut_ptr().wrapping_add(i) as u64;
+    for i in 0..BUFFERS {
+        crate::descriptor::record(at(i, &mut staging), View::Constant(A + (i * 256) as u64, 256));
+    }
+    for i in 0..GENERAL {
+        let view = match i % 10 {
+            // Typed (4-byte structured) views over title memory.
+            0..5 => placed_typed(A + (i * 4096) as u64, 8),
+            // Textures.
+            5..8 => {
+                let key = 0x5000_0000 + i * 16;
+                let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+                h.register_texture(key, &texture);
+                View::Shader(key, None)
+            }
+            // The null view, at a few sizes.
+            _ => View::Constant(0, 64 + (i as u32 % 50) * 16),
+        };
+        crate::descriptor::record(at(BUFFERS + i, &mut staging), view);
+    }
+    let mut seed = 0x243f6a8885a308d3u64;
+    let (mut buffer, mut serial, mut cursor) = (0usize, 0u32, 0usize);
+    let mut samples = Vec::new();
+    let mut changed = 0u64;
+    for frame in 0..frames + 2 {
+        let (before, writes) = (Instant::now(), h.backend.writes.get() + h.backend.replays.get());
+        for table in 0..TABLES {
+            if changes != 0 && table % (TABLES / changes) == 0 {
+                h.memory.mapped(0x7800_0000, 0x10000, &elsewhere, (table / (TABLES / changes) % 2) * 0x10000);
+            }
+            if table % 324 == 0 {
+                // As `execute` starts a submission.
+                h.refresh_spans();
+                h.prep_scope.set(h.prep_scope.get() + 1);
+                h.clean_tables.invalidate(start, 0, usize::MAX);
+            }
+            if cursor + 16 > SLOTS { cursor = 0; }
+            for k in 0..8 {
+                let words = match (k, table % 2) {
+                    (0..4, _) => { buffer = (buffer + 1) % BUFFERS; staging[buffer] }
+                    (4, _) | (5, 1) => { serial += 1; [0xdead_beef, serial, 7] }
+                    _ => {
+                        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                        staging[BUFFERS + seed as usize % GENERAL]
+                    }
+                };
+                records[(cursor + k) * 8..][..3].copy_from_slice(&words);
+            }
+            h.remirror_tables(black_box(&[Some(Root::Table(heap.clone(), cursor))]), None);
+            cursor += 8;
+        }
+        // The first two frames fill the mirror cache.
+        if frame >= 2 {
+            samples.push(before.elapsed().as_nanos() as f64 / 1e6);
+            changed += h.backend.writes.get() + h.backend.replays.get() - writes;
+        }
+    }
+    samples.sort_by(f64::total_cmp);
+    let median = samples[samples.len() / 2];
+    println!(
+        "world mix, {changes} pool-table changes a frame, snapshots kept: {keep}: median {median:.2} ms a frame ({:.1} ns a fresh record, {} fresh a frame; backend writes {} a frame); quick {} replays {}; samples {samples:.2?}",
+        median * 1e6 / (TABLES * 8) as f64, TABLES * 8, changed / frames as u64, h.quick_mirrored.get(), h.backend.replays.get(),
+    );
+    }
+}
+
 /// Stable bound tables between draws, with a first scan at each submission boundary.
 #[test]
 #[ignore = "CPU benchmark: run --release --ignored --nocapture"]
