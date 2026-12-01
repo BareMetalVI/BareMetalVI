@@ -360,7 +360,7 @@ fn modifier_key(code: u16) -> Option<(u8, usize)> {
 /// Returns `true` when it was a gameplay key-down/key-up (Command shortcuts
 /// such as Cmd+Q and flags-changed events are left to AppKit), so the caller
 /// does not forward it and AppKit does not beep.
-unsafe fn key_event(window: &AnyObject, event: *mut AnyObject) -> bool {
+unsafe fn key_event(event: *mut AnyObject, capture: impl Fn(bool)) -> bool {
     use baremetal_hle::modules::gameinput as input;
     // SAFETY: `event` is a live NSEvent; `type` is valid for every event.
     let kind: usize = unsafe { msg_send![event, type] };
@@ -383,21 +383,18 @@ unsafe fn key_event(window: &AnyObject, event: *mut AnyObject) -> bool {
         unsafe { (msg_send![event, keyCode], msg_send![event, modifierFlags]) };
     if flags & (1 << 20) != 0 {
         if code == 48 && kind == 10 {
-            // SAFETY: AppKit calls on the main thread.
-            unsafe { set_capture(window, false) };
+            capture(false);
         }
         return false;
     }
     if code == 53 && kind == 10 && !unsafe { msg_send![event, isARepeat] } {
-        // SAFETY: AppKit calls on the main thread.
-        unsafe { set_capture(window, false) };
+        capture(false);
     }
     // F12 (kVK_F12) lets the cursor go, or takes it again (`BAREMETAL_MOUSE`).
     if code == 111 && input::mouse_on() {
         // SAFETY: `isARepeat` is valid on key-down events.
         if kind == 10 && !unsafe { msg_send![event, isARepeat] } {
-            // SAFETY: AppKit calls on the main thread.
-            unsafe { set_capture(window, !CAPTURED.load(Ordering::Relaxed)) };
+            capture(!CAPTURED.load(Ordering::Relaxed));
         }
         return true;
     }
@@ -968,7 +965,8 @@ unsafe fn event_loop(
                 let app_is_active: Bool = msg_send![app, isActive];
                 if !event.is_null()
                     && (!game_is_key.as_bool() || !app_is_active.as_bool()
-                        || !(key_event(window, event) || mouse_event(window, event)))
+                        || !(key_event(event, |on| set_capture(window, on))
+                            || mouse_event(window, event)))
                 {
                     let _: () = msg_send![app, sendEvent: event];
                 }
@@ -1226,33 +1224,42 @@ mod tests {
                 }
             };
 
+            let capture = std::cell::Cell::new(None);
+            // SAFETY: this test only passes events constructed by AppKit.
+            let handle_key = |event| unsafe { key_event(event, |on| capture.set(Some(on))) };
+
             // Gameplay key-down (Return = 36 -> 0x0D) is consumed (returns true).
             let ret_down = make_key(10, 0, 36);
             assert!(!ret_down.is_null());
-            // SAFETY: real NSEvent just constructed.
-            assert!(unsafe { key_event(ret_down) });
+            assert!(handle_key(ret_down));
             assert!(baremetal_hle::modules::gameinput::is_live_key_down(0x0D));
 
             // Key-up releases it.
             let ret_up = make_key(11, 0, 36);
-            // SAFETY: real NSEvent just constructed.
-            assert!(unsafe { key_event(ret_up) });
+            assert!(handle_key(ret_up));
             assert!(!baremetal_hle::modules::gameinput::is_live_key_down(0x0D));
 
             // Cmd+Q (code 12, Command = 1 << 20) is left to AppKit (returns false).
             let cmd_q = make_key(10, 1 << 20, 12);
-            // SAFETY: real NSEvent just constructed.
-            assert!(!unsafe { key_event(cmd_q) });
+            assert!(!handle_key(cmd_q));
             assert!(!baremetal_hle::modules::gameinput::is_live_key_down(b'Q'));
+            assert_eq!(capture.get(), None);
+
+            // Escape releases capture and stays a gameplay key.
+            assert!(handle_key(make_key(10, 0, 53)));
+            assert_eq!(capture.replace(None), Some(false));
+            assert!(baremetal_hle::modules::gameinput::is_live_key_down(0x1B));
+
+            // Cmd+Tab releases capture and goes on to AppKit.
+            assert!(!handle_key(make_key(10, 1 << 20, 48)));
+            assert_eq!(capture.replace(None), Some(false));
 
             // FlagsChanged for Left Shift (0x38 -> 0xA0) down then up.
             let shift_down = make_key(12, 1 << 17, 0x38);
-            // SAFETY: real NSEvent just constructed.
-            assert!(!unsafe { key_event(shift_down) });
+            assert!(!handle_key(shift_down));
             assert!(baremetal_hle::modules::gameinput::is_live_key_down(0xA0));
             let shift_up = make_key(12, 0, 0x38);
-            // SAFETY: real NSEvent just constructed.
-            assert!(!unsafe { key_event(shift_up) });
+            assert!(!handle_key(shift_up));
             assert!(!baremetal_hle::modules::gameinput::is_live_key_down(0xA0));
 
             // Non-key event (NSApplicationDefined = 15) must not raise on keyCode.
@@ -1272,8 +1279,8 @@ mod tests {
                 ]
             };
             assert!(!other.is_null());
-            // SAFETY: real NSEvent just constructed.
-            assert!(!unsafe { key_event(other) });
+            assert!(!handle_key(other));
+            assert_eq!(capture.get(), None);
 
             baremetal_hle::modules::gameinput::release_live_keys();
         });
