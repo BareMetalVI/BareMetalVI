@@ -2314,6 +2314,8 @@ impl ResourceBackend for Metal {
         Ok(view)
     }
 
+    const TEXTURE_OVER_MEMORY: bool = true;
+
     fn create_texture_over_memory(
         &self,
         buffer: &Buffer,

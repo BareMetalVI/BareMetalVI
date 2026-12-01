@@ -184,6 +184,11 @@ metrics! {
     MemoryTables => ("memory_tables", Count),
     MoreRecords => ("more_records", Ms),
     Texbuf => ("texbuf", Ms),
+    ZeroCopyTextures => ("zero_copy_textures", Count),
+    ZeroCopyBytes => ("zero_copy_bytes", Count),
+    ZeroCopyChecked => ("zero_copy_checked", Count),
+    ZeroCopyDifferences => ("zero_copy_differences", Count),
+    ZeroCopyCheckSkipped => ("zero_copy_check_skipped", Count),
 }
 
 impl Metric {
