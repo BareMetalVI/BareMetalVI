@@ -3894,23 +3894,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Writes entry `index`'s dwords of the view-stride table: its stride, and past the first
-    /// `HEAP_VIEWS` its minimum LOD clamp ([`super::descriptors::min_lod_word`]).
+    /// `HEAP_VIEWS` its image metadata ([`super::descriptors::image_word`]).
     fn write_strides(&self, pages: &Pages<B>, index: usize, view: Option<&crate::descriptor::View>) {
-        let lod = view.map_or(0, |v| self.min_lod_word(v));
-        Self::write_stride_words(pages, index, self.stride_word(view), lod);
+        let image = view.map_or(0, |v| self.image_word(v));
+        Self::write_stride_words(pages, index, self.stride_word(view), image);
     }
 
-    fn min_lod_word(&self, view: &crate::descriptor::View) -> u32 {
-        super::descriptors::min_lod_word(view, &self.resources.borrow(), |key| self.dropped_count(key))
+    fn image_word(&self, view: &crate::descriptor::View) -> u32 {
+        super::descriptors::image_word(view, &self.resources.borrow(), |key| self.dropped_count(key))
     }
 
     /// [`Self::write_strides`] with the two dwords given.
-    pub(super) fn write_stride_words(pages: &Pages<B>, index: usize, stride: u32, lod: u32) {
-        // Shaders read no index past `HEAP_VIEWS`; the clamps follow there.
+    pub(super) fn write_stride_words(pages: &Pages<B>, index: usize, stride: u32, image: u32) {
+        // Shaders read no view index past `HEAP_VIEWS`; the image words follow there.
         let views = baremetal_shader::emit::HEAP_VIEWS as usize;
         if index < views {
             pages.write_at(index, &[stride]);
-            pages.write_at(views + index, &[lod]);
+            pages.write_at(views + index, &[image]);
         }
     }
 
@@ -3918,7 +3918,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// takes a buffer view from the resource heap itself looks up before it reads the entry).
     /// One dword for every index a shader can compute (`HEAP_VIEWS`): the buffer view's element
     /// size at the title's entries, 0 elsewhere (the shader then reads the null buffer view); then
-    /// as many for the texture views' minimum LOD clamps (0 elsewhere).
+    /// as many for the image view metadata (minimum LOD clamps and 3D UAV ranges).
     /// Made at first use from the heap as the title's memory has it now and kept current by
     /// [`Self::mirror`] (also for a bound table's record the title zeroed with stores,
     /// [`Self::remirror_tables`]). shortcut: an entry the title copied or zeroed as bytes outside
@@ -3928,7 +3928,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Ok(made.clone());
         }
         self.write_null_buffers(heap)?;
-        // A stride, then a LOD clamp, for every index a shader can compute.
+        // A stride, then image metadata, for every index a shader can compute.
         let pages = Rc::new(Pages::new(&self.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8)?);
         let step = Self::step(heap.kind);
         for index in 0..heap.count {

@@ -412,10 +412,9 @@ pub(super) fn swizzle(mapping: u32) -> [u8; 4] {
     std::array::from_fn(|i| (mapping >> (3 * i) & 7).min(5) as u8)
 }
 
-/// The view-stride table's dword `HEAP_VIEWS + i` for `view` at index `i`: a texture shader
-/// view's minimum LOD clamp in 256ths of a mip (`VIEW_MIN_LOD_STEPS`), for samples at an
-/// explicit level, which Metal does not clamp; 0 for anything else.
-pub(super) fn min_lod_word<T>(
+/// Image metadata at `HEAP_VIEWS + i`: an SRV's explicit minimum LOD clamp, or a 3D
+/// UAV's W range. Other descriptors write zero.
+pub(super) fn image_word<T>(
     view: &View,
     resources: &HashMap<usize, Res<T>>,
     dropped: impl FnOnce(usize) -> usize,
@@ -428,8 +427,20 @@ pub(super) fn min_lod_word<T>(
             }
             _ => 0,
         },
+        View::Unordered(_, _, Some(d)) if d[1] == TEXTURE_3D => volume_uav_word(d[3], d[4]),
+        View::Placed(true, res, d) if res[0] > BUFFER && d[1] == TEXTURE_3D => volume_uav_word(d[3], d[4]),
         _ => 0,
     }
+}
+
+fn volume_uav_word(first: u32, count: u32) -> u32 {
+    let max = u32::from(u16::MAX);
+    // Word zero means that the whole mip is visible. An empty range must stay
+    // distinct from it even when the first slice is zero.
+    if count == 0 {
+        return max;
+    }
+    first.min(max) | (count.min(max) << 16)
 }
 
 /// The decoded clamp starts at the SRV's first title mip. If that mip was trimmed,
@@ -496,9 +507,8 @@ fn texture_view(
             if bad_format {
                 return None;
             }
-            // TEXTURE3D UAV's d[3..5] are FirstWSlice/WSize, not array layers or a
-            // plane. Metal's 3D mip view keeps the full depth. W sub-ranges are not
-            // implemented: they currently expose the whole selected mip.
+            // Metal's view keeps the full mip depth. For UAVs the shader applies
+            // FirstWSlice/WSize via the image metadata word.
             (Some(ViewDim::D3), std_mips, None)
         }
         (false, TEXTURE_CUBE) => {

@@ -469,6 +469,8 @@ super::switches! {
         "0: restores full-level UAV clears at slice zero and skips UAV-only color targets (#528, expires 7 days after merge)";
     UAV_DECLARED_ONLY: Bool = "off", Gpu, Experimental, Number,
         "A dispatch marks GPU-written only the table entries its shader declares, not at least 16";
+    VOLUME_UAV_RANGE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: bounds Texture3D UAV access to the descriptor W range (#528, expires 14 days after merge)";
     WRITTEN_BEFORE_SYNC: Bool = "off", Gpu, Experimental, Number,
         "Textures earlier dispatches wrote stop taking title memory before the next sync, not after it";
 
