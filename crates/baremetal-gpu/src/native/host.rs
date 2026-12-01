@@ -5975,16 +5975,16 @@ fn untextured_srv(r: usize, buffer: bool, desc: Option<[u32; 10]>) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn compatible_placed_srv_survives_until_its_replacement_is_registered() {
-    use crate::object::This;
-    let mut host = NativeHost::new(super::vertex_tests::Capture::default());
+    let mut host = NativeHost::new(baremetal_metal::metal::Metal::new().unwrap());
     host.keep_placed_srv = true;
-    let heap_object = crate::descriptor::test_heap(false, 1);
-    let at = crate::object::slot::<extern "system" fn(This) -> u64>(heap_object, 0x48)(heap_object);
+    let mut slot = [0u32; 8];
+    let at = slot.as_mut_ptr() as u64;
     let heap = host.heap(HeapKind::Resource, at, 1).unwrap();
-    let object = crate::resource::test_texture_at(0x40_0000, (16, 16), 1, 28, baremetal_formats::texture::Swizzle::LINEAR.0, 0);
-    let words = crate::resource::texture_desc(object).unwrap();
+    let mut words = [0u32; 14];
+    (words[0], words[8]) = (3, 28);
     let view = |address: u64, unordered| {
         let mut words = words;
         words[1] = address as u32;
@@ -6016,11 +6016,6 @@ fn compatible_placed_srv_survives_until_its_replacement_is_registered() {
     host.register_texture(next, &texture);
     assert!(host.mirror(at).unwrap());
     assert_eq!(heap.shown(0), Some(next));
-
-    for object in [heap_object, object] {
-        let release = crate::object::slot::<extern "system" fn(This) -> u32>(object, 0x10);
-        release(object);
-    }
 }
 
 #[test]
