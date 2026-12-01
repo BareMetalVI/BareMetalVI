@@ -31,7 +31,7 @@ The percentages are our own estimates, not measurements. We update them when som
 | --- | --- | --- | --- |
 | Boot, movies, menus, setup screens | `██████████` | 100% | Nothing known |
 | System calls (Windows and console APIs) | `█████████░` | 90% | A few gaps: handle duplication, thread exit, module paths |
-| Input (keyboard and controllers) | `████████░░` | 85% | No mouse yet (#611); taps get lost at very low frame rates |
+| Input (keyboard, mouse and controllers) | `████████░░` | 85% | Controller prompts remain (#611); keyboard taps can get lost at very low frame rates |
 | Audio | `████████░░` | 80% | Reverb and convolution effects are silent (#26) |
 | Shader translation | `██████████` | 99% | A few hundred shaders still refused, most of them "a descriptor read only as data" (#11). Translating does not prove a shader is correct |
 | Loading into the world | `███████░░░` | 70% | Minutes to the first world frame (#19); pipeline builds can starve the frame (#605) |
@@ -63,7 +63,7 @@ The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned 
 5. **Dropped work:** some world draws have no pipeline (#13).
 6. **Slow loading:** minutes to the first world frame (#19).
 7. **16 GB Macs** run out of GPU memory in the world (#8).
-8. **No mouse:** keyboard and controllers only (#611).
+8. **Input prompts:** the on-screen controls still show controller buttons (#611).
 
 ## How it is built
 
@@ -151,6 +151,12 @@ Select an existing build or use **Settings → Builds** to build one. **Play** u
 | Z, C | Triggers |
 
 A connected Xbox, DualShock 4 or DualSense controller works while the window is in front.
+
+Click inside the focused game window to capture the mouse. Press Escape or switch apps to release it.
+Mouse motion drives the stand-in pad's right stick. Left and right click drive the left and right triggers. Scroll up or down for the left or right shoulder.
+A physical controller takes priority when you use it. Set `BAREMETAL_MOUSE_LOOK=0` to turn off mouse look or change `BAREMETAL_MOUSE_LOOK_SENSITIVITY` to tune it.
+
+For testing the separate mouse device (#611), set `BAREMETAL_MOUSE=1`. In this mode, F12 toggles capture. Use `BAREMETAL_MOUSE=only` to disable the stand-in pad.
 
 ## How we work
 

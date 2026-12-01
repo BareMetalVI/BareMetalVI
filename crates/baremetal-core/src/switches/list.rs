@@ -43,8 +43,6 @@ super::switches! {
         "Comma list of <vertex>+<pixel> shader names: translate builds a pipeline for each pair (Windows host only)";
     PATCH_MASKED: List = "unset", App, Deprecated, Value,
         "all, or comma list of hex RVAs: rewrites masked stores as plain stores at load (Windows host only)";
-    POKE: List = "unset", App, Deprecated, Value,
-        "<rva>:<byte>,... (hex): writes each byte into the title image twice a second (Windows host only)";
     PREBUILD_KEYS: String = "unset", App, Deprecated, Value,
         "File to write each pipeline record's key and shaders to; the pre-build then makes nothing (Windows host only)";
     PREWARM_FIRST: Bool = "on", App, KillSwitch, UnlessZero,
@@ -137,6 +135,12 @@ super::switches! {
         "Scripted input: <seconds>:<key>,... holds each key 0.2 s at that time after input starts";
     KEYS_FILE: String = "unset", Hle, Stable, Value,
         "File path: each key name appended while the title runs is held 0.2 s (live input for headless runs)";
+    MOUSE: String = "unset", Hle, Experimental, Value,
+        "#611, ends 14 days after merge: 1 gives the title a mouse; only also drops the stand-in pad; empty or 0 is off";
+    MOUSE_LOOK: Bool = "on", Hle, Stable, Number,
+        "#611: captured mouse drives the stand-in pad while the physical controller is idle";
+    MOUSE_LOOK_SENSITIVITY: Float = "0.025", Hle, Stable, Value,
+        "#611: positive stick deflection per mouse delta unit", requires MOUSE_LOOK;
     MUTE: Bool = "off", Hle, Stable, Number,
         "Plays no sound: the title's audio is mixed at the device clock and dropped, as with no audio device";
     READ_CACHE: String = "unset", Hle, Experimental, Value,

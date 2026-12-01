@@ -1257,21 +1257,32 @@ static void addSettingsItem(NSMenu *menu, LauncherSettings *settings) {
 #ifdef BAREMETAL_EMBEDDED_SETTINGS
 @interface GameTerminationDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic) void (*shutdown)(void);
+@property (nonatomic, weak) NSWindow *gameWindow;
+@property (nonatomic) void (*releaseMouse)(NSWindow *);
 @end
 
 @implementation GameTerminationDelegate
+- (void)applicationWillResignActive:(NSNotification *)notification {
+    (void)notification;
+    self.releaseMouse(self.gameWindow);
+}
+
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)application {
     (void)application;
+    self.releaseMouse(self.gameWindow);
     self.shutdown();
     return NSTerminateNow;
 }
 @end
 
-void bm_game_install_termination_delegate(void (*shutdown)(void)) {
+void bm_game_install_termination_delegate(NSWindow *window, void (*shutdown)(void),
+                                          void (*releaseMouse)(NSWindow *)) {
     // NSApplication does not retain its delegate.
     static GameTerminationDelegate *delegate;
     delegate = [GameTerminationDelegate new];
+    delegate.gameWindow = window;
     delegate.shutdown = shutdown;
+    delegate.releaseMouse = releaseMouse;
     NSApp.delegate = delegate;
 }
 
