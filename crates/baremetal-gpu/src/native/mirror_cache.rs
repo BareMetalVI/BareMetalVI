@@ -68,8 +68,8 @@ pub(super) struct CachedMirror<E> {
     twin_srv: Option<usize>,
     depth_srv: Option<usize>,
     stride: u32,
-    /// The view-stride table's minimum LOD clamp word (`descriptors::min_lod_word`).
-    min_lod: u32,
+    /// The image metadata word (`descriptors::image_word`).
+    image_word: u32,
     address: [u32; 8],
 }
 
@@ -109,7 +109,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             pages.write_at(8 * index, &c.address);
         }
         if let Some(pages) = &*heap.strides.borrow() {
-            Self::write_stride_words(pages, index, c.stride, c.min_lod);
+            Self::write_stride_words(pages, index, c.stride, c.image_word);
         }
         if let Some(span) = c.span { heap.spanned.borrow_mut().insert(index, span); }
         if let Some(title) = c.title {
@@ -146,7 +146,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_srv: heap.twin_srvs.borrow().get(&index).copied(),
             depth_srv: heap.depth_srvs.borrow().get(&index).copied(),
             stride: self.stride_word(Some(view)),
-            min_lod: super::super::descriptors::min_lod_word(view, &self.resources.borrow()),
+            image_word: self.image_word(view),
             address: self.address_words(Some(view)),
         };
         let mut cache = self.mirror_cache.borrow_mut();

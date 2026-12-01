@@ -711,16 +711,26 @@ fn a_pixel_wave_maximum_read_at_its_last_lane_is_drawn() {
     };
     let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
     desc.render_target = true;
-    let color = t.host.texture(&desc).unwrap();
-    let mut list = NativeList::default();
-    list.set_render_targets(std::slice::from_ref(&color), None);
-    list.set_graphics_pipeline(&pso, Topology::Triangles);
-    list.set_graphics_binding(binding);
-    list.draw_instanced(3, 1, 0, 0).unwrap();
-    super::run(&t.host, &[&list]);
-    let mut pixels = [0; 8 * 8 * 4];
-    t.host.backend.read_texture(&color, 0, 0, &mut pixels, 8 * 4, 0);
-    assert!(pixels.chunks(4).all(|p| p == [19, 39, 0, 255]), "{pixels:?}");
+    // Cover both full and partial waves. The 6x2 scissor covers three quads, so
+    // the console's fixed lane 63 cannot hold a rasterized fragment.
+    for [width, height] in [[8, 8], [6, 2], [2, 2]] {
+        let color = t.host.texture(&desc).unwrap();
+        let mut list = NativeList::default();
+        list.set_render_targets(std::slice::from_ref(&color), None);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(binding.clone());
+        list.set_scissor(Some([0, 0, width, height]));
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        super::run(&t.host, &[&list]);
+        let mut pixels = [0; 8 * 8 * 4];
+        t.host.backend.read_texture(&color, 0, 0, &mut pixels, 8 * 4, 0);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let at = (y * 8 + x) * 4;
+                assert_eq!(pixels[at..at + 4], [19, 39, 0, 255], "pixel ({x}, {y}) in {width}x{height}");
+            }
+        }
+    }
 }
 
 /// A 32-lane pixel program moving a compare's mask and a float in one `s_mov_b64`, either way

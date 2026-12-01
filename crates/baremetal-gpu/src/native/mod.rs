@@ -40,6 +40,7 @@ pub(crate) mod descriptor_trace;
 pub mod descriptors;
 pub mod freed;
 mod entries;
+pub(super) mod exposure;
 #[cfg(target_os = "macos")]
 pub(crate) mod ambient;
 #[cfg(target_os = "macos")]
@@ -64,10 +65,14 @@ pub mod shaders;
 pub mod silent;
 pub mod state;
 pub mod textures;
+#[cfg(target_os = "macos")]
+mod timer_wake;
 pub mod title;
 pub(crate) mod twin;
 #[cfg(target_os = "macos")]
 pub(crate) mod uav_clear;
+#[cfg(target_os = "macos")]
+mod uav_clear_regions;
 
 #[cfg(target_os = "macos")]
 pub type Host = host::NativeHost<baremetal_metal::metal::Metal>;

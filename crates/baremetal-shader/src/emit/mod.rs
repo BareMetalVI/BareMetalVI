@@ -222,6 +222,7 @@ mod bitcode;
 mod bvh_tests;
 #[cfg(test)]
 mod bvh_no_hit_tests;
+mod bvh_visibility;
 mod container;
 pub(crate) use container::{SigElement as TestSigElement, signature as test_signature};
 #[cfg(test)]
@@ -462,6 +463,9 @@ pub const DISPATCH_THREADS: u8 = u8::MAX;
 /// [`UserData::slot`] for the four coverage bits of the draw's 2×2 pixel quad.
 pub const QUAD_SAMPLE_MASK: u8 = u8::MAX - 1;
 
+/// [`UserData::slot`] for the host frame interval as f32 seconds.
+pub const FRAME_SECONDS: u8 = u8::MAX - 2;
+
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserData {
@@ -516,10 +520,14 @@ impl BarrierFence {
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
+    /// Use the native heap's W range metadata for 3D unordered views.
+    pub volume_uav_range: bool,
     /// Guard console LDS reads, writes and atomics against the declared LDS allocation.
     pub lds_bounds: bool,
     /// Translated pixel shaders read and apply the draw's quad sample mask.
     pub quad_sample_mask: bool,
+    /// Replace a static pixel CBV dword with the host frame interval.
+    pub frame_seconds_at: Option<u32>,
     /// Disable the acyclic multi-console-wave if-conversion fallback (round 1).
     /// Kept in Options so a cached success cannot bypass the refusal switch.
     pub no_if_convert: bool,
@@ -532,6 +540,8 @@ pub struct Options {
     /// Return misses from BVH node tests without reading node memory. Hosts that suppress
     /// the builder must enable this too; ordinary translation keeps full intersection tests.
     pub bvh_no_hit: bool,
+    /// Synthesize an occluder for shadow-ray programs when the BVH builder is suppressed.
+    pub shadow_occlusion: bool,
     /// Writes through buffer views mark the pages they write (module notes,
     /// "Write marks"); the host must then bind the view-mark table and the
     /// bitmap ([`HostShader::view_marks`]).
@@ -556,6 +566,8 @@ pub struct Options {
     /// memory (module notes, "Wave64 on a 32-lane host"). Implies
     /// [`Self::narrow_waves`]. Off for D3D12.
     pub wave32_host: bool,
+    /// Let each host half of the two particle light atlas programs reduce its own light set.
+    pub particle_local_waves: bool,
     /// Lockstep (`lockstep.rs`) also for compute groups of several console waves, in the paired
     /// form: each host thread runs two console lanes (n and n + 32), so a console wave is one host
     /// wave and the group's barriers fall as on the console, with no wait between host waves
@@ -799,6 +811,26 @@ fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptO
     result.map_err(|failure| failure.error)
 }
 
+/// The atlas kernels take the min/max of their lanes' grid cells, OR their
+/// light masks, and shade only each lane's own set. The two kernels share
+/// the same group size and have no LDS. Pin the code so unrelated kernels
+/// keep their cross-half exchanges.
+fn is_particle_light_atlas(native: &NativeProgram) -> bool {
+    if !matches!(&native.io, crate::native::StageIo::Cs(cs)
+        if native.wave64 && cs.threads == [64, 1, 1] && cs.lds_bytes() == 0)
+    {
+        return false;
+    }
+    let expected = match native.code.len() {
+        27_584 => 0x8db0_3966_3694_a5cf_eb2d_e498_2372_9c5e,
+        25_984 => 0xc69c_8941_c025_21df_8bf4_007d_5180_47be,
+        28_992 => 0x2e57_1030_dd23_88ee_98b6_08eb_842e_c23c,
+        27_776 => 0xe27f_2422_8013_b730_a64a_4e94_ca26_9845,
+        _ => return false,
+    };
+    u128::from_be_bytes(container::md5(&native.code)) == expected
+}
+
 /// Emits a program whose earlier stages already ran, without write marks.
 pub fn emit(
     c: &Container,
@@ -830,6 +862,21 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, EmitFailure> {
+    let local_atlas = options.particle_local_waves && options.wave32_host && is_particle_light_atlas(native);
+    let options = Options {
+        shadow_occlusion: options.bvh_no_hit
+            && options.shadow_occlusion
+            && native.stage == HwStage::Cs
+            && bvh_visibility::writes_occlusion(p, st),
+        particle_local_waves: false,
+        ..options
+    };
+    if local_atlas {
+        let local = Options { particle_local_waves: true, ..options };
+        if let Ok(shader) = emit_fast(c, native, p, st, io, res, local, keep, fit) {
+            return Ok(shader);
+        }
+    }
     if paired_first(native, p, st, &options) {
         // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
         // Only the fast translation or the paired form itself is taken here, never the rest of
@@ -1123,6 +1170,7 @@ fn emit_fast(
         narrow_waves: options.narrow_waves,
         wave32_host: options.wave32_host,
         zero_copy_memory: options.zero_copy_memory,
+        volume_uav_range: options.volume_uav_range,
         rect_list: options.rect_list,
         copy_params: options.copy_params,
         bvh_no_hit: options.bvh_no_hit,
@@ -2554,6 +2602,7 @@ mod tests {
             narrow_waves: false,
             wave32_host: false,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,

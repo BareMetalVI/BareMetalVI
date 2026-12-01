@@ -128,6 +128,7 @@ fn with_native_parts<R>(
         narrow_waves: false,
         wave32_host: true,
         zero_copy_memory: true,
+        volume_uav_range: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,

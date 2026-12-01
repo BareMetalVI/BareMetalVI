@@ -1320,8 +1320,9 @@ were refused, so their dispatches were dropped and every count stayed 0.
   A wave that ends early writes nothing more, and the console's barrier does not wait for it;
   whatever it wrote before ending is in some phase and checked the same way (`barrier_reads`; test
   `wave32_tests::a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier`: accepted with
-  a write to another word or to the word in an earlier phase; refused with a write or an atomic to
-  the word in the read's phase, before or after the read, or on another wave's path that ends). Over
+  a write to another word or in an earlier phase; refused for same-phase writes to the read word).
+  The scheduler also refuses a sibling exit that skips the second barrier, even if `barrier_reads`
+  proves the LDS word stable. Over
   the 4,129 refused compute and graphics containers of a boot run (Series S, offline, both with and
   without thread counts), `4e2edbd69fe414f1` and `f44473ebe75e0047` now translate and nothing else
   changes; `898d9c1a5605ad81` stays refused, as two LDS writes at computed addresses can run in its

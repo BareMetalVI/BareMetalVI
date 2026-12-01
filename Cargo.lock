@@ -196,6 +196,7 @@ version = "0.1.0"
 dependencies = [
  "baremetal-backend",
  "baremetal-core",
+ "baremetal-platform",
  "baremetal-shader",
  "blake3",
  "block2",
