@@ -42,6 +42,8 @@ thread_local! {
     pub(crate) static FOLLOW_VISITS: Cell<u64> = const { Cell::new(0) };
     /// Entries [`NativeHost::follow_title_pages`] mirrored again, for tests.
     pub(crate) static FOLLOW_MIRRORED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Pair lookups [`NativeHost::root_view`] made, for tests.
+    pub(crate) static ROOT_VIEWS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Buffers over ranges of the title's own addresses, by `(start, end)`: the signature of the
@@ -3738,14 +3740,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .ok_or_else(|| format!("root parameter {slot} {NEVER_SET}"))
         };
         let mut args = std::mem::take(&mut p.root);
+        // Every draw and dispatch comes here (a draw twice, with its pixel stage): the user data is
+        // written in place in one reservation, with no scratch vector, second copy or regrowth
+        // for the view addresses after it (about 6.5 ms a world frame went to this loop, #23).
+        args.0.reserve(b.dwords * 4 + b.views.len() * 8 + 8);
         if b.dwords > 0 {
-            let mut values = vec![0u32; b.dwords];
+            let block = args.zeroed_dwords(b.dwords);
+            // A root view's SRV, UAV and offset dwords name one address: one pair lookup for them.
+            // Keyed on the heap too, since the pair index depends on it (`heap.count`).
+            let mut last_view: Option<(*const NativeHeap<B>, u64, (u32, u32))> = None;
             for u in &b.user_data {
                 if u.slot == DISPATCH_THREADS {
-                    values[u.index as usize] = threads.get(u.dword as usize).copied().unwrap_or(u32::MAX);
+                    args.set_dword(block, u.index as usize, threads.get(u.dword as usize).copied().unwrap_or(u32::MAX));
                     continue;
                 }
-                values[u.index as usize] = match (u.root, set(u.slot)?) {
+                let value = match (u.root, set(u.slot)?) {
                     (RootType::Constants, Root::Constants(c)) => {
                         c.get(u.dword as usize).copied().unwrap_or(0)
                     }
@@ -3775,7 +3784,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             },
                         };
                         p.heap = Some(heap.clone());
-                        let (view, offset) = self.root_view(&heap, *a);
+                        let (view, offset) = match last_view {
+                            Some((h, at, found)) if std::ptr::eq(h, Rc::as_ptr(&heap)) && at == *a => found,
+                            _ => {
+                                let found = self.root_view(&heap, *a);
+                                last_view = Some((Rc::as_ptr(&heap), *a, found));
+                                found
+                            }
+                        };
                         // The null view pair: the shader reads zeros there (`BAREMETAL_TRACE_SILENT`).
                         if u.dword != ROOT_VIEW_OFFSET && super::silent::on() {
                             super::silent::used("root-view", &b.name, u32::from(u.slot));
@@ -3797,8 +3813,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         ));
                     }
                 };
+                args.set_dword(block, u.index as usize, value);
             }
-            args = args.constants(&values);
         }
         for &(slot, _) in &b.views {
             // The translator's own table, not a title root parameter: the strides of the views
@@ -3964,6 +3980,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The pair view and the offset in it of root view address `a` (see [`addr::root_view`]).
     fn root_view(&self, heap: &NativeHeap<B>, a: u64) -> (u32, u32) {
+        #[cfg(test)]
+        ROOT_VIEWS.with(|n| n.set(n.get() + 1));
         let mapping = self.memory.mapping_at(a);
         addr::mapped_root_view(mapping.as_ref(), &mut self.contract.borrow_mut().pairs, heap.count as u32, a)
     }
@@ -5977,6 +5995,54 @@ mod tests {
         assert_eq!(h.root_view(&heap, 0x7002_0040), (addr::pair_index(8, 1), 0x4040));
         assert_eq!(h.root_view(&heap, 0x7001_5000), (addr::pair_index(8, 0), 0));
         assert!(h.maps.borrow().is_none());
+    }
+
+    /// The user-data block is written in place, word for word what the scratch-vector form gave,
+    /// and a root view's SRV, UAV and offset dwords share one pair lookup.
+    #[test]
+    fn translated_args_write_user_data_in_place_with_one_lookup_per_root_view() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        use baremetal_shader::emit::{DISPATCH_THREADS, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET, UserData};
+        use baremetal_shader::RootType;
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
+        let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 0x10_0000, memory_entry: None };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x2000);
+        let root = vec![Some(Root::View(0x7000_0180)), Some(Root::Constants(vec![7, 8]))];
+        let ud = |index, slot, root, dword| UserData { index, slot, root, dword };
+        let b = Binding {
+            dwords: 8,
+            user_data: vec![
+                ud(0, 1, RootType::Constants, 1),
+                ud(1, 0, RootType::Descriptor, ROOT_SRV_VIEW),
+                ud(2, 0, RootType::Descriptor, ROOT_UAV_VIEW),
+                ud(3, 0, RootType::Descriptor, ROOT_VIEW_OFFSET),
+                ud(5, 0, RootType::Descriptor, 0),
+                ud(6, 0, RootType::Descriptor, 1),
+                ud(7, DISPATCH_THREADS, RootType::Constants, 1),
+            ],
+            ..Binding::default()
+        };
+        let mut p = Prep {
+            root: RootArgs::default(),
+            ps_root: None,
+            bufs: vec![],
+            vertex: vec![],
+            index: None,
+            blit: vec![],
+            indirect: None,
+            count: None,
+            heap: None,
+            heap_all_stages: 0,
+            heap_all_writes: false,
+            heap_ranges: (0, 0),
+        };
+        ROOT_VIEWS.with(|n| n.set(0));
+        h.translated_args(&root, &b, Some(&heap), [4, 5, 6], &mut p).unwrap();
+        assert_eq!(ROOT_VIEWS.with(Cell::get), 1, "one pair lookup for the root view's three dwords");
+        let view = addr::pair_index(8, 1);
+        let want = RootArgs::default().constants(&[8, view, view + 1, 0x2180, 0, 0x7000_0180, 0, 5]);
+        assert_eq!(p.root.0, want.0);
     }
 
     #[test]

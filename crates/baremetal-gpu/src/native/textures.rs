@@ -1321,8 +1321,10 @@ pub struct Tracked<B: ResourceBackend> {
     /// Uploads of its memory so far.
     pub uploads: u64,
     /// Bitmask of mip levels (`mip < 32`) uploaded with non-zero texels (or `u32::MAX` for targets
-    /// and UAV textures that GPU passes may write). Clear bits sit at zero in the fresh host
-    /// texture, so all-zero fine mips of streamed textures skip detile and `upload_texture`.
+    /// and UAV textures that GPU passes may write, and for a sampled texture handed back to the
+    /// CPU after the GPU wrote it: [`Title::follow_memory`], [`Title::cpu_wrote_texture`]). Clear
+    /// bits sit at zero in the fresh host texture, so all-zero fine mips of streamed textures skip
+    /// detile and `upload_texture`.
     uploaded_mips: u32,
     /// Submission serial (`Title::sync_serial`) through which its memory is probed at submission
     /// rather than left to the scanner (0: cold; `u64::MAX`: until its first write,
@@ -2444,6 +2446,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if unmapped {
             t.gpu_written = false;
             (t.last, t.probe) = (None, None);
+            // The host texture holds what the GPU wrote, so no level is known to be zero there:
+            // a level that reads zero now is uploaded as zeros (#489, as in `follow_memory`).
+            t.uploaded_mips = u32::MAX;
             if t.info.desc().is_none_or(|d| d.format.is_depth()) {
                 return;
             }
@@ -6274,6 +6279,69 @@ mod barrier_ownership_tests {
             0,
             "pre-realize barrier-owned texture must not share identical_copy"
         );
+    }
+
+    /// #489: after an `Unmap` of a barrier-owned sampled texture its host texture still holds
+    /// what the GPU wrote, so the levels the CPU wrote as zeros must be uploaded as zeros, not
+    /// skipped as "still zero in a fresh host texture".
+    #[test]
+    fn unmap_of_a_gpu_written_texture_uploads_its_zero_levels() {
+        let _guard = switch::force(switch::BARRIER_OWNERSHIP);
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 8,
+            height: 8,
+            depth: 1,
+            mips: 2,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        // Key 1: the CPU writes zeros over all of it. Key 2: texels in level 0, zeros in level 1.
+        let blank = vec![0u8; size];
+        let mut half = vec![0u8; size];
+        half[layout.mips[0].offset as usize..layout.slice_size as usize].fill(0x5a);
+        let info = |memory: *const u8| TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 28,
+            width: 8,
+            height: 8,
+            depth_or_layers: 1,
+            flags: 0,
+            layout: layout.clone(),
+            memory,
+            size,
+        };
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.texture_created(1, info(blank.as_ptr()));
+        t.texture_created(2, info(half.as_ptr()));
+        for key in [1, 2] {
+            assert!(t.realize(key));
+            // An enhanced barrier from `UNDEFINED`: the GPU writes every level from here on.
+            t.gpu_owned_by_barrier(key);
+        }
+        t.sync_dirty_without_probe_deadline();
+        assert!(t.host.backend.take_texture_uploads().is_empty(), "GPU-owned: nothing uploaded");
+
+        // A post-write `Unmap` with no pre-write `Map` seen.
+        t.cpu_wrote_texture(1, true);
+        t.cpu_wrote_texture(2, true);
+        t.sync_dirty_without_probe_deadline();
+        let uploads = t.host.backend.take_texture_uploads();
+        for (key, zero) in [(1, [true, true]), (2, [false, true])] {
+            let host = *t.textures[&key].texture;
+            let mut levels: Vec<_> =
+                uploads.iter().filter(|u| u.0 == host).map(|u| (u.1, u.3)).collect();
+            levels.sort_unstable();
+            assert_eq!(
+                levels,
+                [(0, zero[0]), (1, zero[1])],
+                "texture {key}: every level replaces what the GPU wrote"
+            );
+        }
     }
 
     #[test]

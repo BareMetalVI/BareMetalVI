@@ -865,6 +865,24 @@ fn stencil_face(f: &StencilFace, s: &StencilState) -> Retained<MTLStencilDescrip
     d
 }
 
+pub(crate) type DepthState = Retained<ProtocolObject<dyn MTLDepthStencilState>>;
+
+#[cfg(test)]
+std::thread_local! {
+    /// Tests: Metal makes no depth-stencil state on this thread (`new_depth_state`).
+    static REFUSE_DEPTH_STATE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A depth-stencil state of `desc`, or `None` when Metal makes none (it may return nil; when
+/// is not documented).
+pub(crate) fn new_depth_state(dev: &ProtocolObject<dyn MTLDevice>, desc: &MTLDepthStencilDescriptor) -> Option<DepthState> {
+    #[cfg(test)]
+    if REFUSE_DEPTH_STATE.with(Cell::get) {
+        return None;
+    }
+    dev.newDepthStencilStateWithDescriptor(desc)
+}
+
 fn address(a: Address) -> MTLSamplerAddressMode {
     match a {
         Address::Wrap => MTLSamplerAddressMode::Repeat,
@@ -2967,16 +2985,23 @@ impl Drop for SubmitPool {
     }
 }
 
-/// An encoder of a [`GraphicsBackend::submit_passes`] pass, ended when it is dropped. Metal aborts
-/// the process when it releases an encoder that was never ended: at the command buffer's next
-/// encoder, or when [`SubmitPool`] drains. A panic while an encoder was open unwound to that abort,
-/// and the panic's own message was lost (#373). With the guard, an early return or a panic ends
-/// the encoder on the way out.
-struct Encoding<E: Message + MTLCommandEncoder>(Retained<E>);
+/// An encoder of a [`GraphicsBackend::submit_passes`] pass or of a present, ended when it is
+/// dropped. Metal aborts the process when it releases an encoder that was never ended: at the
+/// command buffer's next encoder, or when [`SubmitPool`] drains. A panic while an encoder was open
+/// unwound to that abort, and the panic's own message was lost (#373); a present whose pipeline
+/// failed returned to it (#477). With the guard, an early return or a panic ends the encoder on
+/// the way out. End one with [`Encoding::end`], never `endEncoding()` through `Deref`: `drop` would
+/// end it a second time.
+pub(crate) struct Encoding<E: Message + MTLCommandEncoder>(Retained<E>);
 
 impl<E: Message + MTLCommandEncoder> Encoding<E> {
+    /// Guards a newly made encoder.
+    pub(crate) fn new(e: Retained<E>) -> Self {
+        Self(e)
+    }
+
     /// Ends the encoder (in `drop`), before the command buffer's next encoder is made.
-    fn end(self) {}
+    pub(crate) fn end(self) {}
 }
 
 impl<E: Message + MTLCommandEncoder> std::ops::Deref for Encoding<E> {
@@ -3106,7 +3131,7 @@ impl Metal {
     /// The pipeline of a compiled state `pso`: what the passes set beside it.
     fn finish_render(&self, d: &RenderPipelineDesc<'_>, pso: RenderState, mesh: Option<MeshDispatch>) -> Result<RenderPipeline, String> {
         let has_stencil = d.depth == Some(Format::D32FloatS8);
-        let depth = (d.depth_test.is_some() || (d.stencil.is_some() && has_stencil)).then(|| {
+        let depth = if d.depth_test.is_some() || (d.stencil.is_some() && has_stencil) {
             let dd = MTLDepthStencilDescriptor::new();
             let (write, cmp) = d.depth_test.unwrap_or((false, Compare::Always));
             dd.setDepthCompareFunction(compare(cmp));
@@ -3115,10 +3140,10 @@ impl Metal {
                 dd.setFrontFaceStencil(Some(&stencil_face(&s.front, &s)));
                 dd.setBackFaceStencil(Some(&stencil_face(&s.back, &s)));
             }
-            self.dev
-                .newDepthStencilStateWithDescriptor(&dd)
-                .expect("depth state")
-        });
+            Some(new_depth_state(&self.dev, &dd).ok_or("Metal made no depth-stencil state for the pipeline")?)
+        } else {
+            None
+        };
         let cull = match d.cull {
             Cull::None => Some(MTLCullMode::None),
             Cull::Front => Some(MTLCullMode::Front),
@@ -5377,7 +5402,6 @@ impl Metal {
                 }
             },
         );
-        let mut default_depth = None;
         // What this encoder was last given: Metal keeps it across draws and pipeline changes.
         let mut sent = SentRender::default();
         for (k, d) in rp.draws.iter().enumerate() {
@@ -5448,14 +5472,11 @@ impl Metal {
                 e.setDepthBias_slopeScale_clamp(bias, slope, clamp);
             }
             // Metal validation forbids passing nil to `setDepthStencilState:`: bind a default
-            // state object when returning from a depth/stencil pipeline to one without.
+            // state object when returning from a depth/stencil pipeline to one without (made with
+            // the device, so encoding allocates none).
             let depth = match d.pipeline.depth.as_deref() {
                 Some(depth) => Some(depth),
-                None if sent.depth.is_some() => Some(&**default_depth.get_or_insert_with(|| {
-                    self.dev
-                        .newDepthStencilStateWithDescriptor(&MTLDepthStencilDescriptor::new())
-                        .expect("default depth state")
-                })),
+                None if sent.depth.is_some() => Some(&*self.default_depth),
                 None => None,
             };
             if let Some(depth) = depth
@@ -6338,6 +6359,43 @@ mod render_target_tests {
         metal.read_texture(&target, 0, 0, &mut pixels, 16 * 4, 0);
         assert_eq!(pixels.as_chunks::<4>().0[8 * 16 + 12], [0, 255, 0, 255],
                    "the second draw must reach (12, 8) outside the first viewport");
+    }
+
+    /// Metal returning no depth-stencil state is an error of the pipeline that needs one, not a
+    /// host panic (#501).
+    #[test]
+    fn a_refused_depth_state_fails_the_pipeline() {
+        let metal = Metal::new().expect("Metal device");
+        let pso = green_pipeline(&metal, true, None).pso;
+        let desc = RenderPipelineDesc { depth: Some(Format::D32Float), depth_test: Some((true, Compare::Less)), ..Default::default() };
+        REFUSE_DEPTH_STATE.with(|r| r.set(true));
+        let made = metal.finish_render(&desc, pso.clone(), None);
+        REFUSE_DEPTH_STATE.with(|r| r.set(false));
+        assert!(made.is_err(), "a pipeline without its depth state must not be made");
+        assert!(metal.finish_render(&desc, pso, None).unwrap().depth.is_some());
+    }
+
+    /// The state bound when a draw without depth state follows one with is made with the device,
+    /// not while encoding: a pass encodes even when Metal would make no more (#501).
+    #[test]
+    fn the_default_depth_state_is_not_made_while_encoding() {
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        desc.render_target = true;
+        let target = metal.create_texture(&desc).unwrap();
+        let mut desc = TextureDesc::d2(Format::D32Float, 16, 16);
+        desc.render_target = true;
+        let depth = metal.create_texture(&desc).unwrap();
+        let plain = green_pipeline(&metal, true, None);
+        let always = green_pipeline(&metal, true, Some(MTLCompareFunction::Always));
+        REFUSE_DEPTH_STATE.with(|r| r.set(true));
+        draw_triangles(&metal, &target, Some(&depth), Some([0.0; 4]), &[
+            (&always, DrawState::default()),
+            (&plain, DrawState::default()),
+        ]);
+        let again = Metal::new();
+        REFUSE_DEPTH_STATE.with(|r| r.set(false));
+        assert!(again.is_err(), "a device without a default depth state must not be made");
     }
 
     #[test]

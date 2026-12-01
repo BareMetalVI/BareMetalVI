@@ -227,6 +227,12 @@ fn infer_with(
         }
     }
     expand_constants(&mut layout);
+    let vertex_constant_tail = (stage == HwStage::Vs
+        && baremetal_core::switches::GUESS_VERTEX_CONSTANT_TAIL.on())
+        .then(|| layout.iter().max_by_key(|param| param.user_data))
+        .flatten()
+        .filter(|param| param.root == RootType::Constants)
+        .map(|param| (param.slot, param.user_data));
     let occupied = |layout: &[RootParam], reg: u8| {
         let r = u32::from(reg);
         layout
@@ -344,6 +350,21 @@ fn infer_with(
                 user_data: n,
                 slot: slot as u8,
             });
+        }
+    }
+    if let Some((slot, start)) = vertex_constant_tail {
+        // The metadata gives only the first register of the last constant block. Continue
+        // through consecutive scalar inputs, stopping at a gap or another inferred parameter.
+        // Otherwise the vertex-table fallback reads those constants as zero.
+        let limit = layout.iter().map(|param| param.user_data)
+            .filter(|&reg| reg > start).min().unwrap_or(32).min(32);
+        if let Some(param) = layout.iter_mut().find(|param| {
+            param.slot == slot && param.user_data == start && param.root == RootType::Constants
+        }) {
+            let end = u32::from(start) + param.sgprs;
+            param.sgprs += (end..u32::from(limit))
+                .take_while(|&reg| p.inputs.iter().any(|&(input, _)| input == Reg::S(reg as u8)))
+                .count() as u32;
         }
     }
     let top = p
@@ -1233,6 +1254,28 @@ mod tests {
         assert_eq!(rows(other).1, plain);
     }
 
+    /// A pixel program exporting only blue and alpha (`exp ... compr`, `en = 0xc`) or only alpha
+    /// (`en = 0x8`): the translated `SV_Target0` starts at red and marks only the exported
+    /// channels written. Metal Shader Converter maps a target's output from red onward, so an
+    /// element starting at blue put blue in red and alpha in green
+    /// (`state_tests::a_partial_pixel_export_writes_the_alpha_channel` draws it).
+    #[test]
+    fn a_partial_colour_export_keeps_its_channels() {
+        for (export, sources, written) in [
+            (0xF800_1C0C, 0x0000_0080, 0xC), // exp mrt0, off, off, v0, v0 done compr vm
+            (0xF800_1808, 0x0000_0000, 0x8), // exp mrt0, off, off, off, v0 done vm
+        ] {
+            let code = words(&[0x7E00_02F2, export, sources, ENDPGM]); // v_mov_b32 v0, 1.0
+            let c = container(HwStage::Ps, &code, &[0; 0x10]).unwrap();
+            let dxil = super::super::translate_with(&c, Default::default()).unwrap().dxil;
+            let part = crate::Container::parse(&dxil).unwrap().part(FourCC::OSG1).unwrap().data.to_vec();
+            // One 32-byte element: the mask at 24, the never-written mask at 25.
+            assert_eq!(crate::dxbc::u32_at(&part, 0).unwrap(), 1);
+            let at = crate::dxbc::u32_at(&part, 4).unwrap() as usize;
+            assert_eq!((part[at + 24], part[at + 25]), (0xF, !written & 0xF), "export {export:#x}");
+        }
+    }
+
     /// `v_interp_p1_f32 v2, v0, attr0.x`, `v_interp_p2_f32 v2, v1, attr0.x`, then `exp mrt0` of
     /// v2 in x and `s_endpgm`: a pixel shader of one attribute and one colour.
     fn pixel_code() -> Vec<u8> {
@@ -1411,6 +1454,28 @@ mod tests {
             None,
             "short image"
         );
+    }
+
+    #[test]
+    fn a_guessed_vertex_program_binds_its_trailing_draw_constants() {
+        let code = words(&[
+            0x7E00_020A, // v_mov_b32 v0, s10
+            0x7E02_020B, // v_mov_b32 v1, s11
+            0x7E04_020C, // v_mov_b32 v2, s12
+            0x7E06_020D, // v_mov_b32 v3, s13
+            0x7E08_020F, // v_mov_b32 v4, s15 (a separate live-in after the gap)
+            0xF800_0201, 0x0404_0404, // exp param0, v4, off, off, off
+            0xF800_08CF, 0x0302_0100, // exp pos0, v0, v1, v2, v3 done
+            ENDPGM,
+        ]);
+        let meta = meta_with(&[rec(0, 3, 8, 0), rec(0, 3, 9, 1), rec(2, 0, 10, 2)]);
+        let container = container(HwStage::Vs, &code, &meta).unwrap();
+        let shader = super::super::translate_with(&container, super::super::Options::default()).unwrap();
+        let entries: Vec<_> = shader.user_data.iter()
+            .filter(|arg| arg.root == RootType::Constants)
+            .map(|arg| (arg.slot, arg.index, arg.dword))
+            .collect();
+        assert_eq!(entries, [(2, 10, 0), (2, 11, 1), (2, 12, 2), (2, 13, 3)]);
     }
 
     /// The Series X upscale program reads its b500 root constants as s9, s10 and s12, not s11,

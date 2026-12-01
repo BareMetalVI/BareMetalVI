@@ -21716,7 +21716,172 @@ pub(crate) const UNPROVED_TITLE_BARRIER: &str =
 
 /// Blocks each lane runs exactly once: no cycle through them, and on every
 /// path from the entry to an end. Group barriers go only there.
+///
+/// One pass over the strongly connected components and one over the post-dominators: the
+/// per-block walks this replaced went over the whole graph once per block, which cost 10 s on a
+/// 14 377-block title shader that translates (#624).
 pub(crate) fn once_blocks(p: &Program) -> Vec<bool> {
+    let cycle = cycle_blocks(p);
+    once_blocks_after(p, &cycle)
+}
+
+/// [`once_blocks`] for a caller that already has [`cycle_blocks`].
+fn once_blocks_after(p: &Program, cycle: &[bool]) -> Vec<bool> {
+    let postdom = entry_postdominators(p);
+    cycle.iter().zip(&postdom).map(|(&c, &d)| !c && d).collect()
+}
+
+/// Blocks a jump reaches again on some path: a block jumping to itself, or one of a strongly
+/// connected component of several blocks.
+fn cycle_blocks(p: &Program) -> Vec<bool> {
+    let n = p.blocks.len();
+    // Kosaraju: the finish order of a depth-first walk over the successors, then one walk over
+    // the predecessors (`Block::preds`) in the reverse of that order, which visits each
+    // component whole.
+    let mut done = vec![false; n];
+    let mut post = Vec::with_capacity(n);
+    for root in 0..n {
+        if done[root] {
+            continue;
+        }
+        done[root] = true;
+        let mut stack = vec![(root, 0usize)];
+        while let Some(&(b, i)) = stack.last() {
+            let succs = p.blocks[b].exit.successors();
+            if i < succs.len() {
+                stack.last_mut().expect("a block on the stack").1 += 1;
+                if !done[succs[i]] {
+                    done[succs[i]] = true;
+                    stack.push((succs[i], 0));
+                }
+            } else {
+                stack.pop();
+                post.push(b);
+            }
+        }
+    }
+    let mut comp = vec![usize::MAX; n];
+    let mut size: Vec<usize> = Vec::new();
+    for &root in post.iter().rev() {
+        if comp[root] != usize::MAX {
+            continue;
+        }
+        let id = size.len();
+        size.push(0);
+        comp[root] = id;
+        let mut stack = vec![root];
+        while let Some(b) = stack.pop() {
+            size[id] += 1;
+            for &q in &p.blocks[b].preds {
+                if comp[q] == usize::MAX {
+                    comp[q] = id;
+                    stack.push(q);
+                }
+            }
+        }
+    }
+    (0..n)
+        .map(|b| size[comp[b]] > 1 || p.blocks[b].exit.successors().contains(&b))
+        .collect()
+}
+
+/// Blocks on every path from the entry to an end (the entry included). A program with no end
+/// the entry reaches has no such path to break, so every block qualifies.
+fn entry_postdominators(p: &Program) -> Vec<bool> {
+    let n = p.blocks.len();
+    // Post-dominators are dominators of the reversed graph, so it gets one virtual block every
+    // end flows to, `root`, and is walked from that block over `Block::preds`.
+    let root = n;
+    let ends: Vec<usize> = (0..n)
+        .filter(|&b| p.blocks[b].exit.successors().is_empty())
+        .collect();
+    let mut seen = vec![false; n + 1];
+    seen[root] = true;
+    let mut post = Vec::with_capacity(n + 1);
+    let mut stack = vec![(root, 0usize)];
+    while let Some(&(v, i)) = stack.last() {
+        let kids: &[usize] = if v == root { &ends } else { &p.blocks[v].preds };
+        if i < kids.len() {
+            let child = kids[i];
+            stack.last_mut().expect("a block on the stack").1 += 1;
+            if !seen[child] {
+                seen[child] = true;
+                stack.push((child, 0));
+            }
+        } else {
+            stack.pop();
+            post.push(v);
+        }
+    }
+    let order: Vec<usize> = post.iter().rev().copied().collect();
+    let mut index = vec![usize::MAX; n + 1];
+    for (i, &v) in order.iter().enumerate() {
+        index[v] = i;
+    }
+    // Immediate post-dominators, as `ir::idoms` finds dominators, over the reversed graph: a
+    // block's predecessors there are its successors here, and `root` is a block's only
+    // predecessor when the block has no successors.
+    let mut idom = vec![usize::MAX; n + 1];
+    idom[root] = root;
+    let intersect = |idom: &[usize], mut a: usize, mut b: usize| {
+        while a != b {
+            while index[a] > index[b] {
+                a = idom[a];
+            }
+            while index[b] > index[a] {
+                b = idom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &v in &order[1..] {
+            let mut preds = p.blocks[v].exit.successors();
+            if preds.is_empty() {
+                preds.push(root);
+            }
+            let mut new = usize::MAX;
+            for &q in &preds {
+                if idom[q] == usize::MAX {
+                    continue;
+                }
+                new = if new == usize::MAX {
+                    q
+                } else {
+                    intersect(&idom, q, new)
+                };
+                // No remaining predecessor can move the common post-dominator above the root.
+                if new == root {
+                    break;
+                }
+            }
+            if idom[v] != new {
+                idom[v] = new;
+                changed = true;
+            }
+        }
+    }
+    let mut out = vec![false; n];
+    if index[0] == usize::MAX {
+        // No end is reachable from the entry: nothing is on every entry-to-end path.
+        out.fill(true);
+        return out;
+    }
+    // The blocks on the entry's way up the post-dominator tree are the ones every path to an
+    // end goes through.
+    let mut v = 0;
+    while v != root && v != usize::MAX {
+        out[v] = true;
+        v = idom[v];
+    }
+    out
+}
+
+/// [`once_blocks`] as the per-block walks had it, to check the passes above against.
+#[cfg(test)]
+fn once_blocks_by_walk(p: &Program) -> Vec<bool> {
     let n = p.blocks.len();
     let succ = |b: usize| p.blocks[b].exit.successors();
     // Blocks reachable from `from`'s successors (or from `from` itself when
@@ -22074,20 +22239,11 @@ fn split_scc(p: &Program, alike: &Set<Value>) -> Set<Value> {
 /// branches alone, which the whole console wave takes or skips at once (and
 /// so do its host waves: no SCC from [`split_scc`]).
 pub(crate) fn wave_blocks(p: &Program, st: &Structured) -> Vec<bool> {
-    let n = p.blocks.len();
     let split = split_scc(p, &Set::default());
-    let mut once = once_blocks(p);
+    let cycle = cycle_blocks(p);
+    let mut once = once_blocks_after(p, &cycle);
     for (b, once) in once.iter_mut().enumerate() {
-        let mut seen = vec![false; n];
-        let mut stack = p.blocks[b].exit.successors();
-        let mut cycle = false;
-        while let Some(x) = stack.pop() {
-            cycle |= x == b;
-            if !std::mem::replace(&mut seen[x], true) {
-                stack.extend(p.blocks[x].exit.successors());
-            }
-        }
-        *once |= !cycle
+        *once |= !cycle[b]
             && st
                 .bools
                 .support(st.reach[b])
@@ -24899,6 +25055,73 @@ mod tests {
     fn wave64(words: &[u32]) -> ir::Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         ir::build(&code, true, 256).unwrap()
+    }
+
+    /// The control-flow graph `edges` gives each block, an end for a block listing none.
+    fn graph(edges: &[Vec<usize>]) -> ir::Program {
+        let mut blocks: Vec<ir::Block> = edges
+            .iter()
+            .map(|succs| ir::Block {
+                offset: 0,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: match succs.as_slice() {
+                    [] => ir::Exit::End,
+                    [b] => ir::Exit::Jump(*b),
+                    [taken, not_taken] => ir::Exit::Branch { taken: *taken, not_taken: *not_taken },
+                    _ => unreachable!("a block has at most two successors"),
+                },
+            })
+            .collect();
+        for b in 0..blocks.len() {
+            for s in blocks[b].exit.successors() {
+                blocks[s].preds.push(b);
+            }
+        }
+        ir::Program { wave64: true, vgprs: 256, blocks, inputs: Vec::new(), thread_counts: false }
+    }
+
+    /// `once_blocks` answers the same as the per-block walks it replaced on any graph, cycles,
+    /// unreachable blocks, blocks no end follows and all (#624).
+    #[test]
+    fn once_blocks_of_any_graph_matches_the_per_block_walks() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for n in 1..=24 {
+            for _ in 0..200 {
+                let edges: Vec<Vec<usize>> = (0..n)
+                    .map(|_| match next() % 5 {
+                        // Up to two successors, sometimes the same twice or to the block itself.
+                        0 => Vec::new(),
+                        1 | 2 => vec![(next() as usize) % n],
+                        _ => vec![(next() as usize) % n, (next() as usize) % n],
+                    })
+                    .collect();
+                let p = graph(&edges);
+                assert_eq!(
+                    super::once_blocks(&p),
+                    super::once_blocks_by_walk(&p),
+                    "blocks {n}, edges {edges:?}"
+                );
+            }
+        }
+    }
+
+    /// The arms of a diamond run once each but not on every path; a loop's blocks never do.
+    #[test]
+    fn once_blocks_excludes_a_loop_and_the_arms_around_a_join() {
+        // 0 -> 1, 1 -> {2, 3}, 2 -> 4, 3 -> 4, 4 -> end.
+        let p = graph(&[vec![1], vec![2, 3], vec![4], vec![4], vec![]]);
+        assert_eq!(super::once_blocks(&p), [true, true, false, false, true]);
+        // 0 -> 1, 1 -> 2, 2 -> 1: a cycle, with no end the entry reaches; 3 follows and ends.
+        let p = graph(&[vec![1], vec![2], vec![1], vec![]]);
+        assert_eq!(super::once_blocks(&p), [true, false, false, true]);
     }
 
     /// Lowers a wave64 compute program of `lanes` threads with 512 bytes of
