@@ -4389,7 +4389,7 @@ impl Metal {
                         )
                     };
                 }
-                BlitOp::CopyDepthPlane { texture, stencil, to_texture, buffer, size: sz, row_pitch } => {
+                BlitOp::CopyDepthPlane { texture, mip, stencil, to_texture, buffer, size: sz, row_pitch } => {
                     let format = texture.tex.pixelFormat();
                     let combined = format == MTLPixelFormat::Depth32Float_Stencil8;
                     let texel = match (format, *stencil) {
@@ -4399,8 +4399,9 @@ impl Metal {
                         _ => continue,
                     };
                     let at = off(buffer.0, buffer.1);
-                    if sz[0] > texture.tex.width()
-                        || sz[1] > texture.tex.height()
+                    if *mip >= texture.tex.mipmapLevelCount()
+                        || sz[0] > (texture.tex.width() >> mip).max(1)
+                        || sz[1] > (texture.tex.height() >> mip).max(1)
                         || *row_pitch < sz[0] * texel
                         || *row_pitch % texel != 0
                         || at % 4 != 0
@@ -4414,7 +4415,7 @@ impl Metal {
                         (true, true) => MTLBlitOption::StencilFromDepthStencil,
                     };
                     let whole = size([sz[0], sz[1], 1]);
-                    // SAFETY: the region lies in level 0 of the texture and the rows in the buffer
+                    // SAFETY: the region lies in the selected mip of the texture and the rows in the buffer
                     // (checked above); the options name the plane of a combined format.
                     unsafe {
                         if *to_texture {
@@ -4426,7 +4427,7 @@ impl Metal {
                                 whole,
                                 &texture.tex,
                                 0,
-                                0,
+                                *mip,
                                 origin([0, 0, 0]),
                                 options,
                             )
@@ -4434,7 +4435,7 @@ impl Metal {
                             e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                                 &texture.tex,
                                 0,
-                                0,
+                                *mip,
                                 origin([0, 0, 0]),
                                 whole,
                                 &buffer.0.buf,

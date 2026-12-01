@@ -898,7 +898,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let Res::Texture(texture) = resources.get(&resource)? else { return None };
         if let Some((plane, format)) = self.twin_plane(resource, texture, &view) {
-            let desc = ViewDesc { format, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY };
+            let desc = twin::plane_view(format, mips, swizzle);
             return self.backend.create_texture_view(&plane, &desc).ok().map(Rc::new);
         }
         let (Some(format), Some((first, count))) = (format.or_else(|| info_format(resource)), mips) else {
@@ -970,7 +970,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             _ => return None,
         };
         let (mip, plane) = if unordered { (d[2], d[3]) } else { (d[4], d[6]) };
-        if d[1] != 4 || mip != 0 {
+        if d[1] != 4 || (mip != 0 && (unordered || !twin::preserve_view())) {
             return None;
         }
         // Only these view formats can show a plane (the match below), and a view in a depth
@@ -3212,8 +3212,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 match (mips, format) {
                     _ if plane.is_some() => {
                         let (texture, format) = plane.as_ref().expect("a plane");
-                        let v = self.backend.create_texture_view(texture, &ViewDesc { format: *format, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY })?;
-                        self.backend.write_texture(&heap.heap, index, &v, 0.0);
+                        let v = self.backend.create_texture_view(texture, &twin::plane_view(*format, mips, swizzle))?;
+                        self.backend.write_texture(&heap.heap, index, &v, if twin::preserve_view() { min_lod } else { 0.0 });
                     }
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));

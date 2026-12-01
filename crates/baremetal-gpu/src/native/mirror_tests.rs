@@ -2910,6 +2910,56 @@ fn register_texture_keeps_gone_entries_until_remirror_shown_rewrites_them() {
 }
 
 #[test]
+fn writable_twin_shader_views_keep_their_mips_and_swizzle() {
+    use crate::descriptor::View;
+    let h = NativeHost::new(Recording::default());
+    h.backend.capture_details.set(true);
+    let records = [0u32; 24];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 3).unwrap();
+    let key = start as usize;
+    let desc = TextureDesc { mips: 4, ..TextureDesc::d2(Format::D32Float, 8, 8) };
+    let depth = h.texture(&desc).unwrap();
+    h.register_texture(key, &depth);
+    h.register_depth(key, &depth, &desc);
+    let mapping = (1 << 12) | 4 | (5 << 3) | (1 << 9);
+    let views = [
+        View::Unordered(key, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])),
+        View::Shader(key, Some([41, 4, mapping, 0, 0, 4, 0, 0, 0, 0])),
+        View::Shader(key, Some([41, 4, mapping, 0, 1, 2, 0, 1.5f32.to_bits(), 0, 0])),
+    ];
+    for (index, view) in views.into_iter().enumerate() {
+        let handle = start + index as u64 * 32;
+        crate::descriptor::record(handle, view);
+        assert!(h.mirror(handle).unwrap());
+    }
+    for (index, mips, lod) in [(1, (0, 4), 0f32), (2, (1, 2), 0.5f32)] {
+        assert_eq!(heap.twin_srvs.borrow().get(&index), Some(&key));
+        let detail = h.backend.capture_descriptor(&heap.heap, index).2.unwrap();
+        let expected = ViewDesc {
+            format: Format::R32Float, dim: None, mips, slices: (0, 1), swizzle: [4, 5, 0, 1],
+        };
+        assert_eq!(*detail, EntryDetail::Image(Some(expected), lod.to_bits()));
+    }
+    let twins = h.twins.borrow();
+    let twin = twins[&key].as_ref().unwrap();
+    for to_depth in [false, true] {
+        let ops = twin.copy(to_depth);
+        assert_eq!(ops.len(), 8);
+        for (mip, pair) in ops.chunks_exact(2).enumerate() {
+            let (depth, color) = if to_depth { (&pair[1], &pair[0]) } else { (&pair[0], &pair[1]) };
+            assert!(matches!(depth, BlitOp::CopyDepthPlane { mip: level, buffer: _, .. } if *level == mip));
+            assert!(match color {
+                BlitOp::CopyTextureToBuffer { src_mip, .. } => to_depth && *src_mip == mip,
+                BlitOp::CopyBufferToTexture { dst_mip, .. } => !to_depth && *dst_mip == mip,
+                _ => false,
+            });
+        }
+    }
+    crate::descriptor::forget(key);
+}
+
+#[test]
 fn execute_remirrors_bindless_depth_srv_after_first_twin() {
     use crate::descriptor::View;
     let h = NativeHost::new(Recording::default());
