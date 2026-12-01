@@ -31,15 +31,15 @@ The percentages are our own estimates, not measurements. We update them when som
 | --- | --- | --- | --- |
 | Boot, movies, menus, setup screens | `██████████` | 100% | Nothing known |
 | System calls (Windows and console APIs) | `█████████░` | 90% | A few gaps: handle duplication, thread exit, module paths |
-| Input (keyboard and controllers) | `████████░░` | 85% | No mouse yet (#611); taps get lost at very low frame rates |
+| Input (keyboard, mouse and controllers) | `████████░░` | 85% | Controller prompts remain (#611); keyboard taps can get lost at very low frame rates |
 | Audio | `████████░░` | 80% | Reverb and convolution effects are silent (#26) |
 | Shader translation | `██████████` | 99% | A few hundred shaders still refused, most of them "a descriptor read only as data" (#11). Translating does not prove a shader is correct |
 | Loading into the world | `███████░░░` | 70% | Minutes to the first world frame (#19); pipeline builds can starve the frame (#605) |
 | Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry (#533), objects black in some runs (#230), missing bodies and hair (#308), some draws dropped (#13) |
 | Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#11), and bounced light needs the structure builder, which crashes during loading (#54, #227) |
 | Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run out of GPU memory (#8) |
-| Frame rate in the world | `█░░░░░░░░░` | 15% | Far below playable speed. One host thread's serial work is the limit (#23); descriptor re-checks (#280, #537) and texture sync (#128) are being cut |
-| Running without Rosetta (arm64 recompile) | `██████░░░░` | 55% | Runs the world and is faster than Rosetta in first measurements; crashes and memory limits are being hunted down (#196) |
+| Frame rate in the world | `██░░░░░░░░` | 20% | Still far below playable speed, but the opening scenes can now be played on arm64 with the CPU cuts in #681. One host thread holding the title lock is the limit (#23): finding the textures each submission reads, texture sync (#128) and re-copying unchanged descriptors (#536, #537) are being cut |
+| Running without Rosetta (arm64 recompile) | `██████░░░░` | 65% | Runs the prologue and the world, and is clearly faster than Rosetta in our A/B runs (#681, #196). Needs the title recompiled with `tools/macos/lift-all.sh` first; crashes and memory limits are being hunted down (#196) |
 | **Overall, toward a playable first hour** | `███████░░░` | **~65%** | |
 
 ### What works
@@ -50,7 +50,7 @@ The percentages are our own estimates, not measurements. We update them when som
 - The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
 - Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
 - The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
-- An arm64 build that runs the title's code without Rosetta (recompiled ahead of time). It runs the world and is faster than Rosetta in first measurements; making it the default is tracked in #196.
+- An arm64 build that runs the title's code without Rosetta (recompiled ahead of time). It runs the prologue and the world and is clearly faster than Rosetta in our A/B runs (#681); making it the default is tracked in #196.
 
 ### What is broken
 
@@ -63,7 +63,7 @@ The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned 
 5. **Dropped work:** some world draws have no pipeline (#13).
 6. **Slow loading:** minutes to the first world frame (#19).
 7. **16 GB Macs** run out of GPU memory in the world (#8).
-8. **No mouse:** keyboard and controllers only (#611).
+8. **Input prompts:** the on-screen controls still show controller buttons (#611).
 
 ## How it is built
 
@@ -77,7 +77,7 @@ The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned 
 
 The project is BareMetalVI; in the code, the crates and binary are `baremetal*` and the switches `BAREMETAL_*`.
 
-Deep notes live in [`docs/native-host.md`](docs/native-host.md) and [`docs/native-host-2.md`](docs/native-host-2.md) (frozen: no new entries). Every switch is listed in [`docs/switches.md`](docs/switches.md). The design of the pieces is in [`docs/architecture.md`](docs/architecture.md) and [`docs/metal-backend.md`](docs/metal-backend.md).
+The [native host index](docs/native-host.md) links to the frozen notes by topic. Every switch is listed in [`docs/switches.md`](docs/switches.md). The design of the pieces is in [`docs/architecture.md`](docs/architecture.md) and [`docs/metal-backend.md`](docs/metal-backend.md).
 
 ## Get it running
 
@@ -87,6 +87,11 @@ You need:
 - [rustup](https://rustup.rs) (not Homebrew's `rust` package);
 - Apple's free [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) 3.0 or newer;
 - your own copy of the title's console files.
+
+On Macs with less than 24 GB of unified memory, the launcher and runtime use Series S. Macs with 24 GB or more can use either profile.
+Automatic selects Series X on Macs with at least 32 GB of unified memory and at least 14 Apple GPU cores (Pro, Max or Ultra class).
+Automatic selects Series S on other Macs, including base chips and Macs whose GPU core count cannot be read.
+Testers can set `BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY=1` to allow an explicit Series X request below 24 GB. See [#8](https://github.com/BareMetalVI/BareMetalVI/issues/8).
 
 **1. Build.**
 
@@ -120,6 +125,23 @@ tools/macos/run-summary.sh
 
 It summarises the newest log: frame rate over time, refused shaders, dropped work, GPU errors and how the run ended. `run-summary.sh --compare before.log after.log` prints a before and after table for a pull request.
 
+### The launcher app
+
+**Easiest: download it.** Get `BareMetalVI-Launcher.zip` from the newest `launcher-*` release on the [Releases page](https://github.com/BareMetalVI/BareMetalVI/releases), unzip it and move **BareMetalVI Launcher.app** to Applications. The app is not notarized, so the first time right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/BareMetalVI Launcher.app"`). Apple Silicon and macOS 14 or newer.
+
+**Or build it** from the repository root. This needs full Xcode, not only the Command Line Tools (SwiftUI's macros ship with Xcode; with the Command Line Tools alone the build stops with `plugin for module 'SwiftUIMacros' not found`). The script uses Xcode automatically when it is installed:
+
+```bash
+apps/macos-launcher/build-app.sh
+open "apps/macos-launcher/build/BareMetalVI Launcher.app"
+```
+
+The launcher builds and runs the runtime from a checkout of this repository: in **Settings → Builds** point it at your clone (or let it make one).
+
+On first launch, open **Settings → General** and choose the folder that contains the main executable. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder.
+
+Select an existing build or use **Settings → Builds** to build one. **Play** uses the selected build's defaults. **Best picture** applies the workarounds from step 3 at full render scale. **Max FPS** sets 720p at full render scale. See the [launcher guide](apps/macos-launcher/README.md) for the other presets and tester reports.
+
 ### Controls
 
 | Keys | Pad |
@@ -134,6 +156,12 @@ It summarises the newest log: frame rate over time, refused shaders, dropped wor
 | Z, C | Triggers |
 
 A connected Xbox, DualShock 4 or DualSense controller works while the window is in front.
+
+Click inside the focused game window to capture the mouse. Press Escape or switch apps to release it.
+Mouse motion drives the stand-in pad's right stick. Left and right click drive the left and right triggers. Scroll up or down for the left or right shoulder.
+A physical controller takes priority when you use it. Set `BAREMETAL_MOUSE_LOOK=0` to turn off mouse look or change `BAREMETAL_MOUSE_LOOK_SENSITIVITY` to tune it.
+
+For testing the separate mouse device (#611), set `BAREMETAL_MOUSE=1`. In this mode, F12 toggles capture. Use `BAREMETAL_MOUSE=only` to disable the stand-in pad.
 
 ## How we work
 

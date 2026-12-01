@@ -10,7 +10,7 @@ Also: no AI attribution lines (`Co-Authored-By`, "Generated with ...") in commit
 
 ## Set up
 
-Follow [Get it running](README.md#get-it-running) in the README. The toolchain is pinned in `rust-toolchain.toml`; put its own `bin` first on PATH, or Homebrew's rustc breaks the build. The Windows target is no longer supported (the last Windows host is at the git tag `last-windows-host`), so no cross tools are needed.
+Follow [Get it running](README.md#get-it-running) in the README. Put the toolchain pinned in `rust-toolchain.toml` first on `PATH` to avoid mixing it with Homebrew's compiler. The runtime ships for native macOS. Cross tools are still needed for the PE test fixtures and the legacy Windows checks in `tools/macos/verify.sh`.
 
 ```bash
 export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
@@ -35,12 +35,11 @@ cargo xtask policy
 
 ### Merging
 
-1. CI must pass on the merged result. One human merges, never the author.
+1. The gate is local: on top of current `main` the change builds, its tests pass (GPU suite no worse than `main`), and `cargo xtask policy` and `cargo xtask switches` are clean; default-on behaviour also needs an in-game check. Put the commands and results in the PR. GitHub CI is advisory: if it is red, cancelled or slow, comment `CI bypass request` on the PR and tag the maintainer (@bulbulogludemir); a maintainer then merges after checking the local results.
 2. Never merge over CHANGES_REQUESTED; read every review comment.
 3. One issue per pull request, and at most 400 changed non-test lines. Larger work is a stack, landed bottom-up.
-4. At most 3 open pull requests per human (their agents included, drafts too), and at most 1 of those touching each of `glue.rs`, `textures.rs`, `gfx.rs` and `native/host.rs`.
-5. Until those files are split, a pull request may add at most 50 net non-test lines to any of them. New code goes in a new module.
-6. No recreated pull requests and no history rewrites. A draft idle for 7 days is closed; the branch stays.
+4. Until `glue.rs`, `textures.rs`, `gfx.rs` and `native/host.rs` are split, a pull request may add at most 50 net non-test lines to any of them. New code goes in a new module.
+5. No recreated pull requests and no history rewrites. A draft idle for 7 days is closed; the branch stays.
 
 ### Evidence
 
@@ -66,7 +65,7 @@ Every switch is a row in the switch registry in `crates/baremetal-core`; [docs/s
 
 ### Docs
 
-1. One fact, one file. Pull requests do not append to diaries; investigation notes live in the issue. `docs/native-host.md` and `docs/native-host-2.md` are frozen (code comments still cite them).
+1. One fact, one file. Pull requests do not append to diaries; investigation notes live in the issue. The [native host diaries](docs/native-host.md) are frozen topic notes with indexes for the original links.
 2. Status numbers (fps, crash rate, percentages) appear only in `docs/status.md`, written by `bench.sh`. The README links to it. One exception: the README's progress table and badge, labelled as the maintainers' estimate, not a measurement.
 3. Code comments cite an issue number or a stable anchor, never a heading.
 4. Skills and the README may name only switches that are in the registry.
@@ -90,14 +89,20 @@ One issue is one task. If an issue covers several pieces of work (a tracker), sa
 
 ## CI
 
-`.github/workflows/ci-macos.yml` runs on GitHub-hosted Apple Silicon Macs for every pull request against `main` (drafts too), every push to `main`, and by hand. A new push to a pull request cancels its older run. Jobs:
+`.github/workflows/ci-macos.yml` runs on GitHub-hosted runners for pull requests, pushes to
+`main`, nightly and by hand. A new push to a pull request cancels its older run. Pushes to
+`main`, nightly and manual runs check the full workspace. On a pull request, documentation
+and Swift launcher changes skip the Rust suite and native packaging checks. Crate changes check those crates and their dependents. Shared tools, fixtures and workspace changes run the full suite.
 
 | Job | What it checks |
 | --- | --- |
-| Format, policy and scripts | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, the switch registry check (advisory, `cargo xtask switches --check`), and the Bash 3.2 self-tests of the scripts in `tools/` |
-| Clippy (Windows target) | Lints the macOS target with `tools/macos/clippy-macos.sh` and its shrink-only allow list. The job keeps its old name only because the repository ruleset requires that check name |
-| Unit tests | `cargo test --workspace --no-run` (every test target compiles) and the tests that need no GPU and no Metal Shader Converter |
-| Tests that need a Mac | Not required: the `baremetal-hle`, `baremetal` app, `baremetal-rt` and `baremetal-metal` tests (the metal tests skip without the Metal Shader Converter) |
+| Format, policy and scripts | Runs rustfmt on new `.rs` files, the policy and advisory switch checks, and portable script tests on Ubuntu. |
+| Clippy (Windows target) | Lints the Windows target on Ubuntu. |
+| Run GPU-free unit tests | Runs portable tests on Ubuntu, including core and recomp unit tests. |
+| macOS compilation, Clippy and tests | One Mac runs native packaging tests under Bash 3.2, lints both macOS targets, compiles selected test targets, and runs the selected platform, loader, HLE, app and runtime suites. Hosted runners compile the Metal tests and skip execution (#667). |
+| Unit tests (no GPU, no converter) | Reports Ubuntu tests and the required macOS results to the ruleset. HLE, app and runtime results remain advisory. |
+
+Only `main` writes the shared Rust and Homebrew caches. Pull requests can read them.
 
 CI does not cover:
 
@@ -122,7 +127,7 @@ Other workflows: `triage.yml` labels each new issue `needs-triage`, `labeler.yml
 
 ## Debugging a run
 
-Every diagnostic is an environment variable. [docs/switches.md](docs/switches.md) lists all of them, generated from the switch registry; [docs/native-host.md](docs/native-host.md) explains many under "Bring-up diagnostics". A few common ones:
+Every diagnostic is an environment variable. [docs/switches.md](docs/switches.md) lists all of them, generated from the switch registry; [Bring-up diagnostics](docs/native-host-diagnostics.md#bring-up-diagnostics-native-path) explains many of them. A few common ones:
 
 | Variable | What it does |
 | --- | --- |

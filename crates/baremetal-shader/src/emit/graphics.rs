@@ -1823,6 +1823,104 @@ mod tests {
     }
 
     #[test]
+    fn mesh_spill_retry_restores_the_mask_from_both_arms() {
+        const NOP: u32 = 0xBF80_0000;
+        let code = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5 (128 mesh threads)
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xD765_0000, 0x0201_00C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+            0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+            0xBF06_8008, // s_cmp_eq_u32 s8, 0
+            0xBF85_0006, // s_cbranch_scc1 RIGHT
+            0xBE94_046A, // s_mov_b64 s[20:21], vcc
+            0xD761_000E, 0x0001_0014, // v_writelane_b32 v14, s20, 0
+            0xD761_000E, 0x0001_0415, // v_writelane_b32 v14, s21, 2
+            0xBF82_0008, // s_branch RESTORE
+            0xBE98_046A, // RIGHT: s_mov_b64 s[24:25], vcc
+            0xD761_000E, 0x0001_0018, // v_writelane_b32 v14, s24, 0
+            0xD761_000E, 0x0001_0419, // v_writelane_b32 v14, s25, 2
+            NOP, NOP, NOP, // Room for a write with a literal lane selector.
+            0xD760_0014, 0x0001_010E, // RESTORE: v_readlane_b32 s20, v14, 0
+            0xD760_0015, 0x0001_050E, // v_readlane_b32 s21, v14, 2
+            0xBF06_8108, // s_cmp_eq_u32 s8, 1
+            0xBF85_0002, // s_cbranch_scc1 JOIN
+            0xD4C4_0014, 0x0002_0089, // v_cmp_gt_u32 s[20:21], 9, v0
+            0xD501_0001, 0x0051_0280, // JOIN: v_cndmask_b32 v1, 0, 1, s[20:21]
+            0xF800_08CF, 0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let emit = |code: &[u32], enabled| {
+            let previous = super::super::PROVE_MESH_SPILL_COPIES.replace(Some(enabled));
+            let result = mesh(code);
+            super::super::PROVE_MESH_SPILL_COPIES.set(previous);
+            result
+        };
+        let err = emit(&code, false).unwrap_err();
+        assert!(matches!(
+            err,
+            ShaderError::Unsupported { what: super::super::UNMADE_MASK_JOIN, .. }
+        ), "{err}");
+        let restored = emit(&code, true).unwrap();
+
+        let mut direct = code;
+        direct[10] = 0x0001_006A; // Spill vcc_lo directly in both arms.
+        direct[12] = 0x0001_046B; // Spill vcc_hi directly in both arms.
+        direct[16] = direct[10];
+        direct[18] = direct[12];
+        assert_eq!(restored.dxil, emit(&direct, false).unwrap().dxil);
+
+        for lane in [64, 66] {
+            let mut overwritten = code;
+            overwritten[19..22].copy_from_slice(&[0xD761_000E, 0x0001_FE81, lane]);
+            assert!(matches!(
+                emit(&overwritten, true),
+                Err(ShaderError::Unsupported { what: super::super::UNMADE_MASK_JOIN, .. })
+            ), "selector {lane}");
+        }
+
+        let mut dynamic = code;
+        dynamic[19..22].copy_from_slice(&[0xD761_000E, 0x0000_1081, NOP]); // Lane selector s8.
+        assert!(emit(&dynamic, true).is_err());
+
+        let mut wave32 = code;
+        wave32[0] = 0xBEFE_0381; // s_mov_b32 exec_lo, 1
+        wave32[2] = 0xBEFE_03C1; // s_mov_b32 exec_lo, -1
+        wave32[8] = 0xBE94_036A; // s_mov_b32 s20, vcc_lo
+        wave32[14] = 0xBE98_036A; // s_mov_b32 s24, vcc_lo
+        for first in [11, 17, 24] {
+            wave32[first..first + 2].fill(NOP); // No high dword on Wave32.
+        }
+        let err = emit(&wave32, false).unwrap_err();
+        assert!(matches!(
+            err,
+            ShaderError::Unsupported { what: super::super::UNMADE_MASK_JOIN, .. }
+        ), "{err}");
+        assert_eq!(emit(&wave32, true).unwrap_err(), err);
+
+        let mut pixel = code[..27].to_vec();
+        pixel[..5].fill(NOP);
+        pixel.extend([
+            0xD4C4_0014, 0x0002_0089, // v_cmp_gt_u32 s20, 9, v0
+            0xD501_0001, 0x0051_0280, // v_cndmask_b32 v1, 0, 1, s20
+            0xF800_180F, 0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+            ENDPGM,
+        ]);
+        let pixel = container(HwStage::Ps, &words(&pixel), &meta_with(&[rec(2, 0, 8, 0)])).unwrap();
+        let c = crate::Container::parse(&pixel).unwrap();
+        let native = program(c.part(FourCC::ACCC).unwrap().data).unwrap();
+        assert_eq!(native.stage, HwStage::Ps);
+        assert!(native.wave64);
+        let previous = super::super::PROVE_MESH_SPILL_COPIES.replace(Some(false));
+        let off = super::super::translate(&pixel).map(|shader| shader.dxil);
+        super::super::PROVE_MESH_SPILL_COPIES.set(Some(true));
+        let on = super::super::translate(&pixel).map(|shader| shader.dxil);
+        super::super::PROVE_MESH_SPILL_COPIES.set(previous);
+        assert!(off == on, "pixel output must be independent of the mesh retry");
+    }
+
+    #[test]
     fn a_mesh_mask_join_reads_each_lanes_bit_of_the_scalar_pair() {
         let code = [
             0xBEFE_0481, // s_mov_b64 exec, 1

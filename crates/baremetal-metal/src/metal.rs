@@ -88,6 +88,20 @@ pub struct Metal {
     /// The depth-stencil state of a default descriptor, bound by a render encoder when a draw
     /// without one follows a draw with one (`gfx.rs`): made here, so encoding allocates none.
     pub(crate) default_depth: crate::gfx::DepthState,
+    /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
+    /// elements share one texture buffer (`write_typed_buffer`).
+    pub(crate) texbuf_window: bool,
+}
+
+/// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
+/// convert typed buffers with unaligned-typed support (`BAREMETAL_MSC_UNALIGNED_TYPED=0`, or a
+/// converter without the symbol): the shader would then ignore the element offset the shared
+/// texture relies on, and read the wrong elements of almost every typed view.
+fn texbuf_window_on(asked: bool, unaligned_typed: bool) -> bool {
+    if asked && !unaligned_typed {
+        tracing::warn!("BAREMETAL_TEXBUF_WINDOW is off: the converter has no unaligned typed buffers (MSC_UNALIGNED_TYPED)");
+    }
+    asked && unaligned_typed
 }
 
 /// The most passes of a submission in one command buffer unless `BAREMETAL_PASSES_PER_BUFFER` says
@@ -229,6 +243,8 @@ pub struct Queue(
     /// Metal's hazard tracking cannot see those accesses: command buffers wait for the one before
     /// through this event (and encoders within one through a fence), counted by `.3`.
     /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
+    /// Without sets it counts only submissions that held their signals behind fills Metal would
+    /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
 );
@@ -491,7 +507,8 @@ fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, b
 
 impl Queue {
     /// The value the queue's order event has reached and the number of command buffers encoded
-    /// with it: equal when every one of them has finished (0 and 0 when the host does not order).
+    /// with it: equal when every one of them has finished (when the host does not order, 0 and 0
+    /// unless a submission held its signals, see `Queue`'s order event).
     pub fn order_state(&self) -> (u64, u64) {
         (self.2.signaledValue(), self.3.get())
     }
@@ -537,9 +554,14 @@ impl Metal {
             });
         let default_depth = crate::gfx::new_depth_state(&dev, &MTLDepthStencilDescriptor::new())
             .ok_or("Metal made no default depth-stencil state")?;
+        let msc = Msc::try_open_default().map(std::sync::Arc::new);
+        let texbuf_window = texbuf_window_on(
+            baremetal_core::switches::TEXBUF_WINDOW.on(),
+            msc.as_ref().is_ok_and(|m| m.converts_unaligned_typed()),
+        );
         Ok(Metal {
             dev,
-            msc: Msc::try_open_default().map(std::sync::Arc::new),
+            msc,
             residency_sets,
             pool_sets,
             pool_set: Default::default(),
@@ -574,6 +596,7 @@ impl Metal {
             kept_until_done: Default::default(),
             samplers: Default::default(),
             default_depth,
+            texbuf_window,
         })
     }
 
@@ -669,12 +692,18 @@ type Job = Box<dyn FnOnce() + Send>;
 /// the one a frame may be waiting for, behind those earlier frames put off.
 static JOBS: (std::sync::Mutex<Vec<Job>>, std::sync::Condvar) = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
 
-/// Runs `job` on one of the `pipeline-compile` threads (as many as cores, started at the first).
+/// Runs `job` on one of the `pipeline-compile` threads, started at the first: the performance
+/// cores but two, at the lowest priority of the default QoS class, like the shader prewarm pool.
+/// Metal's compiler service runs a request at the QoS of the thread that sends it, so one thread
+/// per core at the default priority took every core from the title's threads while a cold world
+/// came into view, and the frame stopped until the backlog was gone (#605).
 fn compile_later(job: Job) {
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        for _ in 0..baremetal_platform::thread::pool_size(cores) {
             let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(|| {
+                baremetal_platform::thread::lower_priority();
                 loop {
                     let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
                     let job = loop {
@@ -838,11 +867,21 @@ pub(crate) struct Compiler {
 // SAFETY: Metal's devices may be used from any thread; the converter and the archive are `Sync`.
 unsafe impl Send for Compiler {}
 
+/// The compiler-crash memo's key of a compute pipeline: its DXIL, and the converter target its
+/// library was made for when there is one (`BAREMETAL_MSC_TARGET=1`, #745), so a crash with one
+/// library does not refuse the other. Without a target the key is the DXIL's alone, as before.
+fn crash_key(dxil: &[u8], target: Option<&str>) -> String {
+    match target {
+        Some(t) => crate::disk::key(&[dxil, t.as_bytes()]),
+        None => crate::disk::key(&[dxil]),
+    }
+}
+
 impl Compiler {
     /// DXIL to a compute pipeline state: converted, loaded, then from the archive or compiled.
     fn compute(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<ComputeState, String> {
         // A pipeline that crashed Metal's compiler on an earlier run would only crash it again.
-        let crash_key = crate::disk::key(&[dxil]);
+        let crash_key = crash_key(dxil, self.msc.target_key());
         if crate::disk::crashed(crash_key.as_bytes()) {
             return Err("Metal's compiler crashed on it on an earlier run".into());
         }
@@ -1214,6 +1253,26 @@ impl ComputeBackend for Metal {
 
 #[cfg(test)]
 mod tests {
+    /// The window switch needs the converter's unaligned typed buffers; without them it is off.
+    #[test]
+    fn texbuf_window_needs_unaligned_typed_buffers() {
+        assert!(super::texbuf_window_on(true, true));
+        assert!(!super::texbuf_window_on(true, false));
+        assert!(!super::texbuf_window_on(false, true));
+        assert!(!super::texbuf_window_on(false, false));
+    }
+
+    /// A compute pipeline's crash memo is apart with a converter target, and as before without
+    /// one, so default runs keep what earlier runs remembered (#745).
+    #[test]
+    fn the_crash_key_holds_the_converter_target() {
+        let dxil = &b"dxil"[..];
+        assert_eq!(super::crash_key(dxil, None), crate::disk::key(&[dxil]));
+        let apple9 = super::crash_key(dxil, Some("min-gpu-family 1009 macos 26.0.0"));
+        assert_ne!(apple9, super::crash_key(dxil, None));
+        assert_ne!(apple9, super::crash_key(dxil, Some("min-gpu-family 1010 macos 26.0.0")));
+    }
+
     /// Every queue `create_queue` makes is counted (#20).
     #[test]
     fn command_queues_are_counted() {
@@ -1221,6 +1280,24 @@ mod tests {
         let before = queues_made();
         let _queues = [metal.create_queue().unwrap(), metal.create_queue().unwrap()];
         assert!(queues_made() >= before + 2);
+    }
+
+    /// Pipeline compiles run below the title's threads: Metal's compiler service takes the QoS of
+    /// the thread that asks, and a pool at the default priority starved the frame (#605).
+    #[test]
+    fn pipeline_compiles_run_at_the_lowest_default_priority() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        compile_later(Box::new(move || {
+            let _ = tx.send((
+                std::thread::current().name().map(str::to_owned),
+                baremetal_platform::thread::current_qos(),
+            ));
+        }));
+        let (name, qos) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a compile thread ran the job");
+        assert_eq!(name.as_deref(), Some("pipeline-compile"));
+        assert_eq!(qos, (baremetal_platform::thread::QOS_CLASS_DEFAULT, -15));
     }
 
     use super::*;
