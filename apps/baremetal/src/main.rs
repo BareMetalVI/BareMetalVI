@@ -212,6 +212,51 @@ fn save_pipelines_now() {
     }
 }
 
+/// Drain once even if a window quit races a signal or the title returning.
+#[cfg(target_os = "macos")]
+fn shutdown_gpu() {
+    static SHUTDOWN: std::sync::Once = std::sync::Once::new();
+    finish_shutdown(
+        &SHUTDOWN,
+        || {
+            let (in_flight, left) =
+                baremetal_gpu::stop_gpu(std::time::Duration::from_secs(3), std::time::Duration::from_secs(20));
+            tracing::warn!(in_flight, left, "stopped the GPU's work; exiting");
+        },
+        save_pipelines_before_exit,
+        baremetal_gpu::native::silent::flush,
+    );
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn finish_shutdown(
+    once: &std::sync::Once,
+    drain: impl FnOnce(),
+    save: impl FnOnce(),
+    flush: impl FnOnce(),
+) {
+    once.call_once(|| {
+        drain();
+        save();
+        flush();
+    });
+}
+
+#[test]
+fn shutdown_drains_before_saving_and_only_once() {
+    let once = std::sync::Once::new();
+    let steps = std::cell::RefCell::new(Vec::new());
+    for _ in 0..2 {
+        finish_shutdown(
+            &once,
+            || steps.borrow_mut().push("drain"),
+            || steps.borrow_mut().push("save"),
+            || steps.borrow_mut().push("flush"),
+        );
+    }
+    assert_eq!(*steps.borrow(), ["drain", "save", "flush"]);
+}
+
 /// SIGTERM, SIGINT and SIGHUP (and a fatal fault of the title) stop the process after its GPU work is woken and drained
 /// (`baremetal_gpu::stop_gpu`), not in the middle of it: a process killed while its command buffers
 /// sleep on events can leave the GPU memory they hold allocated until a reboot. The signals are
@@ -261,12 +306,7 @@ fn stop_gpu_on_signals() {
         tracing::warn!(signal = sig, "stopping: waking and draining the GPU's queued work first");
         // A command buffer still running on the GPU gets up to 20 s in all: run-native.sh's
         // `timeout` gives a run 30 s past its --seconds stop.
-        let (in_flight, left) =
-            baremetal_gpu::stop_gpu(std::time::Duration::from_secs(3), std::time::Duration::from_secs(20));
-        tracing::warn!(in_flight, left, "stopped the GPU's work; exiting");
-        // Before `exit`, so before C++ statics are torn down; the `atexit` call then does nothing.
-        save_pipelines_before_exit();
-        baremetal_gpu::native::silent::flush();
+        shutdown_gpu();
         std::process::exit(128 + sig);
     });
     if spawned.is_err() {
@@ -403,6 +443,10 @@ fn main() -> Result<()> {
                 &title_args,
                 headless,
             )?;
+            #[cfg(target_os = "macos")]
+            if execute {
+                shutdown_gpu();
+            }
             if code != 0 {
                 // Preserve all 32 bits of the Windows process status.
                 std::process::exit(code as i32);
