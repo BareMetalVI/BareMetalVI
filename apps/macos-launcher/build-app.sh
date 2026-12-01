@@ -1,11 +1,26 @@
 #!/bin/bash
 # Builds the tester launcher and wraps it in "BareMetalVI Launcher.app" beside this script
-# (or in the folder given as the first argument). Needs the Xcode command line tools only.
+# (or in the folder given as the first argument). Needs full Xcode (SwiftUI's macros ship
+# with Xcode, not with the Command Line Tools). No Xcode? Download the prebuilt app from the
+# repository's Releases page instead (see README, "Launcher").
 # Usage: apps/macos-launcher/build-app.sh [output folder]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out="${1:-$here/build}"
 cd "$here"
+if [[ -z "${DEVELOPER_DIR:-}" && "$(xcode-select -p 2>/dev/null)" == *CommandLineTools* ]]; then
+  xcode=$(mdfind "kMDItemCFBundleIdentifier == 'com.apple.dt.Xcode'" 2>/dev/null | head -1)
+  [[ -n "$xcode" ]] || xcode=/Applications/Xcode.app
+  if [[ -d "$xcode/Contents/Developer" ]]; then
+    export DEVELOPER_DIR="$xcode/Contents/Developer"
+    echo "Using $xcode (the Command Line Tools lack SwiftUI's macro plugins)" >&2
+  else
+    echo "This build needs full Xcode: the Command Line Tools lack SwiftUI's macro plugins" >&2
+    echo "('plugin for module SwiftUIMacros not found'). Install Xcode from the App Store," >&2
+    echo "or download the prebuilt launcher from the Releases page (README, \"Launcher\")." >&2
+    exit 1
+  fi
+fi
 swift build -c release --arch arm64
 bin=$(swift build -c release --arch arm64 --show-bin-path)/BareMetalLauncher
 app="$out/BareMetalVI Launcher.app"

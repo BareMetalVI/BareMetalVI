@@ -1914,7 +1914,7 @@ mod state {
 /// On the native host: the calls it runs are recorded, the rest is ignored.
 #[cfg(target_os = "macos")]
 mod state {
-    use super::This;
+    use super::{Rect, This};
     use crate::native::glue;
 
     /// `count` items at `items`, or none.
@@ -1931,19 +1931,18 @@ mod state {
 
     /// `ClearUnorderedAccessViewUint(GPU handle, CPU handle, resource, values, rectangle
     /// count, rectangles)`: the view the title made at the CPU handle, cleared to the values.
-    /// shortcut: the whole view, whatever the rectangles.
     pub(super) extern "system" fn clear_unordered_uint(
         this: This,
         _gpu: u64,
         cpu: u64,
         _resource: This,
         values: *const [u32; 4],
-        _count: u32,
-        _rects: *const u8,
+        count: u32,
+        rects: *const Rect,
     ) {
         // SAFETY: the title passes four values (null is tolerated).
         if let Some(&values) = unsafe { values.as_ref() } {
-            crate::native::glue::clear_unordered(this, cpu, values, false);
+            crate::native::glue::clear_unordered(this, cpu, values, false, items(rects, count));
         }
     }
 
@@ -1954,12 +1953,12 @@ mod state {
         cpu: u64,
         _resource: This,
         values: *const [u32; 4],
-        _count: u32,
-        _rects: *const u8,
+        count: u32,
+        rects: *const Rect,
     ) {
         // SAFETY: as above.
         if let Some(&values) = unsafe { values.as_ref() } {
-            crate::native::glue::clear_unordered(this, cpu, values, true);
+            crate::native::glue::clear_unordered(this, cpu, values, true, items(rects, count));
         }
     }
 
@@ -2730,7 +2729,7 @@ mod tests {
                 for (view, count, rectangles, expected) in [
                     (Some([20, view_dimension, 0, 0, 0, 0]), 1, &rect as *const Rect, false),
                     (Some([20, view_dimension, 0, 0, 0, 0]), 1, null.cast(), false),
-                    (Some([20, view_dimension, 0, 1, 0, 0]), 0, null.cast(), false),
+                    (Some([20, view_dimension, 0, 1, 0, 0]), 0, null.cast(), supported),
                     (Some([20, view_dimension + 1, 0, 0, 1, 1]), 0, null.cast(), false),
                     (Some([20, 0, 0, 0, 0, 0]), 0, null.cast(), false),
                     (Some([20, view_dimension, 0, 0, 0, 0]), 0, &rect as *const Rect, supported),

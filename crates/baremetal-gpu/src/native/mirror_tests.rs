@@ -1968,7 +1968,7 @@ fn compare_replayed_view(h: &mut NativeHost<Recording>, kind: HeapKind, view: cr
             // SAFETY: as above; the entry's minimum LOD clamp.
             tables[5] = unsafe { strides.ptr().cast::<u32>().add(baremetal_shader::emit::HEAP_VIEWS as usize + index).read() };
             if kind == HeapKind::Resource {
-                assert_eq!(tables[5], super::super::descriptors::min_lod_word(&view, &h.resources.borrow()), "index={index} {view:?}");
+                assert_eq!(tables[5], h.image_word(&view), "index={index} {view:?}");
             }
         }
         if let Some(addresses) = &*heap.addresses.borrow() {
@@ -2089,6 +2089,49 @@ fn fresh_copies_invalidate_after_release_registration_remap_and_span_refresh() {
     h.memory.pool_released(&b);
     assert!(h.mirror(copy(12, View::Constant(0x7000_0010, 64))).is_err());
     assert!(!heap.mirrored.borrow().contains_key(&12));
+    crate::descriptor::forget(key);
+}
+
+#[test]
+fn trimmed_view_clamps_at_the_same_title_mip_on_cache_hits_and_remirrors() {
+    use crate::descriptor::View;
+    let mut h = NativeHost::new(Recording::default());
+    h.cache_mirrors = true;
+    h.backend.capture_details.set(true);
+    let records = [0u32; 24];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 3).unwrap();
+    let key = start as usize;
+    h.register_texture(key, &Rc::new(100));
+    h.set_dropped_levels(key, 2, 3);
+    let step = baremetal_shader::emit::VIEW_MIN_LOD_STEPS;
+    let offset = baremetal_shader::emit::HEAP_VIEWS as usize;
+    let view = View::Shader(key, Some([28, 4, 0, 0, 1, 4, 0, 2.5f32.to_bits(), 0, 0]));
+    for index in 0..=1 {
+        crate::descriptor::record(start + index * 32, view.clone());
+        assert!(h.mirror(start + index * 32).unwrap());
+    }
+    assert_eq!(h.backend.replays.get(), 1);
+    // Rebuild the explicit-LOD side table after both entries were mirrored.
+    let pages = h.view_strides(&heap).unwrap();
+    *heap.strides.borrow_mut() = Some(pages.clone());
+    let check = |index, expected: f32| {
+        let detail = h.backend.capture_descriptor(&heap.heap, index).2.unwrap();
+        assert!(matches!(*detail, EntryDetail::Image(_, lod) if lod == expected.to_bits()));
+        // SAFETY: the host-owned table has 2 * HEAP_VIEWS dwords and no GPU readers.
+        let word = unsafe { pages.ptr().cast::<u32>().add(offset + index).read() };
+        assert_eq!(word, (expected * step as f32) as u32);
+    };
+    check(0, 0.5);
+    check(1, 0.5);
+    crate::descriptor::record(start + 64, view);
+    assert!(h.mirror(start + 64).unwrap());
+    check(2, 0.5);
+    assert_eq!(h.backend.replays.get(), 2);
+
+    h.set_dropped_levels(key, 0, 5);
+    assert!(h.mirror(start).unwrap());
+    check(0, 1.5);
     crate::descriptor::forget(key);
 }
 
@@ -2863,6 +2906,56 @@ fn register_texture_keeps_gone_entries_until_remirror_shown_rewrites_them() {
     assert_eq!(h.remirror_shown(key), 1);
     assert_eq!(heap.shows_at(7), Some(key));
     assert_eq!(heap.heap.borrow()[&7], (22, u32::MAX));
+    crate::descriptor::forget(key);
+}
+
+#[test]
+fn writable_twin_shader_views_keep_their_mips_and_swizzle() {
+    use crate::descriptor::View;
+    let h = NativeHost::new(Recording::default());
+    h.backend.capture_details.set(true);
+    let records = [0u32; 24];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 3).unwrap();
+    let key = start as usize;
+    let desc = TextureDesc { mips: 4, ..TextureDesc::d2(Format::D32Float, 8, 8) };
+    let depth = h.texture(&desc).unwrap();
+    h.register_texture(key, &depth);
+    h.register_depth(key, &depth, &desc);
+    let mapping = (1 << 12) | 4 | (5 << 3) | (1 << 9);
+    let views = [
+        View::Unordered(key, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])),
+        View::Shader(key, Some([41, 4, mapping, 0, 0, 4, 0, 0, 0, 0])),
+        View::Shader(key, Some([41, 4, mapping, 0, 1, 2, 0, 1.5f32.to_bits(), 0, 0])),
+    ];
+    for (index, view) in views.into_iter().enumerate() {
+        let handle = start + index as u64 * 32;
+        crate::descriptor::record(handle, view);
+        assert!(h.mirror(handle).unwrap());
+    }
+    for (index, mips, lod) in [(1, (0, 4), 0f32), (2, (1, 2), 0.5f32)] {
+        assert_eq!(heap.twin_srvs.borrow().get(&index), Some(&key));
+        let detail = h.backend.capture_descriptor(&heap.heap, index).2.unwrap();
+        let expected = ViewDesc {
+            format: Format::R32Float, dim: None, mips, slices: (0, 1), swizzle: [4, 5, 0, 1],
+        };
+        assert_eq!(*detail, EntryDetail::Image(Some(expected), lod.to_bits()));
+    }
+    let twins = h.twins.borrow();
+    let twin = twins[&key].as_ref().unwrap();
+    for to_depth in [false, true] {
+        let ops = twin.copy(to_depth);
+        assert_eq!(ops.len(), 8);
+        for (mip, pair) in ops.chunks_exact(2).enumerate() {
+            let (depth, color) = if to_depth { (&pair[1], &pair[0]) } else { (&pair[0], &pair[1]) };
+            assert!(matches!(depth, BlitOp::CopyDepthPlane { mip: level, .. } if *level == mip));
+            assert!(match color {
+                BlitOp::CopyTextureToBuffer { src_mip, .. } => to_depth && *src_mip == mip,
+                BlitOp::CopyBufferToTexture { dst_mip, .. } => !to_depth && *dst_mip == mip,
+                _ => false,
+            });
+        }
+    }
     crate::descriptor::forget(key);
 }
 
