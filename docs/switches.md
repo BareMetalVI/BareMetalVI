@@ -68,11 +68,11 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_FIND_POOL` | string | unset | value | diagnostic | &lt;slot bytes&gt;,&lt;slots&gt; (decimal or 0x): at the first pool trap, logs where a pool of that shape may be (needs `BAREMETAL_STEP_OVER`) |
 | `BAREMETAL_FIND_QWORD` | list | unset | value | diagnostic | Comma list of hex qwords (@&lt;hex&gt;: the qword at that address) searched in memory at each thread dump (needs `BAREMETAL_DUMP_THREADS`) |
 | `BAREMETAL_HOLD_BYTE` | string | unset | value | diagnostic | &lt;hex address&gt;:&lt;hex byte&gt;: rewrites that title memory byte to the value every 250 ms |
-| `BAREMETAL_OUTPUT` | enum | unset | value | stable | Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160; other values warn |
+| `BAREMETAL_OUTPUT` | enum | 1920x1080 (Rosetta) | value | stable | Title output: 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160, or native for saved settings. Invalid values warn |
 | `BAREMETAL_PATCH_ROSETTA_LOOPS` | bool | on | unless 0 | kill switch | 0 stops load-time patching of clwb, clflushopt and clzero loops; signal handlers take each trap |
 | `BAREMETAL_PEEK` | list | unset | value | diagnostic | Comma list of hex RVAs: at a first-chance exception, logs those qwords of the faulting image and a call chain |
 | `BAREMETAL_PROFILE` | int | unset | value | diagnostic | Seconds between logs of the 40 title-to-host calls with the longest total time; junk is off |
-| `BAREMETAL_RENDER_SCALE` | float | unset | value | stable | Render scale 0.5 to 1.0 for the title's own upscaler (2/3 without it); out of range warns, ignored |
+| `BAREMETAL_RENDER_SCALE` | float | unset | value | stable | Built-in render scale, 0.5 to 1.0. Defaults to 1.0 at Rosetta 1080p and 2/3 elsewhere. Invalid values warn |
 | `BAREMETAL_SKIP_TITLE_INT3` | list | unset | value | deprecated | Comma list of hex RVAs of title int3 asserts to step over (Windows host only) |
 | `BAREMETAL_STACKS` | list | unset | value | deprecated | Comma list of seconds at which every thread's unwound stack is printed (Windows host only) |
 | `BAREMETAL_STACKS_FILE` | string | unset | value | deprecated | File that receives the STACKS dumps as raw addresses, taking no locks (Windows host only) (needs `BAREMETAL_STACKS`) |
@@ -85,7 +85,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_POOL_FIELDS` | string | unset | value | diagnostic | &lt;d\|p&gt;&lt;hex rva&gt;[,&lt;seconds&gt;]: logs the structure's first 32 words when they change, every 5 s by default |
 | `BAREMETAL_TRACE_SPIN` | int | unset | value | diagnostic | Sample interval in ms to find title threads stuck in known spin sites; 0 or junk means 1000 |
 | `BAREMETAL_TRAP_WRITES` | list | unset | value | diagnostic | &lt;hex page&gt;,&lt;hex address&gt;,...: keeps the page read-only and logs title writes to the listed addresses |
-| `BAREMETAL_UPSCALER` | enum | unset | value | stable | Upscaler the title picks: 6 its own, 7 FidelityFX; other values warn and are ignored |
+| `BAREMETAL_UPSCALER` | enum | unset | value | stable | Upscaler: 6 built-in or 7 FidelityFX. Defaults to 6 at Rosetta 1080p and the title's choice elsewhere |
 | `BAREMETAL_WATCH_MEM` | int | unset | value | diagnostic | Hex address; every second logs the qwords of its 4 KiB page that changed |
 | `BAREMETAL_WATCH_POOL` | string | unset | value | diagnostic | &lt;d\|p\|g&gt;&lt;hex rva&gt;[,&lt;hex bytes&gt;]: arms a write watch on the title pool's generation words |
 

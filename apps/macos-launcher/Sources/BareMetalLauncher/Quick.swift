@@ -4,24 +4,29 @@ import Foundation
 /// flags or `BAREMETAL_*` switches; `switches(for:)` is the whole mapping.
 struct QuickSettings: Codable, Equatable {
     enum Quality: String, Codable, CaseIterable, Identifiable {
-        case buildDefault = "default", performance, balanced, quality
+        case buildDefault = "default", performance, balanced
+        case standard = "quality" // Keep the saved value for the 1080p choice.
+        case quality1440p, quality4K
         var id: String { rawValue }
         var title: String {
             switch self {
             case .buildDefault: "Build default"
-            case .performance: "Performance"
-            case .balanced: "Balanced"
-            case .quality: "Quality"
+            case .performance: "Performance (720p)"
+            case .balanced: "Balanced (936p)"
+            case .standard: "Standard (1080p)"
+            case .quality1440p: "Quality (1440p)"
+            case .quality4K: "Quality (4K)"
             }
         }
-        /// Output size; the render scale stays 1.0, because the title's own upscale costs more on
-        /// Metal than the pixels it saves (issue #680).
+        /// Output size. The launcher requests full render scale for the built-in renderer (#680).
         var output: String? {
             switch self {
             case .buildDefault: nil
             case .performance: "1280x720"
             case .balanced: "1664x936"
-            case .quality: "1920x1080"
+            case .standard: "1920x1080"
+            case .quality1440p: "2560x1440"
+            case .quality4K: "3840x2160"
             }
         }
     }
@@ -41,7 +46,7 @@ struct QuickSettings: Codable, Equatable {
         var title: String { self == .windowed ? "Window" : "Full screen" }
     }
 
-    var quality = Quality.buildDefault
+    var quality = Quality.standard
     var rayTracing = false
     var warmup = Warmup.smooth
     var mute = false
@@ -175,7 +180,7 @@ struct LauncherPreset: Codable, Identifiable, Hashable {
             }
             if !presets.isEmpty { return presets.sorted { $0.order < $1.order } }
         }
-        return [LauncherPreset(id: "play", name: "Play", symbol: "gamecontroller.fill", summary: "The build's defaults.",
+        return [LauncherPreset(id: "play", name: "Play", symbol: "gamecontroller.fill", summary: "Play at 1080p.",
                                quick: QuickSettings(), switches: [:])]
     }
 }

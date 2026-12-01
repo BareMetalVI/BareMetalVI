@@ -237,9 +237,9 @@ pub fn run(
     title_args: &[String],
     headless: bool,
 ) -> Result<u32> {
-    let rosetta_series_s = cfg!(target_arch = "x86_64") && matches!(console, Console::SeriesS);
+    let rosetta = cfg!(target_arch = "x86_64");
     let resolution = execute
-        .then(|| resolution::Requested::from_switches(rosetta_series_s))
+        .then(|| resolution::Requested::from_switches(rosetta, matches!(console, Console::SeriesS)))
         .transpose()
         .map_err(anyhow::Error::msg)?;
     baremetal_gpu::clock::initialize();

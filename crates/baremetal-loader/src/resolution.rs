@@ -1,5 +1,5 @@
 //! The title's output size and render scale (`BAREMETAL_OUTPUT`,
-//! `BAREMETAL_RENDER_SCALE`, `BAREMETAL_UPSCALER`; each off without it): places
+//! `BAREMETAL_RENDER_SCALE`, `BAREMETAL_UPSCALER`): places
 //! in the title's code changed at load, each compared byte for byte first
 //! and left alone, said so, if it differs (another build of the title).
 //!
@@ -56,17 +56,21 @@ pub const MODES: [(u32, u32); 5] = [
     (3840, 2160),
 ];
 
-/// `BAREMETAL_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
-/// (said why).
-pub fn asked_output() -> Option<(u32, u32)> {
-    let spec = baremetal_core::switches::OUTPUT.var().ok()?;
-    let size = parse_output(&spec);
-    if size.is_none() {
+const ROSETTA_DEFAULT_OUTPUT: (u32, u32) = (1920, 1080);
+
+fn resolve_output(spec: Option<&str>, rosetta: bool) -> Option<(u32, u32)> {
+    if let Some(spec) = spec {
+        if spec.trim().eq_ignore_ascii_case("native") {
+            return None;
+        }
+        if let Some(size) = parse_output(spec) {
+            return Some(size);
+        }
         eprintln!(
-            "baremetal: BAREMETAL_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160"
+            "baremetal: BAREMETAL_OUTPUT={spec}: expected native or one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160"
         );
     }
-    size
+    rosetta.then_some(ROSETTA_DEFAULT_OUTPUT)
 }
 
 pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
@@ -76,7 +80,7 @@ pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
 }
 
 /// `BAREMETAL_RENDER_SCALE=<s>`, 0.5 to 1.0 (0.5: half the output's width and
-/// height): the title's own upscaler's scale (Series X; 2/3 without it).
+/// height): the built-in upscaler's scale.
 /// Tested at 1.0 (run res-4); below 2/3 the title's largest render size
 /// (+0x94, max(2/3, scale)) stays at 2/3. `None` if unset or out of range
 /// (said why).
@@ -349,22 +353,33 @@ pub struct Requested {
 }
 
 impl Requested {
-    fn read_switches() -> Self {
+    fn read_switches(rosetta: bool) -> Self {
         Self {
-            output: asked_output(),
+            output: resolve_output(
+                baremetal_core::switches::OUTPUT.var().ok().as_deref(),
+                rosetta,
+            ),
             render_scale: asked_render_scale(),
             upscaler: asked_upscaler(),
             series_s_720p: false,
         }
     }
 
-    pub fn from_switches(rosetta_series_s: bool) -> Result<Self, &'static str> {
-        Self::read_switches().for_console(rosetta_series_s)
+    pub fn from_switches(rosetta: bool, series_s: bool) -> Result<Self, &'static str> {
+        Self::read_switches(rosetta).for_runtime(rosetta, series_s)
     }
 
-    fn for_console(mut self, rosetta_series_s: bool) -> Result<Self, &'static str> {
+    fn for_runtime(mut self, rosetta: bool, series_s: bool) -> Result<Self, &'static str> {
+        if rosetta && self.output == Some(ROSETTA_DEFAULT_OUTPUT) {
+            // At 1080p, Series X ran faster at full scale with the built-in renderer (#680).
+            let upscaler = *self.upscaler.get_or_insert(6);
+            if upscaler == 6 {
+                self.render_scale.get_or_insert(1.0);
+            }
+        }
+
         // The shipping FidelityFX configuration rejects 720p on Series S (#714).
-        self.series_s_720p = rosetta_series_s && self.output == Some((1280, 720));
+        self.series_s_720p = rosetta && series_s && self.output == Some((1280, 720));
         if self.series_s_720p && self.upscaler != Some(6) {
             return Err(
                 "Series S at 1280x720 requires the built-in upscaler because FidelityFX requires 1920x1080. Set BAREMETAL_UPSCALER=6 or unset BAREMETAL_OUTPUT.",
@@ -415,7 +430,7 @@ type Group = Vec<(&'static Site, Vec<u8>)>;
 #[cfg(any(windows, target_os = "macos"))]
 pub unsafe fn apply_asked(base: usize, size: usize) {
     // SAFETY: the caller's promise. An unguarded request has no required patch group.
-    let _ = unsafe { apply_requested(base, size, Requested::read_switches()) };
+    let _ = unsafe { apply_requested(base, size, Requested::read_switches(false)) };
 }
 
 /// Applies the native launch's validated request and logs each patch result.
@@ -475,7 +490,54 @@ mod tests {
             render_scale: None,
             series_s_720p: false,
         }
-        .for_console(rosetta_series_s)
+        .for_runtime(true, rosetta_series_s)
+    }
+
+    #[test]
+    fn rosetta_output_defaults_to_1080p_and_honors_overrides() {
+        assert_eq!(resolve_output(None, true), Some((1920, 1080)));
+        assert_eq!(resolve_output(Some("invalid"), true), Some((1920, 1080)));
+        assert_eq!(resolve_output(Some(" Native "), true), None);
+        for (w, h) in MODES {
+            assert_eq!(
+                resolve_output(Some(&format!("{w}x{h}")), true),
+                Some((w, h))
+            );
+        }
+        assert_eq!(resolve_output(None, false), None);
+        assert_eq!(resolve_output(Some("invalid"), false), None);
+    }
+
+    #[test]
+    fn rosetta_1080p_prefers_the_builtin_renderer_at_full_scale() {
+        let output = resolve_output(None, true);
+        for series_s in [false, true] {
+            let requested = request(series_s, output, None).unwrap();
+            assert_eq!(requested.upscaler, Some(6));
+            assert_eq!(requested.render_scale, Some(1.0));
+            assert!(!requested.series_s_720p);
+
+            let fidelityfx = request(series_s, output, Some(7)).unwrap();
+            assert_eq!(fidelityfx.upscaler, Some(7));
+            assert_eq!(fidelityfx.render_scale, None);
+        }
+
+        let explicit_scale = Requested {
+            output,
+            upscaler: None,
+            render_scale: Some(0.75),
+            series_s_720p: false,
+        }
+        .for_runtime(true, true)
+        .unwrap();
+        assert_eq!(explicit_scale.upscaler, Some(6));
+        assert_eq!(explicit_scale.render_scale, Some(0.75));
+
+        for output in [None, Some((3840, 2160))] {
+            let requested = request(true, output, None).unwrap();
+            assert_eq!(requested.upscaler, None);
+            assert_eq!(requested.render_scale, None);
+        }
     }
 
     #[test]

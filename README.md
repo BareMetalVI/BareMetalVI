@@ -104,6 +104,8 @@ tools/macos/run-native.sh /path/to/your/title/folder
 
 A window opens. The script presses Enter for you to get past the start screen. The log is saved under `runs/`.
 
+Rosetta defaults to 1920×1080 output with the built-in renderer at full scale. Set `BAREMETAL_OUTPUT=3840x2160` for 4K or `BAREMETAL_OUTPUT=native` to use the title's saved resolution.
+
 **3. Run into the lit world.** Today's best picture needs these switches. The default command should be the best picture, so removing each one is milestone M1 work (see [docs/ROADMAP.md](docs/ROADMAP.md)):
 
 ```bash

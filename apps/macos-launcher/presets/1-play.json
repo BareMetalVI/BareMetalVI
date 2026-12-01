@@ -3,5 +3,5 @@
   "order": 1,
   "name": "Play",
   "symbol": "gamecontroller.fill",
-  "summary": "Use the selected build's defaults."
+  "summary": "Play at 1080p."
 }

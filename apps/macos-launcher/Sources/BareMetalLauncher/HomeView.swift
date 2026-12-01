@@ -313,7 +313,7 @@ struct QuickPanel: View {
                     QuickLine(row: QuickHelp.quality, sets: pairs(onlyKeys(qualitySwitches, quick))) {
                         Picker("", selection: binding(\.quality)) {
                             ForEach(QuickSettings.Quality.allCases) { level in
-                                Text(level.output.map { "\(level.title) (\($0.split(separator: "x").last ?? "")p)" } ?? level.title)
+                                Text(level.title)
                                     .tag(level)
                                     .selectionDisabled(level == .performance && settings.data.runtime == .rosetta
                                         && !model.missingSwitches(["BAREMETAL_UPSCALER"]).isEmpty)
