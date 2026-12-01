@@ -5485,9 +5485,7 @@ fn trace_compute_root(t: &MetalTitle, l: &MetalList, groups: [u32; 3]) {
                 tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, ?constants, "compute root");
             }
             Some(super::list::Root::View(address)) => {
-                let mut bytes = [0u8; 32];
-                let read = super::safe_read(*address as *const u8, &mut bytes);
-                let head: Vec<String> = bytes.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
+                let (read, head) = super::root_words::view_words(*address);
                 tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, address = format!("{address:#x}"), mapped = memory.resolve(*address, 32).is_some(), read, ?head, "compute root");
             }
             Some(super::list::Root::Table(_, index)) => tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, table = index, "compute root"),
