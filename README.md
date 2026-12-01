@@ -16,7 +16,7 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 
 ## Where we are
 
-The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and runs into the first scene with dialogue playing. Outdoors looks close to right; indoors is still faulty. It is not playable yet: the world runs slowly, with picture faults and some crashes.
+The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and reaches the open world: you can walk and drive, and on Macs with plenty of memory a run can stay in the world for over half an hour. Outdoors looks close to right; indoors is still dark. It is not playable yet: the world runs at a few frames a second, with picture faults, some crashes, no mouse, and 16 GB Macs run out of memory.
 
 Numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. They appear nowhere else. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -29,18 +29,21 @@ Credit: the lead for the probe tracer and the structure builder came from bulbul
 - The console's Direct3D 12 command stream is executed on Metal by our own GPU host.
 - The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
 - Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
-- The first story scene: outdoors lit by the sun, walls and furniture drawn. Bounced light indoors needs the ray-tracing structure builder, which is off by default (#54, #329).
+- The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
+- An arm64 build that runs the title's code without Rosetta (recompiled ahead of time). It runs the world and is faster than Rosetta in first measurements; making it the default is tracked in #196.
 
 ### What is broken
 
 The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned in [docs/ROADMAP.md](docs/ROADMAP.md). The top of it:
 
-1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles (#533, #534, #535); character hair (#308).
+1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles (#533, #534, #535); character hair and missing bodies (#308); objects textured in one run and black in the next (#230).
 2. **Frame rate** in the world (#23).
-3. **Indoor light:** near black without the structure builder, corrupted geometry or white scenes with it (#54, #329).
+3. **Indoor light:** direct light is partly dropped because its shaders are still refused (#11); bounced light needs the ray-tracing structure builder, which crashes during loading when on (#54, #227).
 4. **Crashes, freezes and GPU time-outs** in the world (#366, #227, #9, #529, #530).
 5. **Dropped work:** some world draws have no pipeline (#13).
 6. **Slow loading:** minutes to the first world frame (#19).
+7. **16 GB Macs** run out of GPU memory in the world (#8).
+8. **No mouse:** keyboard and controllers only (#611).
 
 ## How it is built
 
