@@ -23,8 +23,10 @@ fn longest(read: impl Fn(&mut [u8]) -> bool) -> (bool, Vec<String>) {
     let got = STEPS.iter().copied().find(|&n| read(&mut bytes[..n]));
     let n = got.unwrap_or(STEPS[STEPS.len() - 1]);
     let words = bytes[..n]
-        .chunks_exact(4)
-        .map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap())))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| format!("{:08x}", u32::from_le_bytes(*c)))
         .collect();
     (got.is_some(), words)
 }

@@ -5461,9 +5461,9 @@ fn trace_root_memory(t: &MetalTitle, l: &MetalList) {
 
 /// `BAREMETAL_TRACE_ROOT_MEMORY` for the first 400 direct dispatches of those programs: the compute
 /// root as the title set it (`compute root`, a line a parameter): constants as they are, a table's
-/// first entry, and for a root view its title address, whether a pool maps it and its first
-/// eight dwords as title memory holds them when the dispatch is recorded (the GPU reads them
-/// later). A program handed title addresses in root views (the ray-tracing structure builder's)
+/// first entry, and for a root view its title address, whether a pool maps what was read and its
+/// first 256 bytes (128, 64 or 32 near the end of a mapping: `root_words`) as title memory holds
+/// them when the dispatch is recorded (the GPU reads them later). A program handed title addresses in root views (the ray-tracing structure builder's)
 /// names no view the pass trace can list: this is where its buffers and counts show.
 fn trace_compute_root(t: &MetalTitle, l: &MetalList, groups: [u32; 3]) {
     static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -5481,7 +5481,7 @@ fn trace_compute_root(t: &MetalTitle, l: &MetalList, groups: [u32; 3]) {
             }
             Some(super::list::Root::View(address)) => {
                 let (read, head) = super::root_words::view_words(*address);
-                tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, address = format!("{address:#x}"), mapped = memory.resolve(*address, 32).is_some(), read, ?head, "compute root");
+                tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, address = format!("{address:#x}"), mapped = memory.resolve(*address, head.len() as u64 * 4).is_some(), read, ?head, "compute root");
             }
             Some(super::list::Root::Table(_, index)) => tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, table = index, "compute root"),
             None => {}

@@ -273,7 +273,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_RECORDS` | list | unset | value | diagnostic | Logs indirect dispatch records as the GPU reads them: 1 for every compute program, or a list of hashes |
 | `BAREMETAL_TRACE_RECORD_WRITERS` | list | unset | value | diagnostic | Logs zero mesh records and their candidate writers; a value of 16+ chars names compute hashes instead |
 | `BAREMETAL_TRACE_RECTS` | bool | off | set | diagnostic | Logs the first 3 rect-list draws per pipeline with vertices, and the first 16 dropped indexed rect lists |
-| `BAREMETAL_TRACE_ROOT_MEMORY` | list | unset | value | diagnostic | Comma list of 16-hex shader hashes: logs root view memory and arguments of the first 400 matching draws, and the roots of the first 400 matching dispatches (root views: their first 256 bytes, #745) |
+| `BAREMETAL_TRACE_ROOT_MEMORY` | list | unset | value | diagnostic | Comma list of 16-hex shader hashes: logs root view memory and arguments of the first 400 matching draws, and the roots of the first 400 matching direct dispatches (root views: up to 256 bytes, #745) |
 | `BAREMETAL_TRACE_ROOT_SIGNATURES` | bool | off | set, not empty, not 0 | diagnostic | Logs each distinct root signature the title creates, once, with every parameter and table range |
 | `BAREMETAL_TRACE_ROOT_SPAN` | int | unset | value | diagnostic | Bytes: logs root views whose title range stops being linear in its pool within that span (default 1 MiB) |
 | `BAREMETAL_TRACE_SHADERS` | list | unset | value | deprecated | Comma list of shader hashes whose commands are always traced (Windows host only) |
