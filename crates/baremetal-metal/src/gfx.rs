@@ -14,6 +14,8 @@ pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod buffer_batch;
+mod root_replay;
+use self::root_replay::RootReplay;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -1644,31 +1646,23 @@ impl Metal {
         }))
     }
 
-    fn bind_root_compute(
+    fn bind_root_compute<'a>(
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-        root: &RootArgs,
+        root: &'a RootArgs,
         heaps: &Heaps<'_, Metal>,
         statics: Option<&StaticSamplers>,
-        bound_heaps: &mut [Option<usize>; 2],
-        bound_static: &mut Option<usize>,
+        sent: &mut SentCompute<'a>,
     ) {
-        let root = StaticSamplers::args(statics, &root.0);
-        if !root.is_empty() {
+        sent.root.bind(0, &root.0, statics, |ptr, len| {
             // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
-            unsafe {
-                e.setBytes_length_atIndex(
-                    NonNull::new(root.as_ptr().cast_mut().cast()).unwrap(),
-                    root.len(),
-                    ARGUMENT_BUFFER,
-                )
-            };
-        }
+            unsafe { e.setBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER) };
+        });
         if let Some(t) = StaticSamplers::table(statics) {
             let key = t as *const ProtocolObject<dyn MTLResource> as usize;
-            if *bound_static != Some(key) {
+            if sent.statics != Some(key) {
                 e.useResource_usage(t, MTLResourceUsage::Read);
-                *bound_static = Some(key);
+                sent.statics = Some(key);
             }
         }
         for (i, (h, slot)) in [
@@ -1680,49 +1674,37 @@ impl Metal {
         {
             if let Some(h) = h {
                 let key = Retained::as_ptr(h.buf()) as *const u8 as usize;
-                if bound_heaps[i] != Some(key) {
+                if sent.heaps[i] != Some(key) {
                     // SAFETY: a live buffer at an in-range slot.
                     unsafe { e.setBuffer_offset_atIndex(Some(h.buf()), 0, slot) };
-                    bound_heaps[i] = Some(key);
+                    sent.heaps[i] = Some(key);
                 }
             }
         }
     }
 
-    fn bind_root_render(
+    fn bind_root_render<'a>(
         &self,
         e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-        d: &Draw<'_, Metal>,
+        d: &'a Draw<'_, Metal>,
         bound_heaps: &mut [Option<(usize, u8)>; 2],
+        roots: &mut RootReplay<'a, 4>,
     ) {
         let (root, heaps, pipeline) = (&d.root, &d.heaps, d.pipeline);
         let mesh = pipeline.mesh.as_ref();
         let fragment = d.fragment_root.as_ref().unwrap_or(root);
         let object = d.object_root.as_ref().unwrap_or(root);
         let (vs, ps, os) = (pipeline.vs_static.as_ref(), pipeline.ps_static.as_ref(), pipeline.object_static.as_ref());
-        let (root, fragment, object) = (
-            StaticSamplers::args(vs, &root.0),
-            StaticSamplers::args(ps, &fragment.0),
-            StaticSamplers::args(os, &object.0),
-        );
-        // SAFETY: setBytes copies the bytes before returning.
-        unsafe {
-            if !root.is_empty() {
-                let p = NonNull::new(root.as_ptr().cast_mut().cast()).unwrap();
-                if mesh.is_some() {
-                    e.setMeshBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
-                } else {
-                    e.setVertexBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
-                }
-            }
-            if mesh.is_some_and(|m| m.object) && !object.is_empty() {
-                e.setObjectBytes_length_atIndex(NonNull::new(object.as_ptr().cast_mut().cast()).unwrap(), object.len(), ARGUMENT_BUFFER);
-            }
-            if !fragment.is_empty() {
-                let p = NonNull::new(fragment.as_ptr().cast_mut().cast()).unwrap();
-                e.setFragmentBytes_length_atIndex(p, fragment.len(), ARGUMENT_BUFFER);
-            }
+        // SAFETY: each setBytes copies the bytes before returning.
+        if mesh.is_some() {
+            roots.bind(0, &root.0, vs, |ptr, len| unsafe { e.setMeshBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER) });
+        } else {
+            roots.bind(1, &root.0, vs, |ptr, len| unsafe { e.setVertexBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER) });
         }
+        if mesh.is_some_and(|m| m.object) {
+            roots.bind(2, &object.0, os, |ptr, len| unsafe { e.setObjectBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER) });
+        }
+        roots.bind(3, &fragment.0, ps, |ptr, len| unsafe { e.setFragmentBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER) });
         for (t, stage) in [
             (vs, if mesh.is_some() { MTLRenderStages::Mesh } else { MTLRenderStages::Vertex }),
             (os, MTLRenderStages::Object),
@@ -5121,8 +5103,7 @@ impl Metal {
         let mut wave_end = 0usize;
         let mut batch_records: Vec<GateRecord<'_>> = Vec::new();
         let mut bound_pso: Option<usize> = None;
-        let mut bound_heaps: [Option<usize>; 2] = [None, None];
-        let mut bound_static: Option<usize> = None;
+        let mut sent = SentCompute { heaps: [None; 2], statics: None, root: RootReplay::new() };
         let mut last_heaps = None;
         for (idx, &(d, barrier_before)) in active.iter().enumerate() {
             let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
@@ -5189,7 +5170,8 @@ impl Metal {
                     self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
                 }
             }
-            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut bound_heaps, &mut bound_static);
+            // The indirect gate changes the pipeline and slots 20–25, leaving the root at slot 2.
+            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut sent);
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 e.useResource_usage(
                     ProtocolObject::from_ref(&*b.buf),
@@ -5565,6 +5547,7 @@ impl Metal {
         );
         // What this encoder was last given: Metal keeps it across draws and pipeline changes.
         let mut sent = SentRender::default();
+        let mut roots = RootReplay::new();
         for (k, d) in rp.draws.iter().enumerate() {
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh.is_some(), d.call) {
@@ -5701,7 +5684,7 @@ impl Metal {
             if set_if_changed(&mut sent.scissor, scissor) {
                 e.setScissorRect(scissor);
             }
-            self.bind_root_render(&e, d, &mut sent.bound_heaps);
+            self.bind_root_render(&e, d, &mut sent.bound_heaps, &mut roots);
             let producer = producer_stages(d.pipeline.mesh.as_ref());
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 e.useResource_usage_stages(
@@ -6097,6 +6080,12 @@ fn set_if_changed<T: PartialEq + Copy>(last: &mut Option<T>, v: T) -> bool {
 /// Which heaps a draw or dispatch reads, as addresses (0: none).
 fn heap_key(h: &Heaps<'_, Metal>) -> [usize; 2] {
     [h.resource, h.sampler].map(|h| h.map_or(0, |h| std::ptr::from_ref(h) as usize))
+}
+
+struct SentCompute<'a> {
+    heaps: [Option<usize>; 2],
+    statics: Option<usize>,
+    root: RootReplay<'a, 1>,
 }
 
 /// The state one render encoder was last given ([`set_if_changed`]); a new encoder starts empty.
