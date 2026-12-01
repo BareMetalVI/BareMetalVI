@@ -10,7 +10,7 @@
 use crate::descriptor::View;
 use std::collections::HashMap;
 use baremetal_backend::resources::{
-    Address, BorderColor, Compare, Filter, Format, SamplerDesc, ViewDesc, ViewDim,
+    Address, BorderColor, Compare, Filter, Format, SamplerDesc, SamplerReduction, ViewDesc, ViewDim,
 };
 
 /// A registered resource: title address and size for buffers, the native texture for images.
@@ -682,6 +682,11 @@ fn sampler(f: &crate::sampler::Fields) -> Decoded {
             } else {
                 Filter::Nearest
             },
+            reduction: match f.mode {
+                1 => SamplerReduction::Minimum,
+                2 => SamplerReduction::Maximum,
+                _ => SamplerReduction::WeightedAverage,
+            },
             address: f.address.map(mode),
             border_color: border_color.unwrap_or(BorderColor::TransparentBlack),
             max_anisotropy: if aniso {
@@ -794,6 +799,22 @@ mod tests {
         assert_eq!(word(View::Placed(true, resource, placed)), 12);
         resource[0] = 3;
         assert_eq!(word(View::Placed(true, resource, placed)), 0);
+    }
+
+    #[test]
+    fn dynamic_sampler_preserves_the_requested_reduction() {
+        use super::{Decoded, SamplerReduction, sampler};
+        for (bits, expected) in [
+            (0, SamplerReduction::WeightedAverage),
+            (0x100, SamplerReduction::Minimum),
+            (0x180, SamplerReduction::Maximum),
+        ] {
+            let mut words = [0; 13];
+            words[0] = bits | 0x15;
+            let Decoded::Sampler { desc, .. } = sampler(&crate::sampler::d3d12_fields(&words))
+                else { unreachable!() };
+            assert_eq!(desc.reduction, expected);
+        }
     }
 
     #[test]

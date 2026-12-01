@@ -331,6 +331,8 @@ super::switches! {
         "Comma list of 16-digit shader hashes; drops every draw whose pipeline uses one; other entries are ignored";
     SKIP_DRAWS_ALTERNATE: Bool = "off", Gpu, Diagnostic, Set,
         "Drops the SKIP_DRAWS draws only in frames after an even number of presents", requires SKIP_DRAWS;
+    SAMPLER_REDUCTION: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: use Metal minimum and maximum reduction for fully linear dynamic samplers on Apple10 and newer (#528, expires 14 days after merge)";
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,

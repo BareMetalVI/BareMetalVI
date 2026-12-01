@@ -939,6 +939,22 @@ fn dynamic_sampler_descriptor(d: &SamplerDesc) -> Retained<MTLSamplerDescriptor>
     sd
 }
 
+fn set_sampler_reduction(sd: &MTLSamplerDescriptor, d: &SamplerDesc) {
+    use objc2_foundation::NSObjectProtocol;
+    let mode = match d.reduction {
+        SamplerReduction::WeightedAverage => return,
+        SamplerReduction::Minimum => MTLSamplerReductionMode::Minimum,
+        SamplerReduction::Maximum => MTLSamplerReductionMode::Maximum,
+    };
+    // Metal ignores reduction unless all three filters are linear. Keep the title's
+    // filter choices for mixed modes, which need a separate shader implementation.
+    if d.min == Filter::Linear && d.mag == Filter::Linear && d.mip == Filter::Linear
+        && sd.respondsToSelector(objc2::sel!(setReductionMode:))
+    {
+        sd.setReductionMode(mode);
+    }
+}
+
 /// A sampler for a static sampler's `D3D12_STATIC_SAMPLER_DESC` words up to `MaxLOD` (filter,
 /// address U, V, W, LOD bias, anisotropy, comparison, border, minimum and maximum LOD). The LOD
 /// bias is the table entry's. Minimum and maximum filtering (filter bits 0x100) have no
@@ -2391,6 +2407,12 @@ impl ResourceBackend for Metal {
             return Ok(Sampler(s.clone()));
         }
         let sd = dynamic_sampler_descriptor(d);
+        if baremetal_core::switch_on!(baremetal_core::switches::SAMPLER_REDUCTION)
+            && d.reduction != SamplerReduction::WeightedAverage
+            && self.dev.supportsFamily(MTLGPUFamily::Apple10)
+        {
+            set_sampler_reduction(&sd, d);
+        }
         let s = self
             .dev
             .newSamplerStateWithDescriptor(&sd)
@@ -7366,6 +7388,28 @@ mod owed_tests {
 #[cfg(test)]
 mod sampler_tests {
     use super::*;
+
+    #[test]
+    fn linear_sampler_reductions_use_distinct_metal_settings() {
+        use objc2_foundation::NSObjectProtocol;
+        let d = SamplerDesc {
+            min: Filter::Linear,
+            mag: Filter::Linear,
+            mip: Filter::Linear,
+            ..SamplerDesc::default()
+        };
+        let sd = dynamic_sampler_descriptor(&d);
+        if !sd.respondsToSelector(objc2::sel!(setReductionMode:)) {
+            return;
+        }
+        for (reduction, expected) in [
+            (SamplerReduction::Minimum, MTLSamplerReductionMode::Minimum),
+            (SamplerReduction::Maximum, MTLSamplerReductionMode::Maximum),
+        ] {
+            set_sampler_reduction(&sd, &SamplerDesc { reduction, ..d });
+            assert_eq!(sd.reductionMode(), expected);
+        }
+    }
 
     #[test]
     fn dynamic_samplers_apply_the_metal_border_descriptor() {

@@ -247,11 +247,20 @@ pub enum BorderColor {
     OpaqueWhite,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum SamplerReduction {
+    #[default]
+    WeightedAverage,
+    Minimum,
+    Maximum,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplerDesc {
     pub min: Filter,
     pub mag: Filter,
     pub mip: Filter,
+    pub reduction: SamplerReduction,
     pub address: [Address; 3],
     pub border_color: BorderColor,
     pub max_anisotropy: usize,
@@ -266,6 +275,7 @@ impl Default for SamplerDesc {
             min: Filter::Nearest,
             mag: Filter::Nearest,
             mip: Filter::Nearest,
+            reduction: SamplerReduction::WeightedAverage,
             address: [Address::Clamp; 3],
             border_color: BorderColor::TransparentBlack,
             max_anisotropy: 1,
