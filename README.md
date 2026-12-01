@@ -38,8 +38,8 @@ The percentages are our own estimates, not measurements. We update them when som
 | Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry (#533), objects black in some runs (#230), missing bodies and hair (#308), some draws dropped (#13) |
 | Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#11), and bounced light needs the structure builder, which crashes during loading (#54, #227) |
 | Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run out of GPU memory (#8) |
-| Frame rate in the world | `█░░░░░░░░░` | 15% | Far below playable speed. One host thread's serial work is the limit (#23); descriptor re-checks (#280, #537) and texture sync (#128) are being cut |
-| Running without Rosetta (arm64 recompile) | `██████░░░░` | 55% | Runs the world and is faster than Rosetta in first measurements; crashes and memory limits are being hunted down (#196) |
+| Frame rate in the world | `██░░░░░░░░` | 20% | Still far below playable speed, but the opening scenes can now be played on arm64 with the CPU cuts in #681. One host thread holding the title lock is the limit (#23): finding the textures each submission reads, texture sync (#128) and re-copying unchanged descriptors (#536, #537) are being cut |
+| Running without Rosetta (arm64 recompile) | `██████░░░░` | 65% | Runs the prologue and the world, and is clearly faster than Rosetta in our A/B runs (#681, #196). Needs the title recompiled with `tools/macos/lift-all.sh` first; crashes and memory limits are being hunted down (#196) |
 | **Overall, toward a playable first hour** | `███████░░░` | **~65%** | |
 
 ### What works
@@ -50,7 +50,7 @@ The percentages are our own estimates, not measurements. We update them when som
 - The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
 - Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
 - The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
-- An arm64 build that runs the title's code without Rosetta (recompiled ahead of time). It runs the world and is faster than Rosetta in first measurements; making it the default is tracked in #196.
+- An arm64 build that runs the title's code without Rosetta (recompiled ahead of time). It runs the prologue and the world and is clearly faster than Rosetta in our A/B runs (#681); making it the default is tracked in #196.
 
 ### What is broken
 
@@ -119,6 +119,19 @@ tools/macos/run-summary.sh
 ```
 
 It summarises the newest log: frame rate over time, refused shaders, dropped work, GPU errors and how the run ended. `run-summary.sh --compare before.log after.log` prints a before and after table for a pull request.
+
+### The launcher app
+
+Build and open the launcher from the repository root with the Xcode command line tools:
+
+```bash
+apps/macos-launcher/build-app.sh
+open "apps/macos-launcher/build/BareMetalVI Launcher.app"
+```
+
+On first launch, open **Settings → General** and choose the folder that contains the main executable. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder.
+
+Select an existing build or use **Settings → Builds** to build one. **Play** uses the selected build's defaults. **Best picture** applies the workarounds from step 3 at full render scale. **Max FPS** sets 720p at full render scale. See the [launcher guide](apps/macos-launcher/README.md) for the other presets and tester reports.
 
 ### Controls
 
