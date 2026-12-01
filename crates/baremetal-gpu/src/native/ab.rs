@@ -3,7 +3,7 @@
 use baremetal_core::switches::{self, AB_SCHEDULE};
 use baremetal_metal::frame_time::{self, Phase};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -12,16 +12,18 @@ pub(super) enum Switch {
     ProbeOnce = 0,
     PlainReads,
     TextureHelpers,
+    DescriptorBatch,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 3] = [
+    const ALL: [(Self, switches::Switch); 4] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
+        (Self::DescriptorBatch, switches::DESCRIPTOR_BATCH_SYNC),
     ];
 
-    fn bit(self) -> u8 {
+    fn bit(self) -> u16 {
         1 << self as u8
     }
 
@@ -31,9 +33,9 @@ impl Switch {
     }
 
     #[inline]
-    fn resolve(overrides: u8, switch: Self, launch: bool) -> bool {
+    fn resolve(overrides: u16, switch: Self, launch: bool) -> bool {
         let bit = switch.bit();
-        if overrides & (bit << 4) != 0 {
+        if overrides & (bit << 8) != 0 {
             overrides & bit != 0
         } else {
             launch
@@ -41,12 +43,12 @@ impl Switch {
     }
 }
 
-// High nibble selects switches to override. Low nibble holds their values.
-static OVERRIDES: AtomicU8 = AtomicU8::new(0);
+// The high byte selects switches to override. The low byte holds their values.
+static OVERRIDES: AtomicU16 = AtomicU16::new(0);
 
 struct Schedule {
-    mask: u8,
-    a: u8,
+    mask: u16,
+    a: u16,
     interval: Duration,
 }
 
@@ -102,16 +104,16 @@ impl Schedule {
         })
     }
 
-    fn overrides(&self, phase: Phase) -> u8 {
+    fn overrides(&self, phase: Phase) -> u16 {
         let values = if phase.number.is_multiple_of(2) {
             self.a ^ self.mask
         } else {
             self.a
         };
-        self.mask << 4 | values
+        self.mask << 8 | values
     }
 
-    fn label(&self, overrides: u8) -> String {
+    fn label(&self, overrides: u16) -> String {
         Switch::ALL
             .iter()
             .filter(|(switch, _)| self.mask & switch.bit() != 0)
@@ -286,10 +288,40 @@ mod tests {
     }
 
     #[test]
+    fn toggles_ordered_descriptor_batching_without_changing_another_switch() {
+        let schedule = Schedule::parse("DESCRIPTOR_BATCH_SYNC=0;60s").unwrap();
+        let start = Instant::now();
+        let a = schedule.next(None, start).unwrap();
+        let b = schedule
+            .next(Some(a), start + Duration::from_secs(60))
+            .unwrap();
+        assert!(!Switch::resolve(
+            schedule.overrides(a),
+            Switch::DescriptorBatch,
+            true
+        ));
+        assert!(Switch::resolve(
+            schedule.overrides(b),
+            Switch::DescriptorBatch,
+            false
+        ));
+        assert!(Switch::resolve(
+            schedule.overrides(b),
+            Switch::TextureHelpers,
+            true
+        ));
+        assert!(!Switch::resolve(
+            schedule.overrides(b),
+            Switch::TextureHelpers,
+            false
+        ));
+    }
+
+    #[test]
     fn rejects_launch_only_malformed_and_duplicate_switches() {
         for spec in [
             "TEXTURE_WRITE_WATCH=1;60s",
-            "DESCRIPTOR_BATCH_SYNC=1;60s",
+            "DESCRIPTOR_BATCH_SYNC=check;60s",
             "AMBIENT_LIST_LOCAL=1;60s",
             "TIMER_COALESCE_PUMP=1;60s",
             "NOT_A_SWITCH=1;60s",

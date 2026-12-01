@@ -2340,7 +2340,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             depth_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             used: Default::default(),
             typed_pending: RefCell::new(super::list::PendingTyped::new(
-                self.descriptor_batch != descriptor_batch::Mode::Off,
+                self.descriptor_batch == descriptor_batch::Mode::Check,
             )),
             records: Cell::new(super::list::Records::Title(None)),
             unread: Default::default(),
@@ -3573,14 +3573,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// stores (the content draws' constant buffers, from frame ~700), which no device call reports,
     /// so their host entries stayed empty and the shaders read zeros.
     fn remirror_tables(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
-        self.remirror_tables_with_batch(root, binding, None);
+        self.remirror_tables_with_proof(root, binding, None);
     }
 
-    fn remirror_tables_with_batch(
+    fn remirror_tables_with_proof(
         &self,
         root: &[Option<Root<B>>],
         binding: Option<&Binding>,
-        batch: Option<&descriptor_batch::Check>,
+        proof: Option<&mut descriptor_batch::RawProof>,
     ) {
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
@@ -3589,6 +3589,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
         let program = binding.map_or("no binding", |b| &*b.name);
+        let mut raw = descriptor_batch::RawWrites::new(self, trace, proof);
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let mut checked = 0;
@@ -3661,7 +3662,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             };
             // One entry that needs it, mirrored: the quick path if it was classified for it.
-            let mut mirror_entry = |index: usize, record: [u8; 12], read: bool, kind: Quick, res_gen: u64| {
+            let mut mirror_entry = |index: usize, record: [u8; 12], read: bool, kind: Quick, res_gen: u64, raw: &mut descriptor_batch::RawWrites<'_, B>| {
                 let handle = h.start + (index * step) as u64;
                 // Asked before the mirror below replaces the stamp or the pending attempt.
                 if trace {
@@ -3673,7 +3674,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if super::silent::on() {
                     super::silent::used("table-view", program, slot as u32);
                 }
-                let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
+                let quick_done = raw.mirror(self, h, index, kind, (record, pool_gen, res_gen));
                 #[cfg(target_os = "macos")]
                 if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
                 // shortcut: views of resources the host has not realized yet are not made here
@@ -3726,17 +3727,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let mut quick = self.quick.take();
                 quick.clear();
                 let classified = self.resources_epoch.get();
-                if let Some(batch) = batch
-                    && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
-                {
-                    let indices = batch.ordered_slots(table.1, ordered);
-                    self.classify_changes(h, indices.iter().copied(), dependencies, &mut quick, |i| record_of(i).0);
-                } else {
-                    self.classify_changes(h, *at..end, dependencies, &mut quick, |i| record_of(i).0);
-                }
+                self.classify_changes(h, *at..end, dependencies, &mut quick, |i| record_of(i).0);
                 exact_from = end;
                 for &(index, record, kind) in &quick {
-                    mirror_entry(index, record, true, kind, classified);
+                    mirror_entry(index, record, true, kind, classified, &mut raw);
                     if self.resources_epoch.get() != classified {
                         exact_from = index + 1;
                         break;
@@ -3758,8 +3752,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 {
                     continue;
                 }
-                mirror_entry(index, record, read, Quick::General, res_gen);
+                mirror_entry(index, record, read, Quick::General, res_gen, &mut raw);
             }
+            raw.flush(self, h);
             // A UAV can create a twin during this scan; never certify earlier entries against
             // an epoch they were not checked against. Mapping changes likewise force a retry.
             if live && complete && whole && dependencies == (table_clean::Dependencies {

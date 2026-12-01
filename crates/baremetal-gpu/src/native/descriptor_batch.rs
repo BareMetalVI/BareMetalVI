@@ -1,5 +1,5 @@
-//! A submission snapshot of the records its root tables can reach. Batch only mirrors
-//! that need neither new views nor changes to texture or span dependencies.
+//! Parallel writes of raw descriptors read at an ordered table boundary.
+//! The early union is only a prediction for the check mode.
 use super::*;
 use std::ops::Range;
 
@@ -24,7 +24,115 @@ impl Mode {
 }
 
 type Slot = (*const (), usize);
-type Words = [u64; 3];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Entry {
+    words: [u64; 3],
+    allocation: Option<usize>,
+}
+
+impl Entry {
+    fn from_buffer<B: DescriptorBackend>(
+        backend: &B,
+        buffer: &B::Buffer,
+        address: *const u8,
+        size: u32,
+    ) -> Self {
+        Self {
+            words: [backend.gpu_address(buffer, address), 0, u64::from(size)],
+            allocation: backend.buffer_allocation(buffer),
+        }
+    }
+
+    fn read<B: DescriptorBackend>(backend: &B, heap: &B::Heap, index: usize) -> Option<Self> {
+        Some(Self {
+            words: backend.argument_words(heap, index)?,
+            allocation: backend.descriptor_allocation(heap, index),
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RawProof {
+    compared: usize,
+    word_differences: usize,
+    allocation_compared: usize,
+    allocation_differences: usize,
+}
+
+impl RawProof {
+    fn compare(&mut self, expected: Entry, actual: Entry) {
+        self.compared += 1;
+        self.word_differences += usize::from(expected.words != actual.words);
+        self.allocation_compared += usize::from(expected.allocation.is_some());
+        self.allocation_differences += usize::from(expected.allocation != actual.allocation);
+    }
+}
+
+/// Delay raw argument writes only within their original ordered scan. Flush before a
+/// general mirror can read or replace another entry, and before the command consumes
+/// the table. Plain guest stores have no generation that authorizes an earlier read.
+pub(super) struct RawWrites<'a, B: DescriptorBackend> {
+    enabled: bool,
+    pending: Vec<BufferEntry<Rc<B::Buffer>>>,
+    proof: Option<&'a mut RawProof>,
+}
+
+impl<'a, B: DescriptorBackend> RawWrites<'a, B> {
+    pub(super) fn new(host: &NativeHost<B>, traced: bool, proof: Option<&'a mut RawProof>) -> Self {
+        let enabled = host.descriptor_batch == Mode::On;
+        #[cfg(target_os = "macos")]
+        let enabled = host.descriptor_batch != Mode::Check
+            && super::super::ab::Switch::DescriptorBatch.enabled(enabled);
+
+        Self {
+            enabled: enabled && host.table_clean && !traced && !super::super::silent::on(),
+            pending: Vec::new(),
+            proof,
+        }
+    }
+
+    pub(super) fn mirror(
+        &mut self,
+        host: &NativeHost<B>,
+        heap: &NativeHeap<B>,
+        index: usize,
+        kind: Quick,
+        state: ([u8; 12], u64, u64),
+    ) -> Option<Result<bool, String>> {
+        if self.enabled && matches!(kind, Quick::Buffer { .. }) {
+            let result = host.mirror_quick_with(heap, index, kind, state, |entry| {
+                self.pending.push(entry);
+            });
+            if result.is_none() {
+                self.flush(host, heap);
+            }
+            return result;
+        }
+        if let Some(proof) = self.proof.as_deref_mut()
+            && matches!(kind, Quick::Buffer { .. })
+        {
+            return host.mirror_quick_with(heap, index, kind, state, |entry| {
+                let backend = &host.backend;
+                let expected =
+                    Entry::from_buffer(backend, &entry.buffer, entry.address, entry.size);
+                backend.write_buffer(&heap.heap, index, &entry.buffer, entry.address, entry.size);
+                if let Some(actual) = Entry::read(backend, &heap.heap, index) {
+                    proof.compare(expected, actual);
+                }
+            });
+        }
+        self.flush(host, heap);
+        let (record, memory, resources) = state;
+        host.mirror_quick(heap, index, record, kind, memory, resources)
+    }
+
+    pub(super) fn flush(&mut self, host: &NativeHost<B>, heap: &NativeHeap<B>) {
+        if !self.pending.is_empty() {
+            host.backend.write_buffer_batch(&heap.heap, &self.pending);
+            self.pending.clear();
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Check {
@@ -32,10 +140,12 @@ pub(super) struct Check {
     // Each certified table points into its heap's sorted list of ordered typed slots.
     covered: HashMap<table_clean::Table, Range<usize>>,
     ordered: HashMap<*const (), Vec<usize>>,
-    writes: HashMap<Slot, Words>,
+    writes: HashMap<Slot, Entry>,
+    proof: RawProof,
     compared: usize,
     differences: usize,
     invalidated: usize,
+    invalidated_differences: usize,
     ordered_slots: usize,
 }
 
@@ -45,11 +155,7 @@ impl Check {
         if range.is_empty() {
             return Some(&[]);
         }
-        Some(self.ordered_slots(table.1, range.clone()))
-    }
-
-    pub(super) fn ordered_slots(&self, heap: *const (), range: Range<usize>) -> &[usize] {
-        &self.ordered[&heap][range]
+        Some(&self.ordered[&table.1][range.clone()])
     }
 
     pub(super) fn sync_tables<B: DescriptorBackend>(
@@ -58,15 +164,12 @@ impl Check {
         root: &[Option<Root<B>>],
         binding: Option<&Binding>,
     ) {
-        if self
-            .dependencies
-            .is_none_or(|deps| deps != host.batch_dependencies())
-        {
-            host.remirror_tables_with_batch(
-                root,
-                binding,
-                (!self.ordered.is_empty()).then_some(self),
-            );
+        let Some(dependencies) = self.dependencies else {
+            host.remirror_tables(root, binding);
+            return;
+        };
+        if dependencies != host.batch_dependencies() {
+            host.remirror_tables_with_proof(root, binding, Some(&mut self.proof));
             return;
         }
         // A batched slot starts with its predicted words until the legacy pass first reaches
@@ -92,7 +195,7 @@ impl Check {
                 }
                 let key = (identity, index);
                 let words = self.writes.get(&key).copied().or_else(|| {
-                    covered.and_then(|_| host.backend.argument_words(&heap.heap, index))
+                    covered.and_then(|_| Entry::read(&host.backend, &heap.heap, index))
                 });
                 if let Some(words) = words {
                     expected.push((heap, index, words));
@@ -100,28 +203,27 @@ impl Check {
             }
         }
         self.ordered_slots += ordered_slots;
-        host.remirror_tables(root, binding);
-        // The ordered scan can change dependencies itself, and a title thread can remap pool
-        // memory while this lock is held. In either case the batch's clean marks no longer
-        // describe all of this scan. Report the invalidated comparisons separately.
-        if !self.can_compare(host.batch_dependencies(), expected.len()) {
-            return;
-        }
+        host.remirror_tables_with_proof(root, binding, Some(&mut self.proof));
+        // A change during the ordered scan can itself be caused by a later descriptor.
+        // Keep the mismatch visible even when the early prediction became invalid.
+        let stable = self.can_compare(host.batch_dependencies(), expected.len());
         for (heap, index, expected) in expected {
             self.writes.remove(&(Rc::as_ptr(heap).cast(), index));
-            let Some(actual) = host.backend.argument_words(&heap.heap, index) else {
+            let Some(actual) = Entry::read(&host.backend, &heap.heap, index) else {
                 continue;
             };
-            self.compared += 1;
+            self.compared += usize::from(stable);
             if actual != expected {
-                self.differences += 1;
+                self.differences += usize::from(stable);
+                self.invalidated_differences += usize::from(!stable);
                 tracing::warn!(
                     submission = host.submissions.get(),
                     heap = heap.start,
                     index,
+                    stable,
                     ?expected,
                     ?actual,
-                    "descriptor batch check: argument word difference"
+                    "descriptor batch check: early argument word or allocation difference"
                 );
             }
         }
@@ -147,7 +249,12 @@ impl Check {
                 compared = self.compared,
                 differences = self.differences,
                 invalidated = self.invalidated,
+                invalidated_differences = self.invalidated_differences,
                 ordered_slots = self.ordered_slots,
+                ordered_raw_compared = self.proof.compared,
+                ordered_raw_differences = self.proof.word_differences,
+                ordered_raw_allocation_compared = self.proof.allocation_compared,
+                ordered_raw_allocation_differences = self.proof.allocation_differences,
                 "descriptor batch check"
             );
         }
@@ -182,7 +289,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub(super) fn batch_tables(&self, lists: &[&NativeList<B>]) -> Check {
         let mut check = Check::default();
-        if self.descriptor_batch == Mode::Off
+        if self.descriptor_batch != Mode::Check
             || !self.table_clean
             || super::super::descriptor_trace::on()
             || super::super::silent::on()
@@ -192,8 +299,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _remirror = Timer::new(Metric::Remirror);
         let dependencies = self.batch_dependencies();
-        let checking = self.descriptor_batch == Mode::Check;
-        check.dependencies = checking.then_some(dependencies);
+        check.dependencies = Some(dependencies);
         let mut heaps = HashMap::<*const (), (&NativeHeap<B>, Vec<Range<usize>>)>::new();
         for cmd in lists.iter().flat_map(|list| &list.cmds) {
             let (root, binding) = match cmd {
@@ -246,7 +352,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let step = Self::step(heap.kind);
             let mut blocked = Vec::new();
             let mut ordered = Vec::new();
-            let mut writes = Vec::new();
             let mut quick = self.quick.take();
             for span in union(&mut spans) {
                 let first = ordered.len();
@@ -268,23 +373,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if typed.binary_search(&index).is_ok() {
                         continue;
                     }
-                    if !self.stage_batch_entry(
-                        heap,
-                        index,
-                        record,
-                        kind,
-                        dependencies,
-                        &mut writes,
-                        &mut check,
-                    ) {
+                    if !self.stage_batch_entry(heap, index, record, kind, &mut check) {
                         blocked.push(index..index + 1);
                     }
                 }
             }
             self.quick.replace(quick);
-            if !checking {
-                self.backend.write_buffer_batch(&heap.heap, &writes);
-            }
             if self.batch_dependencies() != dependencies {
                 continue;
             }
@@ -296,13 +390,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let table = (heap.start, identity, span.start, span.end);
                 let typed = ordered.partition_point(|&i| i < span.start)
                     ..ordered.partition_point(|&i| i < span.end);
-                if checking {
-                    check.covered.insert(table, typed);
-                } else if typed.is_empty() {
-                    self.clean_tables.mark(table, dependencies);
-                } else {
-                    self.clean_tables.mark_partial(table, dependencies, typed);
-                }
+                check.covered.insert(table, typed);
             }
             if !ordered.is_empty() {
                 check.ordered.insert(identity, ordered);
@@ -311,61 +399,59 @@ impl<B: DescriptorBackend> NativeHost<B> {
         check
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn stage_batch_entry(
         &self,
         heap: &NativeHeap<B>,
         index: usize,
         record: [u8; 12],
         kind: Quick,
-        deps: table_clean::Dependencies,
-        writes: &mut Vec<BufferEntry<Rc<B::Buffer>>>,
         check: &mut Check,
     ) -> bool {
-        if self.descriptor_batch == Mode::Check {
-            return match kind {
-                Quick::Buffer { addr, size, .. } => {
-                    let Ok(Some((buffer, address, _))) =
-                        self.resolve_pool_followed(addr, u64::from(size))
-                    else {
-                        return false;
-                    };
-                    let gpu = self.backend.gpu_address(&buffer, address);
-                    check.writes.insert(
-                        ((heap as *const NativeHeap<B>).cast(), index),
-                        [gpu, 0, u64::from(size)],
-                    );
-                    true
-                }
-                Quick::Nothing { words: Some(_), .. } => {
-                    !self.cache_mirrors || !self.mirror_cache.borrow().contains_key(&record)
-                }
-                _ => false,
-            };
+        match kind {
+            Quick::Buffer { addr, size, .. } => {
+                let Ok(Some((buffer, address, _))) =
+                    self.resolve_pool_followed(addr, u64::from(size))
+                else {
+                    return false;
+                };
+                check.writes.insert(
+                    ((heap as *const NativeHeap<B>).cast(), index),
+                    Entry::from_buffer(&self.backend, &buffer, address, size),
+                );
+                true
+            }
+            Quick::Nothing { words: Some(_), .. } => {
+                !self.cache_mirrors || !self.mirror_cache.borrow().contains_key(&record)
+            }
+            _ => false,
         }
-        if matches!(kind, Quick::Nothing { words: None, .. }) {
-            return false;
-        }
-        let state = (record, deps.memory, deps.resources);
-        let Some(Ok(mirrored)) =
-            self.mirror_quick_with(heap, index, kind, state, |entry| writes.push(entry))
-        else {
-            return false;
-        };
-        if !mirrored {
-            heap.pending_mirror.borrow_mut().insert(index, state);
-        }
-        #[cfg(target_os = "macos")]
-        if self.trace_mirrors {
-            frame_time::count(Metric::Mirrors, 1);
-        }
-        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_argument_words_do_not_cover_the_wrong_allocation() {
+        let mut proof = RawProof::default();
+        let expected = Entry {
+            words: [1, 0, 16],
+            allocation: Some(2),
+        };
+        proof.compare(
+            expected,
+            Entry {
+                allocation: Some(3),
+                ..expected
+            },
+        );
+        assert_eq!((proof.compared, proof.word_differences), (1, 0));
+        assert_eq!(
+            (proof.allocation_compared, proof.allocation_differences),
+            (1, 1)
+        );
+    }
 
     #[test]
     fn a_dependency_change_during_ordered_remirror_invalidates_the_comparison() {

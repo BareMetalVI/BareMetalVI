@@ -236,7 +236,7 @@ super::switches! {
     DENSE_ENTRIES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores the old sparse per-entry heap state, quick buffer mirrors and Metal ownership slab";
     DESCRIPTOR_BATCH_SYNC: Enum = "off", Gpu, Experimental, Value,
-        "1 batches raw descriptor writes per submission. check compares ordered sync (#537, expires 2026-12-15)";
+        "1 batches raw writes within each ordered table. check audits descriptor sync (#537, expires 2026-12-15)";
     DEPTH_TWIN_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: limits writable depth twins to mip 0 and identity shader mappings (#528, expires 7 days after merge)";
     DEPTH_TWINS: Bool = "on", Gpu, KillSwitch, UnlessZero,

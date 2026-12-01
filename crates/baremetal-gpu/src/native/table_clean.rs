@@ -1,6 +1,6 @@
 //! Clean tables are valid only while preparing one submission. Plain title stores have no
 //! notification; the next submission must read the records again, even with unchanged epochs.
-use std::{cell::{Cell, RefCell}, collections::HashMap, ops::Range};
+use std::{cell::{Cell, RefCell}, collections::HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Dependencies {
@@ -11,15 +11,10 @@ pub(super) struct Dependencies {
 
 pub(super) type Table = (u64, *const (), usize, usize); // title address, heap identity, first, end
 
-enum Coverage {
-    Full,
-    Partial(Range<usize>),
-}
-
 #[derive(Default)]
 pub(super) struct CleanTables {
     active: Cell<bool>,
-    entries: RefCell<HashMap<Table, (Dependencies, Coverage)>>,
+    entries: RefCell<HashMap<Table, Dependencies>>,
 }
 
 pub(super) struct Preparation<'a>(&'a CleanTables);
@@ -39,27 +34,11 @@ impl CleanTables {
     }
 
     pub fn contains(&self, table: Table, dependencies: Dependencies) -> bool {
-        self.active.get() && self.entries.borrow().get(&table).is_some_and(
-            |(saved, coverage)| *saved == dependencies && matches!(coverage, Coverage::Full),
-        )
+        self.active.get() && self.entries.borrow().get(&table) == Some(&dependencies)
     }
 
     pub fn mark(&self, table: Table, dependencies: Dependencies) {
-        if self.active.get() { self.entries.borrow_mut().insert(table, (dependencies, Coverage::Full)); }
-    }
-
-    pub fn mark_partial(&self, table: Table, dependencies: Dependencies, ordered: Range<usize>) {
-        if self.active.get() {
-            self.entries.borrow_mut().insert(table, (dependencies, Coverage::Partial(ordered)));
-        }
-    }
-
-    pub fn ordered_slots(&self, table: Table, dependencies: Dependencies) -> Option<Range<usize>> {
-        let entries = self.entries.borrow();
-        match entries.get(&table) {
-            Some((saved, Coverage::Partial(ordered))) if *saved == dependencies => Some(ordered.clone()),
-            _ => None,
-        }
+        if self.active.get() { self.entries.borrow_mut().insert(table, dependencies); }
     }
 
     pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
@@ -100,12 +79,6 @@ mod tests {
                 assert!(!clean.contains(table, deps));
             }
             clean.mark(table, deps);
-            clean.mark_partial(table, deps, 2..3);
-            assert!(!clean.contains(table, deps));
-            assert_eq!(clean.ordered_slots(table, deps), Some(2..3));
-            assert_eq!(clean.ordered_slots(table, Dependencies { memory: 2, ..deps }), None);
-            clean.invalidate(100, 8, 9);
-            assert_eq!(clean.ordered_slots(table, deps), None);
             clean.mark(table, deps);
         }
         assert!(!clean.contains(table, deps));

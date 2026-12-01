@@ -2351,18 +2351,26 @@ fn batch_sync_handles_overlapping_tables_and_leaves_texture_mirrors_ordered() {
 
     let _scope = host.clean_tables.begin(true);
     host.batch_tables(&[&list]);
-    assert!(table_clean_now(&host, &heap, 0, 16));
-    assert!(!table_clean_now(&host, &heap, 8, 24));
-    assert!(table_clean_now(&host, &shorter, 0, 4));
-    assert_eq!(shorter.heap.borrow().len(), 4, "shared title address, distinct backend heap");
-    assert_eq!(host.backend.writes.get(), 27, "each plain slot in each heap union writes once");
-    assert!(!heap.heap.borrow().contains_key(&20), "the changed texture stays ordered");
-    for cmd in &list.cmds {
+    assert_eq!(host.backend.writes.get(), 0, "future tables have no visible writes");
+    for (index, cmd) in list.cmds.iter().enumerate() {
         let Cmd::Dispatch { root, .. } = cmd else { unreachable!() };
+        if index == 1 {
+            // The later table must still read a plain rewrite at its first ordered use.
+            record(heap.start + 17 * 32, View::Constant(0x7000_2800, 16));
+        }
         host.remirror_tables(root, None);
+        if index == 0 {
+            assert!(!heap.heap.borrow().contains_key(&17));
+            assert!(!heap.heap.borrow().contains_key(&20));
+        }
     }
+    assert_eq!(shorter.heap.borrow().len(), 4, "shared title address, distinct backend heap");
     assert_eq!(host.backend.writes.get(), 28);
+    assert_eq!(heap.heap.borrow()[&17], (0x3000_2800, 16));
     assert_eq!(heap.heap.borrow()[&20], (42, u32::MAX));
+    host.register_texture(image, &Rc::new(43));
+    host.remirror_tables(&[Some(Root::Table(heap.clone(), 8))], None);
+    assert_eq!(heap.heap.borrow()[&20], (43, u32::MAX), "an unchanged record follows its replacement");
     assert!(!heap.heap.borrow().contains_key(&24), "outside the union");
     host.drop_heap(heap.start);
     assert!(!table_clean_now(&host, &heap, 0, 16));
@@ -2434,12 +2442,7 @@ fn batch_sync_keeps_a_materialized_typed_slot_ordered() {
         let before = host.backend.writes.get();
         let mut check = host.batch_tables(&[&list]);
         let Cmd::Dispatch { root, .. } = &list.cmds[0] else { unreachable!() };
-        if mode == descriptor_batch::Mode::On {
-            let table = (heap.start, Rc::as_ptr(&heap).cast(), 8, 24);
-            let ordered = host.clean_tables.ordered_slots(table, host.batch_dependencies()).unwrap();
-            assert_eq!(check.ordered_slots(table.1, ordered), &[typed]);
-            assert_eq!(host.backend.writes.get() - before, 23, "the rest of the union is batched");
-        }
+        assert_eq!(host.backend.writes.get(), before, "the union publishes nothing");
         check.sync_tables(&host, root, None);
         // A plain store into a later table does not notify the host. The backing bytes and
         // size stay the same, but the ordered scan must remove the texture-buffer view.
