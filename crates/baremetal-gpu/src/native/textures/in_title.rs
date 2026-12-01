@@ -10,7 +10,7 @@
 //! does not watch it, and a remap of its memory makes it again over the new pages.
 
 use super::super::title::Title;
-use super::{TextureInfo, RENDER_TARGET};
+use super::{RENDER_TARGET, TextureInfo};
 use crate::native::host::DescriptorBackend;
 use baremetal_backend::resources::{PresentBackend, TexDim, TextureDesc};
 use std::rc::Rc;
@@ -20,7 +20,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// single-level 2D colour target of one sample in an uncompressed format, all of whose memory
     /// lies in one pool at an address and with a row pitch the backend can show as a linear texture,
     /// the linear rows fitting the title's size. Its row pitch with it; `None` makes a copy.
-    pub(super) fn over_title_memory(&self, info: &TextureInfo, desc: &TextureDesc, dropped: usize) -> Option<(Rc<B::Texture>, usize)> {
+    pub(super) fn over_title_memory(
+        &self,
+        info: &TextureInfo,
+        desc: &TextureDesc,
+        dropped: usize,
+    ) -> Option<(Rc<B::Texture>, usize)> {
         let (block, bytes) = desc.format.block();
         if dropped != 0
             || info.flags & RENDER_TARGET == 0
@@ -41,7 +46,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             return None;
         }
         let buffer = self.host.pool_buffer(pool.id, pool.base, pool.len).ok()?;
-        match self.host.backend.create_texture_over_memory(&buffer, at, desc, pitch) {
+        match self
+            .host
+            .backend
+            .create_texture_over_memory(&buffer, at, desc, pitch)
+        {
             Ok(t) => Some((Rc::new(t), pitch)),
             Err(e) => {
                 tracing::debug!(error = %e, ?desc, "a render target could not be made over its title memory; copied");
@@ -52,7 +61,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
     /// Whether `key`'s host texture is its own title memory (`BAREMETAL_TARGETS_IN_TITLE`).
     pub(crate) fn in_title(&self, key: usize) -> bool {
-        self.textures.get(&key).is_some_and(|t| t.in_title.is_some())
+        self.textures
+            .get(&key)
+            .is_some_and(|t| t.in_title.is_some())
     }
 
     /// The row pitch of `key`'s texture over its title memory.
@@ -66,5 +77,4 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     pub(crate) fn copy_bytes(&self) -> u64 {
         self.budget.live
     }
-
 }

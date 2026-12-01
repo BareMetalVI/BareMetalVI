@@ -380,7 +380,7 @@ super::switches! {
     TABLE_CLEAN: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
     TARGETS_IN_TITLE: Bool = "off", Gpu, Experimental, Number,
-        "Makes single-level 2D colour render targets over their own title memory, with no host copy (#500)";
+        "#500, ends 14 days after merge: makes single-level 2D colour render targets over their own title memory, with no host copy";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
