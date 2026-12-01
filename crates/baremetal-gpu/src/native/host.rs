@@ -3029,7 +3029,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let (Ok(View::Placed(false, old_res, old_desc)), Ok(View::Placed(false, res, desc))) =
             (views.get(stamp.record), views.get(record))
         else { return false };
-        if res[0] <= 1 || res != old_res || desc[..10] != old_desc[..10] {
+        // The placed key also ignores resource-description padding.
+        if res[0] <= 1 || res[0] != old_res[0] || res[2..13] != old_res[2..13] || desc[..10] != old_desc[..10] {
             return false;
         }
         let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
@@ -5984,6 +5985,8 @@ fn compatible_placed_srv_survives_until_its_replacement_is_registered() {
     let object = crate::resource::test_texture_at(0x40_0000, (16, 16), 1, 28, baremetal_formats::texture::Swizzle::LINEAR.0, 0);
     let words = crate::resource::texture_desc(object).unwrap();
     let view = |address: u64, unordered| {
+        let mut words = words;
+        words[1] = address as u32;
         let mut d = [0u32; 16];
         (d[0], d[1], d[5], d[10], d[11]) = (28, 4, 1, address as u32, (address >> 32) as u32);
         if unordered {

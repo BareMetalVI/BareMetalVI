@@ -234,7 +234,7 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
 pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32], pixel_reads: Option<(u32, u64)>) -> bool {
     let o = Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{o:?}"));
+    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, o)));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (container, rect, extra, copy_params, pixel_reads, o);
@@ -251,7 +251,7 @@ pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, St
 pub fn targets_cached(container: &[u8], integer: u8) -> bool {
     let o = Options { integer_targets: integer, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{o:?}"));
+    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, o)));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (container, o);
