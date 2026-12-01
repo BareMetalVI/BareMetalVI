@@ -1697,8 +1697,8 @@ fn check_present_order(held: bool) {
 #[test]
 fn a_target_the_host_cannot_make_does_not_shift_the_ones_after_it() {
     let Some(pool) = pool(9201, 4) else { return };
-    // 12 (R16G16B16A16_UINT) has no host texture; 28 is R8G8B8A8_UNORM.
-    let gone = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 12, Swizzle::SW_64KB_R_X.0, 1);
+    // 88 (B8G8R8X8_UNORM) has no host texture; 28 is R8G8B8A8_UNORM.
+    let gone = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 88, Swizzle::SW_64KB_R_X.0, 1);
     let good = crate::resource::test_texture_at(pool.va(0x2000), (16, 16), 1, 28, Swizzle::SW_64KB_R_X.0, 1);
     // Two view handles, 64 bytes apart, as a title's own descriptor memory holds them.
     let mut slots = vec![0u64; 16];
@@ -2810,6 +2810,7 @@ fn unordered_clear_keeps_pixels_outside_the_requested_mip_slices_and_rect() {
             let texture = title.texture_of(key).unwrap();
             // Model data written by an earlier GPU operation. A new UAV-only
             // texture would still take its first upload from title memory.
+            title.sync_dirty();
             title.gpu_written(key);
             for layer in 0..3 {
                 for mip in 0..2 {

@@ -4242,8 +4242,23 @@ fn flow_dxgi_format(format: baremetal_backend::resources::Format) -> u32 {
         Bgr5a1Unorm => 86,
         Abgr4Unorm => 115,
         Bc6hSigned => 96,
-        // Formats only buffer views use have no texture statistics.
-        _ => 0,
+        Rgba16Uint => 12,
+        Rgb10a2Uint => 25,
+        Rgba8Snorm => 31,
+        Rg16Snorm => 37,
+        R16Snorm => 58,
+        R8Snorm => 63,
+        Rgba32Sint => 4,
+        Rgba16Sint => 14,
+        Rg32Sint => 18,
+        Rgba8Sint => 32,
+        Rg16Sint => 38,
+        R32Sint => 43,
+        Rg8Sint => 52,
+        R16Sint => 59,
+        R8Sint => 64,
+        Bc4Snorm => 81,
+        Bc5Snorm => 84,
     }
 }
 

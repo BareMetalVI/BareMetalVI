@@ -766,6 +766,7 @@ pub(super) fn typed_buffer<T>(
         43 => Format::R32Uint,
         58 => Format::R16Snorm,
         63 => Format::R8Snorm,
+        14 | 32 | 38 | 52 | 59 | 64 | 81 | 84 => return None,
         _ => format(dxgi)?,
     };
     Some((fmt, writable, true))
@@ -1400,8 +1401,6 @@ mod tests {
         assert_eq!(super::typed_buffer(&uav(0, 12, 0), &resources), None);
         assert_eq!(super::typed_buffer(&uav(41, 0, FLAG_RAW), &resources), None);
         assert_eq!(super::typed_buffer(&View::Constant(0x1000, 256), &resources), None);
-        // Typed-buffer-only DXGI formats decode on buffers without turning into texture formats.
-        assert_eq!(super::format(12), None);
         assert_eq!(
             super::typed_buffer(&uav(12, 0, 0), &resources),
             Some((Format::Rgba16Uint, true, true))

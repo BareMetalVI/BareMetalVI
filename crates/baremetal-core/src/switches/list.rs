@@ -332,7 +332,7 @@ super::switches! {
     RTV_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables layered and same-family color attachment views (#528, expires 7 days after merge)";
     SAMPLER_REDUCTION: Bool = "off", Gpu, Experimental, OnlyOne,
-        "1: use Metal minimum and maximum reduction for fully linear dynamic samplers on Apple10 and newer (#528, expires 14 days after merge)";
+        "1: Apple10+ min/max reduction for fully linear dynamic samplers (#528, expires 14 days after merge)";
     SCAN_TARGETS: Bool = "off", Gpu, Experimental, SetNotEmptyNotZero,
         "The texture scanner also reads render targets, as it did before";
     SKIP_DRAWS: List = "unset", Gpu, Diagnostic, Value,
@@ -466,7 +466,7 @@ super::switches! {
     TRACE_XMEM_PROTECT: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection";
     UAV_CLEAR_REGIONS: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0: restores full-level UAV clears at slice zero and skips UAV-only color targets (#528, expires 7 days after merge)";
+        "0: restore whole-level slice-zero UAV clears for render targets only (#528, expires 7 days after merge)";
     UAV_DECLARED_ONLY: Bool = "off", Gpu, Experimental, Number,
         "A dispatch marks GPU-written only the table entries its shader declares, not at least 16";
     VOLUME_UAV_RANGE: Bool = "off", Gpu, Experimental, OnlyOne,
