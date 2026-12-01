@@ -1170,7 +1170,7 @@ impl<'a> Lanes<'a> {
             if let Fields::Valu(v) = &inst.fields
                 && inst.name() == "v_readlane_b32"
                 && let [Operand::Vector { reg, .. }, lane] = v.src[..]
-                && let Some(lane) = lane_of(lane)
+                && let Some(lane) = lane_of(lane, p.wave64)
                 && let Some(spill) = inst.read(Reg::V(reg))
                 && let Some(s) = l.spilled(spill, lane, &mut Vec::new()).ok().flatten().or_else(|| {
                     spill_copies.then(|| l.spilled_copies(spill, lane)).flatten()
@@ -1221,7 +1221,7 @@ impl<'a> Lanes<'a> {
         if inst.name() != "v_writelane_b32" {
             return Err(());
         }
-        if lane_of(*at).ok_or(())? != lane {
+        if lane_of(*at, self.p.wave64).ok_or(())? != lane {
             return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, seen);
         }
         match *value {
