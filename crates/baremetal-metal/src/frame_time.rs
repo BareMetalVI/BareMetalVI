@@ -112,6 +112,8 @@ metrics! {
     SetCommit => ("set_commit", Ms),
     SafeReads => ("safe_reads", Count),
     SafeRead => ("safe_read", Ms),
+    PlainReads => ("plain_reads", Count),
+    KernelReads => ("kernel_reads", Count),
     ListFallback => ("list_fallback", Count),
     ListLocal => ("list_local", Count),
     MirrorBatches => ("mirror_batches", Count),

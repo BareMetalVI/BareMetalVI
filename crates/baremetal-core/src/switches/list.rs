@@ -331,6 +331,8 @@ super::switches! {
         "Reads a placed texture description again at the next submission when its memory differs from the host copy";
     PLACED_SHARE: Bool = "off", Gpu, Experimental, Number,
         "A placed view over GPU-written texture memory shows that texture when one host texture can show both";
+    PLAIN_READS: Bool = "off", Gpu, Experimental, Number,
+        "Read small ranges through the pool's own mapping when possible (#704, review by 2026-12-15)";
     PRESENT_COMPOSITE: Bool = "off", Gpu, Deprecated, Number,
         "Composites the overlay plane over the picture in a compute pass at present (Windows host only)";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,
@@ -383,6 +385,8 @@ super::switches! {
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
+    TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,
+        "Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15)";
     TEXTURE_KEEP_PLACED_SRV: Bool = "off", Gpu, Experimental, OnlyOne,
         "Keeps a compatible placed texture SRV until its evicted replacement is ready (#627)";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
@@ -589,6 +593,8 @@ super::switches! {
         "Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08)";
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
+    SHADER_OPT: Int = "0", Shader, Experimental, Value,
+        "Bit 64 groups raw loads. Bit 128 folds exact quad swaps (#627, review by 2026-12-15)";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,
         "Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register";
     TRACE_CONSOLE_FLOW: Bool = "off", Shader, Diagnostic, Set,
