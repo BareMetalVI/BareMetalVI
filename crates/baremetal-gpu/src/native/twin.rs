@@ -124,7 +124,7 @@ impl<B: GraphicsBackend> Twin<B> {
                 let buffer = (&self.scratch, unsafe { self.base.add(p.at) }.cast_const());
                 let (row_pitch, len) = (w * p.bytes, w * h * p.bytes);
                 let depth = BlitOp::CopyDepthPlane {
-                    texture: &self.depth,
+                    texture: self.depth.as_ref(),
                     mip,
                     stencil: i == 1,
                     to_texture: to_depth,
@@ -134,7 +134,7 @@ impl<B: GraphicsBackend> Twin<B> {
                 };
                 if to_depth {
                     ops.push(BlitOp::CopyTextureToBuffer {
-                        src: &p.texture,
+                        src: p.texture.as_ref(),
                         src_mip: mip,
                         src_slice: 0,
                         src_origin: [0; 3],
@@ -153,7 +153,7 @@ impl<B: GraphicsBackend> Twin<B> {
                         row_pitch,
                         slice_pitch: len,
                         size: [w, h, 1],
-                        dst: &p.texture,
+                        dst: p.texture.as_ref(),
                         dst_mip: mip,
                         dst_slice: 0,
                         dst_origin: [0; 3],
