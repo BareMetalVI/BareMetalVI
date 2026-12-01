@@ -104,7 +104,7 @@ fn program(access: Access, integer: bool) -> NativeProgram {
             w.extend(image(0, 4, 0, 24, 0, if integer { 1 } else { 15 })); // image_load
         }
         w.push(0xbf8c_3f70); // s_waitcnt vmcnt(0)
-        w.extend([0xe07c_1000, 0x8004_0408]); // buffer_store_dwordx4 v[4:7], v8, s[16:19], 0 offen
+        w.extend([0xe078_1000, 0x8004_0408]); // buffer_store_dwordx4 v[4:7], v8, s[16:19], 0 offen
     }
     w.push(0xbf81_0000);
     let param = |root, user_data, sgprs, slot| RootParam {
@@ -420,7 +420,6 @@ fn check_read(access: Access, format: u32, mip: u32) -> bool {
 }
 
 #[test]
-#[ignore = "new and not yet understood: channel 3 of a DXGI 24 load reads an unwritten value in this test (2026-11-27); stores pass"]
 fn a_compute_load_reads_every_slice_of_a_3d_texture() {
     for access in [Access::LoadSrv, Access::LoadUav] {
         for format in FORMATS {
@@ -434,7 +433,6 @@ fn a_compute_load_reads_every_slice_of_a_3d_texture() {
 }
 
 #[test]
-#[ignore = "new and not yet understood: channel 3 of a DXGI 24 load reads an unwritten value in this test (2026-11-27); stores pass"]
 fn a_compute_sample_of_a_3d_texture_reaches_every_slice() {
     // Include R32_UINT as a value test too: the current sampleLevel lowering is float-typed,
     // so this checks whether MSC preserves integer bits on that path. Do not treat successful
