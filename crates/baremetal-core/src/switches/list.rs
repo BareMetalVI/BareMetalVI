@@ -123,6 +123,8 @@ super::switches! {
         "Internal: the pid the audio recorder child records; the parent process sets it (Windows host only)";
     DSTORAGE_LOG: Bool = "off", Hle, Diagnostic, Set,
         "Logs DirectStorage staging bytes and per-lane queue counts every 3 s";
+    DSTORAGE_REUSE_FILE_INPUT: Bool = "off", Hle, Experimental, OnlyOne,
+        "Reuse up to 64 KiB of compressed file input per DirectStorage worker (#627; expires 2026-12-15)";
     DUMP_BCPACK: String = "unset", Hle, Diagnostic, Value,
         "Directory: writes the first 400 BC1/3/4/5 BCPack chunks, packed and as decoded";
     DUMP_DSP: String = "unset", Hle, Diagnostic, Value,
