@@ -261,6 +261,8 @@ super::switches! {
         "0 records binds under the title lock again instead of in the list-local path";
     LIST_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores list recording under the title lock instead of the list-local path";
+    LOAD_BEFORE_WRITE: Bool = "on", Gpu, KillSwitch, Number,
+        "A GPU-writable texture made after a submission's sync takes its first upload before that submission's work";
     MAGENTA: Bool = "off", Gpu, Diagnostic, Set,
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
     MESH_FIT: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -451,6 +453,10 @@ super::switches! {
         "Warns on every list value write, memory-value wait and ExecuteCommandLists submission";
     TRACE_XMEM_PROTECT: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection";
+    UAV_DECLARED_ONLY: Bool = "off", Gpu, Experimental, Number,
+        "A dispatch marks GPU-written only the table entries its shader declares, not at least 16";
+    WRITTEN_BEFORE_SYNC: Bool = "off", Gpu, Experimental, Number,
+        "Textures earlier dispatches wrote stop taking title memory before the next sync, not after it";
 
     // Metal
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,
