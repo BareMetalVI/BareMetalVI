@@ -331,6 +331,8 @@ super::switches! {
         "Reads a placed texture description again at the next submission when its memory differs from the host copy";
     PLACED_SHARE: Bool = "off", Gpu, Experimental, Number,
         "A placed view over GPU-written texture memory shows that texture when one host texture can show both";
+    PLAIN_READS: Bool = "off", Gpu, Experimental, Number,
+        "Read small ranges through the pool's own mapping when possible (#704, review by 2026-12-15)";
     PRESENT_COMPOSITE: Bool = "off", Gpu, Deprecated, Number,
         "Composites the overlay plane over the picture in a compute pass at present (Windows host only)";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,
