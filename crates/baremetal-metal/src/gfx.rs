@@ -2502,11 +2502,8 @@ impl GraphicsBackend for Metal {
             }
             Order::new(&self.dev, fence_on_barrier)
         });
-        // A queue the host does not order (no residency sets) has its order event too, raised
-        // only by a submission that held its signals behind refused fills Metal would not
-        // re-encode (below): Metal's hazard tracking orders this command buffer after that one's
-        // GPU work, not after its completion handler writes those fills, so it waits for the
-        // event. Nothing held, the count stays 0 and nothing is waited for.
+        // An unordered queue's order event is raised only after held refused fills (below), which
+        // its next command buffer must follow (#478); until then the count is 0, no wait.
         if !set_on_queue && queue.3.get() > 0 {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
@@ -2524,10 +2521,9 @@ impl GraphicsBackend for Metal {
         // order — after the submission's earlier passes, before its fence signals — and a queue
         // waiting on the fence or polling the memory value must see it there. Paying it on the
         // CPU at submit time instead lets a waiting queue go on before this command buffer's
-        // earlier GPU passes have run. A blit fill needs no attachments or pipeline, so only a
-        // command buffer with no blit encoder refuses the re-encode; its fills are then held, with
-        // the signals after them, for the completion handler (below). Copies are not re-encoded
-        // (a copy may have partly run, and its source may have changed since — see `Owed::of`).
+        // earlier GPU passes have run; a re-encode refused for want of a blit encoder is held for
+        // the completion handler (below, #478). Copies are not re-encoded (a copy may have partly
+        // run, and its source may have changed since — see `Owed::of`).
         let mut refused_fills: Vec<BlitOp<'_, Metal>> = Vec::new();
         fn take_fills<'a>(ops: &[BlitOp<'a, Metal>]) -> Vec<BlitOp<'a, Metal>> {
             ops.iter()
@@ -2624,9 +2620,8 @@ impl GraphicsBackend for Metal {
                 && n + 1 < work.passes.len()
             {
                 let piece = ((n + 1) / per) as u64;
-                // This piece's refused fills first, then its piece event (#80, GPU order). Fills
-                // Metal refuses to re-encode hold the piece event off the GPU: the piece's
-                // completion writes them, then raises it (see the last piece below).
+                // This piece's refused fills first, then its piece event (#80, GPU order); fills
+                // Metal will not re-encode hold it for the piece's completion (#478).
                 let held = !refused_fills.is_empty()
                     && self.encode_blit(&cb, &refused_fills, order).is_err();
                 let owed = if held {
@@ -2702,14 +2697,9 @@ impl GraphicsBackend for Metal {
         }
         // The refused passes' fills, in the GPU's order: after the passes that ran (the order
         // fence above orders each encoder after the one before), before the queue's order event
-        // and this command buffer's fence signals, which encode after this. An event signal covers
-        // only the work encoded before it, and the queue's next command buffer waits for nothing
-        // but the order event: signalled first, it could start before these fills land (#478).
-        // Metal can refuse the re-encode too (no blit encoder, most likely again for the command
-        // buffer that refused the pass). The fills are then held with the order event and the
-        // fence signals, none encoded on the GPU: the completion handler writes them on the CPU
-        // once this command buffer's passes have run, then raises the events (`Owed`'s refund).
-        // Signalled on the GPU anyway, a waiter would read a value the fills never wrote.
+        // and the fence signals, which a next command buffer may wait for alone (#478). If Metal
+        // refuses the re-encode, fills and events are held for the completion handler (`Owed`'s
+        // refund), none signalled on the GPU.
         let held =
             !refused_fills.is_empty() && self.encode_blit(&cb, &refused_fills, order).is_err();
         if set_on_queue && !held {
@@ -2719,10 +2709,8 @@ impl GraphicsBackend for Metal {
         if set_on_queue {
             events.push((queue.2.clone(), queue.3.get()));
         } else if held {
-            // A queue the host does not order: its next command buffer is ordered after this
-            // one's GPU work only, and would read (then write) the fills' words before the
-            // completion handler writes them. So it waits for the queue's order event (see the
-            // top), which the handler raises after the fills.
+            // An unordered queue: its next command buffer waits for this order event, which the
+            // handler raises after the fills (see the top, #478).
             let n = queue.3.get() + 1;
             queue.3.set(n);
             events.push((queue.2.clone(), n));
@@ -2749,9 +2737,8 @@ impl GraphicsBackend for Metal {
             }
         }
         let owed = if held {
-            // Only in the refund: a failed command buffer's recovery then writes the fills
-            // before it raises any of them. The refund's payment logs those signals, so the
-            // recovery's own line counts none.
+            // Only in the refund, so a failed command buffer's recovery writes the fills first;
+            // the refund's payment logs the signals, the recovery's line none.
             let owed = Owed::of(Vec::new(), &work.passes[first..], 0);
             owed.attach_refund(std::mem::take(&mut refused_fills), events);
             owed
@@ -2859,8 +2846,7 @@ impl GraphicsBackend for Metal {
                 }
                 owed.recover();
             }
-            // What the GPU could not take (fills whose re-encode was refused, then the events
-            // held behind them): paid once this command buffer's passes have run, failed or not.
+            // Fills the GPU could not take, then the events behind them, failed or not (#478).
             owed.completed.store(true, std::sync::atomic::Ordering::Release);
             owed.pay_refund();
         });
