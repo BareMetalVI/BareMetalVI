@@ -105,6 +105,8 @@ jobs:
         run: /bin/bash tools/macos/tests/msc-check.sh
       - name: build-native-probe.sh names a missing cross tool (Bash 3.2)
         run: /bin/bash tools/macos/tests/probe-prerequisites.sh
+      - name: bench.sh passes a scene's keys file (Bash 3.2)
+        run: /bin/bash tools/macos/tests/bench-keys.sh
       - name: Run-log summary self-test (Bash 3.2)
         run: /bin/bash tools/macos/run-summary.sh --self-test
       - name: Run-log summary --compare (Bash 3.2)
