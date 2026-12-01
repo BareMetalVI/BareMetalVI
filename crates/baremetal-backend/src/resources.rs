@@ -836,6 +836,7 @@ pub enum AmbientStage {
     Keep,
     Raise,
     Air,
+    Alpha,
     Hold,
 }
 
@@ -850,6 +851,7 @@ impl AmbientStage {
             Self::Keep => "ambient_keep",
             Self::Raise => "ambient_raise",
             Self::Air => "ambient_air",
+            Self::Alpha => "ambient_alpha",
             Self::Hold => "ambient_hold",
         }
     }
@@ -868,6 +870,7 @@ pub struct AmbientPass<T> {
 pub enum AmbientConstants {
     Constant([u32; 17]),
     Estimate([u32; 29]),
+    VolumeScale([u32; 1]),
 }
 
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
