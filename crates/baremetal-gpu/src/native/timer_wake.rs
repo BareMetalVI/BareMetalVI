@@ -12,8 +12,8 @@ static MODE: AtomicU8 = AtomicU8::new(IDLE);
 static THREAD: OnceLock<Thread> = OnceLock::new();
 
 pub(super) fn enabled() -> bool {
-    use baremetal_core::switches::{TIMER_COMPLETION_WAKE, TIMER_IDLE};
-    baremetal_core::switch_on!(TIMER_COMPLETION_WAKE) && baremetal_core::switch_on!(TIMER_IDLE)
+    baremetal_core::switch_on!(baremetal_core::switches::TIMER_COMPLETION_WAKE)
+        && baremetal_core::switch_on!(baremetal_core::switches::TIMER_IDLE)
 }
 
 pub(super) fn install() {
