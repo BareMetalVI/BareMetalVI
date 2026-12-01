@@ -384,6 +384,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) hot_cursor: usize,
     /// The frame the probes last ran in and the time they took in it (`BAREMETAL_PROBE_PER_FRAME`).
     pub(super) probe_frame: (u64, std::time::Duration),
+    /// The frame whose one round of probes was taken (`BAREMETAL_PROBE_ONCE_A_FRAME`).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) probe_round_frame: u64,
     /// Keys of textures whose last upload was blank, probed after `hot_keys` until written.
     pub(super) blank_keys: Vec<usize>,
     pub(super) blank_cursor: usize,
@@ -553,6 +556,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             hot_keys: Vec::new(),
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
+            probe_round_frame: u64::MAX,
             blank_keys: Vec::new(),
             blank_cursor: 0,
             glyph_keys: Vec::new(),
