@@ -38,9 +38,8 @@ cargo xtask policy
 1. CI must pass on the merged result. One human merges, never the author.
 2. Never merge over CHANGES_REQUESTED; read every review comment.
 3. One issue per pull request, and at most 400 changed non-test lines. Larger work is a stack, landed bottom-up.
-4. At most 3 open pull requests per human (their agents included, drafts too), and at most 1 of those touching each of `glue.rs`, `textures.rs`, `gfx.rs` and `native/host.rs`.
-5. Until those files are split, a pull request may add at most 50 net non-test lines to any of them. New code goes in a new module.
-6. No recreated pull requests and no history rewrites. A draft idle for 7 days is closed; the branch stays.
+4. Until `glue.rs`, `textures.rs`, `gfx.rs` and `native/host.rs` are split, a pull request may add at most 50 net non-test lines to any of them. New code goes in a new module.
+5. No recreated pull requests and no history rewrites. A draft idle for 7 days is closed; the branch stays.
 
 ### Evidence
 
