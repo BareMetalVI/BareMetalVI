@@ -893,6 +893,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         !self.held.is_empty() || !self.requested.is_empty() || self.back.has_pending() || self.host.holds_fills()
     }
 
+    /// Work that can become ready without a Metal callback keeps the short retry.
+    #[cfg(target_os = "macos")]
+    pub(super) fn timer_poll_needed(&self) -> bool {
+        self.held.has_polling_head() || !self.unmade.waits.is_empty() || self.host.holds_fills()
+    }
+
     /// Runs the heads of held queues that may run, until none can.
     pub fn pump(&mut self) {
         #[cfg(target_os = "macos")]
@@ -1295,6 +1301,7 @@ mod timer_cpu_tests {
         assert!(!t.timer_needed());
         t.signal_queue(1, 2, 0, 3);
         assert!(t.timer_needed(), "submission is not completion");
+        assert!(!t.timer_poll_needed(), "a committed signal can wake on completion");
         t.completed();
         assert!(t.timer_needed());
         let f = t.fence(2, 0).unwrap();
@@ -1302,7 +1309,8 @@ mod timer_cpu_tests {
         assert_eq!(t.completed(), vec![(2, 3)]);
         assert!(!t.timer_needed());
         t.wait_queue(1, 2, 0, 4);
-        assert!(t.timer_needed(), "memory/fence waits must keep polling");
+        assert!(t.timer_needed(), "a fence wait must keep the timer active");
+        assert!(!t.timer_poll_needed(), "a made fence wait also wakes on completion");
         t.signal_cpu(2, 0, 4);
         t.completed();
         assert!(!t.timer_needed());

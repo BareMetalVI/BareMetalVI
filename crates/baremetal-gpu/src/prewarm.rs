@@ -111,6 +111,31 @@ impl FrameBudget {
     }
 }
 
+/// The remaining wall time since the frame first asked for a non-screen graphics pipeline.
+#[cfg(target_os = "macos")]
+pub(crate) fn graphics_compile_wait(screen: bool, ordinary: Duration) -> Duration {
+    use std::sync::{Mutex, OnceLock};
+    static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
+    static FRAME: Mutex<FrameBudget> = Mutex::new(FrameBudget::new());
+    let limit = *LIMIT.get_or_init(|| {
+        baremetal_core::switches::GRAPHICS_BUDGET_MS.var().ok()?.trim().parse::<u64>()
+            .ok().map(Duration::from_millis)
+    });
+    let frame = crate::frame::current();
+    if let Some(limit) = limit
+        && graphics_budget_applies(screen, frame)
+    {
+        let left = FRAME.lock().unwrap_or_else(|e| e.into_inner()).left(frame, Instant::now(), limit);
+        return ordinary.min(left);
+    }
+    ordinary
+}
+
+#[cfg(target_os = "macos")]
+fn graphics_budget_applies(screen: bool, frame: u64) -> bool {
+    !screen && frame >= 300
+}
+
 /// Two queues: the shaders earlier runs bound first, then the others.
 pub(crate) struct Queue<T> {
     lists: Mutex<(VecDeque<T>, VecDeque<T>)>,
@@ -323,6 +348,21 @@ mod tests {
         q.push("c", false);
         q.push("d", true);
         assert_eq!([q.pop(), q.pop(), q.pop(), q.pop()], ["b", "d", "a", "c"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn graphics_budget_leaves_screen_passes_and_startup_alone() {
+        assert!(!graphics_budget_applies(false, 299));
+        assert!(!graphics_budget_applies(true, 300));
+        assert!(graphics_budget_applies(false, 300));
+        let mut budget = FrameBudget::new();
+        let now = Instant::now();
+        let limit = Duration::from_millis(25);
+        assert_eq!(budget.left(300, now, limit), limit);
+        assert_eq!(budget.left(300, now + Duration::from_millis(19), limit), Duration::from_millis(6));
+        assert_eq!(budget.left(300, now + limit, limit), Duration::ZERO);
+        assert_eq!(budget.left(301, now + limit, limit), limit);
     }
 
     #[test]

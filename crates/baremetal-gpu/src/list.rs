@@ -689,14 +689,31 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+#[cfg(target_os = "macos")]
+fn native_barrier_orders(b: &Barrier, elide_read_only: bool) -> bool {
+    const BEGIN_ONLY: u32 = 1;
+    // D3D12_RESOURCE_STATES: vertex/constant, index, depth, shader resource,
+    // indirect argument, copy source and resolve source.
+    const READ_ONLY: u32 = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000;
+    if b.kind != 0 {
+        return true;
+    }
+    if b.flags & BEGIN_ONLY != 0 {
+        return false;
+    }
+    let read_only = |state: u32| state != 0 && state & !READ_ONLY == 0;
+    !elide_read_only || b.flags != 0 || !read_only((b.second >> 32) as u32) || !read_only(b.last as u32)
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(target_os = "macos")]
     if count > 0 && !barriers.is_null() {
-        const BEGIN_ONLY: u32 = 1;
+        static ELIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let elide = *ELIDE.get_or_init(|| baremetal_core::switches::BARRIER_LEGACY_READ_ONLY.on());
         // SAFETY: the title passes `count` barriers.
         let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        if slice.iter().any(|b| !(b.kind == 0 && b.flags & BEGIN_ONLY != 0)) {
+        if slice.iter().any(|b| native_barrier_orders(b, elide)) {
             crate::native::glue::barrier(this);
         }
     }
@@ -2941,6 +2958,23 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn optional_legacy_barrier_elision_keeps_hazards_and_split_ends() {
+        let read = Barrier { kind: 0, flags: 0, first: std::ptr::null(), second: 0x82u64 << 32, last: 0x200 };
+        assert!(native_barrier_orders(&read, false));
+        assert!(!native_barrier_orders(&read, true));
+        for flags in [1, 2, 4] {
+            assert_eq!(native_barrier_orders(&Barrier { flags, ..read }, true), flags != 1);
+        }
+        for state in [0, 4, 8, 0x10, 0x100, 0x400, 0x1000, 0x400000, 0x80000000] {
+            assert!(native_barrier_orders(&Barrier { last: state, ..read }, true));
+            assert!(native_barrier_orders(&Barrier { second: state << 32, ..read }, true));
+        }
+        assert!(native_barrier_orders(&Barrier { kind: 1, ..read }, true));
+        assert!(native_barrier_orders(&UAV_BARRIER, true));
     }
 
     #[cfg(target_os = "macos")]

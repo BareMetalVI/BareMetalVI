@@ -175,6 +175,8 @@ super::switches! {
         "Before draws that index heap textures from constants, makes, shows and reads those textures; 0 turns off";
     BARRIER_FENCE: Enum = "unset", Gpu, Experimental, Value,
         "Form of LDS+UAV group barriers: combined, lds or split; unset or empty keeps the translator's own";
+    BARRIER_LEGACY_READ_ONLY: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Elides legacy barriers between read-only resource states on the native Metal path (#627)";
     BARRIER_OWNERSHIP: Bool = "off", Gpu, Experimental, Number,
         "Enhanced texture barriers from UNDEFINED or with DISCARD mark the texture GPU-owned, so no stale upload";
     BIAS_AS_GRADIENTS: Enum = "auto", Gpu, Deprecated, Value,
@@ -261,6 +263,8 @@ super::switches! {
         "Runs and times each list of a submission alone and logs slow ones with their commands (Windows host only)";
     GUESS_BLEND_ONLY: Bool = "off", Gpu, Diagnostic, Set,
         "Guessed pipeline state takes only the blend from the register image; the rest stays guessed", requires GUESS_GRAPHICS;
+    GRAPHICS_BUDGET_MS: Int = "unset", Gpu, Experimental, Value,
+        "Limits non-screen Metal graphics pipeline waits per frame after frame 300 (milliseconds, #627)";
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,
@@ -369,6 +373,8 @@ super::switches! {
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge)";
+    TIMER_COMPLETION_WAKE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Wakes the host progress thread on Metal completion and polls less often for fences alone (#627)";
     TIMER_IDLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: the 1 ms host timer refreshes on every tick even when nothing is pending";
     TIMER_NONBLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,

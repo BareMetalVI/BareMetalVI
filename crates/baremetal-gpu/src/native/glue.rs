@@ -107,6 +107,7 @@ impl Drop for TitleGuard {
         super::list_local::drain_retired();
         let may_reclaim = self.may_reclaim_memory();
         let mut ready_memory = Vec::new();
+        let mut wake_timer = false;
         if let Some(guard) = self.guard.as_mut() {
             if !std::thread::panicking()
                 && REFRESH_DUE.swap(false, Ordering::AcqRel)
@@ -121,10 +122,14 @@ impl Drop for TitleGuard {
             {
                 ready_memory = t.0.host.take_ready_memory();
             }
-            TIMER_PENDING.store(
-                guard.as_ref().is_some_and(|t| t.0.timer_needed()),
-                Ordering::Release,
-            );
+            let pending = guard.as_ref().is_some_and(|t| t.0.timer_needed());
+            TIMER_PENDING.store(pending, Ordering::Release);
+            if super::timer_wake::enabled() {
+                wake_timer = super::timer_wake::publish(
+                    pending,
+                    guard.as_ref().is_some_and(|t| t.0.timer_poll_needed()),
+                );
+            }
         }
         if let Some(held) = self.held {
             frame_time::lock_released(held, self.kind);
@@ -132,6 +137,9 @@ impl Drop for TitleGuard {
         // Unlock `TITLE` before dropping deferred host memory (`XMemFree` must never run under
         // `TITLE`).
         drop(self.guard.take());
+        if wake_timer {
+            super::timer_wake::wake();
+        }
         drop(ready_memory);
     }
 }
@@ -229,6 +237,9 @@ fn enqueue_deferred(op: DeferredOp) {
         let len = q.len();
         frame_time::count(Metric::MirrorsDeferred, 1);
         DEFERRED_ANY.store(true, Ordering::Release);
+        if prev == 0 {
+            super::timer_wake::wake();
+        }
         len >= 4096 && (len / 1024 != prev / 1024)
     };
     if flush {
@@ -248,6 +259,9 @@ fn enqueue_deferred_many(ops: Vec<DeferredOp>) {
         let len = q.len();
         frame_time::count(Metric::MirrorsDeferred, added);
         DEFERRED_ANY.store(true, Ordering::Release);
+        if prev == 0 {
+            super::timer_wake::wake();
+        }
         len >= 4096 && (len / 1024 != prev / 1024)
     };
     if flush {
@@ -466,8 +480,16 @@ fn start_timer() {
         .spawn(|| {
             let idle_check = std::env::var("BAREMETAL_TIMER_IDLE").as_deref() != Ok("0");
             let nonblock = std::env::var("BAREMETAL_TIMER_NONBLOCK").as_deref() != Ok("0");
+            let completion_wake = idle_check && super::timer_wake::enabled();
+            if completion_wake {
+                super::timer_wake::install();
+            }
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                if completion_wake {
+                    super::timer_wake::wait();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 let pending = TIMER_PENDING.load(Ordering::Acquire);
                 if idle_check && !pending && !DEFERRED_ANY.load(Ordering::Acquire) {
                     frame_time::count(Metric::TimerSkipped, 1);
@@ -515,7 +537,9 @@ fn refresh(t: &mut MetalTitle) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none_or(|l| l.elapsed().as_secs() >= 5) {
+        if last.is_none_or(|l| l.elapsed().as_secs() >= 5)
+            && super::timer_wake::stuck_scan_due()
+        {
             let stuck = t.stuck(std::time::Duration::from_secs(2));
             if !stuck.is_empty() {
                 *last = Some(std::time::Instant::now());
