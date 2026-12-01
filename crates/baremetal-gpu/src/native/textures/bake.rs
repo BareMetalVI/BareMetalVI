@@ -587,6 +587,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     }
 }
 
+pub(crate) fn lock_timer() -> baremetal_metal::frame_time::Timer {
+    use baremetal_metal::frame_time::{Metric, Timer};
+    Timer::new(Metric::HoldBakeScan)
+}
+
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
     pub(crate) fn finish_heap_draw_scan(&mut self, scan: HeapDrawScan<B>) {
         let Some(since) = scan.since else { return };
@@ -611,6 +616,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if !super::switch::on(super::switch::BAKE_SOURCES) {
             return;
         }
+        let _bake = lock_timer();
         let mut scan = HeapDrawScan::new(self.host.memory());
         for list in lists {
             scan.visit_native_list(self, list);

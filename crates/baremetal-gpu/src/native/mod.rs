@@ -70,6 +70,8 @@ mod pipeline_trace;
 pub mod shaders;
 pub mod silent;
 pub mod state;
+#[cfg(target_os = "macos")]
+mod submit_timing;
 pub mod textures;
 #[cfg(target_os = "macos")]
 mod timer_wake;

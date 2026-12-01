@@ -606,6 +606,9 @@ pub(super) fn build_segments(
     t: &MetalTitle,
     l: &MetalList,
 ) -> Vec<(super::list::NativeList<Metal>, Vec<super::title::Wait>)> {
+    let _build = baremetal_metal::frame_time::Timer::new(
+        baremetal_metal::frame_time::Metric::HoldBuildSegments,
+    );
     if l.fast.cmds.is_empty() {
         return l.segments(t);
     }
@@ -633,6 +636,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
     if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
         return;
     }
+    let _bake = super::textures::bake::lock_timer();
     let mut scan = super::textures::bake::HeapDrawScan::new(t.host.memory());
     let mut root_scratch: Vec<Root<Metal>> = Vec::new();
     let mut slots: Vec<usize> = Vec::new();
