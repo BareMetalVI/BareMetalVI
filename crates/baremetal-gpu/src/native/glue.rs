@@ -817,10 +817,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
         }
-        if t.ensure_queue(queue as usize).is_err() {
-            t.let_named_go(named);
-            return;
-        }
+        // A queue that cannot be made yet still takes the work: the pump makes it when the work
+        // may run, or pays the work's value writes on the CPU (#532).
+        let _ = t.ensure_queue(queue as usize);
         let segments = segments(t);
         if unlocked {
             t.submit_synced(queue as usize, segments);
@@ -6516,7 +6515,7 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
     let Some((queue, gate, done)) = with_title(|t| {
         (
             t.host.backend.create_queue().unwrap(),
-            t.host.backend.create_fence(0).unwrap(),
+            std::rc::Rc::new(t.host.backend.create_fence(0).unwrap()),
             t.host.backend.create_fence(0).unwrap(),
         )
     }) else {

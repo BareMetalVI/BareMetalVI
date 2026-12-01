@@ -1,12 +1,57 @@
+> Frozen: no new entries. Investigation notes go in the issue; reference text goes to topic docs. Code comments still cite these files, so nothing is removed. Files of the old Windows host cited below are at the tag `last-windows-host`.
+
 # Native macOS host
 
-This is the design and status of the host that runs baremetal on macOS with no Wine: a macOS process that maps the title's x86-64 PE image itself, binds its imports to `baremetal-hle`, and runs it. Today the title's code runs as x86-64 under Rosetta in an x86-64 macOS process. The ARM64 static recompiler will plug into the same host interfaces from an arm64 process, and the Metal backend will take over from D3D12 behind `baremetal-gpu`.
-
-Wine-based work continues on the `test/run-C*` branches. This branch (`native/host-2`) only adds code beside it. On Windows and Wine the loader and runtime behave as before.
+This is the design and status of the host that runs baremetal on macOS with no Wine: a macOS process that maps the title's x86-64 PE image itself, binds its imports to `baremetal-hle`, and runs it. Today the title's code runs as x86-64 under Rosetta in an x86-64 macOS process. The ARM64 static recompiler plugs into the same host interfaces from an arm64 process, and the Metal backend runs behind `baremetal-gpu`.
 
 See [switch documentation](switches/) for individual switch entries.
 
 ## macOS setup and launcher paths
+
+Open **baremetal → Settings…** (⌘,) from the macOS menu bar during a windowed
+run. Before starting a game, open the same panel with
+`tools/macos/run-native.sh --settings`. In **Icon**, import a local PNG or ICNS file,
+preview it, then click **Apply**. The launcher centers and clips the image to a
+rounded square with transparent padding for the Dock and Finder.
+**Restore Default** returns to the standard macOS application icon. The
+saved icon is stored in
+`~/Library/Application Support/BareMetalVI/AppIcon.icns` and is reapplied when
+the launcher prepares the signed app bundle. If the host has already been
+built, Apply also updates its Finder icon without starting the game. The
+pre-launch panel updates the standard Rosetta build, and each other build
+picks up the saved icon on its next launch. Scripted runs can set
+`BAREMETAL_APP_ICON` to an ICNS path, or to an empty value to use the default
+for that run.
+
+The game window shows shader preparation progress when available and
+**Starting game…** until the **Account Picker / Player** screen is presented.
+For Series 1.0.2.1, the host checks whether the account-picker handler appears
+in the engagement event's listener list and then waits for a Metal drawable to
+reach the window. Other builds use their first presented drawable. Both
+windowed and headless launches press Enter (the pad's A) every two seconds from
+4 to 80 seconds after input starts, so the picker can accept a press after its
+transition. An explicit `BAREMETAL_KEYS` value takes precedence in either mode.
+
+**Launch** saves the game path, an Automatic, Series S, or Series X console
+profile, and the initial window mode. **Open game in** defaults to **Windowed**
+and can switch the next launch to native macOS **Full Screen**.
+Enable **Remember window size and position** to restore the last windowed
+geometry on the next launch.
+Run `tools/macos/run-native.sh` without a
+game argument to use the saved path. An explicit valid path is remembered,
+and `--console` overrides the profile for that launch. **Diagnostics** opens
+the latest local session log or copies the build, console profile, and exit
+status for an issue. **Controller** shows the active extended gamepad and
+its live buttons, stick positions, and triggers. The key mapping underneath
+lists the keyboard equivalents and highlights them as gamepad inputs arrive.
+
+**Version** shows copyable version and revision details. **Credits** links to
+the project contributors and license. **HUD** shows or hides the performance
+overlay during play and saves the preference for future runs. **Minimal HUD**
+shows only the FPS, CPU, and memory values on a transparent background.
+**Position** selects one of the four corners and updates the HUD during play. The
+overlay defaults to off. `BAREMETAL_STATS_HUD` can set the initial state for a
+single launch.
 
 `native-setup.sh` and `run-native.sh` use Cargo's resolved `target_directory`
 from `cargo metadata --format-version 1 --no-deps --offline`. This honors
@@ -28,6 +73,10 @@ neither.
 Game-free regressions use real Cargo resolution and fixture executables under
 stock macOS Bash 3.2: `/bin/bash tools/macos/tests/target-directory.sh`.
 Setup prerequisites and its build are stubbed; no game or SDK files are needed.
+
+For macOS GPU tests, set `BAREMETAL_REQUIRE_GPU=1` to fail a test that would otherwise
+skip because its Metal device or Metal Shader Converter is unavailable. An unset, empty or
+`0` value allows the skip. Tests that use only a Metal device can run without the converter.
 
 ## Status
 
@@ -230,6 +279,12 @@ The recompiler produces arm64 code for the title's functions and runs it in an a
 5. **Threads.** Title threads start through `spawn_title_thread`, which the recompiler replaces with a version that allocates the thread's context, sets the stack, and enters recompiled code at the start routine's address.
 6. **Exceptions.** A fault in recompiled code arrives as `SIGSEGV` or `SIGBUS` with a host PC. The recompiler gives the host a side table from host PC ranges to guest RIP and a way to rebuild the guest register file (as `Mach` thread state or from the saved context), so the host can run the vectored-handler chain with a Windows `CONTEXT` and `EXCEPTION_RECORD`, and either resume (`EXCEPTION_CONTINUE_EXECUTION`: re-enter at the recompiled block for the faulting guest instruction) or unwind. C++ and SEH unwinding use `.pdata` and `UNWIND_INFO` over the guest context (the walker in `crash.rs` is portable and moves into `native`), and handler and `__finally` addresses are guest addresses of recompiled functions. `RaiseException` and the HLE's own failures enter the same dispatcher.
 7. **Self-modifying and patched code.** `masked.rs` patches (stores Rosetta cannot resume) are unneeded under the recompiler, which lowers them itself.
+
+On arm64, the loader keeps each thread's 16 MiB lifted guest stack with its thread
+environment block (TEB). Thread teardown releases the original allocation after
+removing the TEB from the live-thread list. The 64 MiB minimum for the separate
+host stack accommodates nested lifted calls. Under Rosetta the TEB points to the
+pthread stack.
 
 ## Exceptions, threads and files on macOS (`native::seh`, `host_posix`)
 
@@ -747,9 +802,6 @@ not a decoded console ordering rule. Alpha is assumed straight by default:
 `out.rgb = bottom.rgb * (1 - top.a) + top.rgb * top.a`, with `out.a = 1` regardless of
 the scene's alpha. Diagnostic overrides (unset by default):
 
-- `BAREMETAL_PRESENT_TOP=0` swaps the planes; other values retain plane 1 on top.
-- `BAREMETAL_PRESENT_PREMULTIPLIED=1` instead uses
-  `out.rgb = bottom.rgb * (1 - top.a) + top.rgb`, still with opaque output alpha.
 - `BAREMETAL_PRESENT_PLANE=<n>` disables compositing and shows just that plane, counted from
   zero, preserving its alpha as before. An out-of-range index keeps the old largest-plane
   fallback. A single plane is unchanged; other plane counts or unknown texture formats
@@ -837,7 +889,7 @@ Tools (all off by default): `BAREMETAL_TRACE_TARGETS=1` logs per present which t
 
 * The merged `lower.rs` splits a pixel input read two ways (perspective and flat) onto a fresh semantic index. That index was the "texcoord4" the vertex shader never wrote; declaring it as an undefined output made every such input read zero, which is why the content pixel shader (`rgb = colour * constant + constant` with the constant inputs flat) wrote (0,0,0,0). `HostShader::splits` now reports (original, new) indices and `Options::copy_params` makes the vertex shader write the new index with the original's values (`Guessed` passes them at the draw).
 * No Bink video before frame ~1000: the draws of frames 695 to 830 sample no texture that changes (the boot passes sample the 4K target, the content draws sample none), and the only compute is the LUT.
-* Debug switches added: `BAREMETAL_DEBUG_PS=white|alpha`, `BAREMETAL_DEBUG_PS_INPUTS` (not wired after the merge), `BAREMETAL_DEBUG_NO_DEPTH`, `BAREMETAL_DEBUG_NO_DEPTH_ATTACH`, `BAREMETAL_DEBUG_VS_PARAM`. `MTL_DEBUG_LAYER=1` overflows the title threads' stacks (a Metal call on a title thread), so it cannot be used; command buffers that fail now log `metal: command buffer failed`.
+* Debug switches added: `BAREMETAL_DEBUG_PS=white|alpha`, `BAREMETAL_DEBUG_NO_DEPTH`, `BAREMETAL_DEBUG_NO_DEPTH_ATTACH`, `BAREMETAL_DEBUG_VS_PARAM`. `MTL_DEBUG_LAYER=1` overflows the title threads' stacks (a Metal call on a title thread), so it cannot be used; command buffers that fail now log `metal: command buffer failed`.
 
 #### The logo, and why the content draws are invisible (constant buffer reads zero in their vertex shader)
 
@@ -1532,7 +1584,7 @@ when the same view is written back: 0.44-0.48 µs instead of 1.58-1.64 µs under
 (`typed_view_cost`, x86_64), about 7 ms of a world frame at that rate. The entry's words are the
 same either way. On dev the cache is main's, per wrapped buffer (`buffer.views`, `BUFFER_VIEWS`
 entries), so a buffer let go takes its textures with it and there is no
-`BAREMETAL_TYPED_VIEW_CACHE` switch. Heap residency is unchanged: an entry's last let-go still
+switch for it. Heap residency is unchanged: an entry's last let-go still
 removes its allocation from the heap's set. Tested in
 `gfx::typed_view_tests`; the cost in `typed_view_cost` (ignored, a benchmark).
 
@@ -1609,7 +1661,14 @@ ever being encoded (`next_piece` failed), their fills are attached to the last c
 failed or not (`Owed::attach_refund`, `Owed::pay_refund`). A submission that never committed lost
 every pass and has no GPU work in flight: the host pays all of its fills on the CPU, in order,
 with a release fence after them (`crates/baremetal-gpu/src/native/host.rs`), and warns the first
-time (`native host pays a lost submission's value writes on the CPU`). What a waiting queue can
+time (`native host pays a lost submission's value writes on the CPU`). The fills still come after
+the fence values the submission waited for (#484): while one is not reached, the host holds them
+and pays them once it is (`NativeHost::pay_held_fills`, called by each submission and by
+`Title::pump`, so by the timer too). A later lost submission is held behind held fills, so the
+fills keep their queue order. A held fill resolves its title address again when it is paid, and
+one whose memory the title unmapped meanwhile is dropped with a warning. The title path passes
+no fence waits to `execute` today (fence waits stay on the CPU in the held FIFO), so this guards
+callers that do. What a waiting queue can
 read early from a paid fill is nothing harmful: the fill is a plain store of the word range into
 coherent title memory plus a release fence, so a queue polling the barrier word reads the old
 value (keeps waiting) or the filled one; a partial multi-word fill just means it waits on the next
@@ -1619,6 +1678,9 @@ console has no refused submissions. Tests:
 `vertex_tests::a_submission_that_never_committed_pays_its_value_writes_on_the_cpu`,
 `vertex_tests::a_committed_failure_leaves_the_fills_to_the_backend`,
 `vertex_tests::an_uncommitted_failure_pays_every_fill_on_the_cpu`,
+`vertex_tests::an_uncommitted_failure_holds_its_fills_until_its_waits_are_reached`,
+`vertex_tests::a_later_uncommitted_failure_waits_behind_held_fills`,
+`vertex_tests::the_next_submission_pays_fills_whose_waits_are_reached`,
 `vertex_tests::a_submitted_piece_leaves_its_value_writes_to_the_gpu` and
 `owed_tests::fills_attached_after_a_piece_commit_are_paid_by_the_completion`.
 
@@ -2453,7 +2515,7 @@ the shader read zeros through it (the "a descriptor was not mirrored ... is not 
 lines, about 500 to 3,000 a run).
 
 The culling shaders of the world's G-buffer read their instances that way. With
-`BAREMETAL_TRACE_DISPATCH_INPUTS` (a local diagnostic) on culler `ff826810673a0198`, its root constants
+a local diagnostic on culler `ff826810673a0198`, its root constants
 `[32, 17]` name heap entry 17, a buffer of 182,452,224 bytes (174 MB) the title had filled (a third
 of its first 64 KiB non-zero). The host nulled it, so the culler read all-zero instances. Heap entry
 9936 (52 MB) was nulled too.
@@ -2476,6 +2538,11 @@ stays the null view`, first 64). Test: `tests::a_buffer_view_across_title_pages_
 Two title pages, mapped for real at a title address from pool pages 2 then 1, hold 64 words across
 the page boundary. A compute shader reads them through a heap view: it now gets them, and was
 refused the view before.
+
+When the GPU observer holds a released pool, XMem places its mapping in the held-pool table
+before notifying the observer (#528). If the GPU has already finished with the pool, its
+acknowledgement can remove the mapping as soon as the notification arrives. Recording the hold
+after notification could leave an acknowledged pool mapped for the rest of the run.
 
 What a wrap costs: it shows the title's own physical pages, so it adds no memory to the process
 and takes no process address space (Metal gives it a GPU address range of its size). Measured on a

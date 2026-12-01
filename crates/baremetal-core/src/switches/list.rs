@@ -337,6 +337,8 @@ super::switches! {
         "Logs each submission's CPU time, split into prep and encode+commit";
     SYNC_PROBES_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: texture probe reads run under the title lock again instead of off the lock";
+    TABLE_TEXTURE_INDICES: Bool = "on", Gpu, KillSwitch, Number,
+        "Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset", requires BAKE_SOURCES;
     TABLE_CLEAN: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
@@ -519,6 +521,8 @@ super::switches! {
         "Turns off the lockstep fallback, so programs it would run are refused as before";
     NO_ORDERED_ATOMICS: Bool = "off", Shader, KillSwitch, Number,
         "Pixel 64-bit image atomics at the own texel use the lock path instead of rasterizer-ordered views";
+    PROVE_DESCRIPTOR_RELAYS: Bool = "on", Shader, KillSwitch, Number,
+        "Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value";
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,

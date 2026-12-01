@@ -4,8 +4,10 @@
 #
 # usage: tools/macos/verify.sh [quick|full]
 #
-#   quick  the test suites: CONTRIBUTING.md's two, and baremetal-gpu natively
-#   full   quick + cargo xtask policy + the CI clippy gate for the Windows target (default)
+#   quick  the test suites: hle/loader/app (x86_64 under Rosetta), shader, baremetal-rt,
+#          baremetal-metal and baremetal-gpu (both native arm64)
+#   full   quick + cargo xtask policy + the CI clippy gates: macOS target (with the allow list
+#          in tools/macos/clippy-allow.txt, which may only shrink) and Windows target (default)
 #
 # Prints one PASS/FAIL line per gate and exits non-zero if any gate failed,
 # so a caller (CI, a hook, a human) can gate a pull request on it.
@@ -62,8 +64,16 @@ fi
 run_gate "suite-hle" sh -c \
     "$RUNNER cargo test $HLE_TARGET -p baremetal-hle -p baremetal-loader -p baremetal --locked -- --test-threads=1"
 
+# baremetal-hle is covered by suite-hle above; it is not run a second time here.
 run_gate "suite-shader" sh -c \
-    "$RUNNER cargo test -p baremetal-shader -p baremetal-hle --locked"
+    "$RUNNER cargo test -p baremetal-shader --locked"
+
+run_gate "suite-rt" sh -c \
+    "$RUNNER cargo test -p baremetal-rt --locked"
+
+# Native arm64, one test thread: these tests drive a real Metal device.
+run_gate "suite-metal" sh -c \
+    "$RUNNER cargo test -p baremetal-metal --locked -- --test-threads=1"
 
 run_gate "suite-gpu" sh -c \
     "$RUNNER cargo test -p baremetal-gpu --locked -- --test-threads=1"
@@ -71,6 +81,9 @@ run_gate "suite-gpu" sh -c \
 if [ "$GATE" = "full" ]; then
     run_gate "policy" sh -c \
         "$RUNNER cargo xtask policy"
+    # The same script and allow list as the macOS step of the CI "Clippy (Windows target)" job.
+    run_gate "clippy-mac" sh -c "$RUNNER sh tools/macos/clippy-macos.sh"
+    run_gate "clippy-mac-x86" sh -c "$RUNNER sh tools/macos/clippy-macos.sh --target x86_64-apple-darwin"
     run_gate "clippy-win" sh -c \
         "$RUNNER cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings"
 fi

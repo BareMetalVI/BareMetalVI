@@ -167,16 +167,19 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
-        dimension,
-        width: u32::try_from(desc.width).ok()?,
-        height: desc.height,
-        depth_or_array: u32::from(desc.depth_or_array_size),
-        mips: u32::from(desc.mip_levels),
-        format: desc.format,
-        samples: desc.sample_count.max(1),
-        swizzle,
-    })
+    texture::Texture::new_for(
+        &TextureDesc {
+            dimension,
+            width: u32::try_from(desc.width).ok()?,
+            height: desc.height,
+            depth_or_array: u32::from(desc.depth_or_array_size),
+            mips: u32::from(desc.mip_levels),
+            format: desc.format,
+            samples: desc.sample_count.max(1),
+            swizzle,
+        },
+        crate::console::current().texture_pipes(),
+    )
     .ok()
 }
 
@@ -3199,6 +3202,16 @@ mod tests {
             create(device, 0, &desc, u32::MAX, null, &RESOURCE_IIDS[0], &mut r),
             0
         );
+    }
+
+    #[test]
+    fn resource_layout_uses_series_x_pipes_by_default() {
+        let desc = ResourceDesc {
+            layout: 0x11b, // SW_64KB_R_X
+            ..texture(256, 256, 41, 1)
+        };
+        let texture = texture_layout(&desc).unwrap();
+        assert_eq!(texture.planes[0].layout.offset(0, 21, 57, 0), Ok(0x4554));
     }
 
     #[test]

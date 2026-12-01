@@ -484,6 +484,9 @@ pub fn run(
             }
         });
     }
+    let engagement_menu = known
+        .and_then(|build| build.engagement_menu)
+        .map(|menu| (image.base(), menu));
     let launch = Launch(image, dlls);
     let go = move || {
         let launch = launch;
@@ -498,7 +501,7 @@ pub fn run(
         go()?
     } else {
         // AppKit owns this (the main) thread; the title runs on its own.
-        crate::window::run(layer, go)?.unwrap_or(0)
+        crate::window::run(layer, engagement_menu, go)?.unwrap_or(0)
     };
     println!("title exited with {code}");
     Ok(code)
