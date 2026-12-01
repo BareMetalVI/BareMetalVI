@@ -28,6 +28,7 @@ mod bvh;
 mod lds_prefix;
 mod halves;
 mod lds_bounds;
+mod sample_mask;
 mod console;
 mod predicate;
 pub(crate) use predicate::{atomic, communicates};
@@ -355,6 +356,9 @@ fn lower_program_with(
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
         lower.lds_bounds = options.lds_bounds;
+        if options.quad_sample_mask && lower.s.pixel {
+            lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
+        }
         lower.barycentrics = barycentrics;
         lower.table_words = table_words;
         match lower.run() {
