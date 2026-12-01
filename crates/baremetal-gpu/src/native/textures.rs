@@ -41,6 +41,8 @@ mod attachments;
 pub(crate) mod bake;
 mod staging;
 pub(super) mod sweep;
+#[cfg(target_os = "macos")]
+mod upload_ring;
 
 #[cfg(target_os = "macos")]
 pub(super) mod write_watch;
@@ -3817,6 +3819,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Uploads what [`prepare`] detiled, into the textures that are still the ones it read.
     pub(super) fn sync_apply(&mut self, prepared: Prepared) {
+        self.sync_apply_with(prepared, |backend, t, levels| upload_levels(backend, &t.texture, levels));
+    }
+
+    fn sync_apply_with(&mut self, prepared: Prepared, mut upload: impl FnMut(&B, &Tracked<B>, &[Level])) {
         let Title {
             host,
             textures,
@@ -3929,7 +3935,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 };
                 record_watch_upload(key, &t.info, t.uploads, r.blank, reason);
             }
-            upload_levels(&host.backend, &t.texture, &levels);
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::count(
+                baremetal_metal::frame_time::Metric::TextureUploadBytes,
+                levels.iter().map(|level| level.texels.len() as u64).sum(),
+            );
+            upload(&host.backend, t, &levels);
             barrier_mapped.remove(&key);
             t.last = Some(r.hash);
             match detiled {

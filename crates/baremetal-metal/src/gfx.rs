@@ -1827,6 +1827,10 @@ fn emit_scoped_ranges(
 }
 
 impl ResourceBackend for Metal {
+    fn texture_uploads_ready(&self) -> bool {
+        self.poll_texture_uploads()
+    }
+
     type Texture = Texture;
     type Sampler = Sampler;
 

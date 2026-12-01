@@ -928,7 +928,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         // Value writes of a submission that never committed, held for a fence value (#484).
         self.host.pay_held_fills();
-        if self.held.is_empty() {
+        if !self.host.backend.texture_uploads_ready() || self.held.is_empty() {
             return;
         }
         if !self.unmade.signals.is_empty()

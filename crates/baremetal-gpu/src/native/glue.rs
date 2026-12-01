@@ -839,7 +839,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let prepare = Timer::new(Metric::SyncPrepare);
             let prepared = super::textures::prepare(&batch);
             drop(prepare);
-            with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
+            with_title_kind(Metric::HoldSync, |t| t.sync_apply_ring(prepared));
         }
     }
     handoff.arm();

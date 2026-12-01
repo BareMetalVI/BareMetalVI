@@ -16,13 +16,24 @@ type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
 type Blit = ProtocolObject<dyn MTLBlitCommandEncoder>;
 type MetalTexture = ProtocolObject<dyn MTLTexture>;
 
-fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        baremetal_core::switches::TEXTURE_UPLOAD_RING
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Off,
+    On,
+    Check,
+}
+
+fn mode() -> Mode {
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match baremetal_core::switches::TEXTURE_UPLOAD_RING
             .var()
             .as_deref()
-            == Ok("1")
+        {
+            Ok("1") => Mode::On,
+            Ok("check") => Mode::Check,
+            _ => Mode::Off,
+        }
     })
 }
 
@@ -37,6 +48,7 @@ pub struct TextureUpload<'a> {
 
 struct Copy {
     texture: Retained<MetalTexture>,
+    reference: Option<Retained<MetalTexture>>,
     mip: usize,
     slice: usize,
     size: MTLSize,
@@ -66,6 +78,38 @@ impl Copy {
                 self.image,
             );
         }
+    }
+
+    fn read(&self, texture: &MetalTexture) -> Vec<u8> {
+        let mut bytes = vec![0; self.len];
+        // SAFETY: Metal finished the write and the slice covers the validated region.
+        unsafe {
+            texture.getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
+                NonNull::new(bytes.as_mut_ptr().cast()).unwrap(),
+                self.row,
+                self.image,
+                self.region(),
+                self.mip,
+                self.slice,
+            );
+        }
+        bytes
+    }
+
+    fn check(&self) -> Option<bool> {
+        let expected = self.read(self.reference.as_ref()?);
+        let matches = self.read(&self.texture) == expected;
+        frame_time::count(Metric::UploadChecked, 1);
+        if !matches {
+            frame_time::count(Metric::UploadDifferences, 1);
+            tracing::error!(
+                mip = self.mip,
+                slice = self.slice,
+                "staged texture upload differs from replaceRegion"
+            );
+            self.replace(&self.texture, NonNull::from(expected.as_slice()).cast());
+        }
+        Some(matches)
     }
 }
 
@@ -106,8 +150,8 @@ impl Ring {
         })
     }
 
-    fn stage(&mut self, texture: &Texture, uploads: &[TextureUpload<'_>]) -> bool {
-        if self.open.is_none() && !self.open_page() {
+    fn stage(&mut self, texture: &Texture, uploads: &[TextureUpload<'_>], mode: Mode) -> bool {
+        if self.open.is_none() && !self.open_page(mode) {
             return false;
         }
         let open = self.open.as_mut().expect("open page");
@@ -117,9 +161,21 @@ impl Ring {
                 return false;
             }
             self.commit();
-            return self.stage(texture, uploads);
+            return self.stage(texture, uploads, mode);
         };
-        for (copy, upload) in copies.into_iter().zip(uploads) {
+        let reference = (mode == Mode::Check)
+            .then(|| reference_texture(&self.queue, &texture.tex))
+            .flatten();
+        if mode == Mode::Check && reference.is_none() {
+            frame_time::count(Metric::UploadCheckSkipped, copies.len() as u64);
+            tracing::warn!("could not allocate texture upload reference");
+            return false;
+        }
+        for (mut copy, upload) in copies.into_iter().zip(uploads) {
+            if let Some(reference) = &reference {
+                copy.replace(reference, NonNull::from(upload.bytes).cast());
+                copy.reference = Some(reference.clone());
+            }
             // SAFETY: this page is CPU-owned and each range fits within the page.
             unsafe {
                 let data = self.buffer.contents().add(copy.offset);
@@ -158,8 +214,8 @@ impl Ring {
         true
     }
 
-    fn open_page(&mut self) -> bool {
-        self.retire(false);
+    fn open_page(&mut self, mode: Mode) -> bool {
+        self.retire(false, mode);
         let Some(page) = (0..PAGES)
             .map(|i| (self.next + i) % PAGES)
             .find(|&i| self.pages[i].is_none())
@@ -210,7 +266,7 @@ impl Ring {
         self.pages[open.page] = Some(open.lease);
     }
 
-    fn retire(&mut self, wait: bool) -> bool {
+    fn retire(&mut self, wait: bool, mode: Mode) -> bool {
         let mut ready = true;
         for page in &mut self.pages {
             let Some(lease) = page.as_ref() else {
@@ -229,9 +285,18 @@ impl Ring {
                 tracing::warn!("staged texture upload failed. Restoring it with replaceRegion");
                 frame_time::count(Metric::UploadRingFailures, 1);
                 for copy in lease.copies {
-                    // SAFETY: the lease's range is still held in the shared ring.
-                    let bytes = unsafe { self.buffer.contents().add(copy.offset) };
-                    copy.replace(&copy.texture, bytes);
+                    if let Some(reference) = &copy.reference {
+                        let expected = copy.read(reference);
+                        copy.replace(&copy.texture, NonNull::from(expected.as_slice()).cast());
+                    } else {
+                        // SAFETY: the lease's range is still held in the shared ring.
+                        let bytes = unsafe { self.buffer.contents().add(copy.offset) };
+                        copy.replace(&copy.texture, bytes);
+                    }
+                }
+            } else if mode == Mode::Check {
+                for copy in lease.copies {
+                    let _ = copy.check();
                 }
             }
         }
@@ -274,6 +339,7 @@ fn plan(
         }
         copies.push(Copy {
             texture: tex.clone(),
+            reference: None,
             mip,
             slice: upload.slice,
             size: MTLSize {
@@ -290,16 +356,39 @@ fn plan(
     Some(copies)
 }
 
+fn reference_texture(
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    tex: &MetalTexture,
+) -> Option<Retained<MetalTexture>> {
+    let desc = MTLTextureDescriptor::new();
+    desc.setTextureType(tex.textureType());
+    desc.setPixelFormat(tex.pixelFormat());
+    // SAFETY: copy the live texture's validated dimensions, type and mip count.
+    unsafe {
+        desc.setWidth(tex.width());
+        desc.setHeight(tex.height());
+        desc.setDepth(tex.depth());
+        desc.setArrayLength(tex.arrayLength());
+        desc.setMipmapLevelCount(tex.mipmapLevelCount());
+    }
+    desc.setStorageMode(MTLStorageMode::Shared);
+    queue.device().newTextureWithDescriptor(&desc)
+}
+
 impl Metal {
     pub(crate) fn upload_birth(&self, cpu_owned: bool) -> Option<u64> {
-        (cpu_owned && enabled()).then(|| self.texture_use_generation.get())
+        (cpu_owned && mode() != Mode::Off).then(|| self.texture_use_generation.get())
     }
 
     pub(crate) fn note_texture_use(&self) {
-        if enabled() {
+        if mode() != Mode::Off {
             self.texture_use_generation
                 .set(self.texture_use_generation.get().wrapping_add(1));
         }
+    }
+
+    pub fn texture_upload_ring_enabled(&self) -> bool {
+        mode() != Mode::Off
     }
 
     /// A prior commit on any queue might have sampled an existing allocation through a
@@ -322,8 +411,17 @@ impl Metal {
             }
             state
                 .as_mut()
-                .is_some_and(|ring| ring.stage(texture, uploads))
+                .is_some_and(|ring| ring.stage(texture, uploads, mode()))
         })
+    }
+
+    pub fn commit_texture_uploads(&self) {
+        if let Some(ring) = self.texture_upload_ring.borrow_mut().as_mut() {
+            ring.commit();
+            if mode() == Mode::Check {
+                ring.retire(true, Mode::Check);
+            }
+        }
     }
 
     pub(crate) fn wait_texture_uploads(&self, texture: Option<&Texture>) {
@@ -349,7 +447,20 @@ impl Metal {
             }
         }
         ring.commit();
-        ring.retire(true);
+        ring.retire(true, mode());
+    }
+
+    pub(crate) fn poll_texture_uploads(&self) -> bool {
+        let mut ring = self.texture_upload_ring.borrow_mut();
+        let Some(ring) = ring.as_mut() else {
+            return true;
+        };
+        ring.commit();
+        let ready = ring.retire(false, mode());
+        if !ready {
+            frame_time::count(Metric::UploadRingDeferrals, 1);
+        }
+        ready
     }
 }
 
@@ -375,16 +486,16 @@ mod tests {
                 end: 8,
             });
         }
-        let blocked = !ring.open_page();
+        let blocked = !ring.open_page(Mode::On);
         let held = ring.pages.iter().all(Option::is_some);
         event.setSignaledValue(1);
-        assert!(ring.retire(true));
+        assert!(ring.retire(true, Mode::On));
         assert!(blocked && held);
-        assert!(ring.open_page());
+        assert!(ring.open_page(Mode::On));
     }
 
     #[test]
-    fn blits_upload_mips_slices_and_compressed_blocks() {
+    fn blit_bytes_match_replace_region_for_mips_slices_and_compressed_blocks() {
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
             return;
         };
@@ -428,7 +539,7 @@ mod tests {
                     slice_pitch: *image,
                 });
             }
-            assert!(ring.stage(&texture, &uploads));
+            assert!(ring.stage(&texture, &uploads, Mode::Check));
             let page = ring.open.as_ref().expect("open page").page;
             ring.commit();
             let lease = ring.pages[page].as_ref().expect("committed page");
@@ -440,7 +551,8 @@ mod tests {
                 lease.cb.error()
             );
             assert_eq!(lease.copies.len(), uploads.len());
-            for upload in &uploads {
+            for (copy, upload) in lease.copies.iter().zip(&uploads) {
+                assert_eq!(copy.check(), Some(true));
                 let mut actual = vec![0; upload.bytes.len()];
                 metal.read_texture(
                     &texture,
@@ -452,7 +564,7 @@ mod tests {
                 );
                 assert_eq!(actual, upload.bytes);
             }
-            assert!(ring.retire(false));
+            assert!(ring.retire(false, Mode::On));
         }
     }
 }

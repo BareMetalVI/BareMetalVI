@@ -400,7 +400,7 @@ super::switches! {
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge)";
     TEXTURE_UPLOAD_RING: String = "off", Gpu, Experimental, Value,
-        "1 stages first uploads to fresh sampled textures (#745, expires 14 days after merge)";
+        "1 stages fresh uploads. check compares bytes with replaceRegion (#745, expires 14 days after merge)";
     TEXTURE_WRITE_WATCH: String = "off", Gpu, Experimental, Value,
         "1 tracks completed writes and uploads dirty rows. check reports event and probe overlap (#128, expires 2026-12-15)";
     TIMER_COALESCE_PUMP: Bool = "off", Gpu, Experimental, OnlyOne,
