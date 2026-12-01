@@ -3618,16 +3618,22 @@ fn the_least_recently_used_textures_go_first_until_the_excess_is_freed() {
     assert_eq!(choose_evictions(c, 10_000), vec![2, 3, 4, 1]);
 }
 
-/// The budget is off unless `BAREMETAL_METAL_TEXTURE_BUDGET_MB` sets it; the figure suggested for a
-/// Mac is what Metal's working set leaves after the title's memory, with a floor.
 #[test]
-fn the_texture_budget_is_off_unless_set() {
+fn texture_budget_follows_physical_ram_unless_overridden() {
     use crate::native::textures::{MIN_TEXTURE_BUDGET, suggested_texture_budget, texture_budget};
     const MIB: u64 = 1 << 20;
-    assert_eq!(texture_budget(None), 0, "off by default");
-    assert_eq!(texture_budget(Some("2048")), 2048 * MIB);
-    assert_eq!(texture_budget(Some("0")), 0, "0: no budget");
-    assert_eq!(texture_budget(Some("lots")), 0, "not a number: no budget");
+    for (ram_gib, cap_gib) in [(0, 2), (16, 2), (23, 2), (24, 3), (32, 4), (35, 4),
+        (36, 6), (48, 6), (63, 6), (64, 8), (96, 8)]
+    {
+        let ram = ram_gib << 30;
+        assert_eq!(texture_budget(None, ram), cap_gib << 30);
+        assert_eq!(texture_budget(Some("auto"), ram), cap_gib << 30);
+    }
+    assert_eq!(texture_budget(Some(" 2048 "), 48 << 30), 2048 * MIB);
+    assert_eq!(texture_budget(Some("0"), 48 << 30), 0);
+    for invalid in ["lots", "-1", "17592186044416"] {
+        assert_eq!(texture_budget(Some(invalid), 48 << 30), 6 << 30);
+    }
     // An M4 with 16 GB, Series S (#8).
     assert_eq!(suggested_texture_budget(12124 * MIB, 7776 * MIB), 4348 * MIB);
     // Series X on the same Mac: the title alone is past the working set.

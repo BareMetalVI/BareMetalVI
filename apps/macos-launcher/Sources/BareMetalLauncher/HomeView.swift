@@ -566,9 +566,9 @@ struct QuickPanel: View {
                         }
                     }
 
-                    QuickLine(row: QuickHelp.memory, sets: pairs(onlyKeys(QuickHelp.memory, quick))) {
-                        Picker("", selection: binding(\.memory)) {
-                            ForEach(QuickSettings.Memory.allCases) { Text($0.title).tag($0) }
+                    QuickLine(row: QuickHelp.textureMemory, sets: pairs(onlyKeys(QuickHelp.textureMemory, quick))) {
+                        Picker("", selection: binding(\.textureMemory)) {
+                            ForEach(QuickSettings.TextureMemory.allCases) { Text($0.title).tag($0) }
                         }
                     }
 

@@ -435,7 +435,10 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
                 let console = crate::console::current();
                 let (gpu_optimal, standard) = console.title_memory();
                 let budget =
-                    super::textures::texture_budget(std::env::var("BAREMETAL_METAL_TEXTURE_BUDGET_MB").ok().as_deref());
+                    super::textures::texture_budget(
+                        baremetal_core::switches::METAL_TEXTURE_BUDGET_MB.var().ok().as_deref(),
+                        baremetal_metal::metal::physical_memory(),
+                    );
                 let suggested = super::textures::suggested_texture_budget(
                     metal.recommended_working_set(),
                     (gpu_optimal + standard) as u64,

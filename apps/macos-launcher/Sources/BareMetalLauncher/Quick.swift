@@ -30,10 +30,28 @@ struct QuickSettings: Codable, Equatable {
         var id: String { rawValue }
         var title: String { self == .smooth ? "Smooth play" : "Fast start" }
     }
-    enum Memory: String, Codable, CaseIterable, Identifiable {
-        case standard, lean
+    enum TextureMemory: String, Codable, CaseIterable, Identifiable {
+        case auto, gib2 = "2048", gib3 = "3072", gib4 = "4096", gib6 = "6144", gib8 = "8192", off = "0"
         var id: String { rawValue }
-        var title: String { self == .standard ? "Standard" : "Lean (16 GB)" }
+
+        // Keep the display in sync with the runtime's physical RAM tiers (#745).
+        static func automaticGiB(physicalMemory: UInt64) -> Int {
+            switch physicalMemory >> 30 {
+            case 64...: 8
+            case 36..<64: 6
+            case 32..<36: 4
+            case 24..<32: 3
+            default: 2
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .auto: "Auto (\(Self.automaticGiB(physicalMemory: ProcessInfo.processInfo.physicalMemory)) GiB)"
+            case .off: "Off"
+            default: "\((Int(rawValue) ?? 0) / 1024) GiB"
+            }
+        }
     }
     enum WindowMode: String, Codable, CaseIterable, Identifiable {
         case windowed, fullscreen
@@ -46,7 +64,7 @@ struct QuickSettings: Codable, Equatable {
     var warmup = Warmup.smooth
     var mute = false
     var hud = false
-    var memory = Memory.standard
+    var textureMemory = TextureMemory.auto
     var windowMode = WindowMode.windowed
 
     /// The switches these settings set (the console and runtime are flags, set elsewhere).
@@ -63,9 +81,8 @@ struct QuickSettings: Codable, Equatable {
         if warmup == .fast { result["BAREMETAL_PREWARM_FIRST"] = "0" }
         if mute { result["BAREMETAL_MUTE"] = "1" }
         if hud { result["BAREMETAL_STATS_HUD"] = "1" }
-        if memory == .lean {
-            result["BAREMETAL_METAL_TEXTURE_BUDGET_MB"] = "3072"
-            result["BAREMETAL_COLD_HEAP_EVICT"] = "1"
+        if textureMemory != .auto {
+            result["BAREMETAL_METAL_TEXTURE_BUDGET_MB"] = textureMemory.rawValue
         }
         return result
     }
@@ -80,7 +97,7 @@ struct QuickSettings: Codable, Equatable {
         warmup = try c.decodeIfPresent(Warmup.self, forKey: .warmup) ?? d.warmup
         mute = try c.decodeIfPresent(Bool.self, forKey: .mute) ?? d.mute
         hud = try c.decodeIfPresent(Bool.self, forKey: .hud) ?? d.hud
-        memory = try c.decodeIfPresent(Memory.self, forKey: .memory) ?? d.memory
+        textureMemory = try c.decodeIfPresent(TextureMemory.self, forKey: .textureMemory) ?? d.textureMemory
         windowMode = try c.decodeIfPresent(WindowMode.self, forKey: .windowMode) ?? d.windowMode
     }
 }
@@ -107,9 +124,9 @@ enum QuickHelp {
         explanation: "Muted mixes the title's sound and drops it.", switchNames: ["BAREMETAL_MUTE"])
     static let hud = QuickRow(title: "Statistics overlay", symbol: "chart.bar.xaxis",
         explanation: "FPS, CPU and RAM at the top left of the game window.", switchNames: ["BAREMETAL_STATS_HUD"])
-    static let memory = QuickRow(title: "Memory", symbol: "memorychip",
-        explanation: "Lean caps host texture copies at 3 GiB and evicts cold ones (experimental, for 16 GB Macs; #623).",
-        switchNames: ["BAREMETAL_METAL_TEXTURE_BUDGET_MB", "BAREMETAL_COLD_HEAP_EVICT"])
+    static let textureMemory = QuickRow(title: "Texture memory", symbol: "memorychip",
+        explanation: "Auto sets the Metal texture cache limit from your Mac’s memory. A lower limit may increase stutter when textures reload.",
+        switchNames: ["BAREMETAL_METAL_TEXTURE_BUDGET_MB"])
     static func console(label: String) -> QuickRow {
         QuickRow(title: "Console profile", symbol: "cpu", explanation: label, switchNames: [])
     }

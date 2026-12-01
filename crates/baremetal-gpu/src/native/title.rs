@@ -583,7 +583,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             trimmed: Default::default(),
             trimmed_queue: Vec::new(),
             trimmed_pool_gen: 0,
-            cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
+            cold_heap_evict: baremetal_core::switch_on!(baremetal_core::switches::COLD_HEAP_EVICT),
             gpu_epoch: 0,
             retired_epoch: 0,
             queue_fences: HashMap::new(),
@@ -1198,6 +1198,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// `Ok(true)` means accepted (possibly deferred); deferred errors are logged by pump.
     /// `Ok(false)` when there is no surface or the title has none of these textures.
     pub fn present(&mut self, queue: usize, keys: &[usize]) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        baremetal_metal::frame_time::texture_cache_bytes(self.budget.live);
         self.pump();
         if self.surface.is_none() {
             return Ok(false);

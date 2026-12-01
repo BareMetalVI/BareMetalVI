@@ -293,8 +293,8 @@ super::switches! {
         "0 leaves an over-limit linked mesh program as linked, so it is refused as before";
     MESH_OVER_LIMIT: Bool = "off", Gpu, Diagnostic, OnlyOne,
         "1 bypasses the guard that refuses mesh outputs above 32,768 bytes before conversion";
-    METAL_TEXTURE_BUDGET_MB: Int = "unset", Gpu, Experimental, Value,
-        "MiB of host texture copies to keep before evicting the least recently used; unset, 0 or not a number: no limit";
+    METAL_TEXTURE_BUDGET_MB: String = "auto", Gpu, Stable, Value,
+        "Metal texture cache limit in MiB; 0 disables the limit, auto or an invalid value picks 2048/3072/4096/6144/8192 MiB at 0/24/32/36/64 GiB of physical RAM (#745)";
     MIRROR_BATCH: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 mirrors each descriptor of a range one at a time instead of as a batch";
     MIRROR_CACHE: Bool = "on", Gpu, KillSwitch, UnlessZero,

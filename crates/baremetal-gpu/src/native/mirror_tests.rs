@@ -19,7 +19,7 @@ pub(in crate::native) struct Recording {
     spans: RefCell<Vec<Vec<(usize, usize, usize)>>>,
     /// Work tracking, when set: the mark of the work submitted so far, and the mark below which
     /// all work has finished.
-    work: Cell<Option<(u64, u64)>>,
+    pub(in crate::native) work: Cell<Option<(u64, u64)>>,
     reclaims: Cell<u64>,
     flush_calls: Cell<u64>,
     /// Per-heap tracked buffer ownership mirroring Metal's `dense` / `retired` / `kept_until_done`.
@@ -29,6 +29,7 @@ pub(in crate::native) struct Recording {
     flushes: Cell<u64>,
     /// Texture uploads: host texture, level, slice, and whether every byte was zero.
     uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
+    pub(in crate::native) upload_payloads: RefCell<Option<Vec<Vec<u8>>>>,
     /// When set, `create_queue` / `create_fence` / `submit_passes` fail (#532).
     pub(in crate::native) refuse_queues: Cell<bool>,
     pub(in crate::native) refuse_fences: Cell<bool>,
@@ -267,6 +268,9 @@ impl ResourceBackend for Recording {
     }
     fn upload_texture(&self, t: &usize, mip: usize, slice: usize, texels: &[u8], _: usize, _: usize) {
         self.uploads.borrow_mut().push((*t, mip, slice, texels.iter().all(|&b| b == 0)));
+        if let Some(payloads) = self.upload_payloads.borrow_mut().as_mut() {
+            payloads.push(texels.to_vec());
+        }
     }
     fn read_texture(&self, _: &usize, _: usize, _: usize, _: &mut [u8], _: usize, _: usize) {
         unreachable!()

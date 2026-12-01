@@ -14,6 +14,25 @@ final class QuickTests: XCTestCase {
         XCTAssertEqual(data.launchSwitches["BAREMETAL_STATS_HUD"], "0")
     }
 
+    func testTextureMemoryUsesRuntimeDefaultAndMapsOverrides() throws {
+        let legacy = Data(#"{"memory":"lean"}"#.utf8)
+        var quick = try JSONDecoder().decode(QuickSettings.self, from: legacy)
+        XCTAssertEqual(quick.textureMemory, .auto)
+        XCTAssertNil(quick.switches(for: .rosetta)["BAREMETAL_METAL_TEXTURE_BUDGET_MB"])
+        XCTAssertNil(quick.switches(for: .rosetta)["BAREMETAL_COLD_HEAP_EVICT"])
+
+        quick.textureMemory = .gib6
+        XCTAssertEqual(quick.switches(for: .rosetta)["BAREMETAL_METAL_TEXTURE_BUDGET_MB"], "6144")
+        quick.textureMemory = .off
+        XCTAssertEqual(quick.switches(for: .rosetta)["BAREMETAL_METAL_TEXTURE_BUDGET_MB"], "0")
+    }
+
+    func testAutomaticTextureMemoryUsesPhysicalRAMTiers() {
+        for (ram, cap) in [(16, 2), (24, 3), (32, 4), (36, 6), (48, 6), (64, 8)] {
+            XCTAssertEqual(QuickSettings.TextureMemory.automaticGiB(physicalMemory: UInt64(ram) << 30), cap)
+        }
+    }
+
     func testPerformanceSelectsTheBuiltInUpscalerOnRosetta() {
         var quick = QuickSettings()
         quick.quality = .performance
