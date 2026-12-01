@@ -34,6 +34,8 @@ mod double_tests;
 mod mesh_tests;
 #[path = "nan_tests.rs"]
 mod nan_tests;
+#[path = "cvt_nan_tests.rs"]
+mod cvt_nan_tests;
 #[path = "rect_tests.rs"]
 mod rect_tests;
 #[path = "scaled_vertex_tests.rs"]

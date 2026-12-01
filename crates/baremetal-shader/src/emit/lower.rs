@@ -12414,7 +12414,34 @@ impl<'a> Lower<'a> {
                 } else {
                     Cast::FpToSi
                 };
-                let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
+                // A bare `fptoui`/`fptosi` of a NaN or a value out of range is
+                // poison: the converter drops the store of one it can see at
+                // compile time (`cvt_nan_tests`). The cast gets 0 there, and the
+                // saturated result is selected after it.
+                let unsigned = name == "v_cvt_u32_f32";
+                let (over, under) = if unsigned {
+                    (4294967296.0f32, -1.0f32)
+                } else {
+                    (2147483648.0f32, -2147483904.0f32)
+                };
+                let over = self.s.m.f32(over.to_bits());
+                let under = self.s.m.f32(under.to_bits());
+                let high = self.s.m.cmp(c, pred::OGE, a, over);
+                let low = self.s.m.cmp(c, pred::OLE, a, under);
+                let unord = self.s.m.cmp(c, pred::UNO, a, a);
+                let out = self.s.m.bin(c, Bin::Or, high, low);
+                let out = self.s.m.bin(c, Bin::Or, out, unord);
+                let fzero = self.s.m.f32(0);
+                let safe = self.s.m.select(c, out, fzero, a);
+                let mut r = self.s.m.cast(c, op, safe, self.s.t.i32);
+                let (top, bottom) = if unsigned {
+                    (0xFFFF_FFFF, 0)
+                } else {
+                    (0x7FFF_FFFF, 0x8000_0000)
+                };
+                let (top, bottom) = (self.s.m.i32(top), self.s.m.i32(bottom));
+                r = self.s.m.select(c, low, bottom, r);
+                r = self.s.m.select(c, high, top, r);
                 if floor {
                     // These saturate a NaN by its sign (measured on RDNA2).
                     let xi = self.as_int(x);
