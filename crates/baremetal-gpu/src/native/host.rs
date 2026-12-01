@@ -214,6 +214,7 @@ pub use mirror_cache::DescriptorBackend;
 pub struct NativeHost<B: DescriptorBackend> {
     pub backend: B,
     cache_mirrors: bool,
+    keep_placed_srv: bool,
     fast_buffers: bool,
     /// Heap buffer views one pool run holds are followed when the title's pages under them
     /// change ([`Self::follow_title_pages`]), unless `BAREMETAL_FOLLOW_POOL_VIEWS=0`.
@@ -700,6 +701,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub fn with_memory(backend: B, memory: Arc<PoolTable>) -> Self {
         NativeHost {
             backend,
+            keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
             mirror_cache: RefCell::default(),
             mirror_cache_limit: std::env::var("BAREMETAL_MIRROR_CACHE_LIMIT").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(mirror_cache::CACHE_LIMIT),
@@ -3013,8 +3015,37 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _ = (record, nothing, constant);
     }
 
+    /// Keeps only a compatible, still-live SRV. Nulls, writes and incompatible views follow
+    /// ordinary invalidation. Leave both the descriptor and its side tables intact for the retry.
+    fn defer_placed_srv(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12]) -> bool {
+        use crate::descriptor::View;
+        let Some(old) = heap.shown(index) else { return false };
+        let mirrored = heap.mirrored.borrow();
+        let Some(stamp) = mirrored.get(&index) else { return false };
+        if stamp.resources != Some((old, self.resource_version(old))) || !self.knows(old) {
+            return false;
+        }
+        let views = crate::descriptor::view_records();
+        let (Ok(View::Placed(false, old_res, old_desc)), Ok(View::Placed(false, res, desc))) =
+            (views.get(stamp.record), views.get(record))
+        else { return false };
+        if res[0] <= 1 || res != old_res || desc[..10] != old_desc[..10] {
+            return false;
+        }
+        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+        let replacement = super::textures::placed_key(address, res);
+        if !self.is_evicted(replacement) || self.is_covered(replacement) {
+            return false;
+        }
+        self.wanted.borrow_mut().push(replacement);
+        true
+    }
+
     /// Both callers have already checked the slot's stamp; table scans also supply its bytes.
     fn mirror_record(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> Result<bool, String> {
+        if self.keep_placed_srv && self.defer_placed_srv(heap, index, record) {
+            return Ok(false);
+        }
         Self::forget_entry(heap, index);
         let miss = match self.cached_mirror(heap, index, record, memory, epoch) {
             Ok(()) => return Ok(true), Err(reason) => reason,
@@ -5940,6 +5971,51 @@ fn untextured_srv(r: usize, buffer: bool, desc: Option<[u32; 10]>) -> String {
         (0, None) => "null".into(),
         _ if buffer => format!("{r:#x}:buf"),
         _ => format!("{r:#x}:untracked"),
+    }
+}
+
+#[test]
+fn compatible_placed_srv_survives_until_its_replacement_is_registered() {
+    let mut host = NativeHost::new(super::vertex_tests::Capture::default());
+    host.keep_placed_srv = true;
+    let heap_object = crate::descriptor::test_heap(false, 1);
+    let at = crate::object::slot::<extern "system" fn(This) -> u64>(heap_object, 0x48)(heap_object);
+    let heap = host.heap(HeapKind::Resource, at, 1).unwrap();
+    let object = crate::resource::test_texture_at(0x40_0000, (16, 16), 1, 28, baremetal_formats::Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(object).unwrap();
+    let view = |address: u64, unordered| {
+        let mut d = [0u32; 16];
+        (d[0], d[1], d[5], d[10], d[11]) = (28, 4, 1, address as u32, (address >> 32) as u32);
+        if unordered {
+            crate::descriptor::create_placed_uav(std::ptr::null(), &words, &d, at);
+        } else {
+            crate::descriptor::create_placed_srv(std::ptr::null(), &words, &d, at);
+        }
+        super::textures::placed_key(address, &words)
+    };
+    let texture = Rc::new(host.backend.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16)).unwrap());
+    let old = view(0x40_0000, false);
+    host.register_texture(old, &texture);
+    assert!(host.mirror(at).unwrap());
+    let next = view(0x50_0000, false);
+    host.register_texture(next, &texture);
+    host.evict_texture(next);
+    assert!(!host.mirror(at).unwrap());
+    assert_eq!(heap.shown(0), Some(old));
+    assert_eq!(host.take_wanted(), [next]);
+
+    // An unordered view cannot keep a read-only view in the slot.
+    view(0x50_0000, true);
+    assert!(!host.mirror(at).unwrap());
+    assert_eq!(heap.shown(0), None);
+    view(0x50_0000, false);
+    host.register_texture(next, &texture);
+    assert!(host.mirror(at).unwrap());
+    assert_eq!(heap.shown(0), Some(next));
+
+    for object in [heap_object, object] {
+        let release = crate::object::slot::<extern "system" fn(This) -> u32>(object, 0x10);
+        release(object);
     }
 }
 
