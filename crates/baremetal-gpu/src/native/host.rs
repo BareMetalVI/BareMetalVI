@@ -207,6 +207,8 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 
 #[path = "descriptor_batch.rs"]
 mod descriptor_batch;
+#[cfg(target_os = "macos")]
+mod raw_publish;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
 #[path = "table_clean.rs"]

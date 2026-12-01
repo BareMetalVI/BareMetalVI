@@ -3796,6 +3796,29 @@ pub(crate) static FLIGHTS_IN_TESTS: std::sync::RwLock<()> = std::sync::RwLock::n
 static FLIGHTS: std::sync::Mutex<std::collections::VecDeque<Flight>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static FAILURES: std::sync::Mutex<Vec<(usize, u64, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+// Paying a lost buffer can release the queue without proving it stopped reading its heap.
+static UNREPORTED_HEAP_READERS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+impl Metal {
+    /// Query only with submission serialized. Never infer GPU completion from CPU recovery.
+    pub fn can_publish_raw_heap(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.dev.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2
+            && flights().is_empty()
+            && !UNREPORTED_HEAP_READERS.load(Ordering::Relaxed)
+    }
+
+    pub fn raw_heap_binding_matches(
+        &self, heap: &Heap, index: usize, buffer: &Buffer, address: *const u8, size: u32,
+    ) -> bool {
+        let allocation: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*buffer.buf);
+        heap.argument_words(index) == [self.gpu_address(buffer, address), 0, u64::from(size)]
+            && heap.entry_resource(index).is_some_and(|res| {
+                std::ptr::eq(res.as_ptr(), allocation)
+            })
+    }
+}
 
 fn flights() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Flight>> {
     FLIGHTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -3924,6 +3947,9 @@ fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: std::time::
         };
         let (lost, kept): (Vec<Flight>, Vec<Flight>) = flying.drain(..).partition(is_lost);
         *flying = kept.into();
+        if !lost.is_empty() {
+            UNREPORTED_HEAP_READERS.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         lost
     };
     for f in &lost {
@@ -4115,7 +4141,13 @@ fn wake_and_drain(
         );
         drain_until(start + longest);
     }
-    let left: Vec<Flight> = flights().drain(..).collect();
+    let left: Vec<Flight> = {
+        let mut flying = flights();
+        if !flying.is_empty() {
+            UNREPORTED_HEAP_READERS.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        flying.drain(..).collect()
+    };
     for f in &left {
         f.owed.recover();
     }
