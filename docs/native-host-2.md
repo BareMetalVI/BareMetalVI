@@ -1932,52 +1932,6 @@ run. Set it by hand for a run that stalls for good. Tests:
 
 Which command buffer the GPU never finishes is still open (#10).
 
-#### A queue or fence the backend cannot make (#486)
-
-`signal_queue`, `wait_queue` and `signal_cpu` returned at once, unlogged, when the backend could
-not make the title queue's or fence's backend object (rare: Metal gave no queue or events). A lost
-Signal left the title waiting until its watchdog ended the run, with no line in the log. #532 already
-held a queue Signal whose queue or fence was not made, and the work of a queue not made; this keeps
-the rest paired and throttles the retries. Now (`title.rs`):
-
-- A queue Signal is held at its queue's head as `QueuedAction::Unmade` (queue, fence, initial value,
-  value). Work behind it on its queue waits, as behind a Signal the backend refused (it is never
-  broken). Once its queue and fence exist, it goes on like any held Signal.
-- A queue Wait whose fence cannot be made is held as usual (`Unmade::waits`), read at the fence's
-  initial value until the fence exists. `BAREMETAL_HOLD_LIMIT` can break it like any fence wait.
-- A CPU `Signal` of such a fence is kept (`Unmade::cpu`): `fence_value` returns it, so
-  `GetCompletedValue` does not undo the title's own Signal; held Waits read it; the fence is made
-  at it.
-- `Title::make_unmade`, at the start of a pump, binds held items to a queue or fence made since by
-  another call. The pump asks the backend again at most every 4 ms (`UNMADE_RETRY`, set by the
-  first failure and moved only by a retry): the title polls fences in a loop, and each poll pumps.
-  The title's own calls (`fence_value`, `signal_cpu`, `signal_queue`, `wait_queue`) still ask the
-  backend each time, as before.
-- The title releasing a fence (`forget_fence`) while Signals or Waits for it are held unbound:
-  first they take the fence if it was made since; what is left moves to a ghost key (`GHOST`, bit
-  63, which no title address has), with the backend fence if it was made and any kept CPU value.
-  The pump makes one backend fence per ghost, outside the title's fences, and binds both sides to
-  it, so the old Signal still releases the old Waits and a new fence at the same address takes
-  neither. That is what the made path's `Rc` of the fence gives. A ghost's fence and kept value
-  are let go once nothing held refers to it. A kept CPU value with nothing held for its fence goes
-  with the fence: a new fence at the address starts at its own initial value.
-- `ExecuteCommandLists` with no queue holds its lists as usual (#532): the pump makes the queue when
-  they may run, or pays their value writes on the CPU if it still cannot.
-
-A failed queue Signal, queue Wait or CPU Signal logs one warning, the first time only (with the
-backend's error, `... (logged once)`). A Wait not made yet shows as `... (fence not made yet)` or
-`... (fence released before it was made)` in `BAREMETAL_TRACE_HOLD`, the stuck report and the
-hold-limit error. Tests in `title::timer_cpu_tests`:
-`a_signal_whose_fence_or_queue_was_not_made_is_kept_until_it_can_be`,
-`a_wait_whose_fence_was_not_made_holds_its_queue_until_signalled`,
-`an_unmade_signal_and_wait_stay_paired_when_their_fence_is_released`,
-`a_signal_held_for_its_queue_still_signals_its_released_fence`,
-`a_fence_made_before_its_release_keeps_its_waits`, `a_kept_cpu_signal_does_not_outlive_its_fence`,
-`a_ghosts_kept_value_is_let_go_with_its_waits`, `a_cpu_signal_of_an_unmade_fence_is_kept`,
-`a_new_failure_does_not_put_off_a_due_retry` (the `Recording` backend's `refuse_queues` /
-`refuse_fences`, `signalled` for the values submitted, and `complete_on_submit` for a submitted
-signal that completes at once).
-
 #### `BAREMETAL_TRACE_RECORDS`: indirect work as the GPU has it at the dispatch
 
 `BAREMETAL_TRACE_RECORDS=<hash>[,<hash>...]` (or `1` for every compute program; off unless set;
