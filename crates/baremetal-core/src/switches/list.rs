@@ -135,6 +135,10 @@ super::switches! {
         "File path: each key name appended while the title runs is held 0.2 s (live input for headless runs)";
     MOUSE: String = "unset", Hle, Experimental, Value,
         "#611, ends 14 days after merge: 1 gives the title a mouse; only also drops the stand-in pad; empty or 0 is off";
+    MOUSE_LOOK: Bool = "on", Hle, Stable, Number,
+        "#611: captured mouse drives the stand-in pad while the physical controller is idle";
+    MOUSE_LOOK_SENSITIVITY: Float = "0.025", Hle, Stable, Value,
+        "#611: positive stick deflection per mouse delta unit", requires MOUSE_LOOK;
     READ_CACHE: String = "unset", Hle, Experimental, Value,
         "<dir>:<prefix>: keeps 64 KiB DirectStorage read blocks of files under <prefix> in <dir> across runs";
     RELAUNCHED_FROM: Int = "unset", Hle, Deprecated, Value,

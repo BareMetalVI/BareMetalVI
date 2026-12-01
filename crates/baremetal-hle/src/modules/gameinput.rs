@@ -25,6 +25,9 @@ use crate::{HleExport, HleModule};
 // `BAREMETAL_STICK_DEADZONE`), off by default.
 #[path = "gameinput_slow.rs"]
 mod slow;
+#[cfg(not(windows))]
+#[path = "gameinput_mouse_look.rs"]
+mod mouse_look;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -413,6 +416,10 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// The input latch and stick dead zone.
     slow: slow::Slow,
+    #[cfg(not(windows))]
+    mouse_sensitivity: Option<f64>,
+    #[cfg(not(windows))]
+    stand_in_base: Option<PadState>,
     /// Whether the keyboard drives a stand-in pad while no real one is connected
     /// (`BAREMETAL_MOUSE=only` drops it).
     stand_in: bool,
@@ -459,6 +466,10 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 slow: slow::Slow::default(),
+                #[cfg(not(windows))]
+                mouse_sensitivity: None,
+                #[cfg(not(windows))]
+                stand_in_base: None,
                 stand_in: true,
             }),
             returned: Condvar::new(),
@@ -481,6 +492,10 @@ impl Hub {
             let mut state = hub.state();
             state.slow = slow::Slow::from_env();
             state.stand_in = baremetal_core::switches::MOUSE.var().as_deref() != Ok("only");
+            #[cfg(not(windows))]
+            if mouse_look_on() {
+                state.mouse_sensitivity = Some(mouse_sensitivity());
+            }
         }
         hub.poll();
         std::thread::spawn(move || {
@@ -575,9 +590,45 @@ impl State {
         }
         let fallback = (!any_pad && self.stand_in).then(|| stand_in_pad(&keys, &self.slow));
         let fallback = self.slow.latch(FALLBACK, fallback, now);
-        self.update(devices, FALLBACK, fallback.map(Value::Pad), now, &mut events);
+        #[cfg(not(windows))]
+        let update_fallback = if self.mouse_sensitivity.is_some() {
+            if fallback.is_none() || live_pad_active() {
+                lock(&LIVE_MOUSE).look.clear();
+            }
+            // Leave a mouse sample in history until the next title read or a host pad change.
+            std::mem::replace(&mut self.stand_in_base, fallback) != fallback
+        } else {
+            true
+        };
+        #[cfg(windows)]
+        let update_fallback = true;
+        if update_fallback {
+            self.update(devices, FALLBACK, fallback.map(Value::Pad), now, &mut events);
+        }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
+    }
+
+    #[cfg(not(windows))]
+    fn sample_mouse_look(&mut self, devices: &[Device; DEVICES]) {
+        let (Some(sensitivity), Some(base)) = (self.mouse_sensitivity, self.stand_in_base) else {
+            return;
+        };
+        let physical_active = live_pad_active();
+        let mut mouse = lock(&LIVE_MOUSE);
+        let pad = if physical_active {
+            mouse.look.clear();
+            base
+        } else {
+            let held = mouse.raw.buttons;
+            let sample = mouse.look.sample(held, sensitivity);
+            let pad = merge_pad(base, sample);
+            if sample.right_x != 0.0 || sample.right_y != 0.0 {
+                tracing::trace!(right_x = pad.right_x, right_y = pad.right_y, "stand-in mouse look");
+            }
+            pad
+        };
+        self.update(devices, FALLBACK, Some(Value::Pad(pad)), now(), &mut Vec::new());
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -830,6 +881,15 @@ pub fn release_live_pad() {
     *lock(&LIVE_PAD) = PadState::default();
 }
 
+/// A real controller takes priority above idle stick and trigger noise.
+#[cfg(not(windows))]
+fn live_pad_active() -> bool {
+    let pad = lock(&LIVE_PAD);
+    pad.buttons != 0
+        || pad.left_trigger.max(pad.right_trigger) > 0.02
+        || pad.left_x.hypot(pad.left_y).max(pad.right_x.hypot(pad.right_y)) > 0.1
+}
+
 /// Stand-in pad state: on macOS, merges any live physical `GCController` pad
 /// with the keyboard and `BAREMETAL_KEYS`; on Windows, keyboard fallback only.
 /// The controller's sticks go through the dead zone first (`BAREMETAL_STICK_DEADZONE`).
@@ -875,15 +935,23 @@ pub fn is_live_key_down(vk: u8) -> bool {
 
 /// The mouse in the host window (macOS), kept by its event loop.
 #[cfg(not(windows))]
-static LIVE_MOUSE: Mutex<MouseState> = Mutex::new(MouseState {
-    buttons: 0,
-    positions: RELATIVE_POSITION,
-    x: 0,
-    y: 0,
-    absolute_x: 0,
-    absolute_y: 0,
-    wheel_x: 0,
-    wheel_y: 0,
+struct LiveMouse {
+    raw: MouseState,
+    look: mouse_look::MouseLook,
+}
+#[cfg(not(windows))]
+static LIVE_MOUSE: Mutex<LiveMouse> = Mutex::new(LiveMouse {
+    raw: MouseState {
+        buttons: 0,
+        positions: RELATIVE_POSITION,
+        x: 0,
+        y: 0,
+        absolute_x: 0,
+        absolute_y: 0,
+        wheel_x: 0,
+        wheel_y: 0,
+    },
+    look: mouse_look::MouseLook::new(),
 });
 
 /// A mouse button went down or up in the host window. `button` is AppKit's number: 0 left,
@@ -900,9 +968,12 @@ pub fn set_live_mouse_button(button: i64, down: bool) {
     };
     let mut mouse = lock(&LIVE_MOUSE);
     if down {
-        mouse.buttons |= bit;
+        mouse.raw.buttons |= bit;
+        if mouse_look_on() {
+            mouse.look.press(bit);
+        }
     } else {
-        mouse.buttons &= !bit;
+        mouse.raw.buttons &= !bit;
     }
 }
 
@@ -910,34 +981,63 @@ pub fn set_live_mouse_button(button: i64, down: bool) {
 #[cfg(not(windows))]
 pub fn add_live_mouse_motion(dx: f64, dy: f64) {
     let mut mouse = lock(&LIVE_MOUSE);
-    mouse.x = mouse.x.saturating_add(dx.round() as i64);
-    mouse.y = mouse.y.saturating_add(dy.round() as i64);
+    mouse.raw.x = mouse.raw.x.saturating_add(dx.round() as i64);
+    mouse.raw.y = mouse.raw.y.saturating_add(dy.round() as i64);
+    if mouse_look_on() {
+        mouse.look.motion(dx, dy);
+    }
 }
 
 /// The wheel turned by (`dx`, `dy`) notches in the host window. A notch counts 120, the
 /// Windows wheel step.
 #[cfg(not(windows))]
-pub fn add_live_mouse_wheel(dx: f64, dy: f64) {
+pub fn add_live_mouse_wheel(dx: f64, dy: f64, momentum: bool) {
     let mut mouse = lock(&LIVE_MOUSE);
-    mouse.wheel_x = mouse.wheel_x.saturating_add((dx * 120.0).round() as i64);
-    mouse.wheel_y = mouse.wheel_y.saturating_add((dy * 120.0).round() as i64);
+    mouse.raw.wheel_x = mouse.raw.wheel_x.saturating_add((dx * 120.0).round() as i64);
+    mouse.raw.wheel_y = mouse.raw.wheel_y.saturating_add((dy * 120.0).round() as i64);
+    if !momentum && mouse_look_on() {
+        mouse.look.scroll(dy);
+    }
 }
 
 /// The window lost focus or let go of the mouse: no button is held. The totals stay.
 #[cfg(not(windows))]
 pub fn release_live_mouse() {
-    lock(&LIVE_MOUSE).buttons = 0;
+    let mut mouse = lock(&LIVE_MOUSE);
+    mouse.raw.buttons = 0;
+    mouse.look.clear();
 }
 
 /// The mouse readings are on (`BAREMETAL_MOUSE`), read once.
 #[cfg(not(windows))]
-fn mouse_on() -> bool {
+pub fn mouse_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         baremetal_core::switches::MOUSE
             .var()
             .is_ok_and(|v| !v.is_empty() && v != "0")
     })
+}
+
+/// Mouse input mapped to the stand-in pad, if its device is enabled.
+#[cfg(not(windows))]
+pub fn mouse_look_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        baremetal_core::switches::MOUSE_LOOK.on()
+            && baremetal_core::switches::MOUSE.var().as_deref() != Ok("only")
+    })
+}
+
+#[cfg(not(windows))]
+fn mouse_sensitivity() -> f64 {
+    let switch = baremetal_core::switches::MOUSE_LOOK_SENSITIVITY;
+    switch
+        .var()
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or_else(|| switch.default.parse().expect("default mouse sensitivity"))
 }
 
 /// PS/2 Set-1 scan code (with `0xE000` extended prefix, matching Windows
@@ -1061,7 +1161,7 @@ fn host() -> Box<dyn Source> {
         }
         /// The window's mouse, with `BAREMETAL_MOUSE`.
         fn mouse(&mut self) -> Option<MouseState> {
-            mouse_on().then(|| *lock(&LIVE_MOUSE))
+            mouse_on().then(|| lock(&LIVE_MOUSE).raw)
         }
         fn rumble(&mut self, _: usize, _: u16, _: u16) {}
     }
@@ -1139,25 +1239,30 @@ extern "system" fn current_reading(
             .back()
             .filter(|r| r.kind() & kind != 0)
     };
-    let found = if device.is_null() {
+    let handed = if device.is_null() {
         (0..DEVICES)
             .filter(|&i| state.slots[i].connected)
-            .filter_map(newest)
-            .max_by_key(|r| r.timestamp)
+            .filter_map(|i| newest(i).map(|r| (i, r.timestamp)))
+            .max_by_key(|&(_, timestamp)| timestamp)
+            .map(|(i, _)| i)
     } else {
         match hub.index(device) {
             None => return fail(out, E_INVALIDARG),
             Some(i) if !state.slots[i].connected => return fail(out, DEVICE_DISCONNECTED),
-            Some(i) => newest(i),
+            Some(i) => newest(i).map(|_| i),
         }
     };
+    #[cfg(not(windows))]
+    if handed == Some(FALLBACK) && !out.is_null() {
+        state.sample_mouse_look(&hub.devices);
+    }
+    let found = handed.and_then(|i| state.slots[i].history.back());
     tracing::trace!(
         kind = format_args!("{kind:#x}"),
         device = ?hub.index(device),
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
-    let handed = found.and_then(|r| hub.index(r.device));
     let hr = hand(out, found);
     if hr == S_OK
         && let Some(index) = handed
@@ -2162,6 +2267,51 @@ mod tests {
 
     #[cfg(not(windows))]
     static LIVE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(not(windows))]
+    #[test]
+    fn mouse_look_waits_for_a_stand_in_read_and_yields_to_a_live_controller() {
+        let _guard = lock(&LIVE_TEST_LOCK);
+        release_live_pad();
+        release_live_mouse();
+        let (hub, host) = fake();
+        hub.state().mouse_sensitivity = Some(0.125);
+        lock(&host).keys = vec![key(b'W')];
+        hub.poll();
+        lock(&LIVE_MOUSE).look.motion(1.0, -2.0);
+        hub.poll();
+        let keyboard = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        release(keyboard);
+        assert_eq!(
+            current_reading(&hub.object, GAMEPAD_KIND, &hub.devices[FALLBACK], std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+        lock(&LIVE_MOUSE).look.motion(3.0, 0.0);
+        hub.poll();
+
+        let read = || {
+            let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            let pad = pad(reading);
+            release(reading);
+            pad
+        };
+        let moved = read();
+        assert_eq!((moved.left_y, moved.right_x, moved.right_y), (1.0, 0.5, 0.25));
+        let centered = read();
+        assert_eq!((centered.left_y, centered.right_x, centered.right_y), (1.0, 0.0, 0.0));
+
+        lock(&LIVE_MOUSE).look.motion(40.0, 0.0);
+        set_live_pad(ControllerSnapshot { right_x: -0.4, ..Default::default() });
+        hub.poll();
+        assert_eq!(read().right_x, -0.4);
+        release_live_pad();
+        hub.poll();
+        assert_eq!(read().right_x, 0.0);
+
+        lock(&LIVE_MOUSE).look.motion(10.0, 0.0);
+        release_live_mouse();
+        assert_eq!(read().right_x, 0.0);
+    }
 
     #[cfg(not(windows))]
     #[test]
