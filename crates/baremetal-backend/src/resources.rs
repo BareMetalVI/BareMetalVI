@@ -412,6 +412,16 @@ pub trait ResourceBackend: ComputeBackend {
         row_pitch: usize,
         slice_pitch: usize,
     );
+    /// Whether the backend can replace a subset of rows in a mip.
+    const UPLOAD_TEXTURE_ROWS: bool = false;
+
+    fn upload_texture_rows(
+        &self, _tex: &Self::Texture, _subresource: (usize, usize),
+        _rows: std::ops::Range<usize>, _data: &[u8], _row_pitch: usize,
+    ) {
+        unreachable!("backend must advertise row uploads");
+    }
+
     fn read_texture(
         &self,
         tex: &Self::Texture,

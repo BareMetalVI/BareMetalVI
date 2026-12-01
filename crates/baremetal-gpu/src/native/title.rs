@@ -387,6 +387,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// The frame whose one round of probes was taken (`BAREMETAL_PROBE_ONCE_A_FRAME`).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) probe_round_frame: u64,
+    #[cfg(target_os = "macos")]
+    pub(super) write_audit: super::textures::write_watch::Audit,
     /// Keys of textures whose last upload was blank, probed after `hot_keys` until written.
     pub(super) blank_keys: Vec<usize>,
     pub(super) blank_cursor: usize,
@@ -557,6 +559,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
             probe_round_frame: u64::MAX,
+            #[cfg(target_os = "macos")]
+            write_audit: Default::default(),
             blank_keys: Vec::new(),
             blank_cursor: 0,
             glyph_keys: Vec::new(),
