@@ -7,6 +7,7 @@
 
 use super::addr::{self, Mapping, Pages, Pairs};
 use super::descriptors::{Decoded, Res, decode, typed_buffer};
+use super::fold_clears;
 use super::list::{
     Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, StageHeapAccess, StageHeapElem, Targets, TitleView,
 };
@@ -308,6 +309,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     unset_roots: std::cell::Cell<u64>,
     /// Draws and clears dropped because none of their targets has a host texture.
     no_targets: std::cell::Cell<u64>,
+    /// Clear-only passes folded into the load actions of a pass that draws
+    /// ([`super::fold_clears`], `BAREMETAL_RENDER_FOLD_CLEARS`).
+    folded_clears: std::cell::Cell<u64>,
     /// Commands dropped because they name title memory outside every mapped pool.
     unmapped: std::cell::Cell<u64>,
     /// With `BAREMETAL_TRACE_TARGETS`: those commands by kind and error text (at most 512 kinds).
@@ -600,13 +604,17 @@ fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
     }
 }
 
-enum Group {
+#[derive(Clone)]
+pub(super) enum Group {
     #[cfg(target_os = "macos")]
     Ambient(usize),
     Compute(usize, usize),
     Blit(usize, usize),
     Render(usize, usize),
     Clear(usize),
+    /// A draw pass that clears whole targets in its load actions instead of in passes of their
+    /// own ([`fold_clears::fold`], `BAREMETAL_RENDER_FOLD_CLEARS`).
+    ClearedRender { clears: Vec<usize>, a: usize, b: usize },
 }
 
 type HeapPair<B> = (Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>);
@@ -762,6 +770,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             submissions: std::cell::Cell::new(0),
             unset_roots: std::cell::Cell::new(0),
             no_targets: std::cell::Cell::new(0),
+            folded_clears: std::cell::Cell::new(0),
             unmapped: std::cell::Cell::new(0),
             unmapped_kinds: RefCell::default(),
             cleared: std::cell::Cell::new(0),
@@ -1072,6 +1081,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Draws and clears dropped so far because none of their targets has a host texture.
     pub fn no_targets(&self) -> u64 {
         self.no_targets.get()
+    }
+
+    /// Clear-only passes folded into the load actions of the pass after them so far.
+    pub fn folded_clears(&self) -> u64 {
+        self.folded_clears.get()
     }
 
     /// Draws and dispatches dropped so far because they read a root parameter never set.
@@ -5490,6 +5504,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             i = j;
         }
 
+        // A whole-target clear just before a draw pass on the same targets goes into that pass's
+        // load actions instead of a render pass of its own (`BAREMETAL_RENDER_FOLD_CLEARS`).
+        if fold_clears::on() {
+            let (folded, folded_clears) = fold_clears::fold(&cmds, &cut, groups);
+            groups = folded;
+            self.folded_clears.set(self.folded_clears.get() + folded_clears);
+        }
+
         // Every pool buffer the work reaches is resident for the queue's work from now on (once).
         let mut buffers: Vec<&B::Buffer> = Vec::new();
         for p in &preps {
@@ -5572,7 +5594,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let first = match g {
                 #[cfg(target_os = "macos")]
                 Group::Ambient(a) => *a,
-                Group::Compute(a, _) | Group::Blit(a, _) | Group::Render(a, _) | Group::Clear(a) => *a,
+                Group::Compute(a, _)
+                | Group::Blit(a, _)
+                | Group::Render(a, _)
+                | Group::ClearedRender { a, .. }
+                | Group::Clear(a) => *a,
             };
             if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
                 passes.push(Pass::Blit(copies.iter().flat_map(|(t, to_depth)| t.copy(*to_depth)).collect()));
@@ -5704,7 +5730,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }),
                     _ => unreachable!(),
                 },
-                Group::Render(a, b) => {
+                Group::Render(a, b) | Group::ClearedRender { a, b, .. } => {
                     let Cmd::Draw {
                         targets: Targets { color, depth },
                         ..
@@ -5712,7 +5738,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     else {
                         unreachable!()
                     };
-                    Pass::Render(RenderPass {
+                    let mut pass = RenderPass {
                         color: color
                             .iter()
                             .map(|t| ColorTarget {
@@ -5771,7 +5797,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             })
                             .collect(),
                         barrier_before: cmd_barriers[*a],
-                    })
+                    };
+                    // The clears this pass folded clear through its own load actions.
+                    if let Group::ClearedRender { clears, .. } = g {
+                        fold_clears::patch(&mut pass, clears, &cmds, &cmd_barriers);
+                    }
+                    Pass::Render(pass)
                 }
             });
         }

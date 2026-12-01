@@ -349,6 +349,8 @@ super::switches! {
         "0: reads descriptor table records through kernel calls again instead of plain loads";
     RECT_STAGE_IN: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before";
+    RENDER_FOLD_CLEARS: Bool = "off", Gpu, Experimental, Number,
+        "Folds a whole-target clear into the next draw pass's load action (B2.1 #745, expires 14 days after merge)";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
         "0: a texture made again is no longer shown again by every heap entry that showed it";
     RTV_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,

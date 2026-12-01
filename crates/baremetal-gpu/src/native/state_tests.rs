@@ -402,6 +402,38 @@ fn a_depth_target_larger_than_the_colour_target_still_draws() {
     assert_eq!(px(&out, 0, 0), [0, 0, 255, 255], "cleared corner");
 }
 
+/// `BAREMETAL_RENDER_FOLD_CLEARS=1` (B2.1): a whole-target clear the next draw pass on the same
+/// target follows is that pass's load action. Half the target is drawn over, so a load action that
+/// did not clear shows: the picture must be the same as with the switch off, one render pass fewer,
+/// and the pass it joined is the only one that runs.
+#[test]
+fn a_folded_clear_leaves_the_same_picture_in_one_pass_fewer() {
+    let Some(r) = Rig::new() else { return };
+    let color = r.target(Format::Rgba8Unorm, false);
+    let pso = r.pipeline(None, &[], |_| {});
+    let mut shots = Vec::new();
+    for fold in ["0", "1"] {
+        // A clear of the whole target, then a draw over its left half: a load action that cleared
+        // nothing would show on the right.
+        let mut l = r.list(&color, None, [1.0, 0.0, 0.0, 1.0]);
+        l.set_scissor(Some([0, 0, W as i32 / 2, W as i32]));
+        r.draw(&mut l, &pso, 0, &triangle([0.0, 1.0, 0.0, 1.0]));
+        // SAFETY: no other test reads this switch, and the GPU tests run one thread at a time.
+        unsafe { std::env::set_var("BAREMETAL_RENDER_FOLD_CLEARS", fold) };
+        let (passes, folded) = (r.h.passes(), r.h.folded_clears());
+        run(&r.h, &[&l]);
+        shots.push((r.read(&color), r.h.passes() - passes, r.h.folded_clears() - folded));
+    }
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("BAREMETAL_RENDER_FOLD_CLEARS") };
+    let [(off, off_passes, off_folded), (on, on_passes, on_folded)] = [shots.remove(0), shots.remove(0)];
+    assert_eq!(on, off, "the picture the load action clears is the picture the clear pass cleared");
+    assert_eq!((off_folded, on_folded), (0, 1), "one clear folded, and only with the switch on");
+    assert_eq!(on_passes, off_passes - 1, "the clear's own render pass is gone");
+    assert_eq!(px(&on, W - 1, W / 2), [255, 0, 0, 255], "the clear reached the pixels the draw kept out");
+    assert_ne!(px(&on, 6, W / 2), [255, 0, 0, 255], "and the draw reached the ones it covered");
+}
+
 /// Clearing depth must preserve stencil written by an earlier draw.
 #[test]
 fn depth_only_clear_preserves_stencil() {
