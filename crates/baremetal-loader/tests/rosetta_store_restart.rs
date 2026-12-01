@@ -15,8 +15,9 @@
 //! instruction at the same address with nothing protected.
 //!
 //! `rosetta_restarts_what_it_did_when_measured` checks every case against the rule measured on
-//! macOS 26.7.3 ([`Rule`], #559), so a Rosetta that changes it is noticed; about a
-//! second, as Rosetta aborts at once where it cannot restart. `cargo test --target
+//! macOS 26.7.3 ([`Rule`], #559); about a second, as Rosetta aborts at once where it cannot
+//! restart. The rule is a floor: a newer Rosetta may restart more stores (each such case is
+//! printed, with the macOS version, and passes), but must not restart fewer. `cargo test --target
 //! x86_64-apple-darwin -p baremetal-loader --test rosetta_store_restart -- --ignored --nocapture`
 //! prints the whole table, with a second way to handle each store's fault (the handler finishes
 //! the store and skips the instruction).
@@ -278,7 +279,8 @@ enum Src {
     Index64,
 }
 
-/// What Rosetta did with a fault of the instruction, as measured on macOS 26.7.3 (M4 Max).
+/// What Rosetta did with a fault of the instruction, as measured on macOS 26.7.3 (M4 Max). A
+/// newer Rosetta may restart where this says it aborts (#559).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Rule {
     /// Restarts wherever the fault falls.
@@ -1093,12 +1095,27 @@ fn translated() -> bool {
     sysctl("sysctl.proc_translated").is_some_and(|v| v.first() == Some(&1))
 }
 
-fn header() -> String {
-    let os = Command::new("sw_vers")
+/// The macOS version, e.g. `26.7.3`.
+fn os_version() -> String {
+    Command::new("sw_vers")
         .args(["-productVersion"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let v = sysctl("kern.osproductversion")?;
+            Some(
+                String::from_utf8_lossy(&v)
+                    .trim_end_matches('\0')
+                    .to_string(),
+            )
+        })
+        .unwrap_or_default()
+}
+
+fn header() -> String {
+    let os = os_version();
     let build = Command::new("sw_vers")
         .args(["-buildVersion"])
         .output()
@@ -1164,7 +1181,9 @@ fn which_faulting_stores_rosetta_restarts() {
 }
 
 /// Every case, checked against the rule measured on macOS 26.7.3 (M4 Max), or against the
-/// hardware's when not under Rosetta: a Rosetta that restarts more or less than that fails here.
+/// hardware's when not under Rosetta. Under Rosetta the rule is a floor: a case measured as an
+/// abort that now restarts correctly is printed and passes, as #559 needs to know which stores
+/// still abort; a case measured as a restart that now aborts, and any other difference, fails.
 #[test]
 fn rosetta_restarts_what_it_did_when_measured() {
     if as_child() {
@@ -1179,20 +1198,32 @@ fn rosetta_restarts_what_it_did_when_measured() {
     let cases = cases();
     let runs: Vec<(usize, Mode)> = (0..cases.len()).map(|c| (c, Mode::Restart)).collect();
     let outcomes = run_cases("rosetta_restarts_what_it_did_when_measured", &runs);
-    let wrong: Vec<String> = cases
-        .iter()
-        .zip(&outcomes)
-        .filter_map(|((i, s), o)| {
-            let want = expect(i, s, rosetta)?;
-            (o.class != want).then(|| {
-                let case = s.describe(i.lanes);
-                format!("`{}`, {case}: expected {want:?}, got {}", i.name, o.result)
-            })
-        })
-        .collect();
+    let os = os_version();
+    let mut wrong = Vec::new();
+    for ((i, s), o) in cases.iter().zip(&outcomes) {
+        let Some(want) = expect(i, s, rosetta) else {
+            continue;
+        };
+        if o.class == want {
+            continue;
+        }
+        let case = s.describe(i.lanes);
+        // `Restarted` means the memory and registers came out right, so this is an improvement.
+        if rosetta && want == Class::Abort && o.class == Class::Restarted {
+            println!(
+                "`{}`, {case}: measured abort, now restarts (macOS {os})",
+                i.name
+            );
+            continue;
+        }
+        wrong.push(format!(
+            "`{}`, {case}: expected {want:?}, got {}",
+            i.name, o.result
+        ));
+    }
     assert!(
         wrong.is_empty(),
-        "{}\n{} cases differ from the rule measured for #559; \
+        "{}\n{} cases restart less than, or differ from, the rule measured for #559; \
          `-- --ignored which_faulting_stores_rosetta_restarts` prints the whole table:\n{}",
         header(),
         wrong.len(),
