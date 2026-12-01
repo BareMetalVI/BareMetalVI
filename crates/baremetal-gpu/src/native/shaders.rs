@@ -51,6 +51,8 @@ pub fn options() -> Options {
         volume_uav_range: baremetal_core::switch_on!(baremetal_core::switches::VOLUME_UAV_RANGE),
         zero_copy_memory: true,
         bvh_no_hit: !builder_runs(),
+        shadow_occlusion: baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on(),
+        particle_local_waves: baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on(),
         no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
         no_sync_loops: baremetal_core::env_on("BAREMETAL_NO_SYNC_LOOPS"),
         no_comm_waves: baremetal_core::env_on("BAREMETAL_NO_COMM_WAVES"),
