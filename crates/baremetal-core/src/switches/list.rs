@@ -223,8 +223,6 @@ super::switches! {
         "Enables the D3D12 debug layer at device creation (Windows host only)";
     D3D12_DRED: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Turns on device-removed breadcrumbs and page-fault data and names objects for it (Windows host only)";
-    D3D12_GBV: Bool = "off", Gpu, Deprecated, SetNotZero,
-        "Turns on GPU-based validation in the D3D12 debug layer (Windows host only)", requires D3D12_DEBUG;
     D3D12_WARP: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Creates the device on the WARP software adapter, so a wild shader access crashes here (Windows host only)";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic, Value,
@@ -539,6 +537,8 @@ super::switches! {
         "Residency mode: 0 useResource per encoder; heap a set per heap; any other value also adds pool sets on queues";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
+    MSC_TARGET: Enum = "off", Metal, Experimental, Value,
+        "1: shader converter targets this macOS and GPU family. check compares each conversion (#745, expires 2026-12-15)";
     MSC_UNALIGNED_TYPED: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 converts typed-buffer modules without the unaligned-typed-buffer converter option (pre-27-November path)";
     NO_PIPELINE_ARCHIVE: Bool = "off", Metal, KillSwitch, Number,

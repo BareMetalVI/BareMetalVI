@@ -847,11 +847,21 @@ pub(crate) struct Compiler {
 // SAFETY: Metal's devices may be used from any thread; the converter and the archive are `Sync`.
 unsafe impl Send for Compiler {}
 
+/// The compiler-crash memo's key of a compute pipeline: its DXIL, and the converter target its
+/// library was made for when there is one (`BAREMETAL_MSC_TARGET=1`, #745), so a crash with one
+/// library does not refuse the other. Without a target the key is the DXIL's alone, as before.
+fn crash_key(dxil: &[u8], target: Option<&str>) -> String {
+    match target {
+        Some(t) => crate::disk::key(&[dxil, t.as_bytes()]),
+        None => crate::disk::key(&[dxil]),
+    }
+}
+
 impl Compiler {
     /// DXIL to a compute pipeline state: converted, loaded, then from the archive or compiled.
     fn compute(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<ComputeState, String> {
         // A pipeline that crashed Metal's compiler on an earlier run would only crash it again.
-        let crash_key = crate::disk::key(&[dxil]);
+        let crash_key = crash_key(dxil, self.msc.target_key());
         if crate::disk::crashed(crash_key.as_bytes()) {
             return Err("Metal's compiler crashed on it on an earlier run".into());
         }
@@ -1223,6 +1233,17 @@ impl ComputeBackend for Metal {
 
 #[cfg(test)]
 mod tests {
+    /// A compute pipeline's crash memo is apart with a converter target, and as before without
+    /// one, so default runs keep what earlier runs remembered (#745).
+    #[test]
+    fn the_crash_key_holds_the_converter_target() {
+        let dxil = &b"dxil"[..];
+        assert_eq!(super::crash_key(dxil, None), crate::disk::key(&[dxil]));
+        let apple9 = super::crash_key(dxil, Some("min-gpu-family 1009 macos 26.0.0"));
+        assert_ne!(apple9, super::crash_key(dxil, None));
+        assert_ne!(apple9, super::crash_key(dxil, Some("min-gpu-family 1010 macos 26.0.0")));
+    }
+
     /// Every queue `create_queue` makes is counted (#20).
     #[test]
     fn command_queues_are_counted() {
