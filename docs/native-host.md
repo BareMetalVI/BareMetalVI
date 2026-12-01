@@ -2118,7 +2118,7 @@ not a claim that the observed `+0x55e56f8` crash is conclusively diagnosed.
 | `BAREMETAL_NO_HANG_WATCHDOG` | Defaults to `1` in both native `run` and the launcher. `0` preserves the watchdog. Each patched RVA is logged; unknown builds and byte mismatches are left alone. |
 | `BAREMETAL_OUTPUT=WxH` | Optional: `1280x720`, `1664x936`, `1920x1080`, `2560x1440`, `3840x2160`. Changes title output, not window size. |
 | `BAREMETAL_RENDER_SCALE` | Optional `0.5` through `1.0`, for the title's own upscaler; FidelityFX's scale is unchanged. |
-| `BAREMETAL_UPSCALER` | Optional `6` (title's own) or `7` (FidelityFX). |
+| `BAREMETAL_UPSCALER` | Optional `6` (title's own), `7` (FidelityFX) or `8` (MetalFX spatial at present; the title runs `6`; needs a `BAREMETAL_OUTPUT` below 1920x1080). |
 | `BAREMETAL_STEP_OVER=pool` | Off unless requested. Before title exception handlers, resume only a mapped-image breakpoint whose bytes are `int3; xor r,r`, including matching REX register extensions. Advance only RIP; the xor produces the title's NULL return. Reports the first three and powers of two. A caller that cannot accept NULL may still fail. |
 | `BAREMETAL_REPORT_HDR=1` | Default off. Report enabled (`1`) and, for non-null info, write `[0.0,1600.0,1000.0]`. These are fixed Wine-route luminance values, not measured display capabilities. |
 | `BAREMETAL_MESH_OVER_LIMIT=1` | Default guard refuses mesh outputs above 32,768 bytes before conversion, warning and counting the refusal, by Metal's own count ("Mesh programs over Metal's output limit" below). `1` bypasses only this first guard: the pipeline builder and Metal itself still refuse such a pipeline. |

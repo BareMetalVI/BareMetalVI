@@ -1,8 +1,9 @@
 //! MetalFX spatial upscaling of the presented picture (`BAREMETAL_UPSCALER=8`): Apple's
 //! `MTLFXSpatialScaler` (the MetalFX framework, macOS 14+) writes the present layer from the
-//! title's internal-resolution picture, replacing the present pass's own full-screen draw of
-//! it (issue #283, stage 1; `BAREMETAL_UPSCALER=6`'s path). The planes after the picture still
-//! blend over what it writes.
+//! picture the title presents (its output size, `BAREMETAL_OUTPUT`; the title itself runs its
+//! own upscaler, as with 6), replacing the present pass's own full-screen draw of it (issue
+//! #283, stage 1). It scales only up: a picture as large as the layer is drawn as before. The
+//! planes after the picture still blend over what it writes.
 //!
 //! The framework is looked up at run time: a Mac without it logs one warning and every frame
 //! falls back to the present pass's own draw, never refused. The scaler is made once per input
@@ -13,7 +14,7 @@
 use crate::metal::Metal;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, ProtocolObject};
-use objc2_metal::{MTLCommandBuffer, MTLTexture, MTLPixelFormat};
+use objc2_metal::{MTLCommandBuffer, MTLPixelFormat, MTLTexture};
 use objc2_metal_fx::{
     MTLFXSpatialScaler, MTLFXSpatialScalerBase, MTLFXSpatialScalerColorProcessingMode,
     MTLFXSpatialScalerDescriptor,
@@ -23,10 +24,14 @@ use std::collections::HashMap;
 
 /// Whether the present path upscales its picture with MetalFX: `BAREMETAL_UPSCALER=8`, the
 /// same switch `crates/baremetal-loader/src/resolution.rs` patches the title's upscaler
-/// picker with (kinds 6 and 7 stay the title's own and FidelityFX's, unchanged).
+/// picker with (for 8 the title runs its own, as with 6; 6 and 7 are unchanged).
 pub(crate) fn spatial() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_UPSCALER").is_ok_and(|spec| is_spatial(&spec)))
+    *ON.get_or_init(|| {
+        baremetal_core::switches::UPSCALER
+            .var()
+            .is_ok_and(|spec| is_spatial(&spec))
+    })
 }
 
 /// `BAREMETAL_UPSCALER` asks for MetalFX spatial upscaling: kind 8.
@@ -40,10 +45,12 @@ fn is_spatial(spec: &str) -> bool {
 /// to scale (the present pass's own draw shows the picture).
 fn color_processing_mode(format: MTLPixelFormat) -> Option<MTLFXSpatialScalerColorProcessingMode> {
     match format {
-        MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RGBA8Unorm_sRGB
-        | MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB => Some(
-            MTLFXSpatialScalerColorProcessingMode::Perceptual,
-        ),
+        MTLPixelFormat::RGBA8Unorm
+        | MTLPixelFormat::RGBA8Unorm_sRGB
+        | MTLPixelFormat::BGRA8Unorm
+        | MTLPixelFormat::BGRA8Unorm_sRGB => {
+            Some(MTLFXSpatialScalerColorProcessingMode::Perceptual)
+        }
         MTLPixelFormat::RGBA16Float => Some(MTLFXSpatialScalerColorProcessingMode::Linear),
         _ => None,
     }
@@ -80,6 +87,8 @@ type Scaler = Retained<ProtocolObject<dyn MTLFXSpatialScaler>>;
 pub(crate) struct Spatial {
     scalers: RefCell<HashMap<Key, Result<Scaler, ()>>>,
     refused: RefCell<Vec<MTLPixelFormat>>,
+    /// Said once: a picture as large as the layer, which MetalFX does not scale.
+    not_smaller: std::cell::Cell<bool>,
 }
 
 impl Spatial {
@@ -100,6 +109,15 @@ impl Spatial {
         // Spatial upscaling: a picture the size of the layer needs none, a larger one no
         // scaler (MetalFX scales up, the present pass's own draw scales any way).
         if input.width() >= output.width() || input.height() >= output.height() {
+            if !self.not_smaller.replace(true) {
+                tracing::info!(
+                    picture = ?(input.width(), input.height()),
+                    layer = ?(output.width(), output.height()),
+                    "present: BAREMETAL_UPSCALER=8: the picture is not smaller than the present \
+                     layer, so MetalFX has nothing to scale up; the present pass draws it (a \
+                     smaller BAREMETAL_OUTPUT gives MetalFX the upscale)"
+                );
+            }
             return false;
         }
         if !framework() {
@@ -113,16 +131,45 @@ impl Spatial {
             output.width(),
             output.height(),
         );
-        let scaler = match self.scalers.borrow().get(&key) {
-            Some(made) => made.clone(),
+        // The cache's borrow ends before a new scaler is put in it (a `match` on the borrow
+        // would hold it through the insert).
+        let cached = self.scalers.borrow().get(&key).cloned();
+        let scaler = match cached {
+            Some(made) => made,
             None => {
-                let made = make(m, key, mode);
-                if made.is_err() {
-                    tracing::warn!(
+                let made = make(m, key, mode).and_then(|scaler| {
+                    // SAFETY: plain properties of the scaler and the textures.
+                    let (needs_in, needs_out) =
+                        unsafe { (scaler.colorTextureUsage(), scaler.outputTextureUsage()) };
+                    if input.usage().contains(needs_in) && output.usage().contains(needs_out) {
+                        Ok(scaler)
+                    } else {
+                        tracing::warn!(
+                            ?key,
+                            input = ?input.usage(),
+                            output = ?output.usage(),
+                            ?needs_in,
+                            ?needs_out,
+                            "present: the picture or the present layer lacks a texture usage \
+                             MetalFX needs; drawing it as BAREMETAL_UPSCALER=6 does"
+                        );
+                        Err(())
+                    }
+                });
+                match &made {
+                    Ok(_) => tracing::info!(
+                        ?key,
+                        "present: MetalFX spatial upscaling active: picture {}x{} to layer {}x{}",
+                        key.1,
+                        key.2,
+                        key.4,
+                        key.5
+                    ),
+                    Err(()) => tracing::warn!(
                         ?key,
                         "present: MetalFX would not make a spatial scaler for the picture and \
                          the present layer; drawing it as BAREMETAL_UPSCALER=6 does"
-                    );
+                    ),
                 }
                 self.scalers.borrow_mut().insert(key, made.clone());
                 made
@@ -188,13 +235,80 @@ mod tests {
         assert!(!is_spatial(""));
     }
 
+    /// A texture of `format`, `width` by `height`, private, with `usage`.
+    fn texture(
+        m: &Metal,
+        format: MTLPixelFormat,
+        width: usize,
+        height: usize,
+        usage: objc2_metal::MTLTextureUsage,
+    ) -> Retained<ProtocolObject<dyn MTLTexture>> {
+        use objc2_metal::{MTLDevice, MTLStorageMode, MTLTextureDescriptor};
+        // SAFETY: plain sizes; Metal validates them at creation.
+        let td = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                format, width, height, false,
+            )
+        };
+        td.setStorageMode(MTLStorageMode::Private);
+        td.setUsage(usage);
+        m.dev.newTextureWithDescriptor(&td).unwrap()
+    }
+
+    /// The second picture of a size is scaled by the scaler made for the first; before, making
+    /// the first one put it in the cache while the cache was still borrowed (a `RefCell` panic
+    /// at the first present with `BAREMETAL_UPSCALER=8`).
+    #[test]
+    fn a_scaler_is_made_once_and_reused() {
+        use objc2_metal::{MTLCommandQueue, MTLDevice, MTLTextureUsage};
+        let Some(m) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        if !framework() {
+            return;
+        }
+        // SAFETY: a class method with the device.
+        if !unsafe { MTLFXSpatialScalerDescriptor::supportsDevice(&m.dev) } {
+            return;
+        }
+        let queue = m.dev.newCommandQueue().unwrap();
+        let read = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
+        let input = texture(&m, MTLPixelFormat::BGRA8Unorm, 64, 36, read);
+        let output = texture(
+            &m,
+            MTLPixelFormat::BGRA8Unorm,
+            96,
+            54,
+            MTLTextureUsage::RenderTarget
+                | MTLTextureUsage::ShaderRead
+                | MTLTextureUsage::ShaderWrite,
+        );
+        let spatial = Spatial::default();
+        for _ in 0..2 {
+            let cb = queue.commandBuffer().unwrap();
+            assert!(spatial.upscale(&m, &input, &output, &cb));
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        assert_eq!(spatial.scalers.borrow().len(), 1);
+        // A picture as large as the layer is the present pass's to draw.
+        let cb = queue.commandBuffer().unwrap();
+        assert!(!spatial.upscale(&m, &output, &output, &cb));
+    }
+
     #[test]
     fn display_value_formats_scale_perceptually_float_ones_linearly() {
         let perceptual = Some(MTLFXSpatialScalerColorProcessingMode::Perceptual);
         let linear = Some(MTLFXSpatialScalerColorProcessingMode::Linear);
         // The title's swap chain: display values, RGBA or BGRA, plain or sRGB-tagged.
-        assert_eq!(color_processing_mode(MTLPixelFormat::RGBA8Unorm), perceptual);
-        assert_eq!(color_processing_mode(MTLPixelFormat::BGRA8Unorm), perceptual);
+        assert_eq!(
+            color_processing_mode(MTLPixelFormat::RGBA8Unorm),
+            perceptual
+        );
+        assert_eq!(
+            color_processing_mode(MTLPixelFormat::BGRA8Unorm),
+            perceptual
+        );
         assert_eq!(
             color_processing_mode(MTLPixelFormat::RGBA8Unorm_sRGB),
             perceptual

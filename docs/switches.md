@@ -84,7 +84,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_POOL_FIELDS` | string | unset | value | diagnostic | &lt;d\|p&gt;&lt;hex rva&gt;[,&lt;seconds&gt;]: logs the structure's first 32 words when they change, every 5 s by default |
 | `BAREMETAL_TRACE_SPIN` | int | unset | value | diagnostic | Sample interval in ms to find title threads stuck in known spin sites; 0 or junk means 1000 |
 | `BAREMETAL_TRAP_WRITES` | list | unset | value | diagnostic | &lt;hex page&gt;,&lt;hex address&gt;,...: keeps the page read-only and logs title writes to the listed addresses |
-| `BAREMETAL_UPSCALER` | enum | unset | value | stable | Upscaler the title picks: 6 its own, 7 FidelityFX; other values warn and are ignored |
+| `BAREMETAL_UPSCALER` | enum | unset | value | stable | Upscaler: 6 the title's own, 7 FidelityFX, 8 MetalFX spatial at present (the title runs 6); others warn, ignored |
 | `BAREMETAL_WATCH_MEM` | int | unset | value | diagnostic | Hex address; every second logs the qwords of its 4 KiB page that changed |
 | `BAREMETAL_WATCH_POOL` | string | unset | value | diagnostic | &lt;d\|p\|g&gt;&lt;hex rva&gt;[,&lt;hex bytes&gt;]: arms a write watch on the title pool's generation words |
 

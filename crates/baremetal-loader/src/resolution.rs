@@ -34,11 +34,12 @@
 //!   but it is left out here: at 0.5 on Series S FidelityFX's jitter phase
 //!   count came back 0 and the title divided by it (+0x28f03e8).
 //! - **Upscaler.** `BAREMETAL_UPSCALER=<kind>` makes the picker return
-//!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX, 8 MetalFX
-//!   spatial — the host's present pass then upscales the picture with Apple's
-//!   MetalFX (crates/baremetal-metal/src/metalfx.rs), not the title's pass.
-//!   What the title's own pass makes of kind 8 is a guess this run measures
-//!   in the game; the host's upscale is the present pass's, either way.
+//!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX. 8 (MetalFX
+//!   spatial, #283) is the host's: the picker returns 6, and the present pass
+//!   upscales what the title presents with Apple's MetalFX
+//!   (crates/baremetal-metal/src/metalfx.rs). The title's upscaler maker
+//!   (+0x7e93b0) has none for 8 and gives null, which the title reads without
+//!   a check (+0x6e30c0).
 // Ported from avatarmanz/baremetal-7900XTX (crates/baremetal-loader/src/resolution.rs,
 // commit e151e71 and its follow-up for the back buffer pool check), GPL-3.0-or-later.
 
@@ -229,6 +230,27 @@ pub fn own_scale_code(scale: f32) -> Vec<u8> {
     c
 }
 
+/// The kind the picker returns for the kind asked for: 6 and 7 as they are, 8 (MetalFX spatial,
+/// the host's present pass) as 6. The title makes an upscaler only for 6 and 7 (+0x7e93b0 gives
+/// null for any other kind) and reads the current one without a null check in places
+/// (+0x6e30c0, +0x34c4a0, +0x290b0bc), so it runs its own and the host upscales what it presents.
+pub fn title_kind(asked: u32) -> u32 {
+    if asked == 8 { 6 } else { asked }
+}
+
+/// What goes at [`PICKER`] for the kind asked for, and what the log says of it. The picker is
+/// the one place the title learns the kind from: its render size, its jitter and whether it
+/// loads FidelityFX all follow from the upscaler it makes for the kind returned here.
+pub fn picker_patch(asked: u32) -> (Vec<u8>, String) {
+    let given = title_kind(asked);
+    let value = if given == asked {
+        format!("returns {asked}")
+    } else {
+        format!("returns {given} for {asked}")
+    };
+    (picker_code(given), value)
+}
+
 /// `mov eax, kind ; ret`.
 pub fn picker_code(kind: u32) -> Vec<u8> {
     let mut c = vec![0xb8];
@@ -375,10 +397,8 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         asked.push((vec![(&OWN_SCALE, own_scale_code(s))], format!("{s}")));
     }
     if let Some(kind) = asked_upscaler() {
-        asked.push((
-            vec![(&PICKER, picker_code(kind))],
-            format!("returns {kind}"),
-        ));
+        let (code, value) = picker_patch(kind);
+        asked.push((vec![(&PICKER, code)], value));
     }
     for (group, value) in asked {
         let parts: Vec<(&Site, &[u8])> = group.iter().map(|(s, c)| (*s, c.as_slice())).collect();
@@ -524,11 +544,30 @@ mod tests {
         assert_eq!(own[6..], 0.5f32.to_le_bytes());
         assert_eq!(OWN_SCALE.bytes[6..], (2.0f32 / 3.0).to_le_bytes());
         assert_eq!(picker_code(7), [0xb8, 7, 0, 0, 0, 0xc3]);
-        assert_eq!(picker_code(8), [0xb8, 8, 0, 0, 0, 0xc3]);
         assert_eq!(
             pool_check_code(),
             [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]
         );
+    }
+
+    /// The title makes an upscaler only for 6 and 7 (+0x7e93b0 returns null for any other
+    /// kind), and several of its readers of the current one do not check for null; kind 8 is
+    /// the host's, so the title is given its own upscaler, as with 6.
+    #[test]
+    fn the_title_is_given_only_kinds_it_makes() {
+        assert_eq!(title_kind(6), 6);
+        assert_eq!(title_kind(7), 7);
+        assert_eq!(title_kind(8), 6);
+        // What the title's code is changed to under 8 is byte for byte what it is under 6: a
+        // picker that returns 6, never 0 or 8.
+        assert_eq!(picker_patch(8).0, picker_patch(6).0);
+        assert_eq!(picker_patch(8).0, [0xb8, 6, 0, 0, 0, 0xc3]);
+        assert_eq!(picker_patch(8).1, "returns 6 for 8");
+        assert_eq!(picker_patch(6).1, "returns 6");
+        assert_eq!(picker_patch(7), (picker_code(7), "returns 7".into()));
+        for kind in (6..=9).filter_map(|k| parse_upscaler(&k.to_string())) {
+            assert!(matches!(title_kind(kind), 6 | 7), "kind {kind}");
+        }
     }
 
     #[cfg(windows)]
