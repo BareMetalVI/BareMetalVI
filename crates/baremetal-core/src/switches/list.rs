@@ -474,7 +474,7 @@ super::switches! {
     TRACE_RECTS: Bool = "off", Gpu, Diagnostic, Set,
         "Logs the first 3 rect-list draws per pipeline with vertices, and the first 16 dropped indexed rect lists";
     TRACE_ROOT_MEMORY: List = "unset", Gpu, Diagnostic, Value,
-        "Comma list of 16-hex shader hashes: logs root view memory and arguments of the first 400 matching draws, and the roots of the first 400 matching direct dispatches (root views: up to 256 bytes, #745)";
+        "16-hex shader hashes: logs root memory and arguments of the first 400 matching draws and direct dispatches (#745)";
     TRACE_ROOT_SIGNATURES: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs each distinct root signature the title creates, once, with every parameter and table range";
     TRACE_ROOT_SPAN: Int = "unset", Gpu, Diagnostic, Value,
