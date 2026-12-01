@@ -36,9 +36,9 @@ const DEPTH_STENCIL: u32 = 2;
 const UNORDERED_ACCESS: u32 = 4;
 
 #[cfg(target_os = "macos")]
-pub(crate) #[cfg(target_os = "macos")]
 mod attachments;
-mod bake;
+#[cfg(target_os = "macos")]
+pub(crate) mod bake;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
