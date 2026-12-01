@@ -379,6 +379,10 @@ pub trait ResourceBackend: ComputeBackend {
         tex: &Self::Texture,
         view: &ViewDesc,
     ) -> Result<Self::Texture, String>;
+    /// Whether `view` addresses the same storage as `texture`.
+    fn is_texture_view_of(&self, _view: &Self::Texture, _texture: &Self::Texture) -> bool {
+        false
+    }
     /// A render attachment that addresses every array slice selected by the view.
     fn create_layered_target_view(
         &self,

@@ -227,6 +227,8 @@ super::switches! {
         "0: limits writable depth twins to mip 0 and identity shader mappings (#528, expires 7 days after merge)";
     DEPTH_TWINS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 disables colour twins of depth planes for unordered views and later colour reads";
+    DSV_SUBRESOURCES: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: draws use base depth and clears reject non-base views (#528, expires 7 days after merge)";
     DUMP_ALL_SHADERS: Bool = "off", Gpu, Diagnostic, Set,
         "Writes every translated shader container to the DUMP_REFUSED folder, not only refused ones", requires DUMP_REFUSED;
     DUMP_DESC: Bool = "off", Gpu, Diagnostic, Set,

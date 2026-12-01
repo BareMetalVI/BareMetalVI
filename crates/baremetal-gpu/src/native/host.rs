@@ -4774,7 +4774,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !twins.values().any(Option::is_some) {
             return Vec::new();
         }
-        let of_texture = |t: &Rc<B::Texture>| twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t)).cloned();
+        let of_texture = |t: &Rc<B::Texture>| {
+            twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t) || self.backend.is_texture_view_of(t, &w.depth)).cloned()
+        };
         let mut pre: Vec<Vec<(Rc<Twin<B>>, bool)>> = vec![Vec::new(); cmds.len()];
         for (k, c) in cmds.iter().enumerate() {
             let mut out = Vec::new();

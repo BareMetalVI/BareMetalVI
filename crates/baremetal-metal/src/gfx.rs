@@ -2291,6 +2291,10 @@ impl ResourceBackend for Metal {
         Ok(Texture { tex, format: title_format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
+    fn is_texture_view_of(&self, view: &Texture, texture: &Texture) -> bool {
+        view.tex.parentTexture().is_some_and(|parent| Retained::as_ptr(&parent) == Retained::as_ptr(&texture.tex))
+    }
+
     fn create_layered_target_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
         let mut view = self.create_texture_view(t, v)?;
         if view.tex.textureType() != MTLTextureType::Type2DArray || view.tex.arrayLength() != v.slices.1 {

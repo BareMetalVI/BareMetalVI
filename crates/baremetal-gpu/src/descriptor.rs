@@ -351,6 +351,38 @@ impl RtvRecord {
         self.described == 0 || (matches!(self.desc[1], 1 | 3) && self.desc[3] == 0)
     }
 
+    /// The mip and array range named by a single-sampled depth attachment.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn native_dsv_subresource(
+        &self,
+        dimension: baremetal_formats::texture::Dimension,
+        layers: u32,
+        mips: usize,
+        samples: u32,
+    ) -> Option<(usize, usize, usize)> {
+        use baremetal_formats::texture::Dimension::{Tex1d, Tex2d};
+        if samples != 1 || !matches!(dimension, Tex1d | Tex2d) {
+            return None;
+        }
+        if self.described == 0 {
+            return Some((0, 0, 1));
+        }
+        let (mip, first, count) = match (dimension, self.desc) {
+            (Tex1d, [_, 1, _, mip, ..]) | (Tex2d, [_, 3, _, mip, ..]) => (mip, 0, 1),
+            (Tex1d, [_, 2, _, mip, first, count]) | (Tex2d, [_, 4, _, mip, first, count]) => (mip, first, count),
+            _ => return None,
+        };
+        let available = layers.checked_sub(first)?;
+        let count = if count == u32::MAX { available } else { count };
+        (count > 0 && count <= available && (mip as usize) < mips)
+            .then_some((mip as usize, first as usize, count as usize))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn writable_dsv_planes(&self) -> u32 {
+        if self.described == 0 { 3 } else { !self.desc[2] & 3 }
+    }
+
     /// The format the view names (0: the resource's own).
     #[cfg(target_os = "macos")]
     pub(crate) fn format(&self) -> u32 {

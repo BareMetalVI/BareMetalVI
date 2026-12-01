@@ -2725,7 +2725,7 @@ mod tests {
                 for (view, count, rectangles, expected) in [
                     (Some([20, view_dimension, 0, 0, 0, 0]), 1, &rect as *const Rect, false),
                     (Some([20, view_dimension, 0, 0, 0, 0]), 1, null.cast(), false),
-                    (Some([20, view_dimension, 0, 1, 0, 0]), 0, null.cast(), false),
+                    (Some([20, view_dimension, 0, 1, 0, 0]), 0, null.cast(), supported),
                     (Some([20, view_dimension + 1, 0, 0, 1, 1]), 0, null.cast(), false),
                     (Some([20, 0, 0, 0, 0, 0]), 0, null.cast(), false),
                     (Some([20, view_dimension, 0, 0, 0, 0]), 0, &rect as *const Rect, supported),

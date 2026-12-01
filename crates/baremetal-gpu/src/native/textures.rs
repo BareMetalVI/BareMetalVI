@@ -36,7 +36,9 @@ const DEPTH_STENCIL: u32 = 2;
 const UNORDERED_ACCESS: u32 = 4;
 
 #[cfg(target_os = "macos")]
-pub(crate) mod bake;
+pub(crate) #[cfg(target_os = "macos")]
+mod attachments;
+mod bake;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -2311,71 +2313,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             t.used = serial;
             t.texture.clone()
         })
-    }
-
-    /// Resolves a render-target view to its attachment and its effective format. The base
-    /// attachment can use the texture itself. A narrowed view also supplies the mip's extent.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn target_of(
-        &mut self,
-        record: crate::descriptor::RtvRecord,
-    ) -> Option<(Rc<B::Texture>, Format)> {
-        let key = record.resource as usize;
-        self.realize(key);
-        let key = self.owner_of(key);
-        let t = self.textures.get_mut(&key)?;
-        let desc = t.info.desc()?;
-        let (mip, slice, layers) = record.native_rtv_subresource(
-            t.info.dimension,
-            t.info.depth_or_layers,
-            desc.mips,
-            t.info.layout.desc.samples,
-        )?;
-        let base = (mip, slice, layers) == (0, 0, 1);
-        let own = desc.format;
-        let extended = baremetal_core::switch_on!(baremetal_core::switches::RTV_VIEWS);
-        let requested = crate::resource::pc_format(record.format());
-        let twin = format(requested).filter(|&f| {
-            srgb_twin(own) == Some(f)
-                || (extended && own != f && own.color_castable(f)
-                    && crate::resource::family(crate::resource::pc_format(t.info.format)) == crate::resource::family(requested))
-        });
-        // A failed format reinterpretation can fall back to the resource format, but must
-        // keep the same mip and slice.
-        for format in twin.into_iter().chain([own]) {
-            if base && format == own {
-                return Some((t.texture.clone(), own));
-            }
-            let view = ViewDesc {
-                format,
-                dim: None,
-                mips: if base && !extended { (0, usize::MAX) } else { (mip, 1) },
-                slices: if base && !extended { (0, usize::MAX) } else { (slice, layers) },
-                swizzle: ViewDesc::IDENTITY,
-            };
-            if let Some((_, texture)) = t.target_views.iter().find(|(cached, _)| *cached == view) {
-                return Some((texture.clone(), format));
-            }
-            let made = if layers > 1 {
-                self.host.backend.create_layered_target_view(&t.texture, &view)
-            } else {
-                self.host.backend.create_texture_view(&t.texture, &view)
-            };
-            match made {
-                Ok(texture) => {
-                    let texture = Rc::new(texture);
-                    t.target_views.push((view, texture.clone()));
-                    return Some((texture, format));
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, ?view, "no host view for a render target view");
-                    if extended {
-                        return None;
-                    }
-                }
-            }
-        }
-        None
     }
 
     /// The GPU writes title texture `key` (made already): a copy, draw or clear recorded into it,

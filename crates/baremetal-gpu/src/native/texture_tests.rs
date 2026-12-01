@@ -2849,6 +2849,47 @@ fn unordered_clear_keeps_pixels_outside_the_requested_mip_slices_and_rect() {
     }
 }
 
+#[test]
+fn depth_clear_and_draw_binding_share_the_dsv_mip_and_slice() {
+    let pool = pool(9595, 16).expect("Metal device and generated texture pool");
+    let mut slots = [[0u64; 16]; 4];
+    let resource = crate::resource::test_texture_array_at(
+        pool.va(0), (8, 8), 2, 2, 20, Swizzle::LINEAR.0, 2,
+    );
+    let list = crate::list::test_list(false, std::ptr::null());
+    let mut views = Vec::new();
+    for (index, slot) in slots.iter_mut().enumerate() {
+        let (mip, slice) = ((index / 2) as u32, (index % 2) as u32);
+        let desc = [20, 4, 0, mip, slice, 1];
+        let handle = slot.as_mut_ptr() as u64;
+        crate::descriptor::create_dsv(std::ptr::null(), resource, &desc, handle);
+        views.push((handle, (mip, slice)));
+        glue::clear_dsv(list, handle, 3, 0.125 * (index + 1) as f32, index as u8, 0);
+    }
+    let (selected, _) = views[3];
+    glue::targets(list, &[], selected);
+    glue::clear_dsv(list, selected, 1, 0.875, 0, 0);
+    with_list(list, |_, l| {
+        assert!(l.targets_ready);
+        assert_eq!(l.targets.depth, Some(Format::D32FloatS8));
+        let [.., super::super::list::Cmd::Clear { depth: Some((cleared, _, _)), .. }] = l.list.cmds.as_slice() else {
+            panic!("the non-base DSV needs a clear");
+        };
+        assert!(std::rc::Rc::ptr_eq(cleared, l.list.depth_target().unwrap()));
+    }).unwrap();
+    run_title_list(list);
+    with_title(|title| {
+        for (index, (handle, (mip, _))) in views.into_iter().enumerate() {
+            let (texture, _) = title.depth_target_of(crate::descriptor::dsv_record(handle).unwrap()).unwrap();
+            let w = 8 >> mip;
+            let mut readback = vec![0; w * w * 4];
+            assert_eq!(title.host.backend.debug_read_depth(&texture, &mut readback), Some(4));
+            let expected = if index == 3 { 0.875 } else { 0.125 * (index + 1) as f32 };
+            assert!(readback.as_chunks::<4>().0.iter().all(|p| f32::from_ne_bytes(*p) == expected));
+        }
+    }).unwrap();
+}
+
 /// Closes title list `list`, submits it and waits for the GPU to run it.
 fn run_title_list(list: This) {
     let (q, f) = (crate::queue::test_queue(false), {
