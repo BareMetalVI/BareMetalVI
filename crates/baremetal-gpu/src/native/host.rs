@@ -212,6 +212,8 @@ mod table_clean;
 pub use mirror_cache::DescriptorBackend;
 
 pub struct NativeHost<B: DescriptorBackend> {
+    #[cfg(target_os = "macos")]
+    texture_gpu_writes: RefCell<super::textures::write_watch::GpuWrites>,
     pub backend: B,
     cache_mirrors: bool,
     keep_placed_srv: bool,
@@ -771,6 +773,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             clearable: RefCell::default(),
             #[cfg(target_os = "macos")]
             held_memory: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            texture_gpu_writes: RefCell::default(),
         }
     }
 
@@ -1472,6 +1476,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Ok((_, ptr)) => {
                     // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
                     unsafe { std::ptr::write_bytes(ptr.cast_mut(), *value, *len) };
+                    #[cfg(target_os = "macos")]
+                    super::note_texture_write(*dst as usize, *len);
                     paid += 1;
                 }
                 Err(e) => lost_fill(c, &e),
@@ -5145,6 +5151,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(p)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn drain_texture_gpu_writes(&self) {
+        self.texture_gpu_writes.borrow_mut().drain(|mark| self.backend.work_done(mark));
+    }
+
     /// `ExecuteCommandLists` plus the queue's waits and signals: resolve every title address, group
     /// the commands into compute, render and blit passes in order, and queue them. Never waits.
     pub fn execute(
@@ -5712,6 +5723,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _backend = Timer::new(Metric::Backend);
         let t_encode = t0.map(|_| std::time::Instant::now());
         let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
+        #[cfg(target_os = "macos")]
+        let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {
@@ -5720,6 +5733,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 signals,
             },
         );
+        #[cfg(target_os = "macos")]
+        if submitted.is_ok() && !texture_writes.is_empty() && let Some(mark) = self.backend.work_mark() {
+            self.texture_gpu_writes.borrow_mut().submitted(mark, texture_writes);
+        }
         if let Some(t0) = t0 {
             let total = t0.elapsed();
             let submit = t_encode.map(|t| t.elapsed()).unwrap_or_default();
@@ -5791,7 +5808,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for &(dst, len, value) in &front.fills {
                 match self.resolve_or_alias(dst, len as u64) {
                     // SAFETY: the range lies inside title memory mapped now: it resolved.
-                    Ok((_buffer, ptr)) => unsafe { std::ptr::write_bytes(ptr as *mut u8, value, len) },
+                    Ok((_buffer, ptr)) => {
+                        unsafe { std::ptr::write_bytes(ptr as *mut u8, value, len) };
+                        #[cfg(target_os = "macos")]
+                        super::note_texture_write(dst as usize, len);
+                    }
                     Err(e) => tracing::warn!("a held value write at {dst:#x} was dropped: {e}"),
                 }
             }

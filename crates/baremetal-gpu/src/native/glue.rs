@@ -786,18 +786,23 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             // known dirty or not loaded (`Title::take_probe_round`).
             let frame = crate::frame::current();
             if let Some(w) = worker {
-                let mut jobs = Vec::new();
-                if let Some(results) = finished {
-                    jobs.extend(t.apply_probes(results));
-                }
-                if hand_over && t.take_probe_round(frame) {
+                let mut earlier = finished.map(|results| t.apply_probes(results)).unwrap_or_default();
+                let mut jobs = if hand_over && t.take_probe_round(frame) {
                     let (initial, snapshot) = t.probe_jobs();
                     w.hand_over(snapshot);
-                    jobs.extend(initial);
+                    initial
                 } else {
-                    jobs.extend(t.dirty_jobs());
+                    t.dirty_jobs()
+                };
+                // Keep the current write-event snapshot when both rounds name the same copy.
+                use super::textures::write_watch::{Mode, mode};
+                if mode() == Mode::On {
+                    jobs.extend(earlier);
+                    jobs
+                } else {
+                    earlier.extend(jobs);
+                    earlier
                 }
-                jobs
             } else if !t.take_probe_round(frame) {
                 t.dirty_jobs()
             } else if offlock_probes {

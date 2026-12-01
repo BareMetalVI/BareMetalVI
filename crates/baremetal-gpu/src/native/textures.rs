@@ -39,6 +39,12 @@ const UNORDERED_ACCESS: u32 = 4;
 mod attachments;
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
+mod staging;
+
+#[cfg(target_os = "macos")]
+pub(super) mod write_watch;
+#[cfg(target_os = "macos")]
+pub use write_watch::{note_texture_copy, note_texture_write};
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -665,6 +671,7 @@ pub fn to_host(format: u32, texels: &mut [u8]) {
 
 /// One mip of one slice, detiled: what `ResourceBackend::upload_texture` takes.
 struct Level {
+    rows: Option<std::ops::Range<usize>>,
     mip: usize,
     slice: usize,
     texels: Vec<u8>,
@@ -736,7 +743,7 @@ fn detile_changed(
                 return (levels, detiled_mips, Err(format!("detile mip {mip} slice {slice}: {e:?}")));
             }
             to_host(format, &mut texels);
-            levels.push(Level { mip: mip as usize - skip, slice: slice as usize, texels, row, slice_pitch });
+            levels.push(Level { rows: None, mip: mip as usize - skip, slice: slice as usize, texels, row, slice_pitch });
         }
         detiled_mips |= bit;
     }
@@ -753,7 +760,11 @@ fn detile(layout: &Layout, dimension: Dimension, format: u32, tiled: &[u8], skip
 
 fn upload_levels<B: ResourceBackend>(backend: &B, tex: &B::Texture, levels: &[Level]) {
     for l in levels {
-        backend.upload_texture(tex, l.mip, l.slice, &l.texels, l.row, l.slice_pitch);
+        if let Some(rows) = &l.rows {
+            backend.upload_texture_rows(tex, (l.mip, l.slice), rows.clone(), &l.texels, l.row);
+        } else {
+            backend.upload_texture(tex, l.mip, l.slice, &l.texels, l.row, l.slice_pitch);
+        }
     }
 }
 
@@ -1084,6 +1095,8 @@ struct Watch {
     /// read in userspace rather than trapping into Mach VM per page.
     pools: HashMap<usize, Arc<PoolTable>>,
     dirty: std::collections::HashSet<usize>,
+    #[cfg(target_os = "macos")]
+    event_covered: HashSet<usize>,
     /// The hash of each texture's memory as last read whole, by the scanner or by a submission.
     /// What a submission read, the host texture holds: the scanner does not report it again (it
     /// used to report every new texture and every write a probe had caught already, and each
@@ -1104,6 +1117,8 @@ impl Watch {
         self.entries.remove(&key);
         self.pools.remove(&key);
         self.dirty.remove(&key);
+        #[cfg(target_os = "macos")]
+        self.event_covered.remove(&key);
         self.seen.remove(&key);
         self.partial.remove(&key);
         self.epoch.remove(&key);
@@ -1176,6 +1191,8 @@ fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
         epoch.retain(|k, _| entries.contains_key(k));
         entries.iter().map(|(&k, &v)| (k, v)).collect()
     });
+    #[cfg(target_os = "macos")]
+    let audit_round = SCAN_ROUND[1].load(std::sync::atomic::Ordering::Relaxed) % 6;
     for &(key, entry) in &list {
         let (at, size, target, _) = entry;
         if target && !targets {
@@ -1183,6 +1200,12 @@ fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
         }
         // What it is compared with; `None` (skipped) if it was released since the list.
         let known = |w: &Watch| {
+            #[cfg(target_os = "macos")]
+            if w.event_covered.contains(&key)
+                && entry.3 % 6 != audit_round
+            {
+                return None;
+            }
             (w.entries.get(&key) == Some(&entry))
                 .then(|| (w.seen.get(&key).copied(), w.epoch.get(&key).copied().unwrap_or(0)))
         };
@@ -1310,6 +1333,8 @@ fn start_scanner() {
 
 /// A texture the host keeps for a title texture.
 pub struct Tracked<B: ResourceBackend> {
+    #[cfg(target_os = "macos")]
+    write_watch: write_watch::TextureState,
     pub texture: Rc<B::Texture>,
     info: TextureInfo,
     /// Which texture this is: its key (an object's address, a placement) names another one later.
@@ -2213,6 +2238,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.textures.insert(
             key,
             Tracked {
+                #[cfg(target_os = "macos")]
+                write_watch: Default::default(),
                 texture: tex,
                 info,
                 serial,
@@ -2624,6 +2651,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.trimmed.remove(&owner);
         // Another texture under this key: what is being read for the old one is not uploaded.
         t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        { t.write_watch = Default::default(); }
         (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
         (t.hot_until, t.blank, t.partial, t.sampled_sees_writes, t.unchanged_whole, t.skipped) = (0, false, false, false, 0, 0);
         #[cfg(target_os = "macos")]
@@ -2792,6 +2821,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 let mut t = t;
                 t.info = info;
                 t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(target_os = "macos")]
+                { t.write_watch = Default::default(); }
                 self.budget.live += t.host_bytes;
                 self.at_memory.entry(t.info.memory as usize).or_default().push(placed);
                 if let Some(origin) = t.pool_origin {
@@ -3521,6 +3552,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 t.host_bytes = new_host_bytes;
                 self.budget.live = self.budget.live.saturating_sub(old_host_bytes) + new_host_bytes;
                 t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(target_os = "macos")]
+                { t.write_watch = Default::default(); }
                 (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
                 (t.hot_until, t.blank, t.sampled_sees_writes, t.unchanged_whole, t.skipped) = (0, false, false, 0, 0);
                 t.partial = new_dropped > floor;
@@ -3562,7 +3595,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.trim_heap_reads();
         sync_phase(timed, 2, t);
         self.stale_audit();
-        watch(|w| std::mem::take(&mut w.dirty))
+        let dirty = watch(|w| std::mem::take(&mut w.dirty));
+        #[cfg(target_os = "macos")]
+        let dirty = {
+            let mut dirty = dirty;
+            self.collect_texture_writes(&mut dirty);
+            dirty
+        };
+        dirty
     }
 
     /// What a submission syncs without probing (`BAREMETAL_PROBES_ASYNC` while the probe worker
@@ -3729,6 +3769,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             Some(Job {
                 key,
+                #[cfg(target_os = "macos")]
+                snapshot: write_watch::Snapshot::new(t),
+                #[cfg(target_os = "macos")]
+                rows: B::UPLOAD_TEXTURE_ROWS && t.info.dimension == Dimension::Tex2d
+                    && t.info.layout.desc.samples == 1 && t.info.width == t.info.layout.desc.width
+                    && t.info.height == t.info.layout.desc.height,
                 serial: t.serial,
                 pools: pools.clone(),
                 memory: t.info.memory as usize,
@@ -3766,6 +3812,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             blank_keys,
             glyph_keys,
             stats,
+            #[cfg(target_os = "macos")]
+            write_audit,
             ..
         } = self;
         let started = std::time::Instant::now();
@@ -3784,6 +3832,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 continue;
             };
             let key = r.key;
+            #[cfg(target_os = "macos")]
+            if r.row_base.is_some() && t.last != r.row_base && t.last != Some(r.hash) {
+                watch(|w| { w.dirty.insert(key); });
+                continue;
+            }
             t.partial = r.unreadable;
             t.skipped = 0;
             let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
@@ -3804,9 +3857,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if !t.kept_from_memory() {
                     read.push((key, entry, r.hash, r.unreadable));
                 }
+                #[cfg(target_os = "macos")]
+                t.write_watch.clear_applied_hints();
                 cost.unchanged += 1;
                 continue;
             };
+            #[cfg(target_os = "macos")]
+            let covered = r.comparison.filter(|_| detiled.is_ok()).is_some_and(|comparison| {
+                write_audit.compared(t.uploads > 0, comparison.covered);
+                let covered = write_watch::TextureState::apply(t, comparison, r.hash, r.blank);
+                watch(|w| {
+                    if covered { w.event_covered.insert(key); } else { w.event_covered.remove(&key); }
+                });
+                covered
+            });
+            #[cfg(not(target_os = "macos"))]
+            let covered = false;
             t.unchanged_whole = 0;
             if let Some(sampled) = sampled {
                 // Whoever found this write: one its samples do not show has it read whole at
@@ -3817,6 +3883,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if !t.info.render_target() {
                 if r.blank && !t.blank {
                     blank_keys.push(key);
+                } else if covered {
+                    t.hot_until = 0;
                 } else if !r.blank && t.uploads > 0 {
                     // Written again after its first upload: hot for the next `HOT` submissions.
                     if sampled.is_some() && !t.sampled_sees_writes {
@@ -4009,6 +4077,10 @@ pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
 /// A texture whose memory a submission reads: what the reading needs, taken under the host's lock
 /// so that [`prepare`] runs without it.
 pub(super) struct Job {
+    #[cfg(target_os = "macos")]
+    snapshot: Option<write_watch::Snapshot>,
+    #[cfg(target_os = "macos")]
+    rows: bool,
     pub(super) key: usize,
     serial: u64,
     pools: Arc<PoolTable>,
@@ -4028,6 +4100,10 @@ pub(super) struct Job {
 
 /// What a [`Job`]'s memory held when [`prepare`] read it.
 struct Ready {
+    #[cfg(target_os = "macos")]
+    comparison: Option<write_watch::Comparison>,
+    #[cfg(target_os = "macos")]
+    row_base: Option<crate::native::content_hash::Hash>,
     key: usize,
     serial: u64,
     bytes: usize,
@@ -4051,6 +4127,15 @@ pub(super) struct Prepared {
     took: std::time::Duration,
 }
 
+#[cfg(all(test, target_os = "macos"))]
+impl Prepared {
+    pub(super) fn row_uploads_for_tests(&self, key: usize) -> Vec<std::ops::Range<usize>> {
+        self.ready.iter().filter(|r| r.key == key).filter_map(|r| r.levels.as_ref())
+            .flat_map(|(levels, _, _)| levels.iter().filter_map(|l| l.rows.clone()))
+            .collect()
+    }
+}
+
 /// Threads a submission's textures are read on (the submitting thread is one of them).
 const SYNC_THREADS: usize = 6;
 /// Texture memory read at a time: its detiled copy is held until it is uploaded.
@@ -4069,57 +4154,6 @@ pub(super) fn batches(jobs: Vec<Job>) -> Vec<Vec<Job>> {
         out.last_mut().expect("pushed above").push(job);
     }
     out
-}
-
-impl Job {
-    /// Reads its memory into `tiled` (kept from job to job: a fresh buffer each time maps and
-    /// faults in new pages) and detiles it unless it is what the host texture holds.
-    fn read(&self, tiled: &mut Vec<u8>) -> Ready {
-        let started = std::time::Instant::now();
-        // Sampled before the whole read: a write between the two is then a change to the next
-        // probe, not part of what it compares with.
-        let probe = probe_hash(
-            Some(&self.pools),
-            self.memory,
-            self.size,
-            Some(&self.layout),
-            false,
-            self.partial,
-            tiled,
-        );
-        if tiled.len() < self.size {
-            tiled.resize(self.size, 0);
-        }
-        let tiled = &mut tiled[..self.size];
-        let unreadable = read_into(Some(&self.pools), self.memory, tiled, self.partial);
-        let read = started.elapsed();
-        let hash = crate::native::content_hash::hash(tiled);
-        let hashed = started.elapsed();
-        let changed = self.last != Some(hash);
-        let addressable = self.layout.addressable();
-        let blank = changed && addressable && is_all_zero(tiled);
-        let levels = changed.then(|| {
-            if blank && self.uploaded_mips == 0 {
-                // Guess: fresh host textures start zeroed (`MTLStorageMode::Shared`; Metal does not
-                // document it, see docs/native-host.md), so a never-uploaded
-                // all-zero texture needs neither staging allocation, CPU detile, nor `replaceRegion`.
-                (Vec::new(), 0, Ok(()))
-            } else {
-                detile_changed(&self.layout, self.dimension, self.format, tiled, self.uploaded_mips, self.skip)
-            }
-        });
-        Ready {
-            key: self.key,
-            serial: self.serial,
-            bytes: self.size,
-            hash,
-            probe,
-            unreadable,
-            blank,
-            levels,
-            cost: [read, hashed - read, started.elapsed() - hashed],
-        }
-    }
 }
 
 /// Reads, hashes and detiles the textures of `jobs`, in their order. This is the bulk of a texture
@@ -5617,6 +5651,8 @@ mod tests {
         let sync_serial = 10u64;
 
         let make_tracked = |hot_until: u64| Tracked::<Capture> {
+            #[cfg(target_os = "macos")]
+            write_watch: Default::default(),
             texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4)),
             used: 0,
             info: TextureInfo {
@@ -5778,6 +5814,8 @@ mod tests {
                 (
                     i,
                     Tracked {
+                        #[cfg(target_os = "macos")]
+                        write_watch: Default::default(),
                         texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 128, 128)),
                         used: 0,
                         info: TextureInfo {
@@ -5914,6 +5952,8 @@ mod offlock_probe_tests {
             element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
         }).unwrap();
         Tracked {
+            #[cfg(target_os = "macos")]
+            write_watch: Default::default(),
             texture: Rc::new(key), info: TextureInfo {
                 dimension: Dimension::Tex2d, format: 28, width: 4, height: 4, depth_or_layers: 1,
                 flags: 0, layout, memory: memory.as_ptr(), size: memory.len(),
@@ -5928,7 +5968,7 @@ mod offlock_probe_tests {
         }
     }
 
-    fn fixture(memory: &[u8], count: usize) -> Title<Recording> {
+    pub(super) fn fixture(memory: &[u8], count: usize) -> Title<Recording> {
         // shortcut: resets the process-wide watch, so these tests must not run in parallel
         // (`.cargo/config.toml` runs tests serially, #92); give them their own `Watched` to lift it.
         watch(|w| *w = Watch::default());
