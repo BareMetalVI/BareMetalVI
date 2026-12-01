@@ -3230,6 +3230,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 swizzle,
                             },
                         )?;
+                        let min_lod = super::descriptors::host_min_lod(min_lod, first, dropped);
                         self.backend.write_texture(&heap.heap, index, &v, min_lod);
                     }
                     _ => self.backend.write_texture(&heap.heap, index, tex, min_lod),
@@ -3891,8 +3892,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Writes entry `index`'s dwords of the view-stride table: its stride, and past the first
     /// `HEAP_VIEWS` its minimum LOD clamp ([`super::descriptors::min_lod_word`]).
     fn write_strides(&self, pages: &Pages<B>, index: usize, view: Option<&crate::descriptor::View>) {
-        let lod = view.map_or(0, |v| super::descriptors::min_lod_word(v, &self.resources.borrow()));
+        let lod = view.map_or(0, |v| self.min_lod_word(v));
         Self::write_stride_words(pages, index, self.stride_word(view), lod);
+    }
+
+    fn min_lod_word(&self, view: &crate::descriptor::View) -> u32 {
+        super::descriptors::min_lod_word(view, &self.resources.borrow(), |key| self.dropped_count(key))
     }
 
     /// [`Self::write_strides`] with the two dwords given.

@@ -415,15 +415,30 @@ pub(super) fn swizzle(mapping: u32) -> [u8; 4] {
 /// The view-stride table's dword `HEAP_VIEWS + i` for `view` at index `i`: a texture shader
 /// view's minimum LOD clamp in 256ths of a mip (`VIEW_MIN_LOD_STEPS`), for samples at an
 /// explicit level, which Metal does not clamp; 0 for anything else.
-pub(super) fn min_lod_word<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> u32 {
+pub(super) fn min_lod_word<T>(
+    view: &View,
+    resources: &HashMap<usize, Res<T>>,
+    dropped: impl FnOnce(usize) -> usize,
+) -> u32 {
     let steps = baremetal_shader::emit::VIEW_MIN_LOD_STEPS as f32;
     match view {
         View::Shader(..) | View::Placed(false, ..) => match decode(view, resources) {
-            Some(Decoded::Image { min_lod, .. }) => (min_lod * steps).round() as u32,
+            Some(Decoded::Image { resource, mips: Some((first, _)), min_lod, .. }) => {
+                (host_min_lod(min_lod, first, dropped(resource)) * steps).round() as u32
+            }
             _ => 0,
         },
         _ => 0,
     }
+}
+
+/// The decoded clamp starts at the SRV's first title mip. If that mip was trimmed,
+/// the host view starts later, by the number of missing levels within the view.
+pub(super) fn host_min_lod(min_lod: f32, first: u32, dropped: usize) -> f32 {
+    if min_lod == 0.0 || !baremetal_core::switch_on!(baremetal_core::switches::TEXTURE_TRIMMED_LOD) {
+        return min_lod;
+    }
+    (min_lod - dropped.saturating_sub(first as usize) as f32).max(0.0)
 }
 
 /// Object and placed views have the same SRV/UAV union layout.

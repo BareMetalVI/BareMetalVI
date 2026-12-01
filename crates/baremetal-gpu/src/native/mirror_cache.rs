@@ -146,7 +146,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_srv: heap.twin_srvs.borrow().get(&index).copied(),
             depth_srv: heap.depth_srvs.borrow().get(&index).copied(),
             stride: self.stride_word(Some(view)),
-            min_lod: super::super::descriptors::min_lod_word(view, &self.resources.borrow()),
+            min_lod: self.min_lod_word(view),
             address: self.address_words(Some(view)),
         };
         let mut cache = self.mirror_cache.borrow_mut();
