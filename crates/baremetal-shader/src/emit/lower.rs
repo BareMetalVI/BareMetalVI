@@ -41,6 +41,9 @@ pub(crate) use predicate::{atomic, communicates};
 mod synchronized;
 mod paired;
 mod rect;
+mod early_depth;
+#[cfg(test)]
+mod early_depth_tests;
 mod shader_opt;
 pub(in crate::emit) use shader_opt::lockstep_first;
 #[cfg(test)]
@@ -136,6 +139,8 @@ pub(crate) struct Lowered {
     /// Whether it declares rasterizer-ordered views.
     #[cfg(test)]
     pub rovs: bool,
+    #[cfg(test)]
+    pub early_depth: bool,
     /// Barriers added for narrow host waves ([`split_wave_barriers`]).
     #[cfg(test)]
     pub split_barriers: usize,
@@ -2890,6 +2895,7 @@ impl<'a> Lower<'a> {
                 *entry = count;
             }
         }
+        self.set_early_depth();
         let table_entries = self.table_entries.into_iter().collect();
         Ok(Lowered {
             #[cfg(test)]
@@ -2931,6 +2937,8 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             rovs: self.s.flags & flags::ROVS != 0,
+            #[cfg(test)]
+            early_depth: self.s.flags & flags::FORCE_EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
             split_barriers: self.split_barriers.len(),
             #[cfg(test)]
