@@ -2948,7 +2948,7 @@ fn writable_twin_shader_views_keep_their_mips_and_swizzle() {
         assert_eq!(ops.len(), 8);
         for (mip, pair) in ops.chunks_exact(2).enumerate() {
             let (depth, color) = if to_depth { (&pair[1], &pair[0]) } else { (&pair[0], &pair[1]) };
-            assert!(matches!(depth, BlitOp::CopyDepthPlane { mip: level, buffer: _, .. } if *level == mip));
+            assert!(matches!(depth, BlitOp::CopyDepthPlane { mip: level, .. } if *level == mip));
             assert!(match color {
                 BlitOp::CopyTextureToBuffer { src_mip, .. } => to_depth && *src_mip == mip,
                 BlitOp::CopyBufferToTexture { dst_mip, .. } => !to_depth && *dst_mip == mip,

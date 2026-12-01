@@ -7438,6 +7438,70 @@ mod sampler_tests {
     }
 
     #[test]
+    fn linear_samplers_return_minimum_average_and_maximum_on_apple10() {
+        use objc2_foundation::NSString;
+
+        if !baremetal_core::switch_on!(baremetal_core::switches::SAMPLER_REDUCTION) {
+            return;
+        }
+        let metal = Metal::new().expect("Metal device");
+        if !metal.dev.supportsFamily(MTLGPUFamily::Apple10) {
+            eprintln!("sampler reduction requires Apple10");
+            return;
+        }
+        let source = metal.create_texture(&TextureDesc {
+            mips: 2, ..TextureDesc::d2(Format::R32Float, 2, 2)
+        }).unwrap();
+        let data: Vec<_> = [0f32, 1., 2., 3.].into_iter().flat_map(f32::to_ne_bytes).collect();
+        metal.upload_texture(&source, 0, 0, &data, 8, 0);
+        metal.upload_texture(&source, 1, 0, &1.5f32.to_ne_bytes(), 4, 0);
+        let output = metal.create_texture(&TextureDesc {
+            unordered_access: true, ..TextureDesc::d2(Format::R32Float, 1, 1)
+        }).unwrap();
+        let source_code = NSString::from_str(r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void measure(texture2d<float> input [[texture(0)]],
+                                texture2d<float, access::write> output [[texture(1)]],
+                                sampler filter [[sampler(0)]]) {
+                output.write(input.sample(filter, float2(0.5), level(0)), uint2(0));
+            }
+        "#);
+        let lib = metal.dev.newLibraryWithSource_options_error(&source_code, None).unwrap();
+        let function = lib.newFunctionWithName(&NSString::from_str("measure")).unwrap();
+        let pipeline = metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap();
+        let queue = metal.dev.newCommandQueue().unwrap();
+        let desc = SamplerDesc {
+            min: Filter::Linear, mag: Filter::Linear, mip: Filter::Linear,
+            ..SamplerDesc::default()
+        };
+        for (reduction, expected) in [
+            (SamplerReduction::Minimum, 0.0),
+            (SamplerReduction::WeightedAverage, 1.5),
+            (SamplerReduction::Maximum, 3.0),
+        ] {
+            let sampler = metal.create_sampler(&SamplerDesc { reduction, ..desc }).unwrap();
+            let cb = queue.commandBuffer().unwrap();
+            let encoder = cb.computeCommandEncoder().unwrap();
+            encoder.setComputePipelineState(&pipeline);
+            // SAFETY: these are the three bindings declared by measure.
+            unsafe {
+                encoder.setTexture_atIndex(Some(&source.tex), 0);
+                encoder.setTexture_atIndex(Some(&output.tex), 1);
+                encoder.setSamplerState_atIndex(Some(&sampler.0), 0);
+            }
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
+            encoder.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+            let mut result = [0; 4];
+            metal.read_texture(&output, 0, 0, &mut result, 4, 0);
+            assert_eq!(f32::from_ne_bytes(result), expected, "{reduction:?}");
+        }
+    }
+
+    #[test]
     fn dynamic_samplers_apply_the_metal_border_descriptor() {
         for (color, expected) in [
             (BorderColor::TransparentBlack, MTLSamplerBorderColor::TransparentBlack),
