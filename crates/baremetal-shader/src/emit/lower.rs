@@ -35,6 +35,9 @@ pub(crate) use predicate::{atomic, communicates};
 mod synchronized;
 mod paired;
 mod rect;
+mod shader_opt;
+#[cfg(test)]
+pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
 
 type Why = &'static str;
 
@@ -159,6 +162,9 @@ pub(crate) struct Lowered {
     /// The raw buffer loads, with their constant arguments.
     #[cfg(test)]
     pub raw_loads: Vec<(String, Vec<Option<i64>>)>,
+    /// The quad reads and quad operations, with their constant arguments.
+    #[cfg(test)]
+    pub quad_calls: Vec<(String, Vec<Option<i64>>)>,
     /// Live f32 multiplies, including the inclusive and cross-wave prefix steps.
     #[cfg(test)]
     pub float_multiplies: usize,
@@ -1918,6 +1924,13 @@ impl<'a> Lower<'a> {
                 }
             }
         };
+        // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
+        if let (None, Some(h), true) = (sub, h, n > 1 && shader_opt::on(shader_opt::WIDE_LOADS)) {
+            for (k, x) in self.wide_dwords(h, off, n, tail).into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
         for k in 0..n {
             let x = match sub {
                 None => {
@@ -2812,6 +2825,8 @@ impl<'a> Lower<'a> {
             wave_active_calls: self.s.m.written_call_args("dx.op.waveActiveOp"),
             #[cfg(test)]
             raw_loads: self.s.m.written_call_args("dx.op.rawBufferLoad"),
+            #[cfg(test)]
+            quad_calls: self.s.m.written_call_args("dx.op.quad"),
             #[cfg(test)]
             float_multiplies: self.s.m.written_bin_ops(self.s.t.f32, Bin::Mul),
             #[cfg(test)]
@@ -7237,9 +7252,13 @@ impl<'a> Lower<'a> {
     }
 
     /// `x` of lane `src` (in this lane's quad) through quad reads, whose
-    /// lane must be a constant.
-    fn quad_pick(&mut self, x: V, src: V) -> V {
+    /// lane must be a constant; `pattern`, where the permutation is a
+    /// constant one, for its quad form (`BAREMETAL_SHADER_OPT` bit 128).
+    fn quad_pick(&mut self, x: V, src: V, pattern: Option<u8>) -> V {
         self.s.flags |= flags::WAVE_OPS;
+        if let Some(r) = self.quad_form_pick(x, pattern) {
+            return r;
+        }
         let c = self.cur;
         let three = self.s.m.i32(3);
         let q = self.s.m.bin(c, Bin::And, src, three);
@@ -7456,7 +7475,7 @@ impl<'a> Lower<'a> {
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
             let r = if mesh_quad || self.helpers_read(quad) {
-                self.quad_pick(x, src)
+                self.quad_pick(x, src, shader_opt::swizzle_pattern(offset))
             } else {
                 self.read_in_half(x, src)
             };
@@ -8944,6 +8963,13 @@ impl<'a> Lower<'a> {
         if srv || root_uav {
             let tail = self.raw_view_tail(src, addr, 4 * count, false);
             let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
+            // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
+            if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
+                for (k, x) in self.wide_dwords(h, addr, count, tail).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             let c = self.cur;
             let frame_word = frame_seconds_word(
                 self.frame_seconds_at,
@@ -11918,8 +11944,13 @@ impl<'a> Lower<'a> {
                 (src, inside, masks, bound_ctrl, fi)
             }
         };
+        // A quad permutation's pattern, for its quad form.
+        let pattern = match dpp {
+            Dpp::Row { ctrl: ctrl @ 0..=0xFF, .. } => Some(ctrl as u8),
+            _ => None,
+        };
         let mut r = if mesh_quad || self.helpers_read(quad) {
-            self.quad_pick(x, src)
+            self.quad_pick(x, src, pattern)
         } else {
             self.read_in_half(x, src)
         };
@@ -11945,7 +11976,7 @@ impl<'a> Lower<'a> {
                     return Err("a DPP quad read in divergent pixel control flow");
                 }
                 let on = self.s.m.cast(c, Cast::ZExt, on, self.s.t.i32);
-                let bit = self.quad_pick(on, src);
+                let bit = self.quad_pick(on, src, pattern);
                 let z = k(self, 0);
                 self.s.m.cmp(c, pred::NE, bit, z)
             } else {
@@ -25914,5 +25945,161 @@ mod tests {
         assert!(holds(0, &[0xD838_0201, 0x0000_0003], one_id));
         assert!(!holds(0, &[0xDA00_0101, 0x0000_0003], one_id));
         assert!(holds(0, &[0xD9F8_0004, 0x0600_0803], one_id));
+    }
+
+    /// `s_buffer_load_dword<x4|x8|x16>` (by `count`) at byte `offset` (the immediate) of a raw
+    /// SRV at table dword 0 (s0), each dword stored to the raw UAV at table dword 4 so all are
+    /// read, lowered with `BAREMETAL_SHADER_OPT` bit 64 = `wide`: the raw buffer loads, as their
+    /// offset and mask (after 64bitMango 759c4d6b's test).
+    fn scalar_load_raw_loads(count: u32, offset: i32, wide: bool) -> Vec<(u32, u32)> {
+        let op = match count {
+            4 => 10,
+            8 => 11,
+            16 => 12,
+            _ => unreachable!(),
+        };
+        let mut words = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xF408_0302,
+            0xFA00_0010, // s_load_dwordx4 s[12:15], s[4:5], 0x10
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF400_0404 | (op << 18),
+            0xFA00_0000 | (offset as u32 & 0x1F_FFFF), // s_buffer_load_dword<x4|x8|x16> s[16:..], s[8:11], <offset>
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        ];
+        for k in 0..count {
+            words.extend([
+                0x7E02_0210 + k,       // v_mov_b32 v1, s<16 + k>
+                0xE070_0000 | (4 * k), // buffer_store_dword v1, off, s[12:15], 0 offset:<4k>
+                0x8003_0100,
+            ]);
+        }
+        words.push(S_ENDPGM);
+        let view = |kind, table_offset_dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        super::shader_opt::BITS.set(Some(if wide { super::shader_opt::WIDE_LOADS } else { 0 }));
+        let l = lower_wave(
+            &words,
+            vec![root(RootType::Table, 0, 0)],
+            vec![view(ResourceType::Srv, 0), view(ResourceType::Uav, 4)],
+            false,
+        );
+        super::shader_opt::BITS.set(None);
+        l.unwrap()
+            .raw_loads
+            .iter()
+            .map(|(_, args)| (args[2].unwrap() as u32, args[4].unwrap() as u32))
+            .collect()
+    }
+
+    /// The offset of every dword `calls` (as [`scalar_load_raw_loads`] gives them) read, in order.
+    fn dword_offsets(calls: &[(u32, u32)]) -> Vec<u32> {
+        calls
+            .iter()
+            .flat_map(|&(at, mask)| (0..4).filter(move |k| mask >> k & 1 != 0).map(move |k| at.wrapping_add(4 * k)))
+            .collect()
+    }
+
+    /// With `BAREMETAL_SHADER_OPT=64` the dwords of one scalar load are read four a call;
+    /// without it, a call each, at the same offsets.
+    #[test]
+    fn the_dwords_of_one_scalar_load_are_read_four_a_call_when_wide() {
+        for count in [4, 8, 16] {
+            let wide = scalar_load_raw_loads(count, 0, true);
+            assert_eq!(wide.len(), count as usize / 4, "{count} dwords, wide: {wide:x?}");
+            assert!(wide.iter().all(|&(_, mask)| mask == 0xF), "{wide:x?}");
+            let narrow = scalar_load_raw_loads(count, 0, false);
+            assert_eq!(narrow.len(), count as usize, "{count} dwords, a call each");
+            assert!(narrow.iter().all(|&(_, mask)| mask == 1), "{narrow:x?}");
+            assert_eq!(dword_offsets(&wide), dword_offsets(&narrow), "{count} dwords: the same bytes");
+        }
+    }
+
+    /// A load whose dwords wrap past 32 bits (`0xffff_fffc` plus 4 is 0 for a call a dword)
+    /// reads its wrapping group a dword a call, at the offsets the lowering without the switch
+    /// reads; the groups after it, and a load whose last dword is at `0xffff_fffc`, four a call.
+    #[test]
+    fn a_scalar_load_wrapping_past_32_bits_is_read_a_dword_a_call() {
+        // (dwords, the calls the switch makes)
+        for (count, calls) in [(4, 4), (8, 5), (16, 7)] {
+            let narrow = scalar_load_raw_loads(count, -4, false);
+            let wide = scalar_load_raw_loads(count, -4, true);
+            let offsets: Vec<u32> = (0..count).map(|k| (4 * k).wrapping_sub(4)).collect();
+            assert_eq!(dword_offsets(&narrow), offsets, "{count} dwords, a call each");
+            assert_eq!(dword_offsets(&wide), offsets, "{count} dwords, wide");
+            assert_eq!(wide.len(), calls, "{count} dwords, wide: {wide:x?}");
+        }
+        // Its last dword at 0xffff_fffc, its bytes below 2^32: one call.
+        assert_eq!(scalar_load_raw_loads(4, -16, true), [(0xffff_fff0, 0xF)]);
+    }
+
+    /// `BAREMETAL_SHADER_OPT`'s bits, decimal or hex; none when unset or unreadable.
+    #[test]
+    fn the_shader_opt_bits_are_read_or_none() {
+        use super::shader_opt::bits;
+        assert_eq!(bits(None), 0);
+        assert_eq!(bits(Some("0")), 0);
+        assert_eq!(bits(Some(" 64 ")), 64);
+        assert_eq!(bits(Some("0x40")), 64);
+        assert_eq!(bits(Some("192")), 192);
+        assert_eq!(bits(Some("0xC0")), 192);
+        assert_eq!(bits(Some("on")), 0);
+        assert_eq!(bits(Some("")), 0);
+    }
+
+    /// The quad forms: the identity, the four broadcasts and the three swaps; any other pattern
+    /// (a pair broadcast, a rotation) has none.
+    #[test]
+    fn a_quad_permutation_has_a_quad_form_only_when_it_is_one_operation() {
+        use super::shader_opt::{QuadForm, quad_form};
+        let pattern = |p: [u8; 4]| p.iter().enumerate().fold(0u8, |acc, (n, &l)| acc | l << (2 * n));
+        assert_eq!(quad_form(pattern([0, 1, 2, 3])), Some(QuadForm::Own));
+        for k in 0..4 {
+            assert_eq!(quad_form(pattern([k; 4])), Some(QuadForm::Lane(k)), "broadcast {k}");
+        }
+        assert_eq!(quad_form(0xB1), Some(QuadForm::Swap(0)), "[1,0,3,2]: across X");
+        assert_eq!(quad_form(0x4E), Some(QuadForm::Swap(1)), "[2,3,0,1]: across Y");
+        assert_eq!(quad_form(0x1B), Some(QuadForm::Swap(2)), "[3,2,1,0]: across the diagonal");
+        for p in [[1, 1, 3, 3], [0, 0, 2, 2], [1, 2, 3, 0], [0, 1, 0, 1], [3, 2, 0, 1]] {
+            assert_eq!(quad_form(pattern(p)), None, "{p:?}");
+        }
+        // Every form reads, for each lane, the lane the pattern names.
+        for p in 0..=255u8 {
+            let Some(form) = quad_form(p) else { continue };
+            for n in 0..4u8 {
+                let read = match form {
+                    QuadForm::Own => n,
+                    QuadForm::Lane(k) => k,
+                    QuadForm::Swap(k) => n ^ (k + 1),
+                };
+                assert_eq!(read, p >> (2 * n) & 3, "pattern {p:#04x}, lane {n}");
+            }
+        }
+    }
+
+    /// `ds_swizzle_b32`'s quad mode gives its low byte; its bit-mask mode gives the pattern of
+    /// its masks where they stay in the quad, and none where they leave it.
+    #[test]
+    fn a_swizzle_offset_gives_its_quad_pattern() {
+        use super::shader_opt::swizzle_pattern;
+        assert_eq!(swizzle_pattern(0x80B1), Some(0xB1));
+        // and = 0x1F, or = 0, xor = 1: lane XOR 1, [1,0,3,2].
+        assert_eq!(swizzle_pattern(0x1F | 1 << 10), Some(0xB1));
+        // and = 0x1C, or = 0, xor = 0: every lane reads quad lane 0.
+        assert_eq!(swizzle_pattern(0x1C), Some(0x00));
+        // xor = 4 leaves the quad; and-mask bit 2 clear leaves it too.
+        assert_eq!(swizzle_pattern(0x1F | 4 << 10), None);
+        assert_eq!(swizzle_pattern(0x1B), None);
     }
 }
