@@ -4,7 +4,7 @@ use super::*;
 use baremetal_metal::metal::Metal;
 
 impl NativeHost<Metal> {
-    fn raw_candidate(
+    pub(super) fn raw_candidate(
         &self,
         handle: u64,
         record: [u8; 12],

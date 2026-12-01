@@ -3804,9 +3804,13 @@ impl Metal {
     /// Query only with submission serialized. Never infer GPU completion from CPU recovery.
     pub fn can_publish_raw_heap(&self) -> bool {
         use std::sync::atomic::Ordering;
-        self.dev.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2
+        self.supports_raw_heap_generations()
             && flights().is_empty()
             && !UNREPORTED_HEAP_READERS.load(Ordering::Relaxed)
+    }
+
+    pub fn supports_raw_heap_generations(&self) -> bool {
+        self.dev.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2
     }
 
     pub fn raw_heap_binding_matches(

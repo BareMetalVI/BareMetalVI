@@ -209,6 +209,8 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 mod descriptor_batch;
 #[cfg(target_os = "macos")]
 mod raw_publish;
+#[cfg(target_os = "macos")]
+mod raw_generation;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
 #[path = "table_clean.rs"]
@@ -1685,6 +1687,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     front.flushed = true;
                 }
                 if pool_may_go(front.mark, |m| self.backend.work_done(m)) {
+                    #[cfg(target_os = "macos")]
+                    if !self.memory.released_backing_idle(&front.ids) {
+                        break;
+                    }
                     held.pop_front()
                 } else {
                     None

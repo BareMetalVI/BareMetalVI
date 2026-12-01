@@ -42,6 +42,7 @@ struct Generation {
     _allocations: Box<[Res]>,
     _views: Box<[TextureObject]>,
     _samplers: Box<[SamplerObject]>,
+    _backing: Option<Box<dyn Send + Sync>>,
 }
 
 // SAFETY: The generation contains no Rust state shared with its writable heap. Metal handles
@@ -134,11 +135,25 @@ impl Metal {
             _allocations: allocations.into_boxed_slice(),
             _views: views.into_boxed_slice(),
             _samplers: samplers,
+            _backing: None,
         })))
     }
 }
 
 impl SealedHeap {
+    /// Attach external memory ownership before sharing this generation with any reader.
+    pub fn retain_backing(
+        &mut self,
+        backing: impl Send + Sync + 'static,
+    ) -> Result<(), &'static str> {
+        let generation = Arc::get_mut(&mut self.0).ok_or("descriptor generation is shared")?;
+        if generation._backing.is_some() {
+            return Err("descriptor backing is already attached");
+        }
+        generation._backing = Some(Box::new(backing));
+        Ok(())
+    }
+
     pub fn kind(&self) -> HeapKind {
         self.0.kind
     }
@@ -347,6 +362,79 @@ mod tests {
             (heap_ref, texture_ref)
         });
         assert!(heap_ref.load().is_none() && texture_ref.load().is_none());
+    }
+
+    #[test]
+    fn raw_heap_generation_survives_two_real_gpu_readers() {
+        use objc2_metal::{MTLBlitCommandEncoder, MTLCommandEncoder};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        autoreleasepool(|_| {
+            use baremetal_backend::resources::BufferEntry;
+            use std::rc::Rc;
+
+            let (initial, initial_base) = metal.host_buffer(4096).unwrap();
+            let (replacement, replacement_base) = metal.host_buffer(4096).unwrap();
+            let initial_ref = Weak::from_retained(&initial.buf);
+            let make = |buffer, address| {
+                let writable = metal
+                    .writable_raw_generation(1, &[BufferEntry {
+                        index: 0,
+                        buffer: Rc::new(buffer),
+                        address,
+                        size: 256,
+                    }])
+                    .unwrap();
+                metal.seal_heap(writable.into_heap()).ok().unwrap()
+            };
+            let mut old = make(initial, initial_base);
+            let backing = Arc::new(());
+            let backing_ref = Arc::downgrade(&backing);
+            old.retain_backing(backing).unwrap();
+            let old_words = old.descriptor_words(0).unwrap();
+            let old_id = old.slot_allocation(0);
+            let (readback, bytes) = metal.host_buffer(4096).unwrap();
+            let event = metal.dev.newSharedEvent().unwrap();
+            let first_queue = metal.create_queue().unwrap();
+            let second_queue = metal.create_queue().unwrap();
+            let first = first_queue.0.commandBuffer().unwrap();
+            let second = second_queue.0.commandBuffer().unwrap();
+            for (command, value, offset) in [(&first, 1, 0), (&second, 2, 24)] {
+                old.keep_for_command_buffer(command).unwrap();
+                command.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), value);
+                let blit = command.blitCommandEncoder().unwrap();
+                // SAFETY: one descriptor fits the old heap and both copies fit readback.
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        old.buffer(), 0, &readback.buf, offset, size_of::<DescriptorWords>(),
+                    );
+                }
+                blit.endEncoding();
+                command.commit();
+            }
+
+            let new = make(replacement, replacement_base);
+            let independent = old.entry_gpu_address(0) != new.entry_gpu_address(0)
+                && Some(old_words) != new.descriptor_words(0)
+                && old_id != new.slot_allocation(0);
+            drop(old);
+            event.setSignaledValue(1);
+            first.waitUntilCompleted();
+            let still_retained =
+                backing_ref.upgrade().is_some() && initial_ref.load().is_some();
+            event.setSignaledValue(2);
+            second.waitUntilCompleted();
+            assert_eq!(first.status(), MTLCommandBufferStatus::Completed);
+            assert_eq!(second.status(), MTLCommandBufferStatus::Completed);
+            assert!(independent && still_retained);
+            assert!(backing_ref.upgrade().is_none());
+            // SAFETY: both commands completed successfully. The host buffer is aligned.
+            let words = unsafe { bytes.cast::<[DescriptorWords; 2]>().read() };
+            assert_eq!(words, [old_words; 2]);
+            println!("raw heap generation: both Metal queues read the original words");
+        });
     }
 
     #[test]

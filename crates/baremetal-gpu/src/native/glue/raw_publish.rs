@@ -1,6 +1,7 @@
 //! Try the raw write at its API call. A busy title lock, a live GPU reader, an older
 //! deferred write, or an unproven slot leaves the existing queue in charge.
 use super::*;
+use crate::native::host::NativeHost;
 use std::sync::atomic::AtomicU64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,7 +23,7 @@ fn mode() -> Mode {
 }
 
 pub(super) fn checking() -> bool {
-    mode() == Mode::Check
+    mode() == Mode::Check || NativeHost::<Metal>::checks_raw_heap_generations()
 }
 
 pub(super) fn candidate(op: &DeferredOp) -> Option<(u64, [u8; 12])> {
@@ -96,6 +97,12 @@ pub(super) fn try_publish(ops: &[DeferredOp]) -> bool {
 }
 
 pub(super) fn compare(title: &MetalTitle, handle: u64, record: [u8; 12]) {
+    if NativeHost::<Metal>::checks_raw_heap_generations() {
+        title.host.check_raw_heap_generation(handle, record);
+    }
+    if mode() != Mode::Check {
+        return;
+    }
     let Some(matched) = title.host.compare_raw_descriptor(handle, record) else {
         return;
     };
