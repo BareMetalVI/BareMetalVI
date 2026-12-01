@@ -60,6 +60,23 @@ final class AppModel {
 
     var buildHasMute: Bool { missingSwitches(["BAREMETAL_MUTE"]).isEmpty }
 
+    var seriesXUnavailable: Bool {
+        ConsoleModel.seriesXUnavailable(physicalMemory: ProcessInfo.processInfo.physicalMemory,
+                                        override: effectiveSwitches[ConsoleModel.lowMemoryOverride])
+    }
+
+    var automaticConsole: (console: ConsoleModel, label: String) {
+        ConsoleModel.automaticProfile(physicalMemory: ProcessInfo.processInfo.physicalMemory,
+                                      gpuCores: ConsoleModel.appleGPUCores)
+    }
+
+    var consoleLaunchArgument: String {
+        let supportsMemoryPolicy = switches.contains { $0.name == ConsoleModel.lowMemoryOverride }
+        return settings.data.console.launchArgument(automatic: automaticConsole.console,
+                                                    supportsMemoryPolicy: supportsMemoryPolicy,
+                                                    seriesXUnavailable: seriesXUnavailable)
+    }
+
     /// The names the selected build's registry lacks (none when its list could not be read).
     func missingSwitches<S: Sequence>(_ names: S) -> [String] where S.Element == String {
         guard !switches.isEmpty else { return [] }
@@ -138,7 +155,7 @@ final class AppModel {
         try? FileManager.default.createDirectory(at: runtimeSettings, withIntermediateDirectories: true)
         try? data.quick.windowMode.rawValue.write(to: runtimeSettings.appendingPathComponent("WindowMode"), atomically: true, encoding: .utf8)
         runner.launch(.init(
-            build: build, runtime: data.runtime, gameFolder: folder, console: data.console,
+            build: build, runtime: data.runtime, gameFolder: folder, console: consoleLaunchArgument,
             switches: effectiveSwitches, presetName: activePreset?.name ?? "Custom",
             protectGameFolder: data.protectGameFolder,
             captureEvery: data.captureWindow ? data.captureEvery : nil,

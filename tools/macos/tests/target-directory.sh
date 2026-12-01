@@ -455,6 +455,10 @@ test_launch_preferences() {
   [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "launch without a path should stop"
   contains 'Choose a game folder with --settings'
 
+  run_script run-native.sh "$game"
+  [[ "$rc" == 0 ]] || fail "launch with the default console failed"
+  grep -Fx -- automatic "$RECORD" >/dev/null || fail "the runtime did not receive Automatic"
+
   printf '%s' series-x > "$settings/Console"
   run_script run-native.sh "$game"
   [[ "$rc" == 0 ]] || fail "launch with a saved console failed"
@@ -466,6 +470,10 @@ test_launch_preferences() {
   grep -Fx -- "$game/game_TESTmaster.exe" "$RECORD" >/dev/null || fail "saved folder was not used"
   grep -Fx -- series-s "$RECORD" >/dev/null || fail "CLI console did not override the preference"
   [[ $(cat "$settings/Console") == series-x ]] || fail "CLI override replaced the saved console"
+
+  run_script run-native.sh --console automatic
+  [[ "$rc" == 0 ]] || fail "launch with explicit Automatic failed"
+  grep -Fx -- automatic "$RECORD" >/dev/null || fail "explicit Automatic did not override the preference"
 
   run_script run-native.sh "$input"
   [[ "$rc" == 0 && $(cat "$settings/GamePath") == "$input" ]] || fail "explicit executable path was not remembered"

@@ -2577,6 +2577,15 @@ pub(crate) fn set_pipeline(this: This, pipeline: This) {
     with_plain_list(this, |l| l.pipeline = pipeline as usize);
 }
 
+/// A title barrier call (`what`) in the pass trace's window, at the command it comes before, so
+/// `PASS ... kind=title-barrier` lines sit between the dispatches around them.
+pub(crate) fn pass_note_barrier(this: This, what: &str) {
+    with_plain_list(this, |l| {
+        let at = l.list.cmds.len();
+        l.list.notes.push((at, format!("kind=title-barrier {what}")));
+    });
+}
+
 pub(crate) fn barrier(this: This) {
     with_plain_list(this, |l| {
         if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || !l.list.ends_with_barrier() {

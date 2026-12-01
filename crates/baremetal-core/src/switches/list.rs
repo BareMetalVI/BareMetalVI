@@ -23,6 +23,8 @@ super::switches! {
         "Promotes title threads to user-interactive QoS: frame = main and present threads; all or 1 = also workers";
 
     // App
+    ALLOW_SERIES_X_LOW_MEMORY: Bool = "off", App, Stable, OnlyOne,
+        "Allows an explicit Series X request on Macs with less than 24 GB of physical memory when set to 1 (#8)";
     CRASH_SAVE: List = "unset", App, Deprecated, Value,
         "On a crash, saves title ranges <rva>:<len>,... (hex) to crash-<rva>.bin in the cache dir (Windows host only)";
     EMIT_DUMP: String = "unset", App, Deprecated, Value,

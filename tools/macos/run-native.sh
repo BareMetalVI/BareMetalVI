@@ -1,10 +1,10 @@
 #!/bin/bash
 # Runs the game natively and keeps a log you can attach to a tester report.
-# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console series-x|series-s] [--lifted DIR] [game folder or .exe]
+# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console automatic|series-s|series-x] [--lifted DIR] [game folder or .exe]
 #        tools/macos/run-native.sh --settings
 #   --headless            no window; frames go to an offscreen layer
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
-#   --console MODEL       override the saved console (Automatic: series-s on <=24 GB Macs, else series-x)
+#   --console MODEL       override the saved console (Automatic lets the runtime choose)
 #   --lifted DIR          run the arm64 build (no Rosetta) on the recompiled title in DIR (docs/recompiler.md)
 # Extra BAREMETAL_* variables in your environment are passed through
 # (see docs/native-host.md, "Bring-up diagnostics").
@@ -75,7 +75,7 @@ if [[ -z "$console" && -f "$settings_dir/Console" ]]; then
   saved_console=$(cat "$settings_dir/Console")
   case "$saved_console" in series-s|series-x) console="$saved_console" ;; esac
 fi
-[[ -n "$console" ]] || console=$(default_console "$ram_gb")
+console="${console:-automatic}"
 bin=$(native_binary) || exit 2
 if [[ -n "$lifted" ]]; then
   # The native arm64 build: cargo build --release -p baremetal

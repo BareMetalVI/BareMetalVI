@@ -1,4 +1,6 @@
 import Foundation
+import IOKit
+import Metal
 import Observation
 
 enum Runtime: String, Codable, CaseIterable, Identifiable {
@@ -14,6 +16,46 @@ enum Runtime: String, Codable, CaseIterable, Identifiable {
 
 enum ConsoleModel: String, Codable, CaseIterable, Identifiable {
     case automatic, seriesS = "series-s", seriesX = "series-x"
+    static let lowMemoryOverride = "BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY"
+    static let seriesXUnavailableReason = "Series X needs at least 24 GB of RAM."
+
+    static func seriesXUnavailable(physicalMemory: UInt64, override: String?) -> Bool {
+        physicalMemory < 24 * (1 << 30) && override != "1"
+    }
+
+    // Read the same accelerator property as the runtime. An unknown count selects Series S.
+    static let appleGPUCores: Int? = {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              device.name.hasPrefix("Apple "), device.registryID != 0 else { return nil }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(device.registryID))
+        guard service != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(service) }
+        guard let count = IORegistryEntryCreateCFProperty(service, "gpu-core-count" as CFString,
+                                                          kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber,
+              count.intValue > 0 else { return nil }
+        return count.intValue
+    }()
+
+    static func automaticProfile(physicalMemory: UInt64, gpuCores: Int?) -> (console: Self, label: String) {
+        guard physicalMemory >= 32 * (1 << 30) else {
+            return (.seriesS, "Automatic: Series S · less than 32 GB RAM")
+        }
+        guard let gpuCores else {
+            return (.seriesS, "Automatic: Series S · GPU core count unknown")
+        }
+        guard gpuCores >= 14 else {
+            return (.seriesS, "Automatic: Series S · fewer than 14 GPU cores")
+        }
+        return (.seriesX, "Automatic: Series X · \(gpuCores) GPU cores, \(physicalMemory >> 30) GB RAM")
+    }
+
+    func launchArgument(automatic: Self, supportsMemoryPolicy: Bool, seriesXUnavailable: Bool) -> String {
+        // Pass the displayed profile explicitly so older builds also use the new Automatic rule.
+        if self == .automatic { return automatic.rawValue }
+        if !supportsMemoryPolicy && seriesXUnavailable { return Self.seriesS.rawValue }
+        return rawValue
+    }
+
     var id: String { rawValue }
     var title: String {
         switch self {

@@ -296,10 +296,11 @@ struct QuickPanel: View {
             Divider().opacity(0.5)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    QuickLine(row: QuickHelp.console, sets: settings.data.console == .automatic ? [] : ["--console \(settings.data.console.rawValue)"]) {
-                        Picker("", selection: Binding(get: { settings.data.console }, set: { settings.data.console = $0 })) {
-                            ForEach(ConsoleModel.allCases) { Text($0.title).tag($0) }
-                        }
+                    let consoleHelp = settings.data.console == .seriesX && model.seriesXUnavailable
+                        ? ConsoleModel.seriesXUnavailableReason : model.automaticConsole.label
+                    QuickLine(row: QuickHelp.console(label: consoleHelp),
+                              sets: ["--console \(model.consoleLaunchArgument)"]) {
+                        ConsolePicker(selection: Binding(get: { settings.data.console }, set: { settings.data.console = $0 }))
                     }
                     QuickLine(row: QuickHelp.runtime, sets: settings.data.runtime == .arm64 ? ["--lifted <lift folder>"] : []) {
                         Picker("", selection: Binding(get: { settings.data.runtime }, set: { settings.data.runtime = $0 })) {

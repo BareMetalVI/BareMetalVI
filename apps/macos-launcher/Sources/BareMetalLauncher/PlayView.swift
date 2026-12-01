@@ -41,10 +41,16 @@ struct GeneralView: View {
                         }
                         GridRow {
                             Text("Console")
-                            Picker("Console", selection: $settings.data.console) {
-                                ForEach(ConsoleModel.allCases) { Text($0.title).tag($0) }
+                            VStack(alignment: .leading, spacing: 4) {
+                                ConsolePicker(selection: $settings.data.console)
+                                    .labelsHidden().frame(maxWidth: 200)
+                                Text(model.automaticConsole.label)
+                                    .font(.caption).foregroundStyle(.secondary)
+                                if model.seriesXUnavailable {
+                                    Text(ConsoleModel.seriesXUnavailableReason)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                             }
-                            .labelsHidden().frame(maxWidth: 200)
                         }
                         GridRow {
                             Text("Switches")
@@ -214,6 +220,20 @@ struct ScreenshotStrip: View {
                     .onTapGesture(count: 2) { NSWorkspace.shared.open(url) }
                     .help("Double-click to open")
                 }
+            }
+        }
+    }
+}
+
+struct ConsolePicker: View {
+    @Environment(AppModel.self) private var model
+    @Binding var selection: ConsoleModel
+
+    var body: some View {
+        Picker("Console", selection: $selection) {
+            ForEach(ConsoleModel.allCases) { console in
+                Text(console.title).tag(console)
+                    .selectionDisabled(console == .seriesX && model.seriesXUnavailable)
             }
         }
     }
