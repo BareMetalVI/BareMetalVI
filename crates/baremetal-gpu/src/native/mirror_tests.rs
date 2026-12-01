@@ -359,6 +359,373 @@ fn fresh_ring_while_streaming_benchmark() {
     println!("fresh ring while streaming N={N} M={M} maps={MAPS}: median {:.1} ns/mirror; samples {samples:.1?}", samples[3]);
 }
 
+/// A typed (4-byte structured) view of `elements` elements of title memory at `address`: the
+/// general path, cached.
+fn placed_typed(address: u64, elements: u32) -> crate::descriptor::View {
+    let mut res = [0; 14];
+    res[0] = 1;
+    let mut d = [0; 16];
+    (d[1], d[6], d[7], d[10], d[11]) = (1, elements, 4, address as u32, (address >> 32) as u32);
+    crate::descriptor::View::Placed(false, res, d)
+}
+
+/// The pools and title addresses of the `BAREMETAL_MIRROR_CACHE_KEEP` tests (#537).
+mod keep {
+    use super::*;
+    pub const A: u64 = 0x7000_0000;
+    pub const B: u64 = 0x7100_0000;
+    pub fn pools() -> [PoolInfo; 4] {
+        [1, 2, 3, 4].map(|id| PoolInfo { id, base: 0x3000_0000 + ((id - 1) << 24), len: 0x40000, memory_entry: None })
+    }
+    /// A host that keeps untouched snapshots (`keep`) or drops them all, with A on pool 1 and
+    /// B on pool 2, and a heap of `slots` entries over `records`.
+    pub fn host(keep: bool, records: &mut [u32], slots: usize) -> (NativeHost<Recording>, Rc<NativeHeap<Recording>>) {
+        let mut h = NativeHost::new(Recording::default());
+        (h.cache_keep, h.cache_mirrors, h.dense_entries, h.fast_buffers, h.table_clean) = (keep, true, true, true, true);
+        h.memory.mapped(A as usize, 0x40000, &pools()[0], 0);
+        h.memory.mapped(B as usize, 0x40000, &pools()[1], 0);
+        let heap = h.heap(HeapKind::Resource, records.as_mut_ptr() as u64, slots).unwrap();
+        (h, heap)
+    }
+    /// As `execute` starts a submission, then the table at `at` checked.
+    pub fn check(h: &NativeHost<Recording>, heap: &Rc<NativeHeap<Recording>>, at: usize) {
+        h.refresh_spans();
+        h.follow_title_pages();
+        h.forget_released();
+        h.prep_scope.set(h.prep_scope.get() + 1);
+        let _scope = h.clean_tables.begin(true);
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], None);
+    }
+    /// Whether the mirror cache holds a snapshot of the record in `slot`.
+    pub fn cached(h: &NativeHost<Recording>, heap: &NativeHeap<Recording>, slot: usize) -> bool {
+        h.mirror_cache.borrow().contains_key(&record_at(heap.start + (slot * 32) as u64))
+    }
+    /// The title copies the records of slots `0..n` to the slots from `to`.
+    pub fn copy(records: &mut [u32], n: usize, to: usize) {
+        for i in 0..n {
+            let record: [u32; 3] = records[i * 8..][..3].try_into().unwrap();
+            records[(to + i) * 8..][..3].copy_from_slice(&record);
+        }
+    }
+    /// The backend entries, with host-made buffers (the null view, a span) by one name: each
+    /// host has its own.
+    pub fn entries(heap: &NativeHeap<Recording>, slots: usize) -> Vec<Option<(usize, u32)>> {
+        (0..slots).map(|i| heap.heap.borrow().get(&i).map(|&(p, n)| {
+            let named = n >= u32::MAX - 1 || (0x3000_0000..0x3400_0000).contains(&p);
+            (if named { p } else { 1 }, n)
+        })).collect()
+    }
+}
+
+/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): a change of the pool table drops the snapshots of views
+/// over the ranges it changed and keeps the others, a texture view's among them, so their records
+/// replay in fresh entries; without the switch every snapshot goes. A texture registered again
+/// is decoded again, and shows the new texture. Either way the entries are the same.
+#[test]
+fn a_pool_change_keeps_the_snapshots_it_cannot_have_touched() {
+    use crate::descriptor::View;
+    use keep::{A, B};
+    const TEXTURE: usize = 0x5000_0050;
+    let pools = keep::pools();
+    let mut records = vec![0u32; 128 * 8];
+    let start = records.as_mut_ptr() as u64;
+    // A texture view, a view of A's first pages, one of A's third 64 KiB, one of B.
+    crate::descriptor::record(start, View::Shader(TEXTURE, None));
+    crate::descriptor::record(start + 32, placed_typed(A + 0x1000, 8));
+    crate::descriptor::record(start + 64, placed_typed(A + 0x20000, 8));
+    crate::descriptor::record(start + 96, placed_typed(B + 0x2000, 8));
+    let mut seen = Vec::new();
+    for keep in [true, false] {
+        let (h, heap) = keep::host(keep, &mut records, 128);
+        let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+        h.register_texture(TEXTURE, &texture);
+        let cached = || [0, 1, 2, 3].map(|slot| keep::cached(&h, &heap, slot));
+        keep::check(&h, &heap, 0);
+        assert_eq!(cached(), [true; 4], "keep {keep}: four records decoded and kept");
+        // B goes to another pool, and so does A's third 64 KiB (which cuts A's one mapping).
+        h.memory.mapped(B as usize, 0x40000, &pools[2], 0);
+        h.memory.mapped(A as usize + 0x20000, 0x10000, &pools[2], 0x30000);
+        h.refresh_spans();
+        assert_eq!(cached(), [keep, keep, false, false], "keep {keep}: the texture and A's first pages stay");
+        keep::copy(&mut records, 4, 16);
+        let replays = h.backend.replays.get();
+        keep::check(&h, &heap, 16);
+        // The two views whose pages moved are decoded once either way (the look at the title's
+        // pages mirrors their old entries again) and replay in the fresh entries; the other two
+        // replay only where their snapshots were kept.
+        assert_eq!(h.backend.replays.get() - replays, if keep { 4 } else { 2 }, "keep {keep}");
+        {
+            let entry = |i: usize| heap.heap.borrow()[&i];
+            assert_eq!(entry(16), entry(0));
+            assert_eq!(entry(17), (pools[0].base + 0x1000, entry(1).1));
+            assert_eq!(entry(18), (pools[2].base + 0x30000, entry(2).1));
+            assert_eq!(entry(19), (pools[2].base + 0x2000, entry(3).1));
+            // What a later look at the title's pages compares: the signature as it is now.
+            let noted = heap.title_views.borrow().get(&17).copied().unwrap();
+            assert_eq!(noted, (A + 0x1000, noted.1, h.alias_signature(A + 0x1000, noted.1)));
+        }
+        // The title makes another texture under the same resource, and the table changes
+        // elsewhere: the record is decoded again and shows the new texture.
+        let other = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16)).unwrap();
+        h.register_texture(TEXTURE, &other);
+        h.memory.mapped(B as usize, 0x10000, &pools[1], 0);
+        h.refresh_spans();
+        assert!(!keep::cached(&h, &heap, 0), "keep {keep}: a replaced texture's snapshot goes");
+        keep::copy(&mut records, 4, 32);
+        keep::check(&h, &heap, 32);
+        assert_eq!(heap.heap.borrow()[&32], (*other, u32::MAX));
+        // The title releases the texture: its record makes no view, with or without the switch.
+        h.release_resource(TEXTURE);
+        h.memory.mapped(B as usize, 0x10000, &pools[2], 0);
+        keep::copy(&mut records, 4, 48);
+        keep::check(&h, &heap, 48);
+        assert!(!keep::cached(&h, &heap, 0), "keep {keep}: a released texture leaves no snapshot");
+        seen.push(keep::entries(&heap, 128));
+        records[16 * 8..].fill(0);
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): a view over two mappings of one pool run stays while
+/// neither changes and goes when either does; a view through a span (two pools) is never kept.
+#[test]
+fn a_view_over_two_mappings_goes_when_either_changes() {
+    use keep::{A, B};
+    let pools = keep::pools();
+    let mut records = vec![0u32; 96 * 8];
+    let start = records.as_mut_ptr() as u64;
+    // Slot 0: a view inside A's first 64 KiB. Slot 1: one that crosses from A's first 64 KiB
+    // into its second (two mappings, one pool run). Slot 2: one that crosses from A's second
+    // 64 KiB into its third, which is another pool's (a span).
+    crate::descriptor::record(start, placed_typed(A + 0x100, 8));
+    crate::descriptor::record(start + 32, placed_typed(A + 0x10000 - 128, 64));
+    crate::descriptor::record(start + 64, placed_typed(A + 0x20000 - 128, 64));
+    let mut seen = Vec::new();
+    for keep in [true, false] {
+        let (h, heap) = keep::host(keep, &mut records, 96);
+        h.memory.mapped(A as usize, 0x10000, &pools[0], 0);
+        h.memory.mapped(A as usize + 0x10000, 0x10000, &pools[0], 0x10000);
+        h.memory.mapped(A as usize + 0x20000, 0x10000, &pools[3], 0);
+        let cached = || [0, 1, 2].map(|slot| keep::cached(&h, &heap, slot));
+        keep::check(&h, &heap, 0);
+        assert_eq!(heap.heap.borrow()[&1], (pools[0].base + 0x10000 - 128, 256), "one pool run holds the second view");
+        assert!(heap.spanned.borrow().get(&2).is_some() && heap.spanned.borrow().get(&1).is_none(), "the third view shows a span");
+        assert_eq!(cached(), [true; 3]);
+        // A change far away: the two pool-run views stay, the span's never does.
+        h.memory.mapped(B as usize, 0x10000, &pools[2], 0);
+        h.refresh_spans();
+        assert_eq!(cached(), [keep, keep, false], "keep {keep}");
+        keep::copy(&mut records, 3, 16);
+        keep::check(&h, &heap, 16);
+        assert_eq!(cached(), [true; 3]);
+        // The second mapping moves to another pool: the view over both mappings goes (it is a
+        // span now), the one in the first mapping alone stays.
+        h.memory.mapped(A as usize + 0x10000, 0x10000, &pools[2], 0x20000);
+        h.refresh_spans();
+        assert_eq!(cached()[0], keep, "keep {keep}");
+        assert!(!keep::cached(&h, &heap, 1), "keep {keep}: a view whose second mapping moved goes");
+        keep::copy(&mut records, 3, 32);
+        keep::check(&h, &heap, 32);
+        assert!(heap.spanned.borrow().get(&33).is_some(), "keep {keep}: it shows a span now");
+        assert_eq!(heap.heap.borrow()[&32], (pools[0].base + 0x100, 32));
+        seen.push(keep::entries(&heap, 96));
+        records[16 * 8..].fill(0);
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): when the pool table's change log no longer reaches back
+/// to the last look, nothing says which ranges changed, and every snapshot goes as without the
+/// switch.
+#[test]
+fn snapshots_go_when_the_change_log_does_not_reach_back() {
+    use keep::{A, B};
+    let pools = keep::pools();
+    let mut records = vec![0u32; 32 * 8];
+    crate::descriptor::record(records.as_mut_ptr() as u64, placed_typed(A + 0x100, 8));
+    let (h, heap) = keep::host(true, &mut records, 32);
+    keep::check(&h, &heap, 0);
+    // A few changes elsewhere: kept.
+    for n in 0..8 {
+        h.memory.mapped(B as usize, 0x10000, &pools[1 + n % 2], 0);
+    }
+    h.refresh_spans();
+    assert!(keep::cached(&h, &heap, 0));
+    // More changes elsewhere than the log holds (16,384): the same change, but not known to be.
+    for n in 0..16_400 {
+        h.memory.mapped(B as usize, 0x10000, &pools[1 + n % 2], 0);
+    }
+    assert_eq!(h.memory.changed_since(h.span_generation.get()), None, "the log is past the last look");
+    h.refresh_spans();
+    assert!(!keep::cached(&h, &heap, 0));
+    // Decoded again, the same entry.
+    keep::copy(&mut records, 1, 16);
+    keep::check(&h, &heap, 16);
+    assert_eq!(heap.heap.borrow()[&16], (pools[0].base + 0x100, 32));
+}
+
+/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): a kept snapshot does not outlive its pool. A pool
+/// released while GPU work is in flight leaves no snapshot behind, kept ones included, so only
+/// the host's own hold keeps the pool's buffer until that work is done; and the same title range
+/// mapped on another pool decodes to the new memory.
+#[test]
+fn a_released_pool_leaves_no_kept_snapshot() {
+    use crate::descriptor::View;
+    use keep::{A, B};
+    const TEXTURE: usize = 0x5000_0060;
+    let pools = keep::pools();
+    let mut records = vec![0u32; 64 * 8];
+    let start = records.as_mut_ptr() as u64;
+    crate::descriptor::record(start, placed_typed(B + 0x2000, 8));
+    crate::descriptor::record(start + 32, View::Shader(TEXTURE, None));
+    let (h, heap) = keep::host(true, &mut records, 64);
+    let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+    h.register_texture(TEXTURE, &texture);
+    h.backend.work.set(Some((1, 0)));
+    keep::check(&h, &heap, 0);
+    // Kept across a change elsewhere.
+    h.memory.mapped(A as usize + 0x30000, 0x10000, &pools[2], 0);
+    h.refresh_spans();
+    assert!(keep::cached(&h, &heap, 0) && keep::cached(&h, &heap, 1));
+    // B's pool is released with work 1 still in flight.
+    h.memory.pool_released(&pools[1]);
+    h.refresh_spans();
+    h.forget_released();
+    assert!(h.mirror_cache.borrow().is_empty(), "no snapshot names the released pool's buffer");
+    // The range comes back on another pool: the record shows the new memory.
+    h.memory.mapped(B as usize, 0x40000, &pools[3], 0);
+    keep::copy(&mut records, 2, 16);
+    keep::check(&h, &heap, 16);
+    assert_eq!(heap.heap.borrow()[&0], (pools[3].base + 0x2000, 32));
+    assert_eq!(heap.heap.borrow()[&16], (pools[3].base + 0x2000, 32));
+    assert_eq!(heap.heap.borrow()[&17], (*texture, u32::MAX));
+}
+
+/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): a host that keeps untouched snapshots against one that
+/// drops them all at every pool-table change, over the same title records through random record
+/// writes, remaps, unmaps, pool releases, span changes and buffer and texture releases and
+/// replacements: after every step the same backend entries with their details, stamps, pending
+/// retries and per-entry notes. And the keeping host does replay where the other decodes.
+#[test]
+fn kept_snapshots_match_the_dropping_host_through_random_changes() {
+    use crate::descriptor::View;
+    use keep::{A, B};
+    const N: usize = 300;
+    const BUFFER: usize = 0x5000_0110;
+    const TEXTURES: [usize; 2] = [0x5000_0120, 0x5000_0130];
+    let pools = keep::pools();
+    let mut records = vec![0u32; N * 8];
+    // The records the title copies from: general-path views that repeat (typed views of title
+    // memory in one mapping, across two mappings of a pool run, and across two pools; a typed
+    // view of a buffer object; textures; the null view) and a few quick ones.
+    let mut views = vec![
+        View::Shader(TEXTURES[0], None),
+        View::Shader(TEXTURES[1], None),
+        View::Shader(BUFFER, None),
+        View::Shader(BUFFER, Some([41, 1, 0, 0, 4, 0, 16, 0, 0, 0])),
+        View::Constant(0, 256),
+        placed_typed(A + 0x10000 - 128, 64),
+        placed_typed(A + 0x40000 - 128, 64),
+        placed_typed(B + 0x20000 - 128, 64),
+    ];
+    for offset in [0u64, 0x1000, 0xf000, 0x10000, 0x1ff00, 0x25000, 0x3f000] {
+        views.extend([placed_typed(A + offset, 8), placed_typed(B + offset, 8), View::Constant(A + offset, 256)]);
+    }
+    let mut staging = vec![[0u32; 3]; views.len()];
+    for (i, view) in views.into_iter().enumerate() {
+        crate::descriptor::record(staging.as_mut_ptr().wrapping_add(i) as u64, view);
+    }
+    let hosts: Vec<_> = [true, false].into_iter().map(|keep| {
+        let (h, heap) = keep::host(keep, &mut records, N);
+        h.backend.capture_details.set(true);
+        // Right after A, memory of another pool: a view across the two is a span.
+        h.memory.mapped(A as usize + 0x40000, 0x10000, &pools[3], 0);
+        h.register_buffer(BUFFER, A + 0x1000, 4096);
+        for key in TEXTURES {
+            let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+            h.register_texture(key, &texture);
+        }
+        (h, heap)
+    }).collect();
+    let state = |(h, heap): &(NativeHost<Recording>, Rc<NativeHeap<Recording>>)| {
+        let id = &heap.heap as *const _ as usize;
+        let pending = heap.typed_pending.borrow();
+        let entries = keep::entries(heap, N);
+        (0..N).map(|i| (
+            entries[i],
+            h.backend.details.borrow().get(&(id, i)).copied(),
+            heap.mirrored.borrow().get(&i).cloned(),
+            heap.pending_mirror.borrow().get(&i).copied(),
+            heap.title_views.borrow().get(&i).copied(),
+            heap.spanned.borrow().get(&i).copied(),
+            heap.unmapped.borrow().contains_key(&i),
+            (pending.contains(i), pending.is_explicit(i)),
+            heap.shown(i),
+        )).collect::<Vec<_>>()
+    };
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    for step in 0..2500 {
+        let (first, run) = (next() % N, next() % 3 != 0);
+        for k in 0..1 + next() % 12 {
+            let i = if run { (first + k) % N } else { next() % N };
+            let words = match next() % 12 {
+                0 => [0xdead_beef, 1, 2],
+                1 => [0; 3],
+                _ => staging[next() % staging.len()],
+            };
+            records[i * 8..][..3].copy_from_slice(&words);
+        }
+        // The title's world moves about one step in two.
+        let (change, chunk) = (next() % 24, next() % 4 * 0x10000);
+        let (table, width) = (next() % N, 1 + next() % 40);
+        for (h, heap) in &hosts {
+            match change {
+                0 => h.memory.mapped(B as usize + chunk, 0x10000, &pools[2], chunk),
+                1 => h.memory.mapped(B as usize + chunk, 0x10000, &pools[1], chunk),
+                2 => h.memory.unmapped(A as usize + chunk, 0x10000),
+                3 => h.memory.mapped(A as usize + chunk, 0x10000, &pools[0], chunk),
+                4 => h.forget_resource(BUFFER),
+                5 => h.register_buffer(BUFFER, A + 0x1000 + (step as u64 % 4) * 256, 4096),
+                6 => {
+                    let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+                    h.register_texture(TEXTURES[step % 2], &texture);
+                }
+                7 if step % 5 == 0 => {
+                    h.memory.pool_released(&pools[2]);
+                    h.memory.mapped(B as usize, 0x40000, &pools[1], 0);
+                }
+                // The span's second half on another pool, and back.
+                8 => h.memory.mapped(A as usize + 0x40000, 0x10000, &pools[2], 0x30000),
+                9 => h.memory.mapped(A as usize + 0x40000, 0x10000, &pools[3], 0),
+                10 => h.release_resource(TEXTURES[step % 2]),
+                _ => {}
+            }
+            // As `execute` starts a submission.
+            h.refresh_spans();
+            h.follow_title_pages();
+            h.forget_released();
+            h.prep_scope.set(h.prep_scope.get() + 1);
+            let _scope = h.clean_tables.begin(true);
+            let binding = Binding { table_entries: vec![(0, width)], ..Binding::default() };
+            for _ in 0..2 {
+                h.remirror_tables(&[Some(Root::Table(heap.clone(), table))], Some(&binding));
+            }
+        }
+        let (kept, dropped) = (state(&hosts[0]), state(&hosts[1]));
+        if let Some(i) = (0..N).find(|&i| kept[i] != dropped[i]) {
+            panic!("step {step} (change {change}): entry {i} of the keeping host differs:\n{:?}\n{:?}", kept[i], dropped[i]);
+        }
+    }
+    let (kept, dropped) = (hosts[0].0.backend.replays.get(), hosts[1].0.backend.replays.get());
+    assert!(kept > dropped + 500, "the keeping host must replay where the other decodes: {kept} against {dropped}");
+}
+
 /// Stable bound tables between draws, with a first scan at each submission boundary.
 #[test]
 #[ignore = "CPU benchmark: run --release --ignored --nocapture"]
