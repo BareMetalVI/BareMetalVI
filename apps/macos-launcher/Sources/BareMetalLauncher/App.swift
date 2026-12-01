@@ -284,70 +284,42 @@ struct RootView: View {
 struct SettingsSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.theme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let page = model.settingsPage ?? .general
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Settings")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 18)
-                    .padding(.bottom, 12)
-
+                Text("Settings").font(.title3.weight(.semibold)).padding(.horizontal, 12).padding(.top, 16).padding(.bottom, 10)
                 ForEach(SettingsPage.allCases) { item in
-                    let selected = item == page
                     Button {
                         model.settingsPage = item
                     } label: {
-                        HStack(spacing: 9) {
-                            Image(systemName: item.symbol)
-                                .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                                .foregroundStyle(selected ? (colorScheme == .dark ? theme.accentSoft : theme.accent) : .secondary)
-                                .frame(width: 18)
-                            Text(item.title)
-                                .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                                .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.84))
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(
-                            selected ? theme.accent.opacity(colorScheme == .dark ? 0.18 : 0.12) : .clear,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        )
-                        .contentShape(Rectangle())
+                        Label(item.title, systemImage: item.symbol)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(item == page ? theme.accent.opacity(0.28) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(item == page ? theme.neon.opacity(0.5) : .clear))
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
-
                 Spacer()
-                RunBadge().padding(.bottom, 12)
+                RunBadge().padding(.bottom, 10)
             }
-            .padding(.horizontal, 10)
-            .frame(width: 214)
-            .background(sidebarBackground)
-
-            Rectangle()
-                .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.09))
-                .frame(width: 1)
-
+            .padding(.horizontal, 8)
+            .frame(width: 200)
+            .background(theme.panel.opacity(0.35))
+            Divider()
             VStack(spacing: 0) {
-                HStack(alignment: .center) {
-                    Text(page.title)
-                        .font(.system(size: 17, weight: .semibold))
+                HStack {
+                    Text(page.title).font(.title2.weight(.semibold))
                     Spacer()
                     Button("Done") { model.settingsPage = nil }
                         .keyboardShortcut(.cancelAction)
                         .buttonStyle(.borderedProminent)
                 }
-                .padding(.horizontal, 22)
-                .frame(height: 54)
-
-                Hairline()
-
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                Divider()
                 Group {
                     switch page {
                     case .general: GeneralView()
@@ -360,62 +332,39 @@ struct SettingsSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(minWidth: 960, idealWidth: 1040, minHeight: 620, idealHeight: 700)
-        .background(sheetBackground)
-    }
-
-    private var sheetBackground: Color {
-        colorScheme == .dark ? theme.sheetDark : Color(nsColor: .windowBackgroundColor)
-    }
-
-    private var sidebarBackground: Color {
-        colorScheme == .dark ? theme.sidebarDark : Color(nsColor: .underPageBackgroundColor)
+        .frame(minWidth: 960, idealWidth: 1060, minHeight: 620, idealHeight: 700)
+        .background(LinearGradient(colors: [theme.panel.opacity(0.9), theme.skyTop.opacity(0.6)], startPoint: .top, endPoint: .bottom))
     }
 }
 
 /// The Settings sidebar's footer: what is running now.
 struct RunBadge: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let runner = model.runner
         if runner.isActive {
-            HStack(spacing: 9) {
-                Circle()
-                    .fill(runner.state == .stopping ? Color(hex: 0xE89B42) : Color(hex: 0x45C47A))
-                    .frame(width: 7, height: 7)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(runner.phase)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .lineLimit(1)
-                    Text(runner.fps.map { String(format: "%.1f fps", $0) } ?? "Waiting for frames")
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Image(systemName: runner.state == .stopping ? "stop.circle" : "dot.radiowaves.left.and.right")
+                    .foregroundStyle(runner.state == .stopping ? .orange : .green)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(runner.phase).font(.caption.weight(.semibold)).lineLimit(1)
+                    Text(runner.fps.map { String(format: "%.1f fps", $0) } ?? "waiting for frames")
+                        .font(.caption2).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
             }
-            .padding(10)
-            .background(badgeFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(badgeBorder, lineWidth: 1))
+            .padding(8)
+            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
         } else if let job = model.builds.job {
-            HStack(spacing: 9) {
+            HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(job).font(.system(size: 11.5)).lineLimit(2)
+                Text(job).font(.caption).lineLimit(2)
                 Spacer(minLength: 0)
             }
-            .padding(10)
-            .background(badgeFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(badgeBorder, lineWidth: 1))
+            .padding(8)
+            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
         }
-    }
-
-    private var badgeFill: Color {
-        colorScheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.04)
-    }
-
-    private var badgeBorder: Color {
-        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
     }
 }
 
@@ -431,25 +380,17 @@ struct PathRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            Image(systemName: symbol)
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-                .frame(width: 18)
+            Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 13, weight: .medium))
+                Text(title).font(.callout.weight(.medium))
                 Text(path ?? placeholder)
-                    .font(.system(size: 11.5, design: path == nil ? .default : .monospaced))
+                    .font(.caption.monospaced())
                     .foregroundStyle(path == nil ? .tertiary : .secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                    .lineLimit(1).truncationMode(.middle)
                     .help(path ?? placeholder)
             }
-            Spacer(minLength: 10)
-            if let reveal {
-                Button("Show", systemImage: "folder", action: reveal)
-                    .labelStyle(.iconOnly)
-                    .help("Show in Finder")
-            }
+            Spacer(minLength: 8)
+            if let reveal { Button("Show", systemImage: "folder", action: reveal).labelStyle(.iconOnly).help("Show in Finder") }
             Button("Choose…", action: choose)
         }
     }
@@ -484,34 +425,26 @@ enum Panels {
 }
 
 struct LogView: View {
-    @Environment(\.colorScheme) private var colorScheme
     var lines: [String]
     var minHeight: CGFloat = 160
 
     var body: some View {
-        let isDark = colorScheme == .dark
-        let ink: Color = isDark ? Color.white.opacity(0.84) : Color.primary
-        let fill: Color = isDark ? Color(hex: 0x0F1015) : Color(nsColor: .textBackgroundColor)
-        let border: Color = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.10)
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-
         ScrollViewReader { proxy in
             ScrollView([.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 1) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(lines.suffix(800).enumerated()), id: \.offset) { index, line in
                         Text(line.isEmpty ? " " : line)
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(ink)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: true, vertical: false)
                             .id(index)
                     }
                 }
-                .padding(10)
+                .padding(8)
             }
             .frame(minHeight: minHeight)
-            .background(fill, in: shape)
-            .overlay(shape.strokeBorder(border, lineWidth: 1))
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
             .onChange(of: lines.count) {
                 proxy.scrollTo(min(lines.count, 800) - 1, anchor: .bottom)
             }
@@ -519,17 +452,32 @@ struct LogView: View {
     }
 }
 
+struct Card<Content: View>: View {
+    @Environment(\.theme) private var theme
+    var title: String?
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let title { Text(title).font(.headline) }
+            content
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(theme.panel.opacity(0.75), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(theme.neon.opacity(0.15)))
+    }
+}
+
 extension Date {
     var shortText: String { formatted(date: .abbreviated, time: .shortened) }
 }
 
-/// A clean inset selectable list using the theme's accent rather than neon outlines.
+/// A list whose selected row takes the theme's colour instead of the system blue.
 struct ThemedList<Item: Identifiable, Row: View>: View where Item.ID: Hashable {
     @Environment(\.theme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
     var items: [Item]
     @Binding var selection: Item.ID?
-    var bordered = false
     @ViewBuilder var row: (Item) -> Row
 
     var body: some View {
@@ -538,30 +486,15 @@ struct ThemedList<Item: Identifiable, Row: View>: View where Item.ID: Hashable {
                 ForEach(items) { item in
                     let selected = item.id == selection
                     row(item)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            selected ? theme.accent.opacity(colorScheme == .dark ? 0.20 : 0.13) : .clear,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        )
+                        .background(selected ? theme.accent.opacity(0.28) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(selected ? theme.neon.opacity(0.55) : .clear))
                         .contentShape(Rectangle())
                         .onTapGesture { selection = item.id }
                 }
             }
             .padding(6)
-        }
-        .background {
-            if bordered {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(colorScheme == .dark ? Color.black.opacity(0.22) : Color(nsColor: .textBackgroundColor))
-            }
-        }
-        .overlay {
-            if bordered {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.09), lineWidth: 1)
-            }
         }
     }
 }

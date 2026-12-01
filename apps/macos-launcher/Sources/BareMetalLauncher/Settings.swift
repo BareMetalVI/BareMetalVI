@@ -38,15 +38,15 @@ enum ConsoleModel: String, Codable, CaseIterable, Identifiable {
 
     static func automaticProfile(physicalMemory: UInt64, gpuCores: Int?) -> (console: Self, label: String) {
         guard physicalMemory >= 32 * (1 << 30) else {
-            return (.seriesS, "Automatic: Series S (less than 32 GB RAM)")
+            return (.seriesS, "Automatic: Series S · less than 32 GB RAM")
         }
         guard let gpuCores else {
-            return (.seriesS, "Automatic: Series S (GPU core count unknown)")
+            return (.seriesS, "Automatic: Series S · GPU core count unknown")
         }
         guard gpuCores >= 14 else {
-            return (.seriesS, "Automatic: Series S (fewer than 14 GPU cores)")
+            return (.seriesS, "Automatic: Series S · fewer than 14 GPU cores")
         }
-        return (.seriesX, "Automatic: Series X (\(gpuCores) GPU cores, \(physicalMemory >> 30) GB RAM)")
+        return (.seriesX, "Automatic: Series X · \(gpuCores) GPU cores, \(physicalMemory >> 30) GB RAM")
     }
 
     func launchArgument(automatic: Self, supportsMemoryPolicy: Bool, seriesXUnavailable: Bool) -> String {
