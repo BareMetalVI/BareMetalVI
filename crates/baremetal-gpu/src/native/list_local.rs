@@ -1595,6 +1595,17 @@ mod tests {
         }
     }
 
+    fn recording_render_pipeline(format: Format) -> Rc<MetalRenderPipeline> {
+        let (vs, ps) = (translate(HwStage::Vs, VS_POINT), translate(HwStage::Ps, PS_SOLID));
+        let state = crate::native::state::Graphics::guess_base()
+            .for_draw(vec![format], None, vec![], &[], false);
+        match glue::with_title(|t| t.render_pipe(&vs, Some(&ps), &state, "list_local draw")).unwrap() {
+            Pipe::Render(pso, _) => pso,
+            Pipe::Refused(reason) => panic!("render pipeline refused: {reason}"),
+            _ => panic!("expected render pipeline"),
+        }
+    }
+
     fn install_recording_pipelines() -> (usize, usize) {
         let dxil_path =
             format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
@@ -1606,18 +1617,8 @@ mod tests {
         glue::with_title(|t| publish_thread_pipe(t, pso_key, &t.pipelines[&pso_key]))
             .expect("publish thread-counted compute pipeline for recording");
 
-        let (vs, ps) = (translate(HwStage::Vs, VS_POINT), translate(HwStage::Ps, PS_SOLID));
-        let gfx_state = crate::native::state::Graphics::guess_base()
-            .for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
-        let gfx_pso = match glue::with_title(|t| t.render_pipe(&vs, Some(&ps), &gfx_state, "list_local draw")).unwrap() {
-            Pipe::Render(pso, _) => pso,
-            other => panic!("expected render pipeline, got {}", match other {
-                Pipe::Refused(w) => w,
-                _ => "non-render",
-            }),
-        };
         let gfx_key = 0xDEAD_BEEF_1270usize;
-        glue::install_test_render_pipeline(gfx_key, gfx_pso);
+        glue::install_test_render_pipeline(gfx_key, recording_render_pipeline(Format::Rgba8Unorm));
 
         (pso_key, gfx_key)
     }
@@ -1829,6 +1830,75 @@ mod tests {
         crate::list::free_for_native_test(list);
         glue::pipeline_released(graphics as This);
         slot::<extern "system" fn(This) -> u32>(compute as This, 0x10)(compute as This);
+    }
+
+    #[test]
+    fn ambient_recorded_frame_keeps_submission_and_segment_counts() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let format = Format::Rgba16Float;
+        let pipeline = 0xDEAD_BEEF_1270usize;
+        glue::install_test_render_pipeline(pipeline, recording_render_pipeline(format));
+        glue::with_title(|t| {
+            publish_direct_pipe(t, pipeline, &t.pipelines[&pipeline], Some(Role::Sky));
+        }).unwrap();
+        let queue = crate::queue::test_queue(true);
+        let execute = slot::<extern "system" fn(This, u32, *const This, u64, u32)>(queue, 0x118);
+        let counters = || {
+            glue::with_title(|t| {
+                [
+                    t.stats.segments,
+                    t.stats.pieces,
+                    t.host.backend.command_buffers(),
+                    t.host.passes(),
+                    t.stats.refused,
+                ]
+            }).unwrap()
+        };
+
+        let previous_ambient = ambient::TEST_ON.with(|on| on.replace(true));
+        let previous_mode = ambient::TEST_LIST_LOCAL.with(|on| on.get());
+        let counts = [false, true].map(|list_local| {
+            ambient::TEST_LIST_LOCAL.with(|on| on.set(Some(list_local)));
+            let lists = [(); 3].map(|_| {
+                let list = crate::list::new_for_native_test();
+                glue::set_pipeline(list, pipeline as This);
+                glue::topology(list, 4);
+                glue::with_list(list, |t, l| {
+                    let desc = baremetal_backend::resources::TextureDesc::d2(format, 4, 4);
+                    let target = t.host.texture(&desc).unwrap();
+                    l.list.set_render_targets(&[target], None);
+                    if !list_local {
+                        let Pipe::Render(pso, _) = &t.pipelines[&pipeline] else { unreachable!() };
+                        l.list.set_graphics_pipeline(pso, Topology::Triangles);
+                        l.list.draw_instanced(3, 1, 0, 0).unwrap();
+                        l.list.ambient_after(ambient::request(Some(Role::Sky), None).unwrap(), 0, false);
+                    }
+                }).unwrap();
+                assert_eq!(try_draw_instanced(list, 3, 1, 0, 0), list_local);
+                list
+            });
+
+            let before = counters();
+            // Submit the frame's lists through the guest queue, including a two-list batch.
+            execute(queue, 2, lists.as_ptr(), 1, 0);
+            execute(queue, 1, lists[2..].as_ptr(), 1, 0);
+            let after = counters();
+            for list in lists {
+                crate::list::free_for_native_test(list);
+            }
+            std::array::from_fn(|i| after[i] - before[i])
+        });
+        ambient::TEST_ON.with(|on| on.set(previous_ambient));
+        ambient::TEST_LIST_LOCAL.with(|on| on.set(previous_mode));
+        glue::pipeline_released(pipeline as This);
+        slot::<extern "system" fn(This) -> u32>(queue, 0x10)(queue);
+
+        // Three segments, two executed pieces and Metal buffers, one draw and ambient pass per
+        // list, and no refused pieces.
+        assert_eq!(counts[0], [3, 2, 2, 6, 0]);
+        assert_eq!(counts[1], counts[0]);
     }
 
     #[test]
