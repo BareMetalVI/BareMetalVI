@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,20 @@ struct CGColor([u8; 0]);
 unsafe impl objc2::encode::RefEncode for CGColor {
     const ENCODING_REF: objc2::encode::Encoding =
         objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGColor", &[]));
+}
+
+#[repr(C)]
+struct CGEvent([u8; 0]);
+// SAFETY: the encoding of a `CGEventRef`.
+unsafe impl objc2::encode::RefEncode for CGEvent {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGEvent", &[]));
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
+    fn CGEventGetDoubleValueField(event: *const CGEvent, field: u32) -> f64;
 }
 
 use anyhow::{Context, Result};
@@ -139,16 +153,19 @@ extern "C" fn shutdown_for_termination() {
     crate::shutdown_gpu();
 }
 
+unsafe extern "C" fn release_mouse_on_deactivation(window: *const AnyObject) {
+    // SAFETY: the AppKit delegate calls on the main thread with its live game window or null.
+    if let Some(window) = unsafe { window.as_ref() } {
+        unsafe { set_capture(window, false) };
+    }
+}
+
 /// The application, its menu (Quit) and the window, shown.
 unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Retained<AnyObject>> {
     // SAFETY: documented AppKit calls; every receiver is a class or an object just made.
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         anyhow::ensure!(!app.is_null(), "no NSApplication");
-        unsafe extern "C" {
-            fn bm_game_install_termination_delegate(callback: extern "C" fn());
-        }
-        bm_game_install_termination_delegate(shutdown_for_termination);
         let _: Bool = msg_send![app, setActivationPolicy: 0isize]; // regular: a Dock icon and menu
         let menubar: Retained<AnyObject> = msg_send![class!(NSMenu), new];
         let item: Retained<AnyObject> = msg_send![class!(NSMenuItem), new];
@@ -191,6 +208,18 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
             backing: 2usize,
             defer: Bool::NO
         ];
+        unsafe extern "C" {
+            fn bm_game_install_termination_delegate(
+                window: *const AnyObject,
+                shutdown: extern "C" fn(),
+                release_mouse: unsafe extern "C" fn(*const AnyObject),
+            );
+        }
+        bm_game_install_termination_delegate(
+            &*window,
+            shutdown_for_termination,
+            release_mouse_on_deactivation,
+        );
         let title = window_prefix(baremetal_hle::console::current(), env!("BAREMETAL_GIT_COMMIT"));
         let _: () = msg_send![&*window, setTitle: &*NSString::from_str(&title)];
         // NSWindowCollectionBehaviorFullScreenPrimary (1 << 7): enables Full Screen Spaces so
@@ -331,7 +360,8 @@ fn modifier_key(code: u16) -> Option<(u8, usize)> {
 /// Returns `true` when it was a gameplay key-down/key-up (Command shortcuts
 /// such as Cmd+Q and flags-changed events are left to AppKit), so the caller
 /// does not forward it and AppKit does not beep.
-unsafe fn key_event(event: *mut AnyObject) -> bool {
+unsafe fn key_event(event: *mut AnyObject, capture: impl Fn(bool)) -> bool {
+    use baremetal_hle::modules::gameinput as input;
     // SAFETY: `event` is a live NSEvent; `type` is valid for every event.
     let kind: usize = unsafe { msg_send![event, type] };
     if kind == 12 {
@@ -352,7 +382,21 @@ unsafe fn key_event(event: *mut AnyObject) -> bool {
     let (code, flags): (u16, usize) =
         unsafe { (msg_send![event, keyCode], msg_send![event, modifierFlags]) };
     if flags & (1 << 20) != 0 {
+        if code == 48 && kind == 10 {
+            capture(false);
+        }
         return false;
+    }
+    if code == 53 && kind == 10 && !unsafe { msg_send![event, isARepeat] } {
+        capture(false);
+    }
+    // F12 (kVK_F12) lets the cursor go, or takes it again (`BAREMETAL_MOUSE`).
+    if code == 111 && input::mouse_on() {
+        // SAFETY: `isARepeat` is valid on key-down events.
+        if kind == 10 && !unsafe { msg_send![event, isARepeat] } {
+            capture(!CAPTURED.load(Ordering::Relaxed));
+        }
+        return true;
     }
     // F9 (kVK_F9) opens a pass-trace window instead of reaching the title
     // (`BAREMETAL_TRACE_PASSES_KEY=1`, docs/native-host-2.md).
@@ -368,6 +412,125 @@ unsafe fn key_event(event: *mut AnyObject) -> bool {
         baremetal_hle::modules::gameinput::set_live_key(vk, kind == 10);
     }
     true
+}
+
+/// Whether the window holds the cursor: hidden, parted from the mouse, which then only
+/// moves the title's view.
+static CAPTURED: AtomicBool = AtomicBool::new(false);
+
+/// Holds the cursor (`on`) or lets it go, with every mouse button.
+unsafe fn set_capture(window: &AnyObject, on: bool) {
+    if CAPTURED.load(Ordering::Relaxed) == on {
+        return;
+    }
+    // SAFETY: AppKit calls on the main thread, with the live game window.
+    unsafe {
+        let status = CGAssociateMouseAndMouseCursorPosition(u32::from(!on));
+        if status != 0 {
+            tracing::warn!(status, capture = on, "could not change cursor association");
+            if on {
+                return;
+            }
+        }
+        let _: () = msg_send![window, setAcceptsMouseMovedEvents: Bool::new(on)];
+        if on {
+            let _: () = msg_send![class!(NSCursor), hide];
+        } else {
+            let _: () = msg_send![class!(NSCursor), unhide];
+        }
+    }
+    CAPTURED.store(on, Ordering::Relaxed);
+    if !on {
+        baremetal_hle::modules::gameinput::release_live_mouse();
+    }
+}
+
+/// Hands a mouse event to `GameInput` while the window holds the cursor.
+/// The click that takes the cursor is not passed on. Returns `true` when it took the event;
+/// others (title bar, scroll bars, a free cursor) go to AppKit.
+unsafe fn mouse_event(window: &AnyObject, event: *mut AnyObject) -> bool {
+    use baremetal_hle::modules::gameinput as input;
+    if !input::mouse_on() && !input::mouse_look_on() {
+        return false;
+    }
+    // SAFETY: `event` is a live NSEvent; `type` is valid for every event.
+    let kind: usize = unsafe { msg_send![event, type] };
+    let held = CAPTURED.load(Ordering::Relaxed);
+    match kind {
+        // Left, right and other buttons down.
+        1 | 3 | 25 => {
+            if !held {
+                // SAFETY: a mouse event, and the window has a content view.
+                if kind != 1 || !unsafe { in_content(window, event) } {
+                    return false;
+                }
+                // SAFETY: AppKit calls on the main thread.
+                unsafe { set_capture(window, true) };
+                return CAPTURED.load(Ordering::Relaxed);
+            }
+            // SAFETY: a mouse event.
+            let button: i64 = unsafe { msg_send![event, buttonNumber] };
+            input::set_live_mouse_button(button, true);
+            true
+        }
+        // Buttons up.
+        2 | 4 | 26 if held => {
+            // SAFETY: a mouse event.
+            let button: i64 = unsafe { msg_send![event, buttonNumber] };
+            input::set_live_mouse_button(button, false);
+            true
+        }
+        // Moved and dragged: the cursor is parted from the mouse, but the deltas still come.
+        5 | 6 | 7 | 27 if held => {
+            // SAFETY: a mouse event.
+            let (dx, dy) = unsafe { mouse_motion(event) };
+            input::add_live_mouse_motion(dx, dy);
+            true
+        }
+        // Scroll wheel.
+        22 if held => {
+            // SAFETY: a scroll-wheel event.
+            let (dx, dy, momentum): (f64, f64, usize) = unsafe {
+                (msg_send![event, deltaX], msg_send![event, deltaY], msg_send![event, momentumPhase])
+            };
+            input::add_live_mouse_wheel(dx, dy, momentum != 0);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Read unaccelerated relative motion when WindowServer supplies it.
+unsafe fn mouse_motion(event: *mut AnyObject) -> (f64, f64) {
+    const UNACCELERATED_X: u32 = 170;
+    const UNACCELERATED_Y: u32 = 171;
+    // SAFETY: a live NSEvent for mouse motion or drag; the CGEvent is borrowed.
+    unsafe {
+        let cg_event: *const CGEvent = msg_send![event, CGEvent];
+        if !cg_event.is_null() {
+            let dx = CGEventGetDoubleValueField(cg_event, UNACCELERATED_X);
+            let dy = CGEventGetDoubleValueField(cg_event, UNACCELERATED_Y);
+            if dx != 0.0 || dy != 0.0 {
+                return (dx, dy);
+            }
+        }
+        (msg_send![event, deltaX], msg_send![event, deltaY])
+    }
+}
+
+/// Whether `event` lies in the window's content view and not its title bar.
+unsafe fn in_content(window: &AnyObject, event: *mut AnyObject) -> bool {
+    // SAFETY: `event` is a mouse event; the window has a content view.
+    unsafe {
+        let ours: *mut AnyObject = msg_send![event, window];
+        if !std::ptr::eq(ours, window) {
+            return false;
+        }
+        let at: NSPoint = msg_send![event, locationInWindow];
+        let view: *mut AnyObject = msg_send![window, contentView];
+        let frame: NSRect = msg_send![view, frame];
+        at.x >= 0.0 && at.y >= 0.0 && at.x <= frame.size.width && at.y <= frame.size.height
+    }
 }
 
 /// `BAREMETAL_TRACE_PASSES_KEY=1`, read once.
@@ -799,7 +962,12 @@ unsafe fn event_loop(
                     dequeue: Bool::YES
                 ];
                 let game_is_key: Bool = msg_send![window, isKeyWindow];
-                if !event.is_null() && (!game_is_key.as_bool() || !key_event(event)) {
+                let app_is_active: Bool = msg_send![app, isActive];
+                if !event.is_null()
+                    && (!game_is_key.as_bool() || !app_is_active.as_bool()
+                        || !(key_event(event, |on| set_capture(window, on))
+                            || mouse_event(window, event)))
+                {
                     let _: () = msg_send![app, sendEvent: event];
                 }
                 let now = Instant::now();
@@ -822,10 +990,12 @@ unsafe fn event_loop(
                     bm_stats_update(view.as_ptr(), sample.fps.unwrap_or(-1.0));
                 }
                 let key: Bool = msg_send![window, isKeyWindow];
-                if !key.as_bool() {
+                let active: Bool = msg_send![app, isActive];
+                if !key.as_bool() || !active.as_bool() {
                     // A key-up or release sent to another window never reaches us.
                     baremetal_hle::modules::gameinput::release_live_keys();
                     baremetal_hle::modules::gameinput::release_live_pad();
+                    set_capture(window, false);
                 } else {
                     poll_controller();
                 }
@@ -892,6 +1062,8 @@ unsafe fn event_loop(
             }
         });
         if !go_on {
+            // SAFETY: AppKit calls on the main thread.
+            unsafe { set_capture(window, false) };
             baremetal_hle::modules::gameinput::release_live_keys();
             baremetal_hle::modules::gameinput::release_live_pad();
             // SAFETY: as above.
@@ -1052,33 +1224,42 @@ mod tests {
                 }
             };
 
+            let capture = std::cell::Cell::new(None);
+            // SAFETY: this test only passes events constructed by AppKit.
+            let handle_key = |event| unsafe { key_event(event, |on| capture.set(Some(on))) };
+
             // Gameplay key-down (Return = 36 -> 0x0D) is consumed (returns true).
             let ret_down = make_key(10, 0, 36);
             assert!(!ret_down.is_null());
-            // SAFETY: real NSEvent just constructed.
-            assert!(unsafe { key_event(ret_down) });
+            assert!(handle_key(ret_down));
             assert!(baremetal_hle::modules::gameinput::is_live_key_down(0x0D));
 
             // Key-up releases it.
             let ret_up = make_key(11, 0, 36);
-            // SAFETY: real NSEvent just constructed.
-            assert!(unsafe { key_event(ret_up) });
+            assert!(handle_key(ret_up));
             assert!(!baremetal_hle::modules::gameinput::is_live_key_down(0x0D));
 
             // Cmd+Q (code 12, Command = 1 << 20) is left to AppKit (returns false).
             let cmd_q = make_key(10, 1 << 20, 12);
-            // SAFETY: real NSEvent just constructed.
-            assert!(!unsafe { key_event(cmd_q) });
+            assert!(!handle_key(cmd_q));
             assert!(!baremetal_hle::modules::gameinput::is_live_key_down(b'Q'));
+            assert_eq!(capture.get(), None);
+
+            // Escape releases capture and stays a gameplay key.
+            assert!(handle_key(make_key(10, 0, 53)));
+            assert_eq!(capture.replace(None), Some(false));
+            assert!(baremetal_hle::modules::gameinput::is_live_key_down(0x1B));
+
+            // Cmd+Tab releases capture and goes on to AppKit.
+            assert!(!handle_key(make_key(10, 1 << 20, 48)));
+            assert_eq!(capture.replace(None), Some(false));
 
             // FlagsChanged for Left Shift (0x38 -> 0xA0) down then up.
             let shift_down = make_key(12, 1 << 17, 0x38);
-            // SAFETY: real NSEvent just constructed.
-            assert!(!unsafe { key_event(shift_down) });
+            assert!(!handle_key(shift_down));
             assert!(baremetal_hle::modules::gameinput::is_live_key_down(0xA0));
             let shift_up = make_key(12, 0, 0x38);
-            // SAFETY: real NSEvent just constructed.
-            assert!(!unsafe { key_event(shift_up) });
+            assert!(!handle_key(shift_up));
             assert!(!baremetal_hle::modules::gameinput::is_live_key_down(0xA0));
 
             // Non-key event (NSApplicationDefined = 15) must not raise on keyCode.
@@ -1098,8 +1279,8 @@ mod tests {
                 ]
             };
             assert!(!other.is_null());
-            // SAFETY: real NSEvent just constructed.
-            assert!(!unsafe { key_event(other) });
+            assert!(!handle_key(other));
+            assert_eq!(capture.get(), None);
 
             baremetal_hle::modules::gameinput::release_live_keys();
         });
