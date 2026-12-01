@@ -36,6 +36,8 @@ const DEPTH_STENCIL: u32 = 2;
 const UNORDERED_ACCESS: u32 = 4;
 
 #[cfg(target_os = "macos")]
+mod attachments;
+#[cfg(target_os = "macos")]
 pub(crate) mod bake;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
@@ -368,53 +370,8 @@ impl TextureInfo {
 
 /// Approximate Metal allocation size in bytes for `desc` across all mip levels and slices.
 pub(super) fn host_texture_bytes(desc: &TextureDesc) -> u64 {
-    let (block_w, block_h, block_bytes) = match desc.format {
-        Format::Bc1 | Format::Bc1Srgb | Format::Bc4 => (4usize, 4usize, 8u64),
-        Format::Bc2
-        | Format::Bc3
-        | Format::Bc3Srgb
-        | Format::Bc5
-        | Format::Bc6h
-        | Format::Bc6hSigned
-        | Format::Bc7
-        | Format::Bc7Srgb => (4, 4, 16),
-        Format::R8Unorm | Format::A8Unorm | Format::R8Uint | Format::R8Snorm => (1, 1, 1),
-        Format::R16Unorm
-        | Format::D16Unorm
-        | Format::Rg8Unorm
-        | Format::Rg8Uint
-        | Format::Rg8Snorm
-        | Format::R16Float
-        | Format::R16Uint
-        | Format::R16Snorm
-        | Format::Bgr5a1Unorm
-        | Format::Abgr4Unorm => (1, 1, 2),
-        Format::Rgba8Unorm
-        | Format::Rgba8UnormSrgb
-        | Format::Bgra8Unorm
-        | Format::Bgra8UnormSrgb
-        | Format::R32Float
-        | Format::D32Float
-        | Format::Rgb10a2Unorm
-        | Format::Rgb10a2Uint
-        | Format::Rg11b10Float
-        | Format::Rgba8Uint
-        | Format::Rgba8Snorm
-        | Format::Rg16Float
-        | Format::Rg16Unorm
-        | Format::Rg16Uint
-        | Format::Rg16Snorm
-        | Format::R32Uint
-        | Format::Rgb9e5Float => (1, 1, 4),
-        Format::D32FloatS8 | Format::X32Stencil8 => (1, 1, 5),
-        Format::Rgba16Float
-        | Format::Rg32Float
-        | Format::Rg32Uint
-        | Format::Rgba16Unorm
-        | Format::Rgba16Snorm
-        | Format::Rgba16Uint => (1, 1, 8),
-        Format::Rgba32Float | Format::Rgba32Uint => (1, 1, 16),
-    };
+    let (block, bytes) = desc.format.block();
+    let block_bytes = if matches!(desc.format, Format::D32FloatS8 | Format::X32Stencil8) { 5 } else { bytes as u64 };
     let mips = desc.mips.max(1);
     let (slices, depth_base) = match desc.dim {
         TexDim::D3 => (1usize, desc.depth_or_layers.max(1)),
@@ -426,8 +383,8 @@ pub(super) fn host_texture_bytes(desc: &TextureDesc) -> u64 {
         let w = (desc.width >> mip).max(1);
         let h = (desc.height >> mip).max(1);
         let d = (depth_base >> mip).max(1) as u64;
-        let bw = w.div_ceil(block_w) as u64;
-        let bh = h.div_ceil(block_h) as u64;
+        let bw = w.div_ceil(block) as u64;
+        let bh = h.div_ceil(block) as u64;
         per_slice = per_slice.saturating_add(bw * bh * block_bytes * d);
     }
     per_slice.saturating_mul(slices as u64)
@@ -2364,55 +2321,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             t.used = serial;
             t.texture.clone()
         })
-    }
-
-    /// Resolves a render-target view to its attachment and its effective format. The base
-    /// attachment can use the texture itself. A narrowed view also supplies the mip's extent.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn target_of(
-        &mut self,
-        record: crate::descriptor::RtvRecord,
-    ) -> Option<(Rc<B::Texture>, Format)> {
-        let key = record.resource as usize;
-        self.realize(key);
-        let key = self.owner_of(key);
-        let t = self.textures.get_mut(&key)?;
-        let desc = t.info.desc()?;
-        let (mip, slice) = record.native_rtv_subresource(
-            t.info.dimension,
-            t.info.depth_or_layers,
-            desc.mips,
-            t.info.layout.desc.samples,
-        )?;
-        let base = (mip, slice) == (0, 0);
-        let own = desc.format;
-        let twin = format(record.format()).filter(|&f| srgb_twin(own) == Some(f));
-        // A failed format reinterpretation can fall back to the resource format, but must
-        // keep the same mip and slice.
-        for format in twin.into_iter().chain([own]) {
-            if base && format == own {
-                return Some((t.texture.clone(), own));
-            }
-            let view = ViewDesc {
-                format,
-                dim: None,
-                mips: if base { (0, usize::MAX) } else { (mip, 1) },
-                slices: if base { (0, usize::MAX) } else { (slice, 1) },
-                swizzle: ViewDesc::IDENTITY,
-            };
-            if let Some((_, texture)) = t.target_views.iter().find(|(cached, _)| *cached == view) {
-                return Some((texture.clone(), format));
-            }
-            match self.host.backend.create_texture_view(&t.texture, &view) {
-                Ok(texture) => {
-                    let texture = Rc::new(texture);
-                    t.target_views.push((view, texture.clone()));
-                    return Some((texture, format));
-                }
-                Err(e) => tracing::warn!(error = %e, ?view, "no host view for a render target view"),
-            }
-        }
-        None
     }
 
     /// The GPU writes title texture `key` (made already): a copy, draw or clear recorded into it,
