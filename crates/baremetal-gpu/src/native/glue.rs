@@ -5232,6 +5232,12 @@ pub(crate) fn stencil_ref(this: This, reference: u32) {
     with_plain_list(this, |l| l.list.set_stencil_ref(reference));
 }
 
+pub(crate) fn sample_mask(this: This, mask: u64) {
+    if super::shaders::sample_mask_on() {
+        with_plain_list(this, |l| l.list.set_sample_mask(mask));
+    }
+}
+
 /// `IASetIndexBuffer`: the buffer's address, byte size, and whether its indices are 32 bits.
 pub(crate) fn index_buffer(this: This, view: Option<(u64, u32, bool)>) {
     with_plain_list(this, |l| match view {

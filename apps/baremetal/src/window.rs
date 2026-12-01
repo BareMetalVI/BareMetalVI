@@ -4,7 +4,7 @@
 //!
 //! AppKit is reached through the Objective-C runtime (`objc2`'s `msg_send!`), with no binding
 //! crate for it. The loop is `nextEventMatchingMask:` by hand rather than `[NSApp run]`, so the
-//! title finishing is noticed without a delegate class.
+//! title finishing is noticed without entering the application run loop.
 
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -83,6 +83,7 @@ pub fn run<T: Send + 'static>(
             // The window was closed.
             use std::io::Write;
             let _ = std::io::stdout().flush();
+            crate::shutdown_gpu();
             std::process::exit(0);
         }
     }
@@ -134,12 +135,20 @@ fn set_frame_autosave(window: &AnyObject, remember: bool) {
     }
 }
 
+extern "C" fn shutdown_for_termination() {
+    crate::shutdown_gpu();
+}
+
 /// The application, its menu (Quit) and the window, shown.
 unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Retained<AnyObject>> {
     // SAFETY: documented AppKit calls; every receiver is a class or an object just made.
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         anyhow::ensure!(!app.is_null(), "no NSApplication");
+        unsafe extern "C" {
+            fn bm_game_install_termination_delegate(callback: extern "C" fn());
+        }
+        bm_game_install_termination_delegate(shutdown_for_termination);
         let _: Bool = msg_send![app, setActivationPolicy: 0isize]; // regular: a Dock icon and menu
         let menubar: Retained<AnyObject> = msg_send![class!(NSMenu), new];
         let item: Retained<AnyObject> = msg_send![class!(NSMenuItem), new];

@@ -36,6 +36,7 @@ fn main() {
     // BAREMETAL_BARRIER_FENCE as the game reads it (`native::shaders::barrier_fence`).
     options.barrier_fence = baremetal_shader::emit::BarrierFence::from_switch(std::env::var("BAREMETAL_BARRIER_FENCE").ok().as_deref())
         .unwrap_or_else(|e| panic!("BAREMETAL_BARRIER_FENCE: {e}"));
+    options.lds_bounds = baremetal_core::switches::LDS_BOUNDS.on();
     while let Some(a) = args.next() {
         let mut number = || args.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| usage());
         match a.as_str() {
