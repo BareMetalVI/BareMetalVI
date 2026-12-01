@@ -1650,36 +1650,15 @@ frame rate decayed to 0.4 fps and the title's watchdog ended the run (`0xc000000
 commits, so the fills of the dropped pass never run and nothing paid them; a piece refused before a
 command buffer exists at all loses them the same way.
 
-Now: `submit_passes` reports what it lost (`baremetal_backend::resources::SubmitFailure`): whether
-the command buffer committed, and which pass indices were dropped from it. A committed submission's
-refused fills are re-encoded by the backend as a blit pass of the same command buffer (`gfx.rs`), so
-they land in the GPU's order — after the passes that ran, before the queue's order event and the
-fence signals a waiter reads — where paying them on the CPU at submit time would let a waiting queue
-go on before this command buffer's earlier GPU passes have run, and a kept pass's own GPU fill could
-then overwrite a newer value the title wrote after seeing the CPU write. The fills go before the
-order event too (#478): an event signal covers only the work encoded before it, and with residency
-sets the queue's next command buffer waits for nothing but that event, so with the event signalled
-first that buffer could start before the fills landed. A blit fill needs no attachments or pipeline,
-so only a command buffer with no blit encoder refuses the re-encode, most likely the one that
-refused the pass. Its fills are then held with what would be signalled after them (the fence signals
-and the order event, or a piece's piece event), none encoded on the GPU: the completion handler
-writes the fills on the CPU once the command buffer's passes have run, then raises the events
-(`Owed`'s refund, below). Signalled on the GPU anyway, the fence and the order event were reached
-with the fill never written. Both kinds of queue keep their next command buffer behind the held
-fills. With residency sets it waits for the order event, as above. Without them (the default under
-32 GiB, `create_queue`) the host does not order the queue, and Metal's hazard tracking puts the next
-command buffer after this one's GPU work but not after its completion handler: it read the word
-before the CPU fill, which then overwrote the newer value it wrote. So a held submission on such a
-queue raises the queue's order event too (the next count, from its refund), and each command buffer
-of a queue the host does not order waits for the count so far (0, so no wait at all, until some
-submission has held). The numbering carries on if `make_resident` later orders the queue. A held
-piece event needs nothing more: the submission's later pieces wait for it, and the queue's next
-command buffer comes after them. Tests of held signals:
-`owed_tests::a_refused_pass_fills_that_cannot_be_re_encoded_are_paid_before_the_signals`,
-`owed_tests::a_piece_refused_fills_that_cannot_be_re_encoded_are_paid_before_the_piece_event` and
-`owed_tests::held_fills_land_before_the_next_command_buffer_of_an_unordered_queue`; with the
-re-encode kept, `owed_tests::a_refused_pass_fills_land_after_a_kept_blit_pass_before_it` guards it
-behind a kept blit pass. Copies are neither re-encoded nor paid on the CPU (a copy may have
+Now: `submit_passes` reports what it lost (`baremetal_backend::resources::SubmitFailure`): whether the
+command buffer committed, and which pass indices were dropped from it. A committed submission's
+refused fills are re-encoded by the backend as a blit pass of the same command buffer (`gfx.rs`),
+so they land in the GPU's order — after the passes that ran, before the fence signals a waiter
+reads — where paying them on the CPU at submit time would let a waiting queue go on before this
+command buffer's earlier GPU passes have run, and a kept pass's own GPU fill could then overwrite
+a newer value the title wrote after seeing the CPU write. A blit fill needs no attachments or
+pipeline, so only a command buffer that refuses a blit encoder fails the re-encode (#478); copies
+are not re-encoded (a copy may have
 partly run, and its source may have changed since). When a piece boundary stops later passes from
 ever being encoded (`next_piece` failed), their fills are attached to the last committed piece's
 `Owed` and paid from its completion handler — after that piece's GPU passes have run, whether it
@@ -1706,9 +1685,8 @@ console has no refused submissions. Tests:
 `vertex_tests::an_uncommitted_failure_holds_its_fills_until_its_waits_are_reached`,
 `vertex_tests::a_later_uncommitted_failure_waits_behind_held_fills`,
 `vertex_tests::the_next_submission_pays_fills_whose_waits_are_reached`,
-`vertex_tests::a_submitted_piece_leaves_its_value_writes_to_the_gpu`,
-`owed_tests::fills_attached_after_a_piece_commit_are_paid_by_the_completion` and
-`owed_tests::a_refused_pass_fills_land_before_the_queue_order_event`.
+`vertex_tests::a_submitted_piece_leaves_its_value_writes_to_the_gpu` and
+`owed_tests::fills_attached_after_a_piece_commit_are_paid_by_the_completion`.
 
 #### A split submission still pays its fence signals
 
