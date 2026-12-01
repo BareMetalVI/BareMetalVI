@@ -1140,7 +1140,12 @@ mod tests {
     use std::sync::mpsc;
 
     fn test_device() -> Option<Dev> {
-        crate::msc::test_resource(MTLCreateSystemDefaultDevice().ok_or("no Metal device"))
+        // GitHub's macOS runners have a paravirtual GPU on which binary archive work segfaults the
+        // test process (#665); skipped like a missing device, so BAREMETAL_REQUIRE_GPU=1 still fails.
+        let dev = MTLCreateSystemDefaultDevice()
+            .ok_or("no Metal device")
+            .and_then(|d| if d.name().to_string().contains("Paravirtual") { Err("a paravirtual GPU") } else { Ok(d) });
+        crate::msc::test_resource(dev)
     }
 
     /// [`keep_runs`] for runs of one file each, with these lengths.
@@ -1293,11 +1298,6 @@ mod tests {
     #[test]
     fn a_mesh_pipeline_is_kept_in_the_archive() {
         let Some(dev) = test_device() else { return };
-        // GitHub's macOS runners have a paravirtual GPU, and building a mesh pipeline there segfaults (#665).
-        let paravirtual = dev.name().to_string().contains("Paravirtual");
-        if crate::msc::test_resource(if paravirtual { Err("a paravirtual GPU has no mesh pipelines") } else { Ok(()) }).is_none() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in(&dev, dir.path()).unwrap();
         assert!(first.archived_mesh(&dev, &mesh_descriptor(&dev)).is_none());
