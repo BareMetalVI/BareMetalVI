@@ -66,7 +66,11 @@ struct SwitchesView: View {
 
             let all = model.effectiveSwitches
             if !all.isEmpty {
-                Text(all.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "  "))
+                let formatted = all.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "  ")
+                let fill: Color = colorScheme == .dark ? Color.black.opacity(0.24) : Color.black.opacity(0.04)
+                let border: Color = colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.06)
+                let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+                Text(formatted)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(3)
@@ -74,14 +78,8 @@ struct SwitchesView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        colorScheme == .dark ? Color.black.opacity(0.24) : Color.black.opacity(0.04),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.06), lineWidth: 1)
-                    )
+                    .background(fill, in: shape)
+                    .overlay(shape.strokeBorder(border, lineWidth: 1))
             }
 
             Text("Quick settings on the main screen set some switches themselves; a value set here takes precedence.")

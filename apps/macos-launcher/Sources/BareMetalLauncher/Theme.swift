@@ -390,18 +390,16 @@ struct MonoBadge: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let isDark = darkStage || colorScheme == .dark
+        let ink: Color = darkStage ? Color.white.opacity(0.84) : Color.primary.opacity(0.82)
+        let surface: Color = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
+        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
         Text(text)
             .font(.system(size: 11, weight: .medium, design: .monospaced))
-            .foregroundStyle(darkStage ? Color.white.opacity(0.84) : Color.primary.opacity(0.82))
+            .foregroundStyle(ink)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(
-                (darkStage || colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)),
-                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .strokeBorder(darkStage || colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06), lineWidth: 1)
-            )
+            .background(surface, in: shape)
+            .overlay(shape.strokeBorder(surface, lineWidth: 1))
     }
 }

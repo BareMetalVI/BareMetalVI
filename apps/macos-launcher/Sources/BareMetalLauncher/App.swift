@@ -489,13 +489,19 @@ struct LogView: View {
     var minHeight: CGFloat = 160
 
     var body: some View {
+        let isDark = colorScheme == .dark
+        let ink: Color = isDark ? Color.white.opacity(0.84) : Color.primary
+        let fill: Color = isDark ? Color(hex: 0x0F1015) : Color(nsColor: .textBackgroundColor)
+        let border: Color = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.10)
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+
         ScrollViewReader { proxy in
             ScrollView([.vertical, .horizontal]) {
                 LazyVStack(alignment: .leading, spacing: 1) {
                     ForEach(Array(lines.suffix(800).enumerated()), id: \.offset) { index, line in
                         Text(line.isEmpty ? " " : line)
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.84) : Color.primary)
+                            .foregroundStyle(ink)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: true, vertical: false)
                             .id(index)
@@ -504,14 +510,8 @@ struct LogView: View {
                 .padding(10)
             }
             .frame(minHeight: minHeight)
-            .background(
-                colorScheme == .dark ? Color(hex: 0x0F1015) : Color(nsColor: .textBackgroundColor),
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.10), lineWidth: 1)
-            )
+            .background(fill, in: shape)
+            .overlay(shape.strokeBorder(border, lineWidth: 1))
             .onChange(of: lines.count) {
                 proxy.scrollTo(min(lines.count, 800) - 1, anchor: .bottom)
             }
