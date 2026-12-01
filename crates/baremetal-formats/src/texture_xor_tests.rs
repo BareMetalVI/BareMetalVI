@@ -315,6 +315,7 @@ fn walk_matches_per_element_xor_address_across_modes() {
                     linear_len,
                     row,
                     plane,
+                    None,
                     |tiled_off, linear_off, len| {
                         assert!(len >= n && len.is_multiple_of(n));
                         for step in (0..len).step_by(n) {
