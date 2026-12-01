@@ -144,25 +144,7 @@ The CRT's `rename` and `_wrename` use Darwin's `renamex_np` with `RENAME_EXCL`. 
 | `SetUnhandledExceptionFilter`, `RaiseException` | `kernel.rs`, `crash.rs`, title CRT | Last in the handler chain; `RaiseException` becomes a `longjmp`-free walk of the same chain on the calling thread |
 | `RtlLookupFunctionEntry`, `RtlVirtualUnwind`, `RtlCaptureContext`, `RtlAddFunctionTable`, `RtlCaptureStackBackTrace` | `crash.rs` (stack walks), title SEH and C++ exceptions | Pure computation over the image's `.pdata` and `UNWIND_INFO`; the walker in `crash.rs` already does it from bytes and moves over. Windows' dispatch (`RtlDispatchException`, `RtlUnwindEx`, `__C_specific_handler`) must be ours, since the OS no longer does it |
 
-Known Rosetta constraint, from `docs/macos.md`: a fault inside a masked or `vcvtps2ph` store cannot be resumed, so `masked.rs` patches those stores. The same patching applies natively. Which ones exactly is measured below.
-
-#### Which faulting accesses Rosetta restarts (#559)
-
-Write-fault page tracking needs every store into a read-only page to fault, have its page opened by the handler, and run again. Another port found that Rosetta fails this only for `VMASKMOV*`/`VPMASKMOV*` stores whose fault is not on their first element. `crates/baremetal-loader/tests/rosetta_store_restart.rs` measures it with our own instructions, one child process per case: a store across the boundary into a read-only 16 KiB region, or a load into a `PROT_NONE` one, with the fault on element 0 and on later elements, and masks with masked-off elements on either side. A handler opens the page at the fault address and returns, and memory and registers are compared with a run with nothing protected. Measured on macOS 26.7.3 (25G342), Apple M4 Max, the same with and without `ROSETTA_ADVERTISE_AVX=1` (without it CPUID reports no AVX, but AVX2 code runs), and in repeated runs:
-
-| Access | Restarts | Rosetta aborts the process |
-| --- | --- | --- |
-| `vmaskmovps`/`pd`, `vpmaskmovd`/`q` stores, 128 and 256 bits | when element 0 is on the faulting page | when element 0 is writable and a later active element faults, even if element 0 is masked off |
-| The same as loads, and gathers (`vpgatherdd`, `vgatherdps`, `vpgatherqq`) | when element 0 faults | as for the stores |
-| 32-byte `vmovdqu`/`vmovups`/`vmovupd` stores | when the fault falls in their first 16 bytes | when the first 16 bytes are writable and the page ends inside the second 16 (crossing at byte 16 to 31) |
-| `vcvtps2ph` to memory (64 and 128 bits) | never | always, even wholly on the read-only page |
-| 128-bit `vmovdqu`, `movups`, 8-byte `mov`, `vextractf128`/`vextracti128`, `rep stos`/`rep movs` (b, d, q), `maskmovdqu`/`vmaskmovdqu`, a 32-byte `vmovdqu` load | always | never |
-
-Elements masked off on the protected page never fault, except with `maskmovdqu`, which faults there even with no byte selected (the SDM allows it; the data stay right). Where it cannot restart, Rosetta prints `rosetta error: unexpectedly need to EmulateForward on a synchronous exception` and aborts (SIGABRT) at once, before the signal handler runs: no handler, however clever, can finish the instruction. Under Wine (macOS 27.3, `docs/macos.md`) the same error was seen as a hang, and AVX `vmovups` stores were found to survive in every layout tried there; whether that is the other macOS version or layouts that never crossed in a store's second half is not known.
-
-So the other port's rule holds for the masked stores and for gathers, but not as a list of what to patch: 32-byte unaligned stores and `vcvtps2ph` stores abort too, and masked loads do (those only matter for read protection; write tracking keeps pages readable). Patching only the masked stores is not enough to turn write-fault tracking back on under Rosetta. `masked.rs` already covers `vcvtps2ph`; 32-byte `vmovdqu`/`vmovups`/`vmovupd` stores it does not. `vextractf128`/`vextracti128` stores, which it also patches, restart here.
-
-Not measured: other macOS versions or chips, `xsave`/`fxsave` and other stores wider than 32 bytes, and stores that cross into a page that is not mapped at all. Guess: the same instruction classes behave the same in title code, whatever registers and addressing it uses. The test `rosetta_restarts_what_it_did_when_measured` checks every case against this table (about a second; x86-64 macOS only, so CI does not run it): a Rosetta that changes the rule fails it. `which_faulting_stores_rosetta_restarts` (ignored) prints the whole table, with a second column where the handler writes the store's result itself and skips the instruction.
+Known Rosetta constraint, from `docs/macos.md`: a fault inside a masked or `vcvtps2ph` store cannot be resumed, so `masked.rs` patches those stores. The same patching applies natively.
 
 ### TLS
 

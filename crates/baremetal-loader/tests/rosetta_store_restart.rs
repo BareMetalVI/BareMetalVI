@@ -15,7 +15,7 @@
 //! instruction at the same address with nothing protected.
 //!
 //! `rosetta_restarts_what_it_did_when_measured` checks every case against the rule measured on
-//! macOS 26.7.3 ([`Rule`], docs/native-host.md), so a Rosetta that changes it is noticed; about a
+//! macOS 26.7.3 ([`Rule`], #559), so a Rosetta that changes it is noticed; about a
 //! second, as Rosetta aborts at once where it cannot restart. `cargo test --target
 //! x86_64-apple-darwin -p baremetal-loader --test rosetta_store_restart -- --ignored --nocapture`
 //! prints the whole table, with a second way to handle each store's fault (the handler finishes
@@ -1179,9 +1179,8 @@ fn rosetta_restarts_what_it_did_when_measured() {
         .collect();
     assert!(
         wrong.is_empty(),
-        "{}\n{} cases differ from the rule in docs/native-host.md (\"Which faulting accesses \
-         Rosetta restarts\"); `-- --ignored which_faulting_stores_rosetta_restarts` prints the \
-         whole table:\n{}",
+        "{}\n{} cases differ from the rule measured for #559; \
+         `-- --ignored which_faulting_stores_rosetta_restarts` prints the whole table:\n{}",
         header(),
         wrong.len(),
         wrong.join("\n"),
