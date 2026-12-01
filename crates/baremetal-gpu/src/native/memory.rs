@@ -145,11 +145,20 @@ impl Inner {
 pub struct PoolTable {
     inner: Mutex<Inner>,
     published_generation: std::sync::atomic::AtomicU64,
+    #[cfg(target_os = "macos")]
+    mapping_hull: [std::sync::atomic::AtomicUsize; 2],
 }
 
 impl PoolTable {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn may_intersect_mapping(&self, at: usize, len: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        at < self.mapping_hull[1].load(Relaxed)
+            && at.saturating_add(len) > !self.mapping_hull[0].load(Relaxed)
     }
 
     /// The pool `[addr, addr + len)` lies in, and the pool-mapping address of `addr`. The range may
@@ -563,6 +572,13 @@ impl PoolObserver for PoolTable {
     }
 
     fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
+        #[cfg(target_os = "macos")]
+        if super::textures::write_watch::mode() != super::textures::write_watch::Mode::Off {
+            use std::sync::atomic::Ordering::Relaxed;
+            // Store the complemented lower bound so Default is an empty hull.
+            self.mapping_hull[0].fetch_max(!at, Relaxed);
+            self.mapping_hull[1].fetch_max(at.saturating_add(len), Relaxed);
+        }
         let mut g = self.lock();
         g.pools.entry(pool.id).or_insert_with(|| pool.clone());
         g.cut(at, len);

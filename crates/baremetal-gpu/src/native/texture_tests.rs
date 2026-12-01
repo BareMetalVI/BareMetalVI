@@ -74,6 +74,116 @@ fn read_mip(key: usize, mip: usize, w: usize, h: usize) -> Vec<u8> {
     .unwrap()
 }
 
+/// A completed write through another alias updates only the band containing its texels.
+#[test]
+fn texture_write_watch_uploads_dirty_rows_and_preserves_unreported_changes() {
+    use crate::native::textures::{prepare, write_watch::{Mode, with_test_mode}};
+    with_test_mode(Mode::On, || {
+        let Some(pool) = pool(9521, 64) else { return };
+        let res = crate::resource::test_texture_at(
+            pool.va(0), (256, 256), 3, 28, Swizzle::SW_4KB_S_X.0, 0,
+        );
+        let info = crate::resource::texture_info(res).unwrap();
+        let key = res as usize;
+        let layout = info.layout;
+        tile(&pool, 0, &layout);
+
+        let alias = baremetal_metal::mem::Stitch::new(
+            pool.mem.len, &[(0, pool.mem.primary, pool.mem.len)],
+        ).expect("second view of the same pool");
+        let observer = glue::pool_observer();
+        let pool_info = PoolInfo { id: 9521, base: pool.mem.primary as usize, len: pool.mem.len, memory_entry: None };
+        observer.mapped(alias.ptr as usize, pool.mem.len, &pool_info, 0);
+        let write_alias = |offset: usize, bytes: [u8; 4]| {
+            // SAFETY: all fixture texels are inside the pool and GPU work is idle.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), alias.ptr.add(offset), bytes.len()) };
+            crate::native::note_texture_write(alias.ptr as usize + offset, bytes.len());
+        };
+
+        with_title(|t| {
+            assert!(t.realize(key));
+            let jobs = t.dirty_jobs();
+            t.sync(jobs);
+
+            let first = layout.offset(0, 17, 144, 0).unwrap() as usize;
+            write_alias(first, [1, 2, 3, 4]);
+            let prepared = prepare(&t.dirty_jobs());
+            let bands = prepared.row_uploads_for_tests(key);
+            assert_eq!(bands.len(), 1);
+            assert!(bands[0].contains(&144));
+            assert!(bands[0].len() < 256);
+            t.sync_apply(prepared);
+            assert_eq!(t.uploads_of(key), 2);
+        });
+        let expected = |x, y, first, second| match (x, y) {
+            (17, 144) => first,
+            (9, 9) => second,
+            _ => texel(0, x as u32, y as u32),
+        };
+        let check = |first, second| {
+            let out = read_mip(key, 0, 256, 256);
+            for (index, bytes) in out.chunks_exact(4).enumerate() {
+                assert_eq!(bytes, expected(index % 256, index / 256, first, second));
+            }
+        };
+        check([1, 2, 3, 4], texel(0, 9, 9));
+
+        with_title(|t| {
+            let first = layout.offset(0, 17, 144, 0).unwrap() as usize;
+            let second = layout.offset(0, 9, 9, 0).unwrap() as usize;
+            pool.write(second, &[9u8, 10, 11, 12]);
+            write_alias(first, [5, 6, 7, 8]);
+            let prepared = prepare(&t.dirty_jobs());
+            assert!(prepared.row_uploads_for_tests(key).is_empty(), "an unreported page requires a full upload");
+            t.sync_apply(prepared);
+            assert_eq!(t.uploads_of(key), 3);
+        });
+        check([5, 6, 7, 8], [9, 10, 11, 12]);
+        observer.unmapped(alias.ptr as usize, alias.len);
+        glue::resource_released(res);
+    });
+}
+
+/// The final compressed block row can end at a mip edge that is not block aligned.
+#[test]
+fn texture_write_watch_uploads_the_last_compressed_row() {
+    use crate::native::textures::{prepare, write_watch::{Mode, with_test_mode}};
+    with_test_mode(Mode::On, || {
+        let Some(pool) = pool(9522, 16) else { return };
+        let res = crate::resource::test_texture_at(
+            pool.va(0), (256, 257), 3, 71, Swizzle::SW_4KB_S_X.0, 0,
+        );
+        let info = crate::resource::texture_info(res).unwrap();
+        let key = res as usize;
+        let row = Format::Bc1.row_bytes(256);
+        let mut expected = vec![0x27u8; row * 65];
+        pool.write(0, &vec![0x27u8; info.size]);
+
+        with_title(|t| {
+            assert!(t.realize(key));
+            let jobs = t.dirty_jobs();
+            t.sync(jobs);
+            let changed = [3u8, 12, 23, 34, 45, 56, 67, 78];
+            let at = info.layout.offset(0, 1, 64, 0).unwrap() as usize;
+            pool.write(at, &changed);
+            crate::native::note_texture_write(pool.va(at) as usize, changed.len());
+            let prepared = prepare(&t.dirty_jobs());
+            let bands = prepared.row_uploads_for_tests(key);
+            assert_eq!(bands.len(), 1);
+            assert_eq!(bands[0], 256..257);
+            t.sync_apply(prepared);
+
+            let texture = t.texture_of(key).unwrap();
+            let mut actual = vec![0u8; expected.len()];
+            t.host.backend.read_texture(&texture, 0, 0, &mut actual, row, 0);
+            let at = 64 * row + changed.len();
+            expected[at..at + changed.len()].copy_from_slice(&changed);
+            assert_eq!(actual, expected);
+        });
+        glue::resource_released(res);
+    });
+}
+
 /// A tiled texture with a mip chain is detiled mip by mip into its host texture when work is
 /// submitted, again only when its memory changed.
 #[test]
