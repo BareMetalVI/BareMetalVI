@@ -37,6 +37,7 @@ const UNORDERED_ACCESS: u32 = 4;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
+mod in_title;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -90,7 +91,9 @@ pub(super) mod switch {
     /// ([`super::Title::take_probe_round`]). From the Halfwave Metal fork (0xjohnnydev), whose
     /// title textures are looked at once a frame.
     pub const PROBE_ONCE_A_FRAME: u32 = 1024;
-    const NAMES: [(&str, u32); 11] = [
+    /// `BAREMETAL_TARGETS_IN_TITLE=1`: render targets made over their own title memory (`in_title.rs`, #500).
+    pub const TARGETS_IN_TITLE: u32 = 2048;
+    const NAMES: [(&str, u32); 12] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
@@ -102,6 +105,7 @@ pub(super) mod switch {
         ("BAREMETAL_WRITTEN_BEFORE_SYNC", WRITTEN_BEFORE_SYNC),
         ("BAREMETAL_UAV_DECLARED_ONLY", UAV_DECLARED_ONLY),
         ("BAREMETAL_PROBE_ONCE_A_FRAME", PROBE_ONCE_A_FRAME),
+        ("BAREMETAL_TARGETS_IN_TITLE", TARGETS_IN_TITLE),
     ];
 
     #[cfg(test)]
@@ -1382,6 +1386,8 @@ pub struct Tracked<B: ResourceBackend> {
     /// ([`Tracked::stay_hot`]).
     partial_rewrites: u8,
     unchanged_whole: u8,
+    /// Row pitch of a target made over its title memory (`in_title.rs`): no copy, not watched.
+    in_title: Option<usize>,
     skipped: u32,
     /// Whether its last whole read met an unmapped or protected range (fine mips not mapped yet).
     partial: bool,
@@ -2189,16 +2195,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             return true;
         }
-        let tex = match self.host.texture(&desc) {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(error = %e, ?desc, "no host texture");
-                return false;
-            }
+        let over = if switch::on(switch::TARGETS_IN_TITLE) && !owned {
+            self.over_title_memory(&info, &desc, dropped)
+        } else {
+            None
         };
-        let host_bytes = match self.host.backend.texture_bytes(&tex) {
-            0 => host_texture_bytes(&desc),
-            b => b,
+        let in_title = over.as_ref().map(|(_, pitch)| *pitch);
+        let tex = match over {
+            Some((t, _)) => t,
+            None => match self.host.texture(&desc) {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?desc, "no host texture");
+                    return false;
+                }
+            },
+        };
+        let host_bytes = match (in_title, self.host.backend.texture_bytes(&tex)) {
+            (Some(_), _) => 0,
+            (None, 0) => host_texture_bytes(&desc),
+            (None, b) => b,
         };
         self.at_memory.entry(info.memory as usize).or_default().push(key);
         if let Some(origin) = pool_origin {
@@ -2225,11 +2241,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 // Render targets are not read at first submission (`unloaded`), so the scanner
                 // takes their baseline directly; what the title (CPU, DMA) writes into their
                 // memory afterwards is uploaded when it changes.
-                let pools = self.host.memory();
-                watch(|w| {
-                    w.entries.insert(key, (info.memory as usize, info.size, true, serial));
-                    w.pools.insert(key, pools);
-                });
+                // One made over its title memory is that memory: nothing to upload from it.
+                if in_title.is_none() {
+                    let pools = self.host.memory();
+                    watch(|w| {
+                        w.entries.insert(key, (info.memory as usize, info.size, true, serial));
+                        w.pools.insert(key, pools);
+                    });
+                }
                 // Debugging (BAREMETAL_MAGENTA=1): render targets start magenta, so a frame that
                 // stays so was never drawn into, and a black one was drawn black.
                 if env_set!("BAREMETAL_MAGENTA") {
@@ -2266,6 +2285,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 sampled_sees_writes: false,
                 partial_rewrites: 0,
                 unchanged_whole: 0,
+                in_title,
                 skipped: 0,
                 partial,
                 blank: false,
@@ -3517,6 +3537,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .iter()
             .filter_map(|(&k, t)| (t.pool_origin.is_some() && touched(&t.info)).then_some(k))
             .collect();
+        let mut remade: Vec<usize> = Vec::new();
         for &key in &owner_keys {
             let (old_origin, new_origin) = {
                 let t = &self.textures[&key];
@@ -3535,7 +3556,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     self.at_pool.entry(new).or_default().push(key);
                 }
                 self.textures.get_mut(&key).expect("listed").pool_origin = new_origin;
+                if self.textures[&key].in_title.is_some() {
+                    remade.push(key);
+                }
             }
+        }
+        // A target over its title memory shows the pages it was made over: made again over the new ones.
+        for key in remade {
+            let info = self.textures[&key].info.clone();
+            self.host.evict_texture(key);
+            self.texture_released(key);
+            self.pending.insert(key, info);
+            self.realize(key);
         }
         // A share is checked again when its own range or its owner's changed.
         let owners_touched: HashSet<usize> = owner_keys.into_iter().collect();
@@ -5730,6 +5762,7 @@ mod tests {
             sampled_sees_writes: true,
             partial_rewrites: 0,
             unchanged_whole: 1,
+            in_title: None,
             skipped: 0,
             partial: false,
             blank: false,
@@ -5891,6 +5924,7 @@ mod tests {
                         sampled_sees_writes: true,
                         partial_rewrites: 0,
                         unchanged_whole: 1,
+                        in_title: None,
                         skipped: 0,
                         partial: false,
                         blank: false,
@@ -6011,7 +6045,7 @@ mod offlock_probe_tests {
             },
             serial: key as u64 + 1, last: Some(crate::native::content_hash::hash(memory)), uploads: 2, uploaded_mips: 1,
             hot_until: 100, probe: Some(crate::native::content_hash::hash(memory)), sampled_sees_writes: false,
-            partial_rewrites: 0, unchanged_whole: 0, skipped: 0, partial: false, blank: false,
+            partial_rewrites: 0, unchanged_whole: 0, in_title: None, skipped: 0, partial: false, blank: false,
             #[cfg(target_os = "macos")]
             target_views: Vec::new(),
             gpu_written: false, barrier_owned: false, used: 0,
