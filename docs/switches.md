@@ -78,7 +78,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_STACKS` | list | unset | value | deprecated | Comma list of seconds at which every thread's unwound stack is printed (Windows host only) |
 | `BAREMETAL_STACKS_FILE` | string | unset | value | deprecated | File that receives the STACKS dumps as raw addresses, taking no locks (Windows host only) (needs `BAREMETAL_STACKS`) |
 | `BAREMETAL_STEP_OVER` | list | unset | value | experimental | Comma list of workarounds; only pool: resumes past a title int3; xor r,r trap with a null result |
-| `BAREMETAL_TIME_STEP_MAX` | float | unset | value | experimental | Raises the known build's simulation time step to the nearest supported value over 1/15 and up to 0.25 seconds (Rosetta, #627) |
+| `BAREMETAL_TIME_STEP_MAX` | float | unset | value | experimental | Raises the known simulation time step to a supported value up to 0.25 seconds (Rosetta, #627) |
 | `BAREMETAL_TRACE_CALLBACKS` | bool | off | set | diagnostic | Records title code addresses passed to host calls; the thread dump lists those never called back |
 | `BAREMETAL_TRACE_FAILS` | enum | unset | value | diagnostic | Bridged method logging: 0 or unset off, 2 every call, any other value (even empty) negative-eax calls |
 | `BAREMETAL_TRACE_IMPORTS` | bool | off | set, not 0 | diagnostic | Logs every call of every import bound to a host function, with its DLL and name |
@@ -212,9 +212,9 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SYNC_PROBES_OFFLOCK` | bool | on | unless 0 | kill switch | 0: texture probe reads run under the title lock again instead of off the lock |
 | `BAREMETAL_TABLE_TEXTURE_INDICES` | bool | on | number | kill switch | Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset (needs `BAREMETAL_BAKE_SOURCES`) |
 | `BAREMETAL_TABLE_CLEAN` | bool | on | unless 0 | kill switch | 0: disables the check that skips re-reading descriptor tables found clean within one submission |
-| `BAREMETAL_TEXTURE_KEEP_PLACED_SRV` | bool | off | only 1 | experimental | Keeps a compatible placed texture SRV until its evicted replacement is ready (#627) |
 | `BAREMETAL_TEXTURE_BACK` | enum | unset | value | experimental | Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one |
 | `BAREMETAL_TEXTURE_DROP_TOP_MIP` | enum | unset | value | experimental | Host drops top mips of large sampled textures: 1 drops level 0 (side &gt;= 1024), 2 also level 1 (&gt;= 4096) |
+| `BAREMETAL_TEXTURE_KEEP_PLACED_SRV` | bool | off | only 1 | experimental | Keeps a compatible placed texture SRV until its evicted replacement is ready (#627) |
 | `BAREMETAL_TEXTURE_SCAN_MBPS` | int | 300 | value | experimental | MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit |
 | `BAREMETAL_TIMER_IDLE` | bool | on | unless 0 | kill switch | 0: the 1 ms host timer refreshes on every tick even when nothing is pending |
 | `BAREMETAL_TIMER_NONBLOCK` | bool | on | unless 0 | kill switch | 0: the 1 ms timer tick blocks on the title lock again instead of leaving the refresh to the lock holder |

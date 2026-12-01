@@ -98,7 +98,7 @@ super::switches! {
     STEP_OVER: List = "unset", Loader, Experimental, Value,
         "Comma list of workarounds; only pool: resumes past a title int3; xor r,r trap with a null result";
     TIME_STEP_MAX: Float = "unset", Loader, Experimental, Value,
-        "Raises the known build's simulation time step to the nearest supported value over 1/15 and up to 0.25 seconds (Rosetta, #627)";
+        "Raises the known simulation time step to a supported value up to 0.25 seconds (Rosetta, #627)";
     TRACE_CALLBACKS: Bool = "off", Loader, Diagnostic, Set,
         "Records title code addresses passed to host calls; the thread dump lists those never called back";
     TRACE_FAILS: Enum = "unset", Loader, Diagnostic, Value,
@@ -351,10 +351,10 @@ super::switches! {
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
-    TEXTURE_KEEP_PLACED_SRV: Bool = "off", Gpu, Experimental, OnlyOne,
-        "Keeps a compatible placed texture SRV until its evicted replacement is ready (#627)";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
+    TEXTURE_KEEP_PLACED_SRV: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Keeps a compatible placed texture SRV until its evicted replacement is ready (#627)";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TIMER_IDLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
