@@ -3646,10 +3646,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             #[cfg(target_os = "macos")]
             if loads && self.trace_mirrors { frame_time::count(Metric::RecordLoads, 1); }
+            #[cfg(target_os = "macos")]
+            let audit = if live {
+                super::descriptor_marks::Scan::begin(h.start, step as u64, h.count)
+            } else {
+                None
+            };
             // The record, and whether it could be read (zeros when not).
             let record_of = |index: usize| -> ([u8; 12], bool) {
                 let handle = h.start + (index * step) as u64;
-                if loads {
+                let result = if loads {
                     // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
                     (unsafe { record_loaded(handle) }, true)
                 } else if whole {
@@ -3658,7 +3664,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     #[cfg(target_os = "macos")]
                     let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
                     record_read(handle)
+                };
+                #[cfg(target_os = "macos")]
+                if let Some(audit) = &audit {
+                    return audit.observe(index, result);
                 }
+                result
             };
             // One entry that needs it, mirrored: the quick path if it was classified for it.
             let mut mirror_entry = |index: usize, record: [u8; 12], read: bool, kind: Quick, res_gen: u64| {
@@ -5335,6 +5346,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);
+        #[cfg(target_os = "macos")]
+        let descriptor_ready = super::descriptor_marks::ReadySegment::begin();
         let mut batch_check = self.batch_tables(lists);
         // The pass trace (`glue::pass_note`): its lines in queue order. Only lists recorded while
         // its window was open hold notes.
@@ -5504,6 +5517,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
         #[cfg(target_os = "macos")]
         drop(prep);
+        #[cfg(target_os = "macos")]
+        drop(descriptor_ready);
         batch_check.report(self.submissions.get());
 
         // Depth textures with a writable twin: before each command, the copies that bring the

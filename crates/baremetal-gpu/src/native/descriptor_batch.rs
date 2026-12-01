@@ -141,6 +141,8 @@ impl Check {
     }
 
     pub(super) fn report(self, submission: u64) {
+        #[cfg(target_os = "macos")]
+        super::super::descriptor_marks::report(submission);
         if self.dependencies.is_some() {
             tracing::info!(
                 submission,
