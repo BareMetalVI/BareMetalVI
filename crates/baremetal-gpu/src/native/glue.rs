@@ -592,7 +592,7 @@ fn with_recording_list<R>(
     this: This,
     f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
 ) -> Option<R> {
-    let merge = !super::ambient::list_local() || !fast_recording_allowed();
+    let merge = !super::ambient::on() || !super::ambient::list_local() || !fast_recording_allowed();
     with_bound_list(this, merge, f)
 }
 
@@ -768,6 +768,8 @@ static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
+    #[cfg(test)]
+    super::list_local::TEST_GUEST_SUBMITS.set(super::list_local::TEST_GUEST_SUBMITS.get() + 1);
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
@@ -5723,7 +5725,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
         let late = START.get_or_init(std::time::Instant::now).elapsed().as_secs() >= 26;
         let n = N.fetch_add(1, Ordering::Relaxed);
         if n < 8 || (late && n % 7 == 0 && n < 4000) {
-            with_plain_list(this, |l| {
+            with_list(this, |_, l| {
                 let mut head = [0u8; 72];
                 let at = l.list.vertex_buffer_address(0);
                 let ok = at.is_some_and(|a| super::safe_read(a as *const u8, &mut head));

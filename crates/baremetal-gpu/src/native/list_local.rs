@@ -310,7 +310,7 @@ pub(super) fn forget_pipeline(key: usize) {
 }
 
 pub(super) fn recording_role(key: usize) -> Option<Role> {
-    if ambient::list_local() {
+    if ambient::on() && ambient::list_local() {
         return crate::pipeline::ambient_role(key as This);
     }
     None
@@ -1524,6 +1524,11 @@ pub(super) fn try_indirect_draw(
 }
 
 #[cfg(test)]
+thread_local! {
+    pub(super) static TEST_GUEST_SUBMITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::native::list::{capped, Capped};
@@ -1834,20 +1839,49 @@ mod tests {
 
     #[test]
     fn ambient_recorded_frame_keeps_submission_and_segment_counts() {
-        let Some(_) = glue::with_title(|_| ()) else {
+        use baremetal_backend::resources::{AmbientConstants, AmbientStage, ResourceBackend};
+
+        if glue::with_title(|_| ()).is_none() {
+            baremetal_metal::msc::skip_or_fail("ambient recording parity requires Metal");
             return;
-        };
+        }
         let format = Format::Rgba16Float;
         let pipeline = 0xDEAD_BEEF_1270usize;
         glue::install_test_render_pipeline(pipeline, recording_render_pipeline(format));
         glue::with_title(|t| {
             publish_direct_pipe(t, pipeline, &t.pipelines[&pipeline], Some(Role::Sky));
         }).unwrap();
+        let dxil = include_bytes!("../../../baremetal-metal/tests/affine.dxil");
+        let compute = crate::pipeline::test_compute(b"ambient parity resolve");
+        glue::install_compute_pipeline(compute as usize, dxil, [64, 1, 1]).unwrap();
+        let mut words = [0; 17];
+        words[..4].copy_from_slice(&[0.5f32, 1.0, 1.0, 1.0].map(f32::to_bits));
+        let resolve = Request {
+            stage: AmbientStage::Raise,
+            output: Some((1, 0)),
+            depth: None,
+            constants: AmbientConstants::Constant(words),
+        };
+        {
+            let mut published = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
+            let Some(PublishedPipe::Compute { ambient, .. }) =
+                published.as_mut().unwrap().pipes.get_mut(&(compute as usize))
+            else {
+                panic!("resolve pipeline must be available for cached recording");
+            };
+            *ambient = Some(Arc::new(resolve));
+        }
+        let heap = crate::descriptor::test_heap(false, 8);
+        let slot_start = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
         let queue = crate::queue::test_queue(true);
+        let mut fence = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), 0);
+        let signal = slot::<extern "system" fn(This, This, u64) -> i32>(queue, 0x80);
         let execute = slot::<extern "system" fn(This, u32, *const This, u64, u32)>(queue, 0x118);
         let counters = || {
             glue::with_title(|t| {
                 [
+                    TEST_GUEST_SUBMITS.get(),
                     t.stats.segments,
                     t.stats.pieces,
                     t.host.backend.command_buffers(),
@@ -1859,8 +1893,14 @@ mod tests {
 
         let previous_ambient = ambient::TEST_ON.with(|on| on.replace(true));
         let previous_mode = ambient::TEST_LIST_LOCAL.with(|on| on.get());
-        let counts = [false, true].map(|list_local| {
+        let results = [false, true].map(|list_local| {
             ambient::TEST_LIST_LOCAL.with(|on| on.set(Some(list_local)));
+            let backing = [0u8; 256 * 4];
+            let light = crate::resource::test_texture_at(
+                backing.as_ptr() as u64, (4, 4), 1, 42, Swizzle::LINEAR.0, 4,
+            );
+            let uav = [42, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+            crate::descriptor::create_uav(std::ptr::null(), light, std::ptr::null(), &uav, slot_start);
             let lists = [(); 3].map(|_| {
                 let list = crate::list::new_for_native_test();
                 glue::set_pipeline(list, pipeline as This);
@@ -1880,25 +1920,52 @@ mod tests {
                 list
             });
 
+            let last = lists[2];
+            glue::set_pipeline(last, compute);
+            glue::root_table(last, true, 1, slot_start);
+            // The zero-group dispatch contributes the ambient resolve alone.
+            if list_local {
+                assert!(try_dispatch(last, 0, 1, 1));
+            } else {
+                assert!(!try_dispatch(last, 0, 1, 1));
+                glue::with_list(last, |_, l| l.list.ambient_after(resolve, l.list.cmds_len(), true)).unwrap();
+            }
+
             let before = counters();
             // Submit the frame's lists through the guest queue, including a two-list batch.
             execute(queue, 2, lists.as_ptr(), 1, 0);
             execute(queue, 1, lists[2..].as_ptr(), 1, 0);
             let after = counters();
+            let value = if list_local { 2 } else { 1 };
+            assert_eq!(signal(queue, fence, value), 0);
+            assert!(glue::fence_wait(fence, value, Duration::from_secs(5)), "wait for Metal readback");
+            let pixels = glue::with_title(|t| {
+                let light = t.texture_of(light as usize).unwrap();
+                let mut bytes = [0u8; 4 * 4 * 4];
+                t.host.backend.read_texture(&light, 0, 0, &mut bytes, 4 * 4, 0);
+                bytes
+            }).unwrap();
             for list in lists {
                 crate::list::free_for_native_test(list);
             }
-            std::array::from_fn(|i| after[i] - before[i])
+            slot::<extern "system" fn(This) -> u32>(light, 0x10)(light);
+            (std::array::from_fn(|i| after[i] - before[i]), pixels)
         });
         ambient::TEST_ON.with(|on| on.set(previous_ambient));
         ambient::TEST_LIST_LOCAL.with(|on| on.set(previous_mode));
         glue::pipeline_released(pipeline as This);
-        slot::<extern "system" fn(This) -> u32>(queue, 0x10)(queue);
+        for object in [compute, heap, fence, queue] {
+            slot::<extern "system" fn(This) -> u32>(object, 0x10)(object);
+        }
 
-        // Three segments, two executed pieces and Metal buffers, one draw and ambient pass per
-        // list, and no refused pieces.
-        assert_eq!(counts[0], [3, 2, 2, 6, 0]);
-        assert_eq!(counts[1], counts[0]);
+        let [(legacy_counts, legacy_pixels), (cached_counts, cached_pixels)] = results;
+        // Two guest submits, three segments, two submitted pieces and Metal buffers,
+        // seven passes, and zero refusals.
+        assert_eq!(legacy_counts, [2, 3, 2, 2, 7, 0]);
+        assert_eq!(cached_counts, legacy_counts);
+        assert!(legacy_pixels.chunks_exact(4).all(|pixel| pixel != [0; 4]), "ambient resolve wrote every pixel");
+        assert_eq!(cached_pixels, legacy_pixels, "ambient lighting matches byte for byte");
+        println!("ambient parity per frame: guest submits 2 -> 2, Metal command buffers 2 -> 2, differing bytes 0");
     }
 
     #[test]
