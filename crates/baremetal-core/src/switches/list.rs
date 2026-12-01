@@ -37,6 +37,8 @@ super::switches! {
         "Patches the lookup miss path in the known build to exit, not loop; trimmed 0 leaves the code, 1 on";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
         "Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program";
+    NATIVE_NO_APPNAP: Bool = "off", App, Experimental, Number,
+        "Holds a latency-critical activity for the windowed process, including while macOS would apply App Nap (#627)";
     NO_HANG_WATCHDOG: Bool = "on", App, KillSwitch, UnlessZero,
         "Patches out the title's hang watchdog in the known build; 0 keeps the watchdog";
     PAIRS: List = "unset", App, Deprecated, Value,
@@ -93,6 +95,8 @@ super::switches! {
         "File that receives the STACKS dumps as raw addresses, taking no locks (Windows host only)", requires STACKS;
     STEP_OVER: List = "unset", Loader, Experimental, Value,
         "Comma list of workarounds; only pool: resumes past a title int3; xor r,r trap with a null result";
+    TIME_STEP_MAX: Float = "unset", Loader, Experimental, Value,
+        "Raises the known simulation time step to a supported value up to 0.25 seconds (Rosetta, #627)";
     TRACE_CALLBACKS: Bool = "off", Loader, Diagnostic, Set,
         "Records title code addresses passed to host calls; the thread dump lists those never called back";
     TRACE_FAILS: Enum = "unset", Loader, Diagnostic, Value,
@@ -173,6 +177,8 @@ super::switches! {
         "Directory where the context words and input buffer of the first 32 enabled XMA voices are saved";
 
     // Gpu
+    ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,
+        "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,
@@ -267,6 +273,8 @@ super::switches! {
         "Runs and times each list of a submission alone and logs slow ones with their commands (Windows host only)";
     GUESS_BLEND_ONLY: Bool = "off", Gpu, Diagnostic, Set,
         "Guessed pipeline state takes only the blend from the register image; the rest stays guessed", requires GUESS_GRAPHICS;
+    EXPOSURE_REALTIME: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Steps the auto-exposure shader by the recent present interval (#627)";
     GRAPHICS_BUDGET_MS: Int = "unset", Gpu, Experimental, Value,
         "Limits non-screen Metal graphics pipeline waits per frame after frame 300 (milliseconds, #627)";
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
@@ -373,6 +381,8 @@ super::switches! {
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
+    TEXTURE_KEEP_PLACED_SRV: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Keeps a compatible placed texture SRV until its evicted replacement is ready (#627)";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,

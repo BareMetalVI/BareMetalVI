@@ -134,7 +134,7 @@ pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, Stri
 /// Whether [`translate`]'s translation is in the disk cache already.
 pub fn cached(container: &[u8]) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{:?}", options()));
+    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, options())));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = container;
@@ -204,6 +204,7 @@ fn translate_cached_on_miss(
     o: Options,
     on_miss: impl Fn() + Send + Sync,
 ) -> Result<HostShader, String> {
+    let o = super::exposure::configure(container, o);
     let translate = |c: &[u8]| {
         on_miss();
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
@@ -236,7 +237,7 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
 pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32], pixel_reads: Option<(u32, u64)>) -> bool {
     let o = Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{o:?}"));
+    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, o)));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (container, rect, extra, copy_params, pixel_reads, o);
@@ -253,7 +254,7 @@ pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, St
 pub fn targets_cached(container: &[u8], integer: u8) -> bool {
     let o = Options { integer_targets: integer, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{o:?}"));
+    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, o)));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (container, o);

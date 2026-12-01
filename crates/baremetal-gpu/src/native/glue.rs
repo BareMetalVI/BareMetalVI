@@ -1991,6 +1991,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
     pipeline_trace::present(frame);
     note_present_gap();
+    super::exposure::presented();
     pass_present(resource);
     let shown = with_title(|t| {
         super::ic_trace::present(t);

@@ -52,6 +52,7 @@ pub(crate) enum Role {
     Sky,
     Radiance,
     Air,
+    Alpha(f32),
 }
 
 #[derive(Clone, Copy)]
@@ -315,7 +316,31 @@ thread_local! {
     pub(crate) static TEST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+const ALPHA_PROGRAM: &str = "0b922bb75dab88ed";
+
+fn alpha_scale(value: Option<&str>) -> Option<f32> {
+    let scale: f32 = value?.trim().parse().ok()?;
+    (scale.is_finite() && scale >= 0.0 && scale != 1.0).then_some(scale)
+}
+
+pub(super) fn alpha_on() -> bool {
+    alpha().is_some()
+}
+
+fn alpha() -> Option<f32> {
+    static SCALE: OnceLock<Option<f32>> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        if super::shaders::builder_runs() {
+            return None;
+        }
+        alpha_scale(baremetal_core::switches::ALPHA_LIGHT.var().ok().as_deref())
+    })
+}
+
 pub(crate) fn role(stage: &str, bytes: &[u8], hash: &str) -> Option<Role> {
+    if stage == "compute" && hash == ALPHA_PROGRAM && let Some(scale) = alpha() {
+        return Some(Role::Alpha(scale));
+    }
     settings()?.role(stage, bytes, hash)
 }
 
@@ -340,10 +365,26 @@ pub(super) fn after(
     pso: Option<&ComputePso<Metal>>,
     empty_dispatch: bool,
 ) {
-    let Some(settings) = settings() else { return };
     let Some(role) = crate::pipeline::ambient_role(l.pipeline as crate::object::This) else {
         return;
     };
+    if let Role::Alpha(scale) = role {
+        if pso.is_some() && !empty_dispatch {
+            l.list.ambient_after(
+                Request {
+                    stage: AmbientStage::Alpha,
+                    // UAV range at dword 24 of root table 1, with eight dwords per descriptor.
+                    output: Some((1, 3)),
+                    depth: None,
+                    constants: AmbientConstants::VolumeScale([scale.to_bits()]),
+                },
+                previous_len,
+                false,
+            );
+        }
+        return;
+    }
+    let Some(settings) = settings() else { return };
     let (stage, override_binding, mut output, depth) = match role {
         Role::Resolve => (
             AmbientStage::Raise,
@@ -370,6 +411,7 @@ pub(super) fn after(
             None,
         ),
         Role::Sky => (AmbientStage::Sky, None, None, None),
+        Role::Alpha(_) => unreachable!(),
     };
     if stage.is_sky() != pso.is_none() {
         return;
@@ -399,6 +441,15 @@ pub(super) fn after(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alpha_scale_handles_clear_scale_and_disabled_values() {
+        assert_eq!(alpha_scale(Some("0")), Some(0.0));
+        assert_eq!(alpha_scale(Some("0.25")), Some(0.25));
+        for value in [None, Some("1"), Some("off"), Some("-1"), Some("inf"), Some("nan")] {
+            assert_eq!(alpha_scale(value), None);
+        }
+    }
 
     #[test]
     fn settings_default_on_without_the_builder() {

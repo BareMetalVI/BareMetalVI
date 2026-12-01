@@ -45,13 +45,42 @@ unsafe extern "C" {
 
 use anyhow::{Context, Result};
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyObject, Bool};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{class, msg_send};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSActivityOptions, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+};
 
 /// Content size in points.
 pub const WIDTH: usize = 1920;
 pub const HEIGHT: usize = 1080;
+
+/// A process activity for the lifetime of the windowed run. Idle system sleep is allowed.
+struct WindowActivity {
+    process: Retained<NSProcessInfo>,
+    token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+impl WindowActivity {
+    fn begin(enabled: bool) -> Option<Self> {
+        enabled.then(|| autoreleasepool(|_| {
+            let process = NSProcessInfo::processInfo();
+            let token = process.beginActivityWithOptions_reason(
+                NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
+                    | NSActivityOptions::LatencyCritical,
+                &NSString::from_str("baremetal windowed runtime"),
+            );
+            Self { process, token }
+        }))
+    }
+}
+
+impl Drop for WindowActivity {
+    fn drop(&mut self) {
+        // SAFETY: the activity token came from this NSProcessInfo instance.
+        unsafe { self.process.endActivity(&self.token) };
+    }
+}
 
 /// Shows a window over `layer` (a `CAMetalLayer`) and runs `title` on a thread of its own until
 /// it returns, or the window is closed (then the process exits). Call on the main thread.
@@ -72,6 +101,7 @@ pub fn run<T: Send + 'static>(
     );
     // SAFETY: AppKit calls on the main thread with objects of the right classes.
     let window = unsafe { open(layer, frame_preference.saved) }?;
+    let activity = WindowActivity::begin(baremetal_core::switches::NATIVE_NO_APPNAP.on());
     if engagement_menu.is_none() {
         baremetal_gpu::watch_first_window_drawable();
     }
@@ -98,9 +128,17 @@ pub fn run<T: Send + 'static>(
             use std::io::Write;
             let _ = std::io::stdout().flush();
             crate::shutdown_gpu();
+            drop(activity);
             std::process::exit(0);
         }
     }
+}
+
+#[test]
+fn window_activity_is_opt_in_and_can_end_without_a_window() {
+    assert!(WindowActivity::begin(false).is_none());
+    let activity = WindowActivity::begin(true).expect("a process activity");
+    drop(activity);
 }
 
 unsafe extern "C" {

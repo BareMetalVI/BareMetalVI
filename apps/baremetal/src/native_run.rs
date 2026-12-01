@@ -288,6 +288,17 @@ pub fn run(
         // The lookup exit and spin sites patch and watch x86 code, so the arm64 host skips them.
         #[cfg(target_arch = "x86_64")]
         {
+            if let Ok(value) = baremetal_core::switches::TIME_STEP_MAX.var() {
+                if known.is_some() {
+                    match image.patch_frame_step(&value) {
+                        Ok(Some(seconds)) => tracing::info!(seconds, "simulation time step raised"),
+                        Ok(None) => {}
+                        Err(error) => tracing::warn!(%error, "simulation time step unchanged"),
+                    }
+                } else {
+                    tracing::warn!("simulation time step unchanged on an unknown build");
+                }
+            }
             let exit = known.and_then(|b| b.lookup_exit);
             let asked = baremetal_core::switches::LOOKUP_EXIT.var().ok();
             match exit.filter(|_| native::lookup_exit::wanted(asked.as_deref(), LOOKUP_EXIT_DEFAULT)) {

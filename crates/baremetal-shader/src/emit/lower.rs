@@ -358,6 +358,7 @@ fn lower_program_with(
         lower.barrier_fence = options.barrier_fence;
         lower.lds_bounds = options.lds_bounds;
         lower.shadow_occlusion = options.shadow_occlusion;
+        lower.frame_seconds_at = if lower.s.pixel { options.frame_seconds_at } else { None };
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
         }
@@ -765,6 +766,7 @@ struct Lower<'a> {
     /// Whether the disabled BVH returns synthetic hits for the shadow pass.
     shadow_occlusion: bool,
     lds_bounds: bool,
+    frame_seconds_at: Option<u32>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1136,6 +1138,24 @@ fn scalar_constant(operand: Operand) -> Option<u32> {
         Operand::Literal(value) => Some(value),
         _ => None,
     }
+}
+
+fn frame_seconds_word(byte: Option<u32>, static_table_cbv: bool, offset: u32, base: u32, count: u32) -> Option<u32> {
+    if !static_table_cbv {
+        return None;
+    }
+    let delta = byte?.checked_sub(offset.checked_add(base)?)?;
+    (delta.is_multiple_of(4) && delta / 4 < count).then_some(delta / 4)
+}
+
+#[test]
+fn frame_seconds_replaces_only_one_dword_of_a_static_cbv_load() {
+    assert_eq!(frame_seconds_word(Some(0x3a4), true, 0x3a0, 0, 4), Some(1));
+    assert_eq!(frame_seconds_word(Some(0x3a4), true, 0x3a0, 4, 4), Some(0));
+    assert_eq!(frame_seconds_word(Some(0x3a4), true, 0x3a0, 0, 1), None);
+    assert_eq!(frame_seconds_word(Some(0x3a5), true, 0x3a0, 0, 4), None);
+    assert_eq!(frame_seconds_word(Some(0x3a4), false, 0x3a0, 0, 4), None);
+    assert_eq!(frame_seconds_word(None, true, 0x3a0, 0, 4), None);
 }
 
 /// The dwords an `s_load_dword*` reads.
@@ -1694,6 +1714,7 @@ impl<'a> Lower<'a> {
             barrier_fence: BarrierFence::Translator,
             lds_bounds: false,
             shadow_occlusion: false,
+            frame_seconds_at: None,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -8924,7 +8945,27 @@ impl<'a> Lower<'a> {
             let tail = self.raw_view_tail(src, addr, 4 * count, false);
             let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
             let c = self.cur;
+            let frame_word = frame_seconds_word(
+                self.frame_seconds_at,
+                table_constants && extra.is_none() && matches!(soffset, Operand::Scalar { code: NULL, .. }),
+                *offset as u32,
+                base,
+                count,
+            );
             for k in 0..count {
+                if frame_word == Some(k) {
+                    let index = self.x.native.layout.iter()
+                        .map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
+                    let seconds = self.user_at(UserData {
+                        // Leave room for the pixel coverage mask at the first free dword.
+                        index: index + 1,
+                        slot: super::FRAME_SECONDS,
+                        root: RootType::Constants,
+                        dword: 0,
+                    });
+                    self.write(inst, Reg::S(code + k as u8), seconds, None);
+                    continue;
+                }
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let mask = self.s.m.i8(1);
