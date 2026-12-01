@@ -25,7 +25,7 @@ Choose a build in **General**. If the list is empty, use **Settings → Builds**
 - **Quick settings** (the sliders button) shows the controls supported by the selected build. Expand a row to see the flags or switches it sets. Changing a switch makes the run **Custom**.
 - **Details drawer** (bottom, while and after a run): live FPS from the log's 64-frame counters, the log tail, then `run-summary.sh`, the run's screenshots and **Copy tester report**, which runs `tools/macos/tester-report.sh`, copies the issue body and shows the scrubbed `.gz` in Finder.
 
-The background is drawn in code (three themes: Neon Sunset, Ocean Drive, Midnight Chrome). If your game folder's package config names a splash picture, the launcher shows it behind the scene, tinted with the theme, and shows the display name and logo from the same config. It reads them from your folder at run time; nothing of the game is in this repository or copied anywhere.
+The backdrop uses `xbs_splash.png` from your game folder by default (falling back to the active theme's vertical gradient when unavailable), or you can choose **Theme gradient** or a **Custom picture** in **Settings → General** (three themes: Dusk, Ocean Drive, Titanium). If your game folder's package config names a display name and logo, the launcher reads them from your folder at run time; nothing of the game is in this repository or copied anywhere.
 
 ## Settings (the gear)
 

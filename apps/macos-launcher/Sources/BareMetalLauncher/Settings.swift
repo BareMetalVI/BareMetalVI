@@ -38,15 +38,15 @@ enum ConsoleModel: String, Codable, CaseIterable, Identifiable {
 
     static func automaticProfile(physicalMemory: UInt64, gpuCores: Int?) -> (console: Self, label: String) {
         guard physicalMemory >= 32 * (1 << 30) else {
-            return (.seriesS, "Automatic: Series S · less than 32 GB RAM")
+            return (.seriesS, "Automatic: Series S (less than 32 GB RAM)")
         }
         guard let gpuCores else {
-            return (.seriesS, "Automatic: Series S · GPU core count unknown")
+            return (.seriesS, "Automatic: Series S (GPU core count unknown)")
         }
         guard gpuCores >= 14 else {
-            return (.seriesS, "Automatic: Series S · fewer than 14 GPU cores")
+            return (.seriesS, "Automatic: Series S (fewer than 14 GPU cores)")
         }
-        return (.seriesX, "Automatic: Series X · \(gpuCores) GPU cores, \(physicalMemory >> 30) GB RAM")
+        return (.seriesX, "Automatic: Series X (\(gpuCores) GPU cores, \(physicalMemory >> 30) GB RAM)")
     }
 
     func launchArgument(automatic: Self, supportsMemoryPolicy: Bool, seriesXUnavailable: Bool) -> String {
@@ -62,6 +62,21 @@ enum ConsoleModel: String, Codable, CaseIterable, Identifiable {
         case .automatic: "Automatic"
         case .seriesS: "Series S"
         case .seriesX: "Series X"
+        }
+    }
+}
+
+enum BackdropStyle: String, Codable, CaseIterable, Identifiable {
+    case gameSplash = "game-splash"
+    case gradient = "gradient"
+    case custom = "custom"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .gameSplash: "Game splash"
+        case .gradient: "Theme gradient"
+        case .custom: "Custom picture"
         }
     }
 }
@@ -90,7 +105,9 @@ struct SettingsData: Codable {
     var theme = "neonSunset"
     /// "dark" (the default), "light" or "system".
     var appearance = "dark"
-    /// A picture of the tester's choosing for the home screen when the game folder has none.
+    /// Home backdrop source: game splash (`xbs_splash.png`), theme gradient, or custom picture.
+    var backgroundStyle: BackdropStyle = .gameSplash
+    /// A custom picture of the tester's choosing when `backgroundStyle == .custom`.
     var backgroundImage: String?
 
     init() {}
@@ -118,6 +135,11 @@ struct SettingsData: Codable {
         theme = try c.decodeIfPresent(String.self, forKey: .theme) ?? d.theme
         appearance = try c.decodeIfPresent(String.self, forKey: .appearance) ?? d.appearance
         backgroundImage = try c.decodeIfPresent(String.self, forKey: .backgroundImage)
+        if let decodedStyle = try c.decodeIfPresent(BackdropStyle.self, forKey: .backgroundStyle) {
+            backgroundStyle = decodedStyle
+        } else {
+            backgroundStyle = backgroundImage != nil ? .custom : d.backgroundStyle
+        }
     }
 }
 
@@ -143,13 +165,20 @@ struct RunRecord: Codable, Identifiable, Hashable {
 
 @MainActor @Observable
 final class SettingsStore {
-    var data: SettingsData { didSet { save() } }
-    var history: [RunRecord] { didSet { saveHistory() } }
+    var data: SettingsData { didSet { if persisting { save() } } }
+    var history: [RunRecord] { didSet { if persisting { saveHistory() } } }
 
+    private let persisting: Bool
     private let file = Shell.supportDirectory.appendingPathComponent("settings.json")
     private let historyFile = Shell.supportDirectory.appendingPathComponent("runs.json")
 
-    init() {
+    init(persisting: Bool = true) {
+        self.persisting = persisting
+        if !persisting {
+            data = SettingsData()
+            history = []
+            return
+        }
         var loaded = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(SettingsData.self, from: $0) } ?? SettingsData()
         if loaded.gameFolder == nil,
            let saved = try? String(contentsOf: Shell.runtimeSettingsDirectory.appendingPathComponent("GamePath"), encoding: .utf8) {
