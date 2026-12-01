@@ -61,7 +61,8 @@ pub(super) mod switch {
     /// that showed it ([`super::Title::realize`], #230).
     pub const REMIRROR: u32 = 8;
     /// Switches on unless their variable is `0`.
-    const DEFAULT_ON: u32 = COPY_FULL | BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES | LOAD_BEFORE_WRITE;
+    const DEFAULT_ON: u32 =
+        COPY_FULL | BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES | LOAD_BEFORE_WRITE | PROBE_ONCE_A_FRAME;
     /// `BAREMETAL_BARRIER_OWNERSHIP=1`: enhanced texture barriers from `UNDEFINED` or with
     /// `DISCARD` mark the texture GPU-owned so `Watch` and `unloaded` do not upload stale title memory.
     pub const BARRIER_OWNERSHIP: u32 = 16;
@@ -84,7 +85,7 @@ pub(super) mod switch {
     /// shader's metadata declares for that table, not at least 16 (unused neighbours then keep
     /// taking the title's uploads).
     pub const UAV_DECLARED_ONLY: u32 = 512;
-    /// `BAREMETAL_PROBE_ONCE_A_FRAME=1`: the hot, blank and glyph texture probes run in the first
+    /// `BAREMETAL_PROBE_ONCE_A_FRAME` (on; `0` turns it off): the hot, blank and glyph texture probes run in the first
     /// submission of a presented frame only; the frame's later submissions sync just the textures
     /// not loaded yet and those a write mark or the scanner found changed
     /// ([`super::Title::take_probe_round`]). From the Halfwave Metal fork (0xjohnnydev), whose

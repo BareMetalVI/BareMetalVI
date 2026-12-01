@@ -315,7 +315,7 @@ super::switches! {
         "Number of shader prewarm threads; 0 or non-number uses performance cores minus 2, at least 2";
     PROBES_ASYNC: Bool = "off", Gpu, Experimental, OnlyOne,
         "Runs the off-lock texture probe reads on a worker thread so the submitting thread does not wait", requires SYNC_PROBES_OFFLOCK;
-    PROBE_ONCE_A_FRAME: Bool = "off", Gpu, Experimental, Number,
+    PROBE_ONCE_A_FRAME: Bool = "on", Gpu, KillSwitch, Number,
         "Texture probes run in the first submission of each frame only; later ones sync known-dirty textures (Halfwave fork)";
     PROBE_PER_FRAME: Bool = "off", Gpu, Experimental, Number,
         "Hot and blank texture probes share one time budget per presented frame instead of per submission";
