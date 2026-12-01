@@ -414,7 +414,7 @@ struct State {
     /// The input latch and stick dead zone.
     slow: slow::Slow,
     /// Whether the keyboard drives a stand-in pad while no real one is connected
-    /// (`BAREMETAL_STAND_IN_PAD`).
+    /// (`BAREMETAL_MOUSE=only` drops it).
     stand_in: bool,
 }
 
@@ -480,7 +480,7 @@ impl Hub {
         {
             let mut state = hub.state();
             state.slow = slow::Slow::from_env();
-            state.stand_in = baremetal_core::switches::STAND_IN_PAD.on();
+            state.stand_in = baremetal_core::switches::MOUSE.var().as_deref() != Ok("only");
         }
         hub.poll();
         std::thread::spawn(move || {
@@ -933,7 +933,11 @@ pub fn release_live_mouse() {
 #[cfg(not(windows))]
 fn mouse_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::switches::MOUSE.on())
+    *ON.get_or_init(|| {
+        baremetal_core::switches::MOUSE
+            .var()
+            .is_ok_and(|v| !v.is_empty() && v != "0")
+    })
 }
 
 /// PS/2 Set-1 scan code (with `0xE000` extended prefix, matching Windows

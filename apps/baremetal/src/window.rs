@@ -365,7 +365,11 @@ unsafe fn key_event(event: *mut AnyObject) -> bool {
 /// `BAREMETAL_MOUSE`, read once.
 fn mouse_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::switches::MOUSE.on())
+    *ON.get_or_init(|| {
+        baremetal_core::switches::MOUSE
+            .var()
+            .is_ok_and(|v| !v.is_empty() && v != "0")
+    })
 }
 
 /// Whether the window holds the cursor: hidden, parted from the mouse, which then only
