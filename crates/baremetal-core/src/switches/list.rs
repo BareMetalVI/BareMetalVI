@@ -253,6 +253,8 @@ super::switches! {
         "Runs and times each list of a submission alone and logs slow ones with their commands (Windows host only)";
     GUESS_BLEND_ONLY: Bool = "off", Gpu, Diagnostic, Set,
         "Guessed pipeline state takes only the blend from the register image; the rest stays guessed", requires GUESS_GRAPHICS;
+    GRAPHICS_BUDGET_MS: Int = "unset", Gpu, Experimental, Value,
+        "Limits non-screen Metal graphics pipeline waits per frame after frame 300 (milliseconds, #627)";
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,

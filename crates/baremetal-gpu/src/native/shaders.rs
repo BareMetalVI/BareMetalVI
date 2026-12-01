@@ -678,7 +678,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             stencil: depth.and(g.stencil()),
             raster: g.raster(),
         };
-        match self.host.backend.create_render_pipeline_within(&desc, self.compile_wait) {
+        let wait = self.compile_wait;
+        #[cfg(target_os = "macos")]
+        let wait = {
+            const TRIANGLE: u32 = 3;
+            let screen = !mesh && !rect_strip && g.inputs().is_empty() && attributes.is_empty()
+                && desc.depth_test.is_none() && desc.stencil.is_none() && g.topology_type == TRIANGLE;
+            crate::prewarm::graphics_compile_wait(screen, wait)
+        };
+        match self.host.backend.create_render_pipeline_within(&desc, wait) {
             #[cfg(target_os = "macos")]
             Ok(None) if baremetal_metal::metal::render_compile_wait_pending() => Pipe::Refused(why::PUT_OFF_COMPILE),
             Ok(None) => self.put_off(),
