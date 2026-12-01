@@ -2801,9 +2801,21 @@ fn unordered_clear_keeps_pixels_outside_the_requested_mip_slices_and_rect() {
     let pool = pool(9594, 16).expect("Metal device and generated texture pool");
     let mut slots = [0u64; 4];
     let handle = slots.as_mut_ptr() as u64;
-    for (flags, rect_count) in [(4, 1), (5, 1), (4, 0)] {
+    let cases = [
+        (4, 1, 28), (5, 1, 28), (4, 0, 28),
+        (4, 1, 42), (5, 1, 42), (4, 0, 42), (5, 0, 42),
+        (4, 1, 43),
+    ];
+    for (flags, rect_count, format) in cases {
+        // Neither the unsigned nor the signed value can survive an f32 round trip.
+        let (method, color, cleared) = if matches!(format, 42 | 43) {
+            let value = 0xf000_0001u32;
+            (0x1a8, [value, 0, 0, 0], value.to_ne_bytes())
+        } else {
+            (0x1b0, [1f32, 0., 0., 1.].map(f32::to_bits), [255, 0, 0, 255])
+        };
         let resource = crate::resource::test_texture_array_at(
-            pool.va(0), (8, 8), 2, 3, 28, Swizzle::LINEAR.0, flags,
+            pool.va(0), (8, 8), 2, 3, format, Swizzle::LINEAR.0, flags,
         );
         let key = resource as usize;
         with_title(|title| {
@@ -2820,11 +2832,10 @@ fn unordered_clear_keeps_pixels_outside_the_requested_mip_slices_and_rect() {
                 }
             }
         }).unwrap();
-        let desc = [28, 5, 1, 1, 2, 0, 0, 0, 0, 0];
+        let desc = [format, 5, 1, 1, 2, 0, 0, 0, 0, 0];
         crate::descriptor::create_uav(std::ptr::null(), resource, std::ptr::null(), &desc, handle);
         let list = crate::list::test_list(false, std::ptr::null());
-        let clear = slot::<extern "system" fn(This, u64, u64, This, *const [u32; 4], u32, *const Rect)>(list, 0x1b0);
-        let color = [1f32, 0., 0., 1.].map(f32::to_bits);
+        let clear = slot::<extern "system" fn(This, u64, u64, This, *const [u32; 4], u32, *const Rect)>(list, method);
         let mut rect = Rect { left: 1, top: 0, right: 2, bottom: 1 };
         clear(list, 0, handle, resource, &color, rect_count, &rect);
         rect.left = 0;
@@ -2839,11 +2850,11 @@ fn unordered_clear_keeps_pixels_outside_the_requested_mip_slices_and_rect() {
                     title.host.backend.read_texture(&texture, mip, layer, &mut data, w * 4, 0);
                     for (index, pixel) in data.as_chunks::<4>().0.iter().enumerate() {
                         let expected = if mip == 1 && layer >= 1 && (rect_count == 0 || index == 1) {
-                            [255, 0, 0, 255]
+                            cleared
                         } else {
                             [17, layer as u8, mip as u8, 255]
                         };
-                        assert_eq!(*pixel, expected, "flags {flags}, mip {mip}, layer {layer}, pixel {index}");
+                        assert_eq!(*pixel, expected, "format {format}, flags {flags}, mip {mip}, layer {layer}, pixel {index}");
                     }
                 }
             }
