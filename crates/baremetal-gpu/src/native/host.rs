@@ -5981,7 +5981,7 @@ fn compatible_placed_srv_survives_until_its_replacement_is_registered() {
     let heap_object = crate::descriptor::test_heap(false, 1);
     let at = crate::object::slot::<extern "system" fn(This) -> u64>(heap_object, 0x48)(heap_object);
     let heap = host.heap(HeapKind::Resource, at, 1).unwrap();
-    let object = crate::resource::test_texture_at(0x40_0000, (16, 16), 1, 28, baremetal_formats::Swizzle::LINEAR.0, 0);
+    let object = crate::resource::test_texture_at(0x40_0000, (16, 16), 1, 28, baremetal_formats::texture::Swizzle::LINEAR.0, 0);
     let words = crate::resource::texture_desc(object).unwrap();
     let view = |address: u64, unordered| {
         let mut d = [0u32; 16];

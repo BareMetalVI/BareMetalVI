@@ -8,7 +8,9 @@ const SHADER: &str = "00fae01469d3945d";
 static STEP: AtomicU32 = AtomicU32::new(STOCK_STEP.to_bits());
 
 pub(crate) fn configure(container: &[u8], mut options: Options) -> Options {
-    if cfg!(target_os = "macos") && baremetal_core::switch_on!(baremetal_core::switches::EXPOSURE_REALTIME) {
+    if cfg!(target_os = "macos")
+        && baremetal_core::switch_on!(baremetal_core::switches::EXPOSURE_REALTIME)
+    {
         let hash = blake3::hash(container).to_hex();
         options.frame_seconds_at = step_offset(&hash[..16]);
     }
@@ -29,7 +31,10 @@ pub(super) fn presented() {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if let Some(previous) = last.replace(now) {
-            STEP.store(clamp(now.duration_since(previous).as_secs_f32()).to_bits(), Ordering::Relaxed);
+            STEP.store(
+                clamp(now.duration_since(previous).as_secs_f32()).to_bits(),
+                Ordering::Relaxed,
+            );
         }
     }
 }
