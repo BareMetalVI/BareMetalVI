@@ -10,6 +10,7 @@ let package = Package(
         .executableTarget(
             name: "BareMetalLauncher",
             path: "Sources/BareMetalLauncher"
-        )
+        ),
+        .testTarget(name: "BareMetalLauncherTests", dependencies: ["BareMetalLauncher"])
     ]
 )

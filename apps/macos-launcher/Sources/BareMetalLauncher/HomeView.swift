@@ -204,7 +204,7 @@ struct PresetRow: View {
 
     private func chipHelp(_ preset: LauncherPreset) -> String {
         var lines = [preset.summary]
-        let switches = preset.allSwitches.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
+        let switches = preset.allSwitches(for: model.settings.data.runtime).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
         lines.append(switches.isEmpty ? "Sets no switch." : "Sets: " + switches.joined(separator: " "))
         if let console = preset.console { lines.append("Console: --console \(console.rawValue)") }
         if let warning = preset.warning { lines.append("Note: " + warning) }
@@ -309,10 +309,14 @@ struct QuickPanel: View {
                             }
                         }
                     }
-                    QuickLine(row: QuickHelp.quality, sets: pairs(onlyKeys(QuickHelp.quality, quick))) {
+                    let qualitySwitches = QuickHelp.quality.switchNames + ["BAREMETAL_UPSCALER"]
+                    QuickLine(row: QuickHelp.quality, sets: pairs(onlyKeys(qualitySwitches, quick))) {
                         Picker("", selection: binding(\.quality)) {
                             ForEach(QuickSettings.Quality.allCases) { level in
-                                Text(level.output.map { "\(level.title) (\($0.split(separator: "x").last ?? "")p)" } ?? level.title).tag(level)
+                                Text(level.output.map { "\(level.title) (\($0.split(separator: "x").last ?? "")p)" } ?? level.title)
+                                    .tag(level)
+                                    .selectionDisabled(level == .performance && settings.data.runtime == .rosetta
+                                        && !model.missingSwitches(["BAREMETAL_UPSCALER"]).isEmpty)
                             }
                         }
                     }
@@ -364,7 +368,11 @@ struct QuickPanel: View {
 
     /// The switches of one row under the current settings.
     private func onlyKeys(_ row: QuickRow, _ quick: QuickSettings) -> [String: String] {
-        quick.switches().filter { row.switchNames.contains($0.key) }
+        onlyKeys(row.switchNames, quick)
+    }
+
+    private func onlyKeys(_ names: [String], _ quick: QuickSettings) -> [String: String] {
+        quick.switches(for: model.settings.data.runtime).filter { names.contains($0.key) }
     }
 
     private func pairs(_ values: [String: String]) -> [String] {
