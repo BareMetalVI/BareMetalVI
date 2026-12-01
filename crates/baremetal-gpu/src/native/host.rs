@@ -3277,6 +3277,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.gpu_written.borrow_mut().drain().collect()
     }
 
+    /// Notes `key` as a prepared dispatch's [`Self::note_written`] does.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn note_written_key_for_test(&self, key: usize) {
+        self.gpu_written.borrow_mut().insert(key);
+    }
+
     /// Notes the textures the tables `root` binds hold unordered access views of: what a prepared
     /// dispatch may write. More than it does write (the shader may not use every entry).
     ///
@@ -3289,7 +3295,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if h.kind != HeapKind::Resource {
                 continue;
             }
-            let span = Self::table_span(h, slot, *at, binding);
+            // `BAREMETAL_UAV_DECLARED_ONLY=1`: only the entries the shader's metadata declares for
+            // this table, so a neighbour it never names keeps taking the title's uploads.
+            let declared = super::textures::uav_declared_only()
+                .then(|| table_declared_count(slot, binding))
+                .flatten();
+            let span = match declared {
+                Some(n) => *at..(*at + n).min(h.count),
+                None => Self::table_span(h, slot, *at, binding),
+            };
             let words = |r: [u8; 12]| -> [u32; 3] {
                 std::array::from_fn(|k| u32::from_le_bytes(r[4 * k..][..4].try_into().expect("4 bytes")))
             };
@@ -5951,6 +5965,19 @@ fn placed_info_of(_: u64, _: &[u32; 14]) -> Option<super::textures::TextureInfo>
 pub(crate) fn heap_set_trace() -> Option<u32> {
     static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("BAREMETAL_TRACE_HEAP_SET").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0))
+}
+
+/// The entries of the table at root `slot` the shader's metadata declares (its own or its pixel
+/// stage's, the larger), if it declares that table at all.
+fn table_declared_count(slot: usize, binding: Option<&Binding>) -> Option<usize> {
+    let slot = u8::try_from(slot).ok()?;
+    let b = binding?;
+    std::iter::once(b)
+        .chain(b.ps.as_deref())
+        .flat_map(|b| b.table_entries.iter())
+        .filter(|&&(s, _)| s == slot)
+        .map(|&(_, n)| n)
+        .max()
 }
 
 fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> usize {

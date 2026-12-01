@@ -61,7 +61,7 @@ pub(super) mod switch {
     /// that showed it ([`super::Title::realize`], #230).
     pub const REMIRROR: u32 = 8;
     /// Switches on unless their variable is `0`.
-    const DEFAULT_ON: u32 = COPY_FULL | BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES;
+    const DEFAULT_ON: u32 = COPY_FULL | BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES | LOAD_BEFORE_WRITE;
     /// `BAREMETAL_BARRIER_OWNERSHIP=1`: enhanced texture barriers from `UNDEFINED` or with
     /// `DISCARD` mark the texture GPU-owned so `Watch` and `unloaded` do not upload stale title memory.
     pub const BARRIER_OWNERSHIP: u32 = 16;
@@ -71,7 +71,20 @@ pub(super) mod switch {
     /// `BAREMETAL_TABLE_TEXTURE_INDICES` (on unless `0`): follow exact texture indices loaded from
     /// raw table SRVs using draw constants, so their textures are made before the draw (#230).
     pub const TABLE_TEXTURE_INDICES: u32 = 64;
-    const NAMES: [(&str, u32); 7] = [
+    /// `BAREMETAL_LOAD_BEFORE_WRITE` (on unless `0`): a texture the GPU may write that was made
+    /// after a submission's sync read title memory (a descriptor creation drained off the lock)
+    /// takes its first upload before that submission's work, not at the next sync, after the work
+    /// wrote it ([`super::Title::load_before_gpu_writes`]).
+    pub const LOAD_BEFORE_WRITE: u32 = 128;
+    /// `BAREMETAL_WRITTEN_BEFORE_SYNC=1`: the textures dispatches already wrote are the GPU's
+    /// before the next submission's sync reads title memory, as `BARRIER_OWNERSHIP` orders it; off,
+    /// a change in their memory since then is still uploaded over what the dispatch wrote.
+    pub const WRITTEN_BEFORE_SYNC: u32 = 256;
+    /// `BAREMETAL_UAV_DECLARED_ONLY=1`: a dispatch marks GPU-written only the table entries its
+    /// shader's metadata declares for that table, not at least 16 (unused neighbours then keep
+    /// taking the title's uploads).
+    pub const UAV_DECLARED_ONLY: u32 = 512;
+    const NAMES: [(&str, u32); 10] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
@@ -79,6 +92,9 @@ pub(super) mod switch {
         ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
         ("BAREMETAL_PROBE_PER_FRAME", PROBE_PER_FRAME),
         ("BAREMETAL_TABLE_TEXTURE_INDICES", TABLE_TEXTURE_INDICES),
+        ("BAREMETAL_LOAD_BEFORE_WRITE", LOAD_BEFORE_WRITE),
+        ("BAREMETAL_WRITTEN_BEFORE_SYNC", WRITTEN_BEFORE_SYNC),
+        ("BAREMETAL_UAV_DECLARED_ONLY", UAV_DECLARED_ONLY),
     ];
 
     #[cfg(test)]
@@ -998,6 +1014,23 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
 #[cfg(target_os = "macos")]
 pub(crate) fn barrier_ownership() -> bool {
     switch::on(switch::BARRIER_OWNERSHIP)
+}
+
+/// `BAREMETAL_LOAD_BEFORE_WRITE` ([`Title::load_before_gpu_writes`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn load_before_write() -> bool {
+    switch::on(switch::LOAD_BEFORE_WRITE)
+}
+
+/// `BAREMETAL_WRITTEN_BEFORE_SYNC` ([`switch::WRITTEN_BEFORE_SYNC`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn written_before_sync() -> bool {
+    switch::on(switch::WRITTEN_BEFORE_SYNC)
+}
+
+/// `BAREMETAL_UAV_DECLARED_ONLY` ([`switch::UAV_DECLARED_ONLY`]).
+pub(crate) fn uav_declared_only() -> bool {
+    switch::on(switch::UAV_DECLARED_ONLY)
 }
 
 fn trace_watch() -> bool {
@@ -2288,7 +2321,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// The key whose copy title texture `key` uses: its own, or the identical copy it shares.
-    fn owner_of(&self, key: usize) -> usize {
+    pub(super) fn owner_of(&self, key: usize) -> usize {
         self.copies_of.get(&key).map_or(key, |&(owner, _)| owner)
     }
 
@@ -2402,6 +2435,36 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // A placed view at its memory with a copy of its own shows this texture from now on.
             self.share_late(key);
         }
+    }
+
+    /// Takes the first upload of the textures not uploaded yet that this submission's work may
+    /// write (a view for unordered access, or drawn, cleared or copied into: [`Self::gpu_written`]),
+    /// now, before the work goes to the GPU. A submission reads title memory off the lock; a
+    /// texture made meanwhile (a descriptor creation drained by another thread) was left to the
+    /// next sync, which uploaded title memory over what this work wrote: a texture a dispatch
+    /// fills once (zeros in title memory) stayed black (`BAREMETAL_LOAD_BEFORE_WRITE`).
+    pub fn load_before_gpu_writes(&mut self) {
+        if self.unloaded.is_empty() {
+            return;
+        }
+        let keys: Vec<usize> = self
+            .unloaded
+            .iter()
+            .copied()
+            .filter(|k| {
+                self.textures
+                    .get(k)
+                    .is_some_and(|t| t.gpu_written || t.info.flags & UNORDERED_ACCESS != 0)
+            })
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        for k in &keys {
+            self.unloaded.remove(k);
+        }
+        let jobs = self.jobs(keys);
+        self.sync(jobs);
     }
 
     /// Marks `key` GPU-owned because an enhanced barrier transitioned it from `UNDEFINED` or

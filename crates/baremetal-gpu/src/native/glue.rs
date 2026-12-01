@@ -749,12 +749,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
-            if super::textures::barrier_ownership() {
-                drain_barrier_owned(t);
-                for key in t.host.take_gpu_written() {
-                    t.gpu_written(key);
-                }
-            }
+            take_dispatch_writes(t);
             if t.names_wanted() {
                 let segs = segments(t);
                 named = t.keep_named(segs.iter().map(|(l, _)| l));
@@ -816,6 +811,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
+        }
+        // Textures made while this submission read title memory off the lock: their first upload
+        // before the work below writes them, not at the next sync over what it wrote.
+        if unlocked && super::textures::load_before_write() {
+            t.load_before_gpu_writes();
         }
         // A queue that cannot be made yet still takes the work: the pump makes it when the work
         // may run, or pays the work's value writes on the CPU (#532).
@@ -941,6 +941,21 @@ static BARRIER_OWNED: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std:
 pub(crate) fn barrier_gpu_owned(resource: This) {
     if !resource.is_null() && crate::resource::is_resource(resource) {
         BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()).insert(resource as usize);
+    }
+}
+
+/// Before a submission's sync reads title memory: the barrier-owned textures
+/// (`BAREMETAL_BARRIER_OWNERSHIP`), and under it or `BAREMETAL_WRITTEN_BEFORE_SYNC` what earlier
+/// submissions' dispatches wrote, are the GPU's (off, those marks are taken after the sync, so a
+/// change in their memory meanwhile is still uploaded over what the dispatches wrote).
+pub(super) fn take_dispatch_writes(t: &mut MetalTitle) {
+    if super::textures::barrier_ownership() {
+        drain_barrier_owned(t);
+    }
+    if super::textures::barrier_ownership() || super::textures::written_before_sync() {
+        for key in t.host.take_gpu_written() {
+            t.gpu_written(key);
+        }
     }
 }
 

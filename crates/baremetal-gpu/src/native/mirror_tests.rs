@@ -3269,3 +3269,37 @@ fn heap_memory_backing_multiple_placed_own_buffers_waits_for_every_wrap() {
     drop(ready);
     assert!(freed.load(Ordering::Acquire));
 }
+
+/// Astra A01: a dispatch's table scan reads at least `TABLE_CHECK` entries, so an unordered access
+/// view in an entry the shader never declares is noted written as well. Under
+/// `BAREMETAL_UAV_DECLARED_ONLY=1` only the entries the shader's metadata declares are.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_dispatch_notes_a_neighbour_view_its_shader_does_not_declare() {
+    use super::super::textures::switch;
+    use crate::descriptor::View;
+    let mut slots = vec![0u32; 8 * 4];
+    let start = slots.as_mut_ptr() as u64;
+    crate::descriptor::record(start, View::Unordered(0x5e00_0110, 0, None));
+    crate::descriptor::record(start + 32, View::Unordered(0x5e00_0120, 0, None));
+    // The shader reads one entry of the table at root slot 0.
+    let binding = Binding { table_entries: vec![(0, 1)], ..Binding::default() };
+    for declared_only in [false, true] {
+        let _on = switch::force(if declared_only { switch::UAV_DECLARED_ONLY } else { 0 });
+        let mut h = NativeHost::new(Recording::default());
+        (h.dense_entries, h.record_loads) = (true, true);
+        let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+        h.note_written(&[Some(Root::Table(heap.clone(), 0))], Some(&binding));
+        let mut got = h.take_gpu_written();
+        got.sort_unstable();
+        if declared_only {
+            assert_eq!(got, [0x5e00_0110], "only the declared entry");
+        } else {
+            assert_eq!(got, [0x5e00_0110, 0x5e00_0120], "the undeclared neighbour too");
+        }
+        // No metadata for the table: the floor as before.
+        h.note_written(&[Some(Root::Table(heap.clone(), 0))], None);
+        assert_eq!(h.take_gpu_written().len(), 2, "no metadata: at least TABLE_CHECK entries");
+    }
+    drop(slots);
+}
