@@ -2115,14 +2115,10 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
 /// `ClearUnorderedAccessViewUint` / `...Float` of the view at descriptor slot `cpu` (ignored on
 /// the native host before): a texture view's level is cleared as a render pass's load action
 /// does, if the texture is also a render target; a depth texture's on the plane of its
-/// writable twin the view names, in the plane's own format; a buffer view is filled, when its
-/// element is one byte repeated (what a fill can write). The uint clear copies each value's low
-/// bits into its channel, with no format conversion (D3D12): [`super::uav_clear`] (#528).
-/// All zeros clear any view, whatever its format. The title was not seen calling these in its
-/// first world frames (2026-11-27), so this is exercised by the GPU tests only.
-/// shortcut: the whole view, whatever the rectangles; slice 0 of an array; a texture that is
-/// unordered access alone is not cleared (`NativeHost::unordered_clear_target`).
-pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: bool) {
+/// writable twin the view names. The uint clear copies each value's low bits into its channel
+/// (D3D12), and a buffer clear requires an element of repeated bytes: [`super::uav_clear`] (#528).
+/// All zeros clear any supported target, even when its format is unknown.
+pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: bool, rects: &[crate::list::Rect]) {
     let Some(view) = crate::descriptor::view(cpu) else {
         warn_once("an unordered access clear of a slot without a view");
         return;
@@ -2148,19 +2144,34 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
                 seen.push((what, values, float));
             }
         }
+        let regions = baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS);
+        use super::host::ClearTarget;
+        let staged = matches!(target, ClearTarget::StagedTexture(..));
         match target {
-            // Zero bits are 0.0 in every format, known or not (the commonest clear).
-            super::host::ClearTarget::Texture(texture, _) if values == [0; 4] => {
-                l.list.clear_render_target_exact(&texture, [0.0; 4]);
+            ClearTarget::Texture(texture, format) | ClearTarget::StagedTexture(texture, format) => {
+                let color = if values == [0; 4] {
+                    [0.0; 4]
+                } else if float {
+                    values.map(|v| f64::from(f32::from_bits(v)))
+                } else if let Some(color) = format.and_then(|f| super::uav_clear::uint_clear_color(f, values)) {
+                    color
+                } else {
+                    warn_once("an unordered access uint clear of a texture whose format no clear colour sets to those bits: not done");
+                    return;
+                };
+                if regions && let crate::descriptor::View::Unordered(resource, ..) = view {
+                    trace_bump(resource, 1);
+                }
+                if regions && !rects.is_empty() {
+                    l.list.clear_render_target_rects_exact(&texture, color, rects);
+                } else if staged {
+                    let whole = crate::list::Rect { left: 0, top: 0, right: i32::MAX, bottom: i32::MAX };
+                    l.list.clear_render_target_rects_exact(&texture, color, &[whole]);
+                } else {
+                    l.list.clear_render_target_exact(&texture, color);
+                }
             }
-            super::host::ClearTarget::Texture(texture, _) if float => {
-                l.list.clear_render_target(&texture, values.map(f32::from_bits));
-            }
-            super::host::ClearTarget::Texture(texture, format) => match format.and_then(|f| super::uav_clear::uint_clear_color(f, values)) {
-                Some(color) => l.list.clear_render_target_exact(&texture, color),
-                None => warn_once("an unordered access uint clear of a texture whose format no clear colour sets to those bits: not done"),
-            },
-            super::host::ClearTarget::Buffer(addr, len) => match super::uav_clear::buffer_clear_byte(&view, values, float) {
+            ClearTarget::Buffer(addr, len) => match super::uav_clear::buffer_clear_byte(&view, values, float) {
                 Some(byte) => l.list.fill(addr, len, byte),
                 None => warn_once("an unordered access clear of a buffer to an element that is not one byte repeated: not done"),
             },

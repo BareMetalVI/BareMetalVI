@@ -5208,10 +5208,8 @@ impl Metal {
         {
             return Err("rectangular color clear requires a single-sampled 2D color target".into());
         }
-        if target.format.is_depth()
-            || !target.tex.usage().contains(MTLTextureUsage::RenderTarget)
-        {
-            return Err("rectangular color clear requires a renderable color format".into());
+        if target.format.is_depth() {
+            return Err("rectangular color clear requires a color format".into());
         }
 
         // Use Metal's clear conversion in the view format, including sRGB and integer targets.

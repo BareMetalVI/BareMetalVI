@@ -2795,6 +2795,60 @@ fn layered_rtv_clears_only_the_selected_uint_view_of_typeless_storage() {
     }
 }
 
+#[test]
+fn unordered_clear_keeps_pixels_outside_the_requested_mip_slices_and_rect() {
+    use crate::list::Rect;
+    let pool = pool(9594, 16).expect("Metal device and generated texture pool");
+    let mut slots = [0u64; 4];
+    let handle = slots.as_mut_ptr() as u64;
+    for (flags, rect_count) in [(4, 1), (5, 1), (4, 0)] {
+        let resource = crate::resource::test_texture_array_at(
+            pool.va(0), (8, 8), 2, 3, 28, Swizzle::LINEAR.0, flags,
+        );
+        let key = resource as usize;
+        with_title(|title| {
+            let texture = title.texture_of(key).unwrap();
+            for layer in 0..3 {
+                for mip in 0..2 {
+                    let w = 8 >> mip;
+                    let initial = [17, layer as u8, mip as u8, 255].repeat(w * w);
+                    title.host.backend.upload_texture(&texture, mip, layer, &initial, w * 4, 0);
+                }
+            }
+        }).unwrap();
+        let desc = [28, 5, 1, 1, 2, 0, 0, 0, 0, 0];
+        crate::descriptor::create_uav(std::ptr::null(), resource, std::ptr::null(), &desc, handle);
+        let list = crate::list::test_list(false, std::ptr::null());
+        let clear = slot::<extern "system" fn(This, u64, u64, This, *const [u32; 4], u32, *const Rect)>(list, 0x1b0);
+        let color = [1f32, 0., 0., 1.].map(f32::to_bits);
+        let mut rect = Rect { left: 1, top: 0, right: 2, bottom: 1 };
+        clear(list, 0, handle, resource, &color, rect_count, &rect);
+        rect.left = 0;
+        std::hint::black_box(rect);
+        run_title_list(list);
+        with_title(|title| {
+            let texture = title.texture_of(key).unwrap();
+            for layer in 0..3 {
+                for mip in 0..2 {
+                    let w = 8 >> mip;
+                    let mut data = vec![0; w * w * 4];
+                    title.host.backend.read_texture(&texture, mip, layer, &mut data, w * 4, 0);
+                    for (index, pixel) in data.as_chunks::<4>().0.iter().enumerate() {
+                        let expected = if mip == 1 && layer >= 1 && (rect_count == 0 || index == 1) {
+                            [255, 0, 0, 255]
+                        } else {
+                            [17, layer as u8, mip as u8, 255]
+                        };
+                        assert_eq!(*pixel, expected, "flags {flags}, mip {mip}, layer {layer}, pixel {index}");
+                    }
+                }
+            }
+        }).unwrap();
+        slot::<extern "system" fn(This) -> u32>(list, 0x10)(list);
+        slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource);
+    }
+}
+
 /// Closes title list `list`, submits it and waits for the GPU to run it.
 fn run_title_list(list: This) {
     let (q, f) = (crate::queue::test_queue(false), {

@@ -463,6 +463,8 @@ super::switches! {
         "Warns on every list value write, memory-value wait and ExecuteCommandLists submission";
     TRACE_XMEM_PROTECT: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection";
+    UAV_CLEAR_REGIONS: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: restores full-level UAV clears at slice zero and skips UAV-only color targets (#528, expires 7 days after merge)";
     UAV_DECLARED_ONLY: Bool = "off", Gpu, Experimental, Number,
         "A dispatch marks GPU-written only the table entries its shader declares, not at least 16";
     WRITTEN_BEFORE_SYNC: Bool = "off", Gpu, Experimental, Number,
