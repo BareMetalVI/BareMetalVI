@@ -120,6 +120,19 @@ tools/macos/run-summary.sh
 
 It summarises the newest log: frame rate over time, refused shaders, dropped work, GPU errors and how the run ended. `run-summary.sh --compare before.log after.log` prints a before and after table for a pull request.
 
+### The launcher app
+
+Build and open the launcher from the repository root with the Xcode command line tools:
+
+```bash
+apps/macos-launcher/build-app.sh
+open "apps/macos-launcher/build/BareMetalVI Launcher.app"
+```
+
+On first launch, open **Settings → General** and choose the folder that contains the main executable. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder.
+
+Select an existing build or use **Settings → Builds** to build one. **Play** uses the selected build's defaults. **Best picture** applies the workarounds from step 3 at full render scale. **Max FPS** sets 720p at full render scale. See the [launcher guide](apps/macos-launcher/README.md) for the other presets and tester reports.
+
 ### Controls
 
 | Keys | Pad |
