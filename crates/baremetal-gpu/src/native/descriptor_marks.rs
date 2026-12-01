@@ -59,6 +59,12 @@ struct Counts {
     predicted_unreadable: u64,
 }
 
+impl Counts {
+    fn untold(&self) -> u64 {
+        self.unmarked + self.mismatched
+    }
+}
+
 impl Audit {
     fn add_heap(&mut self, start: u64, step: u64, count: usize) {
         let end = start.saturating_add(step.saturating_mul(count as u64));
@@ -319,6 +325,7 @@ pub(crate) fn copied(copy: Option<CopyMark>) {
 pub(super) struct Scan {
     state: RefCell<MutexGuard<'static, Audit>>,
     start: u64,
+    untold_before: u64,
 }
 
 impl Scan {
@@ -331,9 +338,11 @@ impl Scan {
         if heap.ambiguous || heap.step != step || heap.count != count {
             return None;
         }
+        let untold_before = state.counts.untold();
         Some(Self {
             state: RefCell::new(state),
             start,
+            untold_before,
         })
     }
 
@@ -347,6 +356,17 @@ impl Scan {
         });
         state.observe(self.start, index, current);
         (record, read)
+    }
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        use baremetal_metal::frame_time::{self, Metric};
+
+        let untold = self.state.get_mut().counts.untold() - self.untold_before;
+        if untold != 0 {
+            frame_time::count(Metric::DescriptorUntoldSlots, untold);
+        }
     }
 }
 
@@ -385,6 +405,7 @@ mod tests {
         let c = audit.counts;
         assert_eq!((c.observed, c.first, c.changed), (5, 2, 3));
         assert_eq!((c.matched, c.mismatched, c.unmarked), (1, 1, 1));
+        assert_eq!(c.untold(), 2);
     }
 
     #[test]
