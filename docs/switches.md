@@ -190,7 +190,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_PIPELINE_LOG` | string | unset | value | deprecated | File path: logs each pipeline key created, used or built, to compare with the pre-build (Windows host only) |
 | `BAREMETAL_PLACED_AGAIN` | bool | off | only 1 | experimental | Reads a placed texture description again at the next submission when its memory differs from the host copy |
 | `BAREMETAL_PLACED_SHARE` | bool | off | number | experimental | A placed view over GPU-written texture memory shows that texture when one host texture can show both |
-| `BAREMETAL_PLAIN_READS` | bool | off | number | experimental | Small host reads of pool-backed title memory copy from the pool's own mapping instead of a mach_vm_read_overwrite kernel call |
+| `BAREMETAL_PLAIN_READS` | bool | off | number | experimental | Read small ranges through the pool's own mapping when possible (#704, review by 2026-12-15) |
 | `BAREMETAL_PRESENT_COMPOSITE` | bool | off | number | deprecated | Composites the overlay plane over the picture in a compute pass at present (Windows host only) |
 | `BAREMETAL_PRESENT_DELAY_MS` | int | unset | value | diagnostic | Milliseconds to sleep at every present, to tell frame-driven from time-driven triggers; non-number means 0 |
 | `BAREMETAL_PRESENT_PLANE` | int | unset | value | diagnostic | Index (from 0) of the only display plane to show, which disables plane compositing |
