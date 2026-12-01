@@ -63,16 +63,11 @@ pub(crate) fn signal_event(event: usize) {
 
 struct TitleGuard {
     guard: Option<std::sync::MutexGuard<'static, Option<Shared>>>,
-    held: Option<std::time::Instant>,
+    held: Option<frame_time::LockTiming>,
     kind: Metric,
 }
 
 impl TitleGuard {
-    fn kind(mut self, kind: Metric) -> Self {
-        self.kind = kind;
-        self
-    }
-
     fn may_reclaim_memory(&self) -> bool {
         // Only genuine title D3D12 threads may drop deferred `RawMemory`, since `XMemFree` can
         // invoke a title hook (never run on the background timer thread or the Cocoa UI thread).
@@ -131,7 +126,7 @@ impl Drop for TitleGuard {
                 );
             }
         }
-        if let Some(held) = self.held {
+        if let Some(held) = self.held.take() {
             frame_time::lock_released(held, self.kind);
         }
         // Unlock `TITLE` before dropping deferred host memory (`XMemFree` must never run under
@@ -144,11 +139,11 @@ impl Drop for TitleGuard {
     }
 }
 
-fn lock() -> TitleGuard {
+fn lock(kind: Metric) -> TitleGuard {
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
-    let held = waiting.map(frame_time::lock_acquired);
-    let mut guard = TitleGuard { guard: Some(guard), held, kind: Metric::HoldOther };
+    let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
+    let mut guard = TitleGuard { guard: Some(guard), held, kind };
     super::list_local::drain_retired();
     drain_deferred(&mut guard);
     guard
@@ -327,7 +322,7 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
-    let held = waiting.map(frame_time::lock_acquired);
+    let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
     let mut guard = TitleGuard { guard: Some(guard), held, kind };
     super::list_local::drain_retired();
     drain_deferred(&mut guard);
@@ -336,7 +331,7 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
 
 #[cfg(test)]
 pub(super) fn lock_for_test() -> impl Drop {
-    lock()
+    lock(Metric::HoldOther)
 }
 
 use super::textures::{lock_traced, SYNC_PHASES};
@@ -429,7 +424,7 @@ fn with_title_kind<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Opt
 
 fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     if FAILED.load(Ordering::Relaxed) { return None; }
-    let mut guard = lock().kind(kind);
+    let mut guard = lock(kind);
     if guard.is_none() {
         if FAILED.load(Ordering::Relaxed) {
             return None;
@@ -514,7 +509,7 @@ fn start_timer() {
                     }
                 } else {
                     let asked = std::time::Instant::now();
-                    let mut guard = lock().kind(Metric::HoldTimer);
+                    let mut guard = lock(Metric::HoldTimer);
                     let got = std::time::Instant::now();
                     if let Some(t) = guard.as_mut() {
                         frame_time::count(Metric::TimerTicks, 1);
@@ -2108,7 +2103,7 @@ pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
         return;
     }
     let returned = {
-        let mut guard = lock().kind(Metric::HoldResource);
+        let mut guard = lock(Metric::HoldResource);
         match guard.as_mut() {
             Some(t) => t.0.host.defer_or_return_memory(raw),
             None => Some(raw),
@@ -2720,7 +2715,7 @@ fn a_compiler_crash_spends_the_frame_budget() {
     }
     // The budget is the process's and every other test reads it under `TITLE`: hold it, and start
     // the frame here, so no test of theirs runs while this one has spent the budget.
-    let _title = lock();
+    let _title = lock(Metric::HoldOther);
     whole_frame();
     let _whole = Whole;
     let before = frame_left_now();
@@ -3922,7 +3917,7 @@ fn indirect_compute_translation_releases_title_and_list_locks() {
     assert!(!shader.native_ready());
 
     {
-        let _title = lock();
+        let _title = lock(Metric::HoldOther);
         *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
     }
     let translated = Cell::new(0);
@@ -6527,7 +6522,7 @@ pub(crate) fn with_spent_frame_budget<R>(f: impl FnOnce() -> R) -> R {
             *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
         }
     }
-    let _title = lock();
+    let _title = lock(Metric::HoldOther);
     let _reset = Reset;
     spend_frame_budget();
     f()
@@ -6728,7 +6723,7 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
     // `HoldTimer`: a timer-kind lock must NEVER drop `RawMemory`.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
-        let mut timer_guard = lock().kind(Metric::HoldTimer);
+        let mut timer_guard = lock(Metric::HoldTimer);
         let ready = timer_guard
             .as_mut()
             .is_some_and(|t| !super::host::has_live_own_wraps() || t.0.host.has_ready_memory_for_test());
@@ -6743,7 +6738,7 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
     // Now a title-thread lock (`HoldResource`) must reclaim and drop `raw` strictly after
     // releasing `TITLE`.
     {
-        let _title_guard = lock().kind(Metric::HoldResource);
+        let _title_guard = lock(Metric::HoldResource);
     }
     assert_eq!(
         drop_state.load(Ordering::Acquire),
