@@ -345,6 +345,8 @@ super::switches! {
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
+    TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,
+        "Texture reads (a submission's batches and its off-lock probe rounds) run on kept helper threads instead of threads made per batch and the submitting thread alone";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TIMER_IDLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
