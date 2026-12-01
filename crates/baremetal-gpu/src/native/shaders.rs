@@ -54,6 +54,7 @@ pub fn options() -> Options {
         paired_waves: paired_waves(std::env::var("BAREMETAL_PAIRED_WAVES").ok().as_deref()),
         atomic_locks: atomic_locks(),
         barrier_fence: barrier_fence(),
+        lds_bounds: baremetal_core::switches::LDS_BOUNDS.on(),
         ..Options::default()
     }
 }

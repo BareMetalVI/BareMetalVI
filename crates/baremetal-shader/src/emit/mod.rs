@@ -513,6 +513,8 @@ impl BarrierFence {
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
+    /// Guard console LDS reads, writes and atomics against the declared LDS allocation.
+    pub lds_bounds: bool,
     /// Disable the acyclic multi-console-wave if-conversion fallback (round 1).
     /// Kept in Options so a cached success cannot bypass the refusal switch.
     pub no_if_convert: bool,

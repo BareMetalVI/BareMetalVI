@@ -517,6 +517,8 @@ super::switches! {
         "Emits each pixel export store right after its value (the old order) to compare pictures";
     GUESS_VERTEX_CONSTANT_TAIL: Bool = "on", Shader, KillSwitch, Number,
         "Extends a guessed vertex shader's trailing root constants through consecutive scalar inputs";
+    LDS_BOUNDS: Bool = "off", Shader, Experimental, Number,
+        "Bounds-checks shader LDS accesses (audit tracker #528; review by 2026-12-15)";
     NO_CONSOLE_FLOW: Bool = "off", Shader, KillSwitch, Number,
         "Uses the upstream lowering alone, never the console-flow lowering; part of the shader cache key";
     NO_LOCKSTEP: Bool = "off", Shader, KillSwitch, Set,
