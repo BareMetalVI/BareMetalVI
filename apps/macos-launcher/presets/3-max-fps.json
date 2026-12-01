@@ -3,6 +3,6 @@
   "order": 3,
   "name": "Max FPS",
   "symbol": "hare.fill",
-  "summary": "Set 720p output at full render scale. Keep the build's texture probing defaults.",
+  "summary": "Set 720p output at full render scale. On Rosetta, use the built-in upscaler for Series S compatibility.",
   "quick": { "quality": "performance" }
 }

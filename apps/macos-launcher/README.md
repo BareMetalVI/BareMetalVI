@@ -19,7 +19,7 @@ Choose a build in **General**. If the list is empty, use **Settings → Builds**
 
 ## The main screen
 
-- **Presets** use the selected build's switch registry. **Play** uses the build's defaults. **Best picture** applies the workarounds from step 3 at 720p and full render scale. **Max FPS** sets 720p output at full render scale and uses the build's texture probing defaults. **Ray tracing** enables the experimental structure builder. **Debug / tester** mutes audio and enables statistics, frame timing logs, and screenshots every 15 seconds.
+- **Presets** use the selected build's switch registry. **Play** uses the build's defaults. **Best picture** applies the workarounds from step 3 at 720p and full render scale. **Max FPS** sets 720p output at full render scale. On Rosetta, it selects the built-in upscaler because Series S FidelityFX requires 1080p. **Ray tracing** enables the experimental structure builder. **Debug / tester** mutes audio and enables statistics, frame timing logs, and screenshots every 15 seconds.
 - Hover a preset to see its switches. The launcher hides presets that require switches missing from the selected build. Choose **Custom** to open the Switches page. Save your own preset in **Settings → Switches**. The built-in presets live in [`presets/`](presets/).
 - **Play / Stop.** Stop sends one SIGTERM to `run-native.sh`, which passes it to the game: the game wakes and drains its GPU work, frees the GPU memory it holds, and exits. The launcher never sends a second signal or SIGKILL.
 - **Quick settings** (the sliders button) shows the controls supported by the selected build. Expand a row to see the flags or switches it sets. Changing a switch makes the run **Custom**.

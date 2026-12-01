@@ -68,7 +68,7 @@ final class AppModel {
     }
 
     var availablePresets: [LauncherPreset] {
-        settings.presets.filter { missingSwitches($0.allSwitches.keys).isEmpty }
+        settings.presets.filter { missingSwitches($0.allSwitches(for: settings.data.runtime).keys).isEmpty }
     }
 
     var activePreset: LauncherPreset? {
@@ -121,6 +121,11 @@ final class AppModel {
         }
         if runtime == .arm64 && !build.liftReady {
             return LaunchProblem(text: "The recompiled title is missing: build this checkout for arm64.", page: .builds)
+        }
+        if runtime == .rosetta && settings.data.quick.quality == .performance
+            && effectiveSwitches["BAREMETAL_OUTPUT"] == QuickSettings.Quality.performance.output
+            && !missingSwitches(["BAREMETAL_UPSCALER"]).isEmpty {
+            return LaunchProblem(text: "Performance needs a build that can select the built-in upscaler at 720p.", page: .builds)
         }
         return nil
     }

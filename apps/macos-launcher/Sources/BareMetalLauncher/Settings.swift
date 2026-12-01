@@ -153,7 +153,7 @@ final class SettingsStore {
 
     /// What the run gets: the simple settings' switches, then the further ones on top.
     var effectiveSwitches: [String: String] {
-        data.quick.switches().merging(data.switchValues) { _, own in own }
+        data.quick.switches(for: data.runtime).merging(data.switchValues) { _, own in own }
     }
 
     func apply(_ preset: LauncherPreset) {
