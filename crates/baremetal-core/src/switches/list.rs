@@ -171,6 +171,8 @@ super::switches! {
         "Before draws that index heap textures from constants, makes, shows and reads those textures; 0 turns off";
     BARRIER_FENCE: Enum = "unset", Gpu, Experimental, Value,
         "Form of LDS+UAV group barriers: combined, lds or split; unset or empty keeps the translator's own";
+    BARRIER_LEGACY_READ_ONLY: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Elides legacy barriers between read-only resource states on the native Metal path (#627)";
     BARRIER_OWNERSHIP: Bool = "off", Gpu, Experimental, Number,
         "Enhanced texture barriers from UNDEFINED or with DISCARD mark the texture GPU-owned, so no stale upload";
     BIAS_AS_GRADIENTS: Enum = "auto", Gpu, Deprecated, Value,
