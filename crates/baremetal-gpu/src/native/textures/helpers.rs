@@ -396,6 +396,10 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(key, m)| Job {
+                    #[cfg(target_os = "macos")]
+                    snapshot: None,
+                    #[cfg(target_os = "macos")]
+                    rows: false,
                     key,
                     serial: 1,
                     pools: Arc::new(PoolTable::default()),
