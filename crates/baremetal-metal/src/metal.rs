@@ -672,12 +672,18 @@ type Job = Box<dyn FnOnce() + Send>;
 /// the one a frame may be waiting for, behind those earlier frames put off.
 static JOBS: (std::sync::Mutex<Vec<Job>>, std::sync::Condvar) = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
 
-/// Runs `job` on one of the `pipeline-compile` threads (as many as cores, started at the first).
+/// Runs `job` on one of the `pipeline-compile` threads, started at the first: the performance
+/// cores but two, at the lowest priority of the default QoS class, like the shader prewarm pool.
+/// Metal's compiler service runs a request at the QoS of the thread that sends it, so one thread
+/// per core at the default priority took every core from the title's threads while a cold world
+/// came into view, and the frame stopped until the backlog was gone (#605).
 fn compile_later(job: Job) {
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        for _ in 0..baremetal_platform::thread::pool_size(cores) {
             let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(|| {
+                baremetal_platform::thread::lower_priority();
                 loop {
                     let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
                     let job = loop {
@@ -1224,6 +1230,24 @@ mod tests {
         let before = queues_made();
         let _queues = [metal.create_queue().unwrap(), metal.create_queue().unwrap()];
         assert!(queues_made() >= before + 2);
+    }
+
+    /// Pipeline compiles run below the title's threads: Metal's compiler service takes the QoS of
+    /// the thread that asks, and a pool at the default priority starved the frame (#605).
+    #[test]
+    fn pipeline_compiles_run_at_the_lowest_default_priority() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        compile_later(Box::new(move || {
+            let _ = tx.send((
+                std::thread::current().name().map(str::to_owned),
+                baremetal_platform::thread::current_qos(),
+            ));
+        }));
+        let (name, qos) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a compile thread ran the job");
+        assert_eq!(name.as_deref(), Some("pipeline-compile"));
+        assert_eq!(qos, (baremetal_platform::thread::QOS_CLASS_DEFAULT, -15));
     }
 
     use super::*;
