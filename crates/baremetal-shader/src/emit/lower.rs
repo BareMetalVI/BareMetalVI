@@ -1145,6 +1145,7 @@ enum InterpUse<'a> {
 }
 
 struct InterpUses<'a> {
+    wave64: bool,
     by_value: Map<Value, Vec<InterpUse<'a>>>,
     #[cfg(test)]
     visits: std::cell::Cell<usize>,
@@ -1172,6 +1173,7 @@ impl<'a> InterpUses<'a> {
             }
         }
         Self {
+            wave64: program.wave64,
             by_value,
             #[cfg(test)]
             visits: Default::default(),
@@ -1211,7 +1213,7 @@ impl<'a> InterpUses<'a> {
                                     if reg == Reg::S(code)
                             );
                             let Some(other) =
-                                v.src.get(1).and_then(|&l| crate::resource::lane_of(l))
+                                v.src.get(1).and_then(|&l| crate::resource::lane_of(l, self.wave64))
                             else {
                                 return false;
                             };
@@ -1232,7 +1234,7 @@ impl<'a> InterpUses<'a> {
                         }
                         (Fields::Valu(v), "v_readlane_b32") => {
                             let Some(rlane) =
-                                v.src.get(1).and_then(|&l| crate::resource::lane_of(l))
+                                v.src.get(1).and_then(|&l| crate::resource::lane_of(l, self.wave64))
                             else {
                                 return false;
                             };
@@ -1321,7 +1323,7 @@ impl<'a> InterpUses<'a> {
                                     if reg == Reg::S(code)
                             );
                             let Some(lane) =
-                                v.src.get(1).and_then(|&l| crate::resource::lane_of(l))
+                                v.src.get(1).and_then(|&l| crate::resource::lane_of(l, self.wave64))
                             else {
                                 return false;
                             };
@@ -2336,7 +2338,7 @@ impl<'a> Lower<'a> {
                             && let Fields::Valu(v) = &inst.fields
                             && let [Operand::Vector { reg, .. }, at] = v.src.as_slice()
                             && inst.read(Reg::V(*reg)) == Some(r)
-                            && let Some(lane) = crate::resource::lane_of(*at)
+                            && let Some(lane) = crate::resource::lane_of(*at, self.x.p.wave64)
                         {
                             self.section_lane_reads.insert((r, lane));
                         } else if inst.name() == "v_readfirstlane_b32"
@@ -3486,7 +3488,7 @@ impl<'a> Lower<'a> {
         if inst.name() != "v_writelane_b32" || w.sdwa.is_some() || w.dpp.is_some() {
             return Err(NOT);
         }
-        if crate::resource::lane_of(*at).ok_or(NOT)? != lane {
+        if crate::resource::lane_of(*at, self.x.p.wave64).ok_or(NOT)? != lane {
             return self.spill_slot(inst.read(Reg::V(reg)).ok_or(NOT)?, lane, seen, make);
         }
         let c = match *value {
@@ -3562,7 +3564,7 @@ impl<'a> Lower<'a> {
                 return None;
             };
             let plain = inst.name() == "v_writelane_b32" && w.sdwa.is_none() && w.dpp.is_none();
-            plain.then_some((inst, reg, *value, crate::resource::lane_of(*at)?))
+            plain.then_some((inst, reg, *value, crate::resource::lane_of(*at, self.x.p.wave64)?))
         };
         let st = self.x.st;
         self.join_brings(
@@ -3752,7 +3754,7 @@ impl<'a> Lower<'a> {
                     }
                     let (Some(Operand::Vector { reg, .. }), Some(l)) = (
                         w.src.first().copied().filter(|_| i.name() == "v_readlane_b32").or(w.dst),
-                        w.src.get(1).and_then(|&l| crate::resource::lane_of(l)),
+                        w.src.get(1).and_then(|&l| crate::resource::lane_of(l, self.x.p.wave64)),
                     ) else {
                         return false;
                     };
@@ -12868,7 +12870,7 @@ impl<'a> Lower<'a> {
                 if !self.console_lanes
                     && v.src
                         .get(1)
-                        .and_then(|&l| crate::resource::lane_of(l))
+                        .and_then(|&l| crate::resource::lane_of(l, self.x.p.wave64))
                         .is_some() =>
             {
                 Err("a VGPR of spilled SGPRs read per lane")
@@ -12877,7 +12879,7 @@ impl<'a> Lower<'a> {
             // lane: the lane keeps its old value, as nothing reads it but reloads of that SGPR.
             "v_writelane_b32"
                 if let [Operand::Scalar { code, .. }, at] = v.src[..]
-                    && let Some(lane) = crate::resource::lane_of(at)
+                    && let Some(lane) = crate::resource::lane_of(at, self.x.p.wave64)
                     && let Some(x) = inst.read(Reg::S(code))
                     // (A lane mask has a number: the generic arm takes its ballot.)
                     && !self.x.st.masks.contains_key(&x)
@@ -12899,7 +12901,7 @@ impl<'a> Lower<'a> {
             // constant) last written there, a phi where paths wrote different ones.
             "v_readlane_b32"
                 if let [Operand::Vector { reg, .. }, at] = v.src[..]
-                    && let Some(lane) = crate::resource::lane_of(at)
+                    && let Some(lane) = crate::resource::lane_of(at, self.x.p.wave64)
                     && let Some(x) = inst.read(Reg::V(reg))
                     && self.spill_slot(x, lane, &mut Vec::new(), false).is_ok() =>
             {
@@ -12916,14 +12918,16 @@ impl<'a> Lower<'a> {
             }
             "v_readlane_b32"
                 if let [Operand::Vector { reg, .. }, at] = v.src[..]
-                    && let Some(lane) = crate::resource::lane_of(at)
+                    && let Some(lane) = crate::resource::lane_of(at, self.x.p.wave64)
                     && let Some(x) = inst.read(Reg::V(reg))
                     && let Some(&res) = self.section_lanes.get(&(x, lane)) =>
             {
                 int(self, res?)
             }
             "v_readlane_b32" => {
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let (a, selector) = (s(self, 0)?, s(self, 1)?);
+                let lane = crate::resource::lane_of(v.src[1], self.x.p.wave64)
+                    .map_or(selector, |lane| self.s.m.i32(lane));
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
                 if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
@@ -12945,7 +12949,9 @@ impl<'a> Lower<'a> {
             }
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let (a, selector) = (s(self, 0)?, s(self, 1)?);
+                let lane = crate::resource::lane_of(v.src[1], self.x.p.wave64)
+                    .map_or(selector, |lane| self.s.m.i32(lane));
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a lane write");
                 };
@@ -19229,7 +19235,7 @@ impl<'a> Lower<'a> {
             if v.sdwa.is_some() || v.dpp.is_some() {
                 return None;
             }
-            let lane = |op: Operand| crate::resource::lane_of(op).filter(|&l| l < 32);
+            let lane = |op: Operand| crate::resource::lane_of(op, self.x.p.wave64).filter(|&l| l < 32);
             match (inst.name(), v.dst, &v.src[..]) {
                 ("v_writelane_b32", Some(Operand::Vector { reg, .. }), &[value, at]) => {
                     let sgpr = match value {
@@ -21471,8 +21477,7 @@ impl<'a> Lower<'a> {
                     "a lane-mask join of an untracked mask: data, at a join of several edges";
                 const HIGH: Why =
                     "a lane-mask join of an untracked mask: data whose high dword is not known";
-                const MISSING: Why =
-                    "a lane-mask join of an untracked mask: a value the translation could not make";
+                const MISSING: Why = super::UNMADE_MASK_JOIN;
                 const BIT: Why = "a lane-mask join of an untracked mask: an SCC or lane bit";
                 const NONE: Why = "a lane-mask join of an untracked mask: no value on that edge";
                 // Data joined with masks where the wave takes one edge (the BVH

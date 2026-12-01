@@ -66,6 +66,8 @@ pub mod state;
 pub mod textures;
 pub mod title;
 pub(crate) mod twin;
+#[cfg(target_os = "macos")]
+pub(crate) mod uav_clear;
 
 #[cfg(target_os = "macos")]
 pub type Host = host::NativeHost<baremetal_metal::metal::Metal>;
