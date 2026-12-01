@@ -19,6 +19,9 @@ use super::seh;
 #[cfg(target_arch = "x86_64")]
 #[path = "frame_step.rs"]
 mod frame_step;
+#[cfg(target_arch = "x86_64")]
+#[path = "descriptor_stores.rs"]
+mod descriptor_stores;
 
 struct MappedMeta {
     base: usize,
@@ -100,6 +103,8 @@ pub struct NativeImage {
     info: ImageInfo,
     patched: AtomicBool,
     stubs: Mutex<Option<(usize, usize)>>,
+    #[cfg(target_arch = "x86_64")]
+    descriptor_stubs: Mutex<Option<(usize, usize)>>,
 }
 
 // SAFETY: the base is just an address; the image has no interior state.
@@ -135,6 +140,8 @@ impl NativeImage {
             info,
             patched: AtomicBool::new(false),
             stubs: Mutex::new(None),
+            #[cfg(target_arch = "x86_64")]
+            descriptor_stubs: Mutex::new(None),
         };
         if let Err(err) = image.copy_sections(bytes).and_then(|()| image.relocate(bytes)) {
             // SAFETY: fresh mapping not yet exposed to unwind tables or title code.
@@ -502,6 +509,11 @@ impl NativeImage {
         super::run::forget_image(self.base);
         seh::unwind::remove_image(self.base);
         if let Some((pool, size)) = self.stubs.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // SAFETY: forwarded from the caller.
+            unsafe { mem::release(pool as *mut u8, size) }.ok();
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some((pool, size)) = self.descriptor_stubs.into_inner().unwrap_or_else(|e| e.into_inner()) {
             // SAFETY: forwarded from the caller.
             unsafe { mem::release(pool as *mut u8, size) }.ok();
         }

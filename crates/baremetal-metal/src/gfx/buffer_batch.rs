@@ -3,6 +3,11 @@
 use super::*;
 
 impl Heap {
+    pub fn argument_allocation(&self, index: usize) -> Option<usize> {
+        self.entry_resource(index)
+            .map(|resource| resource.as_ptr().cast::<()>() as usize)
+    }
+
     pub fn argument_words(&self, index: usize) -> [u64; 3] {
         assert!(index < self.count);
         // SAFETY: the checked slot is live and the title excludes writes during use.
@@ -18,6 +23,11 @@ impl Heap {
 }
 
 impl Metal {
+    pub fn buffer_allocation_identity(&self, buffer: &Buffer) -> usize {
+        let allocation = ProtocolObject::<dyn MTLResource>::from_ref(&*buffer.buf);
+        std::ptr::from_ref(allocation).cast::<()>() as usize
+    }
+
     pub(super) fn bind_dense_buffer(
         &self,
         heap: &Heap,
@@ -65,10 +75,18 @@ impl Metal {
     pub(super) fn write_raw_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<Buffer>>]) {
         const MIN_PARALLEL: usize = 4096;
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
-        if entries.len() < MIN_PARALLEL
-            || workers == 1
-            || !heap.fast_buffers
+        let twin = if heap.fast_buffers
+            && heap.dense.is_some()
+            && !entries.is_empty()
+            && super::descriptor_twin::mode() == super::descriptor_twin::Mode::On
+        {
+            super::descriptor_twin::Twin::new(self, entries)
+        } else {
+            None
+        };
+        if !heap.fast_buffers
             || heap.dense.is_none()
+            || (twin.is_none() && (entries.len() < MIN_PARALLEL || workers == 1))
         {
             for e in entries {
                 self.write_buffer(heap, e.index, &e.buffer, e.address, e.size);
@@ -80,38 +98,52 @@ impl Metal {
         assert!(entries.windows(2).all(|w| w[0].index < w[1].index));
         assert!(entries.last().is_some_and(|e| e.index < heap.count));
         let dense = heap.dense.as_ref().expect("dense heap");
+        let twin_encoder = twin.as_ref().map(super::descriptor_twin::Twin::encoder);
+        let encode = |index, ordered| twin_encoder.as_ref().map_or(ordered, |twin| twin(index));
         let writes: Vec<_> = entries
             .iter()
             .map(|e| {
                 let allocation = ProtocolObject::from_ref(&*e.buffer.buf);
-                let id =
-                    (allocation as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
+                let id = self.buffer_allocation_identity(&e.buffer);
                 let state = dense.borrow_mut();
                 let same = state.is_raw(e.index, id);
                 if !same {
                     self.bind_dense_buffer(heap, e.index, allocation, id, state);
                 }
-                let gpu = self.gpu_address(&e.buffer, e.address);
-                (e.index, [gpu, 0, u64::from(e.size)], same)
+                let words = if twin.is_some() {
+                    [0; 3]
+                } else {
+                    [self.gpu_address(&e.buffer, e.address), 0, u64::from(e.size)]
+                };
+                (e.index, words, same)
             })
             .collect();
         let base = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
-        let (written, same, null) = std::thread::scope(|scope| {
-            let len = writes.len().div_ceil(workers);
-            let mut stripes = writes.chunks(len);
-            let mut tasks = Vec::new();
-            for stripe in stripes.by_ref().take(workers - 1) {
-                let slots = Slots(base);
-                tasks.push(scope.spawn(move || slots.write(stripe)));
-            }
-            let sum = stripes
-                .next()
-                .map_or((0, 0, 0), |stripe| Slots(base).write(stripe));
-            tasks.into_iter().fold(sum, |(w, s, n), task| {
-                let (written, same, null) = task.join().expect("raw descriptor worker");
-                (w + written, s + same, n + null)
+        let (written, same, null) = if writes.len() < MIN_PARALLEL || workers == 1 {
+            Slots(base).write(&writes, 0, &encode)
+        } else {
+            std::thread::scope(|scope| {
+                let len = writes.len().div_ceil(workers);
+                let mut stripes = writes.chunks(len).enumerate();
+                let mut tasks = Vec::new();
+                for (stripe_index, stripe) in stripes.by_ref().take(workers - 1) {
+                    let slots = Slots(base);
+                    let encode = &encode;
+                    tasks
+                        .push(scope.spawn(move || slots.write(stripe, stripe_index * len, encode)));
+                }
+                let sum = stripes.next().map_or((0, 0, 0), |(index, stripe)| {
+                    Slots(base).write(stripe, index * len, &encode)
+                });
+                tasks.into_iter().fold(sum, |(w, s, n), task| {
+                    let (written, same, null) = task.join().expect("raw descriptor worker");
+                    (w + written, s + same, n + null)
+                })
             })
-        });
+        };
+        if twin.is_some() {
+            frame_time::count(Metric::DescriptorTwinPublished, entries.len() as u64);
+        }
         self.count(|c| c.entry_writes += written);
         if heap.trace_mirrors {
             frame_time::count(Metric::EntrySame, entries.len() as u64 - written);
@@ -129,9 +161,15 @@ struct Slots(*mut [u64; 3]);
 unsafe impl Send for Slots {}
 
 impl Slots {
-    fn write(self, stripe: &[(usize, [u64; 3], bool)]) -> (u64, u64, u64) {
+    fn write(
+        self,
+        stripe: &[(usize, [u64; 3], bool)],
+        offset: usize,
+        encode: &impl Fn(usize, [u64; 3]) -> [u64; 3],
+    ) -> (u64, u64, u64) {
         let (mut written, mut same, mut null) = (0, 0, 0);
-        for &(index, words, same_allocation) in stripe {
+        for (row, &(index, ordered, same_allocation)) in stripe.iter().enumerate() {
+            let words = encode(offset + row, ordered);
             // SAFETY: every index in this stripe is live and exclusive to this worker.
             let slot = unsafe { self.0.add(index) };
             same += u64::from(same_allocation);

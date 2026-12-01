@@ -235,6 +235,11 @@ impl CompactStrides {
     }
 }
 
+struct PublishedBinding {
+    owned: TitleOwned<Binding>,
+    bake_source: bool,
+}
+
 #[derive(Clone)]
 enum PublishedPipe {
     Compute {
@@ -243,7 +248,7 @@ enum PublishedPipe {
     },
     Render {
         pso: Arc<TitleOwned<MetalRenderPipeline>>,
-        binding: Option<Arc<TitleOwned<Binding>>>,
+        binding: Option<Arc<PublishedBinding>>,
         is_mesh: bool,
         mesh_split: bool,
         rect_strip: bool,
@@ -277,7 +282,10 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
                 is_mesh: pso.mesh_threads().is_some(),
                 mesh_split: pso.mesh_passes() > 1,
                 pso: TitleOwned::new(t, pso.clone(), retire_render),
-                binding: binding.as_ref().map(|b| TitleOwned::new(t, b.clone(), retire_binding)),
+                binding: binding.as_ref().map(|b| Arc::new(PublishedBinding {
+                    owned: TitleOwned { inner: Some(b.clone()), retire: retire_binding },
+                    bake_source: super::textures::bake::is_heap_draw(b),
+                })),
                 rect_strip,
             }
         }
@@ -408,7 +416,7 @@ enum FastCmd<B: GraphicsBackend> {
     },
     Draw {
         pso: Arc<TitleOwned<B::RenderPipeline>>,
-        binding: Option<Arc<TitleOwned<Binding>>>,
+        binding: Option<Arc<PublishedBinding>>,
         topology: Topology,
         scalars: Vec<Option<Root<B>>>,
         tables: Vec<Option<(u32, usize)>>,
@@ -433,6 +441,18 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     current_targets: u32,
     /// `(segment_index, insert_before_cmd_index, cmd)` in recording order.
     cmds: Vec<(usize, usize, FastCmd<B>)>,
+    bake_draws: Vec<usize>,
+}
+
+impl<B: GraphicsBackend> FastState<B> {
+    fn push_draw(&mut self, segment: usize, position: usize, cmd: FastCmd<B>) {
+        if super::textures::bake::record_sources()
+            && matches!(&cmd, FastCmd::Draw { binding: Some(b), heaps: (Some(_), _), .. } if b.bake_source)
+        {
+            self.bake_draws.push(self.cmds.len());
+        }
+        self.cmds.push((segment, position, cmd));
+    }
 }
 
 impl<B: GraphicsBackend> Default for FastState<B> {
@@ -445,11 +465,16 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             target_sets: Vec::new(),
             current_targets: u32::MAX,
             cmds: Vec::new(),
+            bake_draws: Vec::new(),
         }
     }
 }
 
 impl<B: GraphicsBackend> FastState<B> {
+    pub(super) fn has_packet_commands(&self) -> bool {
+        !self.cmds.is_empty()
+    }
+
     pub(super) fn segment_has_cmds(&self, segment: usize) -> bool {
         self.cmds.iter().rev().take_while(|(s, _, _)| *s >= segment).any(|(s, _, _)| *s == segment)
     }
@@ -580,7 +605,7 @@ impl FastCmd<Metal> {
                 records,
             } => Cmd::Draw {
                 pso: pso.get(t).clone(),
-                binding: binding.as_ref().map(|b| b.get(t).clone()),
+                binding: binding.as_ref().map(|b| b.owned.get(t).clone()),
                 topology: *topology,
                 root: FastState::resolve_roots_ref(&fast.heaps, t, scalars, tables),
                 heaps: FastState::resolve_heaps(&fast.heaps, t, *heaps),
@@ -606,6 +631,9 @@ pub(super) fn build_segments(
     t: &MetalTitle,
     l: &MetalList,
 ) -> Vec<(super::list::NativeList<Metal>, Vec<super::title::Wait>)> {
+    let _build = baremetal_metal::frame_time::Timer::new(
+        baremetal_metal::frame_time::Metric::HoldBuildSegments,
+    );
     if l.fast.cmds.is_empty() {
         return l.segments(t);
     }
@@ -633,6 +661,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
     if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
         return;
     }
+    let _bake = super::textures::bake::lock_timer();
     let mut scan = super::textures::bake::HeapDrawScan::new(t.host.memory());
     let mut root_scratch: Vec<Root<Metal>> = Vec::new();
     let mut slots: Vec<usize> = Vec::new();
@@ -643,7 +672,9 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
             scan.visit_native_list(t, seg_list);
         }
         scan.visit_native_list(t, &l.list);
-        for (_, _, fcmd) in &l.fast.cmds {
+        let fast = &l.fast;
+        let recorded = super::textures::bake::record_sources();
+        let mut visit = |(_, _, fcmd): &(_, _, FastCmd<Metal>)| {
             let FastCmd::Draw {
                 binding: Some(b_arc),
                 scalars,
@@ -653,11 +684,11 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
                 ..
             } = fcmd
             else {
-                continue;
+                return;
             };
-            let b = b_arc.get(t);
-            if !super::textures::bake::is_heap_draw(b) {
-                continue;
+            let b = b_arc.owned.get(t);
+            if !recorded && !super::textures::bake::is_heap_draw(b) {
+                return;
             }
             let heap = l.fast.heaps[*h_slot as usize].get(t);
             root_scratch.clear();
@@ -680,6 +711,11 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
                 slots.iter().copied().zip(root_scratch.iter()),
                 *indirect,
             );
+        };
+        if recorded {
+            fast.bake_draws.iter().for_each(|&i| visit(&fast.cmds[i]));
+        } else {
+            fast.cmds.iter().for_each(visit);
         }
     }
     let held: Vec<Rc<super::list::NativeList<Metal>>> = t.held.segments().cloned().collect();
@@ -726,6 +762,7 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
     if l.fast.cmds.is_empty() {
         return;
     }
+    l.fast.bake_draws.clear();
     let pending = std::mem::take(&mut l.fast.cmds);
     let done_len = l.done.len();
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
@@ -768,7 +805,7 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
                 records,
             } => Cmd::Draw {
                 pso: pso.get(t).clone(),
-                binding: binding.map(|b| b.get(t).clone()),
+                binding: binding.map(|b| b.owned.get(t).clone()),
                 topology,
                 root: FastState::resolve_roots(&l.fast.heaps, t, scalars, tables),
                 heaps: FastState::resolve_heaps(&l.fast.heaps, t, heaps),
@@ -1035,7 +1072,7 @@ pub(super) fn try_dispatch_mesh(
                     let (scalars, vertex, index, state) = l.list.snapshot_draw_state(true);
                     let tables = l.fast.graphics_tables.clone();
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
-                    l.fast.cmds.push((
+                    l.fast.push_draw(
                         seg,
                         pos,
                         FastCmd::Draw {
@@ -1054,7 +1091,7 @@ pub(super) fn try_dispatch_mesh(
                             count: count.map(|c| (c, 0)),
                             records: (stride, n),
                         },
-                    ));
+                    );
                 }
                 glue::ENCODED.fetch_add(records, Ordering::Relaxed);
                 glue::MESH_COUNTS[0].fetch_add(records, Ordering::Relaxed);
@@ -1089,7 +1126,7 @@ pub(super) fn try_dispatch_mesh(
 
 struct ResolvedDraw {
     pso: Arc<TitleOwned<MetalRenderPipeline>>,
-    binding: Option<Arc<TitleOwned<Binding>>>,
+    binding: Option<Arc<PublishedBinding>>,
     topology: Topology,
     strip: bool,
 }
@@ -1181,7 +1218,7 @@ pub(super) fn try_draw_instanced(
                 let (scalars, vertex, index, state) = l.list.snapshot_draw_state(false);
                 let tables = l.fast.graphics_tables.clone();
                 let heaps = l.fast.bound_heaps.unwrap_or((None, None));
-                l.fast.cmds.push((
+                l.fast.push_draw(
                     seg,
                     pos,
                     FastCmd::Draw {
@@ -1200,7 +1237,7 @@ pub(super) fn try_draw_instanced(
                         count: None,
                         records: (0, 1),
                     },
-                ));
+                );
             }
             glue::ENCODED.fetch_add(1, Ordering::Relaxed);
             glue::mark_targets_drawn(&l.target_keys);
@@ -1240,7 +1277,7 @@ pub(super) fn try_draw_indexed(
                         let (scalars, vertex, index, state) = l.list.snapshot_draw_state(false);
                         let tables = l.fast.graphics_tables.clone();
                         let heaps = l.fast.bound_heaps.unwrap_or((None, None));
-                        l.fast.cmds.push((
+                        l.fast.push_draw(
                             seg,
                             pos,
                             FastCmd::Draw {
@@ -1259,7 +1296,7 @@ pub(super) fn try_draw_indexed(
                                 count: None,
                                 records: (0, 1),
                             },
-                        ));
+                        );
                     }
                     glue::ENCODED.fetch_add(1, Ordering::Relaxed);
                     glue::mark_targets_drawn(&l.target_keys);
@@ -1285,7 +1322,7 @@ pub(super) fn try_draw_indexed(
                     let (scalars, vertex, index, state) = l.list.snapshot_draw_state(false);
                     let tables = l.fast.graphics_tables.clone();
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
-                    l.fast.cmds.push((
+                    l.fast.push_draw(
                         seg,
                         pos,
                         FastCmd::Draw {
@@ -1304,7 +1341,7 @@ pub(super) fn try_draw_indexed(
                             count: None,
                             records: (0, 1),
                         },
-                    ));
+                    );
                 }
                 glue::ENCODED.fetch_add(1, Ordering::Relaxed);
                 glue::mark_targets_drawn(&l.target_keys);
@@ -1424,7 +1461,7 @@ pub(super) fn try_indirect_draw(
                     let (scalars, vertex, index, state) = l.list.snapshot_draw_state(false);
                     let tables = l.fast.graphics_tables.clone();
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
-                    l.fast.cmds.push((
+                    l.fast.push_draw(
                         seg,
                         pos,
                         FastCmd::Draw {
@@ -1443,7 +1480,7 @@ pub(super) fn try_indirect_draw(
                             count: count.map(|c| (c, 0)),
                             records: (stride, max),
                         },
-                    ));
+                    );
                     glue::ENCODED.fetch_add(u64::from(max), Ordering::Relaxed);
                     glue::mark_targets_drawn(&l.target_keys);
                 }

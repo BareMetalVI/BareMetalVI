@@ -419,6 +419,8 @@ impl PresentBackend for Metal {
         };
         let _cpu = crate::frame_time::CpuScope::new();
         objc2::rc::autoreleasepool(|_| {
+            self.wait_texture_uploads(None);
+            self.note_texture_use();
             let target = drawable.texture();
             // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
             // swap chain holds display values).
@@ -463,12 +465,18 @@ impl PresentBackend for Metal {
                 unsafe { presentable.addPresentedHandler(&*presented as *const _ as *mut _) };
             }
             cb.presentDrawable(presentable);
-            if let Some(started) = crate::frame_time::start() {
-                let timing = crate::frame_time::GpuSubmission::begin(started);
+            let timing = crate::frame_time::start().map(crate::frame_time::GpuSubmission::begin);
+            let texture_readers = self.track_texture_readers();
+            if timing.is_some() || texture_readers.is_some() {
                 let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                    // SAFETY: Metal passes the command buffer that completed.
-                    let done = unsafe { done.as_ref() };
-                    timing.execution(done.GPUStartTime(), done.GPUEndTime());
+                    if let Some(readers) = &texture_readers {
+                        readers.completed();
+                    }
+                    if let Some(timing) = &timing {
+                        // SAFETY: Metal passes the command buffer that completed.
+                        let done = unsafe { done.as_ref() };
+                        timing.execution(done.GPUStartTime(), done.GPUEndTime());
+                    }
                 });
                 // SAFETY: Metal retains the completion block until the callback runs.
                 unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };

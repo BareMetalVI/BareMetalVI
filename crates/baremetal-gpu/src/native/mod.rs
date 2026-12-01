@@ -38,6 +38,10 @@ pub mod console_state;
 pub(crate) mod content_hash;
 pub mod cpu_kind;
 pub mod cpu_watch;
+#[cfg(target_os = "macos")]
+pub(crate) mod descriptor_marks;
+#[cfg(target_os = "macos")]
+pub mod descriptor_stores;
 pub(crate) mod descriptor_trace;
 pub mod descriptors;
 pub mod freed;
@@ -52,6 +56,8 @@ pub(crate) mod glue;
 #[cfg(target_os = "macos")]
 pub(crate) mod rec_trace;
 #[cfg(target_os = "macos")]
+mod ready_sync;
+#[cfg(target_os = "macos")]
 mod root_words;
 pub mod host;
 #[cfg(target_os = "macos")]
@@ -60,6 +66,8 @@ pub mod list;
 #[cfg(target_os = "macos")]
 pub(crate) mod list_local;
 pub mod memory;
+#[cfg(target_os = "macos")]
+mod packet_prep;
 pub use memory::set_pool_release_hook;
 #[cfg(target_os = "macos")]
 pub mod offline;
@@ -68,6 +76,8 @@ mod pipeline_trace;
 pub mod shaders;
 pub mod silent;
 pub mod state;
+#[cfg(target_os = "macos")]
+mod submit_timing;
 pub mod textures;
 #[cfg(target_os = "macos")]
 mod timer_wake;

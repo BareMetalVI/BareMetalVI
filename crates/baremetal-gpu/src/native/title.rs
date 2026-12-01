@@ -73,6 +73,8 @@ pub struct TitleList<B: GraphicsBackend> {
     /// List-local root tables, heaps, and cached draw/dispatch commands recorded without `TITLE`.
     #[cfg(target_os = "macos")]
     pub(crate) fast: super::list_local::FastState<B>,
+    #[cfg(target_os = "macos")]
+    pub(super) packet_epoch: u64,
 }
 
 /// The formats of a draw's bound colour and depth targets.
@@ -97,6 +99,8 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             target_keys: Vec::new(),
             #[cfg(target_os = "macos")]
             fast: super::list_local::FastState::default(),
+            #[cfg(target_os = "macos")]
+            packet_epoch: 0,
         }
     }
 }
@@ -104,7 +108,19 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
 impl<B: GraphicsBackend> TitleList<B> {
     /// `Reset`.
     pub fn reset(&mut self) {
+        #[cfg(target_os = "macos")]
+        let epoch = self.packet_epoch.wrapping_add(1);
         *self = TitleList::default();
+        #[cfg(target_os = "macos")]
+        { self.packet_epoch = epoch; }
+    }
+
+    /// The list-local reset returns its previous recording for retirement under TITLE.
+    #[cfg(target_os = "macos")]
+    pub(super) fn retire_recording(&mut self) -> Self {
+        let old = std::mem::take(self);
+        self.packet_epoch = old.packet_epoch.wrapping_add(1);
+        old
     }
 
     /// A wait recorded at the current position: at the start of the segment if it has no commands
@@ -378,6 +394,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Submission sync serial advanced by `Title::sync_jobs_within`, used to expire `hot_keys`
     /// after `HOT` submissions even when a round-robin probe budget cannot visit all of them.
     pub(super) sync_serial: u64,
+    pub(super) sweep_frame: super::textures::sweep::SweepFrame,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
@@ -465,7 +482,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) stale: super::textures::StaleAudit,
     /// Resource objects whose host texture placed views name too: each view's address, key and
     /// description.
-    pub(super) shared: HashMap<usize, Vec<(u64, usize, super::textures::TextureInfo)>>,
+    pub(super) shared: super::textures::shared_views::SharedViews,
     queues: HashMap<usize, Rc<B::Queue>>,
     fences: HashMap<usize, Rc<B::Fence>>,
     pub(super) held: Held<Rc<NativeList<B>>>,
@@ -557,6 +574,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             barrier_owned: std::collections::HashSet::new(),
             barrier_mapped: std::collections::HashSet::new(),
             sync_serial: 0,
+            sweep_frame: Default::default(),
             hot_keys: Vec::new(),
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
@@ -572,7 +590,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             surface: None,
             pending: HashMap::new(),
             placed: Default::default(),
-            shared: HashMap::new(),
+            shared: Default::default(),
             placed_reach: 0,
             copies_of: HashMap::new(),
             at_memory: HashMap::new(),
@@ -924,7 +942,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         // Value writes of a submission that never committed, held for a fence value (#484).
         self.host.pay_held_fills();
-        if self.held.is_empty() {
+        if !self.host.backend.texture_uploads_ready() || self.held.is_empty() {
             return;
         }
         if !self.unmade.signals.is_empty()
@@ -1196,6 +1214,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// `Ok(true)` means accepted (possibly deferred); deferred errors are logged by pump.
     /// `Ok(false)` when there is no surface or the title has none of these textures.
     pub fn present(&mut self, queue: usize, keys: &[usize]) -> Result<bool, String> {
+        self.sweep_frame.presented();
         self.pump();
         if self.surface.is_none() {
             return Ok(false);

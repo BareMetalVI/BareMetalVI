@@ -40,6 +40,9 @@ mod attachments;
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
 mod staging;
+pub(super) mod sweep;
+#[cfg(target_os = "macos")]
+mod upload_ring;
 
 #[cfg(target_os = "macos")]
 pub(super) mod write_watch;
@@ -48,6 +51,7 @@ pub use write_watch::{note_texture_copy, note_texture_write};
 pub(crate) mod helpers;
 #[cfg(target_os = "macos")]
 mod memory_trace;
+pub(super) mod shared_views;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -2527,7 +2531,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .map(|t| &t.info)
             .or_else(|| self.copies_of.get(&placed).map(|(_, i)| i))
             .or_else(|| self.pending.get(&placed))
-            .or_else(|| self.shared.values().flatten().find(|(_, k, _)| *k == placed).map(|(_, _, i)| i));
+            .or_else(|| self.shared.info(placed));
         let Some(info) = info.cloned() else { return };
         if o.info.shows_placed_wide(&info) {
             self.share_with(address, placed, &info, obj, "placed first");
@@ -2756,7 +2760,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // keep it (the memory and what the GPU wrote there stay; only the object is gone), the
         // R9G9B9E5 ones go with it as before.
         let (mut heirs, gone): (Vec<_>, Vec<_>) =
-            self.shared.remove(&key).unwrap_or_default().into_iter().partition(|(_, _, i)| share && i.format != 67);
+            self.shared.take(key).into_iter().partition(|(_, _, i)| share && i.format != 67);
         // The copy the GPU wrote through this object is a placed view's ([`Self::realize`] shared
         // it): with no object left to write it, it follows title memory again.
         let mut follow = was_sharer.filter(|&o| share && !is_placed_key(key) && is_placed_key(o));
@@ -2812,7 +2816,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
                 self.textures.insert(first, t);
                 if !heirs.is_empty() {
-                    self.shared.entry(first).or_default().append(&mut heirs);
+                    self.shared.extend(first, std::mem::take(&mut heirs));
                 }
             } else if !heirs.is_empty() {
                 // The first of the views is the texture's from now on, under its own description.
@@ -2832,7 +2836,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
                 self.textures.insert(placed, t);
                 if !heirs.is_empty() {
-                    self.shared.entry(placed).or_default().append(&mut heirs);
+                    self.shared.extend(placed, std::mem::take(&mut heirs));
                 }
                 follow = Some(placed);
             }
@@ -3152,7 +3156,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .map(|t| &t.info)
             .or_else(|| self.copies_of.get(&placed).map(|(_, i)| i))
             .or_else(|| self.pending.get(&placed))
-            .or_else(|| self.shared.values().flatten().find(|(_, k, _)| *k == placed).map(|(_, _, i)| i));
+            .or_else(|| self.shared.info(placed));
         let Some(info) = info.filter(|i| object.shows_placed(i)).cloned() else { return };
         self.share_with(address, placed, &info, obj, "placed first");
     }
@@ -3161,10 +3165,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     fn share_with(&mut self, address: u64, key: usize, info: &TextureInfo, obj: usize, order: &'static str) -> bool {
         let Some(texture) = self.texture_of(obj) else { return false };
         // What the view showed until now goes: a copy of its own, or its share of another object.
-        for views in self.shared.values_mut() {
-            views.retain(|(_, k, _)| *k != key);
-        }
-        self.shared.retain(|_, views| !views.is_empty());
+        self.shared.detach(key);
         let had_copy = self.textures.contains_key(&key) || self.copies_of.contains_key(&key) || self.pending.contains_key(&key);
         if had_copy {
             self.texture_released(key);
@@ -3180,7 +3181,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let dropped = self.host.dropped_count(owner);
         let levels = self.textures.get(&owner).map_or(0, |t| t.info.layout.mips.len().max(1));
         self.host.set_dropped_levels(key, dropped, levels.saturating_sub(dropped));
-        self.shared.entry(obj).or_default().push((address, key, info.clone()));
+        self.shared.extend(obj, [(address, key, info.clone())]);
         if switch::on(switch::SHARE) || switch::on(switch::REMIRROR) {
             // Entries a shader reaches by an index it computes are in no table: written now.
             self.host.remirror_shown(key);
@@ -3208,7 +3209,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// The resource object whose host texture placed view `key` names ([`Self::alias_placed`]).
     fn sharing_object(&self, key: usize) -> Option<usize> {
-        self.shared.iter().find(|(_, views)| views.iter().any(|(_, k, _)| *k == key)).map(|(&object, _)| object)
+        self.shared.owner(key)
     }
 
     /// Releases the textures placed in pools the title released since the last call.
@@ -3591,8 +3592,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let t = std::time::Instant::now();
         self.keep_to_budget();
         let t = sync_phase(timed, 1, t);
-        self.give_up_covered();
-        self.trim_heap_reads();
+        let per_frame = sweep::sweeps_per_frame();
+        if self.sweep_frame.take(per_frame) {
+            #[cfg(target_os = "macos")]
+            let _sweep = baremetal_metal::frame_time::Timer::counted(
+                baremetal_metal::frame_time::Metric::TextureSweep,
+                baremetal_metal::frame_time::Metric::TextureSweeps,
+            );
+            self.give_up_covered();
+            self.trim_heap_reads(per_frame);
+        }
         sync_phase(timed, 2, t);
         self.stale_audit();
         let dirty = watch(|w| std::mem::take(&mut w.dirty));
@@ -3803,6 +3812,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Uploads what [`prepare`] detiled, into the textures that are still the ones it read.
     pub(super) fn sync_apply(&mut self, prepared: Prepared) {
+        self.sync_apply_with(prepared, |backend, t, levels| upload_levels(backend, &t.texture, levels));
+    }
+
+    fn sync_apply_with(&mut self, prepared: Prepared, mut upload: impl FnMut(&B, &Tracked<B>, &[Level])) {
         let Title {
             host,
             textures,
@@ -3915,7 +3928,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 };
                 record_watch_upload(key, &t.info, t.uploads, r.blank, reason);
             }
-            upload_levels(&host.backend, &t.texture, &levels);
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::count(
+                baremetal_metal::frame_time::Metric::TextureUploadBytes,
+                levels.iter().map(|level| level.texels.len() as u64).sum(),
+            );
+            upload(&host.backend, t, &levels);
             barrier_mapped.remove(&key);
             t.last = Some(r.hash);
             match detiled {
@@ -4992,8 +5010,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// Forgets heap reads older than [`HEAP_READ_KEEP`] submissions (now and then).
-    pub(crate) fn trim_heap_reads(&mut self) {
-        if self.sync_serial.is_multiple_of(HEAP_READ_KEEP) {
+    fn trim_heap_reads(&mut self, frame_sweep: bool) {
+        if self.sweep_frame.trim_due(self.sync_serial, frame_sweep) {
             let serial = self.sync_serial;
             self.heap_read.retain(|_, s| s.saturating_add(HEAP_READ_KEEP) >= serial);
         }

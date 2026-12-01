@@ -97,20 +97,29 @@ impl std::ops::DerefMut for TitleGuard {
     }
 }
 
-impl Drop for TitleGuard {
-    fn drop(&mut self) {
+impl TitleGuard {
+    /// Service a pending timer tick on the same holder and at the same queue boundary.
+    /// Keep the refresh separate from the operation that acquired TITLE.
+    fn finish(mut self) {
         super::list_local::drain_retired();
+        let mut elapsed = std::time::Duration::ZERO;
+        if !std::thread::panicking()
+            && REFRESH_DUE.swap(false, Ordering::AcqRel)
+            && let Some(t) = self.guard.as_mut().and_then(|guard| guard.as_mut())
+        {
+            let started = self.held.as_ref().map(|_| std::time::Instant::now());
+            frame_time::count(Metric::TimerTicks, 1);
+            refresh(&mut t.0);
+            elapsed = started.map_or(elapsed, |start| start.elapsed());
+        }
+        self.release(elapsed);
+    }
+
+    fn release(&mut self, refresh_elapsed: std::time::Duration) {
         let may_reclaim = self.may_reclaim_memory();
         let mut ready_memory = Vec::new();
         let mut wake_timer = false;
         if let Some(guard) = self.guard.as_mut() {
-            if !std::thread::panicking()
-                && REFRESH_DUE.swap(false, Ordering::AcqRel)
-                && let Some(t) = guard.as_mut()
-            {
-                frame_time::count(Metric::TimerTicks, 1);
-                refresh(&mut t.0);
-            }
             if !std::thread::panicking()
                 && may_reclaim
                 && let Some(t) = guard.as_mut()
@@ -127,7 +136,7 @@ impl Drop for TitleGuard {
             }
         }
         if let Some(held) = self.held.take() {
-            frame_time::lock_released(held, self.kind);
+            frame_time::lock_released(held, self.kind, refresh_elapsed);
         }
         // Unlock `TITLE` before dropping deferred host memory (`XMemFree` must never run under
         // `TITLE`).
@@ -136,6 +145,15 @@ impl Drop for TitleGuard {
             super::timer_wake::wake();
         }
         drop(ready_memory);
+    }
+}
+
+impl Drop for TitleGuard {
+    fn drop(&mut self) {
+        if self.guard.is_some() {
+            super::list_local::drain_retired();
+            self.release(std::time::Duration::ZERO);
+        }
     }
 }
 
@@ -237,8 +255,8 @@ fn enqueue_deferred(op: DeferredOp) {
         }
         len >= 4096 && (len / 1024 != prev / 1024)
     };
-    if flush {
-        let _ = try_lock_kind(Metric::HoldMirror);
+    if flush && let Some(guard) = try_lock_kind(Metric::HoldMirror) {
+        guard.finish();
     }
 }
 
@@ -259,8 +277,8 @@ fn enqueue_deferred_many(ops: Vec<DeferredOp>) {
         }
         len >= 4096 && (len / 1024 != prev / 1024)
     };
-    if flush {
-        let _ = try_lock_kind(Metric::HoldMirror);
+    if flush && let Some(guard) = try_lock_kind(Metric::HoldMirror) {
+        guard.finish();
     }
 }
 
@@ -461,13 +479,15 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
             }
         }
     }
-    guard.as_mut().map(|t| f(&mut t.0))
+    let result = guard.as_mut().map(|t| f(&mut t.0));
+    guard.finish();
+    result
 }
 
 /// Moves held work along and raises the title's copies of fence values as the GPU signals them
 /// (titles read a fence's value from memory), without a call of the title's to drive it.
 /// Unless `BAREMETAL_TIMER_NONBLOCK=0`, a tick while another thread holds [`TITLE`] marks
-/// [`REFRESH_DUE`] instead of parking in `Mutex::lock`, and [`TitleGuard::drop`] runs [`refresh`]
+/// [`REFRESH_DUE`] instead of parking in `Mutex::lock`, and [`TitleGuard::finish`] runs [`refresh`]
 /// right before releasing `TITLE`.
 fn start_timer() {
     let _ = std::thread::Builder::new()
@@ -503,7 +523,7 @@ fn start_timer() {
                         frame_time::count(Metric::TimerTicks, 1);
                         refresh(&mut t.0);
                     }
-                    drop(guard);
+                    guard.finish();
                     if lock_traced() {
                         note_lock(("timer refresh", 0), std::time::Duration::ZERO, got.elapsed());
                     }
@@ -515,7 +535,7 @@ fn start_timer() {
                         frame_time::count(Metric::TimerTicks, 1);
                         refresh(&mut t.0);
                     }
-                    drop(guard);
+                    guard.finish();
                     if lock_traced() {
                         note_lock(("timer refresh", 0), got - asked, got.elapsed());
                     }
@@ -756,12 +776,18 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let unlocked = !cfg!(test);
     // The lists' snapshots hold `Rc`s the recording threads share: they are taken and dropped
     // under the title lock, once here and once for the submission below.
-    let segments = |t: &MetalTitle| {
+    let segments = |t: &MetalTitle, packets: Option<&mut [Option<super::packet_prep::Packet>]>| {
+        let mut packets = packets.map(<[_]>::iter_mut);
         let mut segments = Vec::new();
         for &l in lists.iter().filter(|l| !l.is_null()) {
             let list = crate::list::native(l);
             let list = list.lock().unwrap_or_else(|e| e.into_inner());
-            segments.extend(super::list_local::build_segments(t, &list));
+            let packet = packets.as_mut().and_then(Iterator::next).and_then(Option::take);
+            if let Some(prepared) = packet.and_then(|p| p.build(&list)) {
+                segments.extend(prepared);
+            } else {
+                segments.extend(super::list_local::build_segments(t, &list));
+            }
         }
         segments
     };
@@ -770,6 +796,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         static OFFLOCK_PROBES: OnceLock<bool> = OnceLock::new();
         let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| std::env::var("BAREMETAL_SYNC_PROBES_OFFLOCK").as_deref() != Ok("0"));
         let mut probes = None;
+        let mut texture_readers = None;
         // BAREMETAL_PROBES_ASYNC=1: the probe reads run on a worker thread ([`ProbeWorker`]);
         // a submission applies what the worker finished since the last one and hands it the next
         // round only when it is idle, so the title's submitting thread never waits for the reads.
@@ -777,9 +804,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
+            texture_readers = t.texture_upload_readers();
             take_dispatch_writes(t);
             if t.names_wanted() {
-                let segs = segments(t);
+                let segs = segments(t, None);
                 named = t.keep_named(segs.iter().map(|(l, _)| l));
                 t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
             } else {
@@ -837,9 +865,14 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let prepare = Timer::new(Metric::SyncPrepare);
             let prepared = super::textures::prepare(&batch);
             drop(prepare);
-            with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
+            if let Some(readers) = &texture_readers && prepared.has_dirty_rows() {
+                readers.wait_briefly();
+                texture_readers = None;
+            }
+            with_title_kind(Metric::HoldSync, |t| super::submit_timing::sync_apply(t, prepared));
         }
     }
+    let mut packets = super::packet_prep::prepare(lists);
     handoff.arm();
     with_title_kind(Metric::HoldSubmit, |t| {
         if super::textures::barrier_ownership() {
@@ -864,7 +897,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         // A queue that cannot be made yet still takes the work: the pump makes it when the work
         // may run, or pays the work's value writes on the CPU (#532).
         let _ = t.ensure_queue(queue as usize);
-        let segments = segments(t);
+        let segments = segments(t, packets.as_deref_mut());
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
@@ -1584,12 +1617,12 @@ fn a_contended_timer_refresh_runs_when_the_current_holder_unlocks() {
     });
     assert!(
         !REFRESH_DUE.load(Ordering::Acquire),
-        "TitleGuard::drop must clear REFRESH_DUE before releasing TITLE"
+        "the explicit refresh must clear REFRESH_DUE before releasing TITLE"
     );
     assert_eq!(
         crate::fence::value(fence),
         7,
-        "TitleGuard::drop must run refresh() and sync completed fence values when REFRESH_DUE was set"
+        "the explicit refresh must sync completed fence values when REFRESH_DUE was set"
     );
     assert_eq!(crate::object::slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
 }
@@ -2104,10 +2137,12 @@ pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
     }
     let returned = {
         let mut guard = lock(Metric::HoldResource);
-        match guard.as_mut() {
+        let returned = match guard.as_mut() {
             Some(t) => t.0.host.defer_or_return_memory(raw),
             None => Some(raw),
-        }
+        };
+        guard.finish();
+        returned
     };
     drop(returned);
 }
@@ -6494,7 +6529,7 @@ pub(crate) fn wait_value(this: This, w: Wait) {
 /// `Reset`: forgets what was recorded; retired `Rc`s are dropped by the next `TITLE` holder.
 pub(crate) fn reset_list(this: This) {
     if super::list_local::enabled() {
-        with_plain_list(this, |l| super::list_local::retire_list(std::mem::take(l)));
+        with_plain_list(this, |l| super::list_local::retire_list(l.retire_recording()));
         return;
     }
     with_list(this, |_, l| l.reset());

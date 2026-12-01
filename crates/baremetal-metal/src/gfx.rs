@@ -5,13 +5,22 @@
 //! (`IRDescriptorTableSetBuffer` / `SetTexture` / `SetSampler`, 24-byte entries), so no Apple header
 //! is needed at build time.
 
-use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT};
+use crate::backend::{ComputeBackend, HeapAccess, RootArgs, STAGE_FIRST, STAGE_FRAGMENT};
+#[cfg(test)]
+use crate::backend::Heaps;
 use crate::frame_time::{self, Metric, Timer};
 use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
 
 pub(crate) mod ambient;
 mod buffer_batch;
+mod descriptor_twin;
+pub use descriptor_twin::WritableHeapGeneration;
+mod pass_heaps;
+mod sealed_heap;
+use pass_heaps::{EncoderHeap, EncoderHeaps};
+pub use pass_heaps::SealedHeaps;
+pub use sealed_heap::SealedHeap;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -67,13 +76,12 @@ impl ComputeBufferAccess {
 
 /// Raw and texture-buffer descriptors both store the buffer GPU address and its byte length.
 /// Compare those ranges so that two heap entries for the same memory still order each other.
-fn compute_buffer_accesses(d: &crate::backend::Dispatch<'_, Metal>, out: &mut Vec<ComputeBufferAccess>) {
-    let Some(heap) = d.heaps.resource else { return };
-    let entries = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
-    for range in d.heap_access.ranges {
-        for index in range.start..range.end.min(heap.count) {
-            // SAFETY: the entry lies in this live resource heap. The caller is encoding a
-            // prepared submission and the title excludes descriptor writes during use.
+fn compute_buffer_accesses(heap: Option<EncoderHeap<'_>>, access: HeapAccess<'_>, out: &mut Vec<ComputeBufferAccess>) {
+    let Some(heap) = heap else { return };
+    let entries = heap.buffer().contents().as_ptr().cast::<[u64; 3]>();
+    for range in access.ranges {
+        for index in range.start..range.end.min(heap.count()) {
+            // SAFETY: the entry lies in the heap. TITLE or the generation lease excludes writes.
             let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
             let size = u64::from(metadata as u32);
             if start != 0 && size != 0 {
@@ -276,6 +284,8 @@ pub struct Heap {
     /// Committed allocations, excluding the heap buffer (which stays until Drop).
     in_set: RefCell<HashSet<usize>>,
     dirty: Cell<bool>,
+    /// A live heap that entered the legacy encoder cannot become a sealed generation.
+    published: Cell<bool>,
     /// Overwritten or cleared typed views waiting to be handed to `keep_until_done` without
     /// triggering a full residency-set reconcile when membership did not change.
     views_dirty: Cell<bool>,
@@ -318,16 +328,19 @@ pub(crate) struct RetiredHeap {
 
 impl Drop for RetiredHeap {
     fn drop(&mut self) {
-        // MTLResidencySet does not retain allocations: detach everything and commit before
-        // `_buf` and allocations are dropped.
-        let Some(_changes) = RESIDENCY.changes() else { return };
-        if self.requested {
-            crate::metal::residency_timed("end", Some(&self.set), || self.set.endResidency());
-        }
-        self.set.removeAllAllocations();
-        let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
-        crate::metal::residency_timed("heap_commit", Some(&self.set), || self.set.commit());
+        retire_residency_set(&self.set, self.requested);
     }
+}
+
+/// Metal residency sets do not retain allocations. Detach them while their owners are still live.
+fn retire_residency_set(set: &ProtocolObject<dyn MTLResidencySet>, requested: bool) {
+    let Some(_changes) = RESIDENCY.changes() else { return };
+    if requested {
+        crate::metal::residency_timed("end", Some(set), || set.endResidency());
+    }
+    set.removeAllAllocations();
+    let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
+    crate::metal::residency_timed("heap_commit", Some(set), || set.commit());
 }
 
 /// Prepared Metal descriptor words and ownership, independent of any heap slot. Sampler IDs
@@ -585,9 +598,10 @@ impl Drop for Heap {
 }
 
 pub struct Texture {
-    tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    pub(crate) upload_birth: Option<u64>,
+    pub(crate) tex: Retained<ProtocolObject<dyn MTLTexture>>,
     /// What the pixels are as Metal reads them: sizes the CPU transfers' bounds check.
-    format: Format,
+    pub(crate) format: Format,
     /// Number of addressed layers when this texture is used as a render attachment.
     target_layers: usize,
     /// Present reuses the display-value view instead of allocating an sRGB view each frame.
@@ -600,7 +614,7 @@ pub struct Texture {
 /// What a CPU transfer of a `w` x `h` x `d` mip needs of `format`: `(row bytes, total bytes)`, or the
 /// reason the pitches or the `len` bytes cannot hold it. Metal asserts (and may write past the buffer)
 /// when the row pitch is short, so a refused transfer is skipped.
-fn transfer_need(format: Format, [w, h, d]: [usize; 3], row_pitch: usize, slice_pitch: usize, len: usize) -> Result<usize, (usize, usize)> {
+pub(crate) fn transfer_need(format: Format, [w, h, d]: [usize; 3], row_pitch: usize, slice_pitch: usize, len: usize) -> Result<usize, (usize, usize)> {
     let row = format.row_bytes(w);
     let rows = h.div_ceil(format.block().0);
     let image = (rows - 1) * row_pitch + row;
@@ -796,7 +810,7 @@ fn tex_type(d: TexDim) -> MTLTextureType {
     }
 }
 
-fn mtl_texture_slices(t: &ProtocolObject<dyn MTLTexture>) -> usize {
+pub(crate) fn mtl_texture_slices(t: &ProtocolObject<dyn MTLTexture>) -> usize {
     match t.textureType() {
         MTLTextureType::Type1DArray
         | MTLTextureType::Type2DArray
@@ -1344,6 +1358,7 @@ impl Metal {
             set,
             in_set: RefCell::default(),
             dirty: Cell::new(false),
+            published: Cell::new(false),
             views_dirty: Cell::new(false),
             retired: RefCell::default(),
             retired_views: RefCell::default(),
@@ -1379,7 +1394,7 @@ impl Metal {
         &self,
         queue: &Queue,
         waits: &[(&crate::metal::Fence, u64)],
-        attached_heaps: &mut Vec<*const Heap>,
+        attached_heaps: &mut Vec<usize>,
         after: Option<(&ProtocolObject<dyn MTLSharedEvent>, u64)>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, String> {
         #[cfg(test)]
@@ -1420,10 +1435,11 @@ impl Metal {
     fn use_heap_cb(
         &self,
         heap: &Heap,
-        attached_heaps: &mut Vec<*const Heap>,
+        attached_heaps: &mut Vec<usize>,
         attach: impl FnOnce(&ProtocolObject<dyn MTLResidencySet>),
     ) {
         let _heap_sets = Timer::new(Metric::HeapSets);
+        heap.published.set(true);
         if let Some(set) = &heap.set {
             if heap.dirty.get() {
                 heap.commit_set(self);
@@ -1436,8 +1452,9 @@ impl Metal {
             } else if heap.views_dirty.get() {
                 heap.flush_retired_views(self);
             }
-            if !attached_heaps.contains(&std::ptr::from_ref(heap)) {
-                attached_heaps.push(heap);
+            let key = std::ptr::from_ref(heap) as usize;
+            if !attached_heaps.contains(&key) {
+                attached_heaps.push(key);
                 attach(set);
             }
         }
@@ -1449,22 +1466,22 @@ impl Metal {
     /// entries as the world streams in, so frame time grew with play time.
     fn use_heaps_encoder<'a>(
         &self,
-        cmds: impl Iterator<Item = (&'a Heaps<'a, Metal>, HeapAccess<'a>, u8)>,
+        cmds: impl Iterator<Item = (EncoderHeaps<'a>, HeapAccess<'a>, u8)>,
         has_fragment: bool,
         mut use_batch: impl FnMut(&[RawRes], MTLResourceUsage, u8),
     ) {
         struct ResPlan<'a> {
-            heap: &'a Heap,
+            heap: EncoderHeap<'a>,
             full_stages: u8,
             full_writes: bool,
             ranges: Vec<(usize, usize, bool, u8)>,
         }
 
-        let mut samplers: Vec<(&'a Heap, u8)> = Vec::new();
+        let mut samplers: Vec<(EncoderHeap<'a>, u8)> = Vec::new();
         let mut resources: Vec<ResPlan<'a>> = Vec::new();
-        for (heaps, access, first_bit) in cmds {
-            if let Some(sh) = heaps.sampler
-                && sh.set.is_none()
+        for (EncoderHeaps([resource, sampler]), access, first_bit) in cmds {
+            if let Some(sh) = sampler
+                && !sh.has_residency_set()
             {
                 let st = if has_fragment {
                     first_bit | STAGE_BIT_FRAGMENT
@@ -1473,18 +1490,18 @@ impl Metal {
                 };
                 match samplers
                     .iter_mut()
-                    .find(|(h, _)| std::ptr::eq(*h, sh))
+                    .find(|(h, _)| h.key() == sh.key())
                 {
                     Some((_, s)) => *s |= st,
                     None => samplers.push((sh, st)),
                 }
             }
-            if let Some(rh) = heaps.resource
-                && rh.set.is_none()
+            if let Some(rh) = resource
+                && !rh.has_residency_set()
             {
                 let plan = match resources
                     .iter_mut()
-                    .find(|p| std::ptr::eq(p.heap, rh))
+                    .find(|p| p.heap.key() == rh.key())
                 {
                     Some(p) => p,
                     None => {
@@ -1507,8 +1524,8 @@ impl Metal {
                     plan.full_writes |= access.all_writes;
                 }
                 for r in access.ranges {
-                    let start = r.start.min(rh.count);
-                    let end = r.end.min(rh.count);
+                    let start = r.start.min(rh.count());
+                    let end = r.end.min(rh.count());
                     if start < end {
                         let st = if has_fragment && r.fragment {
                             STAGE_BIT_FRAGMENT
@@ -1522,7 +1539,7 @@ impl Metal {
         }
 
         for (sh, st) in samplers {
-            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&**sh.buf()));
+            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&**sh.buffer()));
             use_batch(std::slice::from_ref(&buf_ptr), MTLResourceUsage::Read, st);
             self.count(|c| c.heap_resources += 1);
         }
@@ -1536,9 +1553,8 @@ impl Metal {
                 .ranges
                 .iter()
                 .fold(plan.full_stages, |acc, r| acc | r.3);
-            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&**rh.buf()));
-            let refs_len = rh.named_entries() as u64;
-            let allocs_len = rh.named_allocations() as u64;
+            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&**rh.buffer()));
+            let (refs_len, allocs_len) = rh.named_resources();
 
             if plan.full_stages != 0 {
                 use_batch(
@@ -1646,7 +1662,7 @@ impl Metal {
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         root: &RootArgs,
-        heaps: &Heaps<'_, Metal>,
+        heaps: EncoderHeaps<'_>,
         statics: Option<&StaticSamplers>,
         bound_heaps: &mut [Option<usize>; 2],
         bound_static: &mut Option<usize>,
@@ -1669,18 +1685,12 @@ impl Metal {
                 *bound_static = Some(key);
             }
         }
-        for (i, (h, slot)) in [
-            (heaps.resource, HEAP_SLOT[0]),
-            (heaps.sampler, HEAP_SLOT[1]),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (i, (h, slot)) in heaps.0.into_iter().zip(HEAP_SLOT).enumerate() {
             if let Some(h) = h {
-                let key = Retained::as_ptr(h.buf()) as *const u8 as usize;
+                let key = Retained::as_ptr(h.buffer()) as usize;
                 if bound_heaps[i] != Some(key) {
                     // SAFETY: a live buffer at an in-range slot.
-                    unsafe { e.setBuffer_offset_atIndex(Some(h.buf()), 0, slot) };
+                    unsafe { e.setBuffer_offset_atIndex(Some(h.buffer()), 0, slot) };
                     bound_heaps[i] = Some(key);
                 }
             }
@@ -1691,9 +1701,10 @@ impl Metal {
         &self,
         e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         d: &Draw<'_, Metal>,
+        heaps: EncoderHeaps<'_>,
         bound_heaps: &mut [Option<(usize, u8)>; 2],
     ) {
-        let (root, heaps, pipeline) = (&d.root, &d.heaps, d.pipeline);
+        let (root, pipeline) = (&d.root, d.pipeline);
         let mesh = pipeline.mesh.as_ref();
         let fragment = d.fragment_root.as_ref().unwrap_or(root);
         let object = d.object_root.as_ref().unwrap_or(root);
@@ -1732,25 +1743,19 @@ impl Metal {
         }
         // The stages a heap went to: vertex, mesh, or mesh and object.
         let stages = mesh.map_or(0, |m| 1 + u8::from(m.object));
-        for ((h, slot), bound) in [
-            (heaps.resource, HEAP_SLOT[0]),
-            (heaps.sampler, HEAP_SLOT[1]),
-        ]
-        .into_iter()
-        .zip(bound_heaps)
-        {
+        for ((h, slot), bound) in heaps.0.into_iter().zip(HEAP_SLOT).zip(bound_heaps) {
             if let Some(h) = h
-                && set_if_changed(bound, (Retained::as_ptr(h.buf()) as *const u8 as usize, stages))
+                && set_if_changed(bound, (Retained::as_ptr(h.buffer()) as usize, stages))
             {
                 // SAFETY: a live buffer at an in-range slot.
                 unsafe {
                     if let Some(m) = mesh {
-                        e.setMeshBuffer_offset_atIndex(Some(h.buf()), 0, slot);
-                        if m.object { e.setObjectBuffer_offset_atIndex(Some(h.buf()), 0, slot); }
+                        e.setMeshBuffer_offset_atIndex(Some(h.buffer()), 0, slot);
+                        if m.object { e.setObjectBuffer_offset_atIndex(Some(h.buffer()), 0, slot); }
                     } else {
-                        e.setVertexBuffer_offset_atIndex(Some(h.buf()), 0, slot);
+                        e.setVertexBuffer_offset_atIndex(Some(h.buffer()), 0, slot);
                     }
-                    e.setFragmentBuffer_offset_atIndex(Some(h.buf()), 0, slot);
+                    e.setFragmentBuffer_offset_atIndex(Some(h.buffer()), 0, slot);
                 }
             }
         }
@@ -1758,7 +1763,7 @@ impl Metal {
 }
 
 fn emit_scoped_ranges(
-    rh: &Heap,
+    rh: EncoderHeap<'_>,
     mut ranges: Vec<(usize, usize, bool, u8)>,
     extra_first: Option<(RawRes, bool, u8)>,
     use_batch: &mut impl FnMut(&[RawRes], MTLResourceUsage, u8),
@@ -1779,16 +1784,17 @@ fn emit_scoped_ranges(
         }
         merged.push(r);
     }
-    let read_only = rh.read_only.borrow();
     let mut items: Vec<(usize, RawRes, bool, u8)> = Vec::new();
-    for &(start, end, writes, st) in &merged {
-        for idx in start..end {
-            if let Some(raw) = rh.entry_resource(idx) {
-                items.push((raw.as_ptr() as usize, raw, writes && !read_only.contains(&idx), st));
+    {
+        let resources = rh.scoped_resources();
+        for &(start, end, writes, st) in &merged {
+            for idx in start..end {
+                if let Some((raw, read_only)) = resources.entry(idx) {
+                    items.push((raw.as_ptr() as usize, raw, writes && !read_only, st));
+                }
             }
         }
     }
-    drop(read_only);
     items.sort_unstable_by_key(|x| x.0);
     items.dedup_by(|b, a| {
         if a.0 == b.0 {
@@ -1824,6 +1830,10 @@ fn emit_scoped_ranges(
 }
 
 impl ResourceBackend for Metal {
+    fn texture_uploads_ready(&self) -> bool {
+        self.poll_texture_uploads()
+    }
+
     type Texture = Texture;
     type Sampler = Sampler;
 
@@ -2132,7 +2142,8 @@ impl ResourceBackend for Metal {
             .dev
             .newTextureWithDescriptor(&td)
             .ok_or("newTextureWithDescriptor failed")?;
-        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        let upload_birth = self.upload_birth(!d.render_target && !d.unordered_access && !d.format.is_depth());
+        Ok(Texture { tex, upload_birth, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
@@ -2295,7 +2306,7 @@ impl ResourceBackend for Metal {
             views.insert(key, tex.clone());
             tex
         };
-        Ok(Texture { tex, format: title_format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, upload_birth: None, format: title_format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn is_texture_view_of(&self, view: &Texture, texture: &Texture) -> bool {
@@ -2338,7 +2349,7 @@ impl ResourceBackend for Metal {
             .buf
             .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
             .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
-        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, upload_birth: None, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn linear_alignment(&self, f: Format) -> usize {
@@ -2360,6 +2371,7 @@ impl ResourceBackend for Metal {
             (t.tex.height() >> mip).max(1),
             (t.tex.depth() >> mip).max(1),
         );
+        self.wait_texture_uploads(Some(t));
         if !transfer_fits("upload_texture", t, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
             return;
         }
@@ -2391,6 +2403,7 @@ impl ResourceBackend for Metal {
         &self, t: &Texture, (mip, slice): (usize, usize),
         rows: std::ops::Range<usize>, data: &[u8], row_pitch: usize,
     ) {
+        self.wait_texture_uploads(Some(t));
         let width = (t.tex.width() >> mip).max(1);
         let height = (t.tex.height() >> mip).max(1);
         let block = t.format.block().0;
@@ -2427,6 +2440,7 @@ impl ResourceBackend for Metal {
             (t.tex.height() >> mip).max(1),
             (t.tex.depth() >> mip).max(1),
         );
+        self.wait_texture_uploads(Some(t));
         if !transfer_fits("read_texture", t, mip, [w, h, d], row_pitch, slice_pitch, out.len()) {
             return;
         }
@@ -2542,8 +2556,36 @@ impl GraphicsBackend for Metal {
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        self.submit_passes_inner::<false>(queue, work, &[])
+    }
+}
+
+impl Metal {
+    /// Encode the ordered passes of a ready packet with its sealed descriptor generations.
+    /// Commands carry their ready-time argument bytes and have empty live heap bindings.
+    /// Supply one heap slice per pass and one entry per draw or dispatch in those slices.
+    pub fn submit_sealed_passes(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+        generations: &[&[SealedHeaps]],
+    ) -> Result<(), SubmitFailure> {
+        pass_heaps::validate_generations(work.passes, generations)?;
+        self.submit_passes_inner::<true>(queue, work, generations)
+    }
+
+    fn submit_passes_inner<const SEALED: bool>(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+        generations: &[&[SealedHeaps]],
+    ) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
+        if !work.passes.is_empty() {
+            self.wait_texture_uploads(None);
+            self.note_texture_use();
+        }
         self.let_go_of_done();
         self.log_gate_stats();
         if self.trace_fails {
@@ -2656,6 +2698,7 @@ impl GraphicsBackend for Metal {
         let mut first = 0;
         let mut wave_has_render = false;
         for (n, pass) in work.passes.iter().enumerate() {
+            let sealed = if SEALED { generations[n] } else { &[] };
             // D3D12 keeps draws to the same render target in order without a barrier, so
             // consecutive render passes never share an unchained wave under FENCE_ON_BARRIER=1.
             let barrier_before = match pass {
@@ -2672,7 +2715,7 @@ impl GraphicsBackend for Metal {
             let encoded = match pass {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
-                    self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps)
+                    self.encode_compute::<SEALED>(&cb, dispatches, sealed, set_on_queue, order, &mut attached_heaps)
                 }
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
@@ -2685,7 +2728,7 @@ impl GraphicsBackend for Metal {
                 }
                 Pass::Render(rp) => {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                    self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps)
+                    self.encode_render::<SEALED>(&cb, rp, sealed, set_on_queue, order, &mut attached_heaps)
                 }
                 Pass::Blit(ops) => {
                     let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
@@ -2884,6 +2927,7 @@ impl GraphicsBackend for Metal {
             std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
         });
         let completed_commit = committed.clone();
+        let texture_readers = self.track_texture_readers();
         let timed = self
             .pass_timing
             .as_ref()
@@ -2892,6 +2936,9 @@ impl GraphicsBackend for Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
+            if let Some(readers) = &texture_readers {
+                readers.completed();
+            }
             if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
                     submission,
@@ -3181,12 +3228,16 @@ impl Metal {
             std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
         });
         let completed_commit = committed.clone();
+        let texture_readers = self.track_texture_readers();
         let failed = {
             let owed = std::sync::Arc::clone(&owed);
             block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
+            if let Some(readers) = &texture_readers {
+                readers.completed();
+            }
             if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
                     submission,
@@ -3812,7 +3863,7 @@ pub fn set_completion_wake(wake: fn()) {
     let _ = COMPLETION_WAKE.set(wake);
 }
 
-fn notify_completion() {
+pub(crate) fn notify_completion() {
     if let Some(wake) = COMPLETION_WAKE.get() {
         wake();
     }
@@ -5034,13 +5085,14 @@ impl Metal {
         needed
     }
 
-    pub(crate) fn encode_compute(
+    fn encode_compute<const SEALED: bool>(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         dispatches: &[crate::backend::Dispatch<'_, Metal>],
+        sealed: &[SealedHeaps],
         set_on_queue: bool,
         order: Ordering<'_>,
-        attached_heaps: &mut Vec<*const Heap>,
+        attached_heaps: &mut Vec<usize>,
     ) -> Result<(), String> {
         static BATCH_GATES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static CONCURRENT_COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5062,28 +5114,29 @@ impl Metal {
         let runs = |d: &crate::backend::Dispatch<'_, Metal>| {
             d.indirect.is_some() || !d.groups.contains(&0)
         };
-        let mut active: Vec<(&crate::backend::Dispatch<'_, Metal>, bool)> = Vec::with_capacity(dispatches.len());
+        let mut active = Vec::with_capacity(dispatches.len());
         let mut carry_barrier = false;
         let mut wave_buffers: Vec<ComputeBufferAccess> = Vec::new();
         let mut dispatch_buffers = Vec::new();
-        for d in dispatches {
+        for (index, d) in dispatches.iter().enumerate() {
             carry_barrier |= d.barrier_before;
             if runs(d) {
                 let mut barrier = carry_barrier;
                 if buffer_barriers {
                     dispatch_buffers.clear();
-                    compute_buffer_accesses(d, &mut dispatch_buffers);
+                    let heaps = EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, index);
+                    compute_buffer_accesses(heaps.0[0], d.heap_access, &mut dispatch_buffers);
                     barrier = order_compute_buffers(&mut wave_buffers, &dispatch_buffers, barrier);
                 }
                 carry_barrier = false;
-                active.push((d, barrier && !active.is_empty()));
+                active.push((d, barrier && !active.is_empty(), index));
             }
         }
         if active.is_empty() {
             return Ok(());
         }
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
-            let ids = crate::pass_timing::tally(active.iter().map(|(d, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
+            let ids = crate::pass_timing::tally(active.iter().map(|(d, _, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
             s.compute(crate::pass_timing::key("compute", "dispatches", active.len(), &pipes), dispatch_type)
         });
@@ -5100,18 +5153,18 @@ impl Metal {
         self.use_heaps_encoder(
             active
                 .iter()
-                .map(|(d, _)| (&d.heaps, d.heap_access, STAGE_BIT_VERTEX)),
+                .map(|&(d, _, index)| (EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, index), d.heap_access, STAGE_BIT_VERTEX)),
             false,
             |slice, usage, _| {
                 if let Some(ptr) = NonNull::new(slice.as_ptr().cast_mut()) {
-                    // SAFETY: `slice` holds live non-null `MTLResource` pointers retained by `Heap`.
+                    // SAFETY: the heap binding retains every resource pointer in `slice`.
                     unsafe { e.useResources_count_usage(ptr, slice.len(), usage) };
                 }
             },
         );
         // Every indirect record goes through the gate: the count buffer's limit, and the most
         // groups a record may ask for. Their words share one buffer.
-        let records = active.iter().filter(|(d, _)| d.indirect.is_some()).count();
+        let records = active.iter().filter(|(d, _, _)| d.indirect.is_some()).count();
         let gate_out = if records > 0 { Some(self.gate_buffer(records)?) } else { None };
         let mut gates = 0usize;
         let mut wave_end = 0usize;
@@ -5120,7 +5173,7 @@ impl Metal {
         let mut bound_heaps: [Option<usize>; 2] = [None, None];
         let mut bound_static: Option<usize> = None;
         let mut last_heaps = None;
-        for (idx, &(d, barrier_before)) in active.iter().enumerate() {
+        for (idx, &(d, barrier_before, command_index)) in active.iter().enumerate() {
             let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
             let gated = if batch_gates {
                 if idx >= wave_end {
@@ -5133,7 +5186,7 @@ impl Metal {
                     }
                     if let Some(out) = &gate_out {
                         batch_records.clear();
-                        for &(bd, _) in &active[idx..end] {
+                        for &(bd, _, _) in &active[idx..end] {
                             if let Some(record) = bd.indirect {
                                 let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
                                 batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
@@ -5180,12 +5233,11 @@ impl Metal {
                 e.setComputePipelineState(&d.pipeline.0);
                 bound_pso = Some(pso_key);
             }
-            if set_if_changed(&mut last_heaps, heap_key(&d.heaps)) {
-                for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
-                    self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
-                }
+            let heaps = EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, command_index);
+            if set_if_changed(&mut last_heaps, heaps.key()) {
+                self.keep_heaps_for_buffer(cb, heaps, attached_heaps)?;
             }
-            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut bound_heaps, &mut bound_static);
+            self.bind_root_compute(&e, &d.root, heaps, d.pipeline.1.as_ref(), &mut bound_heaps, &mut bound_static);
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 e.useResource_usage(
                     ProtocolObject::from_ref(&*b.buf),
@@ -5242,7 +5294,7 @@ impl Metal {
         rects: &[ClearRect],
         set_on_queue: bool,
         order: Ordering<'_>,
-        attached_heaps: &mut Vec<*const Heap>,
+        attached_heaps: &mut Vec<usize>,
     ) -> Result<(), String> {
         let clip = |p, limit| usize::try_from(p).unwrap_or_default().min(limit);
         let (width, height) = (target.tex.width(), target.tex.height());
@@ -5281,13 +5333,14 @@ impl Metal {
             td.setHeight(max_height);
         }
         let scratch = Texture {
+            upload_birth: None,
             tex: self.dev.newTextureWithDescriptor(&td).ok_or("no rectangular clear texture")?,
             format: target.format,
             target_layers: 1,
             present_view: Default::default(),
             views: Default::default(),
         };
-        self.encode_render(
+        self.encode_render::<false>(
             cb,
             &RenderPass {
                 color: vec![ColorTarget { texture: &scratch, clear: Some(color) }],
@@ -5295,6 +5348,7 @@ impl Metal {
                 draws: vec![],
                 barrier_before: true,
             },
+            &[],
             set_on_queue,
             order,
             attached_heaps,
@@ -5319,13 +5373,14 @@ impl Metal {
         self.encode_blit(cb, &copies, order)
     }
 
-    fn encode_render(
+    fn encode_render<const SEALED: bool>(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         rp: &RenderPass<'_, Metal>,
+        sealed: &[SealedHeaps],
         set_on_queue: bool,
         order: Ordering<'_>,
-        attached_heaps: &mut Vec<*const Heap>,
+        attached_heaps: &mut Vec<usize>,
     ) -> Result<(), String> {
         // Attachments must agree in sample count. Their sizes may differ (a 1920x1080 colour
         // target over a 3840x2160 depth target in the title's story load): the console draws into
@@ -5549,12 +5604,13 @@ impl Metal {
         self.use_heaps_encoder(
             rp.draws
                 .iter()
-                .filter_map(|d| active_draw(d).map(|fb| (&d.heaps, d.heap_access, fb))),
+                .enumerate()
+                .filter_map(|(index, d)| active_draw(d).map(|fb| (EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, index), d.heap_access, fb))),
             true,
             |slice, usage, stage_bits| {
                 if let Some(ptr) = NonNull::new(slice.as_ptr().cast_mut()) {
                     let stages = render_stages(stage_bits);
-                    // SAFETY: `slice` holds live non-null `MTLResource` pointers retained by `Heap`.
+                    // SAFETY: the heap binding retains every resource pointer in `slice`.
                     unsafe { e.useResources_count_usage_stages(ptr, slice.len(), usage, stages) };
                 }
             },
@@ -5582,10 +5638,9 @@ impl Metal {
                 ONCE.call_once(|| eprintln!("metal: a draw whose pipeline and pass disagree about having targets is dropped"));
                 continue;
             }
-            if set_if_changed(&mut sent.heaps, heap_key(&d.heaps)) {
-                for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
-                    self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
-                }
+            let heaps = EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, k);
+            if set_if_changed(&mut sent.heaps, heaps.key()) {
+                self.keep_heaps_for_buffer(cb, heaps, attached_heaps)?;
             }
             if d.topology == Topology::Rectangles && !matches!(d.call, DrawCall::Arrays { .. }) {
                 return Err("rectangle output expansion requires a non-indexed draw".into());
@@ -5697,7 +5752,7 @@ impl Metal {
             if set_if_changed(&mut sent.scissor, scissor) {
                 e.setScissorRect(scissor);
             }
-            self.bind_root_render(&e, d, &mut sent.bound_heaps);
+            self.bind_root_render(&e, d, heaps, &mut sent.bound_heaps);
             let producer = producer_stages(d.pipeline.mesh.as_ref());
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 e.useResource_usage_stages(
@@ -6088,11 +6143,6 @@ fn set_if_changed<T: PartialEq + Copy>(last: &mut Option<T>, v: T) -> bool {
     }
     *last = Some(v);
     true
-}
-
-/// Which heaps a draw or dispatch reads, as addresses (0: none).
-fn heap_key(h: &Heaps<'_, Metal>) -> [usize; 2] {
-    [h.resource, h.sampler].map(|h| h.map_or(0, |h| std::ptr::from_ref(h) as usize))
 }
 
 /// The state one render encoder was last given ([`set_if_changed`]); a new encoder starts empty.
@@ -8298,7 +8348,7 @@ mod heap_set_tests {
             eprintln!("skipped: no residency sets on this system");
             return;
         };
-        let attaches = |heap: &Heap, attached_heaps: &mut Vec<*const Heap>| {
+        let attaches = |heap: &Heap, attached_heaps: &mut Vec<usize>| {
             let mut called = false;
             m.use_heap_cb(heap, attached_heaps, |_| called = true);
             assert_set_matches(heap);
@@ -8334,7 +8384,7 @@ mod heap_set_tests {
             return;
         }
         let q = m.create_queue().unwrap();
-        let attaches = |attached: &mut Vec<*const Heap>| {
+        let attaches = |attached: &mut Vec<usize>| {
             let mut called = false;
             m.use_heap_cb(&heap, attached, |_| called = true);
             called
