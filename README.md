@@ -135,6 +135,8 @@ It summarises the newest log: frame rate over time, refused shaders, dropped wor
 
 A connected Xbox, DualShock 4 or DualSense controller works while the window is in front.
 
+Mouse (experimental, #611): `BAREMETAL_MOUSE=1` gives the title a mouse. Click in the window to capture the cursor; F12 lets it go or takes it again. Losing focus lets it go too. `BAREMETAL_MOUSE=only` also removes the keyboard's stand-in pad, so the title sees only the keyboard and the mouse.
+
 ## How we work
 
 Tasks are issues; branch from `main` and open a pull request against `main`. The rules for merging, evidence, switches, docs and agents, and the commands to run before a pull request, are in [CONTRIBUTING.md](CONTRIBUTING.md). Agents read [AGENTS.md](AGENTS.md) first. Nothing from the title goes in this repository or to any outside service; `cargo xtask policy` enforces the file rules.
