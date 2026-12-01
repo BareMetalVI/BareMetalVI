@@ -1,9 +1,9 @@
 //! Let Metal completion drive fence progress, as Halfwave does with its completion worker (#627).
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread::{self, Thread};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const IDLE: u8 = 0;
 const FENCE: u8 = 1;
@@ -52,6 +52,35 @@ fn delay(mode: u8) -> Duration {
 
 pub(super) fn wait() {
     thread::park_timeout(delay(MODE.load(Ordering::Acquire)));
+}
+
+/// Checking for a wedged queue can walk every fence and read title memory. Keep it off the
+/// regular progress path between checks. The stuck threshold remains two seconds.
+pub(super) fn stuck_scan_due() -> bool {
+    if !enabled() {
+        return true;
+    }
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    take_scan(&mut last, Instant::now())
+}
+
+fn take_scan(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(100)) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+#[test]
+fn a_clear_stuck_scan_also_limits_the_next_check() {
+    let start = Instant::now();
+    let mut last = None;
+    assert!(take_scan(&mut last, start));
+    assert!(!take_scan(&mut last, start + Duration::from_millis(99)));
+    assert!(take_scan(&mut last, start + Duration::from_millis(100)));
+    assert!(!take_scan(&mut last, start + Duration::from_millis(101)));
 }
 
 #[test]
