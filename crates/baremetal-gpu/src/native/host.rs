@@ -5845,7 +5845,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let t_encode = t0.map(|_| std::time::Instant::now());
         let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
         #[cfg(target_os = "macos")]
-        let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
+        let texture_writes = if !super::textures::bake::record_sources()
+            || lists.iter().any(|list| list.writes_texture_memory)
+        {
+            super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds)
+        } else {
+            Vec::new()
+        };
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {

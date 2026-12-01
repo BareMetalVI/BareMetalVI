@@ -114,6 +114,11 @@ pub(crate) fn is_heap_draw(b: &Binding) -> bool {
         || b.ps_heap_access.as_ref().is_some_and(|a| a.unbounded)
 }
 
+pub(crate) fn record_sources() -> bool {
+    static RECORD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RECORD.get_or_init(|| baremetal_core::switches::TEXTURE_BAKE_RECORD.on())
+}
+
 fn is_root_cbv(b: &Binding, slot: usize) -> bool {
     let Ok(s) = u8::try_from(slot) else { return false };
     b.views.iter().any(|&(vs, vk)| vs == s && vk == crate::native::list::View::Cbv)
@@ -560,6 +565,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     }
 
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
+        if record_sources() && !list.may_bake {
+            return;
+        }
         for cmd in &list.cmds {
             match cmd {
                 Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } => {
@@ -597,7 +605,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 self.ensure_heap_draw_sources(&heap, &indices, &pipeline, draws, work);
             }
         }
-        BAKE_NS.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+        let nanos = since.elapsed().as_nanos() as u64;
+        BAKE_NS.fetch_add(nanos, Relaxed);
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::TextureBake, nanos);
     }
 
     /// Submission-sync pass (`BAREMETAL_BAKE_SOURCES`, on unless `0`): scans `lists` and any
