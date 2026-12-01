@@ -241,6 +241,53 @@ mod tests {
     }
 
     #[test]
+    fn emitted_stub_preserves_store_bytes_flags_and_marks_only_the_named_slot() {
+        use std::sync::atomic::{AtomicU8, AtomicUsize};
+
+        if !std::arch::is_x86_feature_detected!("avx") {
+            return;
+        }
+        let mut dest = [0_u8; 96];
+        let source = [0x41_u8; 32];
+        let slots = [const { AtomicU8::new(0) }; 3];
+        let chunks = [AtomicU8::new(0)];
+        let header = [
+            dest.as_mut_ptr() as usize,
+            dest.len(),
+            slots.as_ptr() as usize,
+            chunks.as_ptr() as usize,
+        ];
+        let cell = AtomicUsize::new(header.as_ptr() as usize);
+        let size = mem::page_size();
+        // SAFETY: one private test page, writable until all code is assembled.
+        let page = unsafe { mem::alloc(None, size, Protect::READ_WRITE) }.unwrap();
+        let base = page as usize;
+        let mut entry = vec![0x31, 0xc0, 0xf9, 0xc5, 0xfc, 0x10, 0x06]; // xor eax; stc; load ymm0
+        let at = base + entry.len();
+        let stub_at = base + 128;
+        let store = [0xc5, 0xfc, 0x11, 0x04, 0x07]; // store to [rdi+rax]
+        let stub = trampoline(&store, at, stub_at, &cell as *const _ as usize).unwrap();
+        jump(&mut entry, base, stub_at).unwrap();
+        entry.extend([0x0f, 0x92, 0xc0, 0xc5, 0xf8, 0x77, 0xc3]); // setc al; vzeroupper; ret
+        // SAFETY: both code bodies fit the page. The fixture jumps between them and
+        // returns with the C ABI. All referenced buffers and the map are live.
+        let carry = unsafe {
+            std::ptr::copy_nonoverlapping(entry.as_ptr(), page, entry.len());
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), page.add(128), stub.len());
+            mem::protect(page, size, Protect::READ_EXECUTE).unwrap();
+            mem::flush_icache(page, size);
+            let call: unsafe extern "C" fn(*mut u8, *const u8) -> u8 = std::mem::transmute(page);
+            let carry = call(dest.as_mut_ptr().add(32), source.as_ptr());
+            mem::release(page, size).unwrap();
+            carry
+        };
+        assert_eq!(carry, 1);
+        assert_eq!(dest[32..64], source);
+        assert_eq!(slots.map(|slot| slot.into_inner()), [0, 1, 0]);
+        assert_eq!(chunks.map(|chunk| chunk.into_inner()), [1]);
+    }
+
+    #[test]
     fn preserves_the_original_store_and_jumps_to_the_next_instruction() {
         let store = [0xc5, 0xfc, 0x11, 0x04, 0x07];
         let stub = trampoline(&store, 0x2000, 0x3000, 0x4100).unwrap();
