@@ -351,6 +351,8 @@ super::switches! {
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
+    TIMER_COMPLETION_WAKE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Wakes the host progress thread on Metal completion and polls less often for fences alone (#627)";
     TIMER_IDLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: the 1 ms host timer refreshes on every tick even when nothing is pending";
     TIMER_NONBLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,

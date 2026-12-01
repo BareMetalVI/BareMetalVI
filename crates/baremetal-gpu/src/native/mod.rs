@@ -64,6 +64,8 @@ pub mod shaders;
 pub mod silent;
 pub mod state;
 pub mod textures;
+#[cfg(target_os = "macos")]
+mod timer_wake;
 pub mod title;
 pub(crate) mod twin;
 #[cfg(target_os = "macos")]
