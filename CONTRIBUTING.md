@@ -67,7 +67,7 @@ Every switch is a row in the switch registry in `crates/baremetal-core`; [docs/s
 ### Docs
 
 1. One fact, one file. Pull requests do not append to diaries; investigation notes live in the issue. `docs/native-host.md` and `docs/native-host-2.md` are frozen (code comments still cite them).
-2. Status numbers (fps, crash rate, percentages) appear only in `docs/status.md`, written by `bench.sh`. The README links to it.
+2. Status numbers (fps, crash rate, percentages) appear only in `docs/status.md`, written by `bench.sh`. The README links to it. One exception: the README's progress table and badge, labelled as the maintainers' estimate, not a measurement.
 3. Code comments cite an issue number or a stable anchor, never a heading.
 4. Skills and the README may name only switches that are in the registry.
 
