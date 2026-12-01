@@ -5977,6 +5977,7 @@ fn untextured_srv(r: usize, buffer: bool, desc: Option<[u32; 10]>) -> String {
 
 #[test]
 fn compatible_placed_srv_survives_until_its_replacement_is_registered() {
+    use crate::object::This;
     let mut host = NativeHost::new(super::vertex_tests::Capture::default());
     host.keep_placed_srv = true;
     let heap_object = crate::descriptor::test_heap(false, 1);
