@@ -515,6 +515,8 @@ super::switches! {
         "Path to dxil.dll for the DXIL validator; default is the newest Windows Kits copy (Windows host only)";
     EXPORT_INTERLEAVED: Bool = "off", Shader, Diagnostic, Set,
         "Emits each pixel export store right after its value (the old order) to compare pictures";
+    GUESS_VERTEX_CONSTANT_TAIL: Bool = "on", Shader, KillSwitch, Number,
+        "Extends a guessed vertex shader's trailing root constants through consecutive scalar inputs";
     NO_CONSOLE_FLOW: Bool = "off", Shader, KillSwitch, Number,
         "Uses the upstream lowering alone, never the console-flow lowering; part of the shader cache key";
     NO_LOCKSTEP: Bool = "off", Shader, KillSwitch, Set,

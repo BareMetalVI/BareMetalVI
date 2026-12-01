@@ -215,4 +215,12 @@ jobs:
         run: cargo test --locked -p baremetal-rt
       - name: baremetal-metal tests
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p baremetal-metal -- --test-threads=1
+        # GitHub's macOS runners have a paravirtual GPU that fails most Metal calls and segfaults on
+        # binary archives and mesh pipelines (#665): build the tests there, run them on a real GPU.
+        run: |
+          if [ "$(sysctl -n kern.hv_vmm_present 2>/dev/null)" = 1 ]; then
+            echo "::notice::virtual machine (paravirtual GPU): baremetal-metal tests built, not run (#665)"
+            cargo test --locked -p baremetal-metal --no-run
+          else
+            cargo test --locked -p baremetal-metal -- --test-threads=1
+          fi
