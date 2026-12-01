@@ -229,6 +229,8 @@ pub struct Queue(
     /// Metal's hazard tracking cannot see those accesses: command buffers wait for the one before
     /// through this event (and encoders within one through a fence), counted by `.3`.
     /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
+    /// Without sets it counts only submissions that held their signals behind fills Metal would
+    /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
 );
@@ -491,7 +493,8 @@ fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, b
 
 impl Queue {
     /// The value the queue's order event has reached and the number of command buffers encoded
-    /// with it: equal when every one of them has finished (0 and 0 when the host does not order).
+    /// with it: equal when every one of them has finished (when the host does not order, 0 and 0
+    /// unless a submission held its signals, see `Queue`'s order event).
     pub fn order_state(&self) -> (u64, u64) {
         (self.2.signaledValue(), self.3.get())
     }

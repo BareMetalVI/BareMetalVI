@@ -6,6 +6,8 @@ use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
 
 #[derive(Default)]
 pub(in crate::native) struct Recording {
+    /// The value of every fence signal submitted (and not refused), in order (#486).
+    pub(in crate::native) signalled: RefCell<Vec<u64>>,
     textures: std::cell::Cell<usize>,
     writes: std::cell::Cell<u64>,
     replays: std::cell::Cell<u64>,
@@ -271,13 +273,14 @@ impl GraphicsBackend for Recording {
         if self.refuse_submits.get() {
             return Err(SubmitFailure::uncommitted("refused for the test"));
         }
-        if self.complete_on_submit.get() {
-            for (f, v) in work.signals {
-                f.set(f.get().max(*v));
+        for &(f, v) in work.signals {
+            self.signalled.borrow_mut().push(v);
+            if self.complete_on_submit.get() {
+                f.set(f.get().max(v));
             }
-            if !work.passes.is_empty() {
-                self.passes_submitted.set(self.passes_submitted.get() + 1);
-            }
+        }
+        if self.complete_on_submit.get() && !work.passes.is_empty() {
+            self.passes_submitted.set(self.passes_submitted.get() + 1);
         }
         Ok(())
     }

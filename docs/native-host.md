@@ -1656,8 +1656,9 @@ refused fills are re-encoded by the backend as a blit pass of the same command b
 so they land in the GPU's order — after the passes that ran, before the fence signals a waiter
 reads — where paying them on the CPU at submit time would let a waiting queue go on before this
 command buffer's earlier GPU passes have run, and a kept pass's own GPU fill could then overwrite
-a newer value the title wrote after seeing the CPU write. A blit fill always encodes (it needs no
-attachments or pipeline), so the re-encode cannot fail; copies are not re-encoded (a copy may have
+a newer value the title wrote after seeing the CPU write. A blit fill needs no attachments or
+pipeline, so only a command buffer that refuses a blit encoder fails the re-encode (#478); copies
+are not re-encoded (a copy may have
 partly run, and its source may have changed since). When a piece boundary stops later passes from
 ever being encoded (`next_piece` failed), their fills are attached to the last committed piece's
 `Owed` and paid from its completion handler — after that piece's GPU passes have run, whether it

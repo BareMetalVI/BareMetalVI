@@ -2520,6 +2520,11 @@ impl GraphicsBackend for Metal {
             }
             Order::new(&self.dev, fence_on_barrier)
         });
+        // An unordered queue's order event is raised only after held refused fills (below), which
+        // its next command buffer must follow (#478); until then the count is 0, no wait.
+        if !set_on_queue && queue.3.get() > 0 {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+        }
         let order = order.as_ref();
         // A pass that cannot be encoded must not take the submission's fence signals and
         // bottom-of-pipe value writes with it: the title's compute queues wait for those writes,
@@ -2534,9 +2539,9 @@ impl GraphicsBackend for Metal {
         // order — after the submission's earlier passes, before its fence signals — and a queue
         // waiting on the fence or polling the memory value must see it there. Paying it on the
         // CPU at submit time instead lets a waiting queue go on before this command buffer's
-        // earlier GPU passes have run. A blit fill always encodes (it needs no attachments or
-        // pipeline), so the re-encode cannot fail; copies are not re-encoded (a copy may have
-        // partly run, and its source may have changed since — see `Owed::of`).
+        // earlier GPU passes have run; a re-encode refused for want of a blit encoder is held for
+        // the completion handler (below, #478). Copies are not re-encoded (a copy may have partly
+        // run, and its source may have changed since — see `Owed::of`).
         let mut refused_fills: Vec<BlitOp<'_, Metal>> = Vec::new();
         fn take_fills<'a>(ops: &[BlitOp<'a, Metal>]) -> Vec<BlitOp<'a, Metal>> {
             ops.iter()
@@ -2633,13 +2638,22 @@ impl GraphicsBackend for Metal {
                 && n + 1 < work.passes.len()
             {
                 let piece = ((n + 1) / per) as u64;
-                // This piece's refused fills first, then its piece event (#80, GPU order).
-                if !refused_fills.is_empty() {
-                    let _ = self.encode_blit(&cb, &refused_fills, order);
+                // This piece's refused fills first, then its piece event (#80, GPU order); fills
+                // Metal will not re-encode hold it for the piece's completion (#478).
+                let held = !refused_fills.is_empty()
+                    && self.encode_blit(&cb, &refused_fills, order).is_err();
+                let owed = if held {
+                    let owed = Owed::of(Vec::new(), &work.passes[first..=n], 0);
+                    owed.attach_refund(
+                        std::mem::take(&mut refused_fills),
+                        vec![(event.clone(), piece)],
+                    );
+                    owed
+                } else {
                     refused_fills.clear();
-                }
-                cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
-                let owed = Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0);
+                    cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
+                    Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0)
+                };
                 // The trace names what this piece holds, not the whole submission.
                 let tinfo = self.trace_fails.then(|| {
                     let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
@@ -2699,24 +2713,33 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
-        if set_on_queue {
-            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
-        }
         // The refused passes' fills, in the GPU's order: after the passes that ran (the order
-        // fence above orders each encoder after the one before), before this command buffer's
-        // fence signals, which encode after this.
-        if !refused_fills.is_empty() {
-            let _ = self.encode_blit(&cb, &refused_fills, order);
+        // fence above orders each encoder after the one before), before the queue's order event
+        // and the fence signals, which a next command buffer may wait for alone (#478). If Metal
+        // refuses the re-encode, fills and events are held for the completion handler (`Owed`'s
+        // refund), none signalled on the GPU.
+        let held =
+            !refused_fills.is_empty() && self.encode_blit(&cb, &refused_fills, order).is_err();
+        if set_on_queue && !held {
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let mut events = Vec::with_capacity(work.signals.len() + 1);
         if set_on_queue {
             events.push((queue.2.clone(), queue.3.get()));
+        } else if held {
+            // An unordered queue: its next command buffer waits for this order event, which the
+            // handler raises after the fills (see the top, #478).
+            let n = queue.3.get() + 1;
+            queue.3.set(n);
+            events.push((queue.2.clone(), n));
         }
         for (f, v) in work.signals {
             match f.encode_signal(&self.dev, *v) {
                 Ok(pairs) => {
                     for (ev, raw) in pairs {
-                        cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                        if !held {
+                            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                        }
                         events.push((ev, raw));
                     }
                 }
@@ -2731,7 +2754,16 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
-        let owed = std::sync::Arc::new(Owed::of(events, &work.passes[first..], work.signals.len()));
+        let owed = if held {
+            // Only in the refund, so a failed command buffer's recovery writes the fills first;
+            // the refund's payment logs the signals, the recovery's line none.
+            let owed = Owed::of(Vec::new(), &work.passes[first..], 0);
+            owed.attach_refund(std::mem::take(&mut refused_fills), events);
+            owed
+        } else {
+            Owed::of(events, &work.passes[first..], work.signals.len())
+        };
+        let owed = std::sync::Arc::new(owed);
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
         // Diagnostics (`BAREMETAL_TRACE_INDIRECT_GPU`): the group counts of indirect dispatches as
         // the GPU left them, read when the command buffer completes, by pipeline name.
@@ -2832,6 +2864,9 @@ impl GraphicsBackend for Metal {
                 }
                 owed.recover();
             }
+            // Fills the GPU could not take, then the events behind them, failed or not (#478).
+            owed.completed.store(true, std::sync::atomic::Ordering::Release);
+            owed.pay_refund();
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
@@ -3440,7 +3475,8 @@ pub(crate) struct Owed {
     /// What is paid once the GPU has run this command buffer's passes, failed or not (#80, #10):
     /// the fills of later passes a piece boundary stopped from ever being encoded, then the
     /// events the submission's last piece would have raised (its fence signals and queue order
-    /// event). On the console they ran after this command buffer's passes; paying them in the
+    /// event); or refused passes' fills Metal would not re-encode, then the events held behind
+    /// them (#478). On the console they ran after this command buffer's passes; paying them in the
     /// completion handler keeps that order, where paying at submit time would let a waiter go on
     /// first. Attached after the commit (the failure is known when the next piece fails to
     /// start), hence the mutex; an attach after the completion pays what is there at once, which
@@ -3560,7 +3596,7 @@ impl Owed {
         static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
             tracing::warn!(
-                "metal: paid {} value writes and {} signals of passes a piece boundary stopped from encoding, after the GPU's earlier passes",
+                "metal: paid {} value writes and {} signals the GPU could not take (a piece boundary or a refused re-encode), after its earlier passes",
                 refund.fills.len(),
                 refund.events.len()
             );
@@ -4079,6 +4115,14 @@ fn cap_label_str(mut s: String) -> String {
     s
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Tests: which of this thread's next blit passes are refused, as when the command buffer
+    /// gives no blit encoder: bit 0 the next, bit 1 the one after, and so on (a refused pass's
+    /// fills re-encoded count as a blit pass).
+    static REFUSE_BLITS: Cell<u64> = const { Cell::new(0) };
+}
+
 impl Metal {
     /// A pipeline's name (`name_pipeline`), or its address.
     fn pipe_name(&self, k: usize) -> String {
@@ -4127,6 +4171,10 @@ impl Metal {
         };
         if !ops.iter().any(nonzero) {
             return Ok(());
+        }
+        #[cfg(test)]
+        if REFUSE_BLITS.with(|r| r.replace(r.get() >> 1) & 1 != 0) {
+            return Err("no blit encoder (test)".to_string());
         }
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
             let n = ops.iter().filter(|o| nonzero(o)).count();
@@ -6604,6 +6652,322 @@ mod owed_tests {
         assert_eq!(q.3.get(), order, "the queue's order value moved for a submission that never committed");
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[], signals: &[(&fence, 1)] }).unwrap();
         assert!(m.wait(&fence, 1, 5000), "the next submission of the queue was held");
+    }
+
+    /// A refused pass's fills are re-encoded in its command buffer (#80) before the queue's order
+    /// event is raised (#478): the queue's next command buffer waits for nothing but that event,
+    /// and an event signal covers only the work encoded before it. So once the order event has
+    /// reached the submission's value, the whole fill has landed. With the event signalled before
+    /// the fill, it was reached while the 64 MiB fill still ran.
+    #[test]
+    fn a_refused_pass_fills_land_before_the_queue_order_event() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap();
+        const BIG: usize = 64 << 20;
+        let region = Region::new(BIG + page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let q = m.create_queue().unwrap();
+        q.1.set(true); // as with the pool's residency set: the order event is in play
+        let fence = m.create_fence(0).unwrap();
+        let passes = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&buf, region.ptr as *const u8),
+            len: BIG,
+            value: 7,
+        }])];
+        REFUSE_BLITS.with(|r| r.set(0b1));
+        let failed = m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &[(&fence, 1)],
+            },
+        );
+        REFUSE_BLITS.with(|r| r.set(0));
+        let failed = failed.unwrap_err();
+        assert!(failed.committed);
+        assert_eq!(failed.refused, [0], "the blit pass was refused");
+        // What the queue's next command buffer waits for: as soon as it is reached, the fill's
+        // last word is read.
+        let value = q.3.get();
+        let start = std::time::Instant::now();
+        while q.2.signaledValue() < value {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "the order event was never raised"
+            );
+            std::hint::spin_loop();
+        }
+        // SAFETY: inside the region; the GPU wrote it before raising the order event.
+        let last = unsafe { region.ptr.add(BIG - 1).read_volatile() };
+        assert_eq!(
+            last, 7,
+            "the order event was raised before the refused pass's fill landed"
+        );
+        assert!(m.wait(&fence, 1, 5000), "the fence signal still landed");
+        // SAFETY: inside the region; the GPU is done with it.
+        let bytes = unsafe { std::slice::from_raw_parts(region.ptr, BIG) };
+        assert!(
+            bytes.iter().step_by(4096).all(|&b| b == 7),
+            "the refused pass's fill was re-encoded"
+        );
+    }
+
+    /// A refused pass's fills whose re-encode Metal refuses too (no blit encoder for the command
+    /// buffer, again) are not lost: the queue's order event and the fence signals are held off the
+    /// GPU, and the completion handler writes the fills on the CPU after the command buffer's
+    /// passes have run, then raises them. Signalled on the GPU anyway, the fence and the order
+    /// event were reached with the fill never written.
+    #[test]
+    fn a_refused_pass_fills_that_cannot_be_re_encoded_are_paid_before_the_signals() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap();
+        let len = page_size();
+        let region = Region::new(2 * len, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let q = m.create_queue().unwrap();
+        q.1.set(true); // as with the pool's residency set: the order event is in play
+        let fence = m.create_fence(0).unwrap();
+        let passes = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&buf, region.ptr as *const u8),
+            len,
+            value: 7,
+        }])];
+        REFUSE_BLITS.with(|r| r.set(0b11)); // the pass, then its fills' re-encode
+        let failed = m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &[(&fence, 1)],
+            },
+        );
+        REFUSE_BLITS.with(|r| r.set(0));
+        let failed = failed.unwrap_err();
+        assert!(failed.committed);
+        assert_eq!(failed.refused, [0], "the blit pass was refused");
+        let value = q.3.get();
+        let start = std::time::Instant::now();
+        while q.2.signaledValue() < value {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "the order event was never raised"
+            );
+            std::hint::spin_loop();
+        }
+        // SAFETY: inside the region; written before the order event was raised.
+        let first = unsafe { region.ptr.read_volatile() };
+        assert_eq!(
+            first, 7,
+            "the order event was raised with the refused pass's fill never written"
+        );
+        assert!(m.wait(&fence, 1, 5000), "the fence signal still landed");
+        // SAFETY: inside the region; written before the fence was raised.
+        let bytes = unsafe { std::slice::from_raw_parts(region.ptr, len) };
+        assert!(
+            bytes.iter().all(|&b| b == 7),
+            "the fence was raised with the refused pass's fill never written"
+        );
+    }
+
+    /// The same at a piece boundary of a split submission: a refused pass's fills whose re-encode
+    /// is refused hold the piece event, which releases the next piece; the piece's completion
+    /// writes them, then raises it. Signalled on the GPU anyway, the next piece and the fence
+    /// went on with the fill never written.
+    #[test]
+    fn a_piece_refused_fills_that_cannot_be_re_encoded_are_paid_before_the_piece_event() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap().with_passes_per_buffer(1);
+        let len = page_size();
+        let region = Region::new(2 * len, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        q.1.set(true);
+        let fence = m.create_fence(0).unwrap();
+        let passes = [
+            Pass::Blit(vec![BlitOp::Fill {
+                dst: (&buf, at(0)),
+                len,
+                value: 7,
+            }]),
+            Pass::Blit(vec![BlitOp::Fill {
+                dst: (&buf, at(len)),
+                len,
+                value: 9,
+            }]),
+        ];
+        REFUSE_BLITS.with(|r| r.set(0b11)); // the first pass, then its fills' re-encode
+        let failed = m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &[(&fence, 1)],
+            },
+        );
+        REFUSE_BLITS.with(|r| r.set(0));
+        let failed = failed.unwrap_err();
+        assert!(failed.committed);
+        assert_eq!(failed.refused, [0], "the first blit pass was refused");
+        assert!(m.wait(&fence, 1, 5000), "the fence signal still landed");
+        // SAFETY: inside the region; written before the fence was raised.
+        let bytes = unsafe { std::slice::from_raw_parts(region.ptr, 2 * len) };
+        assert!(
+            bytes[..len].iter().all(|&b| b == 7),
+            "the next piece went on with the refused pass's fill never written"
+        );
+        assert!(bytes[len..].iter().all(|&b| b == 9), "the next piece ran");
+    }
+
+    /// A refused pass's fills re-encoded after a kept blit pass land after it (the re-encode waits
+    /// on the order fence): where both write, the refused pass's later value stays. A guard of the
+    /// re-encode's path behind a kept pass: on an M-series GPU it also passed with that wait
+    /// taken out (Metal kept the two blit encoders in order on its own).
+    #[test]
+    fn a_refused_pass_fills_land_after_a_kept_blit_pass_before_it() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap();
+        const BIG: usize = 64 << 20;
+        let region = Region::new(BIG + page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        q.1.set(true);
+        let fence = m.create_fence(0).unwrap();
+        let passes = [
+            Pass::Blit(vec![BlitOp::Fill {
+                dst: (&buf, at(0)),
+                len: BIG,
+                value: 5,
+            }]),
+            Pass::Blit(vec![BlitOp::Fill {
+                dst: (&buf, at(BIG - 4096)),
+                len: 4096,
+                value: 7,
+            }]),
+        ];
+        REFUSE_BLITS.with(|r| r.set(0b10)); // the second pass only; its fills' re-encode is kept
+        let failed = m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &[(&fence, 1)],
+            },
+        );
+        REFUSE_BLITS.with(|r| r.set(0));
+        let failed = failed.unwrap_err();
+        assert!(failed.committed);
+        assert_eq!(failed.refused, [1], "the second blit pass was refused");
+        assert!(m.wait(&fence, 1, 5000), "the fence signal landed");
+        // SAFETY: inside the region; the GPU is done with it.
+        let bytes = unsafe { std::slice::from_raw_parts(region.ptr, BIG) };
+        assert!(
+            bytes[..BIG - 4096].iter().step_by(4096).all(|&b| b == 5),
+            "the kept pass ran"
+        );
+        assert!(
+            bytes[BIG - 4096..].iter().all(|&b| b == 7),
+            "the re-encoded fill ran after the kept pass"
+        );
+    }
+
+    /// On a queue the host does not order (no residency sets), held fills still come before the
+    /// queue's next command buffer: Metal's hazard tracking orders it after the GPU work of the
+    /// one that held them, not after that one's completion handler writes them, so it waits for
+    /// the queue's order event, which the handler raises after the fills. Without that wait the
+    /// next command buffer read the word before the fill, and the fill then overwrote the newer
+    /// value it wrote. Held by the last command buffer, then at a piece boundary (the piece
+    /// event, which the later pieces wait for).
+    #[test]
+    fn held_fills_land_before_the_next_command_buffer_of_an_unordered_queue() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        for split in [false, true] {
+            let m = Metal::new()
+                .unwrap()
+                .with_passes_per_buffer(usize::from(split));
+            const BIG: usize = 16 << 20;
+            let region = Region::new(BIG + 3 * page_size(), None).unwrap();
+            let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+            // SAFETY: inside the region.
+            let at = |o: usize| unsafe { region.ptr.add(o) };
+            let (word, copy, other) = (BIG, BIG + page_size(), BIG + 2 * page_size());
+            let q = m.create_queue().unwrap();
+            q.1.set(false); // no residency sets: only Metal's hazard tracking orders the queue
+            let fill = |o: usize, len: usize, value: u8| BlitOp::Fill {
+                dst: (&buf, at(o) as *const u8),
+                len,
+                value,
+            };
+            for round in 0..10 {
+                // SAFETY: inside the region; the GPU is done with it.
+                unsafe { std::ptr::write_bytes(region.ptr, 0, region.len) };
+                let (a, b) = (m.create_fence(0).unwrap(), m.create_fence(0).unwrap());
+                let held = [
+                    Pass::Blit(vec![fill(0, BIG, 5)]),
+                    Pass::Blit(vec![fill(word, 4096, 7)]),
+                    Pass::Blit(vec![fill(other, 16, 1)]),
+                ];
+                // The second pass and its fills' re-encode are refused: in one command buffer
+                // the re-encode comes after the third pass, in pieces before it.
+                REFUSE_BLITS.with(|r| r.set(if split { 0b0110 } else { 0b1010 }));
+                let failed = m.submit_passes(
+                    &q,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &held,
+                        signals: &[(&a, 1)],
+                    },
+                );
+                REFUSE_BLITS.with(|r| r.set(0));
+                assert_eq!(
+                    failed.unwrap_err().refused,
+                    [1],
+                    "split {split}: the second pass was refused"
+                );
+                // The queue's next command buffer reads the word, then writes a newer value.
+                let next = [
+                    Pass::Blit(vec![BlitOp::Copy {
+                        src: (&buf, at(word) as *const u8),
+                        dst: (&buf, at(copy) as *const u8),
+                        len: 4096,
+                    }]),
+                    Pass::Blit(vec![fill(word, 4096, 9)]),
+                ];
+                m.submit_passes(
+                    &q,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &next,
+                        signals: &[(&b, 1)],
+                    },
+                )
+                .unwrap();
+                assert!(
+                    m.wait(&a, 1, 5000),
+                    "split {split} round {round}: the held fence signal landed"
+                );
+                assert!(
+                    m.wait(&b, 1, 5000),
+                    "split {split} round {round}: the next submission ran"
+                );
+                // A late completion handler of the first command buffer would write the word now.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                // SAFETY: inside the region; the GPU is done with it.
+                let (read, last) = unsafe { (at(copy).read_volatile(), at(word).read_volatile()) };
+                assert_eq!(
+                    read, 7,
+                    "split {split} round {round}: the next command buffer read the word before the held fill"
+                );
+                assert_eq!(
+                    last, 9,
+                    "split {split} round {round}: the held fill overwrote the next command buffer's value"
+                );
+            }
+        }
     }
 
     /// A piece of a split submission that the GPU fails (here one the test drops: its passes and
