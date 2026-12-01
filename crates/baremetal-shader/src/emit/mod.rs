@@ -222,6 +222,7 @@ mod bitcode;
 mod bvh_tests;
 #[cfg(test)]
 mod bvh_no_hit_tests;
+mod bvh_visibility;
 mod container;
 pub(crate) use container::{SigElement as TestSigElement, signature as test_signature};
 #[cfg(test)]
@@ -803,32 +804,6 @@ fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptO
     result.map_err(|failure| failure.error)
 }
 
-// Some containers carry the program's name in debug data. Restrict name matching to
-// parsed parts so trailing bytes cannot opt an unrelated program into a fallback.
-fn contains_program_name(container: &Container<'_>, name: &[u8]) -> bool {
-    container.parts.iter().any(|part| part.data.windows(name.len()).any(|w| w == name))
-}
-
-/// Shadow trace passes write a packed occlusion result rather than surface
-/// attributes (#54). The compute-pieces API drops debug names, so match
-/// the code digests of the two variants that set bit 15 in each stored ray
-/// entry after reaching a hit. The digests cover the code and survive
-/// reconstruction with a different root signature or metadata.
-fn is_shadow_trace(c: &Container<'_>, native: &NativeProgram) -> bool {
-    if native.stage != HwStage::Cs {
-        return false;
-    }
-    if contains_program_name(c, b"CS_RaytraceShadows_") {
-        return true;
-    }
-    let expected = match native.code.len() {
-        11_176 => 0xe8f1_c7c7_9c08_c0d8_e730_989f_59ff_cdb5,
-        8_000 => 0x6a50_c054_de47_8db6_2482_c0b8_27d7_abb0,
-        _ => return false,
-    };
-    u128::from_be_bytes(container::md5(&native.code)) == expected
-}
-
 /// The atlas kernels take the min/max of their lanes' grid cells, OR their
 /// light masks, and shade only each lane's own set. The two kernels share
 /// the same group size and have no LDS. Pin the code so unrelated kernels
@@ -884,7 +859,8 @@ fn emit_kept(
     let options = Options {
         shadow_occlusion: options.bvh_no_hit
             && options.shadow_occlusion
-            && is_shadow_trace(c, native),
+            && native.stage == HwStage::Cs
+            && bvh_visibility::writes_occlusion(p, st),
         particle_local_waves: false,
         ..options
     };
