@@ -1697,8 +1697,8 @@ fn check_present_order(held: bool) {
 #[test]
 fn a_target_the_host_cannot_make_does_not_shift_the_ones_after_it() {
     let Some(pool) = pool(9201, 4) else { return };
-    // 12 (R16G16B16A16_UINT) has no host texture; 28 is R8G8B8A8_UNORM.
-    let gone = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 12, Swizzle::SW_64KB_R_X.0, 1);
+    // 88 (B8G8R8X8_UNORM) has no host texture; 28 is R8G8B8A8_UNORM.
+    let gone = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 88, Swizzle::SW_64KB_R_X.0, 1);
     let good = crate::resource::test_texture_at(pool.va(0x2000), (16, 16), 1, 28, Swizzle::SW_64KB_R_X.0, 1);
     // Two view handles, 64 bytes apart, as a title's own descriptor memory holds them.
     let mut slots = vec![0u64; 16];
@@ -2095,7 +2095,7 @@ fn a_render_target_view_selects_its_mip_and_slice() {
                 [28, 5, 2, 0, 1, 0], // Out-of-range mip.
                 [28, 5, 0, 2, 1, 0], // Out-of-range slice.
                 [28, 5, 0, 0, 0, 0], // Empty array view.
-                [28, 5, 0, 0, 2, 0], // Unsupported layered view.
+                [28, 5, 0, 0, 3, 0], // Array range extends past the texture.
                 [28, 5, 0, 0, 1, 1], // Unsupported plane.
                 [28, 2, 0, 0, 0, 0], // 1D view of a 2D resource.
                 [28, 6, 0, 0, 0, 0], // Multisampled view of a single-sampled resource.
@@ -2738,6 +2738,171 @@ fn check_rectangular_color_clear(
         }).expect("Metal title");
         println!("DXGI {view_format}, {name}: {} changed / {} preserved in view, adjacent subresources unchanged", required.len(), 12 - required.len());
     }
+}
+
+#[test]
+fn layered_rtv_clears_only_the_selected_uint_view_of_typeless_storage() {
+    use crate::list::Rect;
+    let pool = pool(9593, 16).expect("Metal device and generated texture pool");
+    let mut slots = [0u64; 16];
+    let handle = slots.as_mut_ptr() as u64;
+    let resource = crate::resource::test_texture_array_at(
+        pool.va(0), (8, 8), 2, 3, 39, Swizzle::LINEAR.0, 1,
+    );
+    let key = resource as usize;
+    let clear_color = [91.0, 0.0, 0.0, 0.0];
+    let rect = Rect { left: 1, top: 0, right: 2, bottom: 1 };
+    for (array_size, rect_count) in [(2, 0), (u32::MAX, 1)] {
+        with_title(|title| {
+            let texture = title.texture_of(key).unwrap();
+            for layer in 0..3 {
+                for mip in 0..2 {
+                    let w = 8 >> mip;
+                    let initial = (layer as u32 + 1).to_ne_bytes().repeat(w * w);
+                    title.host.backend.upload_texture(&texture, mip, layer, &initial, w * 4, 0);
+                }
+            }
+        }).unwrap();
+        let desc = [42, 5, 1, 1, array_size, 0];
+        crate::descriptor::create_rtv(std::ptr::null(), resource, &desc, handle);
+        let list = crate::list::test_list(false, std::ptr::null());
+        glue::targets(list, &[handle], 0);
+        with_list(list, |_, l| {
+            assert!(l.targets_ready);
+            assert_eq!(l.targets.color, [Format::R32Uint]);
+        }).unwrap();
+        let clear = slot::<extern "system" fn(This, u64, *const [f32; 4], u32, *const Rect)>(list, 0x1a0);
+        clear(list, handle, &clear_color, rect_count, &rect);
+        run_title_list(list);
+        with_title(|title| {
+            let texture = title.texture_of(key).unwrap();
+            for layer in 0..3 {
+                for mip in 0..2 {
+                    let w = 8 >> mip;
+                    let mut data = vec![0; w * w * 4];
+                    title.host.backend.read_texture(&texture, mip, layer, &mut data, w * 4, 0);
+                    for (index, pixel) in data.as_chunks::<4>().0.iter().enumerate() {
+                        let expected = if mip == 1 && layer >= 1 && (rect_count == 0 || index == 1) {
+                            91
+                        } else {
+                            layer as u32 + 1
+                        };
+                        assert_eq!(u32::from_ne_bytes(*pixel), expected, "mip {mip}, layer {layer}, pixel {index}");
+                    }
+                }
+            }
+        }).unwrap();
+    }
+}
+
+#[test]
+fn unordered_clear_keeps_pixels_outside_the_requested_mip_slices_and_rect() {
+    use crate::list::Rect;
+    let pool = pool(9594, 16).expect("Metal device and generated texture pool");
+    let mut slots = [0u64; 4];
+    let handle = slots.as_mut_ptr() as u64;
+    let cases = [
+        (4, 1, 28), (5, 1, 28), (4, 0, 28),
+        (4, 1, 42), (5, 1, 42), (4, 0, 42), (5, 0, 42),
+        (4, 1, 43),
+    ];
+    for (flags, rect_count, format) in cases {
+        // Neither the unsigned nor the signed value can survive an f32 round trip.
+        let (method, color, cleared) = if matches!(format, 42 | 43) {
+            let value = 0xf000_0001u32;
+            (0x1a8, [value, 0, 0, 0], value.to_ne_bytes())
+        } else {
+            (0x1b0, [1f32, 0., 0., 1.].map(f32::to_bits), [255, 0, 0, 255])
+        };
+        let resource = crate::resource::test_texture_array_at(
+            pool.va(0), (8, 8), 2, 3, format, Swizzle::LINEAR.0, flags,
+        );
+        let key = resource as usize;
+        with_title(|title| {
+            let texture = title.texture_of(key).unwrap();
+            // Model data written by an earlier GPU operation. A new UAV-only
+            // texture would still take its first upload from title memory.
+            title.sync_dirty();
+            title.gpu_written(key);
+            for layer in 0..3 {
+                for mip in 0..2 {
+                    let w = 8 >> mip;
+                    let initial = [17, layer as u8, mip as u8, 255].repeat(w * w);
+                    title.host.backend.upload_texture(&texture, mip, layer, &initial, w * 4, 0);
+                }
+            }
+        }).unwrap();
+        let desc = [format, 5, 1, 1, 2, 0, 0, 0, 0, 0];
+        crate::descriptor::create_uav(std::ptr::null(), resource, std::ptr::null(), &desc, handle);
+        let list = crate::list::test_list(false, std::ptr::null());
+        let clear = slot::<extern "system" fn(This, u64, u64, This, *const [u32; 4], u32, *const Rect)>(list, method);
+        let mut rect = Rect { left: 1, top: 0, right: 2, bottom: 1 };
+        clear(list, 0, handle, resource, &color, rect_count, &rect);
+        rect.left = 0;
+        std::hint::black_box(rect);
+        run_title_list(list);
+        with_title(|title| {
+            let texture = title.texture_of(key).unwrap();
+            for layer in 0..3 {
+                for mip in 0..2 {
+                    let w = 8 >> mip;
+                    let mut data = vec![0; w * w * 4];
+                    title.host.backend.read_texture(&texture, mip, layer, &mut data, w * 4, 0);
+                    for (index, pixel) in data.as_chunks::<4>().0.iter().enumerate() {
+                        let expected = if mip == 1 && layer >= 1 && (rect_count == 0 || index == 1) {
+                            cleared
+                        } else {
+                            [17, layer as u8, mip as u8, 255]
+                        };
+                        assert_eq!(*pixel, expected, "format {format}, flags {flags}, mip {mip}, layer {layer}, pixel {index}");
+                    }
+                }
+            }
+        }).unwrap();
+        slot::<extern "system" fn(This) -> u32>(list, 0x10)(list);
+        slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource);
+    }
+}
+
+#[test]
+fn depth_clear_and_draw_binding_share_the_dsv_mip_and_slice() {
+    let pool = pool(9595, 16).expect("Metal device and generated texture pool");
+    let mut slots = [[0u64; 16]; 4];
+    let resource = crate::resource::test_texture_array_at(
+        pool.va(0), (8, 8), 2, 2, 20, Swizzle::LINEAR.0, 2,
+    );
+    let list = crate::list::test_list(false, std::ptr::null());
+    let mut views = Vec::new();
+    for (index, slot) in slots.iter_mut().enumerate() {
+        let (mip, slice) = ((index / 2) as u32, (index % 2) as u32);
+        let desc = [20, 4, 0, mip, slice, 1];
+        let handle = slot.as_mut_ptr() as u64;
+        crate::descriptor::create_dsv(std::ptr::null(), resource, &desc, handle);
+        views.push((handle, (mip, slice)));
+        glue::clear_dsv(list, handle, 3, 0.125 * (index + 1) as f32, index as u8, 0);
+    }
+    let (selected, _) = views[3];
+    glue::targets(list, &[], selected);
+    glue::clear_dsv(list, selected, 1, 0.875, 0, 0);
+    with_list(list, |_, l| {
+        assert!(l.targets_ready);
+        assert_eq!(l.targets.depth, Some(Format::D32FloatS8));
+        let [.., super::super::list::Cmd::Clear { depth: Some((cleared, _, _)), .. }] = l.list.cmds.as_slice() else {
+            panic!("the non-base DSV needs a clear");
+        };
+        assert!(std::rc::Rc::ptr_eq(cleared, l.list.depth_target().unwrap()));
+    }).unwrap();
+    run_title_list(list);
+    with_title(|title| {
+        for (index, (handle, (mip, _))) in views.into_iter().enumerate() {
+            let (texture, _) = title.depth_target_of(crate::descriptor::dsv_record(handle).unwrap()).unwrap();
+            let w = 8 >> mip;
+            let mut readback = vec![0; w * w * 4];
+            assert_eq!(title.host.backend.debug_read_depth(&texture, &mut readback), Some(4));
+            let expected = if index == 3 { 0.875 } else { 0.125 * (index + 1) as f32 };
+            assert!(readback.as_chunks::<4>().0.iter().all(|p| f32::from_ne_bytes(*p) == expected));
+        }
+    }).unwrap();
 }
 
 /// Closes title list `list`, submits it and waits for the GPU to run it.
