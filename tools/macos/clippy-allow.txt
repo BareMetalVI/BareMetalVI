@@ -36,5 +36,3 @@ private_interfaces
 unused_unsafe
 clippy::duplicated_attributes
 function_casts_as_integer
-clippy::manual_range_patterns
-clippy::identity_op

@@ -2463,11 +2463,10 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
-    #[cfg(target_os = "macos")]
-    if !this.is_null() && object::refs(this) == 1 {
+    object::release_boxed_with::<Resource>(this, |_| {
+        #[cfg(target_os = "macos")]
         crate::native::glue::resource_released(this);
-    }
-    object::release_boxed::<Resource>(this)
+    })
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.

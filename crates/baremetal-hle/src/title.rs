@@ -613,13 +613,17 @@ pub mod arm64 {
     /// does nothing before an image is loaded.
     ///
     /// # Safety
-    /// `this` is a live object of ours whose first word is such a table pointer, in writable memory.
+    /// `this` is a live object of ours whose first word is such a table pointer, kept in an `AtomicPtr`
+    /// (or inside an `UnsafeCell`): the store here goes through a shared pointer and may race other
+    /// threads' reads.
     pub unsafe fn expose_object(this: *const (), len: usize, area: &'static str) {
         use std::sync::atomic::{AtomicPtr, Ordering};
         if !baremetal_rt::is_loaded() {
             return;
         }
-        // SAFETY: the first word is a pointer-sized table pointer.
+        // SAFETY: the caller's word, an `AtomicPtr` by contract. The GPU crate's `Object` and
+        // `xgameruntime::Object` keep it so; GameInput's objects, XG's computer and the ACP do not
+        // yet (a `&'static` table: #657).
         let word = unsafe { &*this.cast::<AtomicPtr<*const ()>>() };
         let raw = word.load(Ordering::Acquire).cast_const();
         if is_bridged(raw) {
