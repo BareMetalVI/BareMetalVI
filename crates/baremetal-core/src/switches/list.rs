@@ -388,7 +388,7 @@ super::switches! {
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge)";
     TEXTURE_WRITE_WATCH: String = "off", Gpu, Experimental, Value,
-        "Value 1 tracks completed texture writes and uploads dirty row bands. Value check counts event and probe overlap (Refs #128, expires 2026-12-15)";
+        "1 tracks completed writes and uploads dirty texture rows. check counts event and probe overlap (#128, expires 2026-12-15)";
     TIMER_COMPLETION_WAKE: Bool = "off", Gpu, Experimental, OnlyOne,
         "Wakes the host progress thread on Metal completion and polls less often for fences alone (#627)";
     TIMER_IDLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
