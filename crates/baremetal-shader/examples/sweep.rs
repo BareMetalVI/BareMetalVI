@@ -37,6 +37,7 @@ fn main() {
     options.barrier_fence = baremetal_shader::emit::BarrierFence::from_switch(std::env::var("BAREMETAL_BARRIER_FENCE").ok().as_deref())
         .unwrap_or_else(|e| panic!("BAREMETAL_BARRIER_FENCE: {e}"));
     options.bvh_no_hit = !baremetal_core::switches::BVH_BUILDER.on();
+    options.particle_local_waves = baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on();
     options.shadow_occlusion = baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on();
     options.lds_bounds = baremetal_core::switches::LDS_BOUNDS.on();
     while let Some(a) = args.next() {
