@@ -4449,6 +4449,7 @@ const BUSY_RECHECK: u64 = 8;
 pub const MIN_TEXTURE_BUDGET: u64 = 1536 << 20;
 
 /// Host texture copy limit in bytes. Unset, `auto`, or an invalid override uses physical RAM.
+#[cfg(target_os = "macos")]
 pub(super) fn texture_budget(var: Option<&str>, physical_memory: u64) -> u64 {
     let auto_gib = match physical_memory >> 30 {
         64.. => 8,
