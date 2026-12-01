@@ -17,7 +17,10 @@ fn mib(b: u64) -> u64 {
 pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     tracing::info!("memory by kind: pools: {}", pools(&title.host));
     tracing::info!("memory by kind: blank textures: {}", blank(title));
-    tracing::info!("memory by kind: views: {}", crate::descriptor::with_views(census));
+    tracing::info!(
+        "memory by kind: views: {}",
+        crate::descriptor::with_views(census)
+    );
 }
 
 /// The title's pools: their bytes, the bytes the title shows the host now (each once), and their
@@ -32,10 +35,16 @@ fn pools<B: DescriptorBackend>(host: &NativeHost<B>) -> String {
     }
     let pool_bytes: u64 = bases.values().map(|&(_, len)| len as u64).sum();
     let shown_bytes: u64 = shown.into_values().map(|r| union_bytes(r) as u64).sum();
-    let resident: u64 = bases.values().map(|&(base, len)| resident_bytes(base, len)).sum();
+    let resident: u64 = bases
+        .values()
+        .map(|&(base, len)| resident_bytes(base, len))
+        .sum();
     format!(
         "{} mapped ({} MiB), {} MiB shown by the title, {} MiB in memory",
-        bases.len(), mib(pool_bytes), mib(shown_bytes), mib(resident),
+        bases.len(),
+        mib(pool_bytes),
+        mib(shown_bytes),
+        mib(resident),
     )
 }
 
@@ -50,7 +59,11 @@ fn blank<B: PresentBackend + DescriptorBackend>(title: &Title<B>) -> String {
             bytes += t.info.size as u64;
         }
     }
-    format!("blank at their last upload {count} ({} MiB host, {} MiB title)", mib(host), mib(bytes))
+    format!(
+        "blank at their last upload {count} ({} MiB host, {} MiB title)",
+        mib(host),
+        mib(bytes)
+    )
 }
 
 /// The view table's entries by kind, the free ones, and of the views of memory (`Placed`, kept
@@ -81,11 +94,31 @@ fn census(list: &[(View, u32)], free: usize) -> String {
         };
         kinds[k] += 1;
     }
-    let spread: Vec<String> = words.iter().enumerate().filter(|(_, w)| w.len() > 1).map(|(n, w)| format!("{}{}={}", if n < 14 { "r" } else { "v" }, if n < 14 { n } else { n - 14 }, w.len())).collect();
+    let spread: Vec<String> = words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.len() > 1)
+        .map(|(n, w)| {
+            format!(
+                "{}{}={}",
+                if n < 14 { "r" } else { "v" },
+                if n < 14 { n } else { n - 14 },
+                w.len()
+            )
+        })
+        .collect();
     format!(
         "entries {} (constant {}, shader {}, unordered {}, sampler {}, console sampler {}, placed {}), free {free}; placed: {} addresses, {} without the address; distinct values per word: {}",
-        list.len(), kinds[0], kinds[1], kinds[2], kinds[3], kinds[4], kinds[5],
-        addresses.len(), shapes.len(), spread.join(" "),
+        list.len(),
+        kinds[0],
+        kinds[1],
+        kinds[2],
+        kinds[3],
+        kinds[4],
+        kinds[5],
+        addresses.len(),
+        shapes.len(),
+        spread.join(" "),
     )
 }
 
@@ -125,6 +158,9 @@ fn resident_bytes(base: usize, len: usize) -> u64 {
 #[cfg(test)]
 #[test]
 fn union_bytes_counts_overlapping_and_repeated_ranges_once() {
-    assert_eq!(union_bytes(vec![(0, 10), (5, 15), (20, 30), (20, 30), (22, 25)]), 25);
+    assert_eq!(
+        union_bytes(vec![(0, 10), (5, 15), (20, 30), (20, 30), (22, 25)]),
+        25
+    );
     assert_eq!(union_bytes(Vec::new()), 0);
 }
