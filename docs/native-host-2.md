@@ -485,6 +485,10 @@ These frozen notes are organized by topic. The links in this index preserve the 
 
 [The 267 programs still refused after #632, by reason (#11, #12, #13, #2)](native-host-shaders.md#the-267-programs-still-refused-after-632-by-reason-11-12-13-2)
 
+<a name="wave64-mesh-masks-restored-from-scalar-copies-11"></a>
+
+[Wave64 mesh masks restored from scalar copies (#11)](native-host-shaders.md#wave64-mesh-masks-restored-from-scalar-copies-11)
+
 <a name="guessed-vertex-stages-trailing-root-constants"></a>
 
 [Guessed vertex stages: trailing root constants](native-host-shaders.md#guessed-vertex-stages-trailing-root-constants)

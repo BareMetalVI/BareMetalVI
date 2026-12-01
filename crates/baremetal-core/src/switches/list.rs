@@ -525,6 +525,8 @@ super::switches! {
         "Pixel 64-bit image atomics at the own texel use the lock path instead of rasterizer-ordered views";
     PROVE_DESCRIPTOR_RELAYS: Bool = "on", Shader, KillSwitch, Number,
         "Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value";
+    PROVE_MESH_SPILL_COPIES: Bool = "on", Shader, KillSwitch, Number,
+        "Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08)";
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,

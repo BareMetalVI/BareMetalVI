@@ -342,6 +342,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_EXPORT_INTERLEAVED",
     "BAREMETAL_STALE_JOINS",
     "BAREMETAL_PROVE_DESCRIPTOR_RELAYS",
+    "BAREMETAL_PROVE_MESH_SPILL_COPIES",
     "BAREMETAL_GUESS_VERTEX_CONSTANT_TAIL",
 ];
 
@@ -716,6 +717,37 @@ fn pixel_input_reads(dxil: &[u8]) -> Result<lower::KeptOutputs, ShaderError> {
     Ok(reads)
 }
 
+const UNMADE_MASK_JOIN: &str = "a lane-mask join of an untracked mask: a value the translation could not make";
+
+struct EmitFailure {
+    error: ShaderError,
+    unmade_mask_join: bool,
+}
+
+impl From<ShaderError> for EmitFailure {
+    fn from(error: ShaderError) -> Self {
+        let unmade_mask_join = is_unmade_mask_join(&error);
+        Self { error, unmade_mask_join }
+    }
+}
+
+fn is_unmade_mask_join(error: &ShaderError) -> bool {
+    matches!(error, ShaderError::Unsupported { what: UNMADE_MASK_JOIN, .. })
+}
+
+fn prove_mesh_spill_copies() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PROVE_MESH_SPILL_COPIES.get() {
+        return on;
+    }
+    baremetal_core::env_flag("BAREMETAL_PROVE_MESH_SPILL_COPIES", true)
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROVE_MESH_SPILL_COPIES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptOutputs>, stage: Option<HwStage>, fit: MeshFit) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -742,12 +774,22 @@ fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptO
     let guessed = graphics::is_guessed(&c);
     let computed_buffers =
         (guessed || native.stage == HwStage::Cs) && options.zero_copy_memory;
-    let res = resource::track_graphics(
-        &p, &native.layout, native.stage, st.as_ref().ok(), computed_buffers,
-    )?;
-    let io = io::raise_graphics(&p, &native, guessed)?;
-    let st = st?;
-    emit_kept(&c, &native, &p, &st, &io, &res, options, keep, fit)
+    let emit = |st: Result<structure::Structured, ShaderError>| -> Result<HostShader, EmitFailure> {
+        let res = resource::track_graphics(
+            &p, &native.layout, native.stage, st.as_ref().ok(), computed_buffers,
+        )?;
+        let io = io::raise_graphics(&p, &native, guessed)?;
+        emit_kept(&c, &native, &p, &st?, &io, &res, options, keep, fit)
+    };
+    let result = emit(st);
+    if native.stage == HwStage::Ms
+        && native.wave64
+        && result.as_ref().is_err_and(|failure| failure.unmade_mask_join)
+        && prove_mesh_spill_copies()
+    {
+        return emit(structure::structure_spill_copies(&p)).or(result).map_err(|failure| failure.error);
+    }
+    result.map_err(|failure| failure.error)
 }
 
 /// Emits a program whose earlier stages already ran, without write marks.
@@ -773,14 +815,14 @@ pub fn emit_with(
     res: &resource::Resources,
     options: Options,
 ) -> Result<HostShader, ShaderError> {
-    emit_kept(c, native, p, st, io, res, options, None, MeshFit::default())
+    emit_kept(c, native, p, st, io, res, options, None, MeshFit::default()).map_err(|failure| failure.error)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
-) -> Result<HostShader, ShaderError> {
+) -> Result<HostShader, EmitFailure> {
     if paired_first(native, p, st, &options) {
         // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
         // Only the fast translation or the paired form itself is taken here, never the rest of
@@ -832,7 +874,7 @@ fn paired_first(native: &NativeProgram, p: &ir::Program, st: &structure::Structu
 fn emit_retried(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
-) -> Result<HostShader, ShaderError> {
+) -> Result<HostShader, EmitFailure> {
     let tries = || {
         let r = emit_plain(c, native, p, st, io, res, options, keep, fit);
         // Last, swaps judged by what they give back (`structure::lockstep_swaps`), only where
@@ -845,17 +887,25 @@ fn emit_retried(
             r => r,
         }
     };
-    match tries() {
+    retry_dead_lanes(tries)
+}
+
+fn retry_dead_lanes(emit: impl Fn() -> Result<HostShader, ShaderError>) -> Result<HostShader, EmitFailure> {
+    match emit() {
         // Refused for a descriptor dword with no host value: everything again with the
         // demanded-lanes proof (`lower::DEAD_LANES`), so what translated without it keeps its
         // output. Still refused: the earlier reason.
         Err(e @ ShaderError::Unsupported { what, .. }) if lower::no_host_value(what) && !lower::DEAD_LANES.get() => {
             lower::DEAD_LANES.set(true);
-            let r = tries();
+            let r = emit();
             lower::DEAD_LANES.set(false);
-            r.map_err(|_| e)
+            r.map_err(|later| EmitFailure {
+                // Keep the first diagnostic if mesh spill proof cannot finish the translation.
+                unmade_mask_join: is_unmade_mask_join(&later),
+                error: e,
+            })
         }
-        r => r,
+        r => r.map_err(EmitFailure::from),
     }
 }
 
@@ -1913,6 +1963,26 @@ mod tests {
         assert_eq!(c[4..20], ours[..], "our hash differs from the validator's");
     }
 
+    #[test]
+    fn dead_lane_retry_exposes_a_later_mask_join_for_spill_proof() {
+        let first = || ShaderError::Unsupported { offset: 4, what: "a descriptor read only as data" };
+        for (what, unmade_mask_join) in [(UNMADE_MASK_JOIN, true), ("another refusal", false)] {
+            let attempts = std::cell::Cell::new(0);
+            let failure = retry_dead_lanes(|| {
+                attempts.set(attempts.get() + 1);
+                if lower::DEAD_LANES.get() {
+                    Err(ShaderError::Unsupported { offset: 16, what })
+                } else {
+                    Err(first())
+                }
+            }).unwrap_err();
+            assert_eq!(attempts.get(), 2);
+            assert!(!lower::DEAD_LANES.get());
+            assert_eq!(failure.error, first());
+            assert_eq!(failure.unmade_mask_join, unmade_mask_join);
+        }
+    }
+
     /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.
     const TRIANGLE: u32 = 1 << 10 | 2 << 20;
     /// The edge flags of the three corners (bits 9, 19 and 29).
@@ -2208,7 +2278,8 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native)?;
-        let out = emit_kept(&c, &native, &p, &st, &io, &res, Options::default(), keep, MeshFit::default())?;
+        let out = emit_kept(&c, &native, &p, &st, &io, &res, Options::default(), keep, MeshFit::default())
+            .map_err(|failure| failure.error)?;
         // dxil.dll, where there is one, checks the module.
         #[cfg(windows)]
         if let Ok(mut v) = super::validator::Validator::load(
