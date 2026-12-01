@@ -61,7 +61,8 @@ pub(super) mod switch {
     /// that showed it ([`super::Title::realize`], #230).
     pub const REMIRROR: u32 = 8;
     /// Switches on unless their variable is `0`.
-    const DEFAULT_ON: u32 = COPY_FULL | BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES | LOAD_BEFORE_WRITE;
+    const DEFAULT_ON: u32 =
+        COPY_FULL | BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES | LOAD_BEFORE_WRITE | PROBE_ONCE_A_FRAME;
     /// `BAREMETAL_BARRIER_OWNERSHIP=1`: enhanced texture barriers from `UNDEFINED` or with
     /// `DISCARD` mark the texture GPU-owned so `Watch` and `unloaded` do not upload stale title memory.
     pub const BARRIER_OWNERSHIP: u32 = 16;
@@ -84,7 +85,13 @@ pub(super) mod switch {
     /// shader's metadata declares for that table, not at least 16 (unused neighbours then keep
     /// taking the title's uploads).
     pub const UAV_DECLARED_ONLY: u32 = 512;
-    const NAMES: [(&str, u32); 10] = [
+    /// `BAREMETAL_PROBE_ONCE_A_FRAME` (on; `0` turns it off): the hot, blank and glyph texture probes run in the first
+    /// submission of a presented frame only; the frame's later submissions sync just the textures
+    /// not loaded yet and those a write mark or the scanner found changed
+    /// ([`super::Title::take_probe_round`]). From the Halfwave Metal fork (0xjohnnydev), whose
+    /// title textures are looked at once a frame.
+    pub const PROBE_ONCE_A_FRAME: u32 = 1024;
+    const NAMES: [(&str, u32); 11] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
@@ -95,6 +102,7 @@ pub(super) mod switch {
         ("BAREMETAL_LOAD_BEFORE_WRITE", LOAD_BEFORE_WRITE),
         ("BAREMETAL_WRITTEN_BEFORE_SYNC", WRITTEN_BEFORE_SYNC),
         ("BAREMETAL_UAV_DECLARED_ONLY", UAV_DECLARED_ONLY),
+        ("BAREMETAL_PROBE_ONCE_A_FRAME", PROBE_ONCE_A_FRAME),
     ];
 
     #[cfg(test)]
@@ -3380,6 +3388,29 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         budget.saturating_sub(self.probe_frame.1 / 2)
     }
 
+    /// Whether this submission takes a round of texture probes, and if so books it for `frame`.
+    /// Always yes unless `BAREMETAL_PROBE_ONCE_A_FRAME=1`; with it, yes for the first submission
+    /// of each presented frame and for every submission before the first frame wait ends (frame
+    /// 0: loading screens), no for the frame's later submissions, which sync only
+    /// [`Self::dirty_jobs`]. Asked only where a round would start, so a submission that cannot
+    /// start one (the probe worker still busy) leaves the frame's round to the next submission.
+    ///
+    /// shortcut: a texture the title rewrites in place is noticed up to a frame late, as with
+    /// `BAREMETAL_PROBE_PER_FRAME`; a blank texture streamed in is found by fewer rounds a frame
+    /// (one instead of one per submission), so it can show later; the background scanner still
+    /// runs.
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_probe_round(&mut self, frame: u64) -> bool {
+        if !switch::on(switch::PROBE_ONCE_A_FRAME) || frame == 0 {
+            return true;
+        }
+        if self.probe_round_frame == frame {
+            return false;
+        }
+        self.probe_round_frame = frame;
+        true
+    }
+
     fn record_probe_time(&mut self, frame: u64, spent: std::time::Duration) {
         if self.probe_frame.0 != frame {
             self.probe_frame = (frame, spent);
@@ -6183,6 +6214,58 @@ mod offlock_probe_tests {
         assert!(t.blank_keys.is_empty());
         assert!(t.hot_cursor < t.hot_keys.len());
         assert_eq!(t.blank_cursor, 0);
+    }
+
+    /// One submission's texture sync as `glue::submit` makes it on the default off-lock path: a
+    /// round of probes if [`Title::take_probe_round`] gives one, else only the known-dirty sync.
+    /// The keys of the textures it would upload.
+    fn submission_sync(t: &mut Title<Recording>, frame: u64) -> Vec<usize> {
+        if !t.take_probe_round(frame) {
+            return t.dirty_jobs().into_iter().map(|j| j.key).collect();
+        }
+        let (initial, snapshot) = t.probe_jobs_for_frame(frame);
+        let mut keys: Vec<usize> = initial.into_iter().map(|j| j.key).collect();
+        keys.extend(t.apply_probes(read_probes(snapshot)).into_iter().map(|j| j.key));
+        keys
+    }
+
+    /// `BAREMETAL_PROBE_ONCE_A_FRAME=1` (from the Halfwave Metal fork): a frame's first submission
+    /// probes, its later submissions do not, the next frame's first submission finds the write
+    /// they left; before the first frame wait (frame 0) and with the switch off, every submission
+    /// probes.
+    #[test]
+    fn probes_once_a_frame_take_one_round_per_frame() {
+        let mut memory = vec![0x42u8; 256];
+        let mut t = fixture(&memory, 1);
+        let rewrite = |memory: &mut Vec<u8>, byte: u8| {
+            // SAFETY: the tracked texture holds a raw pointer to `memory`; nothing reads it meanwhile.
+            unsafe { std::ptr::write_bytes(memory.as_mut_ptr(), byte, memory.len()) };
+        };
+
+        // Off (the default): each submission of a frame takes a round and sees the write.
+        {
+            let _off = switch::force_off(switch::PROBE_ONCE_A_FRAME);
+            assert!(t.take_probe_round(3));
+            assert!(t.take_probe_round(3), "off: every submission takes a round");
+            rewrite(&mut memory, 0x10);
+            assert!(submission_sync(&mut t, 3).contains(&0), "off: found in the same frame");
+        }
+
+        let _on = switch::force(switch::PROBE_ONCE_A_FRAME);
+        // Frame 0 (before the first frame wait ends: loading): every submission probes.
+        assert!(t.take_probe_round(0));
+        assert!(t.take_probe_round(0));
+
+        // Frame 5: the first submission probes and finds a write.
+        rewrite(&mut memory, 0x20);
+        assert!(submission_sync(&mut t, 5).contains(&0), "first submission of the frame probes");
+        // A later submission of frame 5 takes no round: a write since stays unseen.
+        rewrite(&mut memory, 0x30);
+        assert!(!t.take_probe_round(5), "one round a frame");
+        assert!(!submission_sync(&mut t, 5).contains(&0), "later submissions of the frame do not probe");
+        // Frame 6's first submission finds it.
+        assert!(submission_sync(&mut t, 6).contains(&0), "the next frame's first submission finds it");
+        assert!(!t.take_probe_round(6));
     }
 
     #[test]
