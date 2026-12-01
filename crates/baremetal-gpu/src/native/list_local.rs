@@ -649,6 +649,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
                 scalars,
                 tables,
                 heaps: (Some(h_slot), _),
+                indirect,
                 ..
             } = fcmd
             else {
@@ -677,6 +678,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
                 b,
                 heap,
                 slots.iter().copied().zip(root_scratch.iter()),
+                *indirect,
             );
         }
     }

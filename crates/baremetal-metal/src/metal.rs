@@ -85,6 +85,9 @@ pub struct Metal {
     pub(crate) samplers: std::cell::RefCell<
         Vec<(crate::resources::SamplerDesc, Retained<ProtocolObject<dyn MTLSamplerState>>)>,
     >,
+    /// The depth-stencil state of a default descriptor, bound by a render encoder when a draw
+    /// without one follows a draw with one (`gfx.rs`): made here, so encoding allocates none.
+    pub(crate) default_depth: crate::gfx::DepthState,
 }
 
 /// The most passes of a submission in one command buffer unless `BAREMETAL_PASSES_PER_BUFFER` says
@@ -532,6 +535,8 @@ impl Metal {
                 unsafe { std::ptr::write_bytes(b.contents().as_ptr().cast::<u8>(), 0, 4 * crate::gfx::GATE_STATS_WORDS) };
                 (b, std::cell::Cell::new(0.0))
             });
+        let default_depth = crate::gfx::new_depth_state(&dev, &MTLDepthStencilDescriptor::new())
+            .ok_or("Metal made no default depth-stencil state")?;
         Ok(Metal {
             dev,
             msc: Msc::try_open_default().map(std::sync::Arc::new),
@@ -568,7 +573,15 @@ impl Metal {
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
             samplers: Default::default(),
+            default_depth,
         })
+    }
+
+    /// A test backend with both a Metal device and a working shader converter.
+    pub fn for_shader_test() -> Option<Self> {
+        let metal = crate::msc::test_resource(Self::new())?;
+        crate::msc::test_resource(metal.msc())?;
+        Some(metal)
     }
 
     pub(crate) fn msc(&self) -> Result<&Msc, String> {
@@ -886,6 +899,10 @@ impl ComputeBackend for Metal {
         crate::gfx::work_done(mark)
     }
 
+    fn reclaim_completed(&self) {
+        self.let_go_of_done();
+    }
+
     fn traces_fills(&self) -> bool {
         self.gate_stats.is_some()
     }
@@ -959,10 +976,6 @@ impl ComputeBackend for Metal {
         })
     }
 
-    fn reclaim_completed(&self) {
-        self.let_go_of_done();
-    }
-
     fn wrap_title_span(&self, len: usize, pieces: &[(usize, *mut u8, usize)]) -> Result<(Buffer, *mut u8), String> {
         let (ptr, len) = crate::mem::Stitch::new(len, pieces)?.into_raw();
         let p = NonNull::new(ptr.cast()).ok_or("null stitched memory")?;
@@ -990,13 +1003,40 @@ impl ComputeBackend for Metal {
             Buffer {
                 buf,
                 base: ptr,
-                pool: true,
+                // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
+                // each command buffer retains the buffer directly until Metal's Stitch deallocator runs.
+                pool: false,
                 gpu: Default::default(),
                 resident: Default::default(),
                 views: Default::default(),
             },
             ptr,
         ))
+    }
+
+    fn wrap_title_alias(&self, ptr: *mut u8, len: usize) -> Result<Buffer, String> {
+        let p = NonNull::new(ptr.cast()).ok_or("null title alias")?;
+        // SAFETY: the caller keeps `ptr..ptr+len` mapped while the buffer and its work live.
+        let buf = unsafe {
+            self.dev
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    p,
+                    len,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+        }
+        .ok_or("newBufferWithBytesNoCopy refused the alias range (alignment or size)")?;
+        Ok(Buffer {
+            buf,
+            base: ptr,
+            // Transient virtual-address aliases stay encoder-named instead of joining `pool_set`
+            // so `prune_aliases` / `forget_released` never mutate `pool_set` behind in-flight work.
+            pool: false,
+            gpu: Default::default(),
+            resident: Default::default(),
+            views: Default::default(),
+        })
     }
 
     fn host_buffer(&self, len: usize) -> Result<(Buffer, *mut u8), String> {
@@ -1177,7 +1217,7 @@ mod tests {
     /// Every queue `create_queue` makes is counted (#20).
     #[test]
     fn command_queues_are_counted() {
-        let Ok(metal) = Metal::new() else { return };
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
         let before = queues_made();
         let _queues = [metal.create_queue().unwrap(), metal.create_queue().unwrap()];
         assert!(queues_made() >= before + 2);
@@ -1197,10 +1237,10 @@ mod tests {
         if !std::path::Path::new(crate::msc::DEFAULT_DYLIB).exists()
             && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
         {
-            eprintln!("skipped: Metal Shader Converter not installed");
+            crate::msc::skip_or_fail("Metal Shader Converter not installed");
             return None;
         }
-        Some(Metal::new().unwrap())
+        Metal::for_shader_test()
     }
 
     /// Three arrays in one zero-copy buffer: a, b, c.
