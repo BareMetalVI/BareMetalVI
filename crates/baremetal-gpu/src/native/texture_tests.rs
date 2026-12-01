@@ -2808,6 +2808,9 @@ fn unordered_clear_keeps_pixels_outside_the_requested_mip_slices_and_rect() {
         let key = resource as usize;
         with_title(|title| {
             let texture = title.texture_of(key).unwrap();
+            // Model data written by an earlier GPU operation. A new UAV-only
+            // texture would still take its first upload from title memory.
+            title.gpu_written(key);
             for layer in 0..3 {
                 for mip in 0..2 {
                     let w = 8 >> mip;

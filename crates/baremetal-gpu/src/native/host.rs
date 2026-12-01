@@ -812,7 +812,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Decoded::Image { resource, mips, slices, .. } => {
                 let Some(Res::Texture(texture)) = resources.get(&resource) else { return None };
                 let texture = texture.clone();
-                let info = texture_info_of(resource);
+                let regions = baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS);
+                let info = texture_info_of(resource).or_else(|| {
+                    let (address, desc) = regions.then(|| super::uav_clear_regions::placed_texture(view)).flatten()?;
+                    crate::resource::placed_info(address, desc)
+                });
                 let (format, size) = info.as_ref().map_or((0, (0, 0)), |i| (i.format, (i.width, i.height)));
                 if let Some((plane, _)) = self.twin_plane(resource, &texture, view) {
                     return Some((ClearTarget::Texture(plane.clone(), self.twin_clear_format(resource, &plane, view)), format!("depth twin of format {format}"), size));
@@ -822,7 +826,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 let attachable = self.clearable.borrow().contains(&resource);
                 let mip = mips.map_or(0, |m| m.0 as usize);
-                if baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS)
+                if regions
                     && let Some(desc) = info.and_then(|i| i.desc())
                     && desc.dim != TexDim::D3
                 {

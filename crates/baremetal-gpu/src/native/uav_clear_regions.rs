@@ -6,6 +6,13 @@ use baremetal_backend::resources::{Format, GraphicsBackend, TextureDesc, ViewDes
 
 use super::host::ClearTarget;
 
+pub(super) fn placed_texture(view: &crate::descriptor::View) -> Option<(u64, &[u32; 14])> {
+    let crate::descriptor::View::Placed(true, resource, d) = view else {
+        return None;
+    };
+    (resource[0] > 1).then(|| (u64::from(d[10]) | u64::from(d[11]) << 32, resource))
+}
+
 pub(super) fn target<B: GraphicsBackend>(
     backend: &B,
     texture: Rc<B::Texture>,

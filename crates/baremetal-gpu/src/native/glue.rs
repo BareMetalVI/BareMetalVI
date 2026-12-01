@@ -2130,6 +2130,11 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
         return;
     };
     with_list(this, |t, l| {
+        let regions = baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS);
+        let placed = regions.then(|| super::uav_clear_regions::placed_texture(&view)).flatten();
+        if let Some((address, desc)) = placed {
+            apply_realize(t, crate::descriptor::CreatedRealize::Placed(address, *desc), false);
+        }
         // The texture the view names is realized first (the host only knows realized ones).
         if let crate::descriptor::View::Unordered(r, ..) = &view
             && crate::resource::is_resource(*r as This)
@@ -2150,7 +2155,6 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
                 seen.push((what, values, float));
             }
         }
-        let regions = baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS);
         use super::host::ClearTarget;
         let staged = matches!(target, ClearTarget::StagedTexture(..));
         match target {
@@ -2165,8 +2169,15 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
                     warn_once("an unordered access uint clear of a texture whose format no clear colour sets to those bits: not done");
                     return;
                 };
-                if regions && let crate::descriptor::View::Unordered(resource, ..) = view {
-                    trace_bump(resource, 1);
+                if regions {
+                    match view {
+                        crate::descriptor::View::Unordered(resource, ..) => trace_bump(resource, 1),
+                        _ => {
+                            if let Some((address, desc)) = placed {
+                                trace_bump(super::textures::placed_key(address, desc), 1);
+                            }
+                        }
+                    }
                 }
                 if regions && !rects.is_empty() {
                     l.list.clear_render_target_rects_exact(&texture, color, rects);
