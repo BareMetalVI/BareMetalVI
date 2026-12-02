@@ -38,12 +38,22 @@ pub(super) fn is_enabled() -> bool {
 
 /// `None` off; `Some(empty)` every program; else the hashes followed (prefixes of 8+ digits).
 fn filter() -> Option<&'static Vec<String>> {
+    #[cfg(test)]
+    if TEST_TRACE.get() {
+        static ALL: Vec<String> = Vec::new();
+        return Some(&ALL);
+    }
     static F: OnceLock<Option<Vec<String>>> = OnceLock::new();
     F.get_or_init(|| {
         let v = std::env::var("BAREMETAL_TRACE_RECORDS").ok().filter(|v| !v.is_empty() && v != "0")?;
         Some(if v == "1" { Vec::new() } else { v.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect() })
     })
     .as_ref()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct Row {
@@ -115,11 +125,30 @@ pub(super) fn note(t: &mut MetalTitle, l: &mut MetalList, hashes: &[String], rec
     f.rows.push(Row { hash: hash.to_owned(), state, rec_skip, count_skip });
 }
 
-/// At each present: read back the frames the GPU is done with, and log the totals now and then.
-pub(super) fn present(t: &mut MetalTitle) {
-    if filter().is_none() {
-        return;
+pub(super) struct Report {
+    present: u64,
+    over_cap: u64,
+    totals: Vec<((String, &'static str), [u64; 4])>,
+}
+
+impl Report {
+    /// Emit the snapshot after the caller has released the title lock.
+    pub(super) fn log(self) {
+        let lines: Vec<String> = self.totals.iter()
+            .map(|((h, s), [r, z, g, u])| format!("{h} {s} runs {r} zero {z} groups {g} unread {u}"))
+            .collect();
+        tracing::info!(
+            present = self.present,
+            over_cap = self.over_cap,
+            "BAREMETAL_TRACE_RECORDS (first record of each dispatch): {}",
+            lines.join(" | ")
+        );
     }
+}
+
+/// Read back completed frames and take an owned report every 64 presents.
+pub(super) fn present(t: &mut MetalTitle) -> Option<Report> {
+    filter()?;
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = st.get_or_insert_default();
     st.presents += 1;
@@ -152,15 +181,13 @@ pub(super) fn present(t: &mut MetalTitle) {
     if now.is_multiple_of(64) && !st.totals.is_empty() {
         let mut v: Vec<_> = st.totals.iter().collect();
         v.sort_by(|a, b| b.1[2].cmp(&a.1[2]).then(a.0.cmp(b.0)));
-        let lines: Vec<String> =
-            v.iter().take(160).map(|((h, s), [r, z, g, u])| format!("{h} {s} runs {r} zero {z} groups {g} unread {u}")).collect();
-        tracing::info!(
-            present = now,
-            over_cap = st.over,
-            "BAREMETAL_TRACE_RECORDS (first record of each dispatch): {}",
-            lines.join(" | ")
-        );
+        return Some(Report {
+            present: now,
+            over_cap: st.over,
+            totals: v.into_iter().take(160).map(|(key, totals)| (key.clone(), *totals)).collect(),
+        });
     }
+    None
 }
 
 /// Each row's groups as read back, or `None` while it still holds [`UNWRITTEN`] (not copied yet).
@@ -186,6 +213,96 @@ fn groups(rec: [u32; 3], count: Option<u32>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tracing::{Event, Metadata, Subscriber, field, span};
+
+    #[derive(Default)]
+    struct ReportFields {
+        present: u64,
+        over_cap: u64,
+        message: String,
+    }
+
+    impl field::Visit for ReportFields {
+        fn record_debug(&mut self, field: &field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.message = format!("{value:?}");
+            }
+        }
+
+        fn record_u64(&mut self, field: &field::Field, value: u64) {
+            match field.name() {
+                "present" => self.present = value,
+                "over_cap" => self.over_cap = value,
+                _ => {}
+            }
+        }
+    }
+
+    struct BlockingSink(Arc<Mutex<Vec<(ReportFields, bool)>>>);
+
+    impl Subscriber for BlockingSink {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.is_event() && metadata.fields().field("over_cap").is_some()
+        }
+
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id { unreachable!() }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = ReportFields::default();
+            event.record(&mut fields);
+            let (send, received) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _guard = super::super::glue::lock_for_test();
+                let _ = send.send(());
+            });
+            let acquired = received.recv_timeout(Duration::from_secs(2)).is_ok();
+            self.0.lock().unwrap().push((fields, acquired));
+        }
+    }
+
+    #[test]
+    fn record_report_does_not_hold_title_while_the_sink_waits() {
+        use super::super::glue;
+        if glue::with_title(|_| ()).is_none() {
+            baremetal_metal::msc::skip_or_fail("there is no Metal device");
+            return;
+        }
+        let previous = super::STATE.lock().unwrap().replace(super::State {
+            presents: 63,
+            over: 7,
+            totals: [
+                (("first".into(), "ran"), [3, 1, 42, 0]),
+                (("second".into(), "dropped"), [2, 0, 4, 1]),
+            ].into(),
+            ..Default::default()
+        });
+        super::TEST_TRACE.set(true);
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(BlockingSink(reports.clone()), || {
+            glue::present(std::ptr::null_mut(), &[std::ptr::null_mut()]);
+        });
+        super::TEST_TRACE.set(false);
+        *super::STATE.lock().unwrap() = previous;
+
+        let reports = reports.lock().unwrap();
+        let [(report, acquired)] = reports.as_slice() else {
+            panic!("expected exactly one record report, got {}", reports.len());
+        };
+        assert!(*acquired, "TITLE must be available to another thread while the sink waits");
+        assert_eq!(report.present, 64);
+        assert_eq!(report.over_cap, 7);
+        assert_eq!(
+            report.message,
+            "BAREMETAL_TRACE_RECORDS (first record of each dispatch): first ran runs 3 zero 1 groups 42 unread 0 | second dropped runs 2 zero 0 groups 4 unread 1"
+        );
+    }
+
     /// A row still holding the fill is not read as a record of no groups: it waits for the GPU.
     #[test]
     fn an_unwritten_row_is_not_read_as_no_groups() {
