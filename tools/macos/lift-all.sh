@@ -202,6 +202,7 @@ prepare_inputs() { # <folder>: patched executables go to <folder>/input
   (( ${#images[@]} > 0 )) || { echo "No input images in $GAME" >&2; exit 2; }
   inputs=()
   known_files=()
+  desc_files=()
   stems=()
   for pe in "${images[@]}"; do
     name=$(basename "$pe")
@@ -210,6 +211,9 @@ prepare_inputs() { # <folder>: patched executables go to <folder>/input
       "$TARGET/release/examples/lift_input" "$pe" "$1/input/$name" | sed 's/^/  /'
       pe=$1/input/$name
       known_files+=("$pe.known")
+      # BAREMETAL_DESC_SITES (#536): the store-site map the lift compiles the announce notes from.
+      # lift_input leaves the file empty when the switch is off or the build's map does not verify.
+      desc_files+=("$pe.desc-sites")
     fi
     inputs+=("$pe")
   done
@@ -218,7 +222,7 @@ prepare_inputs() { # <folder>: patched executables go to <folder>/input
 # Store mode's identity of a lift: one line per input, without any path (#816). The recompiler counts
 # by its sources, the toolchain and RUSTFLAGS, because its binary differs between checkouts.
 lift_identity() {
-  python3 - "$ROOT" "$compiler_key" "${inputs[@]}" ${known_files[@]+"${known_files[@]}"} <<'IDENTITY'
+  python3 - "$ROOT" "$compiler_key" "${inputs[@]}" ${known_files[@]+"${known_files[@]}"} ${desc_files[@]+"${desc_files[@]}"} <<'IDENTITY'
 import hashlib, os, subprocess, sys
 from pathlib import Path
 
@@ -424,7 +428,7 @@ trap 'rm -f "$stamp"' EXIT
     rm -f "$stamp.identity"
   else
     printf '%s\n' "$compiler_key"
-    shasum -a 256 "$ROOT/tools/macos/lift-all.sh" "$RECOMP" "$runtime/rt_host.c" "$runtime/rt_unit.c" "${inputs[@]}" ${known_files[@]+"${known_files[@]}"}
+    shasum -a 256 "$ROOT/tools/macos/lift-all.sh" "$RECOMP" "$runtime/rt_host.c" "$runtime/rt_unit.c" "${inputs[@]}" ${known_files[@]+"${known_files[@]}"} ${desc_files[@]+"${desc_files[@]}"}
   fi
   if [[ -f "$LIFT/runtime-seeds.txt" ]]; then
     awk 'NF >= 2 { print $1, $2 }' "$LIFT/runtime-seeds.txt" | sort -u
@@ -452,7 +456,11 @@ for i in "${!inputs[@]}"; do
     awk -v stem="$stem" '$1 == stem { print $2 }' "$LIFT/runtime-seeds.txt" | sort -u > "$dir/seeds.txt"
     args+=("$dir/seeds.txt")
   fi
-  if [[ $pe == "$LIFT/input/"* ]]; then args+=(--known "$pe.known"); fi
+  if [[ $pe == "$LIFT/input/"* ]]; then
+    args+=(--known "$pe.known")
+    # Only a non-empty map instruments the lift: an empty file is the switch off.
+    if [[ -s "$pe.desc-sites" ]]; then args+=(--desc-sites "$pe.desc-sites"); fi
+  fi
   if [[ $L2_HOST_LIB != off ]]; then args+=(--host-lib "$L2_HOST_LIB"); fi
   log "lift $stem"
   "$RECOMP" lift-split "$pe" "$dir" 2000 ${args[@]+"${args[@]}"} > "$dir/lift.log" 2>&1     || { log "lift FAILED $stem (see $dir/lift.log)"; exit 1; }
