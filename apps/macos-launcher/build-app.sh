@@ -30,6 +30,18 @@ cp "$bin" "$app/Contents/MacOS/BareMetalLauncher"
 # Remove SwiftPM's debug map, which records absolute paths to intermediate object files.
 /usr/bin/strip -S "$app/Contents/MacOS/BareMetalLauncher"
 cp -R "$here/presets" "$app/Contents/Resources/presets"
+if [[ -d "$here/baremetal.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
+  partial_plist=$(mktemp "${TMPDIR:-/tmp}/baremetal-icon-plist.XXXXXX")
+  xcrun actool "$here/baremetal.icon" \
+    --compile "$app/Contents/Resources" \
+    --output-format human-readable-text --errors \
+    --output-partial-info-plist "$partial_plist" \
+    --app-icon baremetal --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region en --target-device mac \
+    --minimum-deployment-target 14.0 --platform macosx >/dev/null
+  rm -f "$partial_plist"
+fi
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -41,6 +53,10 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <string>BareMetalVI Launcher</string>
   <key>CFBundleExecutable</key>
   <string>BareMetalLauncher</string>
+  <key>CFBundleIconFile</key>
+  <string>baremetal</string>
+  <key>CFBundleIconName</key>
+  <string>baremetal</string>
   <key>CFBundleIdentifier</key>
   <string>dev.baremetal.launcher</string>
   <key>CFBundleInfoDictionaryVersion</key>

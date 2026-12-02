@@ -39,6 +39,34 @@ final class QuickTests: XCTestCase {
             """#.utf8))
         XCTAssertEqual(run.commit, "abc1234")
     }
+
+    @MainActor
+    func testPinnedSwitchesPersistAndDoNotChangePreset() throws {
+        let older = try JSONDecoder().decode(SettingsData.self, from: Data(#"{"presetID":"play"}"#.utf8))
+        XCTAssertEqual(older.pinnedSwitches, [])
+
+        let store = SettingsStore(persisting: false)
+        XCTAssertEqual(store.data.presetID, "play")
+
+        store.pinSwitch("BAREMETAL_FOO")
+        store.pinSwitch("BAREMETAL_FOO")
+        XCTAssertEqual(store.data.pinnedSwitches, ["BAREMETAL_FOO"])
+        XCTAssertTrue(store.isSwitchPinned("BAREMETAL_FOO"))
+        XCTAssertEqual(store.data.presetID, "play")
+        XCTAssertNil(store.data.launchSwitches["BAREMETAL_FOO"])
+
+        let encoded = try JSONEncoder().encode(store.data)
+        let decoded = try JSONDecoder().decode(SettingsData.self, from: encoded)
+        XCTAssertEqual(decoded.pinnedSwitches, ["BAREMETAL_FOO"])
+
+        store.togglePinSwitch("BAREMETAL_FOO")
+        XCTAssertEqual(store.data.pinnedSwitches, [])
+        XCTAssertFalse(store.isSwitchPinned("BAREMETAL_FOO"))
+
+        store.pinSwitch("BAREMETAL_BAR")
+        store.unpinSwitch("BAREMETAL_BAR")
+        XCTAssertEqual(store.data.pinnedSwitches, [])
+    }
 }
 
 final class ConsoleModelTests: XCTestCase {
