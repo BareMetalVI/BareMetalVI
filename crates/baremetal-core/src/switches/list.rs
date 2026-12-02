@@ -36,13 +36,13 @@ super::switches! {
     LIFT_DIR: String = "unset", App, Experimental, Value,
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIFT_FIXED_BASE: Bool = "off", App, Experimental, OnlyOne,
-        "1 compiles the main executable's lifted units with its preferred ImageBase as a constant, eliminating IMG reloads (#745, expires 2026-12-16)";
+        "1 fixes the lifted executable at its preferred base and skips IMG reloads (#745, expires 2026-12-16)";
     LIFT_HOST_CPU: Bool = "off", App, Experimental, OnlyOne,
         "1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16)";
     LIFT_ORDER_FILE: String = "unset", App, Experimental, Value,
-        "Path to a linker symbol order file (-Wl,-order_file) for arm64 lifted dylibs; hot units also drop -disable-machine-sink and -enable-misched=false (#745, expires 2026-12-16)";
+        "Link lifted dylibs with this symbol order file and tune hot units (#745, expires 2026-12-16)";
     LIFT_PGO: String = "unset", App, Experimental, Value,
-        "PGO for arm64 lifts: 'generate' instruments lifted units (-fprofile-instr-generate), or a path to a .profdata file uses it (-fprofile-instr-use) (#745, expires 2026-12-16)";
+        "Generate an arm64 lift profile with 'generate', or pass a .profdata path (#745, expires 2026-12-16)";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
@@ -241,6 +241,8 @@ super::switches! {
         "`<dir>,<seconds>,...`: at each time, writes the title memory behind drawn 8-bit colour targets as images", requires TRACE_TARGETS;
     DUMP_WRITERS: List = "unset", Gpu, Deprecated, Value,
         "Comma list of shader hash substrings: logs the buffers their pipelines write (Windows host only)", requires DUMP_TARGETS;
+    ENTRIES_PAGE_LIVE: Enum = "off", Gpu, Experimental, Value,
+        "1 skips empty pages in descriptor entry walks. verify compares ordered visits (#537, expires 2026-12-16)";
     FAULT_TRACKING: Enum = "auto", Gpu, Deprecated, Value,
         "`1` forces title write-fault tracking on, `0` off; other values: on unless under Rosetta (Windows host only)";
     FAST_HASH: Bool = "off", Gpu, Experimental, OnlyOne,
