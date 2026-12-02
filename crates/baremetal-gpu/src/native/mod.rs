@@ -103,9 +103,9 @@ fn plain_reads() -> bool {
 /// memory: the kernel checks, nothing faults).
 ///
 /// With `BAREMETAL_PLAIN_READS=1` a read of at most [`memory::PLAIN_READ_MAX`] bytes that one
-/// title pool shows is copied from the pool's own mapping instead (no kernel call; under
-/// Rosetta a `mach_vm_read_overwrite` of 256 bytes costs about 0.8 us against 0.08 us for the
-/// copy). Texture probes and descriptor record loads make tens of thousands of these reads a
+/// title pool shows is copied from the pool's own mapping instead (no kernel call; a
+/// `mach_vm_read_overwrite` of 256 bytes cost about 0.8 us against 0.08 us for the copy when
+/// measured). Texture probes and descriptor record loads make tens of thousands of these reads a
 /// frame. The frame-time line counts both kinds (`plain_reads`, `kernel_reads`).
 pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
     #[cfg(target_os = "macos")]

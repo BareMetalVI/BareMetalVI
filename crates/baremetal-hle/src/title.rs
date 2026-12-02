@@ -1,22 +1,20 @@
 //! The two crossings between our runtime and title code that need care on
-//! the native macOS path (title code is Windows x64 with GS = the TEB; ours
-//! is System V with GS = the host's TSD). On Windows and Wine both are
-//! plain calls and nothing here does anything.
+//! the native macOS path (title code is recompiled Windows x64 code; ours is
+//! native arm64). On Windows and Wine both are plain calls and nothing here
+//! does anything.
 //!
 //! * [`expose`]: an object (first word = method table) is being handed to
-//!   the title. On macOS x86-64 its table word is replaced by a bridged copy
-//!   (every slot a bridge stub). `this` stays the object's address, so our
-//!   methods find their state as before. Rust unit tests that call methods
-//!   directly through their tables run without a mapped title.
+//!   the title. On macOS its table word is replaced by a copy whose slots
+//!   lifted code can call. `this` stays the object's address, so our methods
+//!   find their state as before. Rust unit tests that call methods directly
+//!   through their tables run without a mapped title.
 //! * [`call`]: calls a callback pointer the title gave us. If it points into
 //!   a mapped title image it goes through `call_win64`; a function of ours
 //!   (a Rust callback, as tests and internal completions use) is called
 //!   directly.
 //!
-//! On macOS two hosts implement them: under Rosetta (x86-64) the GS-swapping
-//! bridge of `baremetal_loader::native`; in an arm64 process (the recompiled
-//! title, `baremetal-rt`) the `arm64` module below, where title code is lifted
-//! C and a crossing is a runtime import thunk or `rt_call_guest`.
+//! On macOS the `arm64` module below implements them: title code is lifted C
+//! (`baremetal-rt`) and a crossing is a runtime import thunk or `rt_call_guest`.
 
 /// Gives the object at `this`, whose first word is a method table of `len`
 /// slots, a table the title can call. Idempotent.
@@ -27,12 +25,7 @@
 /// other threads' reads.
 #[inline]
 pub unsafe fn expose<T>(this: *const T, len: usize, area: &'static str) -> *const T {
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    // SAFETY: forwarded.
-    unsafe {
-        baremetal_loader::native::expose_object(this.cast(), len, area)
-    };
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(target_os = "macos")]
     // SAFETY: forwarded.
     unsafe {
         arm64::expose_object(this.cast(), len, area)
@@ -65,23 +58,13 @@ pub unsafe fn call(f: usize, args: &[u64]) -> u64 {
     }
 }
 
-// The crossings, one name per operation, implemented by the host the process is.
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-pub(crate) use baremetal_loader::native::{
-    call_win64, declare_direct, declare_win64, host_callbacks, is_title_code,
-};
-/// A callable entry for the host function at `address`, as the binder would put in an IAT slot.
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-pub(crate) fn stub_for(address: usize) -> Option<usize> {
-    baremetal_loader::native::bridge::stub_for(address).ok()
-}
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use arm64::{call_win64, declare_win64, host_callbacks, is_title_code, stub_for};
+#[cfg(target_os = "macos")]
+pub(crate) use arm64::{call_win64, host_callbacks, is_title_code, stub_for};
 
 /// The arm64 host: title code is recompiled (`baremetal-rt`) and runs in this process. There is no GS
 /// to swap and no argument remapping in a bridge stub: the runtime marshals a lifted call into one of
 /// our functions from its signature string ([`crate::abi`]), and enters lifted code with `rt_call_guest`.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub mod arm64 {
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet};
@@ -351,9 +334,6 @@ pub mod arm64 {
         baremetal_rt::contains(address as u64)
             || baremetal_loader::native::guest::is_title_code(address)
     }
-
-    /// Floats need no declaring here: the signature says where they are.
-    pub fn declare_win64(_address: usize) {}
 
     /// The default signature of a host function with none recorded or declared: the Windows integer arguments.
     const DEFAULT_SIG: &str = abi::METHOD_SIG;
@@ -652,7 +632,6 @@ pub mod arm64 {
             is_bridged,
             copy_of: bridged_copy_of,
             expose: expose_object,
-            declare_win64,
         }
     }
 

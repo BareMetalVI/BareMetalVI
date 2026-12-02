@@ -462,18 +462,6 @@ impl Owner {
 
 /// Where title code called the host call this thread is in, as the bridge left it.
 pub(crate) fn title_return() -> usize {
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    {
-        use baremetal_loader::native::teb;
-        // SAFETY: a word inside the calling thread's TEB block.
-        unsafe {
-            teb::current()
-                .add(teb::OFF_IN_HOST_RET)
-                .cast::<usize>()
-                .read_volatile()
-        }
-    }
-    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
     0
 }
 

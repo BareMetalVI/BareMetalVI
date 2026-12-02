@@ -35,8 +35,6 @@ super::switches! {
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
-    LOOKUP_EXIT: Bool = "on", App, KillSwitch, Value,
-        "Patches the lookup miss path in the known build to exit, not loop; trimmed 0 leaves the code, 1 on";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
         "Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program";
     NATIVE_NO_APPNAP: Bool = "off", App, Experimental, Number,
@@ -59,32 +57,18 @@ super::switches! {
     // Loader
     CRASH_BREAKPOINTS: Bool = "off", Loader, Deprecated, Number,
         "Also writes first-chance breakpoint reports to the crash log file (Windows host only)";
-    DUMP_MEM: String = "unset", Loader, Diagnostic, Value,
-        "<hex address>,<count>: logs that many qwords from the address in each thread dump", requires DUMP_THREADS;
     DUMP_REGISTRY: String = "unset", Loader, Deprecated, Value,
         "Directory for the title's subsystem-registry state, written at its first int3 (Windows host only)";
     DUMP_REGS: Bool = "off", Loader, Diagnostic, Set,
         "Adds the title's callee-saved registers and the qwords they point at to each thread dump line";
     DUMP_STACK: Bool = "off", Loader, Diagnostic, Set,
         "Adds 96 stack words above the host call, and the data they point at, to each thread dump line";
-    DUMP_THREADS: Int = "unset", Loader, Diagnostic, Value,
-        "Seconds before the one-time dump of every title thread; 0 dumps at the first int3 or unhandled fault";
     FAULT_STACK: Bool = "off", Loader, Diagnostic, SetNotZero,
         "Logs a fault stack line of unwound return addresses after each first-chance exception's fault line";
-    FIND_POOL: String = "unset", Loader, Diagnostic, Value,
-        "<slot bytes>,<slots> (decimal or 0x): at the first pool trap, logs where a pool of that shape may be", requires STEP_OVER;
-    FIND_QWORD: List = "unset", Loader, Diagnostic, Value,
-        "Comma list of hex qwords (@<hex>: the qword at that address) searched in memory at each thread dump", requires DUMP_THREADS;
-    HOLD_BYTE: String = "unset", Loader, Diagnostic, Value,
-        "<hex address>:<hex byte>: rewrites that title memory byte to the value every 250 ms";
     OUTPUT: Enum = "unset", Loader, Stable, Value,
         "Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160; other values warn";
-    PATCH_ROSETTA_LOOPS: Bool = "on", Loader, KillSwitch, UnlessZero,
-        "0 stops load-time patching of clwb, clflushopt and clzero loops; signal handlers take each trap";
     PEEK: List = "unset", Loader, Diagnostic, Value,
         "Comma list of hex RVAs: at a first-chance exception, logs those qwords of the faulting image and a call chain";
-    PROFILE: Int = "unset", Loader, Diagnostic, Value,
-        "Seconds between logs of the 40 title-to-host calls with the longest total time; junk is off";
     RENDER_SCALE: Float = "unset", Loader, Stable, Value,
         "Render scale 0.5 to 1.0 for the title's own upscaler (2/3 without it); out of range warns, ignored";
     SKIP_TITLE_INT3: List = "unset", Loader, Deprecated, Value,
@@ -93,30 +77,12 @@ super::switches! {
         "Comma list of seconds at which every thread's unwound stack is printed (Windows host only)";
     STACKS_FILE: String = "unset", Loader, Deprecated, Value,
         "File that receives the STACKS dumps as raw addresses, taking no locks (Windows host only)", requires STACKS;
-    STEP_OVER: List = "unset", Loader, Experimental, Value,
-        "Comma list of workarounds; only pool: resumes past a title int3; xor r,r trap with a null result";
-    TIME_STEP_MAX: Float = "unset", Loader, Experimental, Value,
-        "Raises the known simulation time step to a supported value up to 0.25 seconds (Rosetta, #627)";
     TRACE_CALLBACKS: Bool = "off", Loader, Diagnostic, Set,
         "Records title code addresses passed to host calls; the thread dump lists those never called back";
-    TRACE_FAILS: Enum = "unset", Loader, Diagnostic, Value,
-        "Bridged method logging: 0 or unset off, 2 every call, any other value (even empty) negative-eax calls";
     TRACE_IMPORTS: Bool = "off", Loader, Diagnostic, SetNotZero,
         "Logs every call of every import bound to a host function, with its DLL and name";
-    TRACE_POOL: String = "unset", Loader, Diagnostic, Value,
-        "<d|p|g><hex rva>,<slots>[,<seconds>]: counts live and free slots of the title pool every 5 s by default";
-    TRACE_POOL_FIELDS: String = "unset", Loader, Diagnostic, Value,
-        "<d|p><hex rva>[,<seconds>]: logs the structure's first 32 words when they change, every 5 s by default";
-    TRACE_SPIN: Int = "unset", Loader, Diagnostic, Value,
-        "Sample interval in ms to find title threads stuck in known spin sites; 0 or junk means 1000";
-    TRAP_WRITES: List = "unset", Loader, Diagnostic, Value,
-        "<hex page>,<hex address>,...: keeps the page read-only and logs title writes to the listed addresses";
     UPSCALER: Enum = "unset", Loader, Stable, Value,
         "Upscaler the title picks: 6 its own, 7 FidelityFX, 9 7 upscaled by MetalFX, 9-check MetalFX compared (#745)";
-    WATCH_MEM: Int = "unset", Loader, Diagnostic, Value,
-        "Hex address; every second logs the qwords of its 4 KiB page that changed";
-    WATCH_POOL: String = "unset", Loader, Diagnostic, Value,
-        "<d|p|g><hex rva>[,<hex bytes>]: arms a write watch on the title pool's generation words";
 
     // Hle
     AUDIO_CAPTURE: String = "unset", Hle, Deprecated, Value,

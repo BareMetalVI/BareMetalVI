@@ -1187,8 +1187,7 @@ mod plain_read_tests {
 }
 
 /// A cost measure, run by hand (`cargo test --release -p baremetal-gpu --lib
-/// plain_read_cost -- --ignored --nocapture`, with `--target x86_64-apple-darwin` for the Rosetta
-/// figure the game runs at): 256-byte reads spread over 64 MiB of a pool, through
+/// plain_read_cost -- --ignored --nocapture`): 256-byte reads spread over 64 MiB of a pool, through
 /// [`PoolTable::read_plain`] (table walk + copy) and through the kernel read `safe_read` makes
 /// without `BAREMETAL_PLAIN_READS`.
 #[cfg(all(test, target_os = "macos"))]
