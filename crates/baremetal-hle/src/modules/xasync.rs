@@ -602,6 +602,10 @@ pub fn XAsyncBegin(
         // keeps its address, and a block still holding a result is in use.
         let over = *lock(&left.done);
         if !(over && zeroed(block)) {
+            tracing::warn!(
+                block = format_args!("{block:p}"),
+                "XAsyncBegin: block already in use"
+            );
             return E_INVALIDARG;
         }
         release(block);
