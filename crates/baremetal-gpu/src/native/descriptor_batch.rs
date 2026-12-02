@@ -72,22 +72,42 @@ impl RawProof {
 /// general mirror can read or replace another entry, and before the command consumes
 /// the table. Plain guest stores have no generation that authorizes an earlier read.
 pub(super) struct RawWrites<'a, B: DescriptorBackend> {
-    enabled: bool,
+    min_entries: usize,
+    table_enabled: bool,
+    host: &'a NativeHost<B>,
     pending: Vec<BufferEntry<Rc<B::Buffer>>>,
     proof: Option<&'a mut RawProof>,
 }
 
 impl<'a, B: DescriptorBackend> RawWrites<'a, B> {
-    pub(super) fn new(host: &NativeHost<B>, traced: bool, proof: Option<&'a mut RawProof>) -> Self {
+    pub(super) fn new(
+        host: &'a NativeHost<B>,
+        traced: bool,
+        proof: Option<&'a mut RawProof>,
+    ) -> Self {
         let enabled = host.descriptor_batch == Mode::On;
         #[cfg(target_os = "macos")]
         let enabled = host.descriptor_batch != Mode::Check
             && super::super::ab::Switch::DescriptorBatch.enabled(enabled);
 
+        let enabled = enabled && host.table_clean && !traced && !super::super::silent::on();
         Self {
-            enabled: enabled && host.table_clean && !traced && !super::super::silent::on(),
+            min_entries: if enabled {
+                host.backend.raw_buffer_batch_min_entries()
+            } else {
+                usize::MAX
+            },
+            table_enabled: false,
+            host,
             pending: Vec::new(),
             proof,
+        }
+    }
+
+    pub(super) fn start_table(&mut self, heap: &NativeHeap<B>, entries: usize) {
+        self.table_enabled = entries >= self.min_entries && heap.kind == HeapKind::Resource;
+        if self.table_enabled && self.pending.capacity() == 0 {
+            self.pending = self.host.raw_pending.take();
         }
     }
 
@@ -99,7 +119,7 @@ impl<'a, B: DescriptorBackend> RawWrites<'a, B> {
         kind: Quick,
         state: ([u8; 12], u64, u64),
     ) -> Option<Result<bool, String>> {
-        if self.enabled && matches!(kind, Quick::Buffer { .. }) {
+        if self.table_enabled && matches!(kind, Quick::Buffer { .. }) {
             let result = host.mirror_quick_with(heap, index, kind, state, |entry| {
                 self.pending.push(entry);
             });
@@ -130,6 +150,17 @@ impl<'a, B: DescriptorBackend> RawWrites<'a, B> {
         if !self.pending.is_empty() {
             host.backend.write_buffer_batch(&heap.heap, &self.pending);
             self.pending.clear();
+        }
+    }
+}
+
+impl<B: DescriptorBackend> Drop for RawWrites<'_, B> {
+    fn drop(&mut self) {
+        if self.pending.capacity() != 0 {
+            self.pending.clear();
+            self.host
+                .raw_pending
+                .replace(std::mem::take(&mut self.pending));
         }
     }
 }

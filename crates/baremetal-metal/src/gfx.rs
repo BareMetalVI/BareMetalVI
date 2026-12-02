@@ -1916,6 +1916,10 @@ impl ResourceBackend for Metal {
         self.heap_entry(heap, index, words, Some(keep), kind, true);
     }
 
+    fn raw_buffer_batch_min_entries(&self) -> usize {
+        buffer_batch::MIN_PARALLEL
+    }
+
     fn write_buffer_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<Buffer>>]) {
         self.write_raw_batch(heap, entries);
     }

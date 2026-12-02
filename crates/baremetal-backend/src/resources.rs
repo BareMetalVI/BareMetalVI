@@ -337,6 +337,10 @@ pub trait ResourceBackend: ComputeBackend {
         title: *const u8,
         size: u32,
     );
+    /// Smallest table span for which staging raw buffer writes can help.
+    fn raw_buffer_batch_min_entries(&self) -> usize {
+        usize::MAX
+    }
     /// Writes distinct raw buffer slots in increasing index order.
     fn write_buffer_batch(&self, heap: &Self::Heap, entries: &[BufferEntry<std::rc::Rc<Self::Buffer>>]) {
         for e in entries {

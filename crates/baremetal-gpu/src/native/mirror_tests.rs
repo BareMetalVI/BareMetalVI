@@ -11,6 +11,7 @@ pub(in crate::native) struct Recording {
     textures: std::cell::Cell<usize>,
     host_buffers: Cell<usize>,
     writes: std::cell::Cell<u64>,
+    batches: Cell<usize>,
     replays: std::cell::Cell<u64>,
     views: RefCell<Vec<(usize, ViewDesc)>>,
     details: RefCell<HashMap<(usize, usize), EntryDetail>>,
@@ -205,6 +206,15 @@ impl ResourceBackend for Recording {
         h.borrow_mut().insert(i, (p as usize, n));
         self.replace_slot_buf(h, i, b.release.clone());
         self.detail(h, i, EntryDetail::Buffer(None));
+    }
+    fn raw_buffer_batch_min_entries(&self) -> usize {
+        4096
+    }
+    fn write_buffer_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<RecordedBuffer>>]) {
+        self.batches.set(self.batches.get() + 1);
+        for entry in entries {
+            self.write_buffer(heap, entry.index, &entry.buffer, entry.address, entry.size);
+        }
     }
     fn write_typed_buffer(&self, h: &Heap, i: usize, b: &RecordedBuffer, p: *const u8, n: u32, f: Format, writable: bool) -> bool {
         self.write_buffer(h, i, b, p, n);
@@ -2366,6 +2376,7 @@ fn batch_sync_handles_overlapping_tables_and_leaves_texture_mirrors_ordered() {
     }
     assert_eq!(shorter.heap.borrow().len(), 4, "shared title address, distinct backend heap");
     assert_eq!(host.backend.writes.get(), 28);
+    assert_eq!(host.backend.batches.get(), 0, "short tables write directly");
     assert_eq!(heap.heap.borrow()[&17], (0x3000_2800, 16));
     assert_eq!(heap.heap.borrow()[&20], (42, u32::MAX));
     host.register_texture(image, &Rc::new(43));
