@@ -1556,6 +1556,7 @@ pub(crate) mod tests {
         let locks_before = VIEW_LOCKS.with(std::cell::Cell::get);
         for (i, &(addr, size)) in cbvs.iter().enumerate() {
             assert_eq!(view(at(i)), Some(View::Constant(addr, size)));
+            // SAFETY: `at(i)` points to an initialized 32-byte slot in `heap`, and `Record` is `[u8; 16]`.
             let rec = unsafe { *(at(i) as *const Record) };
             assert_eq!(view_record(rec), Some(View::Constant(addr, size)));
             #[cfg(target_os = "macos")]
