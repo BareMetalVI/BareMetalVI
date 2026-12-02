@@ -4287,6 +4287,25 @@ fn release_sets(sets: &[Retained<ProtocolObject<dyn MTLResidencySet>>]) -> u64 {
     bytes
 }
 
+/// The bytes the process's residency sets hold now, for `BAREMETAL_MEMWATCH`'s samples (#196):
+/// each tracked set's `allocatedSize`, summed. A query of every set (a handful); nothing is
+/// committed, so the sets' contents are left as they are.
+pub fn residency_set_bytes() -> u64 {
+    SETS.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+        .iter()
+        .filter_map(objc2::rc::Weak::load)
+        .map(|set| set.allocatedSize())
+        .sum()
+}
+
+/// How many command buffers are in flight now, for `BAREMETAL_MEMWATCH`'s samples (#196): what the
+/// exit drain would have to wait for.
+pub fn in_flight() -> usize {
+    flights().len()
+}
+
 /// A value above any a command buffer waits for: an event raised to it lets every wait on it pass.
 const STOP_VALUE: u64 = 1 << 62;
 
@@ -7785,6 +7804,25 @@ mod owed_tests {
         assert!(SETS.lock().unwrap().0.iter().any(|w| w.load().is_some_and(|t| Retained::as_ptr(&t) == Retained::as_ptr(&set))));
         assert!(release_sets(std::slice::from_ref(&set)) >= 1 << 20);
         assert_eq!(set.allocationCount(), 0);
+    }
+
+    /// The memwatch sample reads what the tracked sets hold: the bytes of every live set, without
+    /// committing, and back down once a stop has emptied them (#196).
+    #[test]
+    fn residency_set_bytes_names_what_the_sets_hold() {
+        use objc2_foundation::NSObjectProtocol;
+        let m = Metal::new().unwrap();
+        if !m.dev.respondsToSelector(objc2::sel!(newResidencySetWithDescriptor:error:)) {
+            return;
+        }
+        let before = residency_set_bytes();
+        let set = track_residency_set(m.dev.newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new()).unwrap());
+        let buf = m.dev.newBufferWithLength_options(1 << 20, MTLResourceOptions::StorageModePrivate).unwrap();
+        set.addAllocation(ProtocolObject::from_ref(&*buf));
+        set.commit();
+        assert!(residency_set_bytes() >= before + (1 << 20), "the set's bytes are counted");
+        assert!(release_sets(std::slice::from_ref(&set)) >= 1 << 20);
+        assert!(residency_set_bytes() <= before, "an emptied set holds nothing");
     }
 
     /// Fills attached after a piece commit (a later `next_piece` failed: the piece boundary

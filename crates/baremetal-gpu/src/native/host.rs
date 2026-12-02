@@ -135,8 +135,10 @@ impl Drop for HeldMemories {
             if entry.pool_mark.is_none()
                 && entry.waits.iter().all(|(rel, _)| rel.load(Ordering::Acquire))
             {
+                watch_held(Held::Released, entry.memory.len());
                 drop(entry.memory);
             } else {
+                watch_held(Held::KeptMapped, entry.memory.len());
                 tracing::warn!(
                     at = format_args!("{:#x}", entry.memory.address()),
                     len = entry.memory.len(),
@@ -146,6 +148,66 @@ impl Drop for HeldMemories {
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+/// The held-memory queue's counts for `BAREMETAL_MEMWATCH` (#196): host memory held for GPU work,
+/// in counts and bytes — pushed, released once its work finished, and still unresolved at the
+/// host's teardown, where #863's rule keeps such holds' pages mapped on purpose.
+static HELD_WATCH: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// What happens to one held host-memory allocation, for [`HELD_WATCH`]'s counters.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+enum Held {
+    Pushed,
+    Released,
+    /// Still unresolved when the host dropped: its pages stay mapped on purpose (#863).
+    KeptMapped,
+}
+
+#[cfg(target_os = "macos")]
+fn watch_held(what: Held, len: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    HELD_WATCH[what as usize].fetch_add(1, Relaxed);
+    HELD_WATCH[what as usize + 3].fetch_add(len, Relaxed);
+}
+
+#[cfg(target_os = "macos")]
+/// What [`HELD_WATCH`] holds: allocations pushed, released, kept mapped at teardown, then the
+/// bytes of each.
+pub(in crate::native) fn held_counts() -> [u64; 6] {
+    HELD_WATCH
+        .each_ref()
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(target_os = "macos")]
+/// The released pools held for work in flight ([`NativeHost::held_pools`]) for
+/// `BAREMETAL_MEMWATCH` (#196): batches pushed, their pool ids, and the ids let go once their
+/// work finished. What is still held is the difference, the memory the exit drain cannot yet give
+/// back (#530).
+static HELD_POOLS_WATCH: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(target_os = "macos")]
+fn watch_pool_holds(ids: usize, let_go: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let_go {
+        HELD_POOLS_WATCH[2].fetch_add(ids as u64, Relaxed);
+    } else {
+        HELD_POOLS_WATCH[0].fetch_add(1, Relaxed);
+        HELD_POOLS_WATCH[1].fetch_add(ids as u64, Relaxed);
+    }
+}
+
+#[cfg(target_os = "macos")]
+/// What [`HELD_POOLS_WATCH`] holds: batches pushed, pool ids in them, pool ids let go.
+pub(in crate::native) fn held_pool_counts() -> [u64; 3] {
+    HELD_POOLS_WATCH
+        .each_ref()
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Buffers in the host's own memory by `(start, key)`: their end and their wrap once made.
@@ -1669,6 +1731,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             buffers: kept,
             ids: gone.clone(),
         });
+        #[cfg(target_os = "macos")]
+        watch_pool_holds(gone.len(), false);
         self.released.borrow_mut().extend(gone);
         self.let_go_of_pools();
     }
@@ -1712,6 +1776,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let Some(batch) = gone else { break };
             self.backend.reclaim_completed();
             drop(batch.buffers);
+            #[cfg(target_os = "macos")]
+            watch_pool_holds(batch.ids.len(), true);
             for id in batch.ids {
                 super::memory::let_go_of_pool(id);
             }
@@ -2669,6 +2735,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if entry.is_ready(&self.backend) {
             return Some(entry.memory);
         }
+        watch_held(Held::Pushed, entry.memory.len());
         self.held_memory.borrow_mut().0.push(entry);
         None
     }
@@ -2687,6 +2754,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut keep = Vec::with_capacity(held.0.len());
         for entry in held.0.drain(..) {
             if entry.is_ready(&self.backend) {
+                watch_held(Held::Released, entry.memory.len());
                 ready.push(entry.memory);
             } else {
                 keep.push(entry);

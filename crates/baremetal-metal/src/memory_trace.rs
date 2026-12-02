@@ -205,7 +205,10 @@ fn host_pages() -> Option<(libc::mach_port_t, u64)> {
     })
 }
 
-fn wired_mib() -> Option<u64> {
+/// The system's wired memory in MiB, for `BAREMETAL_MEMWATCH`'s samples (#196): what the GPU
+/// driver and the kernel have pinned, the figure the 16 GB wall (#196, #302) and the exit strand
+/// (#530) are made of. `None` where the kernel statistics cannot be read.
+pub fn wired_mib() -> Option<u64> {
     let (host, page_bytes) = host_pages()?;
     let mut info = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
     let mut count = libc::HOST_VM_INFO64_COUNT;

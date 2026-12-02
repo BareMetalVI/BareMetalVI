@@ -269,6 +269,33 @@ impl Metal {
 /// Library file names are unique per process, not per backend: Metal keeps libraries by URL.
 static LIBRARIES: AtomicU64 = AtomicU64::new(0);
 
+/// The process's Metal device, weakly, so `BAREMETAL_MEMWATCH`'s samples can ask Metal what it has
+/// allocated without a backend handle (#196).
+struct TrackedDevice(objc2::rc::Weak<ProtocolObject<dyn MTLDevice>>);
+// SAFETY: a Metal device may be queried from any thread; the weak is only touched under its lock.
+unsafe impl Send for TrackedDevice {}
+static DEVICE: std::sync::Mutex<Option<TrackedDevice>> = std::sync::Mutex::new(None);
+
+/// Remembers `dev` for [`device_allocated_bytes`].
+fn track_device(dev: &Dev) {
+    let mut device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    if device.is_none() {
+        *device = Some(TrackedDevice(objc2::rc::Weak::from_retained(dev)));
+    }
+}
+
+/// Metal's own count of what the process's device has allocated now (`currentAllocatedSize`; 0
+/// before a device exists), for `BAREMETAL_MEMWATCH`'s samples. One query: no lock of the caller's
+/// is held, and the backend stays untouched.
+pub fn device_allocated_bytes() -> u64 {
+    DEVICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|tracked| objc2::rc::Weak::load(&tracked.0))
+        .map_or(0, |dev| dev.currentAllocatedSize() as u64)
+}
+
 /// Metal command queues this process made ([`queue_made`]).
 static QUEUES: AtomicU64 = AtomicU64::new(0);
 
@@ -580,6 +607,7 @@ impl Metal {
     /// shader pipeline creation returns the load error instead of panicking.
     pub fn new() -> Result<Metal, String> {
         let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
+        track_device(&dev);
         let pass_timing = crate::pass_timing::PassTiming::new(&dev);
         let asked = baremetal_core::switches::METAL_RESIDENCY_SETS.var().ok();
         let memory = physical_memory();

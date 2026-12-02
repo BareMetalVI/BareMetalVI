@@ -440,6 +440,7 @@ pub fn run(
     let go = move || {
         let launch = launch;
         baremetal_gpu::native::cpu_watch::start();
+        baremetal_gpu::native::memwatch::start();
         // Shaders first, the window showing how far: the title's timers start with it.
         crate::warm::before_title();
         // SAFETY: imports are bound and the images finalized; from here on we
