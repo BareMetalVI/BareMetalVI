@@ -349,6 +349,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_PROVE_DESCRIPTOR_RELAYS",
     "BAREMETAL_PROVE_MESH_SPILL_COPIES",
     "BAREMETAL_GUESS_VERTEX_CONSTANT_TAIL",
+    "BAREMETAL_WAVE32_SAFE",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -896,6 +897,52 @@ fn emit_attempts(
         let local = Options { particle_local_waves: true, ..options };
         if let Ok(shader) = emit_fast(c, native, p, st, io, res, local, keep, fit) {
             return Ok(shader);
+        }
+    }
+    let w32_mode = lower::wave32_proof::mode();
+    if lower::wave32_proof::selected(native, p, st, options.wave32_host, w32_mode) {
+        struct ResetWave32;
+        impl Drop for ResetWave32 {
+            fn drop(&mut self) {
+                lower::WAVE32_SAFE_ACTIVE.set(false);
+            }
+        }
+        let (w32, w32_barriers) = counting_barriers(|| {
+            lower::WAVE32_SAFE_ACTIVE.set(true);
+            let _guard = ResetWave32;
+            emit_fast(c, native, p, st, io, res, options, keep, fit)
+        });
+        match w32_mode {
+            lower::wave32_proof::Mode::Allowlist | lower::wave32_proof::Mode::Proved => {
+                if let Ok(shader) = w32
+                    && w32_barriers == Some(0)
+                {
+                    MADE_BARRIERS.set(w32_barriers);
+                    return Ok(shader);
+                }
+            }
+            lower::wave32_proof::Mode::Check => {
+                let (base, base_barriers) =
+                    counting_barriers(|| emit_retried(c, native, p, st, io, res, options, keep, fit));
+                if let (Ok(base_s), Ok(w32_s)) = (&base, &w32) {
+                    let ok = w32_barriers == Some(0)
+                        && lower::wave32_proof::contracts_match(base_s, w32_s);
+                    let md5 = u128::from_be_bytes(container::md5(&native.code));
+                    let threads = match native.io {
+                        crate::native::StageIo::Cs(cs) => cs.threads,
+                        _ => [0, 0, 0],
+                    };
+                    eprintln!(
+                        "wave32_safe check: len={} md5={md5:032x} threads={threads:?} barriers={:?}->{:?} ok={ok}",
+                        native.code.len(),
+                        base_barriers,
+                        w32_barriers,
+                    );
+                }
+                MADE_BARRIERS.set(base_barriers);
+                return base;
+            }
+            lower::wave32_proof::Mode::Off => {}
         }
     }
     // `BAREMETAL_SHADER_OPT` bit 512 (`lower::lockstep_first`): one split console wave with LDS

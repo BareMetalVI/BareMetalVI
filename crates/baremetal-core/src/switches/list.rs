@@ -619,6 +619,8 @@ super::switches! {
         "Prints one stderr line per program lowered with console flow and why, plus flow details";
     WARP: Bool = "off", Shader, Deprecated, Number,
         "Uses the D3D12 WARP software adapter instead of hardware (Windows host only)";
+    WAVE32_SAFE: Enum = "off", Shader, Experimental, Value,
+        "1: allow-listed proved wave64 compute runs native wave32; proved all; check compares (#745, expires 2026-12-15)";
 
     // Diag
     BCPACK_CASES: String = "unset", Diag, Diagnostic, Value,

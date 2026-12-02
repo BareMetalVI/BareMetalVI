@@ -47,6 +47,7 @@ pub(in crate::emit) use shader_opt::lockstep_first;
 pub(super) use shader_opt::prefer_paired_hot;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
+pub(in crate::emit) mod wave32_proof;
 
 type Why = &'static str;
 
@@ -274,9 +275,15 @@ enum Flow {
     SplitLdsRetry,
 }
 
+thread_local! {
+    /// Active native-wave32 attempt (C3.1, `BAREMETAL_WAVE32_SAFE`): skips `console::preferred`
+    /// and lowers directly with `Flow::Host` after [`wave32_proof::prove`] succeeds.
+    pub(in crate::emit) static WAVE32_SAFE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::Options) -> Result<Lowered, ShaderError> {
     // A lockstep retry already rewrote the branches and checked their uniformity.
-    if parts.st.lockstep {
+    if parts.st.lockstep || WAVE32_SAFE_ACTIVE.get() {
         return lower_program_with(parts, guessed, Flow::Host, keep, options);
     }
     // `BAREMETAL_NO_CONSOLE_FLOW=1`: upstream's lowering alone, never our console-flow one (a GPU
@@ -2940,7 +2947,10 @@ impl<'a> Lower<'a> {
             split_barriers: self.split_barriers.len(),
             #[cfg(test)]
             wave_size: self.s.wave_size,
-            barriers: if cfg!(test) || shader_opt::on(shader_opt::LOCKSTEP_FIRST) {
+            barriers: if cfg!(test)
+                || shader_opt::on(shader_opt::LOCKSTEP_FIRST)
+                || wave32_proof::mode() != wave32_proof::Mode::Off
+            {
                 self.s.m.written_calls("dx.op.barrier")
             } else {
                 0
