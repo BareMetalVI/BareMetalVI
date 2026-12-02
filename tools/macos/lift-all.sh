@@ -69,6 +69,7 @@ build_tools() {
     if [[ ${BAREMETAL_LIFT_HOST_CPU:-0} == 1 ]]; then printf 'host-cpu=%s\n' "$cpu"; fi
   } | shasum -a 256 | awk '{print $1}')
   configure_l7_options
+  configure_l2_options
 }
 
 # L7 opt-in lift options: fixed preferred image base for the main exe, PGO (generate or .profdata),
@@ -138,6 +139,20 @@ for c in sorted(d.glob('tu_*.c')):
     if any(m.group(1) in syms for m in pat.finditer(c.read_text(errors='ignore'))):
         print(c.name)
 HOT
+}
+
+# L2 opt-in lift option: signature-checked native host library replacements (off | on | check).
+configure_l2_options() {
+  L2_HOST_LIB=off
+  case "${BAREMETAL_LIFT_HOST_LIB:-off}" in
+    ""|0|off) L2_HOST_LIB=off ;;
+    1|on) L2_HOST_LIB=on ;;
+    check) L2_HOST_LIB=check ;;
+    *) echo "BAREMETAL_LIFT_HOST_LIB must be off, 1/on, or check: ${BAREMETAL_LIFT_HOST_LIB}" >&2; exit 2 ;;
+  esac
+  if [[ $L2_HOST_LIB != off ]]; then
+    compiler_key=$(printf '%s\nhost-lib=%s\n' "$compiler_key" "$L2_HOST_LIB" | shasum -a 256 | awk '{print $1}')
+  fi
 }
 
 # Match lift_input's code patches to the current launcher switches. The patched
@@ -400,6 +415,7 @@ for i in "${!inputs[@]}"; do
     args+=("$dir/seeds.txt")
   fi
   if [[ $pe == "$LIFT/input/"* ]]; then args+=(--known "$pe.known"); fi
+  if [[ $L2_HOST_LIB != off ]]; then args+=(--host-lib "$L2_HOST_LIB"); fi
   log "lift $stem"
   "$RECOMP" lift-split "$pe" "$dir" 2000 ${args[@]+"${args[@]}"} > "$dir/lift.log" 2>&1     || { log "lift FAILED $stem (see $dir/lift.log)"; exit 1; }
   # Only the shared runtime defines rt_host.c.
