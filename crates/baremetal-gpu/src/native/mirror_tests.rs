@@ -1279,6 +1279,51 @@ fn written_views_are_the_same_with_plain_loads_and_kernel_reads() {
     }
 }
 
+#[test]
+fn retention_keeps_texture_keys_on_both_sides_of_an_unreadable_page() {
+    use baremetal_metal::mem::Alias;
+    use baremetal_platform::mem::{Protect, page_size, protect};
+    use crate::descriptor::View;
+    use std::collections::HashSet;
+
+    let host = NativeHost::new(Recording::default());
+    let page = page_size();
+    let records = Alias::new(3 * page).unwrap();
+    let start = records.alias as u64 + 4;
+    let entries_per_page = page / 32;
+    let first = entries_per_page - 1;
+    let last = 2 * entries_per_page;
+    let heap = host.heap(HeapKind::Resource, start, last + 1).unwrap();
+    let keys = [0x0005_0401, 0x0005_0402, 0x0005_0403];
+    for (index, key) in [first, first + 1, last].into_iter().zip(keys) {
+        crate::descriptor::record(start + index as u64 * 32, View::Shader(key, None));
+    }
+    let pipeline = Rc::new(ComputePso {
+        pso: (),
+        threads: [1; 3],
+        binding: Some(Binding {
+            table_entries: vec![(0, last - first + 1)],
+            ..Binding::default()
+        }),
+    });
+    let mut list = NativeList::default();
+    list.set_compute_pipeline(&pipeline);
+    list.set_compute_root_table(0, &heap, first);
+    list.dispatch(1, 1, 1).unwrap();
+    let named = || host.resources_named(std::iter::once(&list));
+    let all_keys = named();
+
+    // SAFETY: this is the middle page of our own mapping.
+    unsafe { protect(records.alias.add(page), page, Protect::NO_ACCESS) }.unwrap();
+    let readable_keys = named();
+    for key in keys {
+        crate::descriptor::forget(key);
+    }
+
+    assert_eq!(all_keys, HashSet::from(keys));
+    assert_eq!(readable_keys, HashSet::from([keys[0], keys[2]]));
+}
+
 /// An unreadable record leaves its entry compared with the zeros the check saw: once the page is
 /// readable again, with nothing written meanwhile, the next check is not taken for new bytes (#15).
 #[test]

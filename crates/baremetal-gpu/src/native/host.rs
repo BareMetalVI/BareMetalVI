@@ -213,6 +213,9 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 
 #[path = "descriptor_batch.rs"]
 mod descriptor_batch;
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "descriptor_pages.rs"]
+mod descriptor_pages;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
 #[path = "span_pruning.rs"]
@@ -3533,11 +3536,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut views = None;
         let step = Self::step(HeapKind::Resource) as usize;
         let mut scan = |heap: u64, start: usize, end: usize| {
-            records.resize((end - start) * step, 0);
+            records.resize((end - start - 1) * step + 12, 0);
             if !super::safe_read((heap + (start * step) as u64) as *const u8, &mut records) {
                 return false;
             }
-            for record in records.chunks_exact(step).filter(|r| r[..12] != [0; 12]) {
+            for record in records.chunks(step).filter(|r| r[..12] != [0; 12]) {
                 let record: [u8; 12] = record[..12].try_into().expect("12 bytes");
                 let views = views.get_or_insert_with(crate::descriptor::view_records);
                 if let Ok(v) = views.get(record) {
@@ -3561,7 +3564,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         while let Some(&(heap, start, mut end)) = tables.get(first) {
             let mut next = first + 1;
             // Overlapping tables across shaders may have different lengths but name the same
-            // entries. Read their union once, falling back to each table if a page is unmapped.
+            // entries. Read their union once and retry by page if the span cannot be read.
             while let Some(&(next_heap, next_start, next_end)) = tables.get(next) {
                 if next_heap != heap || next_start > end {
                     break;
@@ -3569,12 +3572,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 end = end.max(next_end);
                 next += 1;
             }
-            if !scan(heap, start, end) && next - first > 1 {
-                for &(heap, start, end) in &tables[first..next] {
-                    scan(heap, start, end);
-                }
-            }
             first = next;
+            if scan(heap, start, end) {
+                continue;
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            descriptor_pages::visit(heap, start..end, step, |start, end| {
+                scan(heap, start, end);
+            });
         }
         named
     }
