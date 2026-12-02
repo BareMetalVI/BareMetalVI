@@ -759,7 +759,7 @@ impl FastState<Metal> {
             let (scan, binding, scalars, tables, h) = match cmd {
                 FastCmd::Draw { binding: Some(binding), scalars, tables, heaps: (Some(h), _), .. }
                     if draw_indices.next_if_eq(&index).is_some() =>
-                    (&mut *draws, &**binding.owned.inner.as_ref().unwrap(), scalars, tables, h),
+                    (&mut *draws, binding.owned.inner.as_deref().unwrap(), scalars, tables, h),
                 FastCmd::Dispatch { pso, scalars, tables, heaps: (Some(h), _), .. } => {
                     let Some(binding) = &pso.inner.as_deref().unwrap().binding else { continue };
                     (&mut *dispatches, binding, scalars, tables, h)
