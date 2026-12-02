@@ -583,7 +583,7 @@ fn handles_exclusive() -> std::sync::RwLockWriteGuard<'static, HashMap<usize, Ob
 /// Handle lookups under a shared lock (`BAREMETAL_HANDLES_RWLOCK=1`), so the title's many threads
 /// signalling and waiting do not queue on the table; off, readers take the exclusive lock as before.
 fn handle_get<R>(handle: *mut c_void, f: impl FnOnce(Option<&Object>) -> R) -> R {
-    static SHARED: LazyLock<bool> = LazyLock::new(|| baremetal_core::env_on("BAREMETAL_HANDLES_RWLOCK"));
+    static SHARED: LazyLock<bool> = LazyLock::new(|| baremetal_core::switches::HANDLES_RWLOCK.on());
     if *SHARED {
         f(HANDLES.read().unwrap_or_else(|e| e.into_inner()).get(&(handle as usize)))
     } else {

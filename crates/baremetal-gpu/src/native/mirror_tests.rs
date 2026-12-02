@@ -1313,6 +1313,7 @@ fn overlapping_tables_in_a_preparation_match_whole_table_reads() {
     let hosts: Vec<_> = [true, false].into_iter().map(|clean| {
         let mut h = NativeHost::new(Recording::default());
         (h.record_loads, h.cache_mirrors, h.table_clean) = (true, true, clean);
+        h.table_ranges = clean;
         let heap = h.heap(HeapKind::Resource, start, N).unwrap();
         h.memory.mapped(A as usize, 65536, &pool, 0);
         (h, heap)

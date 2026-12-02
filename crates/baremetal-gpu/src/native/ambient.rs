@@ -362,7 +362,7 @@ pub(super) fn warn_missing(stage: AmbientStage) {
 /// `BAREMETAL_AMBIENT_FAST=1`: ambient passes ride the lock-free list-local recording (default off).
 pub(super) fn fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_AMBIENT_FAST").as_deref() == Ok("1"))
+    *ON.get_or_init(|| baremetal_core::switches::AMBIENT_FAST.on())
 }
 
 pub(super) fn after(

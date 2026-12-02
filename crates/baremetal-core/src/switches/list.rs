@@ -145,6 +145,8 @@ super::switches! {
         "Logs per source file the DirectStorage request count and bytes, at the first and each power of two";
     TRACE_FILES: Bool = "off", Hle, Diagnostic, Set,
         "Logs each CreateFile path and access mask, and each ReadFile, on the macOS file host";
+    HANDLES_RWLOCK: Bool = "off", Hle, Experimental, Number,
+        "Looks up handles under a shared lock (#23, expires 2026-12-16)";
     TRACE_HANDLES: Bool = "off", Hle, Diagnostic, Set,
         "Logs handle creation, semaphores and title thread exit, and turns on handle wait/release tracking";
     TRACE_OWNERS: Bool = "off", Hle, Diagnostic, Set,
@@ -161,8 +163,10 @@ super::switches! {
         "Directory where the context words and input buffer of the first 32 enabled XMA voices are saved";
 
     // Gpu
+    AMBIENT_FAST: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Records ambient passes through the lock-free list-local path (#23, expires 2026-12-16)";
     ARGS_MEMO: Bool = "off", Gpu, Experimental, SetNotZero,
-        "A root view's buffer, GPU address and pool view pair are kept until the pool table changes, not looked up per command";
+        "Caches root-view buffers, GPU addresses and pairs until the pool table changes (#23, expires 2026-12-16)";
     ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,
         "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
     ALPHA_TO_COVERAGE: Bool = "off", Gpu, Experimental, OnlyOne,
@@ -172,17 +176,17 @@ super::switches! {
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws that index heap textures from constants, makes, shows and reads those textures; 0 turns off";
     BAKE_RESCAN_AGE: String = "off", Gpu, Experimental, Value,
-        "N (1-63): the bake scan skips held segments scanned in the last N submissions; verify: scans all, counts misses";
+        "Skips held segments scanned in the last N (1–63) submissions. verify scans all (#23, expires 2026-12-16)";
     BAKE_HELD_ONCE: String = "off", Gpu, Experimental, Value,
-        "1: the bake scan reads a held segment once and reuses what it found for 64 submissions; verify: scans all, counts misses";
+        "1 reuses held-segment scans for 64 submissions. verify scans all (#23, expires 2026-12-16)";
     BAKE_HELD_WIDE_HASH: Enum = "off", Gpu, Experimental, Value,
-        "1 widens held record and buffer hashes. verify compares legacy hashes (#681, expires 14 days after merge)", requires BAKE_HELD_ONCE;
+        "1 widens held-record and buffer hashes. verify compares (#681, expires 2026-12-16)", requires BAKE_HELD_ONCE;
     ENCODE_DEDUP: Bool = "off", Gpu, Experimental, SetNotZero,
-        "Metal encoders skip root-argument bytes, vertex buffers, index-type words and resource uses an encoder already holds";
+        "Skips redundant Metal root arguments, vertex buffers, index types and resource uses (#23, expires 2026-12-16)";
     ENTRY_CACHE: String = "off", Gpu, Experimental, Value,
-        "1: a buffer view's pool lookup and entry words are kept per ticket and pool generation; verify: counts misses";
+        "1 caches buffer views by ticket and pool generation. verify counts misses (#23, expires 2026-12-16)";
     ENSURE_MEMO: String = "off", Gpu, Experimental, Value,
-        "1: the bake skips a heap entry its last pass left shown and unchanged, for 16 submissions; verify: counts misses";
+        "1 skips unchanged shown entries for 16 submissions. verify counts misses (#23, expires 2026-12-16)";
     BARRIER_FENCE: Enum = "unset", Gpu, Experimental, Value,
         "Form of LDS+UAV group barriers: combined, lds or split; unset or empty keeps the translator's own";
     BARRIER_LEGACY_READ_ONLY: Bool = "off", Gpu, Experimental, OnlyOne,
@@ -377,8 +381,8 @@ super::switches! {
         "0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
         "0: a texture made again is no longer shown again by every heap entry that showed it";
-    RENDER_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0: a cold vertex/pixel pipeline's shader translation and Metal compile wait run under the title lock again";
+    RENDER_COMPILE_OFFLOCK: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 moves cold vertex/pixel translation and Metal compile waits outside the title lock (#23, expires 2026-12-16)";
     RTV_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables layered and same-family color attachment views (#528, expires 7 days after merge)";
     SAMPLER_REDUCTION: Bool = "off", Gpu, Experimental, OnlyOne,
@@ -398,7 +402,7 @@ super::switches! {
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SUBMIT_THREAD: Bool = "off", Gpu, Experimental, Number,
-        "Runs submissions, queue signals and waits, and presents on a \"baremetal submit\" thread behind a bounded queue (macOS)";
+        "Runs submissions, queue operations and presents on a thread with a bounded queue (#23, expires 2026-12-16)";
     SPAN_PRUNE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16)";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,
@@ -411,8 +415,8 @@ super::switches! {
         "1 also prepares texture indices at raw table SRV offsets read from another raw table view (#230, expires 2026-12-16)", requires TABLE_TEXTURE_INDICES;
     TABLE_CLEAN: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
-    TABLE_CLEAN_RANGES: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0: a descriptor table that overlaps entries already found clean in a submission is read whole again";
+    TABLE_CLEAN_RANGES: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 skips entries already found clean when descriptor tables overlap within one submission (#23, expires 2026-12-16)";
     TARGETS_IN_TITLE: Bool = "off", Gpu, Experimental, Number,
         "#500, expires 14 days after merge: backs single-level 2D colour targets with title memory, without a host copy";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
@@ -562,15 +566,15 @@ super::switches! {
     COMPUTE_BUFFER_BARRIERS: Bool = "on", Metal, Stable, UnlessZero,
         "0 disables synthetic compute boundaries for overlapping buffer accesses (#526)", requires CONCURRENT_COMPUTE;
     COMPUTE_DEP_BARRIERS: Enum = "off", Metal, Experimental, Value,
-        "1 elides independent compute barriers. verify counts candidates (#681, expires 14 days after merge)";
+        "1 elides independent compute barriers. verify counts candidates (#681, expires 2026-12-16)";
     COMPUTE_EXACT_HAZARDS: Enum = "off", Metal, Experimental, Value,
-        "1 skips proven redundant synthetic barriers. verify counts skips (#681, expires 14 days after merge)", requires COMPUTE_BUFFER_BARRIERS;
+        "1 skips proven redundant synthetic barriers. verify counts skips (#681, expires 2026-12-16)", requires COMPUTE_BUFFER_BARRIERS;
     COMPUTE_NARROW_BARRIERS: Enum = "off", Metal, Experimental, Value,
-        "1 narrows barriers in buffer-only compute passes. verify counts candidates (#681, expires 14 days after merge)";
+        "1 narrows barriers in buffer-only compute passes. verify counts candidates (#681, expires 2026-12-16)";
     LIST_BOUNDARY_FREE: Bool = "off", Metal, Experimental, OnlyOne,
-        "1: no implicit full barrier between command lists of one submit; the title's own barriers still order (#681)";
+        "1 skips implicit barriers between command lists in one submission (#681, expires 2026-12-16)";
     COMPUTE_HAZARD_SAME_PIPE_FREE: Bool = "off", Metal, Diagnostic, OnlyOne,
-        "1: no buffer-hazard barrier between back-to-back dispatches of one pipeline; picture bisection aid for #329 (#681)";
+        "1 skips buffer-hazard barriers between adjacent dispatches of one pipeline for #329 (#681, expires 2026-12-16)";
     CONCURRENT_COMPUTE: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 opens Metal compute encoders as serial instead of concurrent";
     COUNT_GREEN: Bool = "off", Metal, Diagnostic, Set,
@@ -587,7 +591,7 @@ super::switches! {
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
     METAL_FOLD_RENDER_CLEARS: Bool = "off", Metal, Experimental, OnlyOne,
         "Folds full clears into the next draw pass when attachments and order match (#23, review by 2026-12-15)";
-    FRAME_OVERLAP: Bool = "off", Metal, Experimental, OnlyOne,
+    SUBMIT_OVERLAP: Bool = "off", Metal, Experimental, OnlyOne,
         "Commit half of a 16+ pass submission before encoding the rest (#23, expires 2026-12-16)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";

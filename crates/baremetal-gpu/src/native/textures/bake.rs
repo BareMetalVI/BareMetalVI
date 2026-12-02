@@ -98,7 +98,7 @@ pub(crate) static BAKE_NS: AtomicU64 = AtomicU64::new(0);
 /// `BAREMETAL_BAKE_RESCAN_AGE`: `N` (submissions) or `verify` (32, scanning anyway); unset, `0` or `off` is off.
 fn rescan_age() -> Option<(u64, bool)> {
     static AGE: std::sync::OnceLock<Option<(u64, bool)>> = std::sync::OnceLock::new();
-    *AGE.get_or_init(|| match std::env::var("BAREMETAL_BAKE_RESCAN_AGE").as_deref() {
+    *AGE.get_or_init(|| match baremetal_core::switches::BAKE_RESCAN_AGE.var().as_deref() {
         Ok("verify") => Some((32, true)),
         Ok(n) => n.parse().ok().filter(|&n| (1..64).contains(&n)).map(|n| (n, false)),
         Err(_) => None,
@@ -108,7 +108,7 @@ fn rescan_age() -> Option<(u64, bool)> {
 /// `BAREMETAL_BAKE_HELD_ONCE`: `1` or `verify` (cached segments are scanned anyway and misses counted); unset or `off` is off.
 fn held_once() -> Option<bool> {
     static ONCE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    *ONCE.get_or_init(|| match std::env::var("BAREMETAL_BAKE_HELD_ONCE").as_deref() {
+    *ONCE.get_or_init(|| match baremetal_core::switches::BAKE_HELD_ONCE.var().as_deref() {
         Ok("1") => Some(false),
         Ok("verify") => Some(true),
         _ => None,
@@ -118,7 +118,7 @@ fn held_once() -> Option<bool> {
 /// `BAREMETAL_ENSURE_MEMO`: `1` or `verify` (the full pass runs anyway and the misses are counted); unset or `off` is off.
 fn ensure_memo_mode() -> Option<bool> {
     static MEMO: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    *MEMO.get_or_init(|| match std::env::var("BAREMETAL_ENSURE_MEMO").as_deref() {
+    *MEMO.get_or_init(|| match baremetal_core::switches::ENSURE_MEMO.var().as_deref() {
         Ok("1") => Some(false),
         Ok("verify") => Some(true),
         _ => None,

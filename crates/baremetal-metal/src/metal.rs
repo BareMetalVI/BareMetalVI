@@ -41,7 +41,7 @@ pub struct Metal {
     pub(crate) encoder_status: bool,
     /// An explicit command-buffer pass limit, including 0 for no limit.
     passes_per_buffer: Option<usize>,
-    frame_overlap: bool,
+    submit_overlap: bool,
     /// Fold a full clear into the next render pass when the attachments and ordering permit it.
     pub(crate) fold_render_clears: bool,
     /// `BAREMETAL_METAL_REQUEST_RESIDENCY=1`: each heap's set asks to stay resident between the
@@ -166,7 +166,7 @@ fn pass_limit(explicit: Option<usize>, overlap: bool, passes: usize) -> usize {
 }
 
 #[test]
-fn frame_overlap_splits_only_long_submissions_once() {
+fn submit_overlap_splits_only_long_submissions_once() {
     assert_eq!(pass_limit(None, false, 32), 0);
     assert_eq!(pass_limit(None, true, 15), 0);
     assert_eq!(pass_limit(None, true, 16), 8);
@@ -653,7 +653,7 @@ impl Metal {
                 .var()
                 .ok()
                 .map(|v| v.parse().unwrap_or(0)),
-            frame_overlap: baremetal_core::switches::FRAME_OVERLAP.on(),
+            submit_overlap: baremetal_core::switches::SUBMIT_OVERLAP.on(),
             fold_render_clears: baremetal_core::switches::METAL_FOLD_RENDER_CLEARS.on(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
@@ -740,7 +740,7 @@ impl Metal {
     }
 
     pub(crate) fn passes_per_buffer(&self, passes: usize) -> usize {
-        pass_limit(self.passes_per_buffer, self.frame_overlap && self.pass_timing.is_none(), passes)
+        pass_limit(self.passes_per_buffer, self.submit_overlap && self.pass_timing.is_none(), passes)
     }
 
     /// Command buffers committed for submissions so far.
@@ -902,11 +902,11 @@ pub fn defer_render_compile<R>(lookup: impl FnOnce() -> R) -> (R, Option<RenderC
     (result, wait)
 }
 
-/// `BAREMETAL_RENDER_COMPILE_OFFLOCK` (on unless `0`): new vertex/pixel render pipelines, like mesh
+/// `BAREMETAL_RENDER_COMPILE_OFFLOCK=1`: new vertex/pixel render pipelines, like mesh
 /// ones, hand their compile wait to the recording caller when it asks to capture it.
 pub fn render_offlock() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_RENDER_COMPILE_OFFLOCK").as_deref() != Ok("0"))
+    *ON.get_or_init(|| baremetal_core::switches::RENDER_COMPILE_OFFLOCK.on())
 }
 
 /// A transient lookup result whose compile wait will be collected by the recording caller.

@@ -829,7 +829,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             prep_scope: Cell::new(0),
             quick: RefCell::default(),
             entry_cache: RefCell::default(),
-            entry_mode: Cell::new(match std::env::var("BAREMETAL_ENTRY_CACHE").as_deref() {
+            entry_mode: Cell::new(match baremetal_core::switches::ENTRY_CACHE.var().as_deref() {
                 Ok("1") => EntryMode::On,
                 Ok("verify") => EntryMode::Verify,
                 _ => EntryMode::Off,
@@ -846,7 +846,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             follow_changed: std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"),
             descriptor_batch: descriptor_batch::Mode::from_switch(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
-            table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
+            table_ranges: baremetal_core::switches::TABLE_CLEAN_RANGES.on(),
             clean_tables: Default::default(),
             note_written_memo: super::command_verify::PrepMode::read(&baremetal_core::switches::NOTE_WRITTEN_MEMO),
             last_pool: RefCell::default(),

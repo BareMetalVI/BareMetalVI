@@ -895,7 +895,7 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
     static WORKER: OnceLock<Option<Fifo<Queued>>> = OnceLock::new();
     WORKER
         .get_or_init(|| {
-            if cfg!(test) || !baremetal_core::env_flag("BAREMETAL_SUBMIT_THREAD", false) {
+            if cfg!(test) || !baremetal_core::switches::SUBMIT_THREAD.on() {
                 return None;
             }
             Fifo::spawn("baremetal submit", SUBMIT_QUEUE, |Queued(job)| {
@@ -6043,7 +6043,7 @@ fn cold_pending() -> bool {
     COLD_WORK.with_borrow(|w| w.is_some())
 }
 
-/// `BAREMETAL_RENDER_COMPILE_OFFLOCK` (on unless `0`): see [`ColdWork`].
+/// `BAREMETAL_RENDER_COMPILE_OFFLOCK=1`: see [`ColdWork`].
 fn render_offlock() -> bool {
     baremetal_metal::metal::render_offlock() && !COLD_INLINE.get()
 }
