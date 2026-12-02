@@ -64,8 +64,9 @@ impl PageImage {
 
     fn encode(&mut self, range: Range<u64>, maps: &[Mapping], pairs: &mut Pairs, first: u32) {
         let null = pair_index(first, 0);
+        let mut last = None;
         for mapping in maps {
-            encode_pages(mapping, range.clone(), pairs, first, |page, entry| {
+            encode_pages(mapping, range.clone(), pairs, first, &mut last, |page, entry| {
                 let block = self
                     .blocks
                     .entry((page >> BLOCK_SHIFT) as usize)

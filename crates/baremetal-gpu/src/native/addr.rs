@@ -152,8 +152,9 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
     for _ in 0..BLOCK / 2 {
         words.extend([null, 0]);
     }
+    let mut last = None;
     for m in maps {
-        encode_pages(m, 0..ADDRESS_LIMIT, pairs, first, |page, entry| {
+        encode_pages(m, 0..ADDRESS_LIMIT, pairs, first, &mut last, |page, entry| {
             let l1 = (page >> 28) as usize;
             if words[l1] == 0 {
                 words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
@@ -172,12 +173,11 @@ fn encode_pages(
     range: Range<u64>,
     pairs: &mut Pairs,
     first: u32,
+    last: &mut Option<(PairKey, Option<u32>)>,
     mut write: impl FnMut(u64, [u32; 2]),
 ) {
     let from = m.at.max(range.start).next_multiple_of(PAGE);
     let end = (m.at + m.len).min(range.end) & !(PAGE - 1);
-    // Pages in each mapping usually share the same 2 GiB view pair.
-    let mut last: Option<(PairKey, Option<u32>)> = None;
     for page in (from..end).step_by(PAGE as usize) {
         let pool_at = m.offset + (page - m.at);
         if pool_at + PAGE > m.pool_len {
@@ -189,11 +189,11 @@ fn encode_pages(
             len: m.pool_len,
             chunk: pool_at / CHUNK,
         };
-        let pair = match last {
+        let pair = match *last {
             Some((cached, pair)) if cached == key => pair,
             _ => {
                 let pair = pairs.pair(key);
-                last = Some((key, pair));
+                *last = Some((key, pair));
                 pair
             }
         };
