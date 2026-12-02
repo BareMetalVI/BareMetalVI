@@ -470,15 +470,16 @@ unsafe fn key_event(
     if code == 53 && kind == 10 && !unsafe { msg_send![event, isARepeat] } {
         capture(false);
     }
-    // F12 (kVK_F12) lets the cursor go, or takes it again (`BAREMETAL_MOUSE`).
+    // F12 (kVK_F12) lets the cursor go, or takes it again (`BAREMETAL_MOUSE`). While the
+    // cursor may not be taken (loading, shader prewarm, a sheet) F12 is still swallowed, so
+    // AppKit does not beep, but takes nothing.
     if code == 111 && input::mouse_on() {
-        let captured = CAPTURED.load(Ordering::Relaxed);
-        if !can_capture && !captured {
-            return false;
-        }
         // SAFETY: `isARepeat` is valid on key-down events.
         if kind == 10 && !unsafe { msg_send![event, isARepeat] } {
-            capture(can_capture && !captured);
+            let captured = CAPTURED.load(Ordering::Relaxed);
+            if captured || can_capture {
+                capture(!captured);
+            }
         }
         return true;
     }
@@ -1572,6 +1573,20 @@ mod tests {
             // Cmd+Tab releases capture and goes on to AppKit.
             assert!(!handle_key(make_key(10, 1 << 20, 48)));
             assert_eq!(capture.replace(None), Some(false));
+
+            // F12 (`BAREMETAL_MOUSE`) takes the cursor when it may, and is swallowed without
+            // taking it while it may not (loading, prewarm), so AppKit does not beep.
+            if baremetal_hle::modules::gameinput::mouse_on() {
+                assert!(!CAPTURED.load(Ordering::Relaxed));
+                assert!(handle_key(make_key(10, 0, 111)));
+                assert_eq!(capture.replace(None), Some(true));
+                // SAFETY: as `handle_key`.
+                assert!(unsafe { key_event(make_key(10, 0, 111), false, |on| capture.set(Some(on))) });
+                assert_eq!(capture.replace(None), None);
+                // SAFETY: as `handle_key`.
+                assert!(unsafe { key_event(make_key(11, 0, 111), false, |on| capture.set(Some(on))) });
+                assert_eq!(capture.replace(None), None);
+            }
 
             // FlagsChanged for Left Shift (0x38 -> 0xA0) down then up.
             let shift_down = make_key(12, 1 << 17, 0x38);
