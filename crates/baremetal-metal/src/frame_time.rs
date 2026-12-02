@@ -193,6 +193,11 @@ metrics! {
     FrameInputToPresent => ("input_to_cpu_present", Ms),
     PacketPrep => ("packet_prep", Ms),
     PacketCommands => ("packet_commands", Count),
+    // #745 C4.1: Metal's allocated memory at the frame's largest commit, and the CPU copies to
+    // and from private render targets (`BAREMETAL_PRIVATE_TARGETS`), which wait for a blit.
+    AllocMib => ("alloc_mib", Count),
+    PrivateStage => ("private_stage", Ms),
+    PrivateStages => ("private_stages", Count),
 }
 
 impl Metric {

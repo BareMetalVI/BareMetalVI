@@ -587,6 +587,85 @@ fn transfer_fits(what: &str, t: &Texture, mip: usize, dims: [usize; 3], row_pitc
     false
 }
 
+/// The direction of a CPU copy to or from a private texture ([`Metal::stage_texture`]).
+enum Stage<'a> {
+    Upload(&'a [u8]),
+    Read(&'a mut [u8]),
+}
+
+impl Metal {
+    /// Whether `d` is made with private storage (`BAREMETAL_PRIVATE_TARGETS`, #745 C4.1): a 2D
+    /// colour render target at least that wide. Depth and stencil stay shared: their CPU copies
+    /// would need per-plane blit options. The CPU never maps a private texture; its uploads and
+    /// readbacks go through [`Metal::stage_texture`].
+    pub(crate) fn private_target(&self, d: &TextureDesc) -> bool {
+        self.private_targets != 0
+            && d.render_target
+            && d.width >= self.private_targets
+            && matches!(d.dim, TexDim::D2 | TexDim::D2Array)
+            && !d.format.is_depth()
+            && !is_depth(pixel_format(d.format))
+            && d.format.block().0 == 1
+    }
+
+    /// Copies `rows` rows of `row_pitch` bytes between the CPU and the `[w, h]` region at
+    /// `origin` of one mip and slice of private texture `t`, through a shared buffer and a blit on
+    /// a queue of its own, and waits for it. That keeps `replaceRegion`'s order: the copy is done
+    /// when the call returns, before work committed later reads the texture.
+    fn stage_texture(&self, t: &Texture, (mip, slice): (usize, usize), origin: [usize; 2], [w, h]: [usize; 2], row_pitch: usize, stage: Stage<'_>) {
+        let _stage = Timer::counted(Metric::PrivateStage, Metric::PrivateStages);
+        let bytes = row_pitch * h;
+        let queue = self.stage_queue.get_or_init(|| self.dev.newCommandQueue());
+        let Some(queue) = queue else {
+            tracing::warn!("private texture copy skipped: no command queue");
+            return;
+        };
+        let buf = match &stage {
+            Stage::Upload(data) => {
+                let Some(ptr) = NonNull::new(data.as_ptr().cast_mut().cast()) else { return };
+                // SAFETY: `data` holds at least `bytes` bytes (`transfer_fits`); Metal copies them.
+                unsafe { self.dev.newBufferWithBytes_length_options(ptr, bytes.min(data.len()), MTLResourceOptions::StorageModeShared) }
+            }
+            Stage::Read(_) => self.dev.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared),
+        };
+        let (Some(buf), Some(cb)) = (buf, queue.commandBuffer()) else {
+            tracing::warn!(bytes, "private texture copy skipped: no staging buffer or command buffer");
+            return;
+        };
+        let Some(blit) = cb.blitCommandEncoder() else {
+            tracing::warn!("private texture copy skipped: no blit encoder");
+            return;
+        };
+        let at = MTLOrigin { x: origin[0], y: origin[1], z: 0 };
+        let region = MTLSize { width: w, height: h, depth: 1 };
+        // SAFETY: the buffer holds `h` rows of `row_pitch` bytes, and `transfer_fits` checked that
+        // the region lies inside the mip and that `row_pitch` covers a row of the format.
+        unsafe {
+            match stage {
+                Stage::Upload(_) => blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    &buf, 0, row_pitch, bytes, region, &t.tex, slice, mip, at,
+                ),
+                Stage::Read(_) => blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                    &t.tex, slice, mip, at, region, &buf, 0, row_pitch, bytes,
+                ),
+            }
+        }
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if cb.status() != MTLCommandBufferStatus::Completed {
+            tracing::warn!(status = ?cb.status(), "private texture copy failed");
+            return;
+        }
+        if let Stage::Read(out) = stage {
+            let n = bytes.min(out.len());
+            // SAFETY: a completed shared buffer of `bytes` bytes.
+            let src = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), n) };
+            out[..n].copy_from_slice(src);
+        }
+    }
+}
+
 impl Texture {
     /// The texture as the bytes it holds when it is sRGB (a view in the plain format), else itself.
     pub(crate) fn view_without_srgb(&self, _m: &Metal) -> Retained<ProtocolObject<dyn MTLTexture>> {
@@ -2102,7 +2181,7 @@ impl ResourceBackend for Metal {
             usage |= MTLTextureUsage::RenderTarget;
         }
         td.setUsage(usage);
-        td.setStorageMode(MTLStorageMode::Shared);
+        td.setStorageMode(if self.private_target(d) { MTLStorageMode::Private } else { MTLStorageMode::Shared });
         let tex = self
             .dev
             .newTextureWithDescriptor(&td)
@@ -2341,6 +2420,10 @@ impl ResourceBackend for Metal {
         if !transfer_fits("upload_texture", t, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
             return;
         }
+        if t.tex.storageMode() == MTLStorageMode::Private {
+            self.stage_texture(t, (mip, slice), [0, 0], [w, h], row_pitch, Stage::Upload(data));
+            return;
+        }
         let region = MTLRegion {
             origin: MTLOrigin { x: 0, y: 0, z: 0 },
             size: size([w, h, d]),
@@ -2378,6 +2461,10 @@ impl ResourceBackend for Metal {
         {
             return;
         }
+        if t.tex.storageMode() == MTLStorageMode::Private {
+            self.stage_texture(t, (mip, slice), [0, rows.start], [width, rows.len()], row_pitch, Stage::Upload(data));
+            return;
+        }
         let region = MTLRegion {
             origin: MTLOrigin { x: 0, y: rows.start, z: 0 },
             size: size([width, rows.len(), 1]),
@@ -2406,6 +2493,10 @@ impl ResourceBackend for Metal {
             (t.tex.depth() >> mip).max(1),
         );
         if !transfer_fits("read_texture", t, mip, [w, h, d], row_pitch, slice_pitch, out.len()) {
+            return;
+        }
+        if t.tex.storageMode() == MTLStorageMode::Private {
+            self.stage_texture(t, (mip, slice), [0, 0], [w, h], row_pitch, Stage::Read(out));
             return;
         }
         let region = MTLRegion {
@@ -2981,6 +3072,9 @@ impl GraphicsBackend for Metal {
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
+        if commit.started().is_some() {
+            frame_time::maximum(Metric::AllocMib, self.dev.currentAllocatedSize() as u64 >> 20);
+        }
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
@@ -3266,6 +3360,9 @@ impl Metal {
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
+        if commit.started().is_some() {
+            frame_time::maximum(Metric::AllocMib, self.dev.currentAllocatedSize() as u64 >> 20);
+        }
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
@@ -6589,13 +6686,44 @@ mod render_target_tests {
 
     #[test]
     fn a_draw_into_a_narrowed_render_target_view_preserves_neighbors() {
-        let metal = Metal::new().expect("Metal device");
+        narrowed_view_preserves_neighbors(Metal::new().expect("Metal device"), MTLStorageMode::Shared);
+    }
+
+    /// `BAREMETAL_PRIVATE_TARGETS` (#745 C4.1): the same draw, uploads and readbacks give the same
+    /// bytes when the target is private and the CPU copies go through blits.
+    #[test]
+    fn a_private_render_target_keeps_cpu_copies_and_draws() {
+        narrowed_view_preserves_neighbors(Metal::new().expect("Metal device").with_private_targets(8), MTLStorageMode::Private);
+        let metal = Metal::new().expect("Metal device").with_private_targets(8);
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.render_target = true;
+        let texture = metal.create_texture(&desc).unwrap();
+        assert_eq!(texture.tex.storageMode(), MTLStorageMode::Private);
+        metal.upload_texture(&texture, 0, 0, &[9, 9, 9, 9].repeat(64), 32, 0);
+        let rows: Vec<u8> = (0..4 * 8 * 4).map(|i| i as u8).collect();
+        metal.upload_texture_rows(&texture, (0, 0), 2..6, &rows, 32);
+        let mut got = vec![0; 8 * 8 * 4];
+        metal.read_texture(&texture, 0, 0, &mut got, 32, 0);
+        assert_eq!(&got[..64], &[9; 64][..], "rows above the upload keep their bytes");
+        assert_eq!(&got[64..192], &rows[..], "uploaded rows read back");
+        assert_eq!(&got[192..], &[9; 64][..], "rows below the upload keep their bytes");
+        // Narrower than the threshold, depth, and non-targets stay shared.
+        let narrow = metal.create_texture(&TextureDesc { render_target: true, ..TextureDesc::d2(Format::Rgba8Unorm, 4, 4) }).unwrap();
+        assert_eq!(narrow.tex.storageMode(), MTLStorageMode::Shared);
+        let plain = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+        assert_eq!(plain.tex.storageMode(), MTLStorageMode::Shared);
+        let depth = metal.create_texture(&TextureDesc { render_target: true, ..TextureDesc::d2(Format::D32Float, 8, 8) }).unwrap();
+        assert_eq!(depth.tex.storageMode(), MTLStorageMode::Shared);
+    }
+
+    fn narrowed_view_preserves_neighbors(metal: Metal, storage: MTLStorageMode) {
         let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
         desc.dim = TexDim::D2Array;
         desc.depth_or_layers = 2;
         desc.mips = 2;
         desc.render_target = true;
         let texture = metal.create_texture(&desc).unwrap();
+        assert_eq!(texture.tex.storageMode(), storage);
         let sentinel = |mip, slice| [17 + (mip * 40 + slice * 80) as u8, 31, 47, 255];
         for slice in 0..2 {
             for mip in 0..2 {
