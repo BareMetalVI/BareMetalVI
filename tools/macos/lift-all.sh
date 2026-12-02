@@ -84,8 +84,8 @@ build_tools() {
       ;;
     *) echo "BAREMETAL_LIFT_FPCR_AH must be 0, 1 or check" >&2; exit 2 ;;
   esac
-  # BAREMETAL_LIFT_NEON_HELPERS (#894): bit-exact NEON fast paths for the hottest vector helpers (rt_vec.h).
-  if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-0} == 1 ]]; then defs+=(-DRT_NEON_HELPERS); fi
+  # BAREMETAL_LIFT_NEON_HELPERS (#894, #912): bit-exact NEON fast paths for the hottest vector helpers (rt_vec.h); on by default, 0 disables.
+  if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then defs+=(-DRT_NEON_HELPERS); fi
   CFLAGS=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$cpu" -mllvm -disable-machine-sink -mllvm -enable-misched=false "${defs[@]}" -Wno-unused -w)
   compiler_key=$({
     clang --version || exit
