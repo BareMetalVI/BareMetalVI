@@ -40,6 +40,8 @@ pub(super) const QUAD_SWAP: u32 = 128;
 pub(super) const LOCKSTEP_FIRST: u32 = 8192;
 /// Keep out-of-range floats away from LLVM integer casts.
 pub(super) const SATURATING_CASTS: u32 = 32768;
+/// Use one barrier for adjacent plain LDS reads in split console flow.
+pub(super) const ADJACENT_LDS_READS: u32 = 131072;
 
 /// Whether `emit_kept` also translates `p` in lockstep, to keep the one of fewer group barriers
 /// (bit 8192): wave64 compute
