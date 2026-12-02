@@ -595,6 +595,12 @@ struct LogView: View {
     @Environment(\.colorScheme) private var colorScheme
     var lines: [String]
     var minHeight: CGFloat = 160
+    /// Caps the box. Without it, a log inside another scroll view grows with its text.
+    var maxHeight: CGFloat? = nil
+    /// Opens on the newest line. Further lines scroll into view either way.
+    var followsLatest = false
+
+    private static let bottomID = "log-bottom"
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -605,24 +611,47 @@ struct LogView: View {
 
         ScrollViewReader { proxy in
             ScrollView([.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 1) {
-                    ForEach(Array(lines.suffix(800).enumerated()), id: \.offset) { index, line in
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(Array(lines.suffix(800).enumerated()), id: \.offset) { _, line in
                         Text(line.isEmpty ? " " : line)
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(ink)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: true, vertical: false)
-                            .id(index)
                     }
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .id(Self.bottomID)
                 }
                 .padding(10)
             }
-            .frame(minHeight: minHeight)
+            .modifier(LatestLogAnchor(enabled: followsLatest))
+            .frame(minHeight: minHeight, idealHeight: maxHeight, maxHeight: maxHeight, alignment: .topLeading)
             .background(fill, in: shape)
+            .clipShape(shape)
             .overlay(shape.strokeBorder(border, lineWidth: 1))
-            .onChange(of: lines.count) {
-                proxy.scrollTo(min(lines.count, 800) - 1, anchor: .bottom)
-            }
+            .onChange(of: lines.count) { pin(proxy) }
+            .onAppear { if followsLatest { pin(proxy) } }
+        }
+    }
+
+    /// The new row is not laid out yet when the count changes, so scroll on the next turn.
+    private func pin(_ proxy: ScrollViewProxy) {
+        DispatchQueue.main.async {
+            proxy.scrollTo(Self.bottomID, anchor: .bottomLeading)
+        }
+    }
+}
+
+/// Pins a log to its newest line. Applied only when asked, so other logs stay put.
+private struct LatestLogAnchor: ViewModifier {
+    var enabled: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled {
+            content.defaultScrollAnchor(.bottomLeading)
+        } else {
+            content
         }
     }
 }

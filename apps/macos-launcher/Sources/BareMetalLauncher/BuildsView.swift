@@ -215,7 +215,7 @@ struct BuildsView: View {
             } else if store.jobFailed {
                 Label(store.jobStep, systemImage: "xmark.octagon.fill").foregroundStyle(.red).font(.caption)
             }
-            LogView(lines: store.jobLog, minHeight: 160)
+            LogView(lines: store.jobLog, minHeight: 240, maxHeight: 240, followsLatest: true)
         }
     }
 
