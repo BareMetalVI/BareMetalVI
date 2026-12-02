@@ -44,6 +44,9 @@ pub fn report() {
 /// the 8 tags with the most bytes in memory or swapped out, each `tag resident/swapped/dirty MiB`.
 /// Tags are `<mach/vm_statistics.h>`'s `VM_MEMORY_*`: 1-11 malloc, 21 IOKit (Metal's
 /// allocations), 0 untagged (the title's own memory and pools).
+/// How long [`task_memory`] walks the address space for its VM tags before it stops.
+const WALK_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
+
 fn task_memory() -> Option<String> {
     const TASK_VM_INFO: u32 = 22;
     const VM_REGION_SUBMAP_INFO_COUNT_64: u32 = 19;
@@ -72,7 +75,16 @@ fn task_memory() -> Option<String> {
     // tag -> (resident, swapped out, dirtied) pages
     let mut tags: std::collections::HashMap<u32, (u64, u64, u64)> = std::collections::HashMap::new();
     let (mut address, mut depth) = (0u64, 0u32);
+    // The walk is bounded: it runs under the host's lock, and an iPad's title reserves tens of
+    // gigabytes of address space in many regions, where an unbounded walk held the lock for
+    // minutes and the whole app stopped (the run never presented its first frame).
+    let started = std::time::Instant::now();
+    let mut walked_all = true;
     loop {
+        if started.elapsed() > WALK_BUDGET {
+            walked_all = false;
+            break;
+        }
         let (mut size, mut region) = (0u64, [0i32; VM_REGION_SUBMAP_INFO_COUNT_64 as usize]);
         let mut n = VM_REGION_SUBMAP_INFO_COUNT_64;
         // SAFETY: region has room for `n` words of `vm_region_submap_info_64`.
@@ -114,7 +126,7 @@ fn task_memory() -> Option<String> {
     let malloc = unsafe { mstats() };
     let crt = &baremetal_core::trace_counters::TITLE_CRT_HEAP;
     Some(format!(
-        "footprint {} MiB, compressed or swapped {} MiB, internal {} MiB, external {} MiB, device {} MiB, page {page}; malloc in use {} MiB in {} blocks (the title's C runtime heap {} MiB in {} blocks), held {} MiB; by VM tag (resident/swapped/dirty MiB): {}",
+        "footprint {} MiB, compressed or swapped {} MiB, internal {} MiB, external {} MiB, device {} MiB, page {page}; malloc in use {} MiB in {} blocks (the title's C runtime heap {} MiB in {} blocks), held {} MiB; by VM tag (resident/swapped/dirty MiB{}): {}",
         mib(info[18]),
         mib(info[15]),
         mib(info[6]),
@@ -125,6 +137,7 @@ fn task_memory() -> Option<String> {
         crt[1].load(Relaxed) >> 20,
         crt[0].load(Relaxed),
         mib(malloc.bytes_total as u64),
+        if walked_all { "" } else { ", part of the address space: the walk stopped at its time budget" },
         tags.join(", "),
     ))
 }
