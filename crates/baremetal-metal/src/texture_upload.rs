@@ -520,11 +520,38 @@ impl Metal {
         }
     }
 
+    pub fn texture_upload_ring_min_bytes(&self) -> usize {
+        static MIN_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *MIN_BYTES.get_or_init(|| {
+            let switch = baremetal_core::switches::TEXTURE_UPLOAD_RING_MIN_BYTES;
+            switch
+                .var()
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or_else(|| switch.default.parse().expect("upload cutoff default"))
+        })
+    }
+
     pub fn stage_texture_upload(&self, texture: &Texture, uploads: &[TextureUpload<'_>]) -> bool {
-        let mode = mode();
+        self.stage_texture_upload_with(
+            texture,
+            uploads,
+            mode(),
+            self.texture_upload_ring_min_bytes(),
+        )
+    }
+
+    fn stage_texture_upload_with(
+        &self,
+        texture: &Texture,
+        uploads: &[TextureUpload<'_>],
+        mode: Mode,
+        min_bytes: usize,
+    ) -> bool {
         if mode == Mode::Off
             || !texture.staged_upload
             || uploads.is_empty()
+            || uploads.iter().any(|upload| upload.bytes.len() < min_bytes)
             || matches!(
                 texture.tex.textureType(),
                 MTLTextureType::Type1D | MTLTextureType::Type1DArray
@@ -648,6 +675,38 @@ mod tests {
         ring.retire(true, Mode::On);
         assert!(held);
         assert!(!ring.has_live());
+    }
+
+    #[test]
+    fn upload_cutoff_is_inclusive_and_applies_in_check_mode() {
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let texture = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+            .unwrap();
+        let upload = TextureUpload {
+            mip: 0,
+            slice: 0,
+            rows: None,
+            bytes: &[0x52; 64],
+            row_pitch: 16,
+            slice_pitch: 64,
+        };
+        let uploads = std::slice::from_ref(&upload);
+        for mode in [Mode::On, Mode::Check] {
+            assert!(!metal.stage_texture_upload_with(&texture, uploads, mode, 65));
+            assert!(metal.texture_upload_ring.borrow().is_none());
+        }
+
+        assert!(!metal.stage_texture_upload_with(&texture, uploads, Mode::Check, 64));
+        let ring = metal
+            .texture_upload_ring
+            .borrow_mut()
+            .take()
+            .expect("check staged at the cutoff");
+        assert!(ring.has_pending());
+        assert!(metal.stage_texture_upload_with(&texture, uploads, Mode::On, 64));
     }
 
     #[test]
