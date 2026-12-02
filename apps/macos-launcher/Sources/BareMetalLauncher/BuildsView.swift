@@ -86,7 +86,7 @@ struct BuildsView: View {
                             .disabled(store.job != nil || store.loading || currentSource == nil)
                     }
 
-                    Text("A build first lifts the title from your game folder into the launcher's own folder (about 40 minutes the first time, then incremental), then builds the native arm64 host.")
+                    Text("A build first lifts the title (about 40 minutes the first time), then builds the native arm64 host. Builds with the same lift inputs share one lift.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
