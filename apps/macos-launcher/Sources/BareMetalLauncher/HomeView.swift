@@ -337,6 +337,7 @@ struct PresetRow: View {
 
     var body: some View {
         let settings = model.settings
+        VStack(alignment: .leading, spacing: 6) {
         WrapLayout(spacing: 7, rowSpacing: 7) {
             ForEach(model.availablePresets) { preset in
                 PresetChip(
@@ -357,6 +358,10 @@ struct PresetRow: View {
                 settings.markCustom()
                 model.settingsPage = .switches
             }
+        }
+        ForEach(settings.presetProblems + (model.activePreset?.warning.map { [$0] } ?? []), id: \.self) { text in
+            Label(text, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.secondary)
+        }
         }
     }
 
