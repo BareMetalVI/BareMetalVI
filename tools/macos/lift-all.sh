@@ -62,7 +62,22 @@ build_tools() {
       echo "clang did not resolve the host CPU. Using $cpu." >&2
     fi
   fi
-  CFLAGS=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$cpu" -mllvm -disable-machine-sink -mllvm -enable-misched=false -DRT_TSO -Wno-unused -w)
+  defs=(-DRT_TSO)
+  # BAREMETAL_LIFT_FPCR_AH (#745): 1 lifts for FPCR.AH (x86 NaN results in hardware, no software fix-ups); check also
+  # keeps the fix-ups and logs a result they change. Needs FEAT_AFP (M2 or later); librt checks it again at run time.
+  case ${BAREMETAL_LIFT_FPCR_AH:-0} in
+    0 | off) ;;
+    1 | check)
+      if [[ $(sysctl -n hw.optional.arm.FEAT_AFP 2>/dev/null) == 1 ]]; then
+        defs+=(-DRT_FPCR_AH)
+        if [[ $BAREMETAL_LIFT_FPCR_AH == check ]]; then defs+=(-DRT_FPCR_AH_CHECK); fi
+      else
+        echo "This Mac has no FEAT_AFP: BAREMETAL_LIFT_FPCR_AH is ignored." >&2
+      fi
+      ;;
+    *) echo "BAREMETAL_LIFT_FPCR_AH must be 0, 1 or check" >&2; exit 2 ;;
+  esac
+  CFLAGS=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$cpu" -mllvm -disable-machine-sink -mllvm -enable-misched=false "${defs[@]}" -Wno-unused -w)
   compiler_key=$({
     clang --version || exit
     printf '%s\n' "${CFLAGS[@]}"

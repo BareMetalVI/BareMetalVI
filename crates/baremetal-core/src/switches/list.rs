@@ -37,10 +37,12 @@ super::switches! {
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIFT_FIXED_BASE: Bool = "off", App, Experimental, OnlyOne,
         "Lift the main executable at its preferred ImageBase to avoid IMG reloads (#745, expires 2026-12-16)";
+    LIFT_FPCR_AH: Enum = "off", App, Experimental, Value,
+        "Lift input: 1 gets x86 NaN results from FPCR.AH; check also logs fix-up mismatches (#745, expires 2026-12-30)";
     LIFT_HOST_CPU: Bool = "off", App, Experimental, OnlyOne,
         "1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16)";
     LIFT_HOST_LIB: Enum = "off", App, Experimental, Value,
-        "Native host replacements for signature-matched guest library routines in arm64 lifts: 1 or on enables them, check runs both and traps on any mismatch (#745, expires 2026-12-16)";
+        "1/on uses signature-matched native code. check traps on host/guest mismatches (#745, expires 2026-12-16)";
     LIFT_ORDER_FILE: String = "unset", App, Experimental, Value,
         "Set the arm64 linker symbol order file and retune hot units (#745, expires 2026-12-16)";
     LIFT_PGO: String = "unset", App, Experimental, Value,
@@ -559,6 +561,8 @@ super::switches! {
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
     PASS_TIMING: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
+    PRIVATE_TARGETS: Int = "0", Metal, Experimental, Value,
+        "N: colour render targets N+ pixels wide use private GPU-only storage (#745 C4.1, review by 2026-12-16)";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
     TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,

@@ -97,6 +97,28 @@ pub struct Metal {
     /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
     /// elements share one texture buffer (`write_typed_buffer`).
     pub(crate) texbuf_window: bool,
+    /// `BAREMETAL_PRIVATE_TARGETS=N` (#745 C4.1): colour render targets at least `N` pixels wide
+    /// are made with private storage, which the GPU may keep compressed; 0 keeps shared storage.
+    pub(crate) private_targets: usize,
+    /// The queue of the blits that copy the CPU's bytes to and from private textures, made at the
+    /// first such copy.
+    pub(crate) stage_queue: std::cell::OnceCell<Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>>,
+}
+
+/// `BAREMETAL_PRIVATE_TARGETS`: the narrowest colour render target made private, 0 for none.
+/// A value that is not a whole number counts as 0, with a warning.
+fn private_targets() -> usize {
+    let Ok(raw) = baremetal_core::switches::PRIVATE_TARGETS.var() else {
+        return 0;
+    };
+    let width = raw.trim().parse::<usize>().unwrap_or_else(|_| {
+        tracing::warn!(value = %raw, "BAREMETAL_PRIVATE_TARGETS is not a whole number: off");
+        0
+    });
+    if width > 0 {
+        tracing::info!(width, "metal: colour render targets this wide or wider use private storage (BAREMETAL_PRIVATE_TARGETS)");
+    }
+    width
 }
 
 /// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
@@ -613,6 +635,8 @@ impl Metal {
             samplers: Default::default(),
             default_depth,
             texbuf_window,
+            private_targets: private_targets(),
+            stage_queue: Default::default(),
         })
     }
 
@@ -642,6 +666,13 @@ impl Metal {
     #[cfg(test)]
     pub(crate) fn with_pass_timing(mut self) -> Metal {
         self.pass_timing = crate::pass_timing::PassTiming::on(&self.dev);
+        self
+    }
+
+    /// Colour render targets at least `width` pixels wide in private storage (0: none), whatever
+    /// `BAREMETAL_PRIVATE_TARGETS` says.
+    pub fn with_private_targets(mut self, width: usize) -> Metal {
+        self.private_targets = width;
         self
     }
 

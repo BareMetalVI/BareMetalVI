@@ -41,8 +41,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let pools = self.host.memory();
         let (pool, at) = pools.resolve(info.memory as u64, info.size as u64)?;
         let align = self.host.backend.linear_alignment(desc.format).max(1);
-        let pitch = (desc.width * bytes as usize).next_multiple_of(align);
-        if (at as usize - pool.base) % align != 0 || pitch * desc.height > info.size {
+        let pitch = (desc.width * bytes).next_multiple_of(align);
+        if !(at as usize - pool.base).is_multiple_of(align) || pitch * desc.height > info.size {
             return None;
         }
         let buffer = self.host.pool_buffer(pool.id, pool.base, pool.len).ok()?;
@@ -60,6 +60,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Whether `key`'s host texture is its own title memory (`BAREMETAL_TARGETS_IN_TITLE`).
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn in_title(&self, key: usize) -> bool {
         self.textures
             .get(&key)
@@ -67,13 +68,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// The row pitch of `key`'s texture over its title memory.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn title_pitch(&self, key: usize) -> Option<usize> {
         self.textures.get(&key).and_then(|t| t.in_title)
     }
 
     /// Bytes of host texture copies the budget counts.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn copy_bytes(&self) -> u64 {
         self.budget.live
     }
