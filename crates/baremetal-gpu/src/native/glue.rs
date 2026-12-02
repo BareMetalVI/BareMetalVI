@@ -590,6 +590,7 @@ pub(crate) fn with_list<R>(
     with_title_kind(Metric::HoldList, |t| {
         let list = crate::list::native(this);
         let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
+        super::list_local::apply_pending_targets(t, &mut list);
         super::list_local::materialize(t, &mut list);
         let out = f(t, &mut list);
         super::list_local::dematerialize_state(t, &mut list);
@@ -611,6 +612,7 @@ fn with_list_raw<R>(
     with_title_kind(Metric::HoldList, |t| {
         let list = crate::list::native(this);
         let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
+        super::list_local::apply_pending_targets(t, &mut list);
         f(t, &mut list)
     })
 }
@@ -2158,6 +2160,27 @@ pub(crate) fn texture_created(res: This) {
 
 /// `OMSetRenderTargets`: the host textures of the views' resources, in the views' formats.
 pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
+    // `BAREMETAL_TARGETS_UNLOCKED` (#745): a set resolved before, its resources unchanged, is bound
+    // without `TITLE` ([`super::target_cache`]).
+    use super::target_cache::{self as cache, Mode};
+    let cached = (cache::mode() != Mode::Off
+        && super::list_local::enabled()
+        && fast_recording_allowed()
+        && !env_set!("BAREMETAL_DEBUG_NO_DEPTH_ATTACH"))
+    .then(|| {
+        let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
+        let depth_view = crate::descriptor::dsv_record(depth);
+        let subresources = baremetal_core::switch_on!(baremetal_core::switches::DSV_SUBRESOURCES);
+        let keys: Vec<usize> = views.iter().flatten().chain(&depth_view).map(|r| r.resource as usize).collect();
+        (cache::key(&views, depth_view, subresources), cache::stamps(&keys))
+    });
+    if let Some((key, _)) = &cached
+        && cache::mode() == Mode::On
+        && let Some(entry) = cache::lookup(key)
+        && super::list_local::bind_cached_targets(this, &entry)
+    {
+        return;
+    }
     with_list_raw(this, |t, l| {
         let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
         let depth_view = crate::descriptor::dsv_record(depth);
@@ -2197,6 +2220,9 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
         }
         l.list.set_render_targets(&color, depth.as_ref().filter(|_| !drop_depth).map(|(texture, _)| texture));
         super::list_local::sync_targets(l);
+        if let Some((key, stamps)) = cached {
+            cache::store(t, l, key, stamps);
+        }
     });
 }
 

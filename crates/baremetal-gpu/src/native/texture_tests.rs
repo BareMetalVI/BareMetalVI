@@ -5211,3 +5211,51 @@ fn a_render_target_keeps_its_copy_without_the_switch_or_with_levels() {
         t.texture_released(mips as usize);
     });
 }
+
+/// `BAREMETAL_TARGETS_UNLOCKED` (#745): a target set the locked path resolved binds another list
+/// without `TITLE` and becomes its own state at its next `TITLE` take; a change of the resource
+/// makes the cached set stale.
+#[test]
+fn a_cached_render_target_set_binds_without_the_title_and_goes_stale_on_a_change() {
+    use std::rc::Rc;
+    use crate::native::target_cache as cache;
+
+    let pool = pool(9601, 16).expect("Metal device and generated texture pool");
+    let heap = crate::descriptor::test_heap(false, 4);
+    let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+    let rt = crate::resource::test_texture_array_at(pool.va(0), (8, 8), 1, 1, 28, Swizzle::LINEAR.0, 1);
+    let key = rt as usize;
+    crate::descriptor::create_rtv(std::ptr::null(), rt, std::ptr::null(), handle);
+    let records = [crate::descriptor::rtv_record(handle)];
+    let call = cache::key(&records, None, false);
+
+    // The locked path resolves the set (making the texture is a change of the resource, so the
+    // stamps the cache keeps are taken after it, as the next call's are); the cache keeps it.
+    let first = crate::list::test_list(false, std::ptr::null());
+    glue::targets(first, &[handle], 0);
+    let stamps = cache::stamps(&[key]);
+    let resolved = with_list(first, |title, l| {
+        assert!(l.targets_ready);
+        cache::store(title, l, call.clone(), stamps.clone());
+        l.list.color_targets()[0].clone()
+    })
+    .expect("native command list");
+
+    // Another list takes it without the title lock.
+    let entry = cache::lookup(&call).expect("an unchanged set is current");
+    assert_eq!(entry.keys, [key]);
+    let second = crate::list::test_list(false, std::ptr::null());
+    assert!(crate::native::list_local::bind_cached_targets(second, &entry));
+    with_list(second, |_, l| {
+        assert!(l.targets_ready);
+        assert_eq!(l.targets.color, [Format::Rgba8Unorm]);
+        assert_eq!(l.target_keys, [key]);
+        let [bound] = l.list.color_targets() else { panic!("one attachment was expected") };
+        assert!(Rc::ptr_eq(bound, &resolved), "the list's own state follows at its TITLE take");
+    })
+    .expect("native command list");
+
+    // A change of the resource (here, released) leaves the cached set stale.
+    with_title(|t| t.host.release_resource(key)).expect("Metal title");
+    assert!(cache::lookup(&call).is_none(), "a set over a changed resource is not bound");
+}

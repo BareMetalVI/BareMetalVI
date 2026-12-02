@@ -383,6 +383,8 @@ super::switches! {
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
     TARGETS_IN_TITLE: Bool = "off", Gpu, Experimental, Number,
         "#500, expires 14 days after merge: backs single-level 2D colour targets with title memory, without a host copy";
+    TARGETS_UNLOCKED: Enum = "off", Gpu, Experimental, Value,
+        "1 binds a target set resolved before without the title lock; verify compares it (#745, expires 2026-12-16)";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,

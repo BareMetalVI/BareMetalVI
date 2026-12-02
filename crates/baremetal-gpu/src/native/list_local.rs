@@ -46,6 +46,7 @@ enum Retired {
     Render(Rc<MetalRenderPipeline>),
     Binding(Rc<Binding>),
     Root(Root<Metal>),
+    Targets(Rc<Targets<Metal>>),
 }
 
 // SAFETY: `Retired` values are moved by value into `RETIRED` without cloning, dropping, or
@@ -80,6 +81,10 @@ pub(super) fn retire_root(root: Root<Metal>) {
     retire(Retired::Root(root));
 }
 
+pub(super) fn retire_targets(rc: Rc<Targets<Metal>>) {
+    retire(Retired::Targets(rc));
+}
+
 /// Drops all retired `Rc`-bearing objects. Caller MUST hold `TITLE`.
 pub(super) fn drain_retired() {
     loop {
@@ -111,7 +116,7 @@ unsafe impl<T> Send for TitleOwned<T> {}
 unsafe impl<T> Sync for TitleOwned<T> {}
 
 impl<T> TitleOwned<T> {
-    fn new<P: baremetal_backend::resources::PresentBackend + super::host::DescriptorBackend>(
+    pub(super) fn new<P: baremetal_backend::resources::PresentBackend + super::host::DescriptorBackend>(
         _locked: &Title<P>,
         rc: Rc<T>,
         retire: fn(Rc<T>),
@@ -119,7 +124,7 @@ impl<T> TitleOwned<T> {
         Arc::new(Self { inner: Some(rc), retire })
     }
 
-    fn get<P: baremetal_backend::resources::PresentBackend + super::host::DescriptorBackend>(
+    pub(super) fn get<P: baremetal_backend::resources::PresentBackend + super::host::DescriptorBackend>(
         &self,
         _locked: &Title<P>,
     ) -> &Rc<T> {
@@ -424,13 +429,33 @@ enum FastCmd<B: GraphicsBackend> {
     },
 }
 
+/// A fast list's target set: resolved under `TITLE` (owned), or taken from the target cache
+/// without it (`BAREMETAL_TARGETS_UNLOCKED`, [`super::target_cache`]).
+pub(crate) enum TargetsRef<B: GraphicsBackend> {
+    Owned(Targets<B>),
+    Cached(Arc<TitleOwned<Targets<B>>>),
+}
+
+impl TargetsRef<Metal> {
+    /// The set (under `TITLE`).
+    fn get(&self, t: &MetalTitle) -> Targets<Metal> {
+        match self {
+            TargetsRef::Owned(x) => x.clone(),
+            TargetsRef::Cached(a) => (**a.get(t)).clone(),
+        }
+    }
+}
+
 pub(crate) struct FastState<B: GraphicsBackend> {
     heaps: Vec<Arc<TitleOwned<NativeHeap<B>>>>,
     bound_heaps: Option<(Option<u32>, Option<u32>)>,
     compute_tables: Vec<Option<(u32, usize)>>,
     graphics_tables: Vec<Option<(u32, usize)>>,
-    target_sets: Vec<Targets<B>>,
+    target_sets: Vec<TargetsRef<B>>,
     current_targets: u32,
+    /// A target set bound without `TITLE` (from the target cache), for the list's own state at its
+    /// next `TITLE` take ([`apply_pending_targets`]).
+    pending_targets: Option<Arc<TitleOwned<Targets<B>>>>,
     /// `(segment_index, insert_before_cmd_index, cmd)` in recording order.
     cmds: Vec<(usize, usize, FastCmd<B>)>,
 }
@@ -444,6 +469,7 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             graphics_tables: Vec::new(),
             target_sets: Vec::new(),
             current_targets: u32::MAX,
+            pending_targets: None,
             cmds: Vec::new(),
         }
     }
@@ -591,7 +617,7 @@ impl FastCmd<Metal> {
                 targets: if *targets == u32::MAX {
                     Targets { color: Vec::new(), depth: None }
                 } else {
-                    fast.target_sets[*targets as usize].clone()
+                    fast.target_sets[*targets as usize].get(t)
                 },
                 vertex: vertex.clone(),
                 index: *index,
@@ -703,11 +729,36 @@ pub(super) fn sync_targets(l: &mut MetalList) {
     let cur = l.list.current_targets();
     if cur.color.is_empty() && cur.depth.is_none() {
         l.fast.current_targets = u32::MAX;
-    } else if l.fast.target_sets.last().is_none_or(|prev| !prev.same(cur)) {
-        l.fast.target_sets.push(l.list.clone_targets());
+    } else if l.fast.target_sets.last().is_none_or(|prev| !matches!(prev, TargetsRef::Owned(p) if p.same(cur))) {
+        l.fast.target_sets.push(TargetsRef::Owned(l.list.clone_targets()));
         l.fast.current_targets = (l.fast.target_sets.len() - 1) as u32;
     } else {
         l.fast.current_targets = (l.fast.target_sets.len() - 1) as u32;
+    }
+}
+
+/// `BAREMETAL_TARGETS_UNLOCKED`: binds cached target set `entry` to list `this` without `TITLE`
+/// (under the list's own lock), as the locked `OMSetRenderTargets` would have.
+pub(super) fn bind_cached_targets(this: This, entry: &super::target_cache::Entry) -> bool {
+    glue::with_plain_list_inner(this, |l| {
+        l.targets = entry.formats.clone();
+        l.target_keys = entry.keys.clone();
+        l.targets_ready = true;
+        let same = matches!(l.fast.target_sets.last(), Some(TargetsRef::Cached(a)) if Arc::ptr_eq(a, &entry.targets));
+        if !same {
+            l.fast.target_sets.push(TargetsRef::Cached(entry.targets.clone()));
+        }
+        l.fast.current_targets = (l.fast.target_sets.len() - 1) as u32;
+        l.fast.pending_targets = Some(entry.targets.clone());
+    })
+    .is_some()
+}
+
+/// Under `TITLE`: a target set bound without it becomes the list's own state.
+pub(super) fn apply_pending_targets(t: &MetalTitle, l: &mut MetalList) {
+    if let Some(p) = l.fast.pending_targets.take() {
+        let set = p.get(t);
+        l.list.set_render_targets(&set.color, set.depth.as_ref());
     }
 }
 
@@ -781,7 +832,7 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
                 targets: if targets == u32::MAX {
                     Targets { color: Vec::new(), depth: None }
                 } else {
-                    l.fast.target_sets[targets as usize].clone()
+                    l.fast.target_sets[targets as usize].get(t)
                 },
                 vertex,
                 index,

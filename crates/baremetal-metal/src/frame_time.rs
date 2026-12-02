@@ -205,6 +205,11 @@ metrics! {
     // on the targets of the render pass before them with other passes between.
     RpSameSubresource => ("rp_same_subresource", Count),
     RpRepeatTargets => ("rp_repeat_targets", Count),
+    // #745: `OMSetRenderTargets` calls bound from the target cache without the title lock
+    // (`BAREMETAL_TARGETS_UNLOCKED`), those that took the locked path, and `=verify` mismatches.
+    TargetsCached => ("targets_cached", Count),
+    TargetsLocked => ("targets_locked", Count),
+    TargetsVerifyDiffs => ("targets_verify_diffs", Count),
 }
 
 impl Metric {
