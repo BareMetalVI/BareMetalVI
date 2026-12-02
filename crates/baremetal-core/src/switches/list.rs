@@ -519,6 +519,8 @@ super::switches! {
         "Textures earlier dispatches wrote stop taking title memory before the next sync, not after it";
 
     // Metal
+    TRACE_BENCH_PRESENTS: Bool = "off", Metal, Diagnostic, OnlyOne,
+        "Logs one minimal present line for timing without detailed frame counters";
     AB_SCHEDULE: String = "unset", Metal, Diagnostic, Value,
         "Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file";
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,
