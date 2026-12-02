@@ -546,7 +546,7 @@ struct Lane {
     held: Vec<(u64, Command)>,
     /// Submitted, by sequence number: reads not started, status entries
     /// not written, reads running, and failures not yet reported.
-    reads: BTreeMap<u64, Request>,
+    reads: BTreeMap<u64, Pending>,
     statuses: BTreeMap<u64, Status>,
     running: BTreeMap<u64, Running>,
     failures: BTreeMap<u64, HRESULT>,
@@ -571,6 +571,8 @@ struct Job {
     seq: u64,
     request: Request,
     staging: u64,
+    /// Keeps the file alive until the job is done (#528, was #475).
+    _file: Option<FileRef>,
 }
 
 // SAFETY: as for `Lane`.
@@ -728,14 +730,15 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let (&seq, &request) = lane.reads.first_key_value()?;
+        let (&seq, first) = lane.reads.first_key_value()?;
+        let request = first.request;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_first();
+        let file = lane.reads.pop_first().and_then(|(_, pending)| pending.file);
         let started = std::time::Instant::now();
         let thread = std::thread::current();
         lane.running.insert(
@@ -757,6 +760,7 @@ impl Lanes {
             seq,
             request,
             staging,
+            _file: file,
         })
     }
 
@@ -972,8 +976,51 @@ const SUPPORTED: u64 = ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE;
 const PAGE: usize = 64 * 1024;
 
 enum Command {
-    Read(Request),
+    Read(Pending),
     Status(Status),
+}
+
+impl Command {
+    /// A read, holding a reference on its file until it is done or dropped.
+    fn read(request: Request) -> Command {
+        Command::Read(Pending { file: FileRef::take(&request), request })
+    }
+}
+
+/// An enqueued read and its hold on the file it reads.
+struct Pending {
+    request: Request,
+    file: Option<FileRef>,
+}
+
+impl std::ops::Deref for Pending {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.request
+    }
+}
+
+/// A reference on a file object of ours, which the title may release once it has enqueued the
+/// read (#528, was #475). `enqueue_status` holds its array the same way.
+struct FileRef(*mut Instance<File>);
+
+impl FileRef {
+    /// The request's file, `AddRef`ed; `None` for a memory source or no source.
+    fn take(request: &Request) -> Option<FileRef> {
+        if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+            return None;
+        }
+        let file = request.source.cast_mut().cast::<Instance<File>>();
+        add_ref_instance(file);
+        Some(FileRef(file))
+    }
+}
+
+impl Drop for FileRef {
+    fn drop(&mut self) {
+        release(self.0);
+    }
 }
 
 /// A status entry to write, holding a reference on its array.
@@ -1000,7 +1047,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
-    queue(this, Command::Read(request));
+    queue(this, Command::read(request));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1849,7 +1896,7 @@ mod tests {
         let mut r = request(options, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
-        lane.unsubmitted.push(Command::Read(r));
+        lane.unsubmitted.push(Command::read(r));
     }
 
     #[test]
@@ -1982,9 +2029,9 @@ mod tests {
             let mut l = s.lock();
             let lane = l.lanes.get_mut(&0).unwrap();
             lane.unsubmitted.extend([
-                Command::Read(bad),
+                Command::read(bad),
                 status(0),
-                Command::Read(good),
+                Command::read(good),
                 status(1),
             ]);
             l.submit(0);
@@ -2009,7 +2056,7 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(r));
+            .push(Command::read(r));
         l.submit(0);
         let job = l.start().unwrap();
         let running = running_reads(&l);
@@ -2128,6 +2175,39 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(result(array, 0), E_PENDING);
         assert_eq!(out, [0; 16]);
+    }
+
+    /// The count of references on a file object: one `AddRef` and its `Release` (#528, was #475).
+    fn file_refs(file: *mut c_void) -> u32 {
+        let add_ref: extern "system" fn(*mut c_void) -> u32 = call(file, 8);
+        let release: extern "system" fn(*mut c_void) -> u32 = call(file, 0x10);
+        let counted = add_ref(file);
+        release(file);
+        counted - 1
+    }
+
+    /// A queued request keeps its file alive until the request is done or dropped: the title may
+    /// release the file as soon as it has enqueued the read.
+    #[test]
+    fn a_queued_request_holds_a_reference_on_its_file() {
+        let (_dir, file) = file_with(&pattern(64));
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [0u8; 16];
+        assert_eq!(file_refs(file), 1);
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 8, 16));
+        assert_eq!(file_refs(file), 2, "the queued request holds no reference on its file");
+
+        // Done: the reference goes. The title's own keeps the file here to count it.
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(out, pattern(64)[8..24]);
+        assert_eq!(file_refs(file), 1, "a finished request still holds its file");
+
+        // A request that never runs lets go too, when its queue closes.
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 8, 16));
+        void(queue, 0x40);
+        assert_eq!(file_refs(file), 1, "a dropped request still holds its file");
     }
 
     #[test]
