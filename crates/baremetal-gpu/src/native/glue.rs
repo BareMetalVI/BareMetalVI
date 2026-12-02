@@ -3387,6 +3387,10 @@ pub(crate) fn warn_once(what: &'static str) {
 
 /// Draws the title recorded, and those that went on to the host list.
 static RECORDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn recorded_commands() -> u64 {
+    RECORDED.load(Ordering::Relaxed)
+}
 pub(super) static ENCODED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(super) static TEXTURE_COPIES_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Presents whose resource had no host texture.

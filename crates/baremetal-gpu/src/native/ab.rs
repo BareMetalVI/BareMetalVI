@@ -174,7 +174,23 @@ impl Controller {
     }
 }
 
+// Keep world detection and present counting without enabling frame-time instrumentation.
+fn bench_present() {
+    if !baremetal_core::switch_on!(baremetal_core::switches::TRACE_BENCH_PRESENTS) {
+        return;
+    }
+    static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|err| err.into_inner());
+    let now = Instant::now();
+    let cmds = super::glue::recorded_commands();
+    let (previous, previous_cmds) = last.replace((now, cmds)).unwrap_or((now, cmds));
+    let wall = now.duration_since(previous).as_secs_f64() * 1_000.0;
+    let cmds = cmds.saturating_sub(previous_cmds);
+    tracing::warn!("bench present: wall={wall:.3} cmds={cmds}");
+}
+
 pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
+    bench_present();
     static CONTROLLER: OnceLock<Option<Mutex<Controller>>> = OnceLock::new();
     let controller = CONTROLLER.get_or_init(|| {
         let spec = AB_SCHEDULE.var().ok()?;
