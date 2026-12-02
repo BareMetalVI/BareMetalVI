@@ -1,3 +1,4 @@
+import AppKit
 import Charts
 import SwiftUI
 
@@ -337,6 +338,7 @@ struct PresetRow: View {
 
     var body: some View {
         let settings = model.settings
+        VStack(alignment: .leading, spacing: 6) {
         WrapLayout(spacing: 7, rowSpacing: 7) {
             ForEach(model.availablePresets) { preset in
                 PresetChip(
@@ -357,6 +359,10 @@ struct PresetRow: View {
                 settings.markCustom()
                 model.settingsPage = .switches
             }
+        }
+        ForEach(settings.presetProblems + (model.activePreset?.warning.map { [$0] } ?? []), id: \.self) { text in
+            Label(text, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.secondary)
+        }
         }
     }
 
@@ -474,6 +480,7 @@ struct PlayButton: View {
 struct QuickPanel: View {
     @Environment(AppModel.self) private var model
     @Environment(\.theme) private var theme
+    @State private var recommendation: MacRecommendation?
 
     var body: some View {
         let settings = model.settings
@@ -484,6 +491,13 @@ struct QuickPanel: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(theme.inkPrimary)
                 Spacer()
+                Button("Recommended for this Mac") {
+                    recommendation = MacRecommendation.make(physicalMemory: ProcessInfo.processInfo.physicalMemory,
+                                                            gpuCores: ConsoleModel.appleGPUCores)
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 11, weight: .medium))
+                .help("Choose the console profile, graphics and memory settings from this Mac's RAM and GPU cores")
                 Text(model.activePreset?.name ?? "Custom")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.accentSoft)
@@ -511,13 +525,35 @@ struct QuickPanel: View {
                         ConsolePicker(selection: Binding(get: { settings.data.console }, set: { settings.data.console = $0 }))
                     }
 
-                    let qualitySwitches = QuickHelp.quality.switchNames + ["BAREMETAL_UPSCALER"]
-                    QuickLine(row: QuickHelp.quality, sets: pairs(onlyKeys(qualitySwitches, quick))) {
+                    QuickLine(row: QuickHelp.quality, sets: pairs(onlyKeys(QuickHelp.quality, quick))) {
                         Picker("", selection: binding(\.quality)) {
                             ForEach(QuickSettings.Quality.allCases) { level in
                                 Text(level.output.map { "\(level.title) (\($0.split(separator: "x").last ?? "")p)" } ?? level.title)
                                     .tag(level)
                             }
+                        }
+                    }
+
+                    QuickLine(row: QuickHelp.upscaler, sets: pairs(onlyKeys(QuickHelp.upscaler, quick))) {
+                        Picker("", selection: binding(\.upscaler)) {
+                            ForEach(QuickSettings.Upscaler.allCases) { Text($0.title).tag($0) }
+                        }
+                    }
+
+                    QuickLine(row: QuickHelp.textureDetail, sets: pairs(onlyKeys(QuickHelp.textureDetail, quick))) {
+                        Picker("", selection: binding(\.textureDetail)) {
+                            ForEach(QuickSettings.TextureDetail.allCases) { Text($0.title).tag($0) }
+                        }
+                    }
+
+                    let hdrRow = QuickRow(title: QuickHelp.hdr.title, symbol: QuickHelp.hdr.symbol,
+                        explanation: QuickHelp.hdr.explanation + " " + QuickHelp.hdrScreen(
+                            headroom: NSScreen.main.map { Double($0.maximumPotentialExtendedDynamicRangeColorComponentValue) }),
+                        switchNames: QuickHelp.hdr.switchNames)
+                    QuickLine(row: hdrRow, sets: pairs(onlyKeys(QuickHelp.hdr, quick))) {
+                        Picker("", selection: binding(\.hdr)) {
+                            Text("Off").tag(false)
+                            Text("On").tag(true)
                         }
                     }
 
@@ -565,6 +601,19 @@ struct QuickPanel: View {
         }
         .foregroundStyle(theme.inkPrimary)
         .background(theme.inspectorSurface)
+        .alert("Recommended for this Mac", isPresented: Binding(
+            get: { recommendation != nil },
+            set: { if !$0 { recommendation = nil } }
+        ), presenting: recommendation) { choice in
+            Button("Apply") {
+                settings.data.console = choice.console
+                settings.updateQuick { $0 = choice.applied(to: $0) }
+                recommendation = nil
+            }
+            Button("Cancel", role: .cancel) { recommendation = nil }
+        } message: { choice in
+            Text(choice.reasons.joined(separator: "\n"))
+        }
     }
 
     private func binding<T: Equatable>(_ path: WritableKeyPath<QuickSettings, T>) -> Binding<T> {

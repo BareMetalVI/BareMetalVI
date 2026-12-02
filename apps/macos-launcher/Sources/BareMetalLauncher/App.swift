@@ -242,6 +242,10 @@ final class AppModel {
         if !build.liftReady {
             return LaunchProblem(text: "The lifted title is missing: build this checkout.", page: .builds)
         }
+        let defaults = Dictionary(switches.map { ($0.name, $0.defaultValue) }) { first, _ in first }
+        if let mismatch = LiftInputs.problem(run: settings.data.launchSwitches, lift: build.liftDirectory, registryDefaults: defaults) {
+            return LaunchProblem(text: mismatch, page: .builds)
+        }
         return nil
     }
 

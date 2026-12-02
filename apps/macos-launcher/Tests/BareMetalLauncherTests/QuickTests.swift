@@ -14,11 +14,11 @@ final class QuickTests: XCTestCase {
         XCTAssertEqual(data.launchSwitches["BAREMETAL_STATS_HUD"], "0")
     }
 
-    func testPerformanceLeavesTheUpscalerToTheLift() {
+    func testGraphicsQualityNeverPicksTheUpscaler() {
         var quick = QuickSettings()
         quick.quality = .performance
 
-        // lift-all.sh bakes the upscaler into the lifted title; a run never selects it.
+        // The upscaler is its own line: the graphics choice never sets it.
         XCTAssertEqual(quick.switches(), [
             "BAREMETAL_OUTPUT": "1280x720",
             "BAREMETAL_RENDER_SCALE": "1.0"
@@ -38,6 +38,45 @@ final class QuickTests: XCTestCase {
              "runtime":"rosetta","preset":"Play","started":0,"shotsPath":"/tmp/shots","switches":{}}
             """#.utf8))
         XCTAssertEqual(run.commit, "abc1234")
+    }
+
+    func testTheUpscalerIsLeftToTheLiftUnlessChosen() {
+        var quick = QuickSettings()
+        XCTAssertNil(quick.switches()["BAREMETAL_UPSCALER"])
+        let expected: [QuickSettings.Upscaler: String] = [.titleOwn: "6", .fidelityFX: "7", .metalFX: "9"]
+        for (choice, value) in expected {
+            quick.upscaler = choice
+            XCTAssertEqual(quick.switches()["BAREMETAL_UPSCALER"], value)
+        }
+    }
+
+    func testTextureDetailMapsToTheTopMipDrop() {
+        var quick = QuickSettings()
+        XCTAssertNil(quick.switches()["BAREMETAL_TEXTURE_DROP_TOP_MIP"])
+        quick.textureDetail = .lighter
+        XCTAssertEqual(quick.switches()["BAREMETAL_TEXTURE_DROP_TOP_MIP"], "1")
+        quick.textureDetail = .lightest
+        XCTAssertEqual(quick.switches()["BAREMETAL_TEXTURE_DROP_TOP_MIP"], "2")
+    }
+
+    func testSavedSettingsWithoutTheNewLinesKeepTheDefaults() throws {
+        let quick = try JSONDecoder().decode(QuickSettings.self, from: Data(#"{"quality":"performance"}"#.utf8))
+        XCTAssertEqual(quick.upscaler, .lift)
+        XCTAssertEqual(quick.textureDetail, .full)
+        let chosen = try JSONDecoder().decode(QuickSettings.self, from: Data(#"{"upscaler":"9","textureDetail":"lighter"}"#.utf8))
+        XCTAssertEqual(chosen.upscaler, .metalFX)
+        XCTAssertEqual(chosen.textureDetail, .lighter)
+    }
+
+    func testHDRReportsOnlyWhenChosenAndSaysWhatTheScreenShows() throws {
+        var quick = QuickSettings()
+        XCTAssertNil(quick.switches()["BAREMETAL_REPORT_HDR"])
+        quick.hdr = true
+        XCTAssertEqual(quick.switches()["BAREMETAL_REPORT_HDR"], "1")
+        XCTAssertFalse(try JSONDecoder().decode(QuickSettings.self, from: Data("{}".utf8)).hdr)
+        XCTAssertTrue(QuickHelp.hdrScreen(headroom: 16).contains("1600 nits"))
+        XCTAssertTrue(QuickHelp.hdrScreen(headroom: 1).contains("no HDR"))
+        XCTAssertEqual(QuickHelp.hdrScreen(headroom: nil), "No screen found.")
     }
 }
 
