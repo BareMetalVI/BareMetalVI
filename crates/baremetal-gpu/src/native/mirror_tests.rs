@@ -4268,3 +4268,34 @@ fn retirement_keeps_an_unfinished_pool_block_mapped_at_teardown() {
     // with this layout when the host dropped, and no other code can access it now.
     unsafe { std::alloc::dealloc(ptr, std::alloc::Layout::from_size_align(size, size).unwrap()) };
 }
+
+/// #533's cost rework: a pool-backed block with no wrap of its own waits in the fence-ordered
+/// queue, not among the per-entry scanned `held_memory` holds — the scan of every held block at
+/// every title-lock drop cost the first A/B of this change (PR #836) about 39% of a world frame.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_pool_block_waits_in_the_fence_queue_not_the_per_entry_scan() {
+    let h = NativeHost::new(Recording::default());
+    let freed = Arc::new(AtomicBool::new(false));
+    let raw = {
+        let f = freed.clone();
+        crate::resource::RawMemory::zeroed_with_drop(65536, 65536, move || f.store(true, Ordering::Release))
+    };
+    let addr = raw.address() as usize;
+    let pool = PoolInfo { id: 1, base: addr, len: 65536, memory_entry: None };
+    h.memory.mapped(addr, pool.len, &pool, 0);
+    h.backend.work.set(Some((5, 4)));
+    assert!(h.defer_or_return_memory_for(raw, true).is_none());
+    assert!(
+        h.held_memory.borrow().0.is_empty(),
+        "the pool hold must not join the per-entry scanned queue"
+    );
+    assert!(!h.fence_holds.borrow().is_empty());
+    assert!(h.take_ready_memory().is_empty());
+    h.backend.work.set(Some((6, 5)));
+    let ready = h.take_ready_memory();
+    assert_eq!(ready.len(), 1);
+    drop(ready);
+    assert!(freed.load(Ordering::Acquire));
+    assert!(h.fence_holds.borrow().is_empty());
+}
