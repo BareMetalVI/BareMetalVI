@@ -28,4 +28,3 @@ clippy::int_plus_one
 clippy::cloned_ref_to_slice_refs
 clippy::items_after_test_module
 clippy::upper_case_acronyms
-unused_unsafe
