@@ -415,9 +415,16 @@ impl Provider {
         let root = saves
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
-        std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
+        std::fs::create_dir_all(&root)
+            .map_err(|_| refuse("the provider folder is not writable", config, NO_ACCESS))?;
         let _saves = saves_lock();
-        containers(&root); // converts old containers now
+        let found = containers(&root).len(); // converts old containers now
+        tracing::info!(
+            user = format_args!("{:016X}", xuser::XUID),
+            config,
+            found,
+            "game save: provider opened"
+        );
         Ok(Provider { root })
     }
 
@@ -465,10 +472,22 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
     }
 }
 
+/// Logs why a request is refused, with the error code the title gets, and
+/// gives that code back. Only names, sizes and codes: never save data.
+fn refuse(reason: &str, name: &str, hr: HRESULT) -> HRESULT {
+    tracing::warn!(
+        name,
+        hr = format_args!("{hr:#010x}"),
+        "game save: refused, {reason}"
+    );
+    hr
+}
+
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
+        let started = std::time::Instant::now();
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -476,7 +495,11 @@ impl Update {
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
-            return NO_ACCESS;
+            return refuse(
+                "another container has the same folder",
+                &self.name,
+                NO_ACCESS,
+            );
         }
         // The blobs after the update: name → new data or the kept file.
         let mut blobs: Vec<(&str, Source<'_>)> = current
@@ -501,7 +524,8 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
-            return UPDATE_TOO_BIG;
+            let reason = format!("{written} bytes in all, over the limit of an update");
+            return refuse(&reason, &self.name, UPDATE_TOO_BIG);
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
             let sizes = v.sizes();
@@ -513,7 +537,8 @@ impl Update {
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
         if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
-            return hr;
+            let reason = format!("{written} bytes do not fit, {free} free on the host disk");
+            return refuse(&reason, &self.name, hr);
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
@@ -526,6 +551,16 @@ impl Update {
             let _ = std::fs::remove_dir_all(&old.dir);
             step();
         }
+        let put = self.changes.iter().filter(|(_, d)| d.is_some()).count();
+        tracing::info!(
+            name = self.name,
+            version = number,
+            written = put,
+            deleted = self.changes.len() - put,
+            bytes = written,
+            ms = started.elapsed().as_millis() as u64,
+            "game save: committed"
+        );
         S_OK
     }
 }
@@ -547,6 +582,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     }
     step();
     let _ = std::fs::remove_dir_all(&gone);
+    tracing::info!(name, "game save: container deleted");
     S_OK
 }
 
@@ -555,20 +591,28 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
-        .ok_or(BLOB_NOT_FOUND)?;
+        .ok_or_else(|| refuse("no such container", &c.name, BLOB_NOT_FOUND))?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
-    names
+    let blobs: Vec<_> = names
         .into_iter()
         .map(|name| {
             let i = version
                 .blobs
                 .iter()
                 .position(|b| *b == name)
-                .ok_or(BLOB_NOT_FOUND)?;
+                .ok_or_else(|| refuse("no such blob", &c.name, BLOB_NOT_FOUND))?;
             let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
             Ok((name, data))
         })
-        .collect()
+        .collect::<Result<_, HRESULT>>()?;
+    tracing::info!(
+        name = c.name,
+        version = version.highest,
+        blobs = blobs.len(),
+        bytes = blobs.iter().map(|(_, d)| d.len()).sum::<usize>(),
+        "game save: container read"
+    );
+    Ok(blobs)
 }
 
 /// One blob as the public API lays it out: name, size, data.
@@ -644,6 +688,13 @@ fn report(
                     .map_or(0, |d| d.as_secs() as i64);
                 let size = v.sizes().iter().map(|(_, s)| s).sum();
                 let count = v.blobs.len() as u32;
+                tracing::info!(
+                    name = v.name,
+                    version = v.highest,
+                    blobs = count,
+                    bytes = size,
+                    "game save: container listed"
+                );
                 (cstring(&v.name), cstring(&v.display), count, size, modified)
             })
             .collect()
@@ -687,7 +738,7 @@ extern "system" fn initialize_async(
 ) -> HRESULT {
     let saves = runtime::title().saves();
     let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
-        Err(NO_ACCESS)
+        Err(refuse("the title has no save folder", "", NO_ACCESS))
     } else {
         Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
     };
@@ -726,7 +777,7 @@ extern "system" fn delete_async(
 ) -> HRESULT {
     let hr = match (get(provider), text(name)) {
         (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
+        (Some(_), Some(name)) => refuse("invalid container name", &name, INVALID_CONTAINER_NAME),
         _ => E_INVALIDARG,
     };
     xasync::finished(block, (&raw const DELETE).cast(), hr)
@@ -749,7 +800,7 @@ extern "system" fn container_info(
         return E_INVALIDARG;
     };
     if !valid_container(&name) {
-        return INVALID_CONTAINER_NAME;
+        return refuse("invalid container name", &name, INVALID_CONTAINER_NAME);
     }
     report(&p.root, |n| n == name, context, callback);
     S_OK
@@ -779,7 +830,7 @@ extern "system" fn create_container(
         return E_INVALIDARG;
     };
     if !valid_container(&name) {
-        return INVALID_CONTAINER_NAME;
+        return refuse("invalid container name", &name, INVALID_CONTAINER_NAME);
     }
     put(out, give(p.container(&name)))
 }
@@ -907,12 +958,18 @@ extern "system" fn create_update(
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
+    let shown = text(display);
+    tracing::info!(
+        name = c.name,
+        display = shown.as_deref(),
+        "game save: update started"
+    );
     put(
         out,
         give(Update {
             name: c.name.clone(),
             dir: c.dir.clone(),
-            display: text(display),
+            display: shown,
             changes: Vec::new(),
         }),
     )
@@ -936,7 +993,8 @@ extern "system" fn write_blob(
         return E_INVALIDARG;
     }
     if size > MAX_UPDATE {
-        return UPDATE_TOO_BIG;
+        let reason = format!("a blob of {size} bytes is over the limit of an update");
+        return refuse(&reason, &update.name, UPDATE_TOO_BIG);
     }
     let data = if size == 0 {
         Vec::new()
@@ -1620,5 +1678,90 @@ mod tests {
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
+    }
+
+    /// What `f` logs, one line per event.
+    fn logged(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Sink(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = sink.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// The journal says what the title asked and what came of it: a
+    /// refusal names its reason and code, a commit its version and sizes.
+    #[test]
+    fn saves_leave_a_line_in_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let big = "x".repeat(MAX_UPDATE + 1);
+        let log = logged(|| {
+            assert_eq!(update(root, "one", &[("a", Some(&big))]), UPDATE_TOO_BIG);
+            assert_eq!(update(root, "one", &[("a", Some("abc"))]), S_OK);
+            assert_eq!(update(root, "two", &[("a", None), ("b", Some("de"))]), S_OK);
+            let provider = Provider { root: root.into() };
+            let (this, p) = (&OBJECT as This, &provider as *const Provider);
+            let mut out = std::ptr::null_mut();
+            let hr = create_container(this, p, c"bad name".as_ptr(), &mut out);
+            assert_eq!(hr, INVALID_CONTAINER_NAME);
+        });
+        let has = |parts: &[&str]| log.lines().any(|l| parts.iter().all(|p| l.contains(p)));
+        assert!(
+            has(&["WARN", "game save", "refused", "0x80830005"]),
+            "{log}"
+        );
+        assert!(
+            has(&["WARN", "game save", "refused", "0x80830001", "bad name"]),
+            "{log}"
+        );
+        assert!(
+            has(&[
+                "INFO",
+                "game save",
+                "committed",
+                "Slot",
+                "version=1",
+                "written=1",
+                "bytes=3"
+            ]),
+            "{log}"
+        );
+        assert!(
+            has(&[
+                "INFO",
+                "game save",
+                "committed",
+                "version=2",
+                "written=1",
+                "deleted=1",
+                "bytes=2"
+            ]),
+            "{log}"
+        );
+        assert!(
+            !log.contains("abc") && !log.contains("\"de\""),
+            "no save data in the journal: {log}"
+        );
     }
 }
