@@ -34,6 +34,8 @@ mod bvh;
 mod lds_prefix;
 mod halves;
 mod lds_bounds;
+mod lds_first_init;
+mod wide_loops;
 mod sample_mask;
 mod console;
 mod predicate;
@@ -135,6 +137,8 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    #[cfg(test)]
+    pub host_loop_votes: usize,
     /// Whether it declares rasterizer-ordered views.
     #[cfg(test)]
     pub rovs: bool,
@@ -142,7 +146,6 @@ pub(crate) struct Lowered {
     #[cfg(test)]
     pub split_barriers: usize,
     /// The `WaveSize` the program declares.
-    #[cfg(test)]
     pub wave_size: Option<u32>,
     /// Group barriers in the DXIL (the exchanges between host waves, and
     /// those for narrow waves). Outside tests counted only for
@@ -284,7 +287,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     // can compute wrong lane values). The switch is part of the translation cache key.
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| baremetal_core::env_on("BAREMETAL_NO_CONSOLE_FLOW")) {
-        return lower_program_with(parts, guessed, Flow::Host, keep, options);
+        return wide_loops::lower_host(parts, guessed, keep, options);
     }
     let eligible = console::eligible(parts);
     // `BAREMETAL_TRACE_CONSOLE_FLOW=1`: one line on stderr for each program lowered with the
@@ -295,7 +298,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     // in the other half. Select console flow before lowering those programs.
     let mut why = "preferred (a named lane access outside whole-wave sections)";
     if !eligible || !console::preferred(parts) {
-        match lower_program_with(parts, guessed, Flow::Host, keep, options) {
+        match wide_loops::lower_host(parts, guessed, keep, options) {
             Err(ShaderError::Unsupported { what, .. })
                 if eligible && console::retry_reason(what) => why = what,
             Err(original @ ShaderError::Unsupported { what: reason @ (DIVERGENT_EXCHANGE | SPLIT_LDS), .. })
@@ -372,6 +375,7 @@ fn lower_program_with(
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
         lower.lds_bounds = options.lds_bounds;
+        lower.lds_first_init = options.lds_first_init;
         lower.shadow_occlusion = options.shadow_occlusion;
         lower.frame_seconds_at = if lower.s.pixel { options.frame_seconds_at } else { None };
         if options.quad_sample_mask && lower.s.pixel {
@@ -903,6 +907,7 @@ struct Lower<'a> {
     /// Whether the disabled BVH returns synthetic hits for the shadow pass.
     shadow_occlusion: bool,
     lds_bounds: bool,
+    lds_first_init: bool,
     frame_seconds_at: Option<u32>,
     /// [`Options::native_f16`](super::Options).
     native_f16: bool,
@@ -1670,7 +1675,7 @@ impl<'a> Lower<'a> {
                     refuse = Some(SPLIT_LDS);
                 }
                 console_lanes |= halves || paired;
-                if console_lanes {
+                if console_lanes || !x.st.host_branches.is_empty() {
                     s.wave_size = Some(32);
                 }
                 if halves {
@@ -1855,6 +1860,7 @@ impl<'a> Lower<'a> {
             split_lds_schedule: false,
             barrier_fence: BarrierFence::Translator,
             lds_bounds: false,
+            lds_first_init: false,
             shadow_occlusion: false,
             frame_seconds_at: None,
             native_f16: false,
@@ -2935,10 +2941,12 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
+            host_loop_votes: self.s.m.written_calls("dx.op.waveAnyTrue")
+                + self.s.m.written_calls("dx.op.waveAllTrue"),
+            #[cfg(test)]
             rovs: self.s.flags & flags::ROVS != 0,
             #[cfg(test)]
             split_barriers: self.split_barriers.len(),
-            #[cfg(test)]
             wave_size: self.s.wave_size,
             barriers: if cfg!(test) || shader_opt::on(shader_opt::LOCKSTEP_FIRST) {
                 self.s.m.written_calls("dx.op.barrier")
@@ -2977,7 +2985,7 @@ impl<'a> Lower<'a> {
             ]
             .concat(),
             #[cfg(test)]
-            values: (self.synchronized || self.paired).then(|| self.s.m.test_program()),
+            values: (self.synchronized || self.paired || self.lds_first_init).then(|| self.s.m.test_program()),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -4224,7 +4232,7 @@ impl<'a> Lower<'a> {
             .into_iter()
             .filter_map(|a| match a {
                 Atom::Lane(x) | Atom::Uniform(x) | Atom::Phi(x) | Atom::Quad(x) | Atom::Opaque(x) | Atom::Split(x) => Some(x),
-                Atom::Constant(_) => None,
+                Atom::Constant(_) | Atom::HostBranch(_) => None,
             })
             .chain([v])
             .flat_map(|x| self.def_blocks_through_joins(x))
@@ -4465,33 +4473,7 @@ impl<'a> Lower<'a> {
     fn lane_loops(&self) -> &Vec<Set<usize>> {
         self.lane_loops.get_or_init(|| {
             let (p, st) = (self.x.p, self.x.st);
-            let reached = |b: usize| self.rpo[b] != usize::MAX;
-            let mut bodies: Map<usize, Set<usize>> = Map::default();
-            for q in 0..p.blocks.len() {
-                if !reached(q) {
-                    continue;
-                }
-                let succs: Vec<usize> = match st.exits[q] {
-                    LaneExit::Jump(t) => vec![t],
-                    LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
-                    _ => Vec::new(),
-                };
-                for h in succs {
-                    if !reached(h) || self.rpo[h] > self.rpo[q] {
-                        continue;
-                    }
-                    // A back edge q -> h: the blocks that reach q without passing h.
-                    let body = bodies.entry(h).or_default();
-                    body.insert(h);
-                    let mut work = vec![q];
-                    while let Some(b) = work.pop() {
-                        if body.insert(b) {
-                            work.extend(p.blocks[b].preds.iter().copied().filter(|&x| reached(x)));
-                        }
-                    }
-                }
-            }
-            bodies
+            wide_loops::natural_loops(p, &self.rpo)
                 .into_values()
                 .filter(|body| {
                     body.iter().any(|&b| match st.exits[b] {
@@ -6055,6 +6037,8 @@ impl<'a> Lower<'a> {
 
     fn atom(&mut self, atom: Atom, at: usize) -> Result<V, Why> {
         match atom {
+            Atom::HostBranch(b) if b == self.cur_ir => self.host_loop_branch(b, at),
+            Atom::HostBranch(_) => Err("a host-wave loop condition read outside its branch"),
             // Its high dword is not its low dword's own (`structure::pair_high`, #236).
             Atom::Split(_) => Err("an opaque lane mask read with another high dword than its own"),
             Atom::Lane(v) => self.lane_bits.get(&v).copied().ok_or_else(|| {
@@ -7593,6 +7577,9 @@ impl<'a> Lower<'a> {
         };
         if *gds {
             return Err("GDS");
+        }
+        if self.lds_first_init && self.first_thread_init(b, i) {
+            return Ok(());
         }
         let name = inst.name();
         let guard = self.guard(b, i)?;
@@ -18998,7 +18985,8 @@ impl<'a> Lower<'a> {
                 {
                     let r = if last.name().contains("vcc") { crate::ir::VCC } else { EXEC };
                     if let Some(v) = last.read(Reg::S(r)) {
-                        self.left_loop_mask(when, v, false).map_err(|w| unsupported(offset, w))?;
+                        let lane = self.x.st.host_branches.get(&b).map_or(when, |&(lane, _)| lane);
+                        self.left_loop_mask(lane, v, false).map_err(|w| unsupported(offset, w))?;
                     }
                 }
                 let (cond, taken, not_taken) = if self.console_cf {
@@ -20366,6 +20354,9 @@ impl<'a> Lower<'a> {
             if !seen.insert(c) {
                 continue;
             }
+            if matches!(atom, Atom::HostBranch(b) if cycle[b]) {
+                return false;
+            }
             if let Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::Opaque(v) | Atom::Split(v) = atom {
                 let def = self.def_block.get(&v).or(self.phi_at.get(&v).map(|(d, _)| d));
                 if def.is_some_and(|&d| cycle[d]) {
@@ -20400,6 +20391,8 @@ impl<'a> Lower<'a> {
                 | Atom::Opaque(v)
                 | Atom::Split(v) => Some(v),
                 Atom::Constant(_) => None,
+                // Another lane's contribution cannot be proved from this lane's values.
+                Atom::HostBranch(_) => return true,
             };
             if v.is_some_and(|v| tainted.contains(&v)) {
                 return true;
