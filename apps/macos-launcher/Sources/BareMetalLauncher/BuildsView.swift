@@ -5,7 +5,6 @@ struct BuildsView: View {
     @State private var sourceKind = SourceKind.branch
     @State private var selection: String?
     @State private var query = ""
-    @State private var runtime = Runtime.rosetta
     @State private var showAllWorktrees = false
 
     enum SourceKind: String, CaseIterable, Identifiable {
@@ -75,10 +74,6 @@ struct BuildsView: View {
                         .frame(height: 172)
 
                     HStack(spacing: 12) {
-                        Picker("Build for", selection: $runtime) {
-                            ForEach(Runtime.allCases) { Text($0.title).tag($0) }
-                        }
-                        .fixedSize()
                         Stepper("Jobs: \(settings.data.buildJobs)", value: $settings.data.buildJobs, in: 1...12)
                             .monospacedDigit()
                             .help("cargo -j; builds run under nice -n 15")
@@ -91,12 +86,10 @@ struct BuildsView: View {
                             .disabled(store.job != nil || store.loading || currentSource == nil)
                     }
 
-                    if runtime == .arm64 {
-                        Text("arm64 first lifts the title from your game folder into the launcher's own folder (about 40 minutes the first time, then incremental), then builds the native host.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    Text("A build first lifts the title from your game folder into the launcher's own folder (about 40 minutes the first time, then incremental), then builds the native arm64 host.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     if store.job != nil || !store.jobLog.isEmpty {
                         Hairline()
@@ -147,7 +140,6 @@ struct BuildsView: View {
               let source = currentSource, let repository = settings.usableRepository else { return }
         model.builds.build(
             source,
-            runtime: runtime,
             repository: repository,
             worktreeRoot: settings.worktreeRoot,
             gameFolder: settings.gameFolder,
@@ -245,7 +237,7 @@ struct BuildsView: View {
                 Text(build.lastBuilt?.shortText ?? "–").font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
             .width(min: 110, ideal: 130)
-            TableColumn("Runtimes") { build in RuntimeBadges(build: build) }
+            TableColumn("Ready") { build in BuildBadges(build: build) }
                 .width(min: 112, ideal: 124)
             TableColumn("") { build in
                 HStack(spacing: 6) {

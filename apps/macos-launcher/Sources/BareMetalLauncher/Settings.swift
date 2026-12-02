@@ -3,17 +3,6 @@ import IOKit
 import Metal
 import Observation
 
-enum Runtime: String, Codable, CaseIterable, Identifiable {
-    /// The x86_64 host under Rosetta: `cargo build --target x86_64-apple-darwin`.
-    case rosetta
-    /// The arm64 host on the recompiled title: tools/macos/lift-all.sh, then a native build.
-    case arm64
-
-    var id: String { rawValue }
-    var title: String { self == .rosetta ? "x86_64 under Rosetta" : "arm64 (recompiled title)" }
-    var shortTitle: String { self == .rosetta ? "Rosetta" : "arm64" }
-}
-
 enum ConsoleModel: String, Codable, CaseIterable, Identifiable {
     case automatic, seriesS = "series-s", seriesX = "series-x"
     static let lowMemoryOverride = "BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY"
@@ -87,7 +76,6 @@ struct SettingsData: Codable {
     var repository: String?
     var worktreeRoot: String?
     var selectedBuild: String?
-    var runtime: Runtime = .rosetta
     var console: ConsoleModel = .automatic
     var protectGameFolder = true
     var captureWindow = false
@@ -113,7 +101,7 @@ struct SettingsData: Codable {
     init() {}
 
     var launchSwitches: [String: String] {
-        var values = quick.switches(for: runtime)
+        var values = quick.switches()
         // An omitted switch lets the runtime use its saved HUD preference.
         values["BAREMETAL_STATS_HUD"] = quick.hud ? "1" : "0"
         return values.merging(switchValues) { _, own in own }
@@ -127,7 +115,6 @@ struct SettingsData: Codable {
         repository = try c.decodeIfPresent(String.self, forKey: .repository)
         worktreeRoot = try c.decodeIfPresent(String.self, forKey: .worktreeRoot)
         selectedBuild = try c.decodeIfPresent(String.self, forKey: .selectedBuild)
-        runtime = try c.decodeIfPresent(Runtime.self, forKey: .runtime) ?? d.runtime
         console = try c.decodeIfPresent(ConsoleModel.self, forKey: .console) ?? d.console
         protectGameFolder = try c.decodeIfPresent(Bool.self, forKey: .protectGameFolder) ?? d.protectGameFolder
         captureWindow = try c.decodeIfPresent(Bool.self, forKey: .captureWindow) ?? d.captureWindow
@@ -156,7 +143,6 @@ struct RunRecord: Codable, Identifiable, Hashable {
     var buildName: String
     var buildPath: String
     var commit: String
-    var runtime: Runtime
     var preset: String
     var started: Date
     var ended: Date?

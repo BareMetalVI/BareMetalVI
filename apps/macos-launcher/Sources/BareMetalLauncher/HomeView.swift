@@ -168,10 +168,6 @@ struct HomeView: View {
                         MonoBadge(text: build.commit, darkStage: true)
                     }
                     metaDivider
-                    Text(settings.data.runtime.shortTitle)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(theme.inkSecondary)
-                    metaDivider
                     Text(settings.data.console.title)
                         .font(.system(size: 12.5))
                         .foregroundStyle(theme.inkSecondary)
@@ -366,7 +362,7 @@ struct PresetRow: View {
 
     private func chipHelp(_ preset: LauncherPreset) -> String {
         var lines = [preset.summary]
-        let switches = preset.allSwitches(for: model.settings.data.runtime).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
+        let switches = preset.allSwitches().sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
         lines.append(switches.isEmpty ? "Sets no switch." : "Sets: " + switches.joined(separator: " "))
         if let console = preset.console { lines.append("Console: --console \(console.rawValue)") }
         if let warning = preset.warning { lines.append("Note: " + warning) }
@@ -515,26 +511,12 @@ struct QuickPanel: View {
                         ConsolePicker(selection: Binding(get: { settings.data.console }, set: { settings.data.console = $0 }))
                     }
 
-                    QuickLine(
-                        row: QuickHelp.runtime,
-                        sets: settings.data.runtime == .arm64 ? ["--lifted <lift folder>"] : []
-                    ) {
-                        Picker("", selection: Binding(get: { settings.data.runtime }, set: { settings.data.runtime = $0 })) {
-                            ForEach(Runtime.allCases) { runtime in
-                                Text(runtime == .rosetta ? "Rosetta" : "ARM64").tag(runtime)
-                                    .selectionDisabled(!(model.selectedBuild?.supports(runtime) ?? false) && runtime != settings.data.runtime)
-                            }
-                        }
-                    }
-
                     let qualitySwitches = QuickHelp.quality.switchNames + ["BAREMETAL_UPSCALER"]
                     QuickLine(row: QuickHelp.quality, sets: pairs(onlyKeys(qualitySwitches, quick))) {
                         Picker("", selection: binding(\.quality)) {
                             ForEach(QuickSettings.Quality.allCases) { level in
                                 Text(level.output.map { "\(level.title) (\($0.split(separator: "x").last ?? "")p)" } ?? level.title)
                                     .tag(level)
-                                    .selectionDisabled(level == .performance && settings.data.runtime == .rosetta
-                                        && !model.missingSwitches(["BAREMETAL_UPSCALER"]).isEmpty)
                             }
                         }
                     }
@@ -597,7 +579,7 @@ struct QuickPanel: View {
     }
 
     private func onlyKeys(_ names: [String], _ quick: QuickSettings) -> [String: String] {
-        quick.switches(for: model.settings.data.runtime).filter { names.contains($0.key) }
+        quick.switches().filter { names.contains($0.key) }
     }
 
     private func pairs(_ values: [String: String]) -> [String] {

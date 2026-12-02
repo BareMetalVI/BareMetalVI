@@ -52,7 +52,6 @@ struct RunsView: View {
                             MonoBadge(text: run.commit)
                         }
                         HStack(spacing: 10) {
-                            Text(run.runtime.shortTitle)
                             Text(run.preset)
                         }
                         .font(.caption)
@@ -96,12 +95,6 @@ struct RunsView: View {
                                     Text(run.buildName).textSelection(.enabled)
                                     MonoBadge(text: run.commit)
                                 }
-                            }
-                            GridRow {
-                                Text("Runtime")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(.secondary)
-                                Text(run.runtime.title)
                             }
                             GridRow {
                                 Text("Switches")

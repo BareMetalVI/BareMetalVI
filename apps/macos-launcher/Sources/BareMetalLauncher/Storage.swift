@@ -34,9 +34,9 @@ final class StorageStore {
 
     /// `baremetal translate --cache <game folder>`: the warm-up the run does before the title starts,
     /// done ahead of time so the first run shows no "preparing" wait.
-    func warm(build: BuildInfo, runtime: Runtime, gameFolder: URL, cache: URL, done: @escaping @MainActor () -> Void) {
+    func warm(build: BuildInfo, gameFolder: URL, cache: URL, done: @escaping @MainActor () -> Void) {
         guard !warming else { return }
-        let binary = build.binary(for: build.supports(runtime) ? runtime : (runtime == .rosetta ? .arm64 : .rosetta))
+        let binary = build.binary
         var env = Shell.environment()
         env["BAREMETAL_CACHE_DIR"] = cache.path
         warming = true

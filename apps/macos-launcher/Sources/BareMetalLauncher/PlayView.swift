@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Settings → General: game folder, build and runtime, run options, and appearance.
+/// Settings → General: game folder, build, run options, and appearance.
 struct GeneralView: View {
     @Environment(AppModel.self) private var model
 
@@ -25,7 +25,7 @@ struct GeneralView: View {
                     }
                 }
 
-                SettingsSection("Build and runtime", padding: 12) {
+                SettingsSection("Build", padding: 12) {
                     Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
                         GridRow {
                             Text("Build")
@@ -33,19 +33,6 @@ struct GeneralView: View {
                                 .foregroundStyle(.secondary)
                                 .gridColumnAlignment(.trailing)
                             buildPicker
-                        }
-                        GridRow {
-                            Text("Runtime")
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                            Picker("Runtime", selection: $settings.data.runtime) {
-                                ForEach(Runtime.allCases) { runtime in
-                                    Text(runtime.title).tag(runtime)
-                                }
-                            }
-                            .labelsHidden()
-                            .pickerStyle(.segmented)
-                            .fixedSize()
                         }
                         GridRow {
                             Text("Console")
@@ -198,7 +185,7 @@ struct GeneralView: View {
                 .frame(maxWidth: 380, alignment: .leading)
                 .fixedSize(horizontal: true, vertical: false)
                 if let build = model.selectedBuild {
-                    RuntimeBadges(build: build)
+                    BuildBadges(build: build)
                 }
             }
         }
@@ -327,16 +314,21 @@ struct Metric: View {
     }
 }
 
-struct RuntimeBadges: View {
+/// What a checkout needs before it runs: its arm64 host and the lifted title.
+struct BuildBadges: View {
     @Environment(\.theme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     var build: BuildInfo
 
     var body: some View {
+        let parts: [(title: String, ready: Bool, help: String)] = [
+            ("arm64", build.isRunnable, build.sourceSupportsArm64 ? "The arm64 host" : "This checkout predates the arm64 path"),
+            ("lift", build.liftReady, "The lifted title (tools/macos/lift-all.sh)"),
+        ]
         HStack(spacing: 5) {
-            ForEach(Runtime.allCases) { runtime in
-                let ready = build.supports(runtime)
-                Text(runtime.shortTitle)
+            ForEach(parts, id: \.title) { part in
+                let ready = part.ready
+                Text(part.title)
                     .font(.system(size: 10.5, weight: .medium))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2.5)
@@ -347,7 +339,7 @@ struct RuntimeBadges: View {
                             : Color.primary.opacity(0.05),
                         in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                     )
-                    .help(ready ? "Built for \(runtime.title)" : "Not built for \(runtime.title)")
+                    .help(ready ? "\(part.help): ready" : "\(part.help): missing")
             }
         }
     }

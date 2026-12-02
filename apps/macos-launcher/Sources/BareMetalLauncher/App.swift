@@ -140,7 +140,7 @@ final class AppModel {
     }
 
     var availablePresets: [LauncherPreset] {
-        settings.presets.filter { missingSwitches($0.allSwitches(for: settings.data.runtime).keys).isEmpty }
+        settings.presets.filter { missingSwitches($0.allSwitches().keys).isEmpty }
     }
 
     var activePreset: LauncherPreset? {
@@ -234,19 +234,13 @@ final class AppModel {
         guard let build = selectedBuild else {
             return LaunchProblem(text: builds.loading ? "Looking for builds…" : "No build yet.", page: builds.loading ? nil : .builds)
         }
-        let runtime = settings.data.runtime
-        if !build.supports(runtime) {
-            return LaunchProblem(text: runtime == .rosetta ? "This build has no x86_64 binary." :
-                                    (build.sourceSupportsArm64 ? "This build has no arm64 binary." : "This checkout has no arm64 path."),
+        if !build.isRunnable {
+            return LaunchProblem(text: build.sourceSupportsArm64 ? "This build has no arm64 binary." :
+                                    "This checkout predates the arm64 path: choose a newer build.",
                                  page: .builds)
         }
-        if runtime == .arm64 && !build.liftReady {
-            return LaunchProblem(text: "The recompiled title is missing: build this checkout for arm64.", page: .builds)
-        }
-        if runtime == .rosetta && settings.data.quick.quality == .performance
-            && effectiveSwitches["BAREMETAL_OUTPUT"] == QuickSettings.Quality.performance.output
-            && !missingSwitches(["BAREMETAL_UPSCALER"]).isEmpty {
-            return LaunchProblem(text: "Performance needs a build that can select the built-in upscaler at 720p.", page: .builds)
+        if !build.liftReady {
+            return LaunchProblem(text: "The lifted title is missing: build this checkout.", page: .builds)
         }
         return nil
     }
@@ -264,7 +258,7 @@ final class AppModel {
         try? FileManager.default.createDirectory(at: runtimeSettings, withIntermediateDirectories: true)
         try? data.quick.windowMode.rawValue.write(to: runtimeSettings.appendingPathComponent("WindowMode"), atomically: true, encoding: .utf8)
         runner.launch(.init(
-            build: build, runtime: data.runtime, gameFolder: folder, console: consoleLaunchArgument,
+            build: build, gameFolder: folder, console: consoleLaunchArgument,
             switches: effectiveSwitches, presetName: activePreset?.name ?? "Custom",
             protectGameFolder: data.protectGameFolder,
             captureEvery: data.captureWindow ? data.captureEvery : nil,
