@@ -14,6 +14,7 @@ pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod buffer_batch;
+mod clear_fold;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -2694,7 +2695,13 @@ impl GraphicsBackend for Metal {
         };
         let mut first = 0;
         let mut wave_has_render = false;
+        let fold_clears = self.fold_render_clears && per == 0 && !fence_on_barrier
+            && order.is_none_or(|o| o.single.is_some());
+        let mut first_unfolded_pass = 0;
         for (n, pass) in work.passes.iter().enumerate() {
+            if n < first_unfolded_pass {
+                continue;
+            }
             // D3D12 keeps draws to the same render target in order without a barrier, so
             // consecutive render passes never share an unchained wave under FENCE_ON_BARRIER=1.
             let barrier_before = match pass {
@@ -2728,7 +2735,16 @@ impl GraphicsBackend for Metal {
                 }
                 Pass::Render(rp) => {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                    self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps)
+                    if fold_clears
+                        && rp.draws.is_empty()
+                        && let Some((offset, draw, loads)) = clear_fold::next_draw(&work.passes[n..])
+                        && self.encode_render(&cb, draw, set_on_queue, order, &mut attached_heaps, Some(&loads)).is_ok()
+                    {
+                        first_unfolded_pass = n + offset + 1;
+                        Ok(())
+                    } else {
+                        self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps, None)
+                    }
                 }
                 Pass::Blit(ops) => {
                     let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
@@ -5334,6 +5350,7 @@ impl Metal {
             set_on_queue,
             order,
             attached_heaps,
+            None,
         )?;
         let scratch = &scratch;
         let copies: Vec<_> = regions
@@ -5362,6 +5379,7 @@ impl Metal {
         set_on_queue: bool,
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
+        folded: Option<&clear_fold::ClearLoads>,
     ) -> Result<(), String> {
         // Attachments must agree in sample count. Their sizes may differ (a 1920x1080 colour
         // target over a 3840x2160 depth target in the title's story load): the console draws into
@@ -5437,7 +5455,7 @@ impl Metal {
             let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
             a.setTexture(Some(&c.texture.tex));
             a.setStoreAction(MTLStoreAction::Store);
-            match c.clear {
+            match c.clear.or_else(|| folded.and_then(|loads| loads.color[i])) {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearColor(MTLClearColor {
@@ -5512,7 +5530,7 @@ impl Metal {
             let a = desc.depthAttachment();
             a.setTexture(Some(&dp.texture.tex));
             a.setStoreAction(MTLStoreAction::Store);
-            match dp.clear {
+            match dp.clear.or_else(|| folded.and_then(|loads| loads.depth)) {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearDepth(v as f64);
@@ -5524,7 +5542,7 @@ impl Metal {
                 let a = desc.stencilAttachment();
                 a.setTexture(Some(&dp.texture.tex));
                 a.setStoreAction(MTLStoreAction::Store);
-                match dp.clear_stencil {
+                match dp.clear_stencil.or_else(|| folded.and_then(|loads| loads.stencil)) {
                     Some(v) => {
                         a.setLoadAction(MTLLoadAction::Clear);
                         a.setClearStencil(u32::from(v));
@@ -6484,13 +6502,8 @@ mod render_target_tests {
         }
     }
 
-    /// Draws one pass of `draws` (each a full-viewport triangle) into `target`, and `depth`
-    /// cleared to 1.
-    fn draw_triangles(metal: &Metal, target: &Texture, depth: Option<&Texture>, clear: Option<[f64; 4]>, draws: &[(&RenderPipeline, DrawState)]) {
-        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let queue = metal.create_queue().unwrap();
-        let fence = metal.create_fence(0).unwrap();
-        let passes = [Pass::Render(RenderPass {
+    fn triangle_pass<'a>(target: &'a Texture, depth: Option<&'a Texture>, clear: Option<[f64; 4]>, draws: &[(&'a RenderPipeline, DrawState)]) -> RenderPass<'a, Metal> {
+        RenderPass {
             color: vec![ColorTarget { texture: target, clear }],
             depth: depth.map(|texture| DepthTarget { texture, clear: Some(1.0), clear_stencil: None }),
             draws: draws.iter().map(|&(pipeline, state)| Draw {
@@ -6515,13 +6528,99 @@ mod render_target_tests {
                 count: None,
             }).collect(),
             barrier_before: true,
-        })];
+        }
+    }
+
+    /// Draws one pass of `draws` (each a full-viewport triangle) into `target`, and `depth`
+    /// cleared to 1.
+    fn draw_triangles(metal: &Metal, target: &Texture, depth: Option<&Texture>, clear: Option<[f64; 4]>, draws: &[(&RenderPipeline, DrawState)]) {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let passes = [Pass::Render(triangle_pass(target, depth, clear, draws))];
         metal.submit_passes(&queue, &PassSubmission {
             passes: &passes,
             waits: &[],
             signals: &[(&fence, 1)],
         }).expect("draw green triangles");
         assert!(metal.wait(&fence, 1, 2000), "draw did not complete");
+    }
+
+    #[test]
+    fn folding_consecutive_render_clears_preserves_color_and_depth() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let mut metal = Metal::new().expect("Metal device").with_pass_timing();
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let pipeline = green_pipeline(&metal, true, Some(MTLCompareFunction::Less));
+        let texture = |format| {
+            let mut desc = TextureDesc::d2(format, 16, 16);
+            desc.render_target = true;
+            metal.create_texture(&desc).unwrap()
+        };
+        let color = texture(Format::Rgba8Unorm);
+        let depth = texture(Format::D32Float);
+        let mut seed = triangle_pass(&color, Some(&depth), Some([0.0, 0.0, 1.0, 1.0]), &[]);
+        seed.depth.as_mut().unwrap().clear = Some(0.0);
+        let first_color = triangle_pass(&color, None, Some([1.0, 1.0, 0.0, 1.0]), &[]);
+        let mut clear_color = triangle_pass(&color, None, Some([1.0, 0.0, 0.0, 1.0]), &[]);
+        clear_color.barrier_before = false;
+        let mut clear_depth = triangle_pass(&color, Some(&depth), None, &[]);
+        clear_depth.color.clear();
+        clear_depth.barrier_before = false;
+        let state = DrawState { scissor: Some([0, 0, 8, 16]), ..Default::default() };
+        let mut draw = triangle_pass(&color, Some(&depth), None, &[(&pipeline, state)]);
+        draw.depth.as_mut().unwrap().clear = None;
+        assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_none(), "honor a recorded barrier");
+        draw.barrier_before = false;
+        assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_some());
+        let heap = metal.create_heap(HeapKind::Resource, 1).unwrap();
+        metal.write_texture(&heap, 0, &color, 0.0);
+        let ranges = [crate::backend::HeapRange { start: 0, end: 1, writes: false, fragment: true }];
+        draw.draws[0].heaps.resource = Some(&heap);
+        draw.draws[0].heap_access = HeapAccess { all_stages: 0, all_writes: false, ranges: &ranges };
+        assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_none(), "a shader can read the cleared attachment");
+        draw.draws[0].heaps.resource = None;
+        draw.draws[0].heap_access = HeapAccess::default();
+        let passes = [
+            Pass::Render(seed),
+            Pass::Render(first_color),
+            Pass::Render(clear_color),
+            Pass::Render(clear_depth),
+            Pass::Render(draw),
+        ];
+        assert!(clear_fold::next_draw(&passes).is_none(), "a barrier cuts the clear run");
+        assert_eq!(clear_fold::next_draw(&passes[1..]).map(|(next, _, _)| next), Some(3));
+        let mut images = [[0u8; 16 * 16 * 4]; 2];
+        for (i, pixels) in images.iter_mut().enumerate() {
+            metal.fold_render_clears = i > 0;
+            let value = i as u64 + 1;
+            metal.submit_passes(&queue, &PassSubmission {
+                waits: &[], passes: &passes, signals: &[(&fence, value)],
+            }).unwrap();
+            assert!(metal.wait(&fence, value, 2000));
+            if let Some(timing) = &metal.pass_timing {
+                // The timestamp handler can run after the GPU signals the fence.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let keys = loop {
+                    let (keys, buffers) = timing.snapshot();
+                    if buffers == value {
+                        break keys;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "missing timestamps for submission {value}");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                };
+                let clears = keys.iter().find(|(key, _, _)| key == "render 0 draws").unwrap().1;
+                assert_eq!(clears, if i == 0 { 4 } else { 5 }, "folded submission must add only its seed clear");
+                assert_eq!(keys.iter().map(|(_, count, _)| *count).sum::<u64>(), if i == 0 { 5 } else { 7 });
+            }
+            metal.read_texture(&color, 0, 0, pixels, 16 * 4, 0);
+        }
+        assert_eq!(images[0], images[1]);
+        for (i, pixel) in images[1].as_chunks::<4>().0.iter().enumerate() {
+            let expected = if i % 16 < 8 { [0, 255, 0, 255] } else { [255, 0, 0, 255] };
+            assert_eq!(*pixel, expected);
+        }
     }
 
     #[test]

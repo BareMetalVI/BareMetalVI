@@ -42,6 +42,8 @@ pub struct Metal {
     /// The most passes of a submission in one command buffer (`BAREMETAL_PASSES_PER_BUFFER`;
     /// default 0: no limit).
     pub(crate) passes_per_buffer: usize,
+    /// Fold a full clear into the next render pass when the attachments and ordering permit it.
+    pub(crate) fold_render_clears: bool,
     /// `BAREMETAL_METAL_REQUEST_RESIDENCY=1`: each heap's set asks to stay resident between the
     /// command buffers that use it (`requestResidency` after each commit), instead of being made
     /// resident again for each one.
@@ -589,6 +591,7 @@ impl Metal {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(PASSES_PER_BUFFER),
+            fold_render_clears: baremetal_core::switches::METAL_FOLD_RENDER_CLEARS.on(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
             ambient: Default::default(),
