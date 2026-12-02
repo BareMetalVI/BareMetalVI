@@ -441,6 +441,10 @@ See [switch documentation](switches/) for individual switch entries.
 
 [Descriptor dwords read as data](native-host-textures.md#descriptor-dwords-read-as-data)
 
+<a name="a-sampler-heaps-dwords-read-as-data-914"></a>
+
+[A sampler heap's dwords read as data (#914)](native-host-textures.md#a-sampler-heaps-dwords-read-as-data-914)
+
 <a name="the-devices-own-memory-ceiling-logged-at-native-host-startup-issue-8"></a>
 
 [The device's own memory ceiling, logged at native host startup (issue #8)](native-host-diagnostics.md#the-devices-own-memory-ceiling-logged-at-native-host-startup-issue-8)

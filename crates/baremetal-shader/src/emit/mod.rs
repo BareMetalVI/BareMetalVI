@@ -1015,26 +1015,50 @@ fn retry_dead_lanes(emit: impl Fn() -> Result<HostShader, ShaderError>) -> Resul
     let first = emit();
     let asked = lower::DEAD_LANES_ASKED.get();
     lower::DEAD_LANES_ASKED.set(outer || asked);
-    match first {
+    // The program's first refusal, kept for a program every retry refuses.
+    let first = match first {
         // Refused for a descriptor dword with no host value: everything again with the
         // demanded-lanes proof (`lower::DEAD_LANES`), so what translated without it keeps its
-        // output. Still refused: the earlier reason. Only where the first attempt asked the
-        // proof's question: otherwise the retry repeats it to the same refusal, at the cost of
-        // a second whole translation (the slowest refused programs took twice as long).
-        Err(e @ ShaderError::Unsupported { what, .. })
-            if asked && lower::no_host_value(what) && !lower::DEAD_LANES.get() =>
-        {
-            lower::DEAD_LANES.set(true);
-            let r = emit();
-            lower::DEAD_LANES.set(false);
-            r.map_err(|later| EmitFailure {
-                // Keep the first diagnostic if mesh spill proof cannot finish the translation.
-                unmade_mask_join: is_unmade_mask_join(&later),
-                error: e,
-            })
+        // output.
+        Err(e @ ShaderError::Unsupported { what, .. }) if lower::no_host_value(what) && !lower::DEAD_LANES.get() => e,
+        r => return r.map_err(EmitFailure::from),
+    };
+    // Only where the first attempt asked the proof's question: otherwise the retry repeats it to
+    // the same refusal, at the cost of a second whole translation (the slowest refused programs
+    // took twice as long, #814).
+    let later = if asked {
+        lower::DEAD_LANES.set(true);
+        let r = emit();
+        lower::DEAD_LANES.set(false);
+        match r {
+            Ok(s) => return Ok(s),
+            Err(later) => Some(later),
         }
-        r => r.map_err(EmitFailure::from),
+    } else {
+        None
+    };
+    // The refusal that stops the retries: the dead-lanes retry's where it ran, else the first.
+    let stopped = later.as_ref().unwrap_or(&first);
+    // A sampler heap's dword read as data stops the program through a join, where nothing of the
+    // console's sampler words reaches it: once more with joins taking such a join as two variables
+    // sharing a register, for a sampler's dword only (`lower::SAMPLER_JOINS`). The last retry: it
+    // runs only on programs the attempts above refuse, and only for that refusal.
+    if let ShaderError::Unsupported { what, .. } = stopped
+        && lower::sampler_dword(what)
+    {
+        lower::SAMPLER_JOINS.set(true);
+        let again = emit();
+        lower::SAMPLER_JOINS.set(false);
+        if let Ok(s) = again {
+            return Ok(s);
+        }
     }
+    let unmade_mask_join = is_unmade_mask_join(stopped);
+    Err(EmitFailure {
+        // Keep the first diagnostic if mesh spill proof cannot finish the translation.
+        unmade_mask_join,
+        error: first,
+    })
 }
 
 /// [`emit_retried`] without its swap retry: the fast path, lockstep, and the barrier fallbacks.

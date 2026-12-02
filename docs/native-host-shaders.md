@@ -829,6 +829,36 @@ No changed output was found to give a value the console would not, but seven wer
 
 **Cost.** The programs it lets through are the largest the title has: each is about 1 MB of DXIL, 3 s in the Metal Shader Converter and 5 to 17 s in Metal's pipeline compiler (M5 Pro), about 300 of them in a world's first frames, so the first runs after turning it on spend their frames compiling.
 
+**A sampler heap's dwords, by default (2 December, #914).** The corpus's 179 "a descriptor read only
+as data" refusals are joins of this shape: one edge leaves a register holding a dword of a sampler
+loaded from the dynamic sampler heap, the other fills it with data. What they do with it settles what
+they want, and it is not a sampler's settings. The edit they make after the join is
+`s_and_b32 <dword>, 0xcfffffff` then `s_or_b32 <dword>, 0x30000000`: bits 28-29 of a *buffer's*
+dword 3, which pick how reads outside a buffer's range behave, and which `Lower::descriptor_data`
+already reads elsewhere as a structured buffer view rebuilt raw. Our sampler decoder models only
+bits 30-31 of dword 3 (border colour type), so the edit is meaningless in a sampler. Nor can a
+program edit a sampler's words and sample with them: shader model 6.6's sampler heap hands out
+sampler objects, not words. The register therefore held a buffer's descriptor on the path that
+matters, and the sampler path brings nothing the join's readers look at. `emit::retry_dead_lanes`
+now makes that judgement by default as its last retry, for a sampler heap's dword only
+(`lower::SAMPLER_JOINS`): it runs on a program the tries before it refuse, once more, and only when
+the reason is that refusal (`lower::sampler_dword`, which `view_addresses` names the sampler heap
+for). A buffer's, a constant buffer's and an image's dword keep today's refusal and still need
+`BAREMETAL_STALE_JOINS=1`; a program every retry refuses reports its first reason. **Guess, marked in
+the code:** when the console compiler joins a sampler-heap dword with data in one register, the
+sampler path's value is never used. If that is wrong, those lanes compute with 0 where the console
+had leftover sampler bits. The 21,608-shader world corpus (`corpus-world-20261201`, `main`
+2606f4bc): 21,348 to 21,521 translated (compute 2,582 to 2,751, pixel 9,954 to 9,958), the 179
+refusals down to 6, 0 outputs changed, 0 regressions; the 6 keep today's reason, now naming the
+sampler heap. With `BAREMETAL_STALE_JOINS=1` both trees translate the same 21,545 (pixel 9,982), with
+no change of any kind: the switch already took those joins. The 6 left over are `427988ef`,
+`7a6e36ee`, `8d077e5f` (a loop header whose back edge brings the join itself) and `6e06cbd0`,
+`7a8cfc13`, `d0674f49`. Tests:
+`gfx_refusal_tests::a_sampler_heap_dword_joined_with_data_translates_by_default` (the same join over a
+buffer's dword stays refused) and
+`gfx_refusal_tests::a_sampler_heaps_dword_read_as_data_is_refused_by_name`, a direct read of a dword
+with no join, which still is.
+
 ## Demanded lanes of a stale descriptor dword, and the wave's facts in lockstep (#11)
 
 **What is refused.** After #377, 62 compute programs this Mac's world runs bind (of 89 seen refused since 29 November) stay refused as "a descriptor read only as data". In each, a join brings a descriptor dword with no host value along one edge (a sampler or buffer dword left in a register the console compiler reuses on the other path), and the refusing pass is always lockstep: the fast path refuses first for other reasons, and in lockstep every lane follows the wave's edge, so the per-lane proofs of #377 say nothing.
@@ -1708,7 +1738,7 @@ Verified:
 
 Corpus of 21,589 containers, `main` f0657bb4 plus the carried-heap inference (`native-host.md`, "Compute programs that index the heap themselves"): 21,322 translate, 267 are refused. What each reason needs, from instrumented local builds (not in the tree):
 
-- **"a descriptor read only as data" (179: 175 wave32 compute, 4 pixel).** Every one is a join where one edge brings a sampler or view dword left in a register the console compiler reuses, mostly as a lane-mask variable it updates with `(m & ~exec) | (c & exec)`. With `BAREMETAL_STALE_JOINS=1` (the guess) 173 translate, so nothing else stops them. The exact walk (`Lower::dead_on_edge_with`, last retry) stops first, over all failing joins of the 179, at a non-mask read of the dword (`v_fma_f32` 195, `v_cndmask_b32` 173, `v_mov_b32` 133, `v_subrev_f32` 113, `v_mul_f32` 101), at stale bits reaching EXEC (`s_and_b32` 137, `s_and_saveexec_b32` 96), at its visit cap (75) and at branches (65). A trial that follows the dword through VALU arithmetic into VGPRs, as it follows scalar work, translates none of them: the taint reaches EXEC through `s_and_saveexec_b32`, the address of a load (`buffer_load_format_xyz ... idxen`, `image_sample_lz` coordinates) or the visit cap. Example: `00f20444a03e513f`, join 0x7518, `s99` is dword 3 of the sampler loaded at 0x737c on one edge; it is carried as a mask through nested regions and read at 0xa35c (`v_cndmask_b32 v58, 0, 1.0, s99`), whose result 0xa37c selects by `s57`. A proof needs lane facts that survive loop back edges and the merges of those regions. The host cannot give the dword's value instead: a title descriptor slot holds the host's view record, not the console's words, and a sampler's console words were never made (`CreateSamplerX` gives the description, not the hardware encoding).
+- **"a descriptor read only as data" (179: 175 wave32 compute, 4 pixel).** Every one is a join where one edge brings a sampler or view dword left in a register the console compiler reuses, mostly as a lane-mask variable it updates with `(m & ~exec) | (c & exec)`. With `BAREMETAL_STALE_JOINS=1` (the guess) 173 translate, so nothing else stops them; since #914 those 173 translate by default, because the dword is a sampler heap's ("A sampler heap's dwords, by default" above). The exact walk (`Lower::dead_on_edge_with`, last retry) stops first, over all failing joins of the 179, at a non-mask read of the dword (`v_fma_f32` 195, `v_cndmask_b32` 173, `v_mov_b32` 133, `v_subrev_f32` 113, `v_mul_f32` 101), at stale bits reaching EXEC (`s_and_b32` 137, `s_and_saveexec_b32` 96), at its visit cap (75) and at branches (65). A trial that follows the dword through VALU arithmetic into VGPRs, as it follows scalar work, translates none of them: the taint reaches EXEC through `s_and_saveexec_b32`, the address of a load (`buffer_load_format_xyz ... idxen`, `image_sample_lz` coordinates) or the visit cap. Example: `00f20444a03e513f`, join 0x7518, `s99` is dword 3 of the sampler loaded at 0x737c on one edge; it is carried as a mask through nested regions and read at 0xa35c (`v_cndmask_b32 v58, 0, 1.0, s99`), whose result 0xa37c selects by `s57`. A proof needs lane facts that survive loop back edges and the merges of those regions. The host cannot give the dword's value instead: a title descriptor slot holds the host's view record, not the console's words, and a sampler's console words were never made (`CreateSamplerX` gives the description, not the hardware encoding).
 - **"a lane mask holding lanes elsewhere read as data: not written by a scalar ALU instruction" (26 pixel).** 24 translate with `BAREMETAL_STALE_JOINS=1`: the same joins as above, reached on a retry.
 - **"a lane-mask join of an untracked mask: data, on the host's lanes" (47: 30 mesh, 17 pixel, all wave64).** Data meets a mask at a join and is read as a mask after it: a constant-buffer dword at a uniform join in the pixel programs (`s_buffer_load_*`), a table address on the edge that skips a region with no lane in it in the mesh programs (`98dca9b3ce58b9e3`: `s10` from 0x68, edge 0x18c to 0xfdc, read as a mask at 0x10c8). The lane's bit of the data needs the console lane a host thread is, which a pixel thread does not know, or a proof that no lane reads it.
 - **"a lane-mask join of an untracked mask: a value the translation could not make" (6 mesh, wave64).** An EXEC mask spilled to `v127` lanes and read back per lane (`a2217fcc62753463` at 0x3188, `3bd616200f156efe` at 0x2f88): "a VGPR of spilled SGPRs read per lane" without console lanes.

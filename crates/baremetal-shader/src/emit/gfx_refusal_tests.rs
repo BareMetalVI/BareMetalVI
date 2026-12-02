@@ -1228,6 +1228,149 @@ fn a_stale_descriptor_dword_round_nested_loops_or_with_an_undefined_lane_stays_r
     }
 }
 
+/// A register a join leaves holding a sampler heap's descriptor dword on one path and data on the
+/// other, edited after the join the way the console compiler edits a buffer's out-of-range bits
+/// (`and 0xcfffffff`, then `or 0x30000000`): it translates with `BAREMETAL_STALE_JOINS` unset,
+/// because the last retry (`lower::SAMPLER_JOINS`) takes a join as two variables sharing a
+/// register for a sampler's dword only. The same join over a buffer's descriptor dword stays
+/// refused by default. Guess: the console compiler's sampler path brings nothing a join's readers
+/// use (docs/native-host-shaders.md, "Joins of data with a stale descriptor dword").
+#[test]
+fn a_sampler_heap_dword_joined_with_data_translates_by_default() {
+    use crate::native::tests::fspx;
+    // One user SGPR a root parameter: the program is emitted through `emit_with`, so its layout is
+    // the metadata's, not a container's.
+    let param = |root: RootType, user_data: u8, slot: u8| RootParam {
+        root,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot,
+    };
+    let emit = |code: &[u32], layout: Vec<RootParam>| {
+        // Two user SGPRs: a root constant at s6 for the branch's condition and the heap at s7.
+        let part = fspx(&bytes_of(code), 2 << 1, [1, 1, 1], true, &[]);
+        let bytes = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+        let container = crate::dxbc::Container::parse(&bytes).unwrap();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 256,
+            layout,
+            used: vec![],
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15 | 2 << 1, threads: [1, 1, 1] }),
+            code: bytes_of(code),
+        };
+        let p = ir::build(&native.code, false, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, HwStage::Cs, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        super::emit_with(&container, &native, &p, &st, &io, &res, Options::default())
+    };
+    // The arm fills the register with 7, so some path into the join brings a value.
+    let join = |register: u32| {
+        [
+            0xBF06_8006, // s_cmp_eq_u32 s6, 0 (a run-time condition: a root constant)
+            0xBF85_0001, // s_cbranch_scc1 past the write
+            0xBE80_0387 | register << 16, // s_mov_b32 s<register>, 7
+            0x8700_FF00 | register << 16 | register, // s_and_b32 s<r>, s<r>, 0xcfffffff
+            0xCFFF_FFFF,
+            0x8800_FF00 | register << 16 | register, // s_or_b32 s<r>, s<r>, 0x30000000
+            0x3000_0000,
+            0x7E00_0200 | register, // v_mov_b32 v0, s<register>
+            0xD834_0000,
+            0x0000_0000, // ds_write_b32 v0, v0
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    // A sampler heap's address arrives in s7 (the root type the retry looks for), its four dwords
+    // land in s[8:11]: the join takes dword 2 (s10).
+    let sampler = [
+        &[
+            0xBE84_0307, // s_mov_b32 s4, s7
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0020, // s_load_dwordx4 s[8:11], s[4:5], 0x20 (a sampler there)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        ][..],
+        &join(10),
+    ]
+    .concat();
+    let sampler_layout = [param(RootType::Constants, 6, 0), param(RootType::SamplerHeap, 7, 254)];
+    let made = emit(&sampler, sampler_layout.to_vec());
+    assert!(made.is_ok(), "{:?}", made.err());
+    // A buffer's descriptor from a table at s4: the join takes its dword 7 (s15), which the host
+    // has no value for.
+    let buffer = [
+        &[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0202,
+            0xFA00_0020, // s_load_dwordx8 s[8:15], s[4:5], 0x20 (a buffer at s[8:11])
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE030_1000,
+            0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 offen
+        ][..],
+        &join(15),
+    ]
+    .concat();
+    let buffer_layout = [param(RootType::Table, 4, 0), param(RootType::Constants, 6, 1)];
+    let refused = emit(&buffer, buffer_layout.to_vec()).err();
+    assert!(
+        matches!(refused, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
+        "a buffer's dword must stay refused: {refused:?}"
+    );
+}
+
+/// A direct read of a sampler heap's dword, with no join: refused, and the reason names the
+/// sampler heap, which is what the last retry (`lower::SAMPLER_JOINS`) looks for. The retry must
+/// not take a plain read for a stale join.
+#[test]
+fn a_sampler_heaps_dword_read_as_data_is_refused_by_name() {
+    use crate::native::tests::fspx;
+    let code = [
+        0xBE84_0307, // s_mov_b32 s4, s7 (the sampler heap's address, a root SGPR)
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0020, // s_load_dwordx4 s[8:11], s[4:5], 0x20 (a sampler there)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E00_020A, // v_mov_b32 v0, s10 (dword 2)
+        0xD834_0000,
+        0x0000_0000, // ds_write_b32 v0, v0
+        0xBF81_0000, // s_endpgm
+    ];
+    let part = fspx(&bytes_of(&code), 2 << 1, [1, 1, 1], true, &[]);
+    let bytes = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    let container = crate::dxbc::Container::parse(&bytes).unwrap();
+    let param = |root: RootType, user_data: u8, slot: u8| RootParam {
+        root,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 256,
+        layout: vec![param(RootType::Constants, 6, 0), param(RootType::SamplerHeap, 7, 254)],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15 | 2 << 1, threads: [1, 1, 1] }),
+        code: bytes_of(&code),
+    };
+    let p = ir::build(&native.code, false, 256).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let refused = super::emit_with(&container, &native, &p, &st, &io, &res, Options::default()).err();
+    assert!(
+        matches!(refused, Some(ShaderError::Unsupported { what, .. })
+            if what == "a descriptor read only as data: a sampler's dword"),
+        "{refused:?}"
+    );
+}
+
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a
 /// buffer's address, stride, record count and type word and an image's size fields and give every
 /// other field as 0: a program that can see a bit of those is refused naming the field, and one

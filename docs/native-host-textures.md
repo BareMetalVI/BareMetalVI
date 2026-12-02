@@ -291,6 +291,29 @@ native Metal host serves view addresses (see "View addresses on the native host"
 title's pieces, the host's options. The story-load log of issue #110 (Series S) has three
 compute programs refused with the old message.
 
+### A sampler heap's dwords read as data (#914)
+
+A program loading a sampler from the dynamic sampler heap (root type `SamplerHeap`, one root SGPR
+the host fills with the heap's address) and reading one of its four dwords as a number is refused as
+"a descriptor read only as data: a sampler's dword" (`Lower::view_addresses`). The host keeps none
+of the console's sampler words, and none is needed, because such a program does not want a sampler's
+settings: it wants a number in a register the console compiler reuses on another path. What reads it
+is a join, and through that join the register held a *buffer* descriptor on the path that matters:
+the edit these programs make is `s_and_b32 <dword>, 0xcfffffff` then `s_or_b32 <dword>, 0x30000000`
+(bits 28-29 of a buffer's dword 3, which pick its out-of-range mode; `Lower::descriptor_data`
+already reads that edit as a structured buffer view made raw), and our sampler decoder models only
+bits 30-31 of dword 3 (border colour type), so the edit means nothing in a sampler. HLSL cannot edit
+a sampler's bits either: shader model 6.6 hands out sampler objects, not words. So the treatment is
+the stale-join one, for a sampler heap's dword only, as `emit::retry_dead_lanes`'s last retry: 173 of
+the 179 programs the 21,608-shader world corpus refused this way now translate, with 0 outputs
+changed and 0 regressions. Guess, not proof: when the console compiler joins a sampler-heap dword
+with data in one register, the sampler path's value is never used. If that is wrong, those lanes
+compute with 0 where the console had leftover sampler bits. Tests:
+`gfx_refusal_tests::a_sampler_heap_dword_joined_with_data_translates_by_default`, whose buffer-dword
+half stays refused, and `gfx_refusal_tests::a_sampler_heaps_dword_read_as_data_is_refused_by_name`,
+a direct read with no join. The full story and the counts:
+[native-host-shaders.md](native-host-shaders.md#joins-of-data-with-a-stale-descriptor-dword-baremetal_stale_joins1-an-experiment).
+
 ## Depth-stencil textures are not watched or uploaded from CPU memory
 
 Depth and depth-stencil textures (`Format::D32Float`, `Format::D32FloatS8`, `Format::D16Unorm`,
