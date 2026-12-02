@@ -67,6 +67,17 @@ final class QuickTests: XCTestCase {
         XCTAssertEqual(chosen.upscaler, .metalFX)
         XCTAssertEqual(chosen.textureDetail, .lighter)
     }
+
+    func testHDRReportsOnlyWhenChosenAndSaysWhatTheScreenShows() throws {
+        var quick = QuickSettings()
+        XCTAssertNil(quick.switches()["BAREMETAL_REPORT_HDR"])
+        quick.hdr = true
+        XCTAssertEqual(quick.switches()["BAREMETAL_REPORT_HDR"], "1")
+        XCTAssertFalse(try JSONDecoder().decode(QuickSettings.self, from: Data("{}".utf8)).hdr)
+        XCTAssertTrue(QuickHelp.hdrScreen(headroom: 16).contains("1600 nits"))
+        XCTAssertTrue(QuickHelp.hdrScreen(headroom: 1).contains("no HDR"))
+        XCTAssertEqual(QuickHelp.hdrScreen(headroom: nil), "No screen found.")
+    }
 }
 
 final class ConsoleModelTests: XCTestCase {

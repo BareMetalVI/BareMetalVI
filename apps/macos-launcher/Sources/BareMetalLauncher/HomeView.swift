@@ -1,3 +1,4 @@
+import AppKit
 import Charts
 import SwiftUI
 
@@ -542,6 +543,17 @@ struct QuickPanel: View {
                     QuickLine(row: QuickHelp.textureDetail, sets: pairs(onlyKeys(QuickHelp.textureDetail, quick))) {
                         Picker("", selection: binding(\.textureDetail)) {
                             ForEach(QuickSettings.TextureDetail.allCases) { Text($0.title).tag($0) }
+                        }
+                    }
+
+                    let hdrRow = QuickRow(title: QuickHelp.hdr.title, symbol: QuickHelp.hdr.symbol,
+                        explanation: QuickHelp.hdr.explanation + " " + QuickHelp.hdrScreen(
+                            headroom: NSScreen.main.map { Double($0.maximumPotentialExtendedDynamicRangeColorComponentValue) }),
+                        switchNames: QuickHelp.hdr.switchNames)
+                    QuickLine(row: hdrRow, sets: pairs(onlyKeys(QuickHelp.hdr, quick))) {
+                        Picker("", selection: binding(\.hdr)) {
+                            Text("Off").tag(false)
+                            Text("On").tag(true)
                         }
                     }
 

@@ -84,6 +84,7 @@ struct QuickSettings: Codable, Equatable {
     var memory = Memory.standard
     var upscaler = Upscaler.lift
     var textureDetail = TextureDetail.full
+    var hdr = false
     var windowMode = WindowMode.windowed
 
     /// The switches these settings set (the console is a flag, set elsewhere).
@@ -103,6 +104,7 @@ struct QuickSettings: Codable, Equatable {
         }
         if let value = upscaler.value { result["BAREMETAL_UPSCALER"] = value }
         if let value = textureDetail.value { result["BAREMETAL_TEXTURE_DROP_TOP_MIP"] = value }
+        if hdr { result["BAREMETAL_REPORT_HDR"] = "1" }
         return result
     }
 
@@ -119,6 +121,7 @@ struct QuickSettings: Codable, Equatable {
         memory = try c.decodeIfPresent(Memory.self, forKey: .memory) ?? d.memory
         upscaler = try c.decodeIfPresent(Upscaler.self, forKey: .upscaler) ?? d.upscaler
         textureDetail = try c.decodeIfPresent(TextureDetail.self, forKey: .textureDetail) ?? d.textureDetail
+        hdr = try c.decodeIfPresent(Bool.self, forKey: .hdr) ?? d.hdr
         windowMode = try c.decodeIfPresent(WindowMode.self, forKey: .windowMode) ?? d.windowMode
     }
 }
@@ -154,6 +157,17 @@ enum QuickHelp {
     static let textureDetail = QuickRow(title: "Texture detail", symbol: "square.stack.3d.down.right",
         explanation: "Experimental: lighter skips the top level of textures 1024 wide or more; lightest also the next at 4096.",
         switchNames: ["BAREMETAL_TEXTURE_DROP_TOP_MIP"])
+    static let hdr = QuickRow(title: "HDR", symbol: "sun.max",
+        explanation: "Experimental: the title outputs HDR when the game window's screen can show it (#951).",
+        switchNames: ["BAREMETAL_REPORT_HDR"])
+    /// What the main screen can show, for the HDR line: `headroom` is its
+    /// `maximumPotentialExtendedDynamicRangeColorComponentValue` (1.0 shows no HDR).
+    static func hdrScreen(headroom: Double?) -> String {
+        guard let headroom else { return "No screen found." }
+        return headroom > 1.0
+            ? String(format: "This Mac's main screen shows HDR (about %.0f nits peak).", min(headroom * 100, 10_000))
+            : "This Mac's main screen shows no HDR: the game stays SDR there."
+    }
     static func console(label: String) -> QuickRow {
         QuickRow(title: "Console profile", symbol: "cpu", explanation: label, switchNames: [])
     }
