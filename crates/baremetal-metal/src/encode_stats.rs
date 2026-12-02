@@ -174,7 +174,7 @@ pub(crate) fn commands(work: &PassSubmission<'_, Metal>) -> u64 {
                 .max(usize::from(!pass.color.is_empty() || pass.depth.is_some()))
                 as u64,
             Pass::Blit(ops) => ops.len() as u64,
-            Pass::ClearColorRects { .. } | Pass::Ambient(_) => 1,
+            Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => 1,
         })
         .sum()
 }

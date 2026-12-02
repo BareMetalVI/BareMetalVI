@@ -47,6 +47,8 @@ struct Workload {
     typed: Heap,
     texture: Texture,
     depth: Texture,
+    depth_source: Texture,
+    depth_result: Texture,
     samplers: Heap,
     output: Buffer,
     output_at: *mut u8,
@@ -69,13 +71,15 @@ impl Workload {
         let depth = metal
             .create_texture(&TextureDesc::d2(Format::D32Float, 1, 1))
             .unwrap();
+        let depth_color = TextureDesc::d2(Format::R32Float, 1, 1);
+        let depth_source = metal.create_texture(&depth_color).unwrap();
+        let depth_result = metal.create_texture(&depth_color).unwrap();
         let (output, output_at) = metal.host_buffer(4096).unwrap();
         let (source, source_at) = metal.host_buffer(4096).unwrap();
         let (result, result_at) = metal.host_buffer(4096).unwrap();
         // SAFETY: the shared input is idle and contains both aligned source ranges.
         unsafe {
             source_at.copy_from_nonoverlapping([13, 17, 23, 255].as_ptr(), 4);
-            source_at.add(512).cast::<f32>().write(0.25);
         }
         let raw = std::array::from_fn(|index| {
             let heap = metal.create_heap_as(HeapKind::Resource, 16, true).unwrap();
@@ -111,6 +115,8 @@ impl Workload {
             typed,
             texture,
             depth,
+            depth_source,
+            depth_result,
             samplers,
             output,
             output_at,
@@ -133,6 +139,8 @@ impl Workload {
             self.result_at.write_bytes(0, 772);
         }
         metal.upload_texture(&self.texture, 0, 0, &[0; 4], 4, 0);
+        metal.upload_texture(&self.depth_source, 0, 0, &0.25f32.to_ne_bytes(), 4, 0);
+        metal.upload_texture(&self.depth_result, 0, 0, &[0; 4], 4, 0);
         let _ = encode_stats::take();
         let mut compared = 0;
         let mut differences = 0;
@@ -258,7 +266,7 @@ impl Workload {
                 mip: 0,
                 stencil: false,
                 to_texture: true,
-                buffer: (&self.source, self.source_at.wrapping_add(512)),
+                color: &self.depth_source,
                 size: [1, 1],
                 row_pitch: 256,
             },
@@ -267,7 +275,7 @@ impl Workload {
                 mip: 0,
                 stencil: false,
                 to_texture: false,
-                buffer: (&self.result, self.result_at.wrapping_add(512)),
+                color: &self.depth_result,
                 size: [1, 1],
                 row_pitch: 256,
             },
@@ -319,9 +327,11 @@ impl Workload {
             let bytes = unsafe { std::slice::from_raw_parts(self.result_at.add(offset), 4) };
             assert_eq!(bytes, [13, 17, 23, 255]);
         }
-        // SAFETY: both transfers finished and the result offsets are in the shared allocation.
+        let mut depth = [0; 4];
+        metal.read_texture(&self.depth_result, 0, 0, &mut depth, 4, 0);
+        assert_eq!(f32::from_ne_bytes(depth), 0.25);
+        // SAFETY: the fill finished and its result offset is in the shared allocation.
         unsafe {
-            assert_eq!(self.result_at.add(512).cast::<f32>().read(), 0.25);
             assert_eq!(self.result_at.add(768).cast::<u32>().read(), 0x3a3a_3a3a);
         }
         assert!(compared > 0);
@@ -748,7 +758,7 @@ fn staged_uploads_match_ordered_and_worker_consumers() {
     for worker in [false, true] {
         let queue = metal.create_queue().unwrap();
         let source = metal
-            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, WIDTH as u32, ROWS as u32))
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, WIDTH, ROWS))
             .unwrap();
         let (output, at) = metal.host_buffer(IMAGE).unwrap();
         let done = metal.create_fence(0).unwrap();

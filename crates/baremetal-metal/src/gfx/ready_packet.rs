@@ -331,17 +331,8 @@ fn commands<'a>(
                         backing.transfer_texture(src) && backing.range(*dst, *len),
                         Fallback::Backing,
                     ),
-                    BlitOp::CopyDepthPlane {
-                        texture,
-                        buffer,
-                        size,
-                        row_pitch,
-                        ..
-                    } if !previous_worker() => (
-                        row_pitch
-                            .checked_mul(size[1])
-                            .is_some_and(|len| backing.range(*buffer, len))
-                            && backing.transfer_texture(texture),
+                    BlitOp::CopyDepthPlane { texture, color, .. } if !previous_worker() => (
+                        backing.transfer_texture(texture) && backing.transfer_texture(color),
                         Fallback::Backing,
                     ),
                     BlitOp::Fill { dst, len, .. } if !previous_worker() => {

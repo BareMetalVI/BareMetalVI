@@ -357,7 +357,7 @@ impl OwnedPassPacket {
                                     mip,
                                     stencil,
                                     to_texture,
-                                    buffer,
+                                    color,
                                     size,
                                     row_pitch,
                                 },
@@ -366,13 +366,13 @@ impl OwnedPassPacket {
                                     mip: m,
                                     stencil: s,
                                     to_texture: to,
-                                    buffer: b,
+                                    color: c,
                                     size: sz,
                                     row_pitch: row,
                                 },
                             ) => {
                                 same_transfer_texture(*texture, t)
-                                    && same_buffer(*buffer, *b)
+                                    && same_transfer_texture(*color, c)
                                     && (mip, stencil, to_texture, size, row_pitch)
                                         == (m, s, to, sz, row)
                             }
@@ -908,6 +908,7 @@ impl Graph {
                     .collect::<Capture<_>>()?,
                 barrier_before: pass.barrier_before,
             }),
+            Pass::Upscale(_) => return Err("MetalFX stays on the ordered backend"),
             Pass::Ambient(ambient) => OwnedPass::Ambient(AmbientPass {
                 stage: ambient.stage,
                 image: self.texture(&ambient.image),
@@ -982,7 +983,7 @@ enum OwnedBlit {
         mip: usize,
         stencil: bool,
         to_texture: bool,
-        buffer: BufferLocation,
+        color: usize,
         size: [usize; 2],
         row_pitch: usize,
     },
@@ -1069,7 +1070,7 @@ impl OwnedBlit {
                 mip,
                 stencil,
                 to_texture,
-                buffer,
+                color,
                 size,
                 row_pitch,
             } => Self::CopyDepthPlane {
@@ -1077,7 +1078,7 @@ impl OwnedBlit {
                 mip: *mip,
                 stencil: *stencil,
                 to_texture: *to_texture,
-                buffer: graph.location(buffer.0, buffer.1)?,
+                color: graph.texture(color),
                 size: *size,
                 row_pitch: *row_pitch,
             },
@@ -1164,7 +1165,7 @@ impl OwnedBlit {
                 mip,
                 stencil,
                 to_texture,
-                buffer,
+                color,
                 size,
                 row_pitch,
             } => BlitOp::CopyDepthPlane {
@@ -1172,7 +1173,7 @@ impl OwnedBlit {
                 mip: *mip,
                 stencil: *stencil,
                 to_texture: *to_texture,
-                buffer: objects.buffer(*buffer),
+                color: &objects.textures[*color],
                 size: *size,
                 row_pitch: *row_pitch,
             },
