@@ -3680,19 +3680,31 @@ pub struct PreparedCompute {
 /// finished. Returns how many were made, how many failed (the title's own use refuses those), and
 /// how many Metal conversion and pipeline-archive lookups hit or missed during this pass.
 pub fn prepare_compute(
-    shaders: &[super::shaders::PreparedComputeShader],
+    shaders: Vec<super::shaders::PreparedComputeShader>,
     done: &std::sync::atomic::AtomicUsize,
 ) -> PreparedCompute {
+    // A queued Metal compile owns a copy of its DXIL (#8). Bound the queue and release each
+    // batch's original translations as soon as its pipelines are ready.
+    const BATCH_SIZE: usize = 64;
     let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
     let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
-    let (mut left, mut made, mut failed): (Vec<_>, _, _) = (shaders.iter().collect(), 0, 0);
-    while !left.is_empty() {
-        let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break };
-        (left, made, failed) = (still, made + m, failed + f);
-        done.store(shaders.len() - left.len(), Ordering::Relaxed);
-        if !left.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+    let (mut made, mut failed, mut completed) = (0, 0, 0);
+    let mut shaders = shaders.into_iter();
+    'batches: loop {
+        let batch: Vec<_> = shaders.by_ref().take(BATCH_SIZE).collect();
+        if batch.is_empty() {
+            break;
         }
+        let mut left: Vec<_> = batch.iter().collect();
+        while !left.is_empty() {
+            let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break 'batches };
+            (left, made, failed) = (still, made + m, failed + f);
+            done.store(completed + batch.len() - left.len(), Ordering::Relaxed);
+            if !left.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        completed += batch.len();
     }
     let (conv_h1, conv_m1) = baremetal_metal::disk::counts();
     let (arch_h1, arch_m1) = baremetal_metal::archive_counts();

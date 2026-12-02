@@ -4281,6 +4281,15 @@ impl Metal {
         if REFUSE_BLITS.with(|r| r.replace(r.get() >> 1) & 1 != 0) {
             return Err("no blit encoder (test)".to_string());
         }
+        // Each plane's two copies run in order in this encoder. One buffer covers
+        // every plane and mip in the pass. The command buffer retains it in flight.
+        let depth_scratch = ops.iter().filter(|op| nonzero(op)).filter_map(|op| match op {
+            BlitOp::CopyDepthPlane { size, row_pitch, .. } => Some(row_pitch.saturating_mul(size[1])),
+            _ => None,
+        }).max().map(|len| {
+            self.dev.newBufferWithLength_options(len.max(256), MTLResourceOptions::StorageModePrivate)
+                .ok_or("no scratch buffer for a depth twin copy")
+        }).transpose()?;
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
             let n = ops.iter().filter(|o| nonzero(o)).count();
             s.blit(crate::pass_timing::key("blit", "ops", n, &[]))
@@ -4461,62 +4470,44 @@ impl Metal {
                         )
                     };
                 }
-                BlitOp::CopyDepthPlane { texture, mip, stencil, to_texture, buffer, size: sz, row_pitch } => {
+                BlitOp::CopyDepthPlane { texture, color, mip, stencil, to_texture, size: sz, row_pitch } => {
                     let format = texture.tex.pixelFormat();
-                    let combined = format == MTLPixelFormat::Depth32Float_Stencil8;
-                    let texel = match (format, *stencil) {
-                        (MTLPixelFormat::Depth32Float_Stencil8, true) => 1,
-                        (MTLPixelFormat::Depth32Float_Stencil8 | MTLPixelFormat::Depth32Float, false) => 4,
-                        (MTLPixelFormat::Depth16Unorm, false) => 2,
+                    let (color_format, texel, options) = match (format, *stencil) {
+                        (MTLPixelFormat::Depth32Float_Stencil8, true) =>
+                            (MTLPixelFormat::R8Uint, 1, MTLBlitOption::StencilFromDepthStencil),
+                        (MTLPixelFormat::Depth32Float_Stencil8, false) =>
+                            (MTLPixelFormat::R32Float, 4, MTLBlitOption::DepthFromDepthStencil),
+                        (MTLPixelFormat::Depth32Float, false) =>
+                            (MTLPixelFormat::R32Float, 4, MTLBlitOption::None),
+                        (MTLPixelFormat::Depth16Unorm, false) =>
+                            (MTLPixelFormat::R16Unorm, 2, MTLBlitOption::None),
                         _ => continue,
                     };
-                    let at = off(buffer.0, buffer.1);
-                    if *mip >= texture.tex.mipmapLevelCount()
-                        || sz[0] > (texture.tex.width() >> mip).max(1)
-                        || sz[1] > (texture.tex.height() >> mip).max(1)
+                    let region = [sz[0], sz[1], 1];
+                    if color.tex.pixelFormat() != color_format
+                        || !fits_region(&texture.tex, *mip, 0, [0; 3], region)
+                        || !fits_region(&color.tex, *mip, 0, [0; 3], region)
                         || *row_pitch < sz[0] * texel
                         || *row_pitch % texel != 0
-                        || at % 4 != 0
-                        || at.saturating_add(row_pitch * sz[1]) > buffer.0.buf.length()
                     {
                         continue;
                     }
-                    let options = match (combined, *stencil) {
-                        (false, _) => MTLBlitOption::None,
-                        (true, false) => MTLBlitOption::DepthFromDepthStencil,
-                        (true, true) => MTLBlitOption::StencilFromDepthStencil,
+                    let scratch = depth_scratch.as_ref().expect("scratch for non-empty depth copy");
+                    let bytes = row_pitch * sz[1];
+                    let (src, src_options, dst, dst_options) = if *to_texture {
+                        (&color.tex, MTLBlitOption::None, &texture.tex, options)
+                    } else {
+                        (&texture.tex, options, &color.tex, MTLBlitOption::None)
                     };
-                    let whole = size([sz[0], sz[1], 1]);
-                    // SAFETY: the region lies in the selected mip of the texture and the rows in the buffer
-                    // (checked above); the options name the plane of a combined format.
+                    let whole = size(region);
+                    // SAFETY: both mip regions are in bounds, and scratch holds the packed plane.
                     unsafe {
-                        if *to_texture {
-                            e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                                &buffer.0.buf,
-                                at,
-                                *row_pitch,
-                                row_pitch * sz[1],
-                                whole,
-                                &texture.tex,
-                                0,
-                                *mip,
-                                origin([0, 0, 0]),
-                                options,
-                            )
-                        } else {
-                            e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                                &texture.tex,
-                                0,
-                                *mip,
-                                origin([0, 0, 0]),
-                                whole,
-                                &buffer.0.buf,
-                                at,
-                                *row_pitch,
-                                row_pitch * sz[1],
-                                options,
-                            )
-                        }
+                        e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                            src, 0, *mip, origin([0; 3]), whole, scratch, 0, *row_pitch, bytes, src_options,
+                        );
+                        e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                            scratch, 0, *row_pitch, bytes, whole, dst, 0, *mip, origin([0; 3]), dst_options,
+                        );
                     };
                 }
                 BlitOp::CopyBufferToTexture {

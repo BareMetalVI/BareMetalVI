@@ -9,6 +9,7 @@ pub(in crate::native) struct Recording {
     /// The value of every fence signal submitted (and not refused), in order (#486).
     pub(in crate::native) signalled: RefCell<Vec<u64>>,
     textures: std::cell::Cell<usize>,
+    host_buffers: Cell<usize>,
     writes: std::cell::Cell<u64>,
     replays: std::cell::Cell<u64>,
     views: RefCell<Vec<(usize, ViewDesc)>>,
@@ -156,6 +157,7 @@ impl ComputeBackend for Recording {
         self.work.get().is_none_or(|(_, done)| mark <= done)
     }
     fn host_buffer(&self, len: usize) -> Result<(RecordedBuffer, *mut u8), String> {
+        self.host_buffers.set(self.host_buffers.get() + 1);
         let mut memory = vec![0u32; len.div_ceil(4)].into_boxed_slice();
         let ptr = memory.as_mut_ptr().cast();
         Ok((
@@ -1097,13 +1099,14 @@ fn shared_depth_keys_use_one_twin_and_colour_reads_follow_its_planes() {
     assert_eq!(format, Format::R8Uint);
     assert!(!Rc::ptr_eq(&stencil, &write));
     assert_eq!(h.backend.textures.get(), 3, "one depth texture and its two planes");
+    assert_eq!(h.backend.host_buffers.get(), 0, "mirroring twin views allocates no scratch buffer");
     let twins = h.twins.borrow();
     assert!(Rc::ptr_eq(twins[&keys[0]].as_ref().unwrap(), twins[&keys[1]].as_ref().unwrap()));
     let twin = twins[&keys[0]].as_ref().unwrap();
     assert_eq!(twin.need(twin::TWIN), Some(false));
     twin.newer.set(twin::TWIN);
     assert_eq!(twin.need(twin::DEPTH), Some(true));
-    assert_eq!(twin.copy(true).len(), 4, "both depth and stencil copy through staging");
+    assert_eq!(twin.copy(true).len(), 2, "one copy for each of depth and stencil");
 }
 
 /// Follow every copy through remapping, a gap (the whole view becomes null), and recovery.
@@ -3089,15 +3092,11 @@ fn writable_twin_shader_views_keep_their_mips_and_swizzle() {
     let twin = twins[&key].as_ref().unwrap();
     for to_depth in [false, true] {
         let ops = twin.copy(to_depth);
-        assert_eq!(ops.len(), 8);
-        for (mip, pair) in ops.chunks_exact(2).enumerate() {
-            let (depth, color) = if to_depth { (&pair[1], &pair[0]) } else { (&pair[0], &pair[1]) };
-            assert!(matches!(depth, BlitOp::CopyDepthPlane { mip: level, .. } if *level == mip));
-            assert!(match color {
-                BlitOp::CopyTextureToBuffer { src_mip, .. } => to_depth && *src_mip == mip,
-                BlitOp::CopyBufferToTexture { dst_mip, .. } => !to_depth && *dst_mip == mip,
-                _ => false,
-            });
+        assert_eq!(ops.len(), 4);
+        for (mip, op) in ops.iter().enumerate() {
+            assert!(matches!(op, BlitOp::CopyDepthPlane {
+                mip: level, to_texture, stencil: false, ..
+            } if *level == mip && *to_texture == to_depth));
         }
     }
     crate::descriptor::forget(key);

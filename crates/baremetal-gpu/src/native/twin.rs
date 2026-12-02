@@ -5,8 +5,8 @@
 //! copies; its upscaled depth). Metal does not: a depth texture takes no shader writes. Such a
 //! texture gets a writable twin, a colour texture per plane (depth, then stencil), which its
 //! unordered access views show instead (`NativeHost::twin_plane`), and the newer contents move
-//! between the two where the use changes (`NativeHost::execute`): blits through a host buffer,
-//! in a pass of their own before the command that needs the other side.
+//! between the two where the use changes (`NativeHost::execute`): blits through a temporary GPU
+//! buffer, in a pass of their own before the command that needs the other side.
 //!
 //! Where this differs from the D3D12 host's twin:
 //! - The twin's depth plane has the host depth plane's own texel (32-bit floats for the 32-bit
@@ -37,17 +37,14 @@ pub(super) const TWIN: u8 = 2;
 pub(super) struct Plane<B: GraphicsBackend> {
     /// The colour texture unordered access views of this plane show.
     pub texture: Rc<B::Texture>,
-    /// Bytes a texel, and the plane's offset in the scratch buffer.
+    /// Bytes a texel.
     bytes: usize,
-    at: usize,
 }
 
 pub(super) struct Twin<B: GraphicsBackend> {
     pub depth: Rc<B::Texture>,
     /// The depth plane, then the stencil plane if the format has one.
     pub planes: Vec<Plane<B>>,
-    scratch: B::Buffer,
-    base: *mut u8,
     size: [usize; 2],
     mips: usize,
     /// Which side is newer as of the commands planned so far.
@@ -88,7 +85,6 @@ impl<B: GraphicsBackend> Twin<B> {
         let (w, h) = (desc.width, desc.height);
         let mips = if preserve_view() { desc.mips } else { 1 };
         let mut planes = Vec::new();
-        let mut at = 0;
         for &(format, bytes) in formats {
             let texture = backend.create_texture(&TextureDesc {
                 dim: TexDim::D2,
@@ -101,11 +97,9 @@ impl<B: GraphicsBackend> Twin<B> {
                 render_target: true,
                 unordered_access: true,
             })?;
-            planes.push(Plane { texture: Rc::new(texture), bytes, at });
-            at = (at + w * h * bytes).next_multiple_of(256);
+            planes.push(Plane { texture: Rc::new(texture), bytes });
         }
-        let (scratch, base) = backend.host_buffer(at.max(256))?;
-        Ok(Twin { depth: depth.clone(), planes, scratch, base, size: [w, h], mips, newer: Cell::new(DEPTH) })
+        Ok(Twin { depth: depth.clone(), planes, size: [w, h], mips, newer: Cell::new(DEPTH) })
     }
 
     /// Width and height.
@@ -113,52 +107,21 @@ impl<B: GraphicsBackend> Twin<B> {
         self.size
     }
 
-    /// The blits that bring one side up to date from the other: each plane through the scratch
-    /// buffer.
+    /// The blits that bring one side up to date from the other.
     pub(super) fn copy(&self, to_depth: bool) -> Vec<BlitOp<'_, B>> {
-        let mut ops = Vec::new();
+        let mut ops = Vec::with_capacity(self.mips * self.planes.len());
         for mip in 0..self.mips {
             let [w, h] = self.size.map(|n| (n >> mip).max(1));
             for (i, p) in self.planes.iter().enumerate() {
-                // SAFETY: the scratch range holds the base mip; every smaller mip fits.
-                let buffer = (&self.scratch, unsafe { self.base.add(p.at) }.cast_const());
-                let (row_pitch, len) = (w * p.bytes, w * h * p.bytes);
-                let depth = BlitOp::CopyDepthPlane {
+                ops.push(BlitOp::CopyDepthPlane {
                     texture: self.depth.as_ref(),
+                    color: p.texture.as_ref(),
                     mip,
                     stencil: i == 1,
                     to_texture: to_depth,
-                    buffer,
                     size: [w, h],
-                    row_pitch,
-                };
-                if to_depth {
-                    ops.push(BlitOp::CopyTextureToBuffer {
-                        src: p.texture.as_ref(),
-                        src_mip: mip,
-                        src_slice: 0,
-                        src_origin: [0; 3],
-                        size: [w, h, 1],
-                        dst: buffer,
-                        len,
-                        row_pitch,
-                        slice_pitch: len,
-                    });
-                    ops.push(depth);
-                } else {
-                    ops.push(depth);
-                    ops.push(BlitOp::CopyBufferToTexture {
-                        src: buffer,
-                        len,
-                        row_pitch,
-                        slice_pitch: len,
-                        size: [w, h, 1],
-                        dst: p.texture.as_ref(),
-                        dst_mip: mip,
-                        dst_slice: 0,
-                        dst_origin: [0; 3],
-                    });
-                }
+                    row_pitch: w * p.bytes,
+                });
             }
         }
         ops

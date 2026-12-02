@@ -394,12 +394,12 @@ fn new_engine(opener: Opener) -> *mut Engine {
 }
 
 /// `XAudio2Create(IXAudio2**, flags, processor)`.
-pub extern "system" fn XAudio2Create(out: *mut *mut Engine, _flags: u32, _processor: u32) -> HRESULT {
+extern "system" fn XAudio2Create(out: *mut *mut Engine, _flags: u32, _processor: u32) -> HRESULT {
     create_with(out, coreaudio::open_default)
 }
 
 /// `XAudio2CreateWithVersionInfo(IXAudio2**, flags, processor, version)`.
-pub extern "system" fn XAudio2CreateWithVersionInfo(
+extern "system" fn XAudio2CreateWithVersionInfo(
     out: *mut *mut Engine,
     _flags: u32,
     _processor: u32,
