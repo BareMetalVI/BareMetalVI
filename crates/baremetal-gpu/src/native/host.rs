@@ -4106,6 +4106,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let (generation, maps) = self.mapping_list();
         let mut c = self.contract.borrow_mut();
         let words = addr::build(&maps, &mut c.pairs, heap.count as u32);
+        // A new generation often leaves the words as they were (a range unmapped and mapped again,
+        // a mapping the heap's views do not reach): the current table is kept, as a new buffer for
+        // each would stay allocated until the work that read the old one finished (#8).
+        if let Some((g, current)) = &mut *heap.table.borrow_mut()
+            && current.holds(&words)
+        {
+            *g = generation;
+            return Ok(current.clone());
+        }
         let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
         table.write(&words);
         // The table it replaces stays with the submissions that read it ([`Pages`]).

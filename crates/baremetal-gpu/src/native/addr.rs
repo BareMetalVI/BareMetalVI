@@ -299,6 +299,16 @@ impl<B: ComputeBackend> Pages<B> {
         }
     }
 
+    /// Whether the table starts with exactly `words` (a rebuild that would write them again).
+    pub fn holds(&self, words: &[u32]) -> bool {
+        if words.len() * 4 > self.len {
+            return false;
+        }
+        // SAFETY: inside the buffer `buf` keeps, which is dword aligned; only the host writes it.
+        let current = unsafe { std::slice::from_raw_parts(self.ptr.cast::<u32>(), words.len()) };
+        current == words
+    }
+
     /// Writes `words` from the start.
     pub fn write(&self, words: &[u32]) {
         assert!(words.len() * 4 <= self.len);
