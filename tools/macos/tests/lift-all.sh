@@ -154,7 +154,15 @@ BAREMETAL_LIFT_TSO=strict run_lift
 grep -F -- '-DRT_TSO_ALL' "$tmp/clang.log" >/dev/null
 refute grep -F -- '-DRT_TSO ' "$tmp/clang.log"
 refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
-if BAREMETAL_LIFT_TSO=relaxed run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_TSO was accepted" >&2; exit 1; fi
+cp "$lift/.compiler" "$tmp/strict.compiler"
+if BAREMETAL_LIFT_TSO=loose run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_TSO was accepted" >&2; exit 1; fi
+# BAREMETAL_LIFT_TSO=relaxed: the default's -DRT_TSO, but its own compiler key (the recompiler reads the switch).
+rm -f "$tmp/clang.log"
+BAREMETAL_LIFT_TSO=relaxed run_lift
+grep -F -- '-DRT_TSO ' "$tmp/clang.log" >/dev/null
+refute grep -F -- '-DRT_TSO_ALL' "$tmp/clang.log"
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+refute cmp -s "$tmp/strict.compiler" "$lift/.compiler"
 BAREMETAL_LIFT_TSO=default run_lift
 cmp -s "$tmp/default.compiler" "$lift/.compiler"
 # BAREMETAL_LIFT_WRITE_SPILL: 1 and check are two more compiler keys; a bad value is refused.

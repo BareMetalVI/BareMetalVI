@@ -52,7 +52,7 @@ super::switches! {
     LIFT_PGO: String = "unset", App, Experimental, Value,
         "Instrument arm64 lifts with 'generate', or apply PGO from a .profdata path (#745, expires 2026-12-16)";
     LIFT_TSO: Enum = "default", App, Diagnostic, Value,
-        "Lift input: strict orders every guest access, the stack included, for the TSO check (#745, expires 2027-01-31)";
+        "Lift input: strict orders every access for the TSO check; relaxed fences 128-bit ones less (#745, expires 2027-01-31)";
     LIFT_WRITE_SPILL: Enum = "off", App, Experimental, Value,
         "Lift input: 1 spills only the registers a function writes; check also logs misses (#745, expires 2026-12-30)";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,

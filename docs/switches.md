@@ -51,7 +51,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_LIFT_NEON_HELPERS` | bool | off | only 1 | experimental | 1 lifts with bit-exact NEON fast paths for hot vector helpers (FMA, pshufb) (#894, expires 2026-12-16) |
 | `BAREMETAL_LIFT_ORDER_FILE` | string | unset | value | experimental | Set the arm64 linker symbol order file and retune hot units (#745, expires 2026-12-16) |
 | `BAREMETAL_LIFT_PGO` | string | unset | value | experimental | Instrument arm64 lifts with 'generate', or apply PGO from a .profdata path (#745, expires 2026-12-16) |
-| `BAREMETAL_LIFT_TSO` | enum | default | value | diagnostic | Lift input: strict orders every guest access, the stack included, for the TSO check (#745, expires 2027-01-31) |
+| `BAREMETAL_LIFT_TSO` | enum | default | value | diagnostic | Lift input: strict orders every access for the TSO check; relaxed fences 128-bit ones less (#745, expires 2027-01-31) |
 | `BAREMETAL_LIFT_WRITE_SPILL` | enum | off | value | experimental | Lift input: 1 spills only the registers a function writes; check also logs misses (#745, expires 2026-12-30) |
 | `BAREMETAL_LIST_DXIL` | bool | off | set | diagnostic | Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds |
 | `BAREMETAL_MESH_PAIRS_OUT` | string | unset | value | diagnostic | Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program |
