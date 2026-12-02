@@ -112,6 +112,10 @@ pub fn run<T: Send + 'static>(
     );
     let mute_switch = &baremetal_core::switches::MUTE;
     let mute_override = mute_switch.is_set().then(|| mute_switch.on());
+    // The launcher's Full Screen setting (the WindowMode file, exported by
+    // run-native.sh as `BAREMETAL_SETTINGS_WINDOW_MODE=fullscreen`).
+    let fullscreen_at_launch =
+        std::env::var("BAREMETAL_SETTINGS_WINDOW_MODE").as_deref() == Ok("fullscreen");
     // SAFETY: AppKit calls on the main thread with objects of the right classes.
     let window = unsafe { open(layer, frame_preference.saved) }?;
     if mute_override.is_none() {
@@ -132,9 +136,16 @@ pub fn run<T: Send + 'static>(
         .context("starting the title")?;
     // SAFETY: as above.
     unsafe {
-        event_loop(&window, engagement_menu, frame_preference, hud_path, silent_preference, mute_override, || {
-            done.lock().is_ok_and(|d| d.is_some())
-        })
+        event_loop(
+            &window,
+            engagement_menu,
+            frame_preference,
+            hud_path,
+            silent_preference,
+            mute_override,
+            fullscreen_at_launch,
+            || done.lock().is_ok_and(|d| d.is_some()),
+        )
     };
     let finished = done.lock().unwrap_or_else(|e| e.into_inner()).take();
     match finished {
@@ -155,6 +166,50 @@ fn window_activity_is_opt_in_and_can_end_without_a_window() {
     assert!(WindowActivity::begin(false).is_none());
     let activity = WindowActivity::begin(true).expect("a process activity");
     drop(activity);
+}
+
+/// The launch-time full-screen request fires only once the window is key and
+/// the app active, and is given up on if the window never becomes key within
+/// the deadline (#837).
+#[test]
+fn launch_fullscreen_waits_for_key_and_active_then_gives_up() {
+    let start = Instant::now();
+    let deadline = start + FULLSCREEN_LAUNCH_DEADLINE;
+    assert!(matches!(
+        fullscreen_step(false, false, start, deadline),
+        FullscreenStep::Wait
+    ));
+    assert!(matches!(
+        fullscreen_step(true, false, start, deadline),
+        FullscreenStep::Wait
+    ));
+    assert!(matches!(
+        fullscreen_step(false, true, start, deadline),
+        FullscreenStep::Wait
+    ));
+    assert!(matches!(
+        fullscreen_step(true, true, start, deadline),
+        FullscreenStep::Enter
+    ));
+    // Key and active still fire right at the deadline; only a window that
+    // stayed not key past it is given up on.
+    assert!(matches!(
+        fullscreen_step(true, true, deadline, deadline),
+        FullscreenStep::Enter
+    ));
+    assert!(matches!(
+        fullscreen_step(false, true, deadline, deadline),
+        FullscreenStep::Missed
+    ));
+    assert!(matches!(
+        fullscreen_step(
+            false,
+            false,
+            deadline + FULLSCREEN_LAUNCH_DEADLINE,
+            deadline
+        ),
+        FullscreenStep::Missed
+    ));
 }
 
 unsafe extern "C" {
@@ -192,6 +247,35 @@ fn set_frame_autosave(window: &AnyObject, remember: bool) {
 
 extern "C" fn shutdown_for_termination() {
     crate::shutdown_gpu();
+}
+
+/// How long the launch-time full-screen request waits for the window to become
+/// key and the app active before it is given up on.
+const FULLSCREEN_LAUNCH_DEADLINE: Duration = Duration::from_secs(10);
+
+/// One turn of the launch-time full-screen request (the launcher's Full Screen
+/// setting, `BAREMETAL_SETTINGS_WINDOW_MODE=fullscreen`). AppKit drops
+/// `toggleFullScreen:` sent before the run loop has turned, with the app not
+/// yet active and the window not yet key, so the request waits for a turn on
+/// which both hold, and is given up on if the window never becomes key within
+/// the deadline (#837).
+enum FullscreenStep {
+    /// The window is key and the app active: send `toggleFullScreen:` now.
+    Enter,
+    /// Not yet: look again on the next turn.
+    Wait,
+    /// The window never became key in time: stay a normal window.
+    Missed,
+}
+
+fn fullscreen_step(key: bool, active: bool, now: Instant, deadline: Instant) -> FullscreenStep {
+    if key && active {
+        FullscreenStep::Enter
+    } else if now < deadline {
+        FullscreenStep::Wait
+    } else {
+        FullscreenStep::Missed
+    }
 }
 
 unsafe extern "C" fn release_mouse_on_deactivation(window: *const AnyObject) {
@@ -300,9 +384,6 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
             }
         }
         let _: () = msg_send![app, activateIgnoringOtherApps: Bool::YES];
-        if std::env::var("BAREMETAL_SETTINGS_WINDOW_MODE").as_deref() == Ok("fullscreen") {
-            let _: () = msg_send![&*window, toggleFullScreen: std::ptr::null::<AnyObject>()];
-        }
         Ok(window)
     }
 }
@@ -1060,6 +1141,7 @@ unsafe fn event_loop(
     hud_path: Option<PathBuf>,
     mut silent_preference: SavedPreference<bool>,
     mute_override: Option<bool>,
+    fullscreen_at_launch: bool,
     finished: impl Fn() -> bool,
 ) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
@@ -1070,6 +1152,8 @@ unsafe fn event_loop(
         (view, msg_send![view, layer])
     };
     let now = Instant::now();
+    // The saved Full Screen setting, once the loop can act on it (#837).
+    let mut fullscreen = fullscreen_at_launch.then(|| now + FULLSCREEN_LAUNCH_DEADLINE);
     let mut host_stats = HostStats::UNAVAILABLE;
     let mut next_host_sample = now;
     let mut next_menu_check = now;
@@ -1131,6 +1215,35 @@ unsafe fn event_loop(
                     let _: () = msg_send![app, sendEvent: event];
                 }
                 let now = Instant::now();
+                if let Some(deadline) = fullscreen {
+                    match fullscreen_step(
+                        game_is_key.as_bool(),
+                        app_is_active.as_bool(),
+                        now,
+                        deadline,
+                    ) {
+                        FullscreenStep::Enter => {
+                            // SAFETY: the live window, on the main thread, key and active.
+                            // NSWindowStyleMaskFullScreen (1 << 14): already full screen
+                            // (the user was faster): do not toggle back out of it.
+                            let style: usize = msg_send![window, styleMask];
+                            if style & (1 << 14) == 0 {
+                                let _: () = msg_send![window, toggleFullScreen: std::ptr::null::<AnyObject>()];
+                                tracing::info!(
+                                    "window: entering full screen (the saved WindowMode)"
+                                );
+                            }
+                            fullscreen = None;
+                        }
+                        FullscreenStep::Wait => {}
+                        FullscreenStep::Missed => {
+                            tracing::warn!(
+                                "window: not entering full screen: the window never became key at launch"
+                            );
+                            fullscreen = None;
+                        }
+                    }
+                }
                 if let Some(remember) = frame_preference.change(now, None) {
                     set_frame_autosave(window, remember);
                 }
