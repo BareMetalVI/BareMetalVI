@@ -6451,15 +6451,15 @@ mod render_target_tests {
         }
     }
 
-    /// Draws one pass of `draws` (each a full-viewport triangle) into `target`, and `depth`
-    /// cleared to 1.
-    fn draw_triangles(metal: &Metal, target: &Texture, depth: Option<&Texture>, clear: Option<[f64; 4]>, draws: &[(&RenderPipeline, DrawState)]) {
-        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let queue = metal.create_queue().unwrap();
-        let fence = metal.create_fence(0).unwrap();
-        let passes = [Pass::Render(RenderPass {
+    fn triangle_pass<'a>(
+        target: &'a Texture,
+        depth: Option<DepthTarget<'a, Metal>>,
+        clear: Option<[f64; 4]>,
+        draws: &[(&'a RenderPipeline, DrawState)],
+    ) -> Pass<'a, Metal> {
+        Pass::Render(RenderPass {
             color: vec![ColorTarget { texture: target, clear }],
-            depth: depth.map(|texture| DepthTarget { texture, clear: Some(1.0), clear_stencil: None }),
+            depth,
             draws: draws.iter().map(|&(pipeline, state)| Draw {
                 pipeline,
                 topology: Topology::Triangles,
@@ -6482,13 +6482,88 @@ mod render_target_tests {
                 count: None,
             }).collect(),
             barrier_before: true,
-        })];
+        })
+    }
+
+    /// Draws one pass of `draws` (each a full-viewport triangle) into `target`, and `depth`
+    /// cleared to 1.
+    fn draw_triangles(metal: &Metal, target: &Texture, depth: Option<&Texture>, clear: Option<[f64; 4]>, draws: &[(&RenderPipeline, DrawState)]) {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let depth = depth.map(|texture| DepthTarget { texture, clear: Some(1.0), clear_stencil: None });
+        let passes = [triangle_pass(target, depth, clear, draws)];
         metal.submit_passes(&queue, &PassSubmission {
             passes: &passes,
             waits: &[],
             signals: &[(&fence, 1)],
         }).expect("draw green triangles");
         assert!(metal.wait(&fence, 1, 2000), "draw did not complete");
+    }
+
+    #[test]
+    fn pass_timing_preserves_colour_and_depth_across_render_passes() {
+        let Ok(mut untimed) = Metal::new() else {
+            crate::msc::skip_or_fail("there is no Metal device");
+            return;
+        };
+        untimed.pass_timing = None;
+        let untimed = untimed.with_passes_per_buffer(0);
+        let timed = Metal::new().unwrap().with_pass_timing().with_passes_per_buffer(0);
+        let Some(timing) = &timed.pass_timing else {
+            crate::msc::skip_or_fail("the GPU cannot sample timestamps at stage boundaries");
+            return;
+        };
+
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let render = |metal: &Metal| {
+            let mut colour = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+            colour.render_target = true;
+            let target = metal.create_texture(&colour).unwrap();
+            let mut depth = TextureDesc::d2(Format::D32Float, 16, 16);
+            depth.render_target = true;
+            let depth = metal.create_texture(&depth).unwrap();
+            let depth_target = |clear| DepthTarget { texture: &depth, clear, clear_stencil: None };
+            let pipeline = green_pipeline(metal, true, Some(MTLCompareFunction::Less));
+            let viewport = |x| DrawState {
+                viewport: Some(Viewport {
+                    x, y: 0.0, width: 4.0, height: 16.0, min_depth: 0.0, max_depth: 1.0,
+                }),
+                ..Default::default()
+            };
+            let passes = [
+                triangle_pass(&target, Some(depth_target(Some(0.75))), Some([0.0, 0.0, 1.0, 1.0]), &[(&pipeline, viewport(0.0))]),
+                triangle_pass(&target, Some(depth_target(None)), None, &[(&pipeline, viewport(12.0))]),
+            ];
+            let queue = metal.create_queue().unwrap();
+            let fence = metal.create_fence(0).unwrap();
+            metal.submit_passes(&queue, &PassSubmission {
+                passes: &passes, waits: &[], signals: &[(&fence, 1)],
+            }).unwrap();
+            assert!(metal.wait(&fence, 1, 5000), "render passes did not complete");
+            let mut pixels = [0; 16 * 16 * 4];
+            metal.read_texture(&target, 0, 0, &mut pixels, 16 * 4, 0);
+            pixels
+        };
+        let expected = render(&untimed);
+        assert_eq!(render(&timed), expected, "sampling changed the render output");
+        for row in expected.as_chunks::<64>().0 {
+            for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+                let expected = if (4..12).contains(&x) { [0, 0, 255, 255] } else { [0, 255, 0, 255] };
+                assert_eq!(*pixel, expected, "unexpected colour in column {x}");
+            }
+        }
+
+        // The fence can signal before the completion handler reports the samples.
+        let start = std::time::Instant::now();
+        let render_samples = loop {
+            let (keys, buffers) = timing.snapshot();
+            if buffers > 0 || start.elapsed() >= std::time::Duration::from_secs(5) {
+                break keys.iter().filter(|(key, _, _)| key.starts_with("render ")).map(|(_, count, _)| count).sum::<u64>();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(render_samples, 2, "both render passes must have been timed");
     }
 
     #[test]
