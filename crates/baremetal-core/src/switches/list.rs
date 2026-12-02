@@ -391,8 +391,8 @@ super::switches! {
         "Use a reverse index for placed texture aliases (Refs #627, expires 2026-12-15)";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
-    TEXTURE_BAKE_RECORD: Bool = "off", Gpu, Experimental, OnlyOne,
-        "Record bake candidates and texture-memory write flags for submission sync (#745, expires 14 days after merge)", requires BAKE_SOURCES;
+    TEXTURE_BAKE_RECORD: Enum = "off", Gpu, Experimental, Value,
+        "1 prepares bake reads off-lock. check compares ordered candidates (#745, expires 14 days after merge)", requires BAKE_SOURCES;
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
     TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,
