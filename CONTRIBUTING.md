@@ -14,7 +14,7 @@ Follow [Get it running](README.md#get-it-running) in the README. Put the toolcha
 
 ```bash
 export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
-cargo build --release --target x86_64-apple-darwin -p baremetal
+cargo build --release -p baremetal
 ```
 
 ## Check before you open a pull request
@@ -27,7 +27,7 @@ tools/macos/clippy-macos.sh
 cargo xtask policy
 ```
 
-- Run the unit tests of the crates you changed. The `baremetal-gpu` and `baremetal-metal` tests run on the native arm64 host (no `--target`), one at a time (`-- --test-threads=1`): in parallel they have hung a 16 GB Mac's GPU (#20). `baremetal-hle` and the `baremetal` app run as x86_64 under Rosetta.
+- Run the unit tests of the crates you changed. The `baremetal-gpu` and `baremetal-metal` tests run on the native arm64 host, one at a time (`-- --test-threads=1`): in parallel they have hung a 16 GB Mac's GPU (#20). `baremetal-hle` and the `baremetal` app tests also run natively on arm64.
 - `tools/macos/clippy-macos.sh` lints the macOS target. Its allow list, `tools/macos/clippy-allow.txt`, may only shrink: fix a lint everywhere, then delete its line; never add one.
 - `BAREMETAL_REQUIRE_GPU=1` makes a GPU test that would skip fail instead (`verify.sh full` sets it). A skipped test is not a pass.
 
@@ -117,7 +117,7 @@ Other workflows: `triage.yml` labels each new issue `needs-triage`, `labeler.yml
 
 | Crate | What it does |
 | --- | --- |
-| `crates/baremetal-loader` | Maps the game's PE files, TLS, exceptions, the Windows to macOS calling-convention bridge (`native/`) |
+| `crates/baremetal-loader` | Maps the game's PE files, TLS, exceptions (`native/`) |
 | `crates/baremetal-hle` | The Windows and Xbox system calls, reimplemented (`host_posix/` for macOS, `modules/` for Xbox APIs) |
 | `crates/baremetal-gpu` | Console Direct3D 12.X on the native Metal path (`native/`) |
 | `crates/baremetal-shader` | GFX10 (RDNA2) shader decoding and translation to DXIL |
@@ -133,8 +133,8 @@ Every diagnostic is an environment variable. [docs/switches.md](docs/switches.md
 | --- | --- |
 | `BAREMETAL_GUESS_GRAPHICS=1` | Build graphics pipelines from the console descriptions (on by default in `run-native.sh`) |
 | `BAREMETAL_DUMP_TARGETS=<dir>,<s>,<every>` | Save render targets as PPM files |
-| `BAREMETAL_TRACE_FAILS=1` | Log every failing system call |
-| `BAREMETAL_DUMP_THREADS=<s>` | Dump every thread's stack after `<s>` seconds |
+
+The failing-call trace and the thread dump were removed with Rosetta support (#196); see git history before that change.
 
 ## Be kind
 

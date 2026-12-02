@@ -11,6 +11,8 @@ use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
 
 pub(crate) mod ambient;
+pub(crate) mod metalfx_check;
+pub mod metalfx_upscale;
 mod buffer_batch;
 use objc2::Message;
 use objc2::rc::Retained;
@@ -1975,6 +1977,7 @@ impl ResourceBackend for Metal {
             frame_time::count(Metric::TexbufCached, 1);
             tex.clone()
         } else {
+            let _texbuf = Timer::new(Metric::Texbuf);
             let td = MTLTextureDescriptor::new();
             td.setTextureType(MTLTextureType::TypeTextureBuffer);
             td.setPixelFormat(pf);
@@ -2024,9 +2027,16 @@ impl ResourceBackend for Metal {
         debug_assert_eq!(heap.kind, HeapKind::Resource);
         let id = resource_id(t.tex.gpuResourceID());
         let can_write = t.tex.usage().contains(MTLTextureUsage::ShaderWrite);
-        let keep: Res = ProtocolObject::from_ref(&*t.tex).retain();
+        // A texture over a buffer (title memory, `create_texture_over_memory`) is that buffer's
+        // memory: the buffer is what the heap keeps resident, as for a typed buffer view. The
+        // texture itself reports the whole buffer as its size, so one per target in the set
+        // counted each pool again (#500).
+        let keep = match t.tex.buffer() {
+            Some(b) => (ProtocolObject::from_retained(b), Some(t.tex.clone())),
+            None => (ProtocolObject::from_ref(&*t.tex).retain(), None),
+        };
         // IRDescriptorTableSetTexture(entry, tex, minLODClamp, metadata = 0).
-        self.heap_entry(heap, index, [0, id, min_lod.to_bits() as u64], Some(Rc::new((keep, None))), Metric::MirrorImage, can_write);
+        self.heap_entry(heap, index, [0, id, min_lod.to_bits() as u64], Some(Rc::new(keep)), Metric::MirrorImage, can_write);
     }
 
     fn write_sampler(&self, heap: &Heap, index: usize, s: &Sampler, lod_bias: f32) {
@@ -2089,6 +2099,10 @@ impl ResourceBackend for Metal {
     }
 
     fn texture_bytes(&self, t: &Texture) -> u64 {
+        // A texture over a buffer owns no memory of its own (Metal reports the buffer's size).
+        if t.tex.buffer().is_some() {
+            return 0;
+        }
         MTLResource::allocatedSize(&*t.tex) as u64
     }
 
@@ -2332,6 +2346,9 @@ impl ResourceBackend for Metal {
         if d.unordered_access {
             usage |= MTLTextureUsage::ShaderWrite;
         }
+        if d.render_target {
+            usage |= MTLTextureUsage::RenderTarget;
+        }
         td.setUsage(usage);
         let offset = title as usize - buffer.base as usize;
         let tex = buffer
@@ -2492,19 +2509,24 @@ fn render_key(d: &RenderPipelineDesc<'_>) -> [u8; 32] {
     *key.finalize().as_bytes()
 }
 
-/// What a compiler crash is remembered by: the two stages' DXIL (the crash is in compiling them,
-/// whatever the targets and state).
-fn crash_key(d: &RenderPipelineDesc<'_>) -> String {
-    match &d.mesh {
-        Some(m) => mesh_crash_key(d, m),
-        None => crate::disk::key(&[d.vs, d.ps.unwrap_or_default()]),
+/// What a compiler crash is remembered by: the stages' DXIL and the converter target their
+/// libraries were made for (#766). Without a converter target the key is the DXIL's alone, as
+/// before, so default runs keep what earlier runs remembered.
+fn crash_key(d: &RenderPipelineDesc<'_>, target: Option<&str>) -> String {
+    match (&d.mesh, target) {
+        (Some(m), _) => mesh_crash_key(d, m, target),
+        (None, Some(t)) => crate::disk::key(&[d.vs, d.ps.unwrap_or_default(), t.as_bytes()]),
+        (None, None) => crate::disk::key(&[d.vs, d.ps.unwrap_or_default()]),
     }
 }
 
 /// [`crash_key`] of one mesh stage: each pass of a split mesh program is compiled, and
 /// remembered, by itself.
-fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>) -> String {
-    crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default()])
+fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>, target: Option<&str>) -> String {
+    match target {
+        Some(t) => crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default(), t.as_bytes()]),
+        None => crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default()]),
+    }
 }
 
 impl GraphicsBackend for Metal {
@@ -2661,7 +2683,7 @@ impl GraphicsBackend for Metal {
             let barrier_before = match pass {
                 Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before),
                 Pass::Render(rp) => rp.barrier_before || wave_has_render,
-                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) => true,
+                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
             };
             if let Some(o) = order
                 && barrier_before
@@ -2673,6 +2695,10 @@ impl GraphicsBackend for Metal {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps)
+                }
+                Pass::Upscale(pass) => {
+                    self.encode_upscale(&cb, pass, order);
+                    Ok(())
                 }
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
@@ -2700,7 +2726,7 @@ impl GraphicsBackend for Metal {
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
             }
-            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_)) {
+            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_)) {
                 wave_has_render = false;
             }
             if let Err(e) = encoded {
@@ -3395,11 +3421,12 @@ enum RenderStages<'a, V> {
 
 fn select_render_stages<'a, V>(
     d: &RenderPipelineDesc<'a>,
+    target: Option<&str>,
     crashed: impl Fn(&[u8]) -> bool,
     vertex_stage: impl FnOnce() -> Result<(i32, V), String>,
 ) -> Result<RenderStages<'a, V>, String> {
     let refusal = "Metal's compiler crashed on it on an earlier run";
-    if d.mesh.is_none() && crashed(crash_key(d).as_bytes()) {
+    if d.mesh.is_none() && crashed(crash_key(d, target).as_bytes()) {
         return Err(refusal.into());
     }
     // A mesh producer can also arrive in the vertex slot when its source program exports
@@ -3422,7 +3449,7 @@ fn select_render_stages<'a, V>(
     // Every pass records crashes separately. Check them all before preparing the first one.
     if std::iter::once(mesh.mesh)
         .chain(mesh.more.iter().map(Vec::as_slice))
-        .any(|pass| crashed(mesh_crash_key(d, &MeshPipelineDesc { mesh: pass, ..mesh }).as_bytes()))
+        .any(|pass| crashed(mesh_crash_key(d, &MeshPipelineDesc { mesh: pass, ..mesh }, target).as_bytes()))
     {
         return Err(refusal.into());
     }
@@ -3460,7 +3487,7 @@ impl crate::metal::Compiler {
 
     /// Both described and guessed mesh stages use the reflected mesh path on this thread.
     pub(crate) fn render(&self, d: &RenderPipelineDesc<'_>) -> Result<(RenderState, Option<MeshDispatch>), String> {
-        let stages = select_render_stages(d, crate::disk::crashed, || self.stage_function(d.vs, d.vs_layout, false))?;
+        let stages = select_render_stages(d, self.msc.target_key(), crate::disk::crashed, || self.stage_function(d.vs, d.vs_layout, false))?;
         let (pso, mesh) = match stages {
             RenderStages::Mesh(ms) => {
                 let (pso, mut dispatch) = self.mesh_pipeline(d, &ms)?;
@@ -3534,7 +3561,7 @@ impl crate::metal::Compiler {
         if d.color.is_empty() && d.depth.is_none() {
             pd.setRasterSampleCount(targetless_samples(&self.dev));
         }
-        let crash_key = crash_key(d);
+        let crash_key = crash_key(d, self.msc.target_key());
         let pso = match &self.archive {
             Some(a) => a.render(&self.dev, &pd, &crash_key),
             None => crate::archive::compile_render(&self.dev, &pd, &crash_key, None),
@@ -4274,6 +4301,15 @@ impl Metal {
         if REFUSE_BLITS.with(|r| r.replace(r.get() >> 1) & 1 != 0) {
             return Err("no blit encoder (test)".to_string());
         }
+        // Each plane's two copies run in order in this encoder. One buffer covers
+        // every plane and mip in the pass. The command buffer retains it in flight.
+        let depth_scratch = ops.iter().filter(|op| nonzero(op)).filter_map(|op| match op {
+            BlitOp::CopyDepthPlane { size, row_pitch, .. } => Some(row_pitch.saturating_mul(size[1])),
+            _ => None,
+        }).max().map(|len| {
+            self.dev.newBufferWithLength_options(len.max(256), MTLResourceOptions::StorageModePrivate)
+                .ok_or("no scratch buffer for a depth twin copy")
+        }).transpose()?;
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
             let n = ops.iter().filter(|o| nonzero(o)).count();
             s.blit(crate::pass_timing::key("blit", "ops", n, &[]))
@@ -4454,62 +4490,44 @@ impl Metal {
                         )
                     };
                 }
-                BlitOp::CopyDepthPlane { texture, mip, stencil, to_texture, buffer, size: sz, row_pitch } => {
+                BlitOp::CopyDepthPlane { texture, color, mip, stencil, to_texture, size: sz, row_pitch } => {
                     let format = texture.tex.pixelFormat();
-                    let combined = format == MTLPixelFormat::Depth32Float_Stencil8;
-                    let texel = match (format, *stencil) {
-                        (MTLPixelFormat::Depth32Float_Stencil8, true) => 1,
-                        (MTLPixelFormat::Depth32Float_Stencil8 | MTLPixelFormat::Depth32Float, false) => 4,
-                        (MTLPixelFormat::Depth16Unorm, false) => 2,
+                    let (color_format, texel, options) = match (format, *stencil) {
+                        (MTLPixelFormat::Depth32Float_Stencil8, true) =>
+                            (MTLPixelFormat::R8Uint, 1, MTLBlitOption::StencilFromDepthStencil),
+                        (MTLPixelFormat::Depth32Float_Stencil8, false) =>
+                            (MTLPixelFormat::R32Float, 4, MTLBlitOption::DepthFromDepthStencil),
+                        (MTLPixelFormat::Depth32Float, false) =>
+                            (MTLPixelFormat::R32Float, 4, MTLBlitOption::None),
+                        (MTLPixelFormat::Depth16Unorm, false) =>
+                            (MTLPixelFormat::R16Unorm, 2, MTLBlitOption::None),
                         _ => continue,
                     };
-                    let at = off(buffer.0, buffer.1);
-                    if *mip >= texture.tex.mipmapLevelCount()
-                        || sz[0] > (texture.tex.width() >> mip).max(1)
-                        || sz[1] > (texture.tex.height() >> mip).max(1)
+                    let region = [sz[0], sz[1], 1];
+                    if color.tex.pixelFormat() != color_format
+                        || !fits_region(&texture.tex, *mip, 0, [0; 3], region)
+                        || !fits_region(&color.tex, *mip, 0, [0; 3], region)
                         || *row_pitch < sz[0] * texel
                         || *row_pitch % texel != 0
-                        || at % 4 != 0
-                        || at.saturating_add(row_pitch * sz[1]) > buffer.0.buf.length()
                     {
                         continue;
                     }
-                    let options = match (combined, *stencil) {
-                        (false, _) => MTLBlitOption::None,
-                        (true, false) => MTLBlitOption::DepthFromDepthStencil,
-                        (true, true) => MTLBlitOption::StencilFromDepthStencil,
+                    let scratch = depth_scratch.as_ref().expect("scratch for non-empty depth copy");
+                    let bytes = row_pitch * sz[1];
+                    let (src, src_options, dst, dst_options) = if *to_texture {
+                        (&color.tex, MTLBlitOption::None, &texture.tex, options)
+                    } else {
+                        (&texture.tex, options, &color.tex, MTLBlitOption::None)
                     };
-                    let whole = size([sz[0], sz[1], 1]);
-                    // SAFETY: the region lies in the selected mip of the texture and the rows in the buffer
-                    // (checked above); the options name the plane of a combined format.
+                    let whole = size(region);
+                    // SAFETY: both mip regions are in bounds, and scratch holds the packed plane.
                     unsafe {
-                        if *to_texture {
-                            e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                                &buffer.0.buf,
-                                at,
-                                *row_pitch,
-                                row_pitch * sz[1],
-                                whole,
-                                &texture.tex,
-                                0,
-                                *mip,
-                                origin([0, 0, 0]),
-                                options,
-                            )
-                        } else {
-                            e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                                &texture.tex,
-                                0,
-                                *mip,
-                                origin([0, 0, 0]),
-                                whole,
-                                &buffer.0.buf,
-                                at,
-                                *row_pitch,
-                                row_pitch * sz[1],
-                                options,
-                            )
-                        }
+                        e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                            src, 0, *mip, origin([0; 3]), whole, scratch, 0, *row_pitch, bytes, src_options,
+                        );
+                        e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                            scratch, 0, *row_pitch, bytes, whole, dst, 0, *mip, origin([0; 3]), dst_options,
+                        );
                     };
                 }
                 BlitOp::CopyBufferToTexture {
@@ -6033,7 +6051,7 @@ impl crate::metal::Compiler {
         }
         // The mesh output footprint goes with a failure: it says how near Metal's limit the
         // programs are that its compiler fails on.
-        let key = mesh_crash_key(d, ms);
+        let key = mesh_crash_key(d, ms, self.msc.target_key());
         let built = match &self.archive {
             Some(a) => a.mesh(&self.dev, &pd, &key),
             None => crate::archive::compile_mesh(&self.dev, &pd, &key, None),
@@ -6193,9 +6211,9 @@ mod compile_tests {
         let d = split_mesh_desc(&passes);
         let mesh = d.mesh.as_ref().unwrap();
         let later = MeshPipelineDesc { mesh: &passes[0], more: &[], ..*mesh };
-        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, &later).as_bytes());
+        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, &later, None).as_bytes());
 
-        let stages = select_render_stages::<()>(&d, |key| crate::disk::crashed_in(dir.path(), key), || {
+        let stages = select_render_stages::<()>(&d, None, |key| crate::disk::crashed_in(dir.path(), key), || {
             panic!("an explicit mesh needs no vertex stage identification")
         });
         assert_eq!(stages.err().as_deref(), Some(CRASH_REFUSAL));
@@ -6213,7 +6231,7 @@ mod compile_tests {
             more: &[],
         };
         let identified = std::cell::Cell::new(false);
-        let key = mesh_crash_key(&d, &mesh);
+        let key = mesh_crash_key(&d, &mesh, None);
         let crashed = |candidate: &[u8]| {
             if candidate == key.as_bytes() {
                 assert!(identified.get(), "the mesh marker requires stage identification");
@@ -6225,11 +6243,11 @@ mod compile_tests {
             Ok((crate::msc::STAGE_MESH, ()))
         };
 
-        assert!(matches!(select_render_stages(&d, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&d, None, crashed, identify), Ok(RenderStages::Mesh(_))));
         assert!(identified.replace(false));
 
         crate::disk::remember_crash_in(dir.path(), key.as_bytes());
-        let stages = select_render_stages(&d, crashed, identify);
+        let stages = select_render_stages(&d, None, crashed, identify);
         assert!(identified.get());
         assert_eq!(stages.err().as_deref(), Some(CRASH_REFUSAL));
     }
@@ -6241,20 +6259,20 @@ mod compile_tests {
         let d = split_mesh_desc(&passes);
         let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
         let identify = || -> Result<(i32, ()), String> { panic!("an explicit mesh needs no vertex stage identification") };
-        assert!(matches!(select_render_stages(&d, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&d, None, crashed, identify), Ok(RenderStages::Mesh(_))));
 
         let mesh = d.mesh.as_ref().unwrap();
         let later = MeshPipelineDesc { mesh: &passes[0], more: &[], ..*mesh };
-        let later_key = mesh_crash_key(&d, &later);
+        let later_key = mesh_crash_key(&d, &later, None);
         crate::disk::remember_crash_in(dir.path(), later_key.as_bytes());
         assert!(crashed(later_key.as_bytes()));
 
         let first_only = split_mesh_desc(&[]);
-        assert!(matches!(select_render_stages(&first_only, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&first_only, None, crashed, identify), Ok(RenderStages::Mesh(_))));
 
         let other_passes = [b"different secondary mesh".to_vec()];
         let other = split_mesh_desc(&other_passes);
-        assert!(matches!(select_render_stages(&other, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&other, None, crashed, identify), Ok(RenderStages::Mesh(_))));
     }
 
     #[test]
@@ -6265,13 +6283,42 @@ mod compile_tests {
         let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
         let unexpected_stage = || -> Result<(i32, ()), String> { panic!("vertex stage identification must not run") };
 
-        assert!(matches!(select_render_stages(&d, crashed, unexpected_stage), Ok(RenderStages::Mesh(_))));
-        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, d.mesh.as_ref().unwrap()).as_bytes());
-        assert_eq!(select_render_stages(&d, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert!(matches!(select_render_stages(&d, None, crashed, unexpected_stage), Ok(RenderStages::Mesh(_))));
+        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, d.mesh.as_ref().unwrap(), None).as_bytes());
+        assert_eq!(select_render_stages(&d, None, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
 
-        assert!(matches!(select_render_stages(&vertex, crashed, || Ok((0, ()))), Ok(RenderStages::Vertex(()))));
-        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex).as_bytes());
-        assert_eq!(select_render_stages(&vertex, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert!(matches!(select_render_stages(&vertex, None, crashed, || Ok((0, ()))), Ok(RenderStages::Vertex(()))));
+        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex, None).as_bytes());
+        assert_eq!(select_render_stages(&vertex, None, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+    }
+
+    /// A crash under one converter target must not refuse the same render or mesh stages under
+    /// another, while a later run with the same target still uses the memo (#766).
+    #[test]
+    fn render_and_mesh_crash_memos_are_scoped_to_the_converter_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let apple9 = Some("min-gpu-family 1009 macos 26.0.0");
+        let apple10 = Some("min-gpu-family 1010 macos 26.0.0");
+        let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
+        let unexpected_stage = || -> Result<(i32, ()), String> { panic!("a memo refusal needs no stage identification") };
+
+        let vertex = RenderPipelineDesc { vs: b"vertex", ps: Some(b"pixel"), ..Default::default() };
+        assert_eq!(crash_key(&vertex, None), crate::disk::key(&[b"vertex", b"pixel"]));
+        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex, apple9).as_bytes());
+        assert_eq!(select_render_stages(&vertex, apple9, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert!(matches!(
+            select_render_stages(&vertex, apple10, crashed, || Ok((0, ()))),
+            Ok(RenderStages::Vertex(()))
+        ));
+
+        let mesh = split_mesh_desc(&[]);
+        assert_eq!(crash_key(&mesh, None), crate::disk::key(&[b"primary mesh", b"amplification", b"pixel"]));
+        crate::disk::remember_crash_in(dir.path(), crash_key(&mesh, apple9).as_bytes());
+        assert_eq!(select_render_stages(&mesh, apple9, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert!(matches!(
+            select_render_stages(&mesh, apple10, crashed, unexpected_stage),
+            Ok(RenderStages::Mesh(_))
+        ));
     }
 
     #[test]
@@ -6294,7 +6341,7 @@ mod compile_tests {
                 dual_source: true,
                 ..Default::default()
             };
-            (OwnedDesc::of(&d), render_key(&d), crash_key(&d))
+            (OwnedDesc::of(&d), render_key(&d), crash_key(&d, None))
         };
         let d = owned.desc();
         let m = d.mesh.as_ref().unwrap();
@@ -6305,7 +6352,7 @@ mod compile_tests {
         assert_eq!(d.ps, Some(&[7, 8, 9][..]));
         assert!(d.dual_source);
         assert_eq!(render_key(&d), key);
-        assert_eq!(crash_key(&d), crash);
+        assert_eq!(crash_key(&d, None), crash);
     }
 
     #[test]
@@ -6322,22 +6369,22 @@ mod compile_tests {
             }),
             ..Default::default()
         };
-        let (key, crash) = (render_key(&d), crash_key(&d));
+        let (key, crash) = (render_key(&d), crash_key(&d, None));
         d.mesh.as_mut().unwrap().mesh = &[2, 1];
         assert_ne!(render_key(&d), key);
-        assert_ne!(crash_key(&d), crash);
+        assert_ne!(crash_key(&d, None), crash);
         d.mesh.as_mut().unwrap().mesh = &[1, 2];
         // A further pass is part of the pipeline; each pass is compiled, and a compiler crash
         // on it remembered, by itself.
         let passes = [vec![9u8]];
         d.mesh.as_mut().unwrap().more = &passes;
         assert_ne!(render_key(&d), key);
-        assert_eq!(crash_key(&d), crash);
+        assert_eq!(crash_key(&d, None), crash);
         assert_eq!(OwnedDesc::of(&d).desc().mesh.unwrap().more, &passes[..]);
         d.mesh.as_mut().unwrap().more = &[];
         d.mesh.as_mut().unwrap().amplification = Some(&[4, 3]);
         assert_ne!(render_key(&d), key);
-        assert_ne!(crash_key(&d), crash);
+        assert_ne!(crash_key(&d, None), crash);
         d.mesh.as_mut().unwrap().amplification = Some(&[3, 4]);
         d.mesh.as_mut().unwrap().layout = Some(&changed_layout);
         assert_ne!(render_key(&d), key);

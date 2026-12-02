@@ -310,6 +310,7 @@ fn drain_deferred(guard: &mut TitleGuard) {
         return;
     }
     if let Some(t) = guard.as_mut() {
+        let _drain = Timer::new(Metric::Drain);
         apply_deferred(&mut t.0, queued);
     }
 }
@@ -642,7 +643,7 @@ pub(super) fn fast_recording_allowed() -> bool {
         && skipping().is_none()
         && !super::rec_trace::is_enabled()
         && !super::ic_trace::is_enabled()
-        && !super::ambient::on()
+        && !super::ambient::on() && !super::metalfx::on()
         && !tracing_record_writers()
         && record_writers_of().is_none()
         && !crate::list::trace_dispatch_flags()
@@ -757,6 +758,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     // The lists' snapshots hold `Rc`s the recording threads share: they are taken and dropped
     // under the title lock, once here and once for the submission below.
     let segments = |t: &MetalTitle| {
+        let _segments = Timer::new(Metric::Segments);
         let mut segments = Vec::new();
         for &l in lists.iter().filter(|l| !l.is_null()) {
             let list = crate::list::native(l);
@@ -3671,19 +3673,31 @@ pub struct PreparedCompute {
 /// finished. Returns how many were made, how many failed (the title's own use refuses those), and
 /// how many Metal conversion and pipeline-archive lookups hit or missed during this pass.
 pub fn prepare_compute(
-    shaders: &[(String, baremetal_shader::emit::HostShader)],
+    shaders: Vec<(String, baremetal_shader::emit::HostShader)>,
     done: &std::sync::atomic::AtomicUsize,
 ) -> PreparedCompute {
+    // A queued Metal compile owns a copy of its DXIL (#8). Bound the queue and release each
+    // batch's original translations as soon as its pipelines are ready.
+    const BATCH_SIZE: usize = 64;
     let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
     let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
-    let (mut left, mut made, mut failed): (Vec<_>, _, _) = (shaders.iter().collect(), 0, 0);
-    while !left.is_empty() {
-        let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break };
-        (left, made, failed) = (still, made + m, failed + f);
-        done.store(shaders.len() - left.len(), Ordering::Relaxed);
-        if !left.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+    let (mut made, mut failed, mut completed) = (0, 0, 0);
+    let mut shaders = shaders.into_iter();
+    'batches: loop {
+        let batch: Vec<_> = shaders.by_ref().take(BATCH_SIZE).collect();
+        if batch.is_empty() {
+            break;
         }
+        let mut left: Vec<_> = batch.iter().collect();
+        while !left.is_empty() {
+            let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break 'batches };
+            (left, made, failed) = (still, made + m, failed + f);
+            done.store(completed + batch.len() - left.len(), Ordering::Relaxed);
+            if !left.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        completed += batch.len();
     }
     let (conv_h1, conv_m1) = baremetal_metal::disk::counts();
     let (arch_h1, arch_m1) = baremetal_metal::archive_counts();
@@ -3962,6 +3976,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
     let how = format!("groups [{x}, {y}, {z}]");
     with_compute_dispatch(this, 1, &how, ComputeDispatch::Groups, ComputeDispatch::translate, |t, l, pso, _| {
         match pso {
+            Pipe::Compute(_) if super::metalfx::skip(l) => super::metalfx::after(l, true),
             Pipe::Compute(pso) => {
                 let previous_len = l.list.cmds_len();
                 trace_record_dispatch(t, l, "ran");
@@ -3979,6 +3994,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 }
                 super::ic_trace::after(t, l, &pso);
                 super::ambient::after(l, previous_len, Some(&pso), [x, y, z].contains(&0));
+                super::metalfx::after(l, false);
             }
             p => {
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });

@@ -1,6 +1,7 @@
 #!/bin/bash
 # One-time setup for the native macOS port: checks the prerequisites, installs
-# the pinned Rust toolchain with its x86_64 target, and builds `baremetal`.
+# the pinned Rust toolchain, and builds `baremetal` (native arm64).
+# The first run of tools/macos/run-native.sh lifts the title (about 40 minutes, once per game build).
 # Usage: tools/macos/native-setup.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -13,9 +14,6 @@ echo "Checking your Mac"
 [[ "$(uname -s)" == Darwin ]] || fail "this script is for macOS"
 [[ "$(uname -m)" == arm64 ]] || fail "an Apple Silicon Mac (M1 or newer) is required"
 ok "Apple Silicon, macOS $(sw_vers -productVersion)"
-
-if arch -x86_64 /usr/bin/true 2>/dev/null; then ok "Rosetta 2"
-else fail "Rosetta 2 is missing: run  softwareupdate --install-rosetta --agree-to-license"; fi
 
 if xcode-select -p >/dev/null 2>&1; then ok "Xcode command line tools"
 else fail "Xcode command line tools are missing: run  xcode-select --install"; fi
@@ -42,21 +40,22 @@ else
 fi
 
 echo
-echo "Installing the pinned Rust toolchain (1.98.1) and the x86_64 target"
+echo "Installing the pinned Rust toolchain (1.98.1)"
 rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy >/dev/null
-rustup target add --toolchain 1.98.1 x86_64-apple-darwin >/dev/null
 ok "toolchain ready"
 
 echo
-echo "Building baremetal (release, x86_64, runs under Rosetta). The first build takes a few minutes."
-# The toolchain's own bin first: a Homebrew rustc earlier on PATH has no x86_64 std.
+echo "Building baremetal (release, arm64). The first build takes a few minutes."
+# The toolchain's own bin first: a Homebrew rustc earlier on PATH is not the pinned one.
 sysroot=$(rustup run 1.98.1 rustc --print sysroot)
 export PATH="$sysroot/bin:$PATH"
 bin=$(native_binary) || fail "could not locate the Cargo build output"
-cargo build --release --target x86_64-apple-darwin -p baremetal
+cargo build --release -p baremetal
 [[ ! -x "$bin" ]] || stage_native_bundle "$bin" >/dev/null || fail "could not stage baremetal.app bundle"
 ok "built $bin"
 
 echo
 echo "Done. Run the game with:"
 echo "  tools/macos/run-native.sh /path/to/your/game/folder"
+echo "The first run lifts the title for the arm64 host (tools/macos/lift-all.sh): about 40 minutes,"
+echo "once per game build. Later runs reuse the lift."

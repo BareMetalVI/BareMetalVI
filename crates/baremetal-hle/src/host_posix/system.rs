@@ -870,15 +870,13 @@ pub extern "system" fn GetLogicalProcessorInformation(out: *mut u8, length: *mut
 
 pub extern "system" fn IsProcessorFeaturePresent(feature: u32) -> i32 {
     // SSE and later, RDTSC, NX, cmpxchg16b, XSAVE, RDRAND: the console's CPU has them.
-    // AVX and AVX2 (39, 40) only on the arm64 path, whose recompiled code lifts them; under
-    // Rosetta the answer stays as it was before that port (#166).
+    // AVX and AVX2 (39, 40) too: the recompiled code lifts them (#166).
     // The GDK reference says the Series X|S CPU supports AVX2, BMI and FMA, and not AVX-512.
     // guess: the console's own `IsProcessorFeaturePresent` also answers yes for AVX and AVX2;
     // the reference gives the instruction sets, not that function's answers.
     // Not `__fastfail` (23): a failure then goes through `abort`, which we log.
     i32::from(
-        matches!(feature, 6 | 8 | 10 | 12 | 13 | 14 | 17 | 28 | 36 | 37 | 38)
-            || cfg!(target_arch = "aarch64") && matches!(feature, 39 | 40),
+        matches!(feature, 6 | 8 | 10 | 12 | 13 | 14 | 17 | 28 | 36 | 37 | 38 | 39 | 40),
     )
 }
 
@@ -3096,16 +3094,13 @@ pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_consoles_cpu_has_avx_and_avx2_on_the_arm64_path() {
+    fn the_consoles_cpu_has_avx_and_avx2() {
         use super::IsProcessorFeaturePresent as present;
-        // The SSE levels AVX builds on, on every host.
-        for feature in [6, 10, 13, 36, 37, 38] {
+        // The SSE levels AVX builds on, then PF_AVX_INSTRUCTIONS_AVAILABLE and
+        // PF_AVX2_INSTRUCTIONS_AVAILABLE, which the recompiled code lifts (#166).
+        for feature in [6, 10, 13, 36, 37, 38, 39, 40] {
             assert_eq!(present(feature), 1, "feature {feature}");
         }
-        // PF_AVX_INSTRUCTIONS_AVAILABLE, PF_AVX2_INSTRUCTIONS_AVAILABLE: for recompiled code on
-        // arm64 only; the Rosetta path keeps its answer from before that port (#166).
-        let avx = i32::from(cfg!(target_arch = "aarch64"));
-        assert_eq!((present(39), present(40)), (avx, avx));
         // AVX-512 (41) and the ARM codes are not.
         assert_eq!(present(41), 0);
         assert_eq!(present(29), 0);
@@ -3393,111 +3388,6 @@ mod tests {
 
     const ONE_HOUR_DUE: i64 = -3600 * TICKS_PER_SECOND as i64;
 
-    // Title callbacks here are bridge stubs: the Rosetta host only.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn disarming_a_threadpool_timer_does_not_wait_for_its_deadline() {
-        static CALLS: AtomicU32 = AtomicU32::new(0);
-        extern "C" fn count(_instance: usize, _context: usize, _timer: usize) {
-            CALLS.fetch_add(1, Ordering::Relaxed);
-        }
-
-        let (done, result) = std::sync::mpsc::channel();
-        let callback = native::host_callbacks(&[(count as *const () as usize, false)]).unwrap()[0];
-        std::thread::spawn(move || {
-            let timer = CreateThreadpoolTimer(callback, 0, std::ptr::null());
-            SetThreadpoolTimer(timer, &ONE_HOUR_DUE, 0, 0);
-            SetThreadpoolTimer(timer, std::ptr::null(), 0, 0);
-            WaitForThreadpoolTimerCallbacks(timer, 0);
-            CloseThreadpoolTimer(timer);
-            let _ = done.send(());
-        });
-        result.recv_timeout(Duration::from_millis(750)).unwrap();
-        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
-    }
-
-    // Title callbacks here are bridge stubs: the Rosetta host only.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn canceling_a_queued_timer_callback_preserves_the_armed_deadline() {
-        let (done, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            extern "C" fn unused(_instance: usize, _context: usize, _timer: usize) {}
-            let callback =
-                native::host_callbacks(&[(unused as *const () as usize, false)]).unwrap()[0];
-            let timer = CreateThreadpoolTimer(callback, 0, std::ptr::null());
-            SetThreadpoolTimer(timer, &ONE_HOUR_DUE, 0, 0);
-            WaitForThreadpoolTimerCallbacks(timer, 0);
-
-            // Hold a submission between queueing and dispatch without racing a worker thread.
-            // SAFETY: the allocated timer lives through close.
-            let o = unsafe { &*timer };
-            let (generation, ticket) = {
-                let mut state = lock(&o.state);
-                (state.timer_generation, state.queue_callback())
-            };
-            WaitForThreadpoolTimerCallbacks(timer, 1);
-            {
-                let mut state = lock(&o.state);
-                assert_eq!(state.timer_generation, generation);
-                assert!(!state.take_queued(ticket));
-            }
-            CloseThreadpoolTimer(timer);
-            let _ = done.send(());
-        });
-        result.recv_timeout(Duration::from_millis(750)).unwrap();
-    }
-
-    // Title callbacks here are bridge stubs: the Rosetta host only.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn a_threadpool_timer_waits_for_a_running_callback_after_rearm() {
-        use std::sync::mpsc::{self, RecvTimeoutError};
-
-        struct Gate {
-            entered: mpsc::Sender<()>,
-            release: Mutex<mpsc::Receiver<()>>,
-        }
-        extern "C" fn block(_instance: usize, context: usize, _timer: usize) {
-            // SAFETY: the test keeps this gate alive through close.
-            let gate = unsafe { &*(context as *const Gate) };
-            let _ = gate.entered.send(());
-            let _ = lock(&gate.release).recv();
-        }
-
-        let callback = native::host_callbacks(&[(block as *const () as usize, false)]).unwrap()[0];
-        for cancel in [0, 1] {
-            let (entered, started) = mpsc::channel();
-            let (release, resume) = mpsc::channel();
-            let gate = Box::leak(Box::new(Gate {
-                entered,
-                release: Mutex::new(resume),
-            }));
-            let timer =
-                CreateThreadpoolTimer(callback, gate as *const Gate as usize, std::ptr::null());
-            SetThreadpoolTimer(timer, &ONE_HOUR_DUE, 0, 0);
-            SetThreadpoolTimer(timer, &0, 0, 0);
-            started.recv_timeout(Duration::from_secs(1)).unwrap();
-            SetThreadpoolTimer(timer, std::ptr::null(), 0, 0);
-
-            let (waiting, ready) = mpsc::sync_channel(0);
-            let (done, result) = mpsc::channel();
-            let handle = timer as usize;
-            let waiter = std::thread::spawn(move || {
-                waiting.send(()).unwrap();
-                WaitForThreadpoolTimerCallbacks(handle as *mut PoolObject, cancel);
-                let _ = done.send(());
-            });
-            ready.recv().unwrap();
-            let before_release = result.recv_timeout(Duration::from_millis(50));
-            release.send(()).unwrap();
-            assert_eq!(before_release, Err(RecvTimeoutError::Timeout));
-            result.recv_timeout(Duration::from_secs(1)).unwrap();
-            waiter.join().unwrap();
-            CloseThreadpoolTimer(timer);
-        }
-    }
-
     #[test]
     fn a_waitable_timer_signals_when_due() {
         let timer = CreateWaitableTimerW(std::ptr::null(), 1, std::ptr::null());
@@ -3572,37 +3462,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!lock(&inner.state).worker_running);
-    }
-
-    // Title callbacks here are bridge stubs: the Rosetta host only.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn wait_for_threadpool_work_callbacks_cancels_queued_submissions_when_requested() {
-        static CALLS: AtomicU32 = AtomicU32::new(0);
-        extern "C" fn bump(_instance: usize, _context: usize, _work: usize) {
-            CALLS.fetch_add(1, Ordering::Relaxed);
-        }
-
-        let (done, result) = std::sync::mpsc::channel();
-        let callback = native::host_callbacks(&[(bump as *const () as usize, false)]).unwrap()[0];
-        std::thread::spawn(move || {
-            let work = CreateThreadpoolWork(callback, 0, std::ptr::null());
-            SubmitThreadpoolWork(work);
-            WaitForThreadpoolWorkCallbacks(work, 0);
-            assert_eq!(CALLS.load(Ordering::Relaxed), 1);
-
-            // Hold a queued work ticket and cancel pending callbacks via `cancel = 1`.
-            // SAFETY: `work` lives until `CloseThreadpoolWork` below.
-            let o = unsafe { &*work };
-            let ticket = lock(&o.state).queue_callback();
-            WaitForThreadpoolWorkCallbacks(work, 1);
-            assert!(!lock(&o.state).take_queued(ticket));
-            assert_eq!(CALLS.load(Ordering::Relaxed), 1);
-
-            CloseThreadpoolWork(work);
-            let _ = done.send(());
-        });
-        result.recv_timeout(Duration::from_millis(750)).unwrap();
     }
 
     #[test]
@@ -3773,139 +3632,6 @@ mod tests {
         assert_eq!(super::super::GetLastError(), ERROR_GEN_FAILURE);
     }
 
-    // Title callbacks here are bridge stubs: the Rosetta host only.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn fls_destructors_duplicate_handle_open_thread_exit_thread_and_pooled_work() {
-        for sym in ["DuplicateHandle", "GetThreadId", "ExitThread", "OpenThread"] {
-            assert!(
-                super::super::lookup("kernel32.dll", sym).is_some(),
-                "missing kernel32!{sym}"
-            );
-        }
-
-        static DESTROYED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-        static ACTIVE_SLOT: AtomicU32 = AtomicU32::new(0);
-
-        extern "C" fn on_fls_destroy(value: usize) {
-            let slot = ACTIVE_SLOT.load(Ordering::Acquire);
-            lock(&DESTROYED).push((value, FlsGetValue(slot)));
-        }
-
-        let cb = native::host_callbacks(&[(on_fls_destroy as *const () as usize, false)]).unwrap()[0];
-        let slot = FlsAlloc(cb);
-        ACTIVE_SLOT.store(slot, Ordering::Release);
-        lock(&DESTROYED).clear();
-
-        // `FlsFree` invokes the destructor for every live thread with a non-zero value and clears
-        // the slot beforehand so `FlsGetValue(slot)` reads 0 inside the destructor.
-        assert_eq!(FlsSetValue(slot, 0x11), 1);
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (hold_tx, hold_rx) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            assert_eq!(FlsSetValue(slot, 0x22), 1);
-            ready_tx.send(()).unwrap();
-            hold_rx.recv().unwrap();
-        });
-        ready_rx.recv().unwrap();
-        assert_eq!(FlsFree(slot), 1);
-        hold_tx.send(()).unwrap();
-        worker.join().unwrap();
-        let mut got = lock(&DESTROYED).clone();
-        got.sort_unstable();
-        assert_eq!(got, vec![(0x11, 0), (0x22, 0)]);
-
-        // `CreateThread` + `OpenThread` + `DuplicateHandle` + `ExitThread` + FLS exit destructor.
-        let exit_slot = FlsAlloc(cb);
-        ACTIVE_SLOT.store(exit_slot, Ordering::Release);
-        lock(&DESTROYED).clear();
-
-        extern "C" fn thread_entry(slot: usize) -> u32 {
-            assert_eq!(FlsSetValue(slot as u32, 0x77), 1);
-            super::super::ExitThread(0x42);
-        }
-
-        let entry =
-            native::host_callbacks(&[(thread_entry as *const () as usize, false)]).unwrap()[0];
-        let mut tid = 0u32;
-        let h = super::super::CreateThread(
-            std::ptr::null(),
-            0,
-            entry,
-            exit_slot as usize as *mut c_void,
-            super::super::CREATE_SUSPENDED,
-            &mut tid,
-        );
-        assert!(!h.is_null() && tid != 0);
-        assert_eq!(super::super::GetThreadId(h), tid);
-
-        let opened = OpenThread(0, 0, tid);
-        assert!(!opened.is_null());
-        assert_eq!(super::super::GetThreadId(opened), tid);
-
-        let proc = GetCurrentProcess() as *mut c_void;
-        let mut dup_thread = std::ptr::null_mut();
-        assert_eq!(
-            super::super::DuplicateHandle(proc, opened, proc, &mut dup_thread, 0, 0, 0x3),
-            1
-        );
-        assert_eq!(super::super::CloseHandle(opened), 0);
-        assert_eq!(super::super::ResumeThread(dup_thread), 1);
-        assert_eq!(super::super::WaitForSingleObject(dup_thread, 5_000), 0);
-        assert_eq!(lock(&DESTROYED).as_slice(), &[(0x77, 0)]);
-        let mut code = 0u32;
-        assert_eq!(super::super::GetExitCodeThread(h, &mut code), 1);
-        assert_eq!(code, 0x42);
-        assert_eq!(super::super::CloseHandle(dup_thread), 1);
-        assert_eq!(super::super::CloseHandle(h), 1);
-        assert_eq!(FlsFree(exit_slot), 1);
-
-        // `DuplicateHandle` on `GetCurrentProcess` and `GetCurrentThread`.
-        let mut dup_proc = std::ptr::null_mut();
-        let mut dup_self = std::ptr::null_mut();
-        assert_eq!(
-            super::super::DuplicateHandle(proc, proc, proc, &mut dup_proc, 0, 0, 0x2),
-            1
-        );
-        assert_eq!(GetProcessId(dup_proc as isize), std::process::id());
-        assert_eq!(
-            super::super::DuplicateHandle(
-                dup_proc,
-                GetCurrentThread() as *mut c_void,
-                dup_proc,
-                &mut dup_self,
-                0,
-                0,
-                0x2
-            ),
-            1
-        );
-        assert_eq!(super::super::GetThreadId(dup_self), thread::current_id());
-        assert_eq!(super::super::CloseHandle(dup_self), 1);
-        assert_eq!(super::super::CloseHandle(dup_proc), 1);
-
-        // `SubmitThreadpoolWork` runs on reusable >= 8 MiB worker threads.
-        static STACK_BYTES: AtomicU64 = AtomicU64::new(0);
-        static WORKER_TIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-        extern "C" fn measure_work(_instance: usize, _context: usize, _work: usize) {
-            let (mut low, mut high) = (0usize, 0usize);
-            GetCurrentThreadStackLimits(&raw mut low, &raw mut high);
-            STACK_BYTES.store((high - low) as u64, Ordering::Release);
-            lock(&WORKER_TIDS).push(thread::current_id());
-        }
-        let work_cb =
-            native::host_callbacks(&[(measure_work as *const () as usize, false)]).unwrap()[0];
-        let work = CreateThreadpoolWork(work_cb, 0, std::ptr::null());
-        for _ in 0..2 {
-            SubmitThreadpoolWork(work);
-            WaitForThreadpoolWorkCallbacks(work, 0);
-        }
-        CloseThreadpoolWork(work);
-        assert!(STACK_BYTES.load(Ordering::Acquire) >= super::super::MIN_STACK as u64);
-        let tids = lock(&WORKER_TIDS).clone();
-        assert_eq!(tids.len(), 2);
-        assert_eq!(tids[0], tids[1]);
-    }
 }
 
 #[cfg(test)]

@@ -4744,6 +4744,57 @@ fn submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbu
     submission_sync_prepares_table_textures(false);
 }
 
+/// A compute dispatch that indexes the heap at a word of its root constants gets the texture an
+/// eviction cleared there made and shown again before it runs (#696), as a draw does.
+#[test]
+fn submission_sync_makes_again_the_texture_a_heap_indexing_dispatch_names() {
+    use super::super::textures::bake::HeapDrawScan;
+    use crate::native::list::{Binding, ComputePso, NativeList};
+    use std::rc::Rc;
+
+    let Some((mut t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 64 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 64).unwrap();
+
+    // Slot 40: a placed texture the budget gave up, as `keep_to_budget` does.
+    let key = budget_placed(&mut t, &pool, 0, 32, 0x5a);
+    let info = t.info_of(key).unwrap().clone();
+    let res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(res).unwrap();
+    assert_eq!(placed_srv(pool.va(0), &words, at + 40 * 32), key);
+    assert!(t.host.mirror(at + 40 * 32).unwrap());
+    t.host.evict_texture(key);
+    t.texture_released(key);
+    t.pending.insert(key, info);
+    assert_eq!(heap.shows_at(40), None);
+    assert!(t.host.is_evicted(key));
+
+    let made = t.host.compute_pipeline(&super::fixture("heap_rw"), [64, 1, 1]).unwrap();
+    let pso = Rc::new(ComputePso {
+        binding: Some(Binding { name: "heap_dispatch_696".into(), heap: true, ..Default::default() }),
+        ..Rc::into_inner(made).unwrap()
+    });
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_compute_pipeline(&pso);
+    list.set_compute_root_constants(0, &[40, 0x7fff_ffff]);
+    list.dispatch(1, 1, 1).unwrap();
+
+    let mut scan = HeapDrawScan::new(t.host.memory());
+    scan.visit_native_list(&t, &list);
+    assert_eq!(scan.found().0, [40], "a word past the heap is not an index");
+
+    t.keep_heap_draw_sources(std::iter::once(&list));
+    t.sync_dirty_without_probe_deadline();
+    assert_eq!(heap.shows_at(40), Some(key), "the dispatch's entry shows its texture again");
+    assert_eq!(t.host.entry_mirror_status(&heap, 40, Some(key)).1, "mir=ok");
+    assert!(t.heap_read_lately(key), "named by a dispatch, it counts as heap-read");
+
+    glue::resource_released(res);
+    drop(views);
+}
+
 #[test]
 fn submission_sync_uploads_the_texture_named_by_a_mesh_stage_raw_buffer_load() {
     submission_sync_prepares_table_textures(true);
@@ -4842,7 +4893,7 @@ fn submission_sync_prepares_table_textures(exact: bool) {
         name: "gbuffer_test_230".into(),
         heap: exact,
         texture_indices: if exact {
-            vec![StageTextureIndex { table: 0, entry: 3, constants: 4, dword: 1, mask: !3, byte_offset: 24 }]
+            vec![StageTextureIndex { base_view: None, stride: 0, wide: false, table: 0, entry: 3, constants: 4, dword: 1, mask: !3, byte_offset: 24 }]
         } else {
             Vec::new()
         },
@@ -5099,5 +5150,61 @@ fn the_heir_of_a_gpu_written_copy_keeps_it() {
     with_title(|t| {
         t.host.release_resource(heir);
         t.texture_released(heir);
+    });
+}
+
+/// `BAREMETAL_TARGETS_IN_TITLE` (#500, #8): a single-level 2D colour render target is made over its
+/// own title memory, so the host keeps no copy of it, and what lands in the host texture is in
+/// that memory, rows a linear pitch apart.
+#[test]
+fn a_render_target_is_made_over_its_title_memory() {
+    use super::super::textures::switch;
+    let Some(pool) = pool(9170, 8) else { return };
+    let _on = switch::force(switch::TARGETS_IN_TITLE);
+    let res = crate::resource::test_texture_at(pool.va(0), (64, 32), 1, 28, Swizzle::SW_64KB_D.0, 1);
+    let key = res as usize;
+    let (made, in_title, copies) = with_title(|t| {
+        let before = t.copy_bytes();
+        let made = t.realize(key);
+        (made, t.in_title(key), t.copy_bytes() - before)
+    })
+    .unwrap();
+    assert!(made && in_title, "made over its title memory");
+    assert_eq!(copies, 0, "no host copy counted");
+    let texels: Vec<u8> = (0..64 * 32 * 4).map(|i| (i % 251) as u8).collect();
+    with_title(|t| {
+        let tex = t.texture_of(key).expect("a host texture");
+        t.host.backend.upload_texture(&tex, 0, 0, &texels, 64 * 4, texels.len());
+    });
+    let pitch = with_title(|t| t.title_pitch(key)).unwrap().expect("a pitch");
+    for y in [0usize, 1, 31] {
+        assert_eq!(pool.read::<u8>(y * pitch, 64 * 4), texels[y * 256..(y + 1) * 256], "row {y}");
+    }
+    with_title(|t| {
+        t.host.release_resource(key);
+        t.texture_released(key);
+    });
+}
+
+/// Without the switch, and with it for a target the host cannot show over memory (levels below
+/// the top), the render target keeps its own host texture.
+#[test]
+fn a_render_target_keeps_its_copy_without_the_switch_or_with_levels() {
+    use super::super::textures::switch;
+    let Some(pool) = pool(9171, 8) else { return };
+    let off = crate::resource::test_texture_at(pool.va(0), (64, 32), 1, 28, Swizzle::SW_64KB_D.0, 1);
+    with_title(|t| {
+        assert!(t.realize(off as usize));
+        assert!(!t.in_title(off as usize), "off by default");
+        t.host.release_resource(off as usize);
+        t.texture_released(off as usize);
+    });
+    let _on = switch::force(switch::TARGETS_IN_TITLE);
+    let mips = crate::resource::test_texture_at(pool.va(65536), (64, 32), 4, 28, Swizzle::SW_64KB_D.0, 1);
+    with_title(|t| {
+        assert!(t.realize(mips as usize));
+        assert!(!t.in_title(mips as usize), "a mip chain keeps its copy");
+        t.host.release_resource(mips as usize);
+        t.texture_released(mips as usize);
     });
 }

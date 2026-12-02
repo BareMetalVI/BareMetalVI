@@ -1,11 +1,13 @@
 #!/bin/bash
-# Runs the game natively and keeps a log you can attach to a tester report.
-# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console automatic|series-s|series-x] [--lifted DIR] [game folder or .exe]
+# Runs the game natively (arm64, on the lifted title) and keeps a log you can attach to a tester report.
+# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console automatic|series-s|series-x] [--lifted DIR] [--relift] [game folder or .exe]
 #        tools/macos/run-native.sh --settings
 #   --headless            no window; frames go to an offscreen layer
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
 #   --console MODEL       override the saved console (Automatic lets the runtime choose)
-#   --lifted DIR          run the arm64 build (no Rosetta) on the recompiled title in DIR (docs/recompiler.md)
+#   --lifted DIR          use the lift in DIR (default: the launcher's lift folder for this checkout)
+#   --relift              run tools/macos/lift-all.sh before the run even when a lift exists (incremental)
+# Without a lift, the run first lifts the title with tools/macos/lift-all.sh: about 40 minutes, once per game build.
 # Extra BAREMETAL_* variables in your environment are passed through
 # (see docs/native-host.md, "Bring-up diagnostics").
 set -uo pipefail
@@ -21,6 +23,7 @@ headless=()
 seconds=0
 console=""
 lifted=""
+relift=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --headless) headless=(--headless); shift ;;
@@ -34,9 +37,12 @@ while [[ $# -gt 0 ]]; do
     --console=) echo "--console requires a model" >&2; exit 2 ;;
     --console=*) console="${1#--console=}"; shift ;;
     --lifted)
-      [[ -d "${2:-}" ]] || { echo "--lifted requires the folder of the recompiled title" >&2; exit 2; }
-      lifted="$(cd "$2" && pwd)"; shift 2 ;;
-    -h|--help) sed -n 2,11p "$0"; exit 0 ;;
+      [[ -n "${2:-}" && "$2" != -* ]] || { echo "--lifted requires the folder of the lifted title" >&2; exit 2; }
+      lifted="$2"
+      [[ "$lifted" == /* ]] || lifted="$initial_directory/$lifted"
+      shift 2 ;;
+    --relift) relift=1; shift ;;
+    -h|--help) sed -n 2,13p "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -44,7 +50,7 @@ done
 decimal_seconds=$((10#$seconds))
 # Bash silently wraps overflowing integers, which could disable or shorten the timer.
 [[ "$seconds" =~ ^0*$decimal_seconds$ ]] || { echo "--seconds exceeds the timer range" >&2; exit 2; }
-[[ $# -le 1 ]] || { sed -n 2,11p "$0"; exit 2; }
+[[ $# -le 1 ]] || { sed -n 2,13p "$0"; exit 2; }
 script_dir=$(cd "$(dirname "$0")" && pwd) || exit 2
 source "$script_dir/native-binary.sh"
 settings_dir=$(launcher_settings_dir)
@@ -56,7 +62,7 @@ if [[ $# -eq 0 ]]; then
 fi
 if [[ -d "$target" ]]; then
   exe=$(find "$target" -maxdepth 1 -iname 'game_*master.exe' | head -1)
-  [[ -n "$exe" ]] || { echo "No game_*master.exe found in $target"; exit 2; }
+  [[ -n "$exe" ]] || { echo "No compatible game executable found in $target"; exit 2; }
 else
   exe="$target"
 fi
@@ -89,12 +95,20 @@ if [[ "$console" == series-x && "${BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY:-0}" != 1
   fi
 fi
 bin=$(native_binary) || exit 2
-if [[ -n "$lifted" ]]; then
-  # The native arm64 build: cargo build --release -p baremetal
-  bin="${bin%/x86_64-apple-darwin/release/baremetal}/release/baremetal"
-  export BAREMETAL_LIFT_DIR="$lifted"
-fi
 [[ -x "$bin" ]] || { echo "baremetal is not executable at $bin: run tools/macos/native-setup.sh first"; exit 2; }
+lift="${lifted:-${BAREMETAL_LIFT_DIR:-$(default_lift_dir "$PWD")}}"
+# lift-all.sh writes .inputs last, after every image linked.
+if (( relift )) || [[ ! -f "$lift/.inputs" ]]; then
+  if [[ -f "$lift/.inputs" ]]; then
+    echo "Updating the lifted title in $lift"
+  else
+    echo "Lifting the title for the arm64 host into $lift"
+    echo "This takes about 40 minutes, once per game build. Later runs reuse the lift."
+  fi
+  nice -n 15 /bin/bash tools/macos/lift-all.sh "$(dirname "$exe")" "$lift" ||
+    { echo "The lift failed: see the output above. Run again to continue (the lift is incremental)." >&2; exit 1; }
+fi
+export BAREMETAL_LIFT_DIR="$lift"
 app_bin=$(stage_native_bundle "$bin") || { echo "Failed to stage Game Mode bundle for $bin" >&2; exit 1; }
 
 mkdir -p runs || exit 1
@@ -108,7 +122,7 @@ fi
   echo "# $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, console=${console}"
   [[ -z "$forced_console" ]] || echo "# $forced_console"
   echo "# commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
-  [[ -z "$lifted" ]] || echo "# arm64, recompiled title in $lifted"
+  echo "# arm64, lifted title in $lift"
 } > "$log"
 
 # Native loads can outlast the console watchdog; an explicit 0 keeps it enabled.

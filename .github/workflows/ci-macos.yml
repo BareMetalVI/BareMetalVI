@@ -39,7 +39,6 @@ jobs:
       crates: ${{ steps.affected.outputs.crates }}
       native_args: ${{ steps.affected.outputs.native_args }}
       cross_needed: ${{ steps.affected.outputs.cross_needed }}
-      rosetta_needed: ${{ steps.affected.outputs.rosetta_needed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,6 +123,8 @@ jobs:
         run: /bin/bash tools/macos/tests/run-summary-compare.sh
       - name: Tester report script regressions
         run: /bin/bash tools/macos/tests/tester-report.sh
+      - name: gpu-memory.sh parses the driver and vm_stat numbers
+        run: /bin/bash tools/macos/tests/gpu-memory.sh
       - name: Corpus sweep comparison self-test
         run: /bin/bash tools/corpus/compare.sh --self-test
 
@@ -197,7 +198,6 @@ jobs:
         id: toolchain
         run: |
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy
-          rustup target add --toolchain "$TOOLCHAIN" x86_64-apple-darwin
           echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -206,18 +206,17 @@ jobs:
       - name: macOS packaging script regressions (Bash 3.2)
         id: packaging
         run: /bin/bash tools/macos/tests/target-directory.sh
+      # macOS only: lift-all.sh locks with /usr/bin/lockf and clones with cp -c.
+      - name: lift-all.sh invalidation, seeds and store mode (no title data)
+        id: lift-all
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: /bin/bash tools/macos/tests/lift-all.sh
       - name: Clippy, macOS target (allow list may only shrink)
         id: clippy-native
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           read -r -a packages <<< "$PACKAGES"
           sh tools/macos/clippy-macos.sh "${packages[@]}"
-      - name: Clippy, x86_64 macOS target (same allow list)
-        id: clippy-rosetta
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: |
-          read -r -a packages <<< "$PACKAGES"
-          sh tools/macos/clippy-macos.sh "${packages[@]}" --target x86_64-apple-darwin
       - name: Compile selected test targets, including GPU and differential tests
         id: compile
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
@@ -237,15 +236,15 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           PACKAGING: ${{ steps.packaging.outcome }}
+          LIFT_ALL: ${{ steps.lift-all.outcome }}
           CLIPPY_NATIVE: ${{ steps.clippy-native.outcome }}
-          CLIPPY_ROSETTA: ${{ steps.clippy-rosetta.outcome }}
           COMPILE: ${{ steps.compile.outcome }}
           NATIVE: ${{ steps.native.outcome }}
           NATIVE_ARGS: ${{ needs.scope.outputs.native_args }}
         run: |
           test "$PACKAGING" = success
+          test "$LIFT_ALL" = success
           test "$CLIPPY_NATIVE" = success
-          test "$CLIPPY_ROSETTA" = success
           test "$COMPILE" = success
           if [ -n "$NATIVE_ARGS" ]; then test "$NATIVE" = success; fi
           echo 'required=success' >> "$GITHUB_OUTPUT"
@@ -254,16 +253,13 @@ jobs:
         id: cross
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && needs.scope.outputs.cross_needed == 'true' }}
         uses: ./.github/actions/cross-tools
-      - name: Rosetta
-        id: rosetta
-        if: ${{ !cancelled() && steps.cross.outcome == 'success' && needs.scope.outputs.rosetta_needed == 'true' }}
-        run: sudo softwareupdate --install-rosetta --agree-to-license
-      - name: HLE tests (x86_64)
-        if: ${{ !cancelled() && steps.rosetta.outcome == 'success' && (needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-hle')) }}
-        run: cargo test --locked --target x86_64-apple-darwin -p baremetal-hle -- --test-threads=1
-      - name: App tests (x86_64)
-        if: ${{ !cancelled() && steps.rosetta.outcome == 'success' && (needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal')) }}
-        run: cargo test --locked --target x86_64-apple-darwin -p baremetal -- --test-threads=1
+      # The macOS host is arm64 only: these suites run natively (Rosetta support was removed, #196).
+      - name: HLE tests
+        if: ${{ !cancelled() && steps.cross.outcome == 'success' && (needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-hle')) }}
+        run: cargo test --locked -p baremetal-hle -- --test-threads=1
+      - name: App tests
+        if: ${{ !cancelled() && steps.cross.outcome == 'success' && (needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal')) }}
+        run: cargo test --locked -p baremetal -- --test-threads=1
       - name: Runtime tests
         if: ${{ !cancelled() && steps.cross.outcome == 'success' && (needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-rt')) }}
         run: cargo test --locked -p baremetal-rt -- --test-threads=1

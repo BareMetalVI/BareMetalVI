@@ -31,7 +31,6 @@ pub(crate) mod fake_dll;
 pub(crate) mod files;
 mod mf;
 mod mixer;
-#[cfg(target_arch = "aarch64")]
 mod unwinding;
 mod sync;
 mod system;
@@ -1202,7 +1201,6 @@ pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
 
 /// Exceptions on the arm64 host: the loader's dispatcher and unwinder over lifted frames (`seh`), and the
 /// two functions that read the caller's registers as `Raw` thunks over the `Cpu` (`title::arm64`).
-#[cfg(target_arch = "aarch64")]
 fn exceptions(name: &str) -> Option<usize> {
     use crate::title::arm64::raw_export;
     Some(match name {
@@ -1222,32 +1220,6 @@ fn exceptions(name: &str) -> Option<usize> {
         "SetUnhandledExceptionFilter" => crate::fn_addr!(unwinding::set_unhandled_exception_filter),
         _ => return None,
     })
-}
-
-#[cfg(target_arch = "x86_64")]
-fn exceptions(name: &str) -> Option<usize> {
-    use native::seh::api;
-    let direct = |address: usize| {
-        crate::title::declare_direct(address);
-        Some(address)
-    };
-    match name {
-        "RtlCaptureContext" => direct(api::capture_context_address()),
-        "RaiseException" => direct(api::raise_exception_address()),
-        "DebugBreak" => direct(api::debug_break_address()),
-        "RtlLookupFunctionEntry" => Some(crate::fn_addr!(api::lookup_function_entry)),
-        "RtlVirtualUnwind" => Some(crate::fn_addr!(api::virtual_unwind)),
-        "RtlAddFunctionTable" => Some(crate::fn_addr!(api::add_function_table)),
-        "RtlDeleteFunctionTable" => Some(crate::fn_addr!(api::delete_function_table)),
-        "RtlPcToFileHeader" => Some(crate::fn_addr!(api::pc_to_file_header)),
-        "RtlRestoreContext" => Some(crate::fn_addr!(api::restore_context)),
-        "RtlUnwindEx" => Some(crate::fn_addr!(api::unwind_ex)),
-        "__C_specific_handler" => Some(crate::fn_addr!(api::c_specific_handler)),
-        "AddVectoredExceptionHandler" => Some(crate::fn_addr!(api::add_vectored)),
-        "RemoveVectoredExceptionHandler" => Some(crate::fn_addr!(api::remove_vectored)),
-        "SetUnhandledExceptionFilter" => Some(crate::fn_addr!(api::set_unhandled)),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

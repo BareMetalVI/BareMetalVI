@@ -15,7 +15,7 @@ A typed buffer view needs a `MTLTextureTypeTextureBuffer` of its own start and w
 (`Metal::write_typed_buffer`). The title allocates most of its typed views from a ring (in the
 70 % save's street, 78 % of them in one 194 MB buffer, 77 % `R32Float`, median 80 bytes), so they
 start somewhere new every frame and the host made about 2,300 texture objects a frame, about
-2 µs each under Rosetta, on the submission thread under the host lock. The cache bound (8,192 a
+2 µs each under Rosetta (the host removed in #196), on the submission thread under the host lock. The cache bound (8,192 a
 buffer) is not the cause: an unbounded cache keyed the same way still makes about 2,100 a frame.
 
 With the switch, a read-only view's texture starts at its window of 256 elements (a multiple of
@@ -36,7 +36,7 @@ neither a table nor the heap) reports the texture's width. On this host the tran
 typed view's record count from the view addresses where the program reads it, so the size the
 title computes with stays the view's own.
 
-Measured (M5 Pro 48 GB, Rosetta, 70 % save, windowed, warm cache,
+Measured on the Rosetta host before #196 (M5 Pro 48 GB, 70 % save, windowed, warm cache,
 `BAREMETAL_METAL_RESIDENCY_SETS=1`, 270 s runs, frames 150-265 s, medians a frame, A B B A):
 texture objects made 2,255 / 124 / 122 / 2,333, `typed` 8.4 / 4.8 / 4.8 / 8.8 ms, `execute`
 124.5 / 116.0 / 117.4 / 126.9 ms, `wall` 258.8 / 253.2 / 253.2 / 266.0 ms.

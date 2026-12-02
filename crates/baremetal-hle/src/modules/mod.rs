@@ -58,7 +58,7 @@ pub mod xuser;
 use crate::HleModule;
 
 /// Method-table slots that take a float by value: the arm64 host calls a slot as eight integers unless told.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn note_methods() {
     gameinput::note_methods();
 }

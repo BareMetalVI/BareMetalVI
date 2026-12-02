@@ -35,8 +35,6 @@ super::switches! {
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
-    LOOKUP_EXIT: Bool = "on", App, KillSwitch, Value,
-        "Patches the lookup miss path in the known build to exit, not loop; trimmed 0 leaves the code, 1 on";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
         "Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program";
     NATIVE_NO_APPNAP: Bool = "off", App, Experimental, Number,
@@ -59,32 +57,18 @@ super::switches! {
     // Loader
     CRASH_BREAKPOINTS: Bool = "off", Loader, Deprecated, Number,
         "Also writes first-chance breakpoint reports to the crash log file (Windows host only)";
-    DUMP_MEM: String = "unset", Loader, Diagnostic, Value,
-        "<hex address>,<count>: logs that many qwords from the address in each thread dump", requires DUMP_THREADS;
     DUMP_REGISTRY: String = "unset", Loader, Deprecated, Value,
         "Directory for the title's subsystem-registry state, written at its first int3 (Windows host only)";
     DUMP_REGS: Bool = "off", Loader, Diagnostic, Set,
         "Adds the title's callee-saved registers and the qwords they point at to each thread dump line";
     DUMP_STACK: Bool = "off", Loader, Diagnostic, Set,
         "Adds 96 stack words above the host call, and the data they point at, to each thread dump line";
-    DUMP_THREADS: Int = "unset", Loader, Diagnostic, Value,
-        "Seconds before the one-time dump of every title thread; 0 dumps at the first int3 or unhandled fault";
     FAULT_STACK: Bool = "off", Loader, Diagnostic, SetNotZero,
         "Logs a fault stack line of unwound return addresses after each first-chance exception's fault line";
-    FIND_POOL: String = "unset", Loader, Diagnostic, Value,
-        "<slot bytes>,<slots> (decimal or 0x): at the first pool trap, logs where a pool of that shape may be", requires STEP_OVER;
-    FIND_QWORD: List = "unset", Loader, Diagnostic, Value,
-        "Comma list of hex qwords (@<hex>: the qword at that address) searched in memory at each thread dump", requires DUMP_THREADS;
-    HOLD_BYTE: String = "unset", Loader, Diagnostic, Value,
-        "<hex address>:<hex byte>: rewrites that title memory byte to the value every 250 ms";
     OUTPUT: Enum = "unset", Loader, Stable, Value,
         "Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160; other values warn";
-    PATCH_ROSETTA_LOOPS: Bool = "on", Loader, KillSwitch, UnlessZero,
-        "0 stops load-time patching of clwb, clflushopt and clzero loops; signal handlers take each trap";
     PEEK: List = "unset", Loader, Diagnostic, Value,
         "Comma list of hex RVAs: at a first-chance exception, logs those qwords of the faulting image and a call chain";
-    PROFILE: Int = "unset", Loader, Diagnostic, Value,
-        "Seconds between logs of the 40 title-to-host calls with the longest total time; junk is off";
     RENDER_SCALE: Float = "unset", Loader, Stable, Value,
         "Render scale 0.5 to 1.0 for the title's own upscaler (2/3 without it); out of range warns, ignored";
     SKIP_TITLE_INT3: List = "unset", Loader, Deprecated, Value,
@@ -93,30 +77,12 @@ super::switches! {
         "Comma list of seconds at which every thread's unwound stack is printed (Windows host only)";
     STACKS_FILE: String = "unset", Loader, Deprecated, Value,
         "File that receives the STACKS dumps as raw addresses, taking no locks (Windows host only)", requires STACKS;
-    STEP_OVER: List = "unset", Loader, Experimental, Value,
-        "Comma list of workarounds; only pool: resumes past a title int3; xor r,r trap with a null result";
-    TIME_STEP_MAX: Float = "unset", Loader, Experimental, Value,
-        "Raises the known simulation time step to a supported value up to 0.25 seconds (Rosetta, #627)";
     TRACE_CALLBACKS: Bool = "off", Loader, Diagnostic, Set,
         "Records title code addresses passed to host calls; the thread dump lists those never called back";
-    TRACE_FAILS: Enum = "unset", Loader, Diagnostic, Value,
-        "Bridged method logging: 0 or unset off, 2 every call, any other value (even empty) negative-eax calls";
     TRACE_IMPORTS: Bool = "off", Loader, Diagnostic, SetNotZero,
         "Logs every call of every import bound to a host function, with its DLL and name";
-    TRACE_POOL: String = "unset", Loader, Diagnostic, Value,
-        "<d|p|g><hex rva>,<slots>[,<seconds>]: counts live and free slots of the title pool every 5 s by default";
-    TRACE_POOL_FIELDS: String = "unset", Loader, Diagnostic, Value,
-        "<d|p><hex rva>[,<seconds>]: logs the structure's first 32 words when they change, every 5 s by default";
-    TRACE_SPIN: Int = "unset", Loader, Diagnostic, Value,
-        "Sample interval in ms to find title threads stuck in known spin sites; 0 or junk means 1000";
-    TRAP_WRITES: List = "unset", Loader, Diagnostic, Value,
-        "<hex page>,<hex address>,...: keeps the page read-only and logs title writes to the listed addresses";
     UPSCALER: Enum = "unset", Loader, Stable, Value,
-        "Upscaler the title picks: 6 its own, 7 FidelityFX; other values warn and are ignored";
-    WATCH_MEM: Int = "unset", Loader, Diagnostic, Value,
-        "Hex address; every second logs the qwords of its 4 KiB page that changed";
-    WATCH_POOL: String = "unset", Loader, Diagnostic, Value,
-        "<d|p|g><hex rva>[,<hex bytes>]: arms a write watch on the title pool's generation words";
+        "Upscaler the title picks: 6 its own, 7 FidelityFX, 9 7 upscaled by MetalFX, 9-check MetalFX compared (#745)";
 
     // Hle
     AUDIO_CAPTURE: String = "unset", Hle, Deprecated, Value,
@@ -261,6 +227,8 @@ super::switches! {
         "Comma list of shader hash substrings: logs the buffers their pipelines write (Windows host only)", requires DUMP_TARGETS;
     FAULT_TRACKING: Enum = "auto", Gpu, Deprecated, Value,
         "`1` forces title write-fault tracking on, `0` off; other values: on unless under Rosetta (Windows host only)";
+    FAST_HASH: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 uses multiply hashing for internal GPU cache keys (#537, expires 2026-12-16)";
     FOLLOW_CHANGED: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 re-tests every heap view over title memory, not only views over ranges the pool table changed";
     FOLLOW_POOL_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -299,6 +267,8 @@ super::switches! {
         "0 mirrors each descriptor of a range one at a time instead of as a batch";
     MIRROR_CACHE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 disables the bounded descriptor-content cache, so each changed slot is decoded again";
+    MIRROR_CACHE_KEEP: Bool = "off", Gpu, Experimental, Number,
+        "1: a pool-table change keeps the cached descriptor snapshots it cannot have touched (#537, until 2026-12-15)";
     MIRROR_CACHE_LIMIT: Int = "8192", Gpu, Experimental, Value,
         "Entries in the descriptor-content cache; unset, 0 or not a number gives 8192";
     MIRROR_DEFER: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -307,6 +277,8 @@ super::switches! {
         "0 restores the old names-path test that counts every covered copy, heap-read or not";
     NARROW_WAVES: Enum = "auto", Gpu, Deprecated, Value,
         "`0` or `1` turns 32-lane runs of wave64 programs off or on; else on only under Wine (Windows host only)";
+    NATIVE_F16: Bool = "off", Gpu, Experimental, Number,
+        "1: 16-bit float multiply-adds as one native half operation (#708, expires 14 days after merge); in the shader cache key";
     NO_COMM_WAVES: Bool = "off", Gpu, KillSwitch, Number,
         "Turns off the communicating multi-wave fallback of the translator; part of the shader cache key";
     NO_CPU_WARN: Bool = "off", Gpu, Stable, SetNotEmptyNotZero,
@@ -369,14 +341,20 @@ super::switches! {
         "Drops the SKIP_DRAWS draws only in frames after an even number of presents", requires SKIP_DRAWS;
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
+    SPAN_PRUNE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16)";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each submission's CPU time, split into prep and encode+commit";
     SYNC_PROBES_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: texture probe reads run under the title lock again instead of off the lock";
     TABLE_TEXTURE_INDICES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset", requires BAKE_SOURCES;
+    TABLE_TEXTURE_INDICES_FROM_VIEWS: Bool = "off", Gpu, Experimental, Number,
+        "1 also prepares texture indices at raw table SRV offsets read from another raw table view (#230, expires 2026-12-16)", requires TABLE_TEXTURE_INDICES;
     TABLE_CLEAN: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
+    TARGETS_IN_TITLE: Bool = "off", Gpu, Experimental, Number,
+        "#500, expires 14 days after merge: backs single-level 2D colour targets with title memory, without a host copy";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
@@ -532,7 +510,7 @@ super::switches! {
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,
-        "Residency mode: 0 useResource per encoder; heap a set per heap; any other value also adds pool sets on queues";
+        "0: per encoder; heap: heap sets; other: +pool >16 GiB. Unset: heap 32 GiB+, pool 48 GiB+ (#530, review by 2026-12-15)";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_TARGET: Enum = "off", Metal, Experimental, Value,
@@ -596,7 +574,7 @@ super::switches! {
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     SHADER_OPT: Int = "0", Shader, Experimental, Value,
-        "64 wide loads, 128 quad swaps, 1024 exact math, 2048 exact flush, 4096 zero forms (#23, #627, review by 2026-12-15)";
+        "64 loads, 128 swaps, 1024 math, 2048 flush, 4096 zero forms, 8192 lockstep first (#23, #627, #745, review 2026-12-15)";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,
         "Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register";
     TRACE_CONSOLE_FLOW: Bool = "off", Shader, Diagnostic, Set,

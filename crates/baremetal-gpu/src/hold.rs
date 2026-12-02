@@ -307,7 +307,7 @@ impl<S> Held<S> {
     /// The queues still holding work (the Windows path's report; the native path uses
     /// [`Self::holds`]): (queue, items, how long the head
     /// waited, the head's waits that do not hold).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(any(windows, test))]
     pub(crate) fn blocked(&self, read: &dyn Fn(u64, u8) -> Option<u64>) -> Vec<(usize, usize, Duration, Vec<ValueWait>)> {
         self.queues
             .iter()
@@ -353,7 +353,7 @@ impl<S> Held<S> {
     // shortcut: a safety valve against waits nothing will satisfy (a write
     // we do not emulate), which would hold the title's fences back until
     // its 30 s watchdog ends the run; remove once runs show it never fires.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(any(windows, test))]
     pub(crate) fn force_older_than(&mut self, limit: Duration) -> Vec<(usize, Vec<ValueWait>)> {
         let mut forced = Vec::new();
         for (q, items) in &mut self.queues {

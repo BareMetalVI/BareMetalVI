@@ -53,6 +53,10 @@ pub struct Metal {
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
     pub(crate) trace_args: std::cell::RefCell<Vec<(String, usize, usize)>>,
     pub(crate) ambient: std::cell::RefCell<crate::gfx::ambient::Ambient>,
+    /// `BAREMETAL_UPSCALER=9-check`'s MetalFX candidates (#745).
+    pub(crate) metalfx: std::cell::RefCell<crate::gfx::metalfx_check::Check>,
+    /// `BAREMETAL_UPSCALER=9`'s MetalFX scaler (#745).
+    pub(crate) metalfx_upscale: std::cell::RefCell<crate::gfx::metalfx_upscale::Upscale>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// `BAREMETAL_PASS_TIMING=1`: GPU time per pass (`pass_timing.rs`).
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
@@ -430,7 +434,7 @@ pub struct Buffer {
     pub(crate) resident: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// Texture-buffer views by offset, fitted width, pixel format and writable usage. Metal's
     /// views retain `buf`, but `buf` does not retain them; the Rust owner is not a retain cycle.
-    pub(crate) views: std::cell::RefCell<std::collections::HashMap<
+    pub(crate) views: std::cell::RefCell<baremetal_core::fast_hash::HashMap<
         (usize, usize, usize, bool), Retained<ProtocolObject<dyn MTLTexture>>,
     >>,
 }
@@ -489,19 +493,26 @@ fn physical_memory() -> u64 {
 /// buffer that uses the heap, so residency follows the frame. Naming it to every encoder with
 /// `useResource` instead (`0`) cost the kernel about 155 ms per drawing render pass in the title's
 /// world, whose heap names 37,000 allocations. The title's pool buffers stay named by the
-/// encoders that use them: in a set on the queue (`1`) all of title memory (about 6.7 GB) is
-/// resident for the whole process, which on an 18 GB Mac preceded
-/// `kIOGPUCommandBufferCallbackErrorTimeout` and `...OutOfMemory`.
+/// encoders that use them on Macs with at most 16 GiB (#8), even when sets are forced.
+/// Adding a pool set to each queue pins title memory alongside the descriptor heaps.
 ///
 /// Guess: the heaps' sets are safe from 32 GiB. The world's heap set holds 17 to 18 GB, more
 /// than a 16 or 18 GB Mac has, and none has run it: until one has, a smaller Mac keeps
 /// `useResource` unless `heap` asks for the sets.
+///
+/// From 48 GiB the pool's queue set is the default too (#530): named per encoder, the pool's
+/// no-copy buffers over title memory are wired again for each command buffer, and once the
+/// system has trimmed part of them (memory asked for elsewhere around the world's first scene
+/// change) a 70pct run never recovers: about 1 GB goes in and out of residency every second and
+/// the frame goes from about 270 to 360-540 ms. In the queue set they stay resident, and the GPU
+/// memory in use is the same 22 GB. Guess: 32 to 47 GiB Macs keep the encoders' naming until
+/// one has run the world with the set.
 fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, bool) {
     match asked {
         Some("0") => (false, false),
         Some("heap") => (supported, false),
-        Some(_) => (supported, supported),
-        None => (supported && memory >= 32 << 30, false),
+        Some(_) => (supported, supported && memory > 16 << 30),
+        None => (supported && memory >= 32 << 30, supported && memory >= 48 << 30),
     }
 }
 
@@ -521,7 +532,7 @@ impl Metal {
     pub fn new() -> Result<Metal, String> {
         let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
         let pass_timing = crate::pass_timing::PassTiming::new(&dev);
-        let asked = std::env::var("BAREMETAL_METAL_RESIDENCY_SETS").ok();
+        let asked = baremetal_core::switches::METAL_RESIDENCY_SETS.var().ok();
         let memory = physical_memory();
         let (residency_sets, pool_sets) = residency_mode(asked.as_deref(), sets_supported(&dev), memory);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -581,6 +592,8 @@ impl Metal {
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
             ambient: Default::default(),
+            metalfx: Default::default(),
+            metalfx_upscale: Default::default(),
             pipe_names: Default::default(),
             pass_timing,
             samples: Default::default(),
@@ -1495,18 +1508,21 @@ mod tests {
         assert!((0..N).all(|i| mem.get(0, i) == SUBS as u32));
     }
 
-    /// The heaps' sets are the default only from 32 GiB (the world's set holds 17 to 18 GB), `heap`
-    /// forces them on any Mac, `0` names everything per encoder and `1` adds the pool's queue set.
+    /// The heaps' sets are the default only from 32 GiB (the world's set holds 17 to 18 GB) and the
+    /// pool's queue set only from 48 GiB, `heap` forces the heaps' sets alone on any Mac, `0` names
+    /// everything per encoder and `1` adds the pool's queue set above 16 GiB.
     #[test]
     fn the_default_residency_mode_follows_the_macs_memory() {
         const GIB: u64 = 1 << 30;
         assert_eq!(residency_mode(None, true, 18 * GIB), (false, false));
         assert_eq!(residency_mode(None, true, 32 * GIB), (true, false));
+        assert_eq!(residency_mode(None, true, 48 * GIB), (true, true));
         assert_eq!(residency_mode(None, false, 64 * GIB), (false, false));
         assert_eq!(residency_mode(Some("heap"), true, 16 * GIB), (true, false));
         assert_eq!(residency_mode(Some("heap"), false, 16 * GIB), (false, false));
         assert_eq!(residency_mode(Some("0"), true, 64 * GIB), (false, false));
-        assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, true));
+        assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, false));
+        assert_eq!(residency_mode(Some("1"), true, 24 * GIB), (true, true));
         assert!(physical_memory() >= GIB);
     }
 

@@ -1278,22 +1278,8 @@ extern "system" fn clear_rtv(
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
-/// The title calls this with the depth in `xmm3`: Windows x64 on every target that can say so
-/// (on the native macOS path the bridge keeps the registers as they are for it).
-#[cfg(target_arch = "x86_64")]
-extern "efiapi" fn clear_dsv(
-    this: This,
-    handle: u64,
-    flags: u32,
-    depth: f32,
-    stencil: u8,
-    count: u32,
-    rects: *const Rect,
-) {
-    clear_dsv_impl(this, handle, flags, depth, stencil, count, rects);
-}
-
-#[cfg(not(target_arch = "x86_64"))]
+/// The title calls this with the depth in `xmm3` (Windows x64); the arm64 host reads it through the
+/// method's signature ([`method_sigs`]).
 extern "system" fn clear_dsv(
     this: This,
     handle: u64,
@@ -1304,15 +1290,6 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     clear_dsv_impl(this, handle, flags, depth, stencil, count, rects);
-}
-
-/// The methods of ours that take floats in the Windows registers, by address (see
-/// [`crate::object::set_bridge`]).
-pub(crate) fn win64_methods() -> Vec<usize> {
-    #[cfg(target_arch = "x86_64")]
-    return vec![clear_dsv as *const () as usize];
-    #[cfg(not(target_arch = "x86_64"))]
-    Vec::new()
 }
 
 /// See [`crate::object::list_slots`].

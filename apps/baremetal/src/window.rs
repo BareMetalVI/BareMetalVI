@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 // No binding crate links AppKit or GameController, so their classes would not be registered
 // without this.
 #[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+
 #[link(name = "GameController", kind = "framework")]
 unsafe extern "C" {}
 

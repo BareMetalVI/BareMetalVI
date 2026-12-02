@@ -34,7 +34,8 @@
 //!   but it is left out here: at 0.5 on Series S FidelityFX's jitter phase
 //!   count came back 0 and the title divided by it (+0x28f03e8).
 //! - **Upscaler.** `BAREMETAL_UPSCALER=<kind>` makes the picker return
-//!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
+//!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX. `9-check`
+//!   is 7 with MetalFX run beside it and compared (#745, the native host).
 // Ported from avatarmanz/baremetal-7900XTX (crates/baremetal-loader/src/resolution.rs,
 // commit e151e71 and its follow-up for the back buffer pool check), GPL-3.0-or-later.
 
@@ -96,20 +97,24 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
         .filter(|s| (0.5..=1.0).contains(s))
 }
 
-/// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
+/// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX); `9` and `9-check` are 7.
 pub fn asked_upscaler() -> Option<u32> {
     let spec = baremetal_core::switches::UPSCALER.var().ok()?;
-    let kind = spec
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|k| matches!(k, 6 | 7));
+    let kind = upscaler_kind(&spec);
     if kind.is_none() {
         eprintln!(
-            "baremetal: BAREMETAL_UPSCALER={spec}: expected 6 (the title's own) or 7 (FidelityFX)"
+            "baremetal: BAREMETAL_UPSCALER={spec}: expected 6 (the title's own), 7 (FidelityFX), 9 or 9-check"
         );
     }
     kind
+}
+
+/// The kind the title's picker returns for `BAREMETAL_UPSCALER=spec`: FidelityFX for MetalFX's
+/// upscale and check, which run after it (#745).
+fn upscaler_kind(spec: &str) -> Option<u32> {
+    let spec = spec.trim();
+    let kind = if matches!(spec, "9" | "9-check") { Some(7) } else { spec.parse().ok() };
+    kind.filter(|k| matches!(k, 6 | 7))
 }
 
 /// A place to change: its offset in the image and the bytes there
@@ -345,59 +350,35 @@ pub struct Requested {
     output: Option<(u32, u32)>,
     render_scale: Option<f32>,
     upscaler: Option<u32>,
-    series_s_720p: bool,
 }
 
 impl Requested {
-    fn read_switches() -> Self {
+    pub fn from_switches() -> Self {
         Self {
             output: asked_output(),
             render_scale: asked_render_scale(),
             upscaler: asked_upscaler(),
-            series_s_720p: false,
         }
-    }
-
-    pub fn from_switches(rosetta_series_s: bool) -> Result<Self, &'static str> {
-        Self::read_switches().for_console(rosetta_series_s)
-    }
-
-    fn for_console(mut self, rosetta_series_s: bool) -> Result<Self, &'static str> {
-        // The shipping FidelityFX configuration rejects 720p on Series S (#714).
-        self.series_s_720p = rosetta_series_s && self.output == Some((1280, 720));
-        if self.series_s_720p && self.upscaler != Some(6) {
-            return Err(
-                "Series S at 1280x720 requires the built-in upscaler because FidelityFX requires 1920x1080. Set BAREMETAL_UPSCALER=6 or unset BAREMETAL_OUTPUT.",
-            );
-        }
-        Ok(self)
     }
 
     #[cfg(any(windows, target_os = "macos"))]
-    fn groups(self) -> Vec<(Group, String, bool)> {
+    fn groups(self) -> Vec<(Group, String)> {
         let mut asked = Vec::new();
-        // The pool check and resized output must agree. At 720p on Series S, the built-in
-        // upscaler must be selected in the same patch group before any of these changes apply.
+        // The pool check and resized output must agree.
         if let Some((w, h)) = self.output {
             let mut group = vec![(&OUTPUT, output_code(w, h))];
             if (w, h) != (3840, 2160) {
                 group.push((&POOL_CHECK, pool_check_code()));
             }
-            let mut value = format!("{w}x{h}");
-            if self.series_s_720p {
-                group.push((&PICKER, picker_code(6)));
-                value.push_str(" with built-in upscaler (6)");
-            }
-            asked.push((group, value, self.series_s_720p));
+            asked.push((group, format!("{w}x{h}")));
         }
         if let Some(s) = self.render_scale {
-            asked.push((vec![(&OWN_SCALE, own_scale_code(s))], format!("{s}"), false));
+            asked.push((vec![(&OWN_SCALE, own_scale_code(s))], format!("{s}")));
         }
-        if let Some(kind) = self.upscaler.filter(|_| !self.series_s_720p) {
+        if let Some(kind) = self.upscaler {
             asked.push((
                 vec![(&PICKER, picker_code(kind))],
                 format!("returns {kind}"),
-                false,
             ));
         }
         asked
@@ -408,14 +389,14 @@ impl Requested {
 #[cfg(any(windows, target_os = "macos"))]
 type Group = Vec<(&'static Site, Vec<u8>)>;
 
-/// Applies the switches for the offline patcher, which has no console selection.
+/// Applies the switches for the offline patcher.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and writable. No thread runs its code yet.
 #[cfg(any(windows, target_os = "macos"))]
 pub unsafe fn apply_asked(base: usize, size: usize) {
-    // SAFETY: the caller's promise. An unguarded request has no required patch group.
-    let _ = unsafe { apply_requested(base, size, Requested::read_switches()) };
+    // SAFETY: the caller's promise.
+    unsafe { apply_requested(base, size, Requested::from_switches()) };
 }
 
 /// Applies the native launch's validated request and logs each patch result.
@@ -424,12 +405,8 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet. On macOS it must still be writable, before `NativeImage::finalize`.
 #[cfg(any(windows, target_os = "macos"))]
-pub unsafe fn apply_requested(
-    base: usize,
-    size: usize,
-    asked: Requested,
-) -> Result<(), &'static str> {
-    for (group, value, required) in asked.groups() {
+pub unsafe fn apply_requested(base: usize, size: usize, asked: Requested) {
+    for (group, value) in asked.groups() {
         let parts: Vec<(&Site, &[u8])> = group.iter().map(|(s, c)| (*s, c.as_slice())).collect();
         // SAFETY: the caller's promise.
         let done = unsafe { write_together(base, size, &parts) };
@@ -451,70 +428,23 @@ pub unsafe fn apply_requested(
                 site.what
             );
         }
-        if required && done != Patched::Done {
-            return Err(
-                "Could not apply the Series S 1280x720 output and built-in upscaler patches together. Unset BAREMETAL_OUTPUT to use the default output.",
-            );
-        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn request(
-        rosetta_series_s: bool,
-        output: Option<(u32, u32)>,
-        upscaler: Option<u32>,
-    ) -> Result<Requested, &'static str> {
-        Requested {
-            output,
-            upscaler,
-            render_scale: None,
-            series_s_720p: false,
+    /// The MetalFX check (#745) runs the title's FidelityFX; other values are refused.
+    #[test]
+    fn the_metalfx_check_picks_fidelityfx() {
+        assert_eq!(upscaler_kind("6"), Some(6));
+        assert_eq!(upscaler_kind(" 7 "), Some(7));
+        assert_eq!(upscaler_kind("9-check"), Some(7));
+        assert_eq!(upscaler_kind("9"), Some(7));
+        for other in ["8", "99", "9check", "check", ""] {
+            assert_eq!(upscaler_kind(other), None, "{other}");
         }
-        .for_console(rosetta_series_s)
-    }
-
-    #[test]
-    fn series_s_720p_requires_the_builtin_upscaler() {
-        let hd = Some((1280, 720));
-        assert!(request(true, hd, None).is_err());
-        assert!(request(true, hd, Some(7)).is_err());
-        assert!(request(true, hd, Some(6)).is_ok());
-        assert!(request(true, None, None).is_ok());
-        assert!(request(true, Some((1920, 1080)), Some(7)).is_ok());
-        assert!(request(false, hd, None).is_ok());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn series_s_720p_refuses_an_image_without_the_picker_patch_site() {
-        let mut image = vec![0; POOL_CHECK.at + POOL_CHECK.bytes.len()];
-        let output = OUTPUT.at..OUTPUT.at + OUTPUT.bytes.len();
-        let pool_check = POOL_CHECK.at..POOL_CHECK.at + POOL_CHECK.bytes.len();
-        image[output.clone()].copy_from_slice(OUTPUT.bytes);
-        image[pool_check.clone()].copy_from_slice(POOL_CHECK.bytes);
-        let requested = || request(true, Some((1280, 720)), Some(6)).unwrap();
-        let base = image.as_mut_ptr() as usize;
-
-        // SAFETY: a writable byte buffer with no executing code.
-        assert!(unsafe { apply_requested(base, image.len(), requested()) }.is_err());
-        assert_eq!(&image[output.clone()], OUTPUT.bytes);
-        assert_eq!(&image[pool_check], POOL_CHECK.bytes);
-
-        let picker = PICKER.at..PICKER.at + PICKER.bytes.len();
-        image[picker].copy_from_slice(PICKER.bytes);
-        // SAFETY: the same writable byte buffer, now with all the expected sites.
-        assert!(unsafe { apply_requested(base, image.len(), requested()) }.is_ok());
-        assert_eq!(&image[output], output_code(1280, 720));
-        let picker_patch = picker_code(6);
-        assert_eq!(
-            &image[PICKER.at..PICKER.at + picker_patch.len()],
-            picker_patch
-        );
     }
 
     #[cfg(target_os = "macos")]

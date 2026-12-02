@@ -3,17 +3,6 @@ import IOKit
 import Metal
 import Observation
 
-enum Runtime: String, Codable, CaseIterable, Identifiable {
-    /// The x86_64 host under Rosetta: `cargo build --target x86_64-apple-darwin`.
-    case rosetta
-    /// The arm64 host on the recompiled title: tools/macos/lift-all.sh, then a native build.
-    case arm64
-
-    var id: String { rawValue }
-    var title: String { self == .rosetta ? "x86_64 under Rosetta" : "arm64 (recompiled title)" }
-    var shortTitle: String { self == .rosetta ? "Rosetta" : "arm64" }
-}
-
 enum ConsoleModel: String, Codable, CaseIterable, Identifiable {
     case automatic, seriesS = "series-s", seriesX = "series-x"
     static let lowMemoryOverride = "BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY"
@@ -38,15 +27,15 @@ enum ConsoleModel: String, Codable, CaseIterable, Identifiable {
 
     static func automaticProfile(physicalMemory: UInt64, gpuCores: Int?) -> (console: Self, label: String) {
         guard physicalMemory >= 32 * (1 << 30) else {
-            return (.seriesS, "Automatic: Series S · less than 32 GB RAM")
+            return (.seriesS, "Automatic: Series S (less than 32 GB RAM)")
         }
         guard let gpuCores else {
-            return (.seriesS, "Automatic: Series S · GPU core count unknown")
+            return (.seriesS, "Automatic: Series S (GPU core count unknown)")
         }
         guard gpuCores >= 14 else {
-            return (.seriesS, "Automatic: Series S · fewer than 14 GPU cores")
+            return (.seriesS, "Automatic: Series S (fewer than 14 GPU cores)")
         }
-        return (.seriesX, "Automatic: Series X · \(gpuCores) GPU cores, \(physicalMemory >> 30) GB RAM")
+        return (.seriesX, "Automatic: Series X (\(gpuCores) GPU cores, \(physicalMemory >> 30) GB RAM)")
     }
 
     func launchArgument(automatic: Self, supportsMemoryPolicy: Bool, seriesXUnavailable: Bool) -> String {
@@ -87,7 +76,6 @@ struct SettingsData: Codable {
     var repository: String?
     var worktreeRoot: String?
     var selectedBuild: String?
-    var runtime: Runtime = .rosetta
     var console: ConsoleModel = .automatic
     var protectGameFolder = true
     var captureWindow = false
@@ -112,6 +100,13 @@ struct SettingsData: Codable {
 
     init() {}
 
+    var launchSwitches: [String: String] {
+        var values = quick.switches()
+        // An omitted switch lets the runtime use its saved HUD preference.
+        values["BAREMETAL_STATS_HUD"] = quick.hud ? "1" : "0"
+        return values.merging(switchValues) { _, own in own }
+    }
+
     // Settings files from older launcher builds lack the newer keys: take the defaults for them.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -120,7 +115,6 @@ struct SettingsData: Codable {
         repository = try c.decodeIfPresent(String.self, forKey: .repository)
         worktreeRoot = try c.decodeIfPresent(String.self, forKey: .worktreeRoot)
         selectedBuild = try c.decodeIfPresent(String.self, forKey: .selectedBuild)
-        runtime = try c.decodeIfPresent(Runtime.self, forKey: .runtime) ?? d.runtime
         console = try c.decodeIfPresent(ConsoleModel.self, forKey: .console) ?? d.console
         protectGameFolder = try c.decodeIfPresent(Bool.self, forKey: .protectGameFolder) ?? d.protectGameFolder
         captureWindow = try c.decodeIfPresent(Bool.self, forKey: .captureWindow) ?? d.captureWindow
@@ -149,7 +143,6 @@ struct RunRecord: Codable, Identifiable, Hashable {
     var buildName: String
     var buildPath: String
     var commit: String
-    var runtime: Runtime
     var preset: String
     var started: Date
     var ended: Date?
@@ -195,8 +188,21 @@ final class SettingsStore {
         history = (try? Data(contentsOf: historyFile)).flatMap { try? decoder.decode([RunRecord].self, from: $0) } ?? []
     }
 
-    var repository: URL {
-        data.repository.map { URL(fileURLWithPath: $0) } ?? Shell.builtFromRepository
+    private let launchRepository = Repository.resolve(
+        savedPath: nil,
+        startingAt: [Bundle.main.bundleURL, Bundle.main.executableURL?.deletingLastPathComponent()].compactMap { $0 }
+    )
+
+    var repository: URL? {
+        if let savedPath = data.repository {
+            return Repository.resolve(savedPath: savedPath, startingAt: [])
+        }
+        return launchRepository
+    }
+
+    var usableRepository: URL? {
+        guard let repository, Repository.isCheckout(repository) else { return nil }
+        return repository
     }
     var worktreeRoot: URL {
         data.worktreeRoot.map { URL(fileURLWithPath: $0) } ?? Shell.supportDirectory.appendingPathComponent("worktrees")
@@ -208,7 +214,7 @@ final class SettingsStore {
     var shippedPresets: [LauncherPreset] = []
 
     func loadPresets() {
-        shippedPresets = LauncherPreset.shipped(repository: repository)
+        shippedPresets = LauncherPreset.shipped(repository: usableRepository)
         // A saved built-in selection follows the shipped definition after an update.
         if let preset = activePreset, preset.builtIn,
            data.quick != preset.quick || data.switchValues != preset.switches {
@@ -224,7 +230,7 @@ final class SettingsStore {
 
     /// What the run gets: the simple settings' switches, then the further ones on top.
     var effectiveSwitches: [String: String] {
-        data.quick.switches(for: data.runtime).merging(data.switchValues) { _, own in own }
+        data.launchSwitches
     }
 
     func apply(_ preset: LauncherPreset) {

@@ -16,10 +16,22 @@ fn mib(b: u64) -> u64 {
 
 pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     tracing::info!("memory by kind: pools: {}", pools(&title.host));
+    let (spans, bytes) = super::super::host::span_pruning::retired_totals();
+    tracing::info!(spans, bytes, "memory by kind: idle spans queued for retirement");
     tracing::info!("memory by kind: blank textures: {}", blank(title));
     tracing::info!(
         "memory by kind: views: {}",
         crate::descriptor::with_views(census)
+    );
+    let [gc, gb, cc, cb] = crate::pipeline::held_by_kind();
+    let back = crate::pipeline::read_backs();
+    tracing::info!(
+        "memory by kind: shader containers held: graphics {gc} ({} MiB), compute {cc} ({} MiB); read back from disk {}, title memory {}, failed {}",
+        mib(gb as u64),
+        mib(cb as u64),
+        back[0],
+        back[1],
+        back[2],
     );
 }
 
@@ -136,23 +148,25 @@ fn union_bytes(mut ranges: Vec<(usize, usize)>) -> usize {
     total
 }
 
-/// Bytes of `[base, base + len)` in memory now (`mincore`, 4 KiB pages as a Rosetta process sees
-/// them); 0 where it cannot tell.
+/// Bytes of `[base, base + len)` in memory now (`mincore`, one entry per host page: 16 KiB on arm64,
+/// 4 KiB as a Rosetta process sees it); 0 where it cannot tell.
 fn resident_bytes(base: usize, len: usize) -> u64 {
     unsafe extern "C" {
         fn mincore(addr: *const std::ffi::c_void, len: usize, vec: *mut std::ffi::c_char) -> i32;
     }
-    const PAGE: usize = 4096;
+    let page = baremetal_metal::mem::page_size();
     if base == 0 || len == 0 {
         return 0;
     }
-    let mut vec = vec![0 as std::ffi::c_char; len.div_ceil(PAGE)];
+    // `mincore` writes one byte per host page of the range, the first page holding `base`.
+    let pages = (base + len).div_ceil(page) - base / page;
+    let mut vec = vec![0 as std::ffi::c_char; pages];
     // SAFETY: the pool's own mapping, which stays while the host holds the pool; vec has one byte
     // per page.
     if unsafe { mincore(base as *const _, len, vec.as_mut_ptr()) } != 0 {
         return 0;
     }
-    vec.iter().filter(|&&v| v & 1 != 0).count() as u64 * PAGE as u64
+    vec.iter().filter(|&&v| v & 1 != 0).count() as u64 * page as u64
 }
 
 #[cfg(test)]
@@ -163,4 +177,20 @@ fn union_bytes_counts_overlapping_and_repeated_ranges_once() {
         25
     );
     assert_eq!(union_bytes(Vec::new()), 0);
+}
+
+/// A range the process has just written is counted whole, in host pages: with 4 KiB assumed on a
+/// 16 KiB-page host (arm64), it came out a quarter of its size.
+#[cfg(test)]
+#[test]
+fn resident_bytes_counts_written_memory_in_host_pages() {
+    let page = baremetal_metal::mem::page_size();
+    let len = 16 * page;
+    let mut mem = vec![0u8; len + page];
+    let base = (mem.as_ptr() as usize).next_multiple_of(page);
+    let at = base - mem.as_ptr() as usize;
+    for i in (at..at + len).step_by(1024) {
+        mem[i] = 1;
+    }
+    assert_eq!(resident_bytes(base, len), len as u64);
 }

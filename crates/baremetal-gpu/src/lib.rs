@@ -22,7 +22,6 @@ mod bindless;
 mod capture;
 pub mod clock;
 #[cfg(windows)]
-#[cfg(windows)]
 mod composite;
 #[cfg(windows)]
 mod compute;

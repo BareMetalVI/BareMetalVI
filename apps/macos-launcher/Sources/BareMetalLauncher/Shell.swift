@@ -2,14 +2,6 @@ import Foundation
 
 /// Paths and environment shared by every command the launcher starts.
 enum Shell {
-    /// The repository this launcher was built from: Sources/BareMetalLauncher/Shell.swift sits
-    /// four folders below the root. Only a default; Builds lets the tester pick another clone.
-    static let builtFromRepository: URL = {
-        var url = URL(fileURLWithPath: #filePath)
-        for _ in 0..<5 { url.deleteLastPathComponent() }
-        return url
-    }()
-
     static var home: URL { FileManager.default.homeDirectoryForCurrentUser }
 
     /// The launcher's own folder: settings, presets, run history, worktrees, lifts, shots.

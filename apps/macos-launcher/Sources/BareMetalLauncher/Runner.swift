@@ -46,7 +46,6 @@ final class GameRunner {
 
     struct Launch {
         var build: BuildInfo
-        var runtime: Runtime
         var gameFolder: URL
         var console: String?
         var switches: [String: String]
@@ -73,7 +72,7 @@ final class GameRunner {
 
         var arguments = ["tools/macos/run-native.sh"]
         if let console = launch.console { arguments += ["--console", console] }
-        if launch.runtime == .arm64 { arguments += ["--lifted", launch.build.liftDirectory.path] }
+        arguments += ["--lifted", launch.build.liftDirectory.path]
         arguments.append(launch.gameFolder.path)
         var executable = "/bin/bash"
         if launch.protectGameFolder {
@@ -88,7 +87,7 @@ final class GameRunner {
         state = .starting
         started = Date()
         record = RunRecord(buildName: launch.build.label, buildPath: launch.build.path.path, commit: launch.build.commit,
-                           runtime: launch.runtime, preset: launch.presetName, started: Date(), logPath: nil,
+                           preset: launch.presetName, started: Date(), logPath: nil,
                            shotsPath: shots.path, switches: launch.switches)
         let process = StreamingProcess(executable: executable, arguments: arguments, directory: launch.build.path, environment: env)
         self.process = process

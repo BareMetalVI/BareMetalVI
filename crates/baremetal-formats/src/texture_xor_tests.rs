@@ -71,7 +71,7 @@ fn equations_reproduce_the_modes_without_xor() {
             let d = shape(2 * bw + 1, 2 * bh + 1);
             let l = Layout::new(&d).unwrap();
             let row = table[PipeConfig::DEFAULT.row().unwrap() * 5 + e as usize];
-            let xor = Xor::new(xor_bits(row, swizzle.block_log2().unwrap()), 0);
+            let xor = Xor::new(xor_bits(row, swizzle.block_log2().unwrap()));
             let m = &l.mips[0];
             for _ in 0..4000 {
                 let (x, y) = (lcg(&mut seed) % m.width, lcg(&mut seed) % m.height);
