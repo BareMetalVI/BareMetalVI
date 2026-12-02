@@ -2509,23 +2509,40 @@ fn render_key(d: &RenderPipelineDesc<'_>) -> [u8; 32] {
     *key.finalize().as_bytes()
 }
 
+fn alpha_to_coverage(d: &RenderPipelineDesc<'_>) -> bool {
+    d.raster.alpha_to_coverage && d.ps.is_some() && !d.color.is_empty()
+}
+
 /// What a compiler crash is remembered by: the stages' DXIL and the converter target their
 /// libraries were made for (#766). Without a converter target the key is the DXIL's alone, as
 /// before, so default runs keep what earlier runs remembered.
 fn crash_key(d: &RenderPipelineDesc<'_>, target: Option<&str>) -> String {
-    match (&d.mesh, target) {
-        (Some(m), _) => mesh_crash_key(d, m, target),
-        (None, Some(t)) => crate::disk::key(&[d.vs, d.ps.unwrap_or_default(), t.as_bytes()]),
-        (None, None) => crate::disk::key(&[d.vs, d.ps.unwrap_or_default()]),
+    if let Some(m) = &d.mesh {
+        return mesh_crash_key(d, m, target);
+    }
+    let target = coverage_crash_target(d, target);
+    match target.as_deref() {
+        Some(t) => crate::disk::key(&[d.vs, d.ps.unwrap_or_default(), t.as_bytes()]),
+        None => crate::disk::key(&[d.vs, d.ps.unwrap_or_default()]),
     }
 }
 
 /// [`crash_key`] of one mesh stage: each pass of a split mesh program is compiled, and
 /// remembered, by itself.
 fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>, target: Option<&str>) -> String {
-    match target {
+    let target = coverage_crash_target(d, target);
+    match target.as_deref() {
         Some(t) => crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default(), t.as_bytes()]),
         None => crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default()]),
+    }
+}
+
+/// A crash compiling the coverage variant must not suppress the existing pipeline.
+fn coverage_crash_target<'a>(d: &RenderPipelineDesc<'_>, target: Option<&'a str>) -> Option<std::borrow::Cow<'a, str>> {
+    if alpha_to_coverage(d) {
+        Some(format!("alpha-to-coverage/{}", target.unwrap_or_default()).into())
+    } else {
+        target.map(Into::into)
     }
 }
 
@@ -3522,6 +3539,7 @@ impl crate::metal::Compiler {
         let pd = MTLRenderPipelineDescriptor::new();
         pd.setVertexFunction(Some(vf));
         pd.setFragmentFunction(ff);
+        pd.setAlphaToCoverageEnabled(alpha_to_coverage(d));
         // The converter's stage-in function takes its inputs at attribute indices from
         // `kIRStageInAttributeStartIndex`, in input-signature order; buffers from `kIRVertexBufferBindPoint`.
         let vd = MTLVertexDescriptor::new();
@@ -6002,6 +6020,7 @@ impl crate::metal::Compiler {
         }
         let (mf, info) = self.mesh_function(ms.mesh, ms.layout, false)?;
         let pd = MTLMeshRenderPipelineDescriptor::new();
+        pd.setAlphaToCoverageEnabled(alpha_to_coverage(d));
         // SAFETY: this is the reflected mesh entry point of a converted mesh library.
         unsafe { pd.setMeshFunction(Some(&mf)) };
         let count = |threads: [u32; 3]| -> Result<usize, String> {
