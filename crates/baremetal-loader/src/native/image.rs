@@ -1364,7 +1364,7 @@ mod sse4a_tests {
         let run: Run = unsafe { std::mem::transmute(base) };
 
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-        let mut check = |insn: &[u8], at: usize, state: [[u8; 16]; 16]| {
+        let check = |insn: &[u8], at: usize, state: [[u8; 16]; 16]| {
             let mut want = state;
             assert_eq!(crate::native::seh::signal::sse4a(insn, &mut want), Some(insn.len()));
             let mut got = state;

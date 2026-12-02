@@ -180,10 +180,17 @@ mod list {
         let mut sites = Vec::new();
         for line in text.lines() {
             let mut w = line.split_whitespace();
-            let (Some(at), Some(hex)) = (w.next(), w.next()) else { continue };
-            let Ok(at) = usize::from_str_radix(at, 16) else { continue };
+            let (Some(at), Some(hex)) = (w.next(), w.next()) else {
+                continue;
+            };
+            let Ok(at) = usize::from_str_radix(at, 16) else {
+                continue;
+            };
             let bytes: Option<Vec<u8>> = (0..hex.len() / 2)
-                .map(|i| hex.get(2 * i..2 * i + 2).and_then(|b| u8::from_str_radix(b, 16).ok()))
+                .map(|i| {
+                    hex.get(2 * i..2 * i + 2)
+                        .and_then(|b| u8::from_str_radix(b, 16).ok())
+                })
                 .collect();
             if let Some(bytes) = bytes.filter(|b| !b.is_empty() && insert(at as u64 + 1)) {
                 sites.push((at, bytes));
@@ -193,7 +200,11 @@ mod list {
         let _ = LOADED.set((base, sites));
         BASE.store(base, Relaxed);
         LEN.store(len, Relaxed);
-        match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
             Ok(f) => FD.store(f.into_raw_fd(), Relaxed),
             Err(e) => tracing::warn!(error = %e, "SSE4a sites will not be recorded"),
         }
@@ -209,7 +220,12 @@ mod list {
     pub fn record(rip: u64, code: &[u8]) {
         let fd = FD.load(Relaxed);
         let (base, len) = (BASE.load(Relaxed) as u64, LEN.load(Relaxed) as u64);
-        if fd < 0 || code.len() < JUMP_LEN || rip < base || rip - base >= len || decode(code).is_none() {
+        if fd < 0
+            || code.len() < JUMP_LEN
+            || rip < base
+            || rip - base >= len
+            || decode(code).is_none()
+        {
             return;
         }
         let at = rip - base;
@@ -411,7 +427,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("sse4a-list-{}.txt", std::process::id()));
         std::fs::write(&path, "20 f20f78c11010\n").unwrap();
         use_list(0x1_0000, 0x1000, &path);
-        assert_eq!(listed(0x1_0000), [(0x20, vec![0xF2, 0x0F, 0x78, 0xC1, 0x10, 0x10])]);
+        assert_eq!(
+            listed(0x1_0000),
+            [(0x20, vec![0xF2, 0x0F, 0x78, 0xC1, 0x10, 0x10])]
+        );
         assert!(listed(0x2_0000).is_empty());
         let site = [0xF2, 0x45, 0x0F, 0x78, 0xF5, 0x40, 0x7F];
         record(0x1_0100, &site);

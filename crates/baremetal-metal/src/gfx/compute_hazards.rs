@@ -182,10 +182,13 @@ pub(super) fn plan<'d, 'r>(
             next.clear();
             legacy_accesses(d, &mut next);
             static SAME_PIPE_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let same_pipe_free = *SAME_PIPE_FREE.get_or_init(|| baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on());
+            let same_pipe_free = *SAME_PIPE_FREE
+                .get_or_init(|| baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on());
             // Bisection aid for #329: skip only hazard barriers between back-to-back dispatches of one pipeline.
             let same_pipe = same_pipe_free
-                && active.last().is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0));
+                && active
+                    .last()
+                    .is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0));
             if !barrier && !same_pipe && conflicts(&wave, &next) {
                 barrier = true;
                 if trace || mode != DependencyMode::Off {
