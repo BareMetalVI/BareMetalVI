@@ -481,6 +481,7 @@ fn render_key(vs: &HostShader, more: &[&HostShader], ps: Option<&HostShader>, gr
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// The ready group-count pipeline for a prewarmed source container.
+    #[cfg(target_os = "macos")]
     pub(super) fn prepared_compute_pipe(&mut self, digest: &[u8; 32]) -> Option<Pipe<B>> {
         let key = self.libraries.prepared_sources.get(digest)?;
         let pipe = self.libraries.compute.get(key)?.clone();
