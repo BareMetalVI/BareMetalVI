@@ -1,6 +1,7 @@
 //! Shared plumbing for every baremetal crate and tool.
 //!
 //! * [`config`]: where the user's files live (never inside the repository).
+//! * [`display`]: the HDR the window's screen can show, for the title and the presenter.
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
@@ -9,6 +10,7 @@
 //! * [`trace_counters`]: counters one crate keeps for another's trace.
 
 pub mod config;
+pub mod display;
 pub mod frame_overlap;
 pub mod logging;
 pub mod policy;

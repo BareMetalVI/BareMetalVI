@@ -104,7 +104,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_MUTE` | bool | off | number | stable | Plays no sound: the title's audio is mixed at the device clock and dropped, as with no audio device |
 | `BAREMETAL_READ_CACHE` | string | unset | value | experimental | &lt;dir&gt;:&lt;prefix&gt;: keeps 64 KiB DirectStorage read blocks of files under &lt;prefix&gt; in &lt;dir&gt; across runs |
 | `BAREMETAL_RELAUNCHED_FROM` | int | unset | value | deprecated | Internal: handle of the process a relaunched run replaces; it waits up to 30 s for it (Windows host only) |
-| `BAREMETAL_REPORT_HDR` | bool | off | only 1 | experimental | Reports HDR to the title and presents 10-bit output as PQ/BT.2020 |
+| `BAREMETAL_REPORT_HDR` | bool | off | only 1 | experimental | Reports HDR to the title when the window's screen shows HDR (#951); presents 10-bit output as PQ/BT.2020 |
 | `BAREMETAL_STICK_DEADZONE` | float | unset | value | experimental | Stick dead zone share from 0 to below 0.9; empty, 0 or off disables it; other values warn |
 | `BAREMETAL_TRACE_DSP` | bool | off | set | diagnostic | Logs the first 8 floats of each convolution DSP stream's own impulse response at activation |
 | `BAREMETAL_TRACE_DSTORAGE_FILES` | bool | off | set | diagnostic | Logs per source file the DirectStorage request count and bytes, at the first and each power of two |
