@@ -4020,13 +4020,13 @@ const NEIGHBOUR_LDS: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
-/// `BAREMETAL_SHADER_OPT` bit 512 (#745, B3.3): for a wave64 group of one console wave with LDS
+/// `BAREMETAL_SHADER_OPT` bit 8192 (#745, B3.3): for a wave64 group of one console wave with LDS
 /// and no atomic, the translation is lockstep's where that writes fewer group barriers, else the
 /// fast path's as before. Here lockstep's guards cost one barrier more than the fast path's
 /// exchange (2 against 1), so the fast path stays; a two-wave group, a program without LDS and
 /// one with an LDS atomic are not looked at.
 #[test]
-fn one_split_wave_with_lds_keeps_the_translation_with_fewer_barriers_with_bit_512() {
+fn one_split_wave_with_lds_keeps_the_translation_with_fewer_barriers_with_bit_8192() {
     let emit = |words: &[u32], threads: u32, lds: bool, bits: u32| {
         super::lower::SHADER_OPT_BITS.set(Some(bits));
         let shader = emit_wave64_cs(words, threads, lds);
@@ -4043,16 +4043,16 @@ fn one_split_wave_with_lds_keeps_the_translation_with_fewer_barriers_with_bit_51
     assert_ne!(fast.as_ref().unwrap().dxil, lockstep.unwrap().dxil, "the two translations differ");
     let fast = fast.unwrap().dxil;
     assert_eq!(emit(NEIGHBOUR_LDS, 64, true, 0), fast, "without the bit: the fast path");
-    assert_eq!(emit(NEIGHBOUR_LDS, 64, true, 512), fast, "with the bit: still the fast path");
+    assert_eq!(emit(NEIGHBOUR_LDS, 64, true, 8192), fast, "with the bit: still the fast path");
 
     // ds_add_u32 v1, v0 in place of the write: an LDS atomic is not looked at.
     let atomic = [&NEIGHBOUR_LDS[..1], &[0xD800_0000, 0x0000_0001], &NEIGHBOUR_LDS[3..]].concat();
     for (words, threads, lds) in [(NEIGHBOUR_LDS, 128, true), (LOCKSTEP_READLANE, 64, false), (&atomic[..], 64, true)] {
-        assert_eq!(emit(words, threads, lds, 512), emit(words, threads, lds, 0), "{threads} lanes, lds {lds}");
+        assert_eq!(emit(words, threads, lds, 8192), emit(words, threads, lds, 0), "{threads} lanes, lds {lds}");
     }
 }
 
-/// Bit 512's choice: lockstep only with strictly fewer group barriers, both counted.
+/// Bit 8192's choice: lockstep only with strictly fewer group barriers, both counted.
 #[test]
 fn lockstep_wins_only_with_fewer_barriers() {
     assert!(super::lockstep_wins(Some(96), Some(152)));
@@ -4062,11 +4062,11 @@ fn lockstep_wins_only_with_fewer_barriers() {
     assert!(!super::lockstep_wins(Some(0), None));
 }
 
-/// The predicate behind bit 512 ([`super::lower::lockstep_first`]) and the count behind its choice
+/// The predicate behind bit 8192 ([`super::lower::lockstep_first`]) and the count behind its choice
 /// ([`super::counting_barriers`]): a program the rule takes, with the bit, is the program of the
 /// two with fewer barriers, whichever that is.
 #[test]
-fn bit_512_takes_the_program_with_fewer_barriers_of_the_two() {
+fn bit_8192_takes_the_program_with_fewer_barriers_of_the_two() {
     let n = NEIGHBOUR_LDS.len() - 1;
     // Four branches on lanes below 40, each storing again: lockstep tests each whole mask.
     let branch = [
@@ -4085,7 +4085,7 @@ fn bit_512_takes_the_program_with_fewer_barriers_of_the_two() {
         })
     });
     let want = if super::lockstep_wins(l, f) { lock.unwrap().dxil } else { fast.unwrap().dxil };
-    super::lower::SHADER_OPT_BITS.set(Some(512));
+    super::lower::SHADER_OPT_BITS.set(Some(8192));
     let (got, barriers) = super::counting_barriers(|| emit_wave64_cs(&words, 64, true));
     super::lower::SHADER_OPT_BITS.set(None);
     assert_eq!(got.unwrap().dxil, want);
