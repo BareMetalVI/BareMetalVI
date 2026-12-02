@@ -386,6 +386,46 @@ fn float_shortcuts_match_the_console_on_many_inputs() {
             .concat(),
             |x| (!is_nan(x)).then(|| med3_unit(x)),
         ),
+        // The forms of BAREMETAL_SHADER_OPT bit 4096 (#834): a max or min against a +-0 constant,
+        // and of two operands under `abs` (VOP3 abs bits 8 and 9 for sources 0 and 1).
+        (
+            "max(x, +0)",
+            with_v2(0, &[op3(max, false, 0), src(v(1), v(2), 0)]),
+            |x| (!is_nan(x)).then(|| max_min(true, x, 0)),
+        ),
+        (
+            "max(-0, x)",
+            with_v2(SIGN, &[op3(max, false, 0), src(v(2), v(1), 0)]),
+            |x| (!is_nan(x)).then(|| max_min(true, x, SIGN)),
+        ),
+        (
+            "min(x, -0)",
+            with_v2(SIGN, &[op3(min, false, 0), src(v(1), v(2), 0)]),
+            |x| (!is_nan(x)).then(|| max_min(false, x, SIGN)),
+        ),
+        (
+            "min(+0, x)",
+            with_v2(0, &[op3(min, false, 0), src(v(2), v(1), 0)]),
+            |x| (!is_nan(x)).then(|| max_min(false, x, 0)),
+        ),
+        (
+            "max(|x|, |-0.5|)",
+            with_v2(
+                0xbf00_0000,
+                &[op3(max, false, 0) | 0x300, src(v(1), v(2), 0)],
+            ),
+            |x| (!is_nan(x)).then(|| max_min(true, x & !SIGN, 0x3f00_0000)),
+        ),
+        (
+            "min(|x|, |-0|)",
+            with_v2(SIGN, &[op3(min, false, 0) | 0x300, src(v(1), v(2), 0)]),
+            |x| (!is_nan(x)).then(|| max_min(false, x & !SIGN, 0)),
+        ),
+        (
+            "max(|x|, |x|) of two reads",
+            vec![op3(max, false, 0) | 0x300, src(v(1), v(1), 0)],
+            |x| (!is_nan(x)).then(|| flush(x & !SIGN)),
+        ),
     ];
     let mut results = blake3::Hasher::new();
     let mut translated = blake3::Hasher::new();
