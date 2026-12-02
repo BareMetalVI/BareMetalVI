@@ -237,7 +237,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TEXTURE_SCAN_MBPS` | int | 300 | value | experimental | MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit |
 | `BAREMETAL_TEXTURE_TRIMMED_LOD` | bool | on | unless 0 | kill switch | 0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge) |
 | `BAREMETAL_TEXTURE_UPLOAD_RING` | string | off | value | experimental | 1 prefixes queued sampled texture uploads. check compares bytes with replaceRegion (#745, expires 14 days after merge) |
-| `BAREMETAL_TEXTURE_UPLOAD_RING_MIN_BYTES` | int | 0 | value | experimental | Minimum bytes per staged upload. 0 accepts every size (#745) (needs `BAREMETAL_TEXTURE_UPLOAD_RING`) |
+| `BAREMETAL_TEXTURE_UPLOAD_RING_MIN_BYTES` | int | 131072 | value | experimental | Minimum bytes per staged upload. 0 accepts every size (#745) (needs `BAREMETAL_TEXTURE_UPLOAD_RING`) |
 | `BAREMETAL_TEXTURE_WRITE_WATCH` | string | off | value | experimental | 1 tracks completed writes and uploads dirty rows. check reports event and probe overlap (#128, expires 2026-12-15) |
 | `BAREMETAL_TIMER_COALESCE_PUMP` | bool | off | only 1 | experimental | Coalesces empty pumps and defers one periodic refresh to a submit (#23, expires 14 days after merge) |
 | `BAREMETAL_TIMER_COMPLETION_WAKE` | bool | off | only 1 | experimental | Wakes the host progress thread on Metal completion and polls less often for fences alone (#627) |
