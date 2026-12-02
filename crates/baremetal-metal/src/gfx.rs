@@ -2625,6 +2625,25 @@ impl GraphicsBackend for Metal {
         p.targetless
     }
 
+    fn same_attachment(&self, a: &Texture, b: &Texture) -> bool {
+        if a.target_layers != b.target_layers {
+            return false;
+        }
+        if Retained::as_ptr(&a.tex) == Retained::as_ptr(&b.tex) {
+            return true;
+        }
+        let (Some(pa), Some(pb)) = (a.tex.parentTexture(), b.tex.parentTexture()) else {
+            return false;
+        };
+        Retained::as_ptr(&pa) == Retained::as_ptr(&pb)
+            && a.tex.pixelFormat() == b.tex.pixelFormat()
+            && a.tex.textureType() == b.tex.textureType()
+            && a.tex.parentRelativeLevel() == b.tex.parentRelativeLevel()
+            && a.tex.parentRelativeSlice() == b.tex.parentRelativeSlice()
+            && a.tex.mipmapLevelCount() == b.tex.mipmapLevelCount()
+            && a.tex.arrayLength() == b.tex.arrayLength()
+    }
+
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
         if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() {
             let key = Retained::as_ptr(&p.pso) as *const u8 as usize;
@@ -6902,6 +6921,36 @@ mod render_target_tests {
                         "mip {mip} slice {slice}: expected {expected:?}, got {:?}", &data[..4]);
             }
         }
+    }
+
+    /// #745 C1.2: two views of one target over the same level and slice are one attachment;
+    /// another level, another slice or another texture is not.
+    #[test]
+    fn views_of_the_same_level_are_the_same_attachment() {
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.dim = TexDim::D2Array;
+        desc.depth_or_layers = 2;
+        desc.mips = 2;
+        desc.render_target = true;
+        let texture = metal.create_texture(&desc).unwrap();
+        let other = metal.create_texture(&desc).unwrap();
+        let view = |t: &Texture, mip, slice| {
+            metal.create_texture_view(t, &ViewDesc {
+                format: Format::Rgba8Unorm,
+                dim: None,
+                mips: (mip, 1),
+                slices: (slice, 1),
+                swizzle: ViewDesc::IDENTITY,
+            }).unwrap()
+        };
+        let (a, b) = (view(&texture, 0, 1), view(&texture, 0, 1));
+        assert!(metal.same_attachment(&a, &b), "one level and slice through two views");
+        assert!(metal.same_attachment(&a, &a));
+        assert!(!metal.same_attachment(&a, &view(&texture, 1, 1)), "another level");
+        assert!(!metal.same_attachment(&a, &view(&texture, 0, 0)), "another slice");
+        assert!(!metal.same_attachment(&a, &view(&other, 0, 1)), "another texture");
+        assert!(!metal.same_attachment(&texture, &other));
     }
 
     #[test]
