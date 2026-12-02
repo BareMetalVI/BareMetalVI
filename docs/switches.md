@@ -33,7 +33,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TEST_TITLES` | list | config, else none | value | stable | Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator) |
 | `BAREMETAL_TITLE_QOS` | enum | off | value | experimental | Promotes title threads to user-interactive QoS: frame = main and present threads; all or 1 = also workers |
 
-## Command-line front end (`apps/baremetal`) (16)
+## Command-line front end (`apps/baremetal`) (17)
 
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
@@ -41,6 +41,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_CRASH_SAVE` | list | unset | value | deprecated | On a crash, saves title ranges &lt;rva&gt;:&lt;len&gt;,... (hex) to crash-&lt;rva&gt;.bin in the cache dir (Windows host only) |
 | `BAREMETAL_EMIT_DUMP` | string | unset | value | deprecated | Directory for every emitted DXIL (with --list) and validator failure dumps from translate (Windows host only) |
 | `BAREMETAL_FRAME_DUMP` | string | unset | value | diagnostic | &lt;seconds&gt;,&lt;file.ppm&gt;: after that many seconds, logs frame and shader counts and saves the last frame as PPM |
+| `BAREMETAL_IDLE_CURSOR_HIDE` | bool | off | number | experimental | 1 hides the cursor after 1.5 s at rest over the active game window (#845, lead from #812; expires 2026-12-16) |
 | `BAREMETAL_LIFT_DIR` | string | unset | value | experimental | Folder of the recompiled title units (&lt;name&gt;/lib&lt;name&gt;.dylib, rt/librt.dylib) for the arm64 host |
 | `BAREMETAL_LIST_DXIL` | bool | off | set | diagnostic | Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds |
 | `BAREMETAL_MESH_PAIRS_OUT` | string | unset | value | diagnostic | Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program |
