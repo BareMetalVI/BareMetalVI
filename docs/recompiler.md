@@ -127,6 +127,26 @@ Decision (updated with measurements, see "Litmus results" below): a build withou
 
 Where ARM differs from x86-TSO: (1) plain loads and stores let MP and IRIW show forbidden outcomes. The 6 in 5M for MP and 1 in 1M for IRIW are rare on Apple cores but real; other cores will show more. (2) Load buffering never appeared in plain mode on this chip, though ARM allows it. (3) Store buffering is allowed by TSO and shows in all but the ordered builds. The ordered builds never show it: ARM's STLR followed by LDAR is sequentially consistent (RCsc), so they are stricter than x86 here. That is safe for correctness and costs a little. The test asserts zero forbidden outcomes for x86 and both TSO builds, and that the TSO build really contains `stlr` and `ldar`/`ldapr` while the plain build contains none. The test takes `LITMUS_ITERS` (default 300,000 so it is cheap).
 
+#### Checking the TSO lift (#745, D1.1)
+
+The default lift (`-DRT_TSO`) leaves accesses based on `rsp` and `gs:` plain, and also the `rep` string instructions and the masked moves. That is wrong only when another thread reads or writes the same memory: a struct on the stack whose address goes to a worker thread, then a flag in it that the worker waits on. The strict lift (`BAREMETAL_LIFT_TSO=strict`, `-DRT_TSO_ALL`) also orders the stack accesses. The `rep` string instructions and the masked moves stay plain in both builds.
+
+Synthetic check (no title data; 3 to 4 minutes on an M5 Pro with release builds cached, longer on a cold build):
+
+```bash
+tools/macos/lift-tso-check.sh                          # the shipped flags
+tools/macos/lift-tso-check.sh -mcpu=apple-m4 -DRT_FPCR_AH  # with other lift options
+```
+
+It runs the differential suites (`diff`, `diff_vex`, `diff_legacy`, `diff_bits`, `kat`, `e2e`) once per build, through `RECOMP_TEST_CFLAGS`. Both builds must match x86 under Rosetta 2 bit for bit, so they also match each other. Then it runs the litmus tests (`LITMUS_ITERS`, default 2,000,000 here), which fail on any outcome TSO forbids in either build. Single-threaded fixtures cannot show an ordering bug. The litmus tests can, but only for the patterns they contain.
+
+In-game long-run check (the game lane; the lift option needs its own lift):
+
+1. Lift twice from the same checkout and game folder: once by default and once with `BAREMETAL_LIFT_TSO=strict` (`tools/macos/lift-all.sh <game> --store <root> --link <link>`). Each has its own compiler key, so each first lift compiles every unit (about 40 minutes).
+2. Run the same scripted session on each lift (`tools/macos/run-native.sh --lifted <link> <game>`) for at least 30 minutes, at least 3 times per lift, with the same switches and saves.
+3. Compare per run: exits and `rt_trap` lines, hangs (a frame time over 5 seconds, or a thread stuck in a wait), and fixed-spot pictures.
+4. Read the result. A crash, hang or picture fault in the default lift that the strict lift never shows points to stack memory shared between threads: report the function from the `rt_trap` or the hang's backtrace. The strict lift costs about 2x on stack traffic, so compare frame times only to rank, not as a fix. If both lifts behave the same, the default lift stays.
+
 #### Cost of ordering
 
 Micro-benchmark (`tests/fixtures/bench_driver.c`, best of 5 repetitions, ns per loop iteration, 3 runs agree within 5%):

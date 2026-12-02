@@ -148,6 +148,15 @@ refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
 if BAREMETAL_LIFT_ABI_SPILL=yes run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_ABI_SPILL was accepted" >&2; exit 1; fi
 BAREMETAL_LIFT_ABI_SPILL=0 run_lift
 cmp -s "$tmp/default.compiler" "$lift/.compiler"
+# BAREMETAL_LIFT_TSO=strict: -DRT_TSO_ALL instead of -DRT_TSO, its own compiler key; a bad value is refused.
+rm -f "$tmp/clang.log"
+BAREMETAL_LIFT_TSO=strict run_lift
+grep -F -- '-DRT_TSO_ALL' "$tmp/clang.log" >/dev/null
+refute grep -F -- '-DRT_TSO ' "$tmp/clang.log"
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+if BAREMETAL_LIFT_TSO=relaxed run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_TSO was accepted" >&2; exit 1; fi
+BAREMETAL_LIFT_TSO=default run_lift
+cmp -s "$tmp/default.compiler" "$lift/.compiler"
 
 # Store mode (#816): the lift is keyed by its inputs, not by the checkout or lift path.
 store="$tmp/lift store"

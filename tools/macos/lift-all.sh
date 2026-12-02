@@ -62,7 +62,13 @@ build_tools() {
       echo "clang did not resolve the host CPU. Using $cpu." >&2
     fi
   fi
-  defs=(-DRT_TSO)
+  # BAREMETAL_LIFT_TSO (#745, D1.1): strict orders every access, the guest stack included (-DRT_TSO_ALL), for the
+  # long-run check against the default lift (docs/recompiler.md, "Checking the TSO lift").
+  case ${BAREMETAL_LIFT_TSO:-default} in
+    default) defs=(-DRT_TSO) ;;
+    strict) defs=(-DRT_TSO_ALL) ;;
+    *) echo "BAREMETAL_LIFT_TSO must be default or strict" >&2; exit 2 ;;
+  esac
   # BAREMETAL_LIFT_FPCR_AH (#745): 1 lifts for FPCR.AH (x86 NaN results in hardware, no software fix-ups); check also
   # keeps the fix-ups and logs a result they change. Needs FEAT_AFP (M2 or later); librt checks it again at run time.
   case ${BAREMETAL_LIFT_FPCR_AH:-0} in
