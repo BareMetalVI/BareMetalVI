@@ -47,6 +47,8 @@ super::switches! {
         "all, or comma list of hex RVAs: rewrites masked stores as plain stores at load (Windows host only)";
     PREBUILD_KEYS: String = "unset", App, Deprecated, Value,
         "File to write each pipeline record's key and shaders to; the pre-build then makes nothing (Windows host only)";
+    PREWARM_COMPUTE_REUSE: Bool = "off", App, Experimental, OnlyOne,
+        "Reuses prepared group-count compute pipelines by source digest, without loading shader translations (#808)", requires PREWARM_FIRST;
     PREWARM_FIRST: Bool = "on", App, KillSwitch, UnlessZero,
         "Translates last runs' shaders and builds their compute pipelines before the title starts; 0 skips it";
     SKIP_CPU_CHECK: Bool = "off", App, Deprecated, OnlyOne,
