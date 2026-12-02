@@ -53,6 +53,10 @@ pub struct Metal {
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
     pub(crate) trace_args: std::cell::RefCell<Vec<(String, usize, usize)>>,
     pub(crate) ambient: std::cell::RefCell<crate::gfx::ambient::Ambient>,
+    /// `BAREMETAL_UPSCALER=9-check`'s MetalFX candidates (#745).
+    pub(crate) metalfx: std::cell::RefCell<crate::gfx::metalfx_check::Check>,
+    /// `BAREMETAL_UPSCALER=9`'s MetalFX scaler (#745).
+    pub(crate) metalfx_upscale: std::cell::RefCell<crate::gfx::metalfx_upscale::Upscale>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// `BAREMETAL_PASS_TIMING=1`: GPU time per pass (`pass_timing.rs`).
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
@@ -588,6 +592,8 @@ impl Metal {
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
             ambient: Default::default(),
+            metalfx: Default::default(),
+            metalfx_upscale: Default::default(),
             pipe_names: Default::default(),
             pass_timing,
             samples: Default::default(),

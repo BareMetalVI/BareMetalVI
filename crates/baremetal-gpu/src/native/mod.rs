@@ -52,6 +52,8 @@ pub(crate) mod glue;
 #[cfg(target_os = "macos")]
 pub(crate) mod rec_trace;
 #[cfg(target_os = "macos")]
+mod metalfx;
+#[cfg(target_os = "macos")]
 mod root_words;
 pub mod host;
 #[cfg(target_os = "macos")]

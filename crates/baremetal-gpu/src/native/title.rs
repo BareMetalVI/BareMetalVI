@@ -104,6 +104,8 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
 impl<B: GraphicsBackend> TitleList<B> {
     /// `Reset`.
     pub fn reset(&mut self) {
+        #[cfg(target_os = "macos")]
+        super::metalfx::forget(std::ptr::from_ref(self) as usize);
         *self = TitleList::default();
     }
 

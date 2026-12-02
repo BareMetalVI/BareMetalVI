@@ -3539,3 +3539,109 @@ fn a_dispatch_notes_a_neighbour_view_its_shader_does_not_declare() {
     }
     drop(slots);
 }
+
+#[test]
+fn idle_span_buffers_prune_oldest_unreferenced_and_leave_mirror_cache() {
+    let mut h = NativeHost::new(Recording::default());
+    h.cache_mirrors = true;
+    let pool_a = PoolInfo { id: 1, base: 0x1000_0000, len: 0x1_0000, memory_entry: None };
+    let pool_b = PoolInfo { id: 2, base: 0x2000_0000, len: 0x1_0000, memory_entry: None };
+    const STRIDE: u64 = 0x2_0000;
+    const TOTAL: usize = super::IDLE_SPANS + 4;
+    for i in 0..TOTAL {
+        let va = 0x5_0000_0000usize + i * STRIDE as usize;
+        h.memory.mapped(va, 0x1_0000, &pool_a, 0);
+        h.memory.mapped(va + 0x1_0000, 0x1_0000, &pool_b, 0);
+    }
+
+    let mut records = vec![0u32; 8 * 2];
+    let start = records.as_mut_ptr() as u64;
+    let _heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+
+    // Slot 0 keeps span 0 referenced in the heap; slot 1 caches span 1 in mirror_cache then overwrites it.
+    crate::descriptor::record(start, crate::descriptor::View::Constant(0x5_0000_0000, 0x2_0000));
+    assert!(h.mirror(start).unwrap());
+    crate::descriptor::record(start + 32, crate::descriptor::View::Constant(0x5_0000_0000 + STRIDE, 0x2_0000));
+    assert!(h.mirror(start + 32).unwrap());
+    let span1_weak = Rc::downgrade(&h.spans.borrow()[&((0x5_0000_0000 + STRIDE) as usize, 0x2_0000)].buf);
+    crate::descriptor::record(start + 32, crate::descriptor::View::Constant(0x5_0000_0000, 0x1_0000));
+    assert!(h.mirror(start + 32).unwrap());
+
+    h.submissions.set(1);
+    for i in 2..TOTAL - 1 {
+        h.resolve(0x5_0000_0000 + i as u64 * STRIDE, 0x2_0000).unwrap();
+    }
+    // Exercise pruning with a tracked sampler-heap reference without passing a buffer
+    // descriptor to the Metal sampler heap's writer.
+    let sampler_records = [0u32; 8];
+    let sampler_heap = h.heap(HeapKind::Sampler, sampler_records.as_ptr() as u64, 1).unwrap();
+    let sampler_span = ((0x5_0000_0000 + 2 * STRIDE) as usize, STRIDE as usize);
+    let sampler_version = h.spans.borrow()[&sampler_span].version;
+    sampler_heap.spanned.borrow_mut().insert(0, (sampler_span, sampler_version));
+
+    // Span TOTAL - 1 is touched in the current submission (now == 2), so it is not idle yet.
+    h.submissions.set(2);
+    h.resolve(0x5_0000_0000 + (TOTAL - 1) as u64 * STRIDE, 0x2_0000).unwrap();
+    h.backend.work.set(Some((1, 0)));
+
+    assert!(!h.span_prune, "idle span pruning is off by default");
+    h.refresh_spans();
+    assert_eq!(h.spans.borrow().len(), TOTAL, "default-off switch skips pruning");
+
+    h.span_prune = true;
+    h.refresh_spans();
+    let spans = h.spans.borrow();
+    assert_eq!(spans.len(), super::IDLE_SPANS);
+    assert!(spans.contains_key(&(0x5_0000_0000, 0x2_0000)), "heap-shown span 0 is kept");
+    assert!(spans.contains_key(&sampler_span), "sampler-heap reference keeps its span");
+    assert!(!spans.contains_key(&((0x5_0000_0000 + STRIDE) as usize, 0x2_0000)), "oldest unreferenced span 1 is pruned");
+    assert!(spans.contains_key(&((0x5_0000_0000 + (TOTAL - 1) as u64 * STRIDE) as usize, 0x2_0000)), "current-submission span is kept");
+    drop(spans);
+    assert!(span1_weak.upgrade().is_some(), "pruned span waits in retired_spans until GPU work completes");
+
+    h.backend.work.set(Some((1, 1)));
+    h.submissions.set(3);
+    h.refresh_spans();
+    assert!(span1_weak.upgrade().is_none(), "retired span and mirror_cache entry are released after work completes");
+}
+
+#[test]
+fn a_recorded_root_view_resolves_again_after_its_range_loses_an_idle_span() {
+    const START: usize = 0x5_0000_0000;
+    const PAGE: usize = 0x1_0000;
+    const STRIDE: usize = 2 * PAGE;
+    let mut h = NativeHost::new(Recording::default());
+    h.span_prune = true;
+    let first = PoolInfo { id: 1, base: 0x1000_0000, len: PAGE, memory_entry: None };
+    let second = PoolInfo { id: 2, base: 0x2000_0000, len: PAGE, memory_entry: None };
+    for index in 0..=IDLE_SPANS {
+        let va = START + index * STRIDE;
+        h.memory.mapped(va, PAGE, &first, 0);
+        h.memory.mapped(va + PAGE, PAGE, &second, 0);
+        h.resolve(va as u64, STRIDE as u64).unwrap();
+    }
+
+    let mut list = NativeList::default();
+    list.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [1; 3], binding: None }));
+    list.set_compute_root_view(0, START as u64);
+    list.dispatch(1, 1, 1).unwrap();
+    let prepare = || h.prep(&list.cmds[0], &mut Vec::new(), &mut descriptor_batch::Check::default()).unwrap();
+    let prepared = prepare();
+    let span = Rc::downgrade(&h.spans.borrow()[&(START, STRIDE)].buf);
+    assert_eq!(prepared.root.0, (first.base as u64).to_le_bytes());
+    assert!(!Rc::ptr_eq(&prepared.bufs[0], &span.upgrade().unwrap()));
+
+    h.backend.work.set(Some((1, 0)));
+    h.submissions.set(1);
+    h.refresh_spans();
+    assert!(!h.spans.borrow().contains_key(&(START, STRIDE)));
+    h.backend.work.set(Some((1, 1)));
+    h.submissions.set(2);
+    h.refresh_spans();
+    assert!(span.upgrade().is_none());
+
+    h.memory.mapped(START, PAGE, &second, 0);
+    let prepared_again = prepare();
+    assert_eq!(prepared_again.root.0, (second.base as u64).to_le_bytes());
+    assert!(!Rc::ptr_eq(&prepared.bufs[0], &prepared_again.bufs[0]));
+}

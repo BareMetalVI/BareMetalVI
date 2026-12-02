@@ -112,7 +112,7 @@ super::switches! {
     TRAP_WRITES: List = "unset", Loader, Diagnostic, Value,
         "<hex page>,<hex address>,...: keeps the page read-only and logs title writes to the listed addresses";
     UPSCALER: Enum = "unset", Loader, Stable, Value,
-        "Upscaler the title picks: 6 its own, 7 FidelityFX; other values warn and are ignored";
+        "Upscaler the title picks: 6 its own, 7 FidelityFX, 9 7 upscaled by MetalFX, 9-check MetalFX compared (#745)";
     WATCH_MEM: Int = "unset", Loader, Diagnostic, Value,
         "Hex address; every second logs the qwords of its 4 KiB page that changed";
     WATCH_POOL: String = "unset", Loader, Diagnostic, Value,
@@ -371,6 +371,8 @@ super::switches! {
         "Drops the SKIP_DRAWS draws only in frames after an even number of presents", requires SKIP_DRAWS;
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
+    SPAN_PRUNE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16)";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each submission's CPU time, split into prep and encode+commit";
     SYNC_PROBES_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,

@@ -1784,6 +1784,14 @@ pub enum Cmd<B: GraphicsBackend> {
         root: Vec<Option<Root<B>>>,
         sky: Option<Rc<B::Texture>>,
     },
+    /// MetalFX beside the title's FidelityFX (#745): the root its main pass read its inputs
+    /// through, and the root of its output pass.
+    #[cfg(target_os = "macos")]
+    Upscale {
+        constants: super::metalfx::Constants,
+        inputs: Vec<Option<Root<B>>>,
+        root: Vec<Option<Root<B>>>,
+    },
 }
 
 impl<B: GraphicsBackend> Clone for Cmd<B> {
@@ -1921,6 +1929,12 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 request: *request,
                 root: root.clone(),
                 sky: sky.clone(),
+            },
+            #[cfg(target_os = "macos")]
+            Cmd::Upscale { constants, inputs, root } => Cmd::Upscale {
+                constants: *constants,
+                inputs: inputs.clone(),
+                root: root.clone(),
             },
         }
     }

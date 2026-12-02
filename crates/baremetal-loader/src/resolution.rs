@@ -34,7 +34,8 @@
 //!   but it is left out here: at 0.5 on Series S FidelityFX's jitter phase
 //!   count came back 0 and the title divided by it (+0x28f03e8).
 //! - **Upscaler.** `BAREMETAL_UPSCALER=<kind>` makes the picker return
-//!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
+//!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX. `9-check`
+//!   is 7 with MetalFX run beside it and compared (#745, the native host).
 // Ported from avatarmanz/baremetal-7900XTX (crates/baremetal-loader/src/resolution.rs,
 // commit e151e71 and its follow-up for the back buffer pool check), GPL-3.0-or-later.
 
@@ -96,20 +97,24 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
         .filter(|s| (0.5..=1.0).contains(s))
 }
 
-/// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
+/// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX); `9` and `9-check` are 7.
 pub fn asked_upscaler() -> Option<u32> {
     let spec = baremetal_core::switches::UPSCALER.var().ok()?;
-    let kind = spec
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|k| matches!(k, 6 | 7));
+    let kind = upscaler_kind(&spec);
     if kind.is_none() {
         eprintln!(
-            "baremetal: BAREMETAL_UPSCALER={spec}: expected 6 (the title's own) or 7 (FidelityFX)"
+            "baremetal: BAREMETAL_UPSCALER={spec}: expected 6 (the title's own), 7 (FidelityFX), 9 or 9-check"
         );
     }
     kind
+}
+
+/// The kind the title's picker returns for `BAREMETAL_UPSCALER=spec`: FidelityFX for MetalFX's
+/// upscale and check, which run after it (#745).
+fn upscaler_kind(spec: &str) -> Option<u32> {
+    let spec = spec.trim();
+    let kind = if matches!(spec, "9" | "9-check") { Some(7) } else { spec.parse().ok() };
+    kind.filter(|k| matches!(k, 6 | 7))
 }
 
 /// A place to change: its offset in the image and the bytes there
@@ -476,6 +481,18 @@ mod tests {
             series_s_720p: false,
         }
         .for_console(rosetta_series_s)
+    }
+
+    /// The MetalFX check (#745) runs the title's FidelityFX; other values are refused.
+    #[test]
+    fn the_metalfx_check_picks_fidelityfx() {
+        assert_eq!(upscaler_kind("6"), Some(6));
+        assert_eq!(upscaler_kind(" 7 "), Some(7));
+        assert_eq!(upscaler_kind("9-check"), Some(7));
+        assert_eq!(upscaler_kind("9"), Some(7));
+        for other in ["8", "99", "9check", "check", ""] {
+            assert_eq!(upscaler_kind(other), None, "{other}");
+        }
     }
 
     #[test]
