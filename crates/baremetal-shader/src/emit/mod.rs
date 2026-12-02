@@ -256,6 +256,8 @@ pub use rect::{CORNER_SHIFT as RECT_CORNER_SHIFT, rectangle_gs, right_angle};
 #[cfg(test)]
 mod export_tests;
 #[cfg(test)]
+mod fma_reference;
+#[cfg(test)]
 mod gfx_refusal_tests;
 #[cfg(test)]
 mod mask_tests;
