@@ -778,6 +778,61 @@ fn disassembly(words: &[u32]) -> String {
     }
 }
 
+/// What the generated programs exercised, so a generator change that stops
+/// producing a rule family fails the test instead of passing it emptily.
+#[derive(Debug, Default)]
+struct Coverage {
+    programs: usize,
+    divergent_ifs: usize,
+    else_arms: usize,
+    loops: usize,
+    barriers: usize,
+    writes: usize,
+    reads: usize,
+    /// Writes or reads whose partner word is in the other 32-lane half.
+    cross_half: usize,
+    atomics: usize,
+    shared_atomics: usize,
+    /// Which `DsOp`s were generated, by discriminant.
+    atomic_ops: [usize; 9],
+}
+
+impl Coverage {
+    fn add(&mut self, segs: &[Seg]) {
+        // Bit 5 of the mask moves a lane to the other half of its wave.
+        let cross = |place: &Place| matches!(place, Place::Wave(m) if m & 32 != 0);
+        for seg in segs {
+            match seg {
+                Seg::DsWrite(p) => {
+                    self.writes += 1;
+                    self.cross_half += usize::from(cross(p));
+                }
+                Seg::DsRead(p) => {
+                    self.reads += 1;
+                    self.cross_half += usize::from(cross(p));
+                }
+                Seg::DsAtomic(op, p) => {
+                    self.atomics += 1;
+                    self.atomic_ops[*op as usize] += 1;
+                    self.shared_atomics += usize::from(matches!(p, Place::Shared(_)));
+                }
+                Seg::Barrier => self.barriers += 1,
+                Seg::If { then, els, .. } => {
+                    self.divergent_ifs += 1;
+                    self.else_arms += usize::from(!els.is_empty());
+                    self.add(then);
+                    self.add(els);
+                }
+                Seg::Loop { body, .. } => {
+                    self.loops += 1;
+                    self.add(body);
+                }
+                Seg::MovV2(_) | Seg::Mix(..) | Seg::MovV4(_) => {}
+            }
+        }
+    }
+}
+
 /// One generated program through both value-checked lowerings and both
 /// host-wave arrival orders, against the reference.
 #[test]
@@ -790,11 +845,14 @@ fn generated_split_lds_programs_agree_with_the_console_semantics() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(48);
+    let mut coverage = Coverage::default();
     for case in 0..cases {
         // A per-case stream, so one failing case names its seed alone.
         let case_seed = seed ^ (case + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut rng = Rng(case_seed);
         let segs = gen_program(&mut rng);
+        coverage.programs += 1;
+        coverage.add(&segs);
         let words = render_program(&segs);
         let want = reference(&segs);
         if std::env::var("BAREMETAL_EQUIV_DUMP").is_ok() {
@@ -877,6 +935,33 @@ fn generated_split_lds_programs_agree_with_the_console_semantics() {
                 "{}",
                 failed(&format!("paired reverse={reverse}"), String::new())
             );
+        }
+    }
+    eprintln!("equivalence fuzzer coverage: {coverage:?}");
+    // With the default seed and case count every rule family must appear;
+    // `BAREMETAL_EQUIV_*` overrides may run fewer cases.
+    if std::env::var("BAREMETAL_EQUIV_SEED").is_err()
+        && std::env::var("BAREMETAL_EQUIV_CASES").is_err()
+    {
+        assert_eq!(coverage.programs, 48);
+        for (name, n) in [
+            ("divergent ifs", coverage.divergent_ifs),
+            ("else arms", coverage.else_arms),
+            ("per-lane loops", coverage.loops),
+            ("barriers", coverage.barriers),
+            ("ds writes", coverage.writes),
+            ("ds reads", coverage.reads),
+            ("cross-half accesses", coverage.cross_half),
+            ("ds atomics", coverage.atomics),
+            ("shared-word atomics", coverage.shared_atomics),
+        ] {
+            assert!(
+                n > 0,
+                "the generator no longer produces {name}: {coverage:?}"
+            );
+        }
+        for (op, n) in DsOp::ALL.iter().zip(coverage.atomic_ops) {
+            assert!(n > 0, "the generator no longer produces ds atomic {op:?}");
         }
     }
 }
