@@ -149,7 +149,7 @@ enum QuickHelp {
         explanation: "Lean caps host texture copies at 3 GiB and evicts cold ones (experimental, for 16 GB Macs; #623).",
         switchNames: ["BAREMETAL_METAL_TEXTURE_BUDGET_MB", "BAREMETAL_COLD_HEAP_EVICT"])
     static let upscaler = QuickRow(title: "Upscaler", symbol: "arrow.up.left.and.arrow.down.right",
-        explanation: "Baked into the lift: a change takes effect when this checkout is built again (#952). MetalFX is Series S only (#828).",
+        explanation: "Baked into the lift: a change takes effect when this checkout is built again. MetalFX is Series S only (#828).",
         switchNames: ["BAREMETAL_UPSCALER"])
     static let textureDetail = QuickRow(title: "Texture detail", symbol: "square.stack.3d.down.right",
         explanation: "Experimental: lighter skips the top level of textures 1024 wide or more; lightest also the next at 4096.",
