@@ -55,14 +55,62 @@ final class AppModel {
 
     func refreshBuilds() async {
         settings.loadPresets()
-        await builds.refresh(repository: settings.repository, worktreeRoot: settings.worktreeRoot)
+        if let repository = settings.usableRepository {
+            await builds.refresh(repository: repository, worktreeRoot: settings.worktreeRoot)
+        } else {
+            builds.builds = []
+        }
         loadSwitches()
     }
 
     /// The switch list of the selected build's checkout, else of the repository.
     func loadSwitches() {
-        let source = selectedBuild?.path ?? settings.repository
-        switches = SwitchCatalog.load(from: source)
+        let source = selectedBuild?.path ?? settings.usableRepository
+        switches = source.map { SwitchCatalog.load(from: $0) } ?? []
+    }
+
+    var cloningRepository = false
+    var repositoryMessage: String?
+    var needsRepository: Bool { !firstRunDemo && settings.usableRepository == nil }
+    var canChangeRepository: Bool { !cloningRepository && !builds.loading && builds.job == nil }
+
+    func chooseRepository() async {
+        guard canChangeRepository,
+              let folder = Panels.chooseFolder(message: "Choose your BareMetalVI clone…", start: settings.usableRepository)
+        else { return }
+        guard Repository.isCheckout(folder) else {
+            repositoryMessage = Repository.problem(at: folder)
+            return
+        }
+        await useRepository(folder)
+    }
+
+    func cloneRepository() async {
+        guard canChangeRepository else { return }
+        cloningRepository = true
+        repositoryMessage = nil
+        defer { cloningRepository = false }
+
+        let folder = Shell.home.appendingPathComponent("BareMetalVI", isDirectory: true)
+        let result = await Shell.run("/usr/bin/git", ["clone", Repository.remote, folder.path])
+        guard result.status == 0, Repository.isCheckout(folder) else {
+            let lastLine = result.output.split(whereSeparator: \.isNewline).last.map(String.init)
+            repositoryMessage = lastLine.map { "Could not clone BareMetalVI. \($0)" } ?? "Could not clone BareMetalVI."
+            return
+        }
+        await useRepository(folder)
+    }
+
+    private func useRepository(_ folder: URL) async {
+        repositoryMessage = nil
+        if settings.repository?.path != folder.path {
+            builds.builds = []
+            builds.branches = []
+            builds.pullRequests = []
+            builds.message = nil
+        }
+        settings.data.repository = folder.path
+        await refreshBuilds()
     }
 
     var buildHasMute: Bool { missingSwitches(["BAREMETAL_MUTE"]).isEmpty }
@@ -92,7 +140,7 @@ final class AppModel {
     }
 
     var availablePresets: [LauncherPreset] {
-        settings.presets.filter { missingSwitches($0.allSwitches(for: settings.data.runtime).keys).isEmpty }
+        settings.presets.filter { missingSwitches($0.allSwitches().keys).isEmpty }
     }
 
     var activePreset: LauncherPreset? {
@@ -180,22 +228,19 @@ final class AppModel {
     var launchProblem: LaunchProblem? {
         if firstRunDemo { return nil }
         guard !needsGameFolder else { return nil }
+        if needsRepository {
+            return LaunchProblem(text: "Set up the BareMetalVI repository.", page: .builds)
+        }
         guard let build = selectedBuild else {
             return LaunchProblem(text: builds.loading ? "Looking for builds…" : "No build yet.", page: builds.loading ? nil : .builds)
         }
-        let runtime = settings.data.runtime
-        if !build.supports(runtime) {
-            return LaunchProblem(text: runtime == .rosetta ? "This build has no x86_64 binary." :
-                                    (build.sourceSupportsArm64 ? "This build has no arm64 binary." : "This checkout has no arm64 path."),
+        if !build.isRunnable {
+            return LaunchProblem(text: build.sourceSupportsArm64 ? "This build has no arm64 binary." :
+                                    "This checkout predates the arm64 path: choose a newer build.",
                                  page: .builds)
         }
-        if runtime == .arm64 && !build.liftReady {
-            return LaunchProblem(text: "The recompiled title is missing: build this checkout for arm64.", page: .builds)
-        }
-        if runtime == .rosetta && settings.data.quick.quality == .performance
-            && effectiveSwitches["BAREMETAL_OUTPUT"] == QuickSettings.Quality.performance.output
-            && !missingSwitches(["BAREMETAL_UPSCALER"]).isEmpty {
-            return LaunchProblem(text: "Performance needs a build that can select the built-in upscaler at 720p.", page: .builds)
+        if !build.liftReady {
+            return LaunchProblem(text: "The lifted title is missing: build this checkout.", page: .builds)
         }
         return nil
     }
@@ -213,7 +258,7 @@ final class AppModel {
         try? FileManager.default.createDirectory(at: runtimeSettings, withIntermediateDirectories: true)
         try? data.quick.windowMode.rawValue.write(to: runtimeSettings.appendingPathComponent("WindowMode"), atomically: true, encoding: .utf8)
         runner.launch(.init(
-            build: build, runtime: data.runtime, gameFolder: folder, console: consoleLaunchArgument,
+            build: build, gameFolder: folder, console: consoleLaunchArgument,
             switches: effectiveSwitches, presetName: activePreset?.name ?? "Custom",
             protectGameFolder: data.protectGameFolder,
             captureEvery: data.captureWindow ? data.captureEvery : nil,

@@ -1,6 +1,6 @@
 # Working on BareMetalVI (for AI coding agents and humans)
 
-A console title running natively on Apple Silicon, named baremetal (the project grew out of the VIctory emulator). The game's x86-64 code runs in our own process under Rosetta. Its Windows/Xbox system calls are reimplemented in Rust (`crates/baremetal-hle`). Its Direct3D 12 work and GFX10 shaders go to Metal (`crates/baremetal-gpu`, `crates/baremetal-metal`, `crates/baremetal-shader`). Deep notes: `docs/native-host.md` (frozen: no new entries). Open problems are the repository's issues, ranked `P0` to `P2` and planned by milestone in `docs/ROADMAP.md`.
+A console title running natively on Apple Silicon, named baremetal (the project grew out of the VIctory emulator). The game's x86-64 code is lifted ahead of time and runs as recompiled arm64 code in our own process (no Rosetta). Its Windows/Xbox system calls are reimplemented in Rust (`crates/baremetal-hle`). Its Direct3D 12 work and GFX10 shaders go to Metal (`crates/baremetal-gpu`, `crates/baremetal-metal`, `crates/baremetal-shader`). Deep notes: `docs/native-host.md` (frozen: no new entries). Open problems are the repository's issues, ranked `P0` to `P2` and planned by milestone in `docs/ROADMAP.md`.
 
 The rules for merging, evidence, switches and docs are in [CONTRIBUTING.md](CONTRIBUTING.md), "Rules", and apply to you in full. This file adds the rules for agents, the GDK reference, and the commands.
 
@@ -22,7 +22,7 @@ The toolchain is pinned in `rust-toolchain.toml` (1.98.1). Put its own `bin` fir
 
 ```bash
 export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
-cargo build --release --target x86_64-apple-darwin -p baremetal
+cargo build --release -p baremetal
 ```
 
 No cross tools are needed. CI (`.github/workflows/ci-macos.yml`, GitHub-hosted runners) compiles every test target, lints the macOS target, runs the policy check and the tests that need no GPU. It runs the tests that need no GPU (the metal tests run in a non-required job and skip without the converter). Before opening a PR, run `tools/macos/verify.sh full`, or at least:
@@ -33,7 +33,7 @@ tools/macos/clippy-macos.sh
 cargo xtask policy
 ```
 
-and the tests of the crates you changed. The `baremetal-gpu` and `baremetal-metal` tests run natively on arm64 (no `--target`; under Rosetta they crash), one at a time (`-- --test-threads=1`, also the default through `RUST_TEST_THREADS` in `.cargo/config.toml`): in parallel, the GPU tests have hung a 16 GB Mac's GPU and panicked it (#20). Don't raise the thread count for them.
+and the tests of the crates you changed. The `baremetal-gpu` and `baremetal-metal` tests run natively on arm64, one at a time (`-- --test-threads=1`, also the default through `RUST_TEST_THREADS` in `.cargo/config.toml`): in parallel, the GPU tests have hung a 16 GB Mac's GPU and panicked it (#20). Don't raise the thread count for them.
 
 ## Running the game
 

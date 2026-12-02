@@ -49,15 +49,12 @@ struct QuickSettings: Codable, Equatable {
     var memory = Memory.standard
     var windowMode = WindowMode.windowed
 
-    /// The switches these settings set (the console and runtime are flags, set elsewhere).
-    func switches(for runtime: Runtime) -> [String: String] {
+    /// The switches these settings set (the console is a flag, set elsewhere).
+    func switches() -> [String: String] {
         var result: [String: String] = [:]
         if let output = quality.output {
             result["BAREMETAL_OUTPUT"] = output
             result["BAREMETAL_RENDER_SCALE"] = "1.0"
-        }
-        if quality == .performance && runtime == .rosetta {
-            result["BAREMETAL_UPSCALER"] = "6"
         }
         if rayTracing { result["BAREMETAL_BVH_BUILDER"] = "1" }
         if warmup == .fast { result["BAREMETAL_PREWARM_FIRST"] = "0" }
@@ -95,7 +92,7 @@ struct QuickRow {
 
 enum QuickHelp {
     static let quality = QuickRow(title: "Graphics", symbol: "photo.on.rectangle",
-        explanation: "Render at full scale (#680). On Rosetta, Performance selects the built-in upscaler because Series S FidelityFX requires 1080p.",
+        explanation: "Render at full scale (#680). The lift bakes in the upscaler (tools/macos/lift-all.sh).",
         switchNames: ["BAREMETAL_OUTPUT", "BAREMETAL_RENDER_SCALE"])
     static let rayTracing = QuickRow(title: "Ray tracing", symbol: "rays",
         explanation: "Experimental: runs the title's structure builder. The ambient light turns off and shaders are translated again.",
@@ -113,8 +110,6 @@ enum QuickHelp {
     static func console(label: String) -> QuickRow {
         QuickRow(title: "Console profile", symbol: "cpu", explanation: label, switchNames: [])
     }
-    static let runtime = QuickRow(title: "Runtime", symbol: "memorychip.fill",
-        explanation: "x86_64 under Rosetta, or arm64 on the recompiled title when the build has it.", switchNames: [])
     static let window = QuickRow(title: "Window", symbol: "macwindow",
         explanation: "Saved in the runtime's own settings (the same as run-native.sh --settings).", switchNames: [])
 }
@@ -159,14 +154,15 @@ struct LauncherPreset: Codable, Identifiable, Hashable {
     }
 
     /// Every switch the preset sets, with the simple settings' own.
-    func allSwitches(for runtime: Runtime) -> [String: String] {
-        quick.switches(for: runtime).merging(switches) { _, own in own }
+    func allSwitches() -> [String: String] {
+        quick.switches().merging(switches) { _, own in own }
     }
 
-    /// Reads apps/macos-launcher/presets/*.json of the repository (else of the launcher's own source).
-    static func shipped(repository: URL) -> [LauncherPreset] {
-        for root in [repository, Shell.builtFromRepository] {
-            let folder = root.appendingPathComponent("apps/macos-launcher/presets", isDirectory: true)
+    /// Prefer the selected checkout's presets and fall back to the app's packaged presets.
+    static func shipped(repository: URL?) -> [LauncherPreset] {
+        let checkoutPresets = repository?.appendingPathComponent("apps/macos-launcher/presets", isDirectory: true)
+        let packagedPresets = Bundle.main.resourceURL?.appendingPathComponent("presets", isDirectory: true)
+        for folder in [checkoutPresets, packagedPresets].compactMap({ $0 }) {
             guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { continue }
             let presets = files.filter { $0.pathExtension == "json" }.compactMap { url -> LauncherPreset? in
                 guard let data = try? Data(contentsOf: url), var preset = try? JSONDecoder().decode(LauncherPreset.self, from: data) else { return nil }

@@ -14,21 +14,30 @@ final class QuickTests: XCTestCase {
         XCTAssertEqual(data.launchSwitches["BAREMETAL_STATS_HUD"], "0")
     }
 
-    func testPerformanceSelectsTheBuiltInUpscalerOnRosetta() {
+    func testPerformanceLeavesTheUpscalerToTheLift() {
         var quick = QuickSettings()
         quick.quality = .performance
 
-        XCTAssertEqual(quick.switches(for: .rosetta), [
+        // lift-all.sh bakes the upscaler into the lifted title; a run never selects it.
+        XCTAssertEqual(quick.switches(), [
             "BAREMETAL_OUTPUT": "1280x720",
-            "BAREMETAL_RENDER_SCALE": "1.0",
-            "BAREMETAL_UPSCALER": "6"
+            "BAREMETAL_RENDER_SCALE": "1.0"
         ])
-        XCTAssertNil(quick.switches(for: .arm64)["BAREMETAL_UPSCALER"])
-
-        for quality in QuickSettings.Quality.allCases where quality != .performance {
+        for quality in QuickSettings.Quality.allCases {
             quick.quality = quality
-            XCTAssertNil(quick.switches(for: .rosetta)["BAREMETAL_UPSCALER"])
+            XCTAssertNil(quick.switches()["BAREMETAL_UPSCALER"])
         }
+    }
+
+    func testSettingsAndRunsFromRosettaLauncherBuildsStillLoad() throws {
+        // Launcher builds before #196 saved a runtime choice; it is ignored now.
+        let settings = try JSONDecoder().decode(SettingsData.self, from: Data(#"{"runtime":"rosetta","buildJobs":4}"#.utf8))
+        XCTAssertEqual(settings.buildJobs, 4)
+        let run = try JSONDecoder().decode(RunRecord.self, from: Data(#"""
+            {"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","buildName":"main","buildPath":"/tmp/main","commit":"abc1234",
+             "runtime":"rosetta","preset":"Play","started":0,"shotsPath":"/tmp/shots","switches":{}}
+            """#.utf8))
+        XCTAssertEqual(run.commit, "abc1234")
     }
 }
 

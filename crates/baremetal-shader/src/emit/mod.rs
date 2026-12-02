@@ -256,6 +256,8 @@ pub use rect::{CORNER_SHIFT as RECT_CORNER_SHIFT, rectangle_gs, right_angle};
 #[cfg(test)]
 mod export_tests;
 #[cfg(test)]
+mod fma_reference;
+#[cfg(test)]
 mod gfx_refusal_tests;
 #[cfg(test)]
 mod mask_tests;
@@ -282,6 +284,8 @@ mod wave;
 mod wave32_tests;
 #[cfg(test)]
 mod console_tests;
+#[cfg(test)]
+mod equiv_fuzz_tests;
 #[cfg(test)]
 mod synchronized_tests;
 #[cfg(test)]
@@ -867,6 +871,18 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, EmitFailure> {
+    // Every attempt below lowers `p` again (and lockstep its branch program), and each would
+    // prove the same demanded-lanes facts anew: the slowest refused programs spent most of
+    // their time there once #632's retry doubled the attempts (#814).
+    lower::share_proofs(p, st, res, || emit_attempts(c, native, p, st, io, res, options, keep, fit))
+}
+
+/// [`emit_kept`]'s attempts, in order.
+#[allow(clippy::too_many_arguments)]
+fn emit_attempts(
+    c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
+    io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
+) -> Result<HostShader, EmitFailure> {
     let local_atlas = options.particle_local_waves && options.wave32_host && is_particle_light_atlas(native);
     let options = Options {
         shadow_occlusion: options.bvh_no_hit
@@ -897,6 +913,13 @@ fn emit_kept(
             MADE_BARRIERS.set(if wins { lock_barriers } else { chain_barriers });
             return if wins { Ok(lock) } else { chain };
         }
+    }
+    if options.paired_waves
+        && lower::prefer_paired_hot(native)
+        && lockstep::fits(native, st, &options)
+        && let Ok(shader) = lockstep::retry(c, native, p, io, res, options, false)
+    {
+        return Ok(shader);
     }
     if paired_first(native, p, st, &options) {
         // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
@@ -987,11 +1010,20 @@ fn emit_retried(
 }
 
 fn retry_dead_lanes(emit: impl Fn() -> Result<HostShader, ShaderError>) -> Result<HostShader, EmitFailure> {
-    match emit() {
+    // Whether this attempt asks the proof's question, kept apart from an enclosing attempt's.
+    let outer = lower::DEAD_LANES_ASKED.replace(false);
+    let first = emit();
+    let asked = lower::DEAD_LANES_ASKED.get();
+    lower::DEAD_LANES_ASKED.set(outer || asked);
+    match first {
         // Refused for a descriptor dword with no host value: everything again with the
         // demanded-lanes proof (`lower::DEAD_LANES`), so what translated without it keeps its
-        // output. Still refused: the earlier reason.
-        Err(e @ ShaderError::Unsupported { what, .. }) if lower::no_host_value(what) && !lower::DEAD_LANES.get() => {
+        // output. Still refused: the earlier reason. Only where the first attempt asked the
+        // proof's question: otherwise the retry repeats it to the same refusal, at the cost of
+        // a second whole translation (the slowest refused programs took twice as long).
+        Err(e @ ShaderError::Unsupported { what, .. })
+            if asked && lower::no_host_value(what) && !lower::DEAD_LANES.get() =>
+        {
             lower::DEAD_LANES.set(true);
             let r = emit();
             lower::DEAD_LANES.set(false);
@@ -2071,6 +2103,7 @@ mod tests {
                 if lower::DEAD_LANES.get() {
                     Err(ShaderError::Unsupported { offset: 16, what })
                 } else {
+                    lower::DEAD_LANES_ASKED.set(true);
                     Err(first())
                 }
             }).unwrap_err();
@@ -2079,6 +2112,109 @@ mod tests {
             assert_eq!(failure.error, first());
             assert_eq!(failure.unmade_mask_join, unmade_mask_join);
         }
+    }
+
+    #[test]
+    fn dead_lane_retry_is_skipped_when_the_first_attempt_never_asked_the_proof() {
+        let attempts = std::cell::Cell::new(0);
+        let failure = retry_dead_lanes(|| {
+            attempts.set(attempts.get() + 1);
+            Err(ShaderError::Unsupported { offset: 4, what: "a descriptor read only as data" })
+        })
+        .unwrap_err();
+        assert_eq!(attempts.get(), 1, "a retry with nothing to prove repeats the same refusal");
+        assert_eq!(failure.error, ShaderError::Unsupported { offset: 4, what: "a descriptor read only as data" });
+        assert!(!failure.unmade_mask_join);
+        assert!(!lower::DEAD_LANES_ASKED.get());
+    }
+
+    #[test]
+    fn a_nested_attempt_keeps_the_enclosing_attempts_question() {
+        let inner = std::cell::Cell::new(0);
+        let outer = std::cell::Cell::new(0);
+        let _ = retry_dead_lanes(|| {
+            outer.set(outer.get() + 1);
+            if !lower::DEAD_LANES.get() {
+                lower::DEAD_LANES_ASKED.set(true);
+                // An inner translation that asks nothing must not clear the outer question.
+                let _ = retry_dead_lanes(|| {
+                    inner.set(inner.get() + 1);
+                    Err(ShaderError::Unsupported { offset: 8, what: "a descriptor read only as data" })
+                });
+            }
+            Err(ShaderError::Unsupported { offset: 4, what: "a descriptor read only as data" })
+        });
+        assert_eq!(inner.get(), 1);
+        assert_eq!(outer.get(), 2, "the outer attempt asked, so it is retried");
+        lower::DEAD_LANES_ASKED.set(false);
+    }
+
+    /// A tiny pixel program, its structure and its resources: what a proof scope is about.
+    fn proof_parts() -> (ir::Program, structure::Structured, resource::Resources) {
+        let words = [0x7E00_02F2u32, 0xF800_180F, 0, 0xBF81_0000];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &[], HwStage::Ps, Some(&st)).unwrap();
+        (p, st, res)
+    }
+
+    #[test]
+    fn a_lockstep_program_keeps_its_proofs_for_the_next_attempt_of_the_same_program() {
+        let (p, st, res) = proof_parts();
+        let (q, qst, _) = proof_parts();
+        assert_eq!(lower::proof_scope(), None);
+        lower::share_proofs(&p, &st, &res, || {
+            let outer = lower::owner_for_test(&p, &st, &res);
+            lower::share_derived_proofs(&p, 1, &q, &qst, &res, || {
+                assert_eq!(lower::proof_scope(), Some((lower::owner_for_test(&q, &qst, &res), 0, vec![])));
+                lower::note_proof(1);
+                lower::note_proof(2);
+            });
+            assert_eq!(lower::proof_scope(), Some((outer, 0, vec![1])), "kept under its tag");
+            // The next attempt builds the same lockstep program again and finds its answers;
+            // the other form (another tag) starts afresh.
+            lower::share_derived_proofs(&p, 1, &q, &qst, &res, || assert_eq!(lower::proof_scope().unwrap().1, 2));
+            lower::share_derived_proofs(&p, 0, &q, &qst, &res, || assert_eq!(lower::proof_scope().unwrap().1, 0));
+            assert_eq!(lower::proof_scope(), Some((outer, 0, vec![0, 1])));
+        });
+        assert_eq!(lower::proof_scope(), None, "the scope ends with emit_kept");
+    }
+
+    #[test]
+    fn a_program_derived_from_another_source_shares_nothing_with_the_scope() {
+        let (p, st, res) = proof_parts();
+        let (other, _, ores) = proof_parts();
+        let (q, qst, _) = proof_parts();
+        lower::share_proofs(&p, &st, &res, || {
+            let outer = lower::owner_for_test(&p, &st, &res);
+            lower::note_proof(7);
+            for (source, r) in [(&other, &res), (&p, &ores)] {
+                lower::share_derived_proofs(source, 1, &q, &qst, r, || {
+                    assert_eq!(lower::proof_scope().unwrap().1, 0);
+                    lower::note_proof(1);
+                });
+                assert_eq!(lower::proof_scope(), Some((outer, 1, vec![])), "nothing kept for another source");
+            }
+        });
+    }
+
+    #[test]
+    fn a_panicking_attempt_puts_the_enclosing_scope_back() {
+        let (p, st, res) = proof_parts();
+        let (q, qst, _) = proof_parts();
+        lower::share_proofs(&p, &st, &res, || {
+            let outer = lower::owner_for_test(&p, &st, &res);
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                lower::share_derived_proofs(&p, 1, &q, &qst, &res, || {
+                    lower::note_proof(1);
+                    panic!("an attempt panics");
+                })
+            }));
+            assert!(caught.is_err());
+            assert_eq!(lower::proof_scope(), Some((outer, 0, vec![1])));
+        });
+        assert_eq!(lower::proof_scope(), None);
     }
 
     /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.

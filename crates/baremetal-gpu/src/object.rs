@@ -74,8 +74,8 @@ pub(crate) type This = *const Object;
 /// first slot, where [`expose`] finds them from an object.
 #[repr(C)]
 pub(crate) struct Table<const N: usize> {
-    /// What the bridge calls the interface (`list`, `queue`): the
-    /// `BAREMETAL_PROFILE` and traced-call lines print `list!0x230`.
+    /// What the bridge calls the interface (`list`, `queue`): its log
+    /// lines print `list!0x230`.
     area: &'static str,
     len: usize,
     pub f: [*const (); N],
@@ -132,31 +132,23 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
     hr
 }
 
-/// How objects reach title code that is not the host's own ABI (the native macOS path: title code
-/// is Windows x64, ours System V). Set once by the app; without it objects are called as they are.
+/// How objects reach title code that is not the host's own code (the native macOS path: title code
+/// is recompiled Windows x64 code). Set once by the app; without it objects are called as they are.
 pub struct Bridge {
-    /// Whether a method table is already a bridged copy (`baremetal_loader::native::is_bridged`).
+    /// Whether a method table is already a bridged copy.
     pub is_bridged: fn(table: *const *const ()) -> bool,
-    /// The bridged copy of a method table, if it has one (`baremetal_loader::native::bridged_copy_of`).
+    /// The bridged copy of a method table, if it has one.
     pub copy_of: fn(raw: *const *const ()) -> Option<*const *const ()>,
     /// Gives the object at `this` (first word: its method table of `len` slots) a table the
-    /// title can call, in place (`baremetal_loader::native::expose_object`).
+    /// title can call, in place.
     pub expose: unsafe fn(this: *const (), len: usize, area: &'static str),
-    /// Declares that the function at the address takes floats in the Windows registers
-    /// (`baremetal_loader::native::declare_win64`).
-    pub declare_win64: fn(usize),
 }
 
 static BRIDGE: std::sync::OnceLock<Bridge> = std::sync::OnceLock::new();
 
-/// Installs the bridge and declares our `extern "efiapi"` methods to it. Before the title runs.
+/// Installs the bridge. Before the title runs; the first call wins.
 pub fn set_bridge(bridge: Bridge) {
-    let declare = bridge.declare_win64;
-    if BRIDGE.set(bridge).is_ok() {
-        for f in crate::list::win64_methods() {
-            declare(f);
-        }
-    }
+    let _ = BRIDGE.set(bridge);
 }
 
 /// Signatures (in `baremetal-rt`'s notation: `i` integer, `d` double, `f` float, `>`, result) of the methods
@@ -534,7 +526,7 @@ mod tests {
     use super::*;
 
     /// The bridge reads each table's length and interface name from its header, whatever its
-    /// size, so traced calls and `BAREMETAL_PROFILE` keys say `device!0x230`, not `d3d12!0x230`.
+    /// size, so its log lines say `device!0x230`, not `d3d12!0x230`.
     #[test]
     fn tables_name_their_interface() {
         static SMALL: Table<7> = Table::new("small", [std::ptr::null(); 7]);

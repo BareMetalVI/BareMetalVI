@@ -53,6 +53,20 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
 4. Tests that need real files take their paths from environment variables
    and skip when unset. They assert on properties, never on snapshots.
 
+## Banned terms
+
+`cargo xtask policy` also fails when a file's text or path names the title,
+its executable, its publisher, its characters or its places. The list in
+`xtask/src/terms.rs` holds salted BLAKE3 hashes only, and a hit is reported
+by hash: a file whose path holds a term is shown by its number in the
+listing the message names (`git ls-files ... | sort -u | sed -n <N>p` finds
+it). Case, punctuation, `_`, `-` and a comment line break between the words
+of a term do not hide it, and a term glued into a longer name is caught.
+
+To add a term, run `cargo xtask policy --hash-term "<term>"` and paste the
+line it prints into `BANNED`. The term itself never goes into the repository,
+an issue or a pull request.
+
 ## If something slips through
 
 A follow-up commit is not enough. Rewrite history

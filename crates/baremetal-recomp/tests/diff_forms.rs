@@ -296,8 +296,8 @@ fn snippet(bytes: Vec<u8>, flag_mask: u32) -> impl Fn(&mut CodeAssembler, &mut E
             a.push(r)?;
         }
         a.sub(rsp, 0xc8)?;
-        for i in 6..16 {
-            a.vmovups(xmmword_ptr(rsp + 0x20 + 16 * (i - 6)), xm[i])?;
+        for (i, &reg) in xm[6..].iter().enumerate() {
+            a.vmovups(xmmword_ptr(rsp + 0x20 + 16 * i as i32), reg)?;
         }
         a.mov(r15, r8)?;
         // Inputs: slot j mixes a (rcx) and b (rdx); the first four are the values themselves, so edge values survive.
@@ -353,8 +353,8 @@ fn snippet(bytes: Vec<u8>, flag_mask: u32) -> impl Fn(&mut CodeAssembler, &mut E
         a.mov(rax, qword_ptr(r15 + 0x3c8))?;
         a.push(rax)?;
         a.popfq()?;
-        for i in 0..16 {
-            a.vmovups(ym[i], ymmword_ptr(r15 + 0x500 + 32 * i as i32))?;
+        for (i, &reg) in ym.iter().enumerate() {
+            a.vmovups(reg, ymmword_ptr(r15 + 0x500 + 32 * i as i32))?;
         }
         a.lea(r14, qword_ptr(r15 + 0x340))?;
         for i in [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13] {
@@ -367,11 +367,11 @@ fn snippet(bytes: Vec<u8>, flag_mask: u32) -> impl Fn(&mut CodeAssembler, &mut E
         for i in [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13] {
             a.mov(qword_ptr(r15 + 8 * i as i32), g[i])?;
         }
-        for i in 0..16 {
-            a.vmovups(ymmword_ptr(r15 + 0x100 + 32 * i as i32), ym[i])?;
+        for (i, &reg) in ym.iter().enumerate() {
+            a.vmovups(ymmword_ptr(r15 + 0x100 + 32 * i as i32), reg)?;
         }
-        for i in 6..16 {
-            a.vmovups(xm[i], xmmword_ptr(rsp + 0x20 + 16 * (i as i32 - 6)))?;
+        for (i, &reg) in xm[6..].iter().enumerate() {
+            a.vmovups(reg, xmmword_ptr(rsp + 0x20 + 16 * i as i32))?;
         }
         a.add(rsp, 0xc8)?;
         for r in [r15, r14, r13, r12, rsi, rdi, rbp, rbx] {
@@ -529,7 +529,6 @@ fn every_supported_instruction_form_matches_x86() {
     // Enumerate, encode, and keep what the lifter takes.
     let mut forms: Vec<Form> = vec![];
     let mut unsupported: BTreeMap<String, usize> = BTreeMap::new();
-    let mut tried_codes = 0usize;
     let info = InstructionInfoFactory::new();
     let ctx_funcs = |bytes: &[u8]| -> Result<(), String> {
         // Lift the snippet alone: `lift_function` says whether the form is supported.
@@ -555,13 +554,12 @@ fn every_supported_instruction_form_matches_x86() {
         if !pick.is_empty() && !pick.iter().any(|p| mnemonic.contains(p.as_str())) {
             continue;
         }
-        if let Some(l) = &list {
-            if !l.contains(&format!("{code:?}")) {
-                continue;
-            }
+        if let Some(l) = &list
+            && !l.contains(&format!("{code:?}"))
+        {
+            continue;
         }
         for (v, imm, ins) in forms_of(code) {
-            tried_codes += 1;
             let Some(bytes) = encode(&ins) else { continue };
             let undefined = ins.rflags_undefined();
             let mut mask = 0x8d5u32 & !0x10; // OF SF ZF CF PF, never AF

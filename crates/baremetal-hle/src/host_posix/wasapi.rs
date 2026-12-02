@@ -29,7 +29,7 @@ use baremetal_gpu::clock;
 use super::coreaudio::{self, Opener, Output};
 use super::lock;
 use super::mixer::{self, Format};
-use super::xaudio2::{parse_format, table};
+use super::xaudio2::{MethodTable, parse_format, table};
 
 mod spatial;
 
@@ -414,7 +414,7 @@ struct Simple {
     iid: [u8; 16],
 }
 
-fn simple(vtable: &'static LazyLock<Vec<usize>>, iid: [u8; 16]) -> *mut Simple {
+fn simple(vtable: &'static MethodTable, iid: [u8; 16]) -> *mut Simple {
     leak(Simple { vtable: vtable.as_ptr(), refs: AtomicU32::new(1), iid })
 }
 
@@ -422,7 +422,7 @@ macro_rules! methods {
     ($($f:path),* $(,)?) => { [$(crate::fn_addr!($f)),*] };
 }
 
-static ENUMERATOR: LazyLock<Vec<usize>> = LazyLock::new(|| {
+static ENUMERATOR: LazyLock<MethodTable> = LazyLock::new(|| {
     table(&methods![
         simple_query,
         simple_add_ref,
@@ -434,7 +434,7 @@ static ENUMERATOR: LazyLock<Vec<usize>> = LazyLock::new(|| {
         register_notification,
     ])
 });
-static DEVICE: LazyLock<Vec<usize>> = LazyLock::new(|| {
+static DEVICE: LazyLock<MethodTable> = LazyLock::new(|| {
     table(&methods![
         simple_query,
         simple_add_ref,
@@ -445,7 +445,7 @@ static DEVICE: LazyLock<Vec<usize>> = LazyLock::new(|| {
         device_state,
     ])
 });
-static COLLECTION: LazyLock<Vec<usize>> = LazyLock::new(|| {
+static COLLECTION: LazyLock<MethodTable> = LazyLock::new(|| {
     table(&methods![
         simple_query,
         simple_add_ref,
@@ -454,7 +454,7 @@ static COLLECTION: LazyLock<Vec<usize>> = LazyLock::new(|| {
         collection_item
     ])
 });
-static EMPTY_COLLECTION: LazyLock<Vec<usize>> = LazyLock::new(|| {
+static EMPTY_COLLECTION: LazyLock<MethodTable> = LazyLock::new(|| {
     table(&methods![
         simple_query,
         simple_add_ref,
@@ -463,7 +463,7 @@ static EMPTY_COLLECTION: LazyLock<Vec<usize>> = LazyLock::new(|| {
         empty_collection_item
     ])
 });
-static PROPERTIES: LazyLock<Vec<usize>> = LazyLock::new(|| {
+static PROPERTIES: LazyLock<MethodTable> = LazyLock::new(|| {
     table(&methods![
         simple_query,
         simple_add_ref,
@@ -736,7 +736,7 @@ struct Client {
     active: Mutex<Option<Active>>,
 }
 
-static CLIENT: LazyLock<Vec<usize>> = LazyLock::new(|| {
+static CLIENT: LazyLock<MethodTable> = LazyLock::new(|| {
     table(&methods![
         client_query,
         client_add_ref,
@@ -764,10 +764,10 @@ static CLIENT: LazyLock<Vec<usize>> = LazyLock::new(|| {
     ])
 });
 
-static RENDER: LazyLock<Vec<usize>> = LazyLock::new(|| {
+static RENDER: LazyLock<MethodTable> = LazyLock::new(|| {
     table(&methods![sub_query, sub_add_ref, sub_release, render_get_buffer, render_release_buffer])
 });
-static CLOCK: LazyLock<Vec<usize>> = LazyLock::new(|| {
+static CLOCK: LazyLock<MethodTable> = LazyLock::new(|| {
     table(&methods![
         sub_query,
         sub_add_ref,

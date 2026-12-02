@@ -192,8 +192,7 @@ fn take_pool_id(id: usize) {
 
 impl Pool {
     fn new(h: &Host, pages: usize) -> Pool {
-        // Tests assume at least 16 KiB per page (e.g. offsets 16384, 32768); under x86_64
-        // Rosetta `page_size()` reports 4 KiB, so clamp the unit to at least 16 KiB.
+        // Tests assume at least 16 KiB per page (e.g. offsets 16384, 32768).
         let mem = Alias::new(pages * page_size().max(16384)).unwrap();
         let info = PoolInfo {
             id: 1,
@@ -247,7 +246,7 @@ unsafe extern "C" {
 /// Title pages made of pool pages in any order, mapped for real at a title address of this
 /// process (as the title maps its physical pages), and registered with the host's pool table.
 /// The range starts on a multiple of 64 KiB, as a title's reservations do (`VirtualAlloc`'s
-/// granularity in `baremetal-hle`): a plain `mach_vm_allocate` is aligned only to 4 KiB under
+/// granularity in `baremetal-hle`): a plain `mach_vm_allocate` was aligned only to 4 KiB under
 /// Rosetta, and the host's 16 KiB wraps (`alias_range`) of a range starting or ending off
 /// 16 KiB reach past its pages: a test then read the pool linearly in about half its runs (#148).
 struct TitlePages {

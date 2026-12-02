@@ -340,6 +340,24 @@ impl Module {
         }
     }
 
+    /// Bits of an f32 constant or a direct bitcast of an i32 constant.
+    pub fn f32_bits(&self, v: V) -> Option<u32> {
+        if self.types[self.type_of(v).0 as usize] != TypeDef::Float {
+            return None;
+        }
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, input) => self.int_value(input).map(|n| n as u32),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

@@ -81,25 +81,13 @@ These frozen notes are organized by topic. The links in this index preserve the 
 
 [Mapping (`native::image`, any macOS host)](native-host-platform.md#mapping-nativeimage-any-macos-host)
 
-<a name="teb-and-gs-under-rosetta-nativeteb"></a>
-
-[TEB and GS under Rosetta (`native::teb`)](native-host-platform.md#teb-and-gs-under-rosetta-nativeteb)
-
 <a name="static-tls"></a>
 
 [Static TLS](native-host-platform.md#static-tls)
 
-<a name="the-calling-convention-bridge-nativebridge"></a>
-
-[The calling-convention bridge (`native::bridge`)](native-host-platform.md#the-calling-convention-bridge-nativebridge)
-
 <a name="imports-and-the-hle"></a>
 
 [Imports and the HLE](native-host-platform.md#imports-and-the-hle)
-
-<a name="load-time-patching-of-rosetta-cache-line-loops-110"></a>
-
-[Load-time patching of Rosetta cache-line loops (#110)](native-host-platform.md#load-time-patching-of-rosetta-cache-line-loops-110)
 
 <a name="lockstep-refused-one-wave-compute-on-a-32-lane-host"></a>
 

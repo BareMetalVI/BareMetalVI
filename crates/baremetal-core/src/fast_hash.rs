@@ -5,7 +5,6 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 
 pub type HashMap<K, V> = std::collections::HashMap<K, V, CacheBuildHasher>;
-pub type HashSet<K> = std::collections::HashSet<K, CacheBuildHasher>;
 
 #[derive(Clone)]
 pub enum CacheBuildHasher {
@@ -16,7 +15,7 @@ pub enum CacheBuildHasher {
 impl Default for CacheBuildHasher {
     fn default() -> Self {
         static FAST: OnceLock<bool> = OnceLock::new();
-        if *FAST.get_or_init(|| crate::switches::FAST_HASH.var().as_deref() == Ok("1")) {
+        if *FAST.get_or_init(|| crate::switches::FAST_HASH.on()) {
             Self::Fast
         } else {
             Self::Standard(RandomState::new())

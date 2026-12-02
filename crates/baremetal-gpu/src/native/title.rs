@@ -21,6 +21,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use baremetal_backend::resources::{Format, GraphicsBackend, PresentBackend};
+use baremetal_core::frame_overlap::{self, Lease};
 #[cfg(target_os = "macos")]
 use baremetal_metal::frame_time::{Metric, Timer};
 
@@ -73,6 +74,8 @@ pub struct TitleList<B: GraphicsBackend> {
     /// List-local root tables, heaps, and cached draw/dispatch commands recorded without `TITLE`.
     #[cfg(target_os = "macos")]
     pub(crate) fast: super::list_local::FastState<B>,
+    #[cfg(target_os = "macos")]
+    pub(super) packet_epoch: u64,
 }
 
 /// The formats of a draw's bound colour and depth targets.
@@ -97,6 +100,8 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             target_keys: Vec::new(),
             #[cfg(target_os = "macos")]
             fast: super::list_local::FastState::default(),
+            #[cfg(target_os = "macos")]
+            packet_epoch: 0,
         }
     }
 }
@@ -106,7 +111,20 @@ impl<B: GraphicsBackend> TitleList<B> {
     pub fn reset(&mut self) {
         #[cfg(target_os = "macos")]
         super::metalfx::forget(std::ptr::from_ref(self) as usize);
+        #[cfg(target_os = "macos")]
+        let epoch = self.packet_epoch.wrapping_add(1);
         *self = TitleList::default();
+        #[cfg(target_os = "macos")]
+        { self.packet_epoch = epoch; }
+    }
+
+    /// The list-local reset returns its previous recording for retirement under TITLE.
+    #[cfg(target_os = "macos")]
+    pub(super) fn retire_recording(&mut self) -> Self {
+        super::metalfx::forget(std::ptr::from_ref(self) as usize);
+        let old = std::mem::take(self);
+        self.packet_epoch = old.packet_epoch.wrapping_add(1);
+        old
     }
 
     /// A wait recorded at the current position: at the start of the segment if it has no commands
@@ -256,7 +274,7 @@ enum QueuedAction<B: PresentBackend + super::host::DescriptorBackend> {
     /// [`Title::make_unmade`] makes both, it holds its queue as a refused Signal does, and is never
     /// dropped: every waiter on the value would wait forever (#486, #532).
     Unmade(usize, usize, u64, u64),
-    Present(Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>),
+    Present(Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>, Option<Lease>),
 }
 
 /// Queue Signals and Waits, and CPU Signals, whose queue or fence the backend could not make
@@ -797,7 +815,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.held.push(queue, Item::Segment(Rc::new(list), waits));
         }
         // After the lists: what they wrote into objects that placed views of other formats read.
-        if let Some(copies) = self.alias_copy_list() {
+        if let Some(mut copies) = self.alias_copy_list() {
+            copies.frame_leases = frame_overlap::submission_leases(0);
             self.stats.segments += 1;
             self.held.push(queue, Item::Segment(Rc::new(copies), Vec::new()));
         }
@@ -1060,9 +1079,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if let Some((f, v)) = &epoch_sig {
                 signals.push((&**f, *v));
             }
-            match host.execute(&q, &refs, &[], &signals) {
+            let leases = if frame_overlap::mode() == frame_overlap::Mode::Off {
+                Vec::new()
+            } else {
+                lists.iter().flat_map(|l| l.frame_leases.iter().cloned()).collect()
+            };
+            match frame_overlap::encode(leases.clone(), || host.execute(&q, &refs, &[], &signals)) {
                 Ok(()) => {
-                    back.submitted(host, textures, ours);
+                    back.submitted(host, textures, ours, leases);
                     if let Some(named) = executed_named {
                         *gpu_epoch += 1;
                         let epoch = *gpu_epoch;
@@ -1112,9 +1136,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         return false;
                     }
                 }
-                Some(QueuedAction::Present(queue, surface, planes)) => {
+                Some(QueuedAction::Present(queue, surface, planes, lease)) => {
                     let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
-                    match host.backend.try_present(queue, surface, &planes) {
+                    match frame_overlap::encode(lease.iter().cloned().collect(), || {
+                        host.backend.try_present(queue, surface, &planes)
+                    }) {
                         Ok(false) => return false,
                         Ok(true) => {}
                         Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
@@ -1218,7 +1244,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// work: the first under the others, each later one blended over by its alpha.
     /// `Ok(true)` means accepted (possibly deferred); deferred errors are logged by pump.
     /// `Ok(false)` when there is no surface or the title has none of these textures.
-    pub fn present(&mut self, queue: usize, keys: &[usize]) -> Result<bool, String> {
+    pub(super) fn present(
+        &mut self, queue: usize, keys: &[usize], lease: Option<Lease>,
+    ) -> Result<bool, String> {
         self.pump();
         if self.surface.is_none() {
             return Ok(false);
@@ -1231,7 +1259,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if let Some(surface) = &self.surface {
             let n = self.next_action;
             self.next_action += 1;
-            self.actions.insert(n, QueuedAction::Present(q, surface.clone(), tex));
+            self.actions.insert(n, QueuedAction::Present(q, surface.clone(), tex, lease));
             self.held.push(queue, Item::Signal(n, 0));
         }
         self.pump();

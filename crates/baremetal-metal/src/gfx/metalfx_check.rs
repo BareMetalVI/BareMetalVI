@@ -321,7 +321,7 @@ pub(super) fn rgb9e5(w: u32) -> [f32; 3] {
 fn difference(fsr: &[u32], metalfx: &[u16]) -> (f64, u32) {
     let tone = |x: f32| f64::from(x.max(0.0) / (1.0 + x.max(0.0)));
     let (mut sum, mut n, mut nans) = (0.0, 0u64, 0);
-    for (&f, m) in fsr.iter().zip(metalfx.chunks_exact(4)) {
+    for (&f, m) in fsr.iter().zip(metalfx.as_chunks::<4>().0) {
         let (f, m) = (rgb9e5(f), [half(m[0]), half(m[1]), half(m[2])]);
         if m.iter().any(|v| !v.is_finite()) {
             nans += 1;
@@ -338,7 +338,7 @@ fn difference(fsr: &[u32], metalfx: &[u16]) -> (f64, u32) {
 /// pixels and under 4 (a vector too long for its pixel, as in #14, shows in the first).
 fn motion_stats(rg: &[u16]) -> (f32, [f32; 2], f32, f32, f32) {
     let (mut marked, mut sum, mut max, mut n, mut far, mut near) = (0, [0f64; 2], 0f32, 0, 0, 0);
-    for v in rg.chunks_exact(2) {
+    for v in rg.as_chunks::<2>().0 {
         let [x, y] = [half(v[0]), half(v[1])];
         if x <= MOTION_MARKER || y <= MOTION_MARKER {
             marked += 1;

@@ -66,6 +66,9 @@ pub enum Atom {
     Constant(u64),
 }
 
+/// One literal of a conjunction [`Bools::meet_bounded`] is asked about: a node and its polarity.
+type Literal = (Bool, bool);
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {
@@ -78,7 +81,13 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// [`Bools::meet_bounded`]'s answers by question: nodes are only ever added, so an answer
+    /// stays true for the table. The demanded-lanes proofs ask the same facts again and again.
+    meets: std::cell::RefCell<Map<(Vec<Literal>, usize), bool>>,
 }
+
+/// Answers [`Bools::meets`] keeps before it starts again, so its memory stays bounded.
+const MEETS_KEPT: usize = 1 << 16;
 
 /// The tables below have small integer keys; SipHash dominated run time. The
 /// emitter's tables (`emit::lower`, `emit::bitcode`) use the same hasher.
@@ -172,6 +181,7 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            meets: Default::default(),
         }
     }
 
@@ -308,8 +318,18 @@ impl Bools {
 
     /// Like [`Self::meet`], but gives up conservatively (`true`) after at most `limit` splits.
     pub fn meet_bounded(&self, all: &[(Bool, bool)], limit: usize) -> bool {
+        let key = (all.to_vec(), limit);
+        if let Some(&known) = self.meets.borrow().get(&key) {
+            return known;
+        }
         let mut budget = limit.min(MAX_MEET);
-        self.meet_in(all.to_vec(), &mut budget, &mut HashSet::new())
+        let met = self.meet_in(all.to_vec(), &mut budget, &mut Set::default());
+        let mut meets = self.meets.borrow_mut();
+        if meets.len() >= MEETS_KEPT {
+            meets.clear();
+        }
+        meets.insert(key, met);
+        met
     }
 
     /// `refuted`: conditions no lane meets, so a split reaching them again
@@ -318,7 +338,7 @@ impl Bools {
         &self,
         mut all: Vec<(Bool, bool)>,
         budget: &mut usize,
-        refuted: &mut HashSet<Vec<(Bool, bool)>>,
+        refuted: &mut Set<Vec<(Bool, bool)>>,
     ) -> bool {
         let fails = |&(b, holds): &(Bool, bool)| b == if holds { Bool::FALSE } else { Bool::TRUE };
         if all.iter().any(fails) {

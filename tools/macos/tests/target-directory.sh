@@ -2,6 +2,10 @@
 # Game-free regressions using real Cargo configuration and stock macOS Bash 3.2.
 # Run: /bin/bash tools/macos/tests/target-directory.sh
 set -euo pipefail
+# The cases below set a variable in front of a call (`VAR=1 run_script ...`) and expect
+# it to end with the call. A shell in POSIX mode keeps it instead, so the next launch
+# inherits it (POSIXLY_CORRECT=1 set, or bash invoked with --posix or as sh).
+set +o posix
 scripts=$(cd "$(dirname "$0")/.." && pwd)
 sysroot=$(rustc --print sysroot)
 real_cargo="$sysroot/bin/cargo"
@@ -41,17 +45,21 @@ FIXTURE
   printf 'not a game\n' > "$input"
   printf '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n' > "$repo/Cargo.toml"
   printf 'fn main() {}\n' > "$repo/src/main.rs"
+  # A finished lift (lift-all.sh writes .inputs last) in run-native.sh's default folder.
+  lift="$HOME/Library/Application Support/BareMetalVI Launcher/lift/${repo//\//_}"
+  mkdir -p "$lift"
+  : > "$lift/.inputs"
   cd "$root"
 }
 
 fixture() {
-  mkdir -p "$1/x86_64-apple-darwin/release"
-  cat > "$1/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+  mkdir -p "$1/release"
+  cat > "$1/release/baremetal" <<'FIXTURE'
 #!/bin/bash
 printf '%s\n' "$0" "$@" > "$RECORD"
 exit "${CHILD_STATUS:-0}"
 FIXTURE
-  chmod +x "$1/x86_64-apple-darwin/release/baremetal"
+  chmod +x "$1/release/baremetal"
 }
 
 configure() {
@@ -71,8 +79,8 @@ launch() {
   fixture "$target"
   run_script run-native.sh --console series-x "$@" "$input"
   [[ "$rc" == "${CHILD_STATUS:-0}" ]] || fail "child status: $rc"
-  /usr/bin/plutil -lint "$target/x86_64-apple-darwin/release/baremetal.app/Contents/Info.plist" >/dev/null || fail "invalid Info.plist"
-  printf '%s\n' "$target/x86_64-apple-darwin/release/baremetal.app/Contents/MacOS/baremetal" run --execute --console series-x "$@" --unimplemented zero "$input" > "$root/expected"
+  /usr/bin/plutil -lint "$target/release/baremetal.app/Contents/Info.plist" >/dev/null || fail "invalid Info.plist"
+  printf '%s\n' "$target/release/baremetal.app/Contents/MacOS/baremetal" run --execute --console series-x "$@" --unimplemented zero "$input" > "$root/expected"
   cmp "$RECORD" "$root/expected" || fail "wrong executable or arguments"
 }
 
@@ -104,7 +112,7 @@ test_invalid_run_options() {
 test_decimal_seconds() {
   fixture "$default"
   # Give the timer a bounded child to stop and record its requested duration.
-  printf '#!/bin/bash\nexec /bin/sleep 2\n' > "$default/x86_64-apple-darwin/release/baremetal"
+  printf '#!/bin/bash\nexec /bin/sleep 2\n' > "$default/release/baremetal"
   printf '#!/bin/bash\necho "$1" > "$RECORD"\n' > "$bin_dir/sleep"
   chmod +x "$bin_dir/sleep"
   run_script run-native.sh --seconds 08 "$input"
@@ -147,15 +155,15 @@ test_project() {
 test_missing() {
   configure "$CARGO_HOME" "$shared"
   reject_launch
-  contains "$shared/x86_64-apple-darwin/release/baremetal"
+  contains "$shared/release/baremetal"
   contains 'native-setup.sh'
 }
 test_not_executable() {
   configure "$CARGO_HOME" "$shared"
   fixture "$shared"
-  chmod -x "$shared/x86_64-apple-darwin/release/baremetal"
+  chmod -x "$shared/release/baremetal"
   reject_launch
-  contains "$shared/x86_64-apple-darwin/release/baremetal"
+  contains "$shared/release/baremetal"
   contains 'native-setup.sh'
 }
 test_invalid_config() {
@@ -190,8 +198,7 @@ STUB
 #!/bin/bash
 if [[ "$1" == -m ]]; then echo arm64; else echo Darwin; fi
 STUB
-  printf '#!/bin/bash\nexit 0\n' > "$bin_dir/arch"
-  cp "$bin_dir/arch" "$bin_dir/xcode-select"
+  printf '#!/bin/bash\nexit 0\n' > "$bin_dir/xcode-select"
   cat > "$TEST_SYSROOT/bin/cargo" <<'STUB'
 #!/bin/bash
 if [[ "$1" == build ]]; then
@@ -207,8 +214,8 @@ test_setup() {
   configure "$CARGO_HOME" "$shared"
   run_script native-setup.sh
   [[ "$rc" == 0 ]] || fail "setup failed"
-  contains "built $shared/x86_64-apple-darwin/release/baremetal"
-  printf '%s\n' build --release --target x86_64-apple-darwin -p baremetal > "$root/expected"
+  contains "built $shared/release/baremetal"
+  printf '%s\n' build --release -p baremetal > "$root/expected"
   cmp "$RECORD" "$root/expected" || fail "build arguments changed"
   launch "$shared"
 }
@@ -248,7 +255,7 @@ setup_with_rustup_in() {
   run_script native-setup.sh
   [[ "$rc" == 0 ]] || fail "setup failed"
   contains "rustup is in $1 but not on your PATH"
-  contains "built $shared/x86_64-apple-darwin/release/baremetal"
+  contains "built $shared/release/baremetal"
 }
 test_setup_rustup_in_cargo_home() { setup_with_rustup_in "$CARGO_HOME/bin"; }
 test_setup_rustup_in_homebrew() { setup_with_rustup_in "$HOME/homebrew/opt/rustup/bin"; }
@@ -278,21 +285,21 @@ test_launch_without_cargo() {
 }
 test_game_mode_bundle() {
   launch "$default"
-  local plist="$default/x86_64-apple-darwin/release/baremetal.app/Contents/Info.plist"
+  local plist="$default/release/baremetal.app/Contents/Info.plist"
   [[ $(/usr/bin/plutil -extract LSApplicationCategoryType raw -o - "$plist") == "public.app-category.games" ]] || fail "wrong category"
   [[ $(/usr/bin/plutil -extract LSSupportsGameMode raw -o - "$plist") == "true" ]] || fail "Game Mode not enabled"
   [[ $(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$plist") == "baremetal" ]] || fail "wrong bundle executable"
   [[ $(/usr/bin/plutil -extract CFBundleName raw -o - "$plist") == "baremetal" ]] || fail "wrong bundle name"
   # Rebuilding baremetal refreshes the staged bundle copy on the next run.
-  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'UPDATED'
+  cat > "$default/release/baremetal" <<'UPDATED'
 #!/bin/bash
 printf 'updated:%s\n' "$0" > "$RECORD"
 exit 0
 UPDATED
-  chmod +x "$default/x86_64-apple-darwin/release/baremetal"
+  chmod +x "$default/release/baremetal"
   run_script run-native.sh --console series-s "$input"
   [[ "$rc" == 0 ]] || fail "re-run failed: $rc"
-  [[ $(cat "$RECORD") == "updated:$default/x86_64-apple-darwin/release/baremetal.app/Contents/MacOS/baremetal" ]] || fail "bundle copy was not refreshed"
+  [[ $(cat "$RECORD") == "updated:$default/release/baremetal.app/Contents/MacOS/baremetal" ]] || fail "bundle copy was not refreshed"
 
   # On a real Mach-O binary, ad-hoc codesign rewrites Contents/MacOS/baremetal so `cmp -s`
   # differs; the SHA-256 stamp (kept outside Contents/ so strict bundle verification stays
@@ -402,7 +409,7 @@ test_launcher_icon_settings() {
 
 test_app_name() {
   local settings="$HOME/Library/Application Support/BareMetalVI"
-  local mach="$default/x86_64-apple-darwin/release/baremetal"
+  local mach="$default/release/baremetal"
   local name='My Game & Friends'
   local bundle="$(dirname "$mach")/$name.app"
   fixture "$default"
@@ -435,7 +442,7 @@ test_app_name() {
 
 test_restart_with_app_name() {
   fixture "$default"
-  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+  cat > "$default/release/baremetal" <<'FIXTURE'
 #!/bin/bash
 printf '%s\n' "$0" "$@" "$BAREMETAL_DATA_DIR" >> "$RECORD"
 if [[ "$0" == */baremetal.app/* ]]; then
@@ -494,7 +501,7 @@ test_window_mode_preference() {
   local settings="$HOME/Library/Application Support/BareMetalVI"
   mkdir -p "$settings"
   fixture "$default"
-  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+  cat > "$default/release/baremetal" <<'FIXTURE'
 #!/bin/bash
 printf '%s' "$BAREMETAL_SETTINGS_WINDOW_MODE" > "$RECORD"
 FIXTURE
@@ -553,7 +560,7 @@ test_hud_preference() {
   local settings="$HOME/Library/Application Support/BareMetalVI"
   mkdir -p "$settings"
   fixture "$default"
-  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+  cat > "$default/release/baremetal" <<'FIXTURE'
 #!/bin/bash
 printf '%s\n%s' "$BAREMETAL_SETTINGS_HUD_PATH" "${BAREMETAL_STATS_HUD-unset}" > "$RECORD"
 FIXTURE
@@ -580,7 +587,7 @@ FIXTURE
 
 test_start_button_preference() {
   fixture "$default"
-  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+  cat > "$default/release/baremetal" <<'FIXTURE'
 #!/bin/bash
 printf '%s' "${BAREMETAL_KEYS-unset}" > "$RECORD"
 FIXTURE
@@ -596,13 +603,60 @@ FIXTURE
   [[ "$rc" == 0 && $(cat "$RECORD") == 2:Enter ]] || fail "explicit windowed input was ignored"
 }
 
+# run-native.sh lifts the title when the lift is missing, then runs the arm64 build on it.
+lift_stub() {
+  cat > "$repo/tools/macos/lift-all.sh" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$@" > "$RECORD.lift"
+[[ -z "${LIFT_STATUS:-}" ]] || exit "$LIFT_STATUS"
+mkdir -p "$2" && : > "$2/.inputs"
+STUB
+}
+lift_env_fixture() {
+  fixture "$default"
+  printf '#!/bin/bash\nprintf "%%s\\n" "$BAREMETAL_LIFT_DIR" > "$RECORD"\n' > "$default/release/baremetal"
+}
+test_lift_when_missing() {
+  lift_stub
+  lift_env_fixture
+  rm "$lift/.inputs"
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 ]] || fail "run failed after the lift"
+  contains 'about 40 minutes'
+  printf '%s\n' "$(dirname "$input")" "$lift" > "$root/expected"
+  cmp "$RECORD.lift" "$root/expected" || fail "wrong lift-all.sh arguments"
+  [[ $(cat "$RECORD") == "$lift" ]] || fail "BAREMETAL_LIFT_DIR does not name the lift"
+  rm "$RECORD.lift"
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && ! -e "$RECORD.lift" ]] || fail "lifted again although the lift is ready"
+  run_script run-native.sh --relift "$input"
+  [[ "$rc" == 0 && -e "$RECORD.lift" ]] || fail "--relift did not run lift-all.sh"
+}
+test_lift_failure() {
+  lift_stub
+  lift_env_fixture
+  rm "$lift/.inputs"
+  LIFT_STATUS=3 run_script run-native.sh "$input"
+  [[ "$rc" == 1 && ! -e "$RECORD" ]] || fail "launched after a failed lift (status $rc)"
+  contains 'The lift failed'
+}
+test_lifted_option() {
+  lift_stub
+  lift_env_fixture
+  run_script run-native.sh --lifted "$root/own lift" "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "$root/own lift" ]] || fail "--lifted was not used"
+  printf '%s\n' "$(dirname "$input")" "$root/own lift" > "$root/expected"
+  cmp "$RECORD.lift" "$root/expected" || fail "--lifted did not lift into its folder"
+}
+
 # Optional names allow the central regression to be checked against old scripts.
 if [[ $# == 0 ]]; then
   set -- default invalid_run_options decimal_seconds same_second_logs global home_global global_without_default environment \
     build_environment relative_environment project missing not_executable invalid_config \
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
-    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings app_name restart_with_app_name launch_preferences low_memory_console window_mode_preference hud_preference start_button_preference
+    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings app_name restart_with_app_name launch_preferences low_memory_console window_mode_preference hud_preference start_button_preference \
+    lift_when_missing lift_failure lifted_option
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

@@ -14,7 +14,7 @@ saved icon is stored in
 `~/Library/Application Support/BareMetalVI/AppIcon.icns` and is reapplied when
 the launcher prepares the signed app bundle. If the host has already been
 built, Apply also updates its Finder icon without starting the game. The
-pre-launch panel updates the standard Rosetta build, and each other build
+pre-launch panel updates the standard arm64 build, and each other build
 picks up the saved icon on its next launch. Scripted runs can set
 `BAREMETAL_APP_ICON` to an ICNS path, or to an empty value to use the default
 for that run.
@@ -53,7 +53,7 @@ single launch.
 from `cargo metadata --format-version 1 --no-deps --offline`. This honors
 `CARGO_TARGET_DIR` and local/global `build.target-dir` configuration, including
 paths with spaces (the setup finding in [#13](https://github.com/LakshanSivakumar/Native-Baremetal-macOS/issues/13)).
-Both select `x86_64-apple-darwin/release/baremetal` within that directory. Use the
+Both select `release/baremetal` within that directory. Use the
 same Cargo configuration when building and launching; a one-off build with
 `--target-dir` must be matched by configuration or an environment override when
 launching. The launcher needs Cargo available and reports configuration errors
@@ -80,9 +80,9 @@ skip because its Metal device or Metal Shader Converter is unavailable. An unset
 |-------|-------|
 | `baremetal-platform`: memory (reserve, commit, protect, query, page pools), threads, events, semaphores, wait-on-address | Done, with a Win32 and a macOS backend and the same conformance tests on both |
 | Loader and thunks on the Wine path call `baremetal-platform` for memory | Done (`windows.rs`, `thunks.rs`, `tls.rs`) |
-| `baremetal-loader::native`: map, relocate, protect, bind, TLS, TEB, calling-convention bridge, run | Done, x86-64 Rosetta host |
+| `baremetal-loader::native`: map, relocate, protect, bind, TLS, TEB, run | Done; runs the lifted title on the arm64 host (the x86-64 Rosetta host and its calling-convention bridge were removed in #196) |
 | `baremetal-hle::host_posix`: first kernel32 calls on POSIX | 24 functions; `VirtualAlloc` is 64 KiB granular |
-| Probe PE end to end under Rosetta | Done |
+| Probe PE: map and protect (its end-to-end run under Rosetta was removed in #196) | Done |
 | Exceptions: signal handler, vectored handlers, SEH over `.pdata`, `RaiseException` | Done (`native::seh`), probe-tested |
 | Threads: `DLL_THREAD_ATTACH/DETACH`, `CREATE_SUSPENDED`, `SuspendThread`/`ResumeThread`/`GetThreadContext` (Mach), `WaitForMultipleObjects`, critical sections, SRW locks, condition variables | Done (`host_posix`, `host_posix/sync.rs`) |
 | `xmem` physical pages (`XMemAllocatePhysicalPages`, map, scatter, `map_alias`, DirectStorage writes) on `PagePool`, `modules::xmem_physical` | Done on both hosts: one pool per allocation, one Mach memory entry on macOS; Wine keeps one view per run of consecutive pages. |
@@ -106,19 +106,18 @@ skip because its Metal device or Metal Shader Converter is unavailable. An unset
 Run the tests with:
 
 ```sh
-rustup target add x86_64-apple-darwin                 # once
 cargo test -p baremetal-platform                        # arm64 host: memory, threads, sync
-cargo test -p baremetal-platform -p baremetal-loader -p baremetal-hle --target x86_64-apple-darwin   # Rosetta host: adds the probe PE
+cargo test -p baremetal-loader -p baremetal-hle -- --test-threads=1   # adds the probe PE's mapping tests
 WINE=... tools/macos/test-wine.sh -p baremetal-platform # the same conformance tests on the Win32 backend
 ```
 
-`crates/baremetal-hle/tests/native_probe.rs` builds `tests/fixtures/native-probe/probe.c` with `tools/macos/build-native-probe.sh` (the gnullvm clang and lld, no CRT), maps it, binds it, runs it, and checks 16 things the probe reports in its exit code. The probe also imports a second fixture, `probe_dll.c` (built beside it as `baremetal-probe-dll.dll`): the test maps it with `native::dll`, and `probe_dll` checks its `DllMain` and TLS callback order, per-thread static TLS, thread notices, an exception raised in the DLL unwinding through its `__finally` to a handler in the exe (and from the exe to a handler in the DLL), and `GetModuleHandle`/`GetProcAddress` by name. The C++ runtime is not ours to build, so the throw is a Windows exception through `__C_specific_handler`, not `_CxxThrowException` through `__CxxFrameHandler`.
+`crates/baremetal-hle/tests/native_probe.rs` builds `tests/fixtures/native-probe/probe.c` with `tools/macos/build-native-probe.sh` (the gnullvm clang and lld, no CRT), maps it and binds it. On the old Rosetta host it also ran it and checked 16 things the probe reports in its exit code. The probe also imports a second fixture, `probe_dll.c` (built beside it as `baremetal-probe-dll.dll`): the test maps it with `native::dll`, and `probe_dll` checks its `DllMain` and TLS callback order, per-thread static TLS, thread notices, an exception raised in the DLL unwinding through its `__finally` to a handler in the exe (and from the exe to a handler in the DLL), and `GetModuleHandle`/`GetProcAddress` by name. The C++ runtime is not ours to build, so the throw is a Windows exception through `__C_specific_handler`, not `_CxxThrowException` through `__CxxFrameHandler`.
 
 `baremetal-gpu`'s `memory` module and its tests are `#[cfg(windows)]` (`src/lib.rs`), so on macOS `cargo test -p baremetal-gpu memory::` runs 0 tests and passes; only CI's Windows job (`cargo test --workspace` on WARP) checks them. The two that compile pipelines and submit through the registered copies (`lists_share_a_table_and_copies_keep_their_views`, `a_submission_that_missed_leaves_the_copies_at_once`) hold one test lock, since together they once failed in `CreateRootSignature` and they share the copies' registry and frame counter.
 
-The native probe's waits check must run as `x86_64-apple-darwin` (under Rosetta
-on Apple Silicon); the arm64 binary only runs its two image-mapping tests.
-Its critical-section try check holds the lock on the calling thread until the
+The probe's run checks above and below ran under Rosetta and were removed with it (#196);
+the arm64 test binary runs only its two image-mapping tests. The lifted path has its own probes in `baremetal-rt`'s tests.
+The rest of this paragraph is history: its critical-section try check holds the lock on the calling thread until the
 competing thread finishes, rather than assuming it runs within an 80 ms sleep,
 then requires a successful try after release.
 Under contention, an SRW acquisition CAS can fail and then observe the previous
@@ -189,7 +188,7 @@ The CRT's `rename` and `_wrename` use Darwin's `renamex_np` with `RENAME_EXCL`. 
 | `SetUnhandledExceptionFilter`, `RaiseException` | `kernel.rs`, `crash.rs`, title CRT | Last in the handler chain; `RaiseException` becomes a `longjmp`-free walk of the same chain on the calling thread |
 | `RtlLookupFunctionEntry`, `RtlVirtualUnwind`, `RtlCaptureContext`, `RtlAddFunctionTable`, `RtlCaptureStackBackTrace` | `crash.rs` (stack walks), title SEH and C++ exceptions | Pure computation over the image's `.pdata` and `UNWIND_INFO`; the walker in `crash.rs` already does it from bytes and moves over. Windows' dispatch (`RtlDispatchException`, `RtlUnwindEx`, `__C_specific_handler`) must be ours, since the OS no longer does it |
 
-Known Rosetta constraint, from `docs/macos.md`: a fault inside a masked or `vcvtps2ph` store cannot be resumed, so `masked.rs` patches those stores. The same patching applies natively.
+Known Rosetta constraint of the Wine route, from `docs/macos.md`: a fault inside a masked or `vcvtps2ph` store cannot be resumed, so `masked.rs` patches those stores. The arm64 host does not need it: the lifted code does masked stores itself.
 
 ### TLS
 
@@ -236,7 +235,7 @@ wait_on_address(&AtomicU32, expected, timeout)    wake_one    wake_all
 
 `Protect` wraps the raw OS value (`PAGE_*` or `VM_PROT_*`) so that a value `VirtualProtect` returned can be passed back as it came; use the constants (`READ`, `READ_WRITE`, `READ_EXECUTE`, ...).
 
-Two documented differences between backends. On Windows `PagePool::map` at an address needs that range free (it makes a placeholder to map over), where on macOS it replaces what is there, as `MAP_FIXED` does. And Windows addresses are 64 KiB granular where macOS ones are page granular (4 KiB under Rosetta, 16 KiB natively); `host_posix::VirtualAlloc` makes up for it by reserving a granule more and giving the ends back.
+Two documented differences between backends. On Windows `PagePool::map` at an address needs that range free (it makes a placeholder to map over), where on macOS it replaces what is there, as `MAP_FIXED` does. And Windows addresses are 64 KiB granular where macOS ones are page granular (16 KiB); `host_posix::VirtualAlloc` makes up for it by reserving a granule more and giving the ends back.
 
 What moved so far: `windows.rs` (IAT slot writes), `thunks.rs` (import stub block) and `tls.rs` (thunk page, code patching) use `mem`, and so does the physical-page half of `xmem`. The Wine tests of `baremetal-loader` and `baremetal-hle` pass unchanged. The rest follows the order of the tables above: `crash.rs` and `masked.rs` (protect and query), then threads and events in HLE and GPU, then `watch.rs`, which the native host drops.
 
@@ -259,12 +258,11 @@ The recompiler produces arm64 code for the title's functions and runs it in an a
 On arm64, the loader keeps each thread's 16 MiB lifted guest stack with its thread
 environment block (TEB). Thread teardown releases the original allocation after
 removing the TEB from the live-thread list. The 64 MiB minimum for the separate
-host stack accommodates nested lifted calls. Under Rosetta the TEB points to the
-pthread stack.
+host stack accommodates nested lifted calls.
 
 ## Exceptions, threads and files on macOS (`native::seh`, `host_posix`)
 
-**Signals, not a Mach exception port.** A SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP handler (on the thread's alternate stack) tells title code (GS = TEB) from host code (GS = TSD) by `gs:[0x30]`, copies the thread state into a Windows `CONTEXT` and `EXCEPTION_RECORD` on the thread's own stack (or, when too little of it is left, on the TEB's emergency stack, #541), and redirects the thread to `baremetal_exception_entry`. Nothing runs in signal context, there is no second thread or `thread_get_state`, and the faulting registers are exact. The entry switches GS to the host base, then `dispatch` runs the vectored handlers, then walks the frames (`unwind::lookup`/`virtual_unwind`, the x64 unwinder incl. epilogues and chained info) calling each language handler (`__C_specific_handler` is ours: scope tables, `__except` filters, `__finally` via `RtlUnwindEx`), then the unhandled filter. Title handlers run through `call_win64` (GS = TEB, host base restored after); continuing or unwinding ends in `baremetal_restore_context`, which sets the TEB last. `RtlCaptureContext` and `RaiseException` are Windows-ABI assembly bound with no bridge (`declare_direct`). Access violations carry the read/write flag and address (`info[0]`, `info[1]`); macOS's `si_code` numbers for SIGFPE differ from Linux's. A fault in host code is not dispatched (chained to Rust's handler, then default); that and debugger interplay are what a Mach exception port would add.
+**Faults in lifted code.** The runtime (`baremetal-rt`, `install_fault_hook`) catches SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGTRAP in lifted code and runs the host's hook on the faulting thread, below the fault, with the lifted CPU state as of the last spill (`baremetal_rt::Fault`). The host turns that into a Windows `CONTEXT` and `EXCEPTION_RECORD`, and `dispatch` runs the vectored handlers, then walks the frames (`unwind::lookup`/`virtual_unwind`) calling each language handler (`__C_specific_handler` is ours: scope tables, `__except` filters, `__finally` via `RtlUnwindEx`), then the unhandled filter. Continuing or unwinding ends in the runtime's `resume` (`native::guest`). Recompiled code raises its exceptions (`RaiseException`) through the runtime, which calls `raise_record`. Access violations carry the read/write flag and address (`info[0]`, `info[1]`). The Rosetta host's signal entry (`seh::signal`, which told title code from host code by GS) was removed with Rosetta support (#196); see git history before that change.
 
 The probe must be built with `-fasynchronous-unwind-tables -fexceptions -Xclang -fasync-exceptions` (gnullvm clang supports `__try/__except/__finally`; without async EH clang drops the `__except` around plain loads and stores).
 
@@ -276,7 +274,7 @@ Limits: `RtlUnwindEx` unwinds from the exception being dispatched on the thread 
 
 **`FormatMessageW`** (`host_posix/system.rs`) does the part Microsoft Learn documents that a library uses: `FROM_SYSTEM` (an `HRESULT` of a Win32 error too), `FROM_STRING` with `%1`..`%99` inserts (`!s!`, `!ls!`, `!ws!`, `!d!`, `!i!`, `!u!`, `!x!`, `!X!`) and the escapes `%0`, `%n`, `%t`, `%%`, `%.`, `%!`, `% `, `IGNORE_INSERTS`, `ARGUMENT_ARRAY` or a `va_list`, `ALLOCATE_BUFFER` (leaked, as `FormatMessageA`'s: `LocalFree` keeps nothing to free) and `MAX_WIDTH_MASK`, which drops the system text's closing line break. Other sources (`FROM_HMODULE`), flags, `printf` forms or a null string argument fail with `ERROR_INVALID_PARAMETER`. System texts are Windows' English ones for a few common errors. Guesses: an id with no text gives `Error 0x%08X` where Windows fails with `ERROR_MR_MID_NOT_FOUND`, since a title logging it is better served by the number; a width other than 0 or `0xFF` does not wrap lines. `_ldsign` is `_dsign` (`long double` is `double` on this ABI): nonzero (`0x8000`) when the sign bit is set, as Microsoft Learn's floating-point primitives promise.
 
-**Threads.** `spawn_title_thread_with` sends `DLL_THREAD_ATTACH` before and `DLL_THREAD_DETACH` after the start routine to every image registered with `register_thread_callbacks` (`run_entry` registers the main image). `CREATE_SUSPENDED` holds the thread at a gate (the thread reads its suspension count and marks itself running under one lock, so a `SuspendThread` while it starts either parks it at the gate or finds it running); once running, `SuspendThread` is `thread_suspend` on the Mach port, retried briefly until the thread is in title code (so it holds no host lock), and `GetThreadContext` is `thread_get_state` (x86 state under Rosetta works). Waits on several objects use one epoch counter that every signal bumps (it wakes sleepers only while a thread is in such a wait, so a signal with none makes no system call); wait-all takes under a lock and gives back what it took if it cannot take all. Critical sections, SRW locks and condition variables live in the title's own structures over `wait_on_address`. Not done: mutexes (`CreateMutexW`), waitable timers, APCs, `SetThreadContext`, thread priorities.
+**Threads.** `spawn_title_thread_with` sends `DLL_THREAD_ATTACH` before and `DLL_THREAD_DETACH` after the start routine to every image registered with `register_thread_callbacks` (`run_entry` registers the main image). `CREATE_SUSPENDED` holds the thread at a gate (the thread reads its suspension count and marks itself running under one lock, so a `SuspendThread` while it starts either parks it at the gate or finds it running); once running, `SuspendThread` is `thread_suspend` on the Mach port, retried briefly until the thread is in title code (so it holds no host lock), and `GetThreadContext` cannot read the title's registers: they are the lifted code's `Cpu`, not the thread's (the Rosetta host read them with `thread_get_state` until #196). Waits on several objects use one epoch counter that every signal bumps (it wakes sleepers only while a thread is in such a wait, so a signal with none makes no system call); wait-all takes under a lock and gives back what it took if it cannot take all. Critical sections, SRW locks and condition variables live in the title's own structures over `wait_on_address`. Not done: mutexes (`CreateMutexW`), waitable timers, APCs, `SetThreadContext`, thread priorities.
 
 **Loader tests in parallel (#148).** The loader's lib tests run in one process and share its state, so a test must not leave that state pointing at memory it frees. A `teb::register_tls` registration lasts for the process: every thread that makes its TEB later copies the template. A test's template on its own stack made other tests' new threads read a freed stack and crash in `ThreadTeb::new`. Thread notices are process-wide too: every title thread a test starts calls the callbacks of every image another test registered, even after that test unmapped the image. Tests that register images for thread notices, start title threads or set the write watch's image range (`run_entry` does) take turns under `native::title_state_lock`. The hle and gpu suites still run with one test thread in `tools/macos/verify.sh`.
 
@@ -290,7 +288,7 @@ Limits: `RtlUnwindEx` unwinds from the exception being dispatched on the thread 
 
 ## Running a title natively (`baremetal run` on macOS)
 
-`baremetal run [--unimplemented trap|zero] [--strict] <exe>` maps the PE with `native::NativeImage`, registers its TLS, sets `runtime::set_main_image`/`set_image_path`, binds imports (unresolved ones get logging stubs that act on `UnimplementedPolicy` when *called*; loading never stops, and a per-DLL summary is printed), and stops. `--list-imports` also prints every import as `native (hle|host|title)` or `STUB`; `--execute` mounts `G:` (the title's folder) and `T:` (temp under the data dir), sets the title and console, and starts the main thread with `native::run_entry`. `--list-imports` and no-flag runs never execute title code. The host executable is linked with `-pagezero_size 0x1000` (`apps/baremetal/build.rs`): the default 4 GiB `__PAGEZERO` is the whole range 32-bit `XMemAlloc` results must come from. Not done: the title's own DLLs (`load_title_dlls` equivalent), the window, GPU and audio.
+`baremetal run [--unimplemented trap|zero] [--strict] <exe>` maps the PE with `native::NativeImage`, registers its TLS, sets `runtime::set_main_image`/`set_image_path`, binds imports (unresolved ones get logging stubs that act on `UnimplementedPolicy` when *called*; loading never stops, and a per-DLL summary is printed), and stops. `--list-imports` also prints every import as `native (hle|host|title)` or `STUB`; `--execute` mounts `G:` (the title's folder) and `T:` (temp under the data dir), sets the title and console, and starts the main thread with `native::run_entry`. `--list-imports` and no-flag runs never execute title code. The x86-64 Rosetta host was linked with `-pagezero_size 0x1000` (`apps/baremetal/build.rs`), since its default 4 GiB `__PAGEZERO` was the whole range 32-bit `XMemAlloc` results must come from; that link argument was removed with Rosetta support (#196). Not done: the title's own DLLs (`load_title_dlls` equivalent), the window, GPU and audio.
 
 ## Next steps, in order
 
@@ -322,7 +320,7 @@ Limits: `RtlUnwindEx` unwinds from the exception being dispatched on the thread 
 - `rand` is the CRT's linear generator, per thread, seed 1: `srand(1)` gives 41, 18467, 6334 as on Windows.
 - `argv`, `argc`, the command line and the environment come from the host process, or from `baremetal_hle::posix::set_command_line` (call it before the title's start-up code runs).
 
-Locale is "C" only (`setlocale` rejects anything else; `localeconv` is the C locale's). `vcruntime140*.dll` is served from the ucrt too when the title ships no DLL of that name, so its `memcpy`, `memset` and friends run (they came back as no-op stubs in a failed load, #104); what the ucrt has not still falls through to the host's kernel table (`__C_specific_handler` and the exception functions). A failed invalid-parameter check calls the title's handler if it set one and returns the error; it does not terminate. `_endthread(ex)` is not served (it needs an exit primitive in the loader's thread spawn); `_get_osfhandle`/`_open_osfhandle`, `_ecvt`/`_fcvt`/`_gcvt`, positional `%1$d` formats and the `_mbs*` multibyte-string family are not either. `ucrt::tests::every_ucrt_import_of_a_dry_run_is_served` checks a `--list-imports` output when `BAREMETAL_UCRT_IMPORTS` names it. The probe (`probe_ucrt` in `tests/fixtures/native-probe/probe.c`) links `ucrtbase.dll` and `api-ms-win-crt-math-l1-1-0.dll` and runs 17 checks under Rosetta.
+Locale is "C" only (`setlocale` rejects anything else; `localeconv` is the C locale's). `vcruntime140*.dll` is served from the ucrt too when the title ships no DLL of that name, so its `memcpy`, `memset` and friends run (they came back as no-op stubs in a failed load, #104); what the ucrt has not still falls through to the host's kernel table (`__C_specific_handler` and the exception functions). A failed invalid-parameter check calls the title's handler if it set one and returns the error; it does not terminate. `_endthread(ex)` is not served (it needs an exit primitive in the loader's thread spawn); `_get_osfhandle`/`_open_osfhandle`, `_ecvt`/`_fcvt`/`_gcvt`, positional `%1$d` formats and the `_mbs*` multibyte-string family are not either. `ucrt::tests::every_ucrt_import_of_a_dry_run_is_served` checks a `--list-imports` output when `BAREMETAL_UCRT_IMPORTS` names it. The probe (`probe_ucrt` in `tests/fixtures/native-probe/probe.c`) links `ucrtbase.dll` and `api-ms-win-crt-math-l1-1-0.dll` and ran 17 checks under Rosetta until #196 removed that run.
 
 ## Known limits of this slice
 
@@ -358,12 +356,13 @@ not a claim that the observed `+0x55e56f8` crash is conclusively diagnosed.
 | `BAREMETAL_OUTPUT=WxH` | Optional: `1280x720`, `1664x936`, `1920x1080`, `2560x1440`, `3840x2160`. Changes title output, not window size. |
 | `BAREMETAL_RENDER_SCALE` | Optional `0.5` through `1.0`, for the title's own upscaler; FidelityFX's scale is unchanged. |
 | `BAREMETAL_UPSCALER` | Optional `6` (title's own) or `7` (FidelityFX). |
-| `BAREMETAL_STEP_OVER=pool` | Off unless requested. Before title exception handlers, resume only a mapped-image breakpoint whose bytes are `int3; xor r,r`, including matching REX register extensions. Advance only RIP; the xor produces the title's NULL return. Reports the first three and powers of two. A caller that cannot accept NULL may still fail. |
 | `BAREMETAL_REPORT_HDR=1` | Default off. Report enabled (`1`) and, for non-null info, write `[0.0,1600.0,1000.0]`. These are fixed Wine-route luminance values, not measured display capabilities. |
 | `BAREMETAL_MESH_OVER_LIMIT=1` | Default guard refuses mesh outputs above 32,768 bytes before conversion, warning and counting the refusal, by Metal's own count ("Mesh programs over Metal's output limit" below). `1` bypasses only this first guard: the pipeline builder and Metal itself still refuse such a pipeline. |
 | `BAREMETAL_MESH_FIT=0` | Default on: a linked mesh program over the limit is made to fit (outputs reordered, then drawn in four passes). `0` leaves it as linked, so it is refused as before; for comparing pictures. |
 | `BAREMETAL_RECT_STAGE_IN=0` | Default on: a described pipeline's rectangle list whose vertex shader takes stage-in attributes is drawn as strip instances ("Described rectangle lists with stage-in attributes" below). `0` refuses such a pipeline as before (`rectangle output expansion of stage-in vertex attributes is not supported (BAREMETAL_RECT_STAGE_IN=0)`); for comparing pictures. |
 | `BAREMETAL_GFX_PAGE_TABLE=0` | Default on: a described graphics pipeline whose vertex or pixel shader reads title memory at computed addresses is given the page table, as compute, mesh and guessed pipelines are. `0` refuses it as before (`reads title memory through the page table in a graphics pipeline`); for comparing pictures. |
+
+The pool-trap step-over was removed with Rosetta support (#196); see git history before that change.
 
 HDR presentation recognizes an `R10G10B10A2_UNORM` source only with the HDR switch
 on. The drawable worker selects `BGR10A2Unorm`, `itur_2100_PQ` and
@@ -465,11 +464,11 @@ Guesses: the console's system reports itself as Windows 10.0, and the build is t
 
 ## The recompiled (arm64) path: CPU features and diagnostics (#166)
 
-**CPU features.** `IsProcessorFeaturePresent` (`host_posix/system.rs`) reports SSE through SSE4.2, RDTSC, NX, CX16, XSAVE and RDRAND on every host, and AVX and AVX2 only on the arm64 path, whose recompiled code lifts them; the Rosetta path keeps the answer it had before that port. The runtime's CPUID (`rt_host.c`, `rt_cpuid`) answers as a retail Zen 2 with the console's core count ([recompiler.md](recompiler.md), "Runtime"). The GDK reference settles the instruction sets: the Series X|S CPU supports AVX2, BMI and FMA, and not AVX-512 (#40). Guesses, marked in the code: the console's own `IsProcessorFeaturePresent` answers yes for AVX and AVX2 (the reference gives the instruction sets, not that function's answers), and the CPUID family, model and brand string match a retail part rather than values read from a console (the title's feature checks are the only consumer).
+**CPU features.** `IsProcessorFeaturePresent` (`host_posix/system.rs`) reports SSE through SSE4.2, RDTSC, NX, CX16, XSAVE and RDRAND on every host, and AVX and AVX2, which the recompiled code lifts. The runtime's CPUID (`rt_host.c`, `rt_cpuid`) answers as a retail Zen 2 with the console's core count ([recompiler.md](recompiler.md), "Runtime"). The GDK reference settles the instruction sets: the Series X|S CPU supports AVX2, BMI and FMA, and not AVX-512 (#40). Guesses, marked in the code: the console's own `IsProcessorFeaturePresent` answers yes for AVX and AVX2 (the reference gives the instruction sets, not that function's answers), and the CPUID family, model and brand string match a retail part rather than values read from a console (the title's feature checks are the only consumer).
 
 **Diagnostics** (off unless set):
 
-- `BAREMETAL_TRACE_IMPORTS=1`: the switch the Rosetta path's bridge reads (native-host.md, "Bring-up diagnostics"); on the arm64 path the runtime prints one `imp` line per import call, with the thread, the first four integer arguments and the result.
+- `BAREMETAL_TRACE_IMPORTS=1`: the runtime prints one `imp` line per import call, with the thread, the first four integer arguments and the result.
 - `BAREMETAL_TRAP_TLS=1`: when lifted code traps (`rt_trap`), also logs the thread's TLS array (its first two slots and the first one's epoch).
 - `BAREMETAL_TRACE_RESUME=1`: logs each resume at an unwound context (`resume rip .. ret .. rsp ..`), the landing pads an exception reaches.
 
@@ -489,58 +488,21 @@ Guesses: the console's system reports itself as Windows 10.0, and the build is t
 
 For ordinary and delay-loaded imports, the PE parser follows the RVA of each DLL name, lookup table and hint/name entry independently. A linker can place them in different sections from the import descriptor.
 
-### TEB and GS under Rosetta (`native::teb`)
-
-Title code reads the TEB through `gs:`: `gs:[0x30]` (self), `gs:[0x58]` (static TLS array), `gs:[0x60]` (PEB), `gs:[0x10]` (stack limit), `gs:[0x68]` (last error), `gs:[0x1480+]` (TLS slots). What was found out, by experiment (`M5 Pro`, macOS 27, x86-64 process under Rosetta):
-
-1. Rosetta gives an x86-64 process the macOS ABI: `gs:` is the pthread's thread-specific data (TSD) array, with `pthread_self()` in slot 0. Slots 6, 11 and 12 (the offsets `0x30`, `0x58`, `0x60`) read as zero in a bare process, but 10 and up are libSystem's own pthread keys, 8 bytes each. A dynamic key starts at 258. Writing title data into those slots would collide with libc as soon as it uses them. Slot 1 (`0x08`, stack base) is `errno` and slot 2 (`0x10`, stack limit) is the Mach reply port, which are in use.
-2. Rosetta implements the machdep call `thread_fast_set_cthread_self` (syscall `0x3000003`, `rdi` = the new GS base) for x86-64 guests, from which Wine's macOS port gets its own TEB. It works from inline assembly, with no entitlement. A pair of calls costs about 370 ns (190 ns each), measured in a loop.
-3. The base to restore is not `pthread_self()`: it is the address of the TSD array inside the pthread structure, `pthread_self() + 0xE0` here on the main and secondary threads alike. Restoring `pthread_self()` itself as the base breaks `pthread_setspecific` and the process dies later in unrelated code. The offset is not an API: the structure also holds a stray word equal to `pthread_self()` at `+0xB0`, which a first version of the search took, and which crashed the process at thread exit. `host_tsd_base` therefore takes the address whose first 12 words equal what `gs:[0..96]` reads.
-4. `rdgsbase` was not tried; the base is found by the search above.
-
-Decision: each thread has two GS bases, the host's (pthread TSD) while host code runs and its own TEB while title code runs, swapped at each crossing by the bridge. The alternatives and why they lose:
-
-| Option | Cost | Why not |
-|--------|------|---------|
-| Write TEB fields into free TSD slots, no swap | none | `0x08`, `0x10` and `0x58`/`0x60` collide with `errno`, the reply port and libSystem keys; `0x1480` (TLS slots) lands among dynamic pthread keys |
-| Patch every `gs:` access in the title (as `tls.rs` and `masked.rs` patch) | patch time; the game has about 53,000 `gs:[0x58]` loads alone | Fragile, and the recompiler will make it moot: it lowers `gs:` to a register-relative access |
-| Swap per crossing (chosen) | 370 ns per host call and per callback | Simple and exact; every `gs:` offset works. The cost is the first thing the recompiler removes |
-
-At 370 ns a crossing, 100,000 host calls per frame cost about 37 ms. The Wine path pays far more per call (see the profile in the task), and a title calls the host mostly for `Sleep`, events, memory and the console API, not per draw. Cheaper paths for hot calls (a TEB-only function such as `GetLastError` or `TlsGetValue` can be inlined into the stub with no swap) are a next step.
-
-`ThreadTeb` (in `teb.rs`) is a `0x2000`-byte block with the fields above, `StackBase` and `StackLimit` from `pthread_get_stackaddr_np`, `ClientId`, a pointer to the thread's TLS array, a shared fake PEB (`ImageBaseAddress` at `0x10`), and, at `0x1F00` (unused by Windows), the thread's host GS base for the bridge to swap back to. Every host thread that calls into title code gets one on first use (`teb::current`).
+The TEB and GS handling of the Rosetta host (`native::teb`) was removed with Rosetta support (#196); see git history before that change. Each thread still gets its TEB block; lifted code reads it with no GS.
 
 ### Static TLS
 
 `register_tls` gives each image with a TLS directory the next index, writes it to the image's `_tls_index` (the TLS directory's `AddressOfIndex`), and records the template. Each thread's TEB gets an array `[block_for_image_0, block_for_image_1, ...]`, each block a copy of the template plus zero fill, so `mov rax, gs:[0x58]; mov rax, [rax + _tls_index*8]; add rax, SECREL(var)` works for an exe as for a DLL (the Wine path needs `tls.rs` to redirect exe loads because Windows gives an exe index 0 by rule; here there is no such rule). Images must be registered before threads that use them start; a thread made earlier has no block for a later image. The probe checks that a thread gets a fresh copy (`100`, not the main thread's `101`), through `CreateThread`.
 
-### The calling-convention bridge (`native::bridge`)
-
-Title to host (`baremetal_bridge_to_host`, reached through a 32-byte stub per import: `mov r10, target; mov r11, context; mov rax, bridge; jmp rax`):
-
-- the stub keeps the Windows return address and shadow space; the bridge saves `rbx`, `rdi`, `rsi`, `r12`-`r14` and `xmm6`-`xmm15` (the Windows ABI makes these the callee's to keep, the System V ABI does not), spills `rcx`, `rdx`, `r8`, `r9`;
-- it switches GS to the host base held at `TEB+0x1F00`, loads `rdi, rsi, rdx, rcx, r8, r9` from the four spilled registers and the first two stack arguments, copies stack arguments 7 to 12, and calls the target with `al = 0`;
-- it switches GS back to the TEB, restores the saved registers and returns. `rax` and `xmm0` pass through unchanged, since both ABIs return there.
-
-The bridge covers up to 12 integer or pointer arguments. A function with `float` or `double` arguments cannot be remapped without its signature, because the two ABIs number the float registers differently once an integer comes first. Those are written `extern "win64"` and registered with `declare_win64(address)`; they go through `baremetal_bridge_win64`, which swaps GS and nothing else (up to 8 arguments; floats stay in `xmm0..3`). The probe does this with `ProbeScale(double, int)`. A float return needs nothing.
-
-An unresolved import gets a stub whose context word is its `ImportSite`; the bridge hands the site to the handler in place of the first argument, which logs (`ReturnZero`) or aborts (`Trap`), the same policies as the Wine path. The probe checks the names reach the report and that `ReturnZero` returns 0. Once per bound image (late-loaded DLLs included), `native imports bound` names them at warn level as `dll!symbol` (`dll!#n` for an ordinal) in its `unresolved` field, so a log shows what a DLL lacks before any of it is called; with nothing missing the line stays at info.
-
-Host to title (`call_win64(fn, &[u64])`): four register arguments, the rest on the stack above 32 bytes of shadow space, 16-byte alignment, GS to the thread's TEB, call, GS back. Used for TLS callbacks, entry points, thread start routines and every callback title code hands the host. It nests: title, host, title again, with an explicit base each time rather than a toggle. A test (`the_bridge_preserves_windows_callee_saved_registers`) runs hand-assembled Windows-ABI code that sets `rdi`, `rsi` and `xmm6`, calls a host function that clobbers all three, and checks they survive.
+The calling-convention bridge of the Rosetta host (`native::bridge`, `native::bind`, `declare_win64`) was removed with Rosetta support (#196); see git history before that change.
 
 ### Imports and the HLE
 
-`native::bind_imports` takes an `ImportResolver` (the same trait the Wine path uses, so `baremetal_hle::HleResolver` works unchanged), writes a stub address into each IAT slot (title exports are bound directly), and reports counts. `HostPolicy` on macOS resolves allowed DLLs (`kernel32`, `kernelbase`, `api-ms-win-core-*`) to `baremetal-hle::host_posix`, which is the first slice of "the host's own Win32, reimplemented on POSIX": `GetLastError`, `SetLastError`, ids, time (`QueryPerformanceCounter`, `GetTickCount(64)`, `Sleep`), `VirtualAlloc/Free/Protect`, `TlsAlloc/Free/GetValue/SetValue`, events, semaphores, `WaitForSingleObject`, `CloseHandle` and `CreateThread` (title threads), over a handle table. Everything else lands in the unimplemented-import stub, named. This module is x86-64 only for now because it reads the TEB; once the recompiler defines its thread context it moves behind a `current_teb()` that both hosts provide.
+`native::bind_imports` takes an `ImportResolver` (the same trait the Wine path uses, so `baremetal_hle::HleResolver` works unchanged), writes a stub address into each IAT slot (title exports are bound directly), and reports counts. `HostPolicy` on macOS resolves allowed DLLs (`kernel32`, `kernelbase`, `api-ms-win-core-*`) to `baremetal-hle::host_posix`, which is the first slice of "the host's own Win32, reimplemented on POSIX": `GetLastError`, `SetLastError`, ids, time (`QueryPerformanceCounter`, `GetTickCount(64)`, `Sleep`), `VirtualAlloc/Free/Protect`, `TlsAlloc/Free/GetValue/SetValue`, events, semaphores, `WaitForSingleObject`, `CloseHandle` and `CreateThread` (title threads), over a handle table. Everything else lands in the unimplemented-import stub, named. The Rosetta host reached the TEB through GS; that went with Rosetta support (#196), and the arm64 host keeps each thread's TEB in `native::teb`.
 
 The HLE functions are `extern "system"`, which is System V on macOS (x86-64 and arm64 alike), so no change to the 100+ existing HLE modules is needed to bridge them. The ones that compile on macOS today (the portable modules: `kernel`, `xgameruntime`, `gameinput`, `d3d12x`, `audio`, `dsp`, `xg`, `rpcrt4`) are in the registry; `files`, `xmem`, `lifecycle`, `net`, `media`, `dstorage`, `apu`, `xsystem` and `fidelityfx` are `cfg(windows)` and are the porting backlog.
 
-### Load-time patching of Rosetta cache-line loops (#110)
-
-On by default (`BAREMETAL_PATCH_ROSETTA_LOOPS=0` opts out so `seh::signal` handles every loop trap as before, skipping a whole `clwb`/`clflushopt` flush loop in one signal and zeroing the whole `clzero` clearing loop; `dump.rs` logs both `EMULATED` and `CACHE_HINTS_SKIPPED`). While an image is still `READ_WRITE` at the start of `NativeImage::finalize` (`baremetal_loader::rosetta_loops`), whole executable sections (`IMAGE_SCN_MEM_EXECUTE`, covering leaf helpers with no `.pdata` entry) are scanned:
-
-- **13–14-byte `clwb [p]` / `clflushopt [p]; add p, 0x40; cmp p, limit; jbe/jb` flush loops** (8 sites in the main image) have their 4- or 5-byte hint instruction replaced in place with a multi-byte `nop`, leaving the loop's own `add`, `cmp` and `jb`/`jbe` intact.
-- **12-byte `clzero; add rax, 0x40; cmp rax, <limit>; jb` clearing loops** (6 sites in the main image) have only their leading 7 bytes (`clzero; add rax, 0x40`) replaced with `jmp rel32; 66 90` to per-site stubs mapped within ±2 GiB of the image (protected `READ_EXECUTE` before any jump is written into the image, and released in `NativeImage::unmap`), leaving `cmp rax, <limit>; jb` at `site + 7..12` intact for rotated `while` loops entering at `cmp`. Assumptions: no caller branches into `site + 3..7`, and the stub pool has no `.pdata` unwind entries, so a fault inside a stub stops `walk_frames` there (never reaching an enclosing `__try`) and the unaligned stub path temporarily pushes one scratch register.
-- Tests: `rosetta_loops::tests`, `native::image::tests::finalize_patches_clzero_and_cache_hint_loops_and_runs_without_sigill`.
+The load-time patching of Rosetta cache-line loops (#110) was removed with Rosetta support (#196); see git history before that change.
 
 ## A lookup that never ends: a job holds a freed object (#9)
 
@@ -553,65 +515,17 @@ object pointer: pool slot, pool id (bits 17 to 21) and the generation the pool's
 so the rebuilt handle (generation + 1) is never found. Since the hang watchdog is patched off
 (`hang_watchdog`), the run no longer ends with the watchdog's fault: the picture stops.
 
-- **`BAREMETAL_TRACE_SPIN=<ms>`** (off by default; on macOS): samples every title thread's `rip`
-  at that interval (a bad number: 1000). A thread inside a known endless loop on 5 samples in a row
-  is logged once, `spin: thread <id> in <site> (title image+<start>..<end>) for 5 samples of <ms> ms,
-  <s> s into the run (<n> so far): <its dump line>`, and at the first one every thread's line
-  follows as `spin dump: ...` (as `BAREMETAL_DUMP_THREADS` writes them). The sites are per build,
-  `KnownBuild::spin_sites` in `baremetal-game` (only the object lookup so far); for an unknown build
-  the switch logs that it has nothing to watch. Each sample stops each thread only for one
-  `thread_get_state`. `run-summary.sh` names the first spinner under "how it ended", and
-  `--compare` has a "spinning threads" row. Tests: `native::dump::tests::a_spinner_is_reported_once_per_stay_in_its_site`,
-  `a_thread_spinning_in_a_site_is_found_and_a_waiting_one_is_not`.
-- **The pool probe** (with `BAREMETAL_TRACE_SPIN`): for a spinner, its registers and top 256
-  stack words are searched for a handle and a pool descriptor that agree, read from runs (#9) and
-  not documented anywhere: the handle's slot in bits 0 to 16, pool id in 17 to 21, generation from
-  22; the descriptor's slots at +0, slot stride at +8, and a pointer to 32-bit generation words at
-  +0x28, one a slot, whose generation is from bit 17 and whose low 17 bits are all set for a live
-  slot and a free-list link for a freed one. The probe logs `spin: thread <id> pool probe: handle
-  ... the slot's generation word ... descriptor ... object ...`, and the image offsets of qwords that
-  hold the descriptor's address or the generation words' address (what `BAREMETAL_WATCH_POOL`
-  takes). When no register or stack word leads to a descriptor, it logs `rcx` as a handle and the
-  registers, then looks for descriptors in the image or named by an image qword, then in every
-  resident writable region below the end of user space (read-only mappings such as the shared
-  cache are skipped), for one whose slot holds a pointer the spinner has. Numbers and addresses only. Test: `native::dump::tests::the_probe_pairs_a_handle_with_the_descriptor_whose_generation_word_agrees`.
-- **`BAREMETAL_WATCH_POOL=<d|p|g><hex rva>[,<hex bytes>]`** (off by default; on macOS): an exact
-  write watch on a pool's generation words (`native::pool_watch`). `d<rva>`: a descriptor at
-  image+rva; `p<rva>`: an image qword pointing at a descriptor; `g<rva>`: an image qword pointing at
-  the generation words; bytes default 0x20000. Every half second the address is read again and the
-  watch moved if it changed (`BAREMETAL_WATCH_POOL: watching <start>..<end>`). The pages are kept
-  read-only. A write to them faults; the signal handler (`seh::signal::on_signal`, before
-  anything else) records the writer's registers, up to 448 words from its stack pointer (only when
-  the stack pointer is inside the thread's stack, between the TEB's limit and base) and the 32-bit
-  word before the store, opens the page and sets the trap flag; after the store the single-step trap
-  reads the new value, closes the page and puts the trap flag back as it was. So every store into the
-  range is seen, but for those another thread makes in the one instruction the page is open. Rosetta
-  delivers trap-flag traps (checked on an M5 Max, macOS 26.5), but sometimes before the faulting
-  store has run again; such a trap is told by `rip` still being at the store and waited past
-  (counted as early traps). A reader thread unwinds each write over its copied stack and keeps the
-  last six writes of each word. With `BAREMETAL_TRACE_SPIN` on, a spinner's probed generation word
-  gets its history logged: `pool watch:   <s> s before: thread port <port> wrote <old> -> <new>
-  (generation a -> b, live | free, link ...) from image+ [...]`. Cost: a fault and a trap per store
-  to those pages (other data on them too); a masked store into them would hang Rosetta
-  (`docs/macos.md`, EmulateForward), so a new kind of hang in a watched run is the watch's. Tests:
-  `native::pool_watch::tests` (stores from two threads on a page of the test's, before and after
-  values, the page closed after each, the spec's three forms).
-- **`BAREMETAL_LOOKUP_EXIT`** (on by default for the known build; `=0` leaves the title's code as
-  it is): the lookup gets the "not there" exit it lacks. Ported from maaalrey's lookup-exit patch
-  in the Native-Victory-macOS fork, with the build's three offsets in `KnownBuild::lookup_exit` and the
-  `int3` written through the byte-checked `resolution::write` (only where the miss path is the
-  `inc eax` and the jump back to the loop head). The startup lines say `lookup exit    on at
-  +0x50eb9d1 (#9)` or why not. The handler (`native::lookup_exit`, first in the exception dispatch)
-  does what the miss path did, or, when the group just probed has an empty control byte (0x80),
-  returns through the function's epilogue, as the function does for an object with nothing to
-  draw; exits are logged (`lookup exit: a lookup met an empty entry before its handle; it returns
-  (#9)`, the first eight, then at powers of two, with the handle). **Guesses**: that a group with an
-  empty byte ends a probe (the insert takes the first byte with bit 7 set on the same probe
-  sequence, and the job that empties the table sets every byte to 0x80; nothing was seen removing
-  single entries); the register roles at the miss path (`eax` the group, `rdx` the table, `rcx` the
-  handle) and that the epilogue sets no value the caller reads are #565's reading of the function,
-  not traced here. Not checked: what else the early return leaves out for that object in that
-  frame. This is a host policy, not console behaviour. Tests: `native::lookup_exit::tests`.
+- The diagnostics of #9 (a spin sampler, a pool probe, a write watch on a pool's generation words) and the
+  host patch that gave the lookup a "not there" exit were removed with Rosetta support (#196); see git
+  history before that change.
+- **The pool layout they found** (read from runs, not documented anywhere): a handle held its slot in bits
+  0 to 16, the pool id in 17 to 21 and the generation from bit 22. A pool descriptor held its slots at +0,
+  the slot stride at +8 and a pointer to 32-bit generation words at +0x28, one a slot. A generation word
+  held the generation from bit 17; its low 17 bits were all set for a live slot and held a free-list link
+  for a freed one.
+- **Guess** behind the removed lookup exit: a group with an empty control byte (0x80) ends a probe (the
+  insert takes the first byte with bit 7 set on the same probe sequence, and the job that empties the
+  table sets every byte to 0x80; nothing was seen removing single entries).
 - **Seen on an M5 Max (64 GB, macOS 26.5, Series X, warm cache), 28 November.** Without changes, a
   new game and two save loads that reached the world ran to their limits (900 and 840 s, 1,000 to
   2,500 world frames at 0.8 to 3.8 fps) with no spinner. With `BAREMETAL_SKIP_PIPELINES=6a04b371a8e26853,7de0f9db96ddd295`
@@ -632,37 +546,13 @@ The title's pool allocator reaches an `int3` (`image+0x5149aec`) when a pool's f
 #28 has the "Building" pool (224-byte slots, 22,500 of them) run out after a few hundred world
 frames. Which of slow frames, a leak, or slots that come back only after GPU work has finished
 explains it needs the pool's use over time; the trap's address alone does not name the pool.
-All of it is in `native::pool_trace` and logs numbers and addresses only.
+The diagnostics that measured it (`native::pool_trace`) were removed with Rosetta support (#196); see git history before that change. What they found:
 
-- **`BAREMETAL_FIND_POOL=<slot bytes>,<slots>`** (off by default; with `BAREMETAL_STEP_OVER=pool`,
-  which steps over the trap): at the first pool trap, the trapping thread's registers and top 256
-  stack words are copied and another thread looks for the pool by those two numbers (decimal or
-  `0x` hex; `224,22500` for Building): a 128-byte window holding both as 32-bit words, at an address a
-  register or stack word holds, one pointer further, in the image itself, or at an address an image
-  qword holds (seconds, once). Each window: `pool find: <at> (<how it was reached>): slot size at
-  +<off>, slot count at +<off>; words [<32 hex words>]; image qwords holding its address at image+
-  [...]`, at most 24, after a line with the count and the time taken. The image offsets are what
-  `BAREMETAL_TRACE_POOL_FIELDS` takes as `p<rva>`. The same trap also logs descriptors of #9's shape
-  (slots at +0, stride at +8, generation words through +0x28) among the registers and stack, with
-  their live slots (`pool trace: descriptor ...`). On 1.0.2.1 the Building pool is not among those
-  (one run: the only match had a 52-byte stride).
-- **`BAREMETAL_TRACE_POOL_FIELDS=<d|p><hex rva>[,<seconds>]`** (off by default): every `seconds`
-  (default 5, at least 0.1) the first 32 words of the structure at image+rva (`d`) or at the address the
-  image qword there holds (`p`), logged when they changed: `pool fields: <at>: [<hex words>], <t> s into
-  the run`. The pool's layout is not known; a word that climbs as the world streams in is its count
-  of slots in use.
-- **`BAREMETAL_TRACE_POOL=<d|p|g><hex rva>,<slots>[,<seconds>]`** (off by default): every
-  `seconds` (default 5, at least 0.1) the generation words are found as `BAREMETAL_WATCH_POOL` finds
-  them (same `d|p|g` forms) and `slots` of them (1 to 131,072; 22500 for Building) are counted: `pool
-  trace: <live> of <slots> live (<share>%), <free> free, highest live slot <n>, peak <live>, <t> s into
-  the run`, logged when the count or the address changed. Reading 22,500 words is about 90 KB through
-  `mach_vm_read_overwrite`: no stop of title threads, no page protection.
-- The threads of both traces never stop (as `BAREMETAL_WATCH_POOL`'s): once started, they read until the
-  process ends.
-- **Found on 1.0.2.1 (M1 Max, Series S, four prologue runs):** `BAREMETAL_FIND_POOL=224,22500` finds one
+- **Found on 1.0.2.1 (M1 Max, Series S, four prologue runs):** a search at the first pool trap for 224 and 22,500 found one
   structure, the allocator's `rcx` at the trap, pointed at by `image+0xa9ec938` and `image+0xabbe7c8`. Its
   32-bit words: +0x8 slot size (`0xe0`), +0xc capacity (`0x57e4`), +0x10 the slots in use (guess: 0 when the
-  pool is made, 22,500 at every trap seen). With `BAREMETAL_TRACE_POOL_FIELDS=pa9ec938,2`, one run's +0x10:
+  pool is made, 22,500 at every trap seen). The Building pool was not a descriptor of #9's shape (one run: the
+  only match had a 52-byte stride). Read every 2 s, one run's +0x10:
   about 8,400 at world entry, in bursts to 12,700 at about 4 minutes, 19,962 at about 6 minutes, then about
   15,000 given back within 4 s (an area unloaded) and refilled to about 8,000. No trap in that run; three others
   trapped at frames 1,767 to 1,799, before that release. So the pool is not leaking: the next area streams in
@@ -674,10 +564,6 @@ All of it is in `native::pool_trace` and logs numbers and addresses only.
   89-99% (1.04-1.08 fps). This fits an overlap that grows with title time per frame; it is not proven.
 - **Guess** (from #9's runs): a live slot's generation word has its low 17 bits all set; a free one
   holds a free-list link there. A pool whose words are all live has an empty free list.
-- Tests: `native::pool_trace::tests` (counting, the switches' forms and refusals, the two-number
-  window, the search one pointer further, the image search at its end, over chunk seams and around a
-  page it can not read, counting over chunks, descriptors found once through the values that point at
-  them).
 
 ## Method tables checked against the GDK reference (#40)
 
@@ -731,7 +617,7 @@ the method the reference has there. All match:
 
 ## Host pages are never unmapped or mapped over
 
-The title and the host share one address space, and macOS's malloc puts large blocks wherever the kernel finds room, among the title's reservations and pool bases. A run once crashed in a translator hash table on a shader-prewarm thread: its malloc block at `0x1d3f71ee0` sat in a 4 MiB hole that belonged to no region, so something had deallocated those pages. The audit found no path that plainly does this, because every release looks up its own bookkeeping first (`REGIONS`, `RESERVATIONS`, the view table). So `baremetal-platform`'s `release`, `decommit` (and through it `unmap_over`) and `PagePool::map` at a fixed address now check the range first with `mach_vm_region_recurse`. They refuse it if any region in it carries a VM tag or is a submap. Malloc, thread stacks, Metal, Rosetta and libraries tag their memory. What this module maps with `mach_vm_allocate` and `mach_vm_map` has tag 0. A refusal fails the call and prints `mem: refused <call> of <range>: <region> (VM tag N) ...` on stderr, with the `baremetal` frames of the caller for the first eight. That line names the path if it happens again. Tested in `host_heap_pages_are_never_unmapped_or_mapped_over`. Cost: one region lookup per region in the range. That is one or a few per view map, more for a release of a reservation covered by many views.
+The title and the host share one address space, and macOS's malloc puts large blocks wherever the kernel finds room, among the title's reservations and pool bases. A run once crashed in a translator hash table on a shader-prewarm thread: its malloc block at `0x1d3f71ee0` sat in a 4 MiB hole that belonged to no region, so something had deallocated those pages. The audit found no path that plainly does this, because every release looks up its own bookkeeping first (`REGIONS`, `RESERVATIONS`, the view table). So `baremetal-platform`'s `release`, `decommit` (and through it `unmap_over`) and `PagePool::map` at a fixed address now check the range first with `mach_vm_region_recurse`. They refuse it if any region in it carries a VM tag or is a submap. Malloc, thread stacks, Metal and libraries tag their memory. What this module maps with `mach_vm_allocate` and `mach_vm_map` has tag 0. A refusal fails the call and prints `mem: refused <call> of <range>: <region> (VM tag N) ...` on stderr, with the `baremetal` frames of the caller for the first eight. That line names the path if it happens again. Tested in `host_heap_pages_are_never_unmapped_or_mapped_over`. Cost: one region lookup per region in the range. That is one or a few per view map, more for a release of a reservation covered by many views.
 
 ## Delayed guest clock scaling: `BAREMETAL_CLOCK_SLOW_AFTER` (#13)
 
@@ -739,9 +625,11 @@ The title and the host share one address space, and macOS's malloc puts large bl
 
 ## macOS stats overlay
 
-`BAREMETAL_STATS_HUD=1` shows the optional Ocean Drive statistics panel at the top left of the macOS game window. Click its coral corner to switch between details and FPS, CPU and used RAM. Only the corner receives clicks. The window title and HUD share a half-second sample of the game’s present calls. Metal can return zero presentation timestamps while the picture is moving (#348). About once per second it samples process CPU time as a fraction of active logical CPU capacity and reads the process memory footprint in decimal GB. The HUD shows a dash until the first measured game present and zero when the game issues no further presents over a sample. CPU and the footprint share of physical RAM change colour at 75% and 90%. FPS changes colour below 30 and 15. These colours indicate utilization and frame rate, not macOS memory pressure. The host checks the running process for Rosetta translation independently of its native launch path.
+`BAREMETAL_STATS_HUD=1` shows the optional Ocean Drive statistics panel at the top left of the macOS game window. Click its coral corner to switch between details and FPS, CPU and used RAM. Only the corner receives clicks. The window title and HUD share a half-second sample of the game’s present calls. Metal can return zero presentation timestamps while the picture is moving (#348). About once per second it samples process CPU time as a fraction of active logical CPU capacity and reads the process memory footprint in decimal GB. The HUD shows a dash until the first measured game present and zero when the game issues no further presents over a sample. CPU and the footprint share of physical RAM change colour at 75% and 90%. FPS changes colour below 30 and 15. These colours indicate utilization and frame rate, not macOS memory pressure. The architecture it shows is always `arm64`.
 
 ## Unit tests never bridge our objects (#148)
+
+History: this section describes the Rosetta host's x86_64 lib tests, removed in #196. The kernel test it names went with them.
 
 `baremetal-hle`'s unit tests call our methods straight through an object's table. `title::expose` gives an object a bridged table only once an image is mapped (`seh::unwind::any_image`), and one test maps one: `kernel::tests::native_module_paths_main_exports_dbghelp_and_callers`. While it was mapped, the readings and devices that `gameinput` tests made beside it got bridged tables. Those stubs expect to be called from title code, so the tests' direct calls jumped to garbage. That was the x86_64 lib binary's SIGSEGV in parallel runs: all six saved crash reports faulted in `gameinput::tests::pad` or `release`, none in environment code. Now `title::expose` does nothing in unit-test builds. The integration tests (`native_probe`) build the library without `cfg(test)`, so they still bridge. Test: `title::tests::objects_keep_their_table_while_a_test_maps_an_image`.
 

@@ -1,5 +1,5 @@
-//! Exceptions on the arm64 host: the unwind and dispatch functions the loader's `native::seh` serves on the
-//! x86-64 host, as plain C functions the runtime's thunks can call (`extern "efiapi"` is the C ABI here, and
+//! Exceptions on the arm64 host: the loader's unwind and dispatch functions
+//! as plain C functions the runtime's thunks can call (`extern "efiapi"` is the C ABI here, and
 //! gives each a signature string). The two that read the caller's registers (`RtlCaptureContext`,
 //! `RaiseException`) are `Raw` thunks over the lifted `Cpu` instead: see `title::arm64`.
 
@@ -9,12 +9,15 @@ use baremetal_loader::native::seh::api;
 use baremetal_loader::native::seh::context::{Context, ExceptionRecord};
 use baremetal_loader::native::seh::unwind::RuntimeFunction;
 
-pub extern "efiapi" fn rtl_lookup_function_entry(
+/// # Safety
+/// If non-null, `image_base` must be valid and aligned for one `usize` write.
+pub unsafe extern "efiapi" fn rtl_lookup_function_entry(
     pc: usize,
     image_base: *mut usize,
     history: *mut c_void,
 ) -> *const RuntimeFunction {
-    api::lookup_function_entry(pc, image_base, history)
+    // SAFETY: forwarded.
+    unsafe { api::lookup_function_entry(pc, image_base, history) }
 }
 
 /// # Safety
@@ -41,8 +44,11 @@ pub extern "efiapi" fn rtl_delete_function_table(entries: usize) -> i32 {
     api::delete_function_table(entries)
 }
 
-pub extern "efiapi" fn rtl_pc_to_file_header(pc: usize, base: *mut usize) -> usize {
-    api::pc_to_file_header(pc, base)
+/// # Safety
+/// If non-null, `base` must be valid and aligned for one `usize` write.
+pub unsafe extern "efiapi" fn rtl_pc_to_file_header(pc: usize, base: *mut usize) -> usize {
+    // SAFETY: forwarded.
+    unsafe { api::pc_to_file_header(pc, base) }
 }
 
 pub extern "efiapi" fn add_vectored_exception_handler(first: u32, handler: usize) -> usize {

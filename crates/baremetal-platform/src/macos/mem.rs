@@ -173,8 +173,7 @@ impl Protect {
         Protect((VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE) as u32);
 }
 
-/// The host's VM page size: 4 KiB in an x86-64 process under Rosetta, 16 KiB
-/// in a native arm64 one.
+/// The host's VM page size: 16 KiB on Apple Silicon.
 pub fn page_size() -> usize {
     // SAFETY: plain libc query.
     unsafe extern "C" {
@@ -238,16 +237,11 @@ pub unsafe fn alloc(at: Option<usize>, len: usize, prot: Protect) -> io::Result<
 /// # Safety
 /// The range must be mapped.
 pub unsafe fn flush_icache(addr: *mut u8, len: usize) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        unsafe extern "C" {
-            fn sys_icache_invalidate(start: *mut u8, len: usize);
-        }
-        // SAFETY: forwarded from the caller.
-        unsafe { sys_icache_invalidate(addr, len) };
+    unsafe extern "C" {
+        fn sys_icache_invalidate(start: *mut u8, len: usize);
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    let _ = (addr, len);
+    // SAFETY: forwarded from the caller.
+    unsafe { sys_icache_invalidate(addr, len) };
 }
 
 /// Makes `[addr, addr + len)` of a reservation usable, zero filled.
@@ -492,8 +486,7 @@ unsafe impl Send for PagePool {}
 // SAFETY: as above; the API takes `&self` only.
 unsafe impl Sync for PagePool {}
 
-/// The kernel's page size (16 KiB, also in an x86-64 process under Rosetta,
-/// where [`page_size`] says 4 KiB): pools and their bases are a multiple of it.
+/// The kernel's page size (16 KiB): pools and their bases are a multiple of it.
 const KERNEL_PAGE: usize = 0x4000;
 
 impl PagePool {

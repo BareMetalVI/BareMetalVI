@@ -9,33 +9,41 @@ struct BuildInfo: Identifiable, Hashable {
     var commit: String
     var subject: String
     var commitDate: Date?
-    /// Modification time of target/x86_64-apple-darwin/release/baremetal.
-    var rosettaBuilt: Date?
-    /// Modification time of target/release/baremetal.
+    /// Modification time of target/release/baremetal (the native arm64 host).
     var arm64Built: Date?
     /// run-native.sh of this checkout takes --lifted and it has tools/macos/lift-all.sh.
+    /// Older checkouts ran only under Rosetta, which the launcher no longer runs.
     var sourceSupportsArm64: Bool
     var managed: Bool
+    /// This checkout's lift-all.sh has the store mode (#816): lifts keyed by their inputs, shared by checkouts.
+    var liftStoreSupported = false
 
     var name: String { path.lastPathComponent }
     var label: String { branch.map { "\(name) (\($0))" } ?? name }
-    var isBuilt: Bool { rosettaBuilt != nil || arm64Built != nil }
-    var lastBuilt: Date? { [rosettaBuilt, arm64Built].compactMap { $0 }.max() }
+    var isBuilt: Bool { arm64Built != nil }
+    var lastBuilt: Date? { arm64Built }
 
-    func binary(for runtime: Runtime) -> URL {
-        runtime == .rosetta
-            ? path.appendingPathComponent("target/x86_64-apple-darwin/release/baremetal")
-            : path.appendingPathComponent("target/release/baremetal")
-    }
+    var binary: URL { path.appendingPathComponent("target/release/baremetal") }
 
-    func supports(_ runtime: Runtime) -> Bool {
-        runtime == .rosetta ? rosettaBuilt != nil : (arm64Built != nil && sourceSupportsArm64)
-    }
+    /// The checkout has the arm64 path and its host is built.
+    var isRunnable: Bool { arm64Built != nil && sourceSupportsArm64 }
 
     /// The lift folder the launcher keeps for this checkout (game-derived: outside every repository).
+    /// With the store mode it is a link to a lift in `liftStore` that checkouts with the same inputs share.
     var liftDirectory: URL {
         let key = path.path.replacingOccurrences(of: "/", with: "_")
         return Shell.supportDirectory.appendingPathComponent("lift/\(key)", isDirectory: true)
+    }
+
+    /// Lifts keyed by their inputs (lift-all.sh --store, #816); the checkout keys above start with "_".
+    static var liftStore: URL { Shell.supportDirectory.appendingPathComponent("lift/store", isDirectory: true) }
+
+    /// The lift-all.sh command line, run in the checkout: the shared store when its script has one,
+    /// otherwise the checkout's own lift folder as before.
+    static func liftArguments(game: URL, lift: URL, store: URL, storeSupported: Bool, jobs: Int) -> [String] {
+        storeSupported
+            ? ["tools/macos/lift-all.sh", game.path, "--store", store.path, "--link", lift.path, "\(jobs)"]
+            : ["tools/macos/lift-all.sh", game.path, lift.path, "\(jobs)"]
     }
 
     var liftReady: Bool {
@@ -88,7 +96,8 @@ final class BuildStore {
     var builds: [BuildInfo] = []
     var branches: [RemoteBranch] = []
     var pullRequests: [PullRequest] = []
-    var loading = false
+    private var pendingLoads = 0
+    var loading: Bool { pendingLoads > 0 }
     var message: String?
 
     // The running build job.
@@ -104,8 +113,8 @@ final class BuildStore {
     var builtBuilds: [BuildInfo] { builds.filter(\.isBuilt).sorted { ($0.lastBuilt ?? .distantPast) > ($1.lastBuilt ?? .distantPast) } }
 
     func refresh(repository: URL, worktreeRoot: URL) async {
-        loading = true
-        defer { loading = false }
+        pendingLoads += 1
+        defer { pendingLoads -= 1 }
         let list = await Shell.git(["worktree", "list", "--porcelain"], in: repository)
         guard list.status == 0 else {
             builds = []
@@ -145,21 +154,21 @@ final class BuildStore {
             (try? FileManager.default.attributesOfItem(atPath: url.appendingPathComponent(relative).path))?[.modificationDate] as? Date
         }
         let runNative = (try? String(contentsOf: url.appendingPathComponent("tools/macos/run-native.sh"), encoding: .utf8)) ?? ""
-        let arm64Source = runNative.contains("--lifted")
-            && FileManager.default.fileExists(atPath: url.appendingPathComponent("tools/macos/lift-all.sh").path)
+        let liftAll = (try? String(contentsOf: url.appendingPathComponent("tools/macos/lift-all.sh"), encoding: .utf8)) ?? ""
+        let arm64Source = runNative.contains("--lifted") && !liftAll.isEmpty
         return BuildInfo(
             path: url, branch: branch,
             commit: parts.first ?? "?",
             subject: parts.count > 2 ? parts[2] : "",
             commitDate: parts.count > 1 ? ISO8601DateFormatter().date(from: parts[1]) : nil,
-            rosettaBuilt: mtime("target/x86_64-apple-darwin/release/baremetal"),
             arm64Built: mtime("target/release/baremetal"),
-            sourceSupportsArm64: arm64Source, managed: managed)
+            sourceSupportsArm64: arm64Source, managed: managed,
+            liftStoreSupported: liftAll.contains("--store <root> --link <path>"))
     }
 
     func loadBranches(repository: URL) async {
-        loading = true
-        defer { loading = false }
+        pendingLoads += 1
+        defer { pendingLoads -= 1 }
         let fetch = await Shell.git(Shell.fetchArguments(["--prune", "origin"]),
                                     in: repository, environment: Shell.fetchEnvironment())
         if fetch.status == 0 {
@@ -183,8 +192,8 @@ final class BuildStore {
     }
 
     func loadPullRequests(repository: URL) async {
-        loading = true
-        defer { loading = false }
+        pendingLoads += 1
+        defer { pendingLoads -= 1 }
         let slug = await Self.githubSlug(repository) ?? "BareMetalVI/BareMetalVI"
         let result = await Shell.run("/bin/bash", ["-c", "exec gh pr list -R \"$1\" --state open --limit 100 --json number,title,headRefName,author,isDraft,updatedAt", "bash", slug])
         guard result.status == 0, let data = result.output.data(using: .utf8),
@@ -205,17 +214,25 @@ final class BuildStore {
         return slug
     }
 
-    /// Fetches the source, creates or moves its worktree, then builds it for `runtime`.
-    func build(_ source: BuildSource, runtime: Runtime, repository: URL, worktreeRoot: URL,
+    /// Parallel jobs for lift-all.sh: the Jobs setting, capped by memory. Each lift job is a clang
+    /// process that peaks at about 1.5-1.9 GB (#807), unlike a cargo job, so the cap keeps 8 GB for
+    /// macOS and the launcher and allows 2 GB a job; it never goes below one job.
+    nonisolated static func liftJobs(requested: Int, physicalMemory: UInt64) -> Int {
+        let gib = Int(physicalMemory >> 30)
+        return max(1, min(requested, (gib - 8) / 2))
+    }
+
+    /// Fetches the source, creates or moves its worktree, lifts the title, then builds the arm64 host.
+    func build(_ source: BuildSource, repository: URL, worktreeRoot: URL,
                gameFolder: URL?, jobs: Int, done: @escaping @MainActor () -> Void) {
         guard job == nil else { return }
-        job = "Building \(source.title) for \(runtime.shortTitle)"
+        job = "Building \(source.title)"
         jobLog = []
         jobFailed = false
         cancelled = false
         compiled = 0
         Task {
-            let ok = await runJob(source, runtime: runtime, repository: repository, worktreeRoot: worktreeRoot,
+            let ok = await runJob(source, repository: repository, worktreeRoot: worktreeRoot,
                                   gameFolder: gameFolder, jobs: max(1, jobs))
             jobFailed = !ok
             jobStep = ok ? "Finished" : (cancelled ? "Cancelled" : "Failed: see the log")
@@ -233,7 +250,7 @@ final class BuildStore {
 
     private func note(_ line: String) { jobLog.append(line); if jobLog.count > 4000 { jobLog.removeFirst(500) } }
 
-    private func runJob(_ source: BuildSource, runtime: Runtime, repository: URL, worktreeRoot: URL,
+    private func runJob(_ source: BuildSource, repository: URL, worktreeRoot: URL,
                         gameFolder: URL?, jobs: Int) async -> Bool {
         var worktree: URL
         switch source {
@@ -268,24 +285,28 @@ final class BuildStore {
         let env = Shell.environment(extraPath: bin.map { [$0] } ?? [])
         let lock = (try? String(contentsOf: worktree.appendingPathComponent("Cargo.lock"), encoding: .utf8)) ?? ""
         expectedCrates = lock.components(separatedBy: "\nname = ").count - 1
-        if runtime == .arm64 {
-            guard let gameFolder else { note("The arm64 path lifts the title from your game folder: choose it on the Play page first."); return false }
-            let info = await Self.inspect(worktree, branch: nil, managed: false)
-            guard info?.sourceSupportsArm64 == true, let info else {
-                note("This checkout has no arm64 path (tools/macos/lift-all.sh and run-native.sh --lifted).")
-                return false
-            }
-            jobStep = "Lifting the title (the first lift takes about 40 minutes)"
-            try? FileManager.default.createDirectory(at: info.liftDirectory, withIntermediateDirectories: true)
-            guard await step(["/usr/bin/nice", "-n", "15", "/bin/bash", "tools/macos/lift-all.sh", gameFolder.path, info.liftDirectory.path, "3"],
-                             in: worktree, env: env) else { return false }
-            jobStep = "Compiling (arm64)"
-            return await step(["/usr/bin/nice", "-n", "15", "cargo", "build", "--release", "--locked", "-j", "\(jobs)", "-p", "baremetal"],
-                              in: worktree, env: env, counting: true)
+        guard let gameFolder else { note("A build lifts the title from your game folder: choose it on the Play page first."); return false }
+        let info = await Self.inspect(worktree, branch: nil, managed: false)
+        guard info?.sourceSupportsArm64 == true, let info else {
+            note("This checkout predates the arm64 path (tools/macos/lift-all.sh and run-native.sh --lifted) and ran only under Rosetta, which the launcher no longer runs.")
+            return false
         }
-        jobStep = "Compiling (x86_64)"
-        return await step(["/usr/bin/nice", "-n", "15", "cargo", "build", "--release", "--locked", "-j", "\(jobs)",
-                           "--target", "x86_64-apple-darwin", "-p", "baremetal"], in: worktree, env: env, counting: true)
+        jobStep = "Lifting the title (the first lift takes about 40 minutes; a lift another build already made is reused)"
+        // With the store, lift-all.sh creates a link at the checkout's lift path.
+        try? FileManager.default.createDirectory(
+            at: info.liftStoreSupported ? info.liftDirectory.deletingLastPathComponent() : info.liftDirectory,
+            withIntermediateDirectories: true)
+        let memory = ProcessInfo.processInfo.physicalMemory
+        let liftJobs = Self.liftJobs(requested: jobs, physicalMemory: memory)
+        if liftJobs < jobs {
+            note("Lifting with \(liftJobs) of \(jobs) jobs: each lift job needs about 2 GB and this Mac has \(memory >> 30) GB.")
+        }
+        let lift = BuildInfo.liftArguments(game: gameFolder, lift: info.liftDirectory, store: BuildInfo.liftStore,
+                                           storeSupported: info.liftStoreSupported, jobs: liftJobs)
+        guard await step(["/usr/bin/nice", "-n", "15", "/bin/bash"] + lift, in: worktree, env: env) else { return false }
+        jobStep = "Compiling (arm64)"
+        return await step(["/usr/bin/nice", "-n", "15", "cargo", "build", "--release", "--locked", "-j", "\(jobs)", "-p", "baremetal"],
+                          in: worktree, env: env, counting: true)
     }
 
     private func fetch(_ arguments: [String], in repository: URL) async -> Bool {

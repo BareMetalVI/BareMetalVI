@@ -6,7 +6,7 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::BarrierFence;
 use super::UserData;
@@ -24,6 +24,12 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source, USER_DATA};
 use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
+// The lowering's working tables hash with Fx, like `structure`'s: with SipHash, hashing was a
+// large share of the slowest translations (the demanded-lanes proofs' states and environments).
+// Nothing reads them in iteration order (SipHash's order already changed every run).
+type HashMap<K, V> = Map<K, V>;
+type HashSet<K> = Set<K>;
+
 mod bvh;
 mod lds_prefix;
 mod halves;
@@ -35,8 +41,10 @@ pub(crate) use predicate::{atomic, communicates};
 mod synchronized;
 mod paired;
 mod rect;
+mod fast_float;
 mod shader_opt;
 pub(in crate::emit) use shader_opt::lockstep_first;
+pub(super) use shader_opt::prefer_paired_hot;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
 
@@ -241,7 +249,7 @@ pub(crate) fn lower_graphics(parts: &Parts, guessed: bool) -> Result<Lowered, Sh
     lower_graphics_pruned(parts, guessed, None, super::Options::default())
 }
 
-pub(crate) type KeptOutputs = HashMap<(String, u32), u8>;
+pub(crate) type KeptOutputs = std::collections::HashMap<(String, u32), u8>;
 
 /// Link arbitrary outputs by semantic and channels; system outputs always survive.
 fn prune_signature(elements: &mut Vec<SigElement>, keep: &KeptOutputs) {
@@ -341,7 +349,7 @@ fn lower_program(parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOut
 fn lower_program_with(
     parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOutputs>, options: super::Options,
 ) -> Result<Lowered, ShaderError> {
-    let mut bad = HashMap::new();
+    let mut bad = HashMap::default();
     #[cfg(test)]
     PASSES.set(0);
     #[cfg(test)]
@@ -418,6 +426,15 @@ thread_local! {
     /// dword with no host value: joins then take [`Lower::dead_on_edge_with`]'s demanded-lanes
     /// proof (`bits`). Off, everything translates as before it, so outputs do not change.
     pub(super) static DEAD_LANES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Set when a translation without [`DEAD_LANES`] reached a demanded-lanes question that the
+    /// proof answers yes ([`Lower::dead_on_edge_from`] with `bits`). The flag changes nothing but
+    /// those answers, so where each was no the retry runs the same code to the same refusal, and
+    /// `emit_retried` skips it.
+    pub(super) static DEAD_LANES_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// The demanded-lanes answers shared by every lowering of one program in [`share_proofs`].
+    static SHARED_PROOFS: std::cell::RefCell<Option<SharedProofs>> = const { std::cell::RefCell::new(None) };
 
     /// Set while `emit_kept` takes the fast path's per-lane reading of such a join after the
     /// lockstep retry refused the program: each lane keeps the value of the edge it took.
@@ -551,6 +568,109 @@ thread_local! {
     static PROVE_DESCRIPTOR_RELAYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// What [`Lower::dead_on_edge_from`] asks: block, edge, register, `bits`, slot.
+type EdgeQuestion = (usize, usize, Reg, bool, Option<u32>);
+
+/// [`Lower::dead_on_edge_from`]'s answers by whether console control flow is on and question.
+type ProofAnswers = Map<(bool, EdgeQuestion), bool>;
+
+/// A shared scope's owner (program, structure, resources by address).
+type ProofOwner = (usize, usize, usize);
+
+/// [`Lower::dead_on_edge_from`]'s answers for one program, kept across the attempts that
+/// lower it (`emit_kept`'s: the fast path in its forms, the per-lane reading, and all of them
+/// again in the dead-lanes retry).
+/// An answer depends only on the program, its structure, its resources (the descriptors) and
+/// whether console control flow is on, so it holds for any lowering of the same three.
+struct SharedProofs {
+    /// The program, structure and resources by address. They are borrowed for the whole of
+    /// [`share_proofs`], so no other value can take their place meanwhile; a lowering of
+    /// anything else (an unrolled copy, say) keeps its own answers.
+    owner: ProofOwner,
+    answers: ProofAnswers,
+    /// The answers for programs derived from the owner's, by [`share_derived_proofs`]'s tag.
+    derived: Map<u8, ProofAnswers>,
+}
+
+fn owner_of(p: &Program, st: &Structured, res: &Resources) -> ProofOwner {
+    (std::ptr::from_ref(p) as usize, std::ptr::from_ref(st) as usize, std::ptr::from_ref(res) as usize)
+}
+
+/// Puts the enclosing scope back when a shared scope ends, also on a panic; a derived scope's
+/// answers go back to the enclosing scope under their tag.
+struct RestoreProofs {
+    outer: Option<SharedProofs>,
+    tag: Option<u8>,
+}
+
+impl Drop for RestoreProofs {
+    fn drop(&mut self) {
+        let mut outer = self.outer.take();
+        SHARED_PROOFS.with(|s| {
+            let inner = s.borrow_mut().take();
+            if let (Some(tag), Some(inner), Some(outer)) = (self.tag, inner, outer.as_mut()) {
+                outer.derived.insert(tag, inner.answers);
+            }
+            *s.borrow_mut() = outer;
+        });
+    }
+}
+
+/// Runs `f` with the demanded-lanes answers of lowerings of `p`, `st` and `res` shared between
+/// them. An enclosing scope is put back afterwards.
+pub(super) fn share_proofs<R>(p: &Program, st: &Structured, res: &Resources, f: impl FnOnce() -> R) -> R {
+    let scope = SharedProofs { owner: owner_of(p, st, res), answers: Map::default(), derived: Map::default() };
+    let _restore = RestoreProofs { outer: SHARED_PROOFS.with(|s| s.borrow_mut().replace(scope)), tag: None };
+    f()
+}
+
+/// [`share_proofs`] for `q` and `st`, made from `source` alone in the way `tag` names (lockstep's
+/// branch program and its structure, with swaps or without): every attempt in the enclosing scope
+/// of `source` builds the same pair again, so their answers are kept there under `tag`. With no
+/// enclosing scope of `source` and `res`, the answers are shared within `f` only.
+pub(super) fn share_derived_proofs<R>(
+    source: &Program, tag: u8, q: &Program, st: &Structured, res: &Resources, f: impl FnOnce() -> R,
+) -> R {
+    let mut outer = SHARED_PROOFS.with(|s| s.borrow_mut().take());
+    let source_at = (std::ptr::from_ref(source) as usize, std::ptr::from_ref(res) as usize);
+    let from_source = outer.as_ref().is_some_and(|o| (o.owner.0, o.owner.2) == source_at);
+    let answers = match outer.as_mut() {
+        Some(o) if from_source => o.derived.remove(&tag).unwrap_or_default(),
+        _ => Map::default(),
+    };
+    let scope = SharedProofs { owner: owner_of(q, st, res), answers, derived: Map::default() };
+    SHARED_PROOFS.with(|s| *s.borrow_mut() = Some(scope));
+    let _restore = RestoreProofs { outer, tag: from_source.then_some(tag) };
+    f()
+}
+
+/// The shared scope's owner, its answer count and its derived tags, for tests.
+#[cfg(test)]
+pub(super) fn proof_scope() -> Option<(ProofOwner, usize, Vec<u8>)> {
+    SHARED_PROOFS.with(|s| {
+        s.borrow().as_ref().map(|sh| {
+            let mut tags: Vec<u8> = sh.derived.keys().copied().collect();
+            tags.sort_unstable();
+            (sh.owner, sh.answers.len(), tags)
+        })
+    })
+}
+
+/// Notes one made-up answer in the shared scope, for tests.
+#[cfg(test)]
+pub(super) fn note_proof(n: usize) {
+    SHARED_PROOFS.with(|s| {
+        if let Some(sh) = s.borrow_mut().as_mut() {
+            sh.answers.insert((false, (0, n, Reg::S(0), true, None)), true);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn owner_for_test(p: &Program, st: &Structured, res: &Resources) -> ProofOwner {
+    owner_of(p, st, res)
+}
+
 /// Whether `why` says a value is a descriptor dword the host has no number for (the refusals of
 /// `Lower::descriptor_data` and of a descriptor read only as data). Not a descriptor the
 /// resources could not follow ("a descriptor chosen by control flow", "a descriptor load"...):
@@ -575,6 +695,8 @@ struct Lower<'a> {
     lane_fail: Map<Value, Why>,
     vals: Map<Value, Val>,
     floats: Map<Value, V>,
+    /// f32 values that a second denormal flush must leave unchanged.
+    flushed_floats: Set<V>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
     low16: Map<Value, V>,
@@ -686,6 +808,13 @@ struct Lower<'a> {
     users: std::cell::OnceCell<Map<Value, Users>>,
     /// Where each value an instruction writes is written (block, index), for [`Lower::def_inst`].
     defs: std::cell::OnceCell<Map<Value, (usize, usize)>>,
+    /// [`Lower::made_in_loop`]'s answers by value and loop body (the body's place in
+    /// [`Lower::lane_loops`], which lives as long as this): the walk was taken again for every
+    /// read of a mask, and took most of the time of the slowest translations.
+    made_in_loop: std::cell::RefCell<Map<(Value, usize), bool>>,
+    /// [`Lower::dead_on_edge_from`]'s answers by question (block, edge, register, `bits`, slot):
+    /// the proofs ask the same edges again for every join, and again in the dead-lanes retry.
+    dead_on_edge: std::cell::RefCell<Map<EdgeQuestion, bool>>,
     /// VGPRs read by any cross-lane instruction (`DPP`, `v_readlane`, `ds_swizzle`, etc.),
     /// computed on demand for [`Lower::dead_on_edge`].
     cross_lane_vgprs: std::cell::OnceCell<Set<Reg>>,
@@ -1059,7 +1188,7 @@ fn half_outputs(io: &StageIo) -> HashMap<u8, bool> {
     let entries = match io {
         StageIo::Vs { outputs, .. } => outputs,
         StageIo::Ms(ms) => &ms.outputs,
-        _ => return HashMap::new(),
+        _ => return HashMap::default(),
     };
     entries
         .iter()
@@ -1227,7 +1356,7 @@ impl<'a> InterpUses<'a> {
     /// guessed pixel shader whose SGPR slot is not `initialized_sgprs - 2`).
     fn is_interp_m0_only(&self, start: Value) -> bool {
         let mut work = vec![(start, None::<u32>)];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         seen.insert((start, None));
         let mut used_by_interp = false;
         while let Some((val, spilled)) = work.pop() {
@@ -1623,6 +1752,7 @@ impl<'a> Lower<'a> {
             lane_fail: Map::default(),
             vals: Map::default(),
             floats: Map::default(),
+            flushed_floats: Set::default(),
             low16: Map::default(),
             high16: Map::default(),
             block: vec![None; p.blocks.len()],
@@ -1640,11 +1770,11 @@ impl<'a> Lower<'a> {
             pending_spills: Vec::new(),
             mask_numbers: Map::default(),
             pending_numbers: Vec::new(),
-            read_phis: HashSet::new(),
+            read_phis: HashSet::default(),
             kept_reads: BTreeSet::new(),
             last_guard: None,
             kept: Map::default(),
-            direct_phis: HashSet::new(),
+            direct_phis: HashSet::default(),
             kept_missing: Map::default(),
             whole_writes: Set::default(),
             reading_exec: None,
@@ -1681,6 +1811,8 @@ impl<'a> Lower<'a> {
             writes_uavs,
             users: Default::default(),
             defs: Default::default(),
+            made_in_loop: Default::default(),
+            dead_on_edge: Default::default(),
             cross_lane_vgprs: Default::default(),
             barrier_phases: Default::default(),
             guarded_const: Map::default(),
@@ -1701,7 +1833,7 @@ impl<'a> Lower<'a> {
             schedule_on: vec![None; p.blocks.len()],
             schedule_regions: Vec::new(),
             schedule_has_barriers: false,
-            opaque_open: HashSet::new(),
+            opaque_open: HashSet::default(),
             barycentrics: false,
             table_words: false,
             host32,
@@ -1752,13 +1884,13 @@ impl<'a> Lower<'a> {
                 .collect(),
             cur_ir: 0,
             here: 0,
-            sections: HashMap::new(),
+            sections: HashMap::default(),
             section_out: Set::default(),
             section_lane_reads: Set::default(),
             section_rfl: Map::default(),
             section_lanes: Map::default(),
             code_table: None,
-            counters: HashMap::new(),
+            counters: HashMap::default(),
             abort: None,
             round16: round16(p),
             mode16: Some(0),
@@ -2358,7 +2490,7 @@ impl<'a> Lower<'a> {
             return;
         }
         let p = self.x.p;
-        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
+        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::default();
         for b in 0..p.blocks.len() {
             let found = super::wave::sections(p, b);
             for (&start, sec) in &found {
@@ -2369,7 +2501,7 @@ impl<'a> Lower<'a> {
                 }
             }
             if !found.is_empty() {
-                self.sections.insert(b, found);
+                self.sections.insert(b, found.into_iter().collect());
             }
         }
         if inside.is_empty() {
@@ -4155,6 +4287,18 @@ impl<'a> Lower<'a> {
     /// compare of a counter) are not followed: that is no loop-carried lane mask. Past many
     /// steps, taken as so.
     fn made_in_loop(&self, v: Value, body: &Set<usize>) -> bool {
+        // Every body is one of `lane_loops`, kept for this `Lower`'s life: its address names it.
+        let key = (v, std::ptr::from_ref(body) as usize);
+        if let Some(&known) = self.made_in_loop.borrow().get(&key) {
+            return known;
+        }
+        let made = self.walk_made_in_loop(v, body);
+        self.made_in_loop.borrow_mut().insert(key, made);
+        made
+    }
+
+    /// [`Self::made_in_loop`] without its memory.
+    fn walk_made_in_loop(&self, v: Value, body: &Set<usize>) -> bool {
         let p = self.x.p;
         let st = self.x.st;
         let mask = |x: Value| st.masks.contains_key(&x) || st.highs.contains_key(&x);
@@ -5267,6 +5411,9 @@ impl<'a> Lower<'a> {
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies).
     fn ftz(&mut self, f: V) -> V {
+        if let Some(result) = self.known_ftz(f) {
+            return result;
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let (exp, sign, zero) = (
@@ -5278,7 +5425,8 @@ impl<'a> Lower<'a> {
         let den = self.s.m.cmp(c, pred::EQ, e, zero);
         let s = self.s.m.bin(c, Bin::And, x, sign);
         let r = self.s.m.select(c, den, s, x);
-        self.as_float(r)
+        let r = self.as_float(r);
+        self.mark_flushed(r)
     }
 
     /// Scale a normal f32 by an integer power of two without overflowing
@@ -5329,8 +5477,12 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        if let Some(result) = self.known_max_min(max, a, b) {
+            return result;
+        }
         let (a, b) = (self.ftz(a), self.ftz(b));
-        self.max_min_flushed(max, a, b)
+        let result = self.max_min_flushed(max, a, b);
+        self.mark_flushed(result)
     }
 
     /// [`Self::max_min`] of operands without denormals.
@@ -5741,7 +5893,8 @@ impl<'a> Lower<'a> {
         let ab = self.s.m.cmp(c, pred::UNO, a, b);
         let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
         let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
-        self.s.m.select(c, nan, least, median)
+        let result = self.s.m.select(c, nan, least, median);
+        self.mark_flushed(result)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -5837,6 +5990,9 @@ impl<'a> Lower<'a> {
 
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
+        if let Some(result) = self.known_legacy_mul(a, b) {
+            return result;
+        }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -7015,11 +7171,16 @@ impl<'a> Lower<'a> {
                 let e = self.s.m.bin(c, Bin::And, x, exp);
                 let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
                 let x = self.s.m.select(c, tiny, zero, x);
-                f = self.as_float(x);
+                let result = self.as_float(x);
+                f = self.mark_flushed(result);
             }
         }
         if v.clamp {
+            let known_flushed = self.flushed_floats.contains(&f);
             f = self.unary(7, f);
+            if known_flushed {
+                f = self.mark_flushed(f);
+            }
         }
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
@@ -7520,7 +7681,19 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
-        if self.console_cf && self.halves && !self.synchronized { self.group_barrier(self.writes_uavs); }
+        if self.console_cf && self.halves && !self.synchronized {
+            // Adjacent plain reads in the same block cannot change the LDS contents.
+            // The first read waits for the producers, and any following write still waits.
+            let follows_read = shader_opt::on(shader_opt::ADJACENT_LDS_READS) && i != 0
+                && [i - 1, i].into_iter().all(|index| {
+                    let load = &self.x.p.blocks[b].insts[index];
+                    matches!(load.fields, Fields::Ds { gds: false, .. })
+                        && matches!(load.name(), "ds_read_b32" | "ds_read2_b32")
+                });
+            if !follows_read {
+                self.group_barrier(self.writes_uavs);
+            }
+        }
         if matches!(name, "ds_append" | "ds_consume" | "ds_read_addtid_b32" | "ds_write_addtid_b32")
         {
             return self.ds_by_m0(inst, guard, offset, dst_reg);
@@ -8968,14 +9141,27 @@ impl<'a> Lower<'a> {
         if srv || root_uav {
             let tail = self.raw_view_tail(src, addr, 4 * count, false);
             let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
-            // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
-            if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
-                for (k, x) in self.wide_dwords(h, addr, count, tail).into_iter().enumerate() {
+            let grouped = if count > 1
+                && shader_opt::on(shader_opt::GUARDED_SCALAR_LOADS)
+                && srv
+                && tail.is_none()
+                && !self.x.native.wave64
+                && matches!(&self.x.native.io, StageIo::Cs(_))
+                && self.root_address(src).is_none()
+                && self.s.m.int_value(addr).is_none()
+            {
+                Some(self.guarded_scalar_dwords(h, addr, count))
+            } else if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
+                Some(self.wide_dwords(h, addr, count, tail))
+            } else {
+                None
+            };
+            if let Some(words) = grouped {
+                for (k, x) in words.into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
                 return Ok(());
             }
-            let c = self.cur;
             let frame_word = frame_seconds_word(
                 self.frame_seconds_at,
                 table_constants && extra.is_none() && matches!(soffset, Operand::Scalar { code: NULL, .. }),
@@ -8983,6 +9169,7 @@ impl<'a> Lower<'a> {
                 base,
                 count,
             );
+            let c = self.cur;
             for k in 0..count {
                 if frame_word == Some(k) {
                     let index = self.x.native.layout.iter()
@@ -9025,7 +9212,7 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut rows: HashMap<u32, V> = HashMap::default();
         for k in 0..count {
             let x = match constant {
                 Some(base) => {
@@ -12426,14 +12613,7 @@ impl<'a> Lower<'a> {
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = match name {
-                    "v_max3_f32" => {
-                        let t = self.max_min(true, a, bb);
-                        self.max_min(true, t, cc)
-                    }
-                    "v_min3_f32" => {
-                        let t = self.max_min(false, a, bb);
-                        self.max_min(false, t, cc)
-                    }
+                    "v_max3_f32" | "v_min3_f32" => self.min_max3(name == "v_max3_f32", a, bb, cc),
                     _ => self.med3(a, bb, cc),
                 };
                 float(self, r)
@@ -12496,7 +12676,11 @@ impl<'a> Lower<'a> {
                 } else {
                     Cast::FpToSi
                 };
-                let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
+                let mut r = if shader_opt::on(shader_opt::SATURATING_CASTS) {
+                    self.saturating_float_cast(op, a)
+                } else {
+                    self.s.m.cast(c, op, a, self.s.t.i32)
+                };
                 if floor {
                     // These saturate a NaN by its sign (measured on RDNA2).
                     let xi = self.as_int(x);
@@ -16929,7 +17113,7 @@ impl<'a> Lower<'a> {
             return Err("a gather of several channels");
         }
         let mip_filter = bits(w2, 26, 2) != 0;
-        if mip_filter && self.whole(lod, site, &mut HashSet::new()) != Some(true) {
+        if mip_filter && self.whole(lod, site, &mut HashSet::default()) != Some(true) {
             return Err("a gather at a level that may not be whole");
         }
         let c = self.cur;
@@ -17464,7 +17648,7 @@ impl<'a> Lower<'a> {
         // the constant) is no offset; any other makes `off` computed, which
         // the typed store below refuses.
         let so = so.filter(|_| {
-            !(typed && store && self.konst_operand(&HashMap::new(), site.0, inst, soffset) == Some(0))
+            !(typed && store && self.konst_operand(&HashMap::default(), site.0, inst, soffset) == Some(0))
         });
         let src = self
             .descriptors
@@ -19112,13 +19296,55 @@ impl<'a> Lower<'a> {
     fn dead_on_edge_from(&self, b: usize, n: usize, reg: Reg, bits: bool, slot: Option<u32>) -> bool {
         // `bits` only in the last retry (`DEAD_LANES`): what translated without it is unchanged.
         if bits && !DEAD_LANES.get() {
+            // The retry would answer otherwise only past the checks below that refuse it too:
+            // console control flow, and a spill slot without a 32-lane VGPR's bits.
+            let slot_refused = slot.is_some() && (self.x.p.wave64 || !matches!(reg, Reg::V(_)));
+            // Only a proof that holds changes what the retry does: where every answer it would
+            // give is the same no, it runs the same code to the same refusal.
+            if !self.console_cf && !slot_refused && !DEAD_LANES_ASKED.get() {
+                DEAD_LANES.set(true);
+                let dead = self.dead_on_edge_from(b, n, reg, bits, slot);
+                DEAD_LANES.set(false);
+                DEAD_LANES_ASKED.set(dead);
+            }
             return false;
         }
+        // Past here the answer depends only on the question: the program, its structure and
+        // `rpo` are fixed while lowering, and `DEAD_LANES` is read only above.
+        let key = (b, n, reg, bits, slot);
+        let owner = owner_of(self.x.p, self.x.st, self.x.res);
+        let shared = SHARED_PROOFS.with(|s| match &*s.borrow() {
+            Some(sh) if sh.owner == owner => Some(sh.answers.get(&(self.console_cf, key)).copied()),
+            _ => None,
+        });
+        let known = match shared {
+            Some(known) => known,
+            None => self.dead_on_edge.borrow().get(&key).copied(),
+        };
+        if let Some(known) = known {
+            return known;
+        }
+        let dead = self.dead_on_edge_search(b, n, reg, bits, slot);
+        let kept = SHARED_PROOFS.with(|s| match &mut *s.borrow_mut() {
+            Some(sh) if sh.owner == owner => {
+                sh.answers.insert((self.console_cf, key), dead);
+                true
+            }
+            _ => false,
+        });
+        if !kept {
+            self.dead_on_edge.borrow_mut().insert(key, dead);
+        }
+        dead
+    }
+
+    /// [`Self::dead_on_edge_from`]'s search, without its memory.
+    fn dead_on_edge_search(&self, b: usize, n: usize, reg: Reg, bits: bool, slot: Option<u32>) -> bool {
         if self.console_cf { return false; }
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
-        let mut tainted = HashSet::new();
+        let mut tainted = HashSet::default();
         // Where the stale value is, each with the guards of writes since that replaced it
         // where they were on: it is still there only where all of them were off.
         type Held = BTreeMap<Reg, Vec<Bool>>;
@@ -19206,10 +19432,10 @@ impl<'a> Lower<'a> {
         let universal = |f: &Facts, wave: &Facts| !st.lockstep || f.iter().all(|c| wave.contains(c));
         // With `bits`, the lanes of each stale value's stale bits, met over the paths followed
         // (none: every lane's), for copies: a value copied is stale where its source is.
-        let mut value_facts: HashMap<Value, Facts> = HashMap::new();
+        let mut value_facts: HashMap<Value, Facts> = HashMap::default();
         // Per block reached and registers holding tainted values on entry:
         // the phi values and path conditions agreed on over all paths so far.
-        let mut at: SeenStates = HashMap::new();
+        let mut at: SeenStates = HashMap::default();
         // Worklist ordered by `(rpo[b], b, regs)` so forward-edge joins merge before the
         // join block is processed, avoiding quadratic re-visits across diamond chains.
         let mut pending: Pending = BTreeMap::new();
@@ -19217,7 +19443,7 @@ impl<'a> Lower<'a> {
         // walk keeps one state per place (fewer facts, more lanes) where paths bring different
         // facts.
         type Met = HashMap<(usize, Held, Vec<((u8, u32), Vec<Bool>)>), Bits>;
-        let mut met: Met = HashMap::new();
+        let mut met: Met = HashMap::default();
         let enqueue = |b: usize,
                        n: usize,
                        mut env: Env,
@@ -19358,7 +19584,7 @@ impl<'a> Lower<'a> {
         enqueue(
             b,
             n,
-            HashMap::new(),
+            HashMap::default(),
             init_held,
             init_bits,
             init_path,
@@ -19499,7 +19725,7 @@ impl<'a> Lower<'a> {
                 return false;
             }
             // SGPRs a guarded write replaced earlier in the block.
-            let mut fresh: HashSet<Reg> = HashSet::new();
+            let mut fresh: HashSet<Reg> = HashSet::default();
             let mut last_clean_guard: Option<Bool> = None;
             for (i, inst) in block.insts.iter().enumerate() {
                 more.masks.retain(|r, _| regs.contains_key(r));
@@ -20024,7 +20250,7 @@ impl<'a> Lower<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let (mut no, mut yes) = self.can_be(when, &env, &mut HashMap::new());
+                    let (mut no, mut yes) = self.can_be(when, &env, &mut HashMap::default());
                     // With `bits`, a branch on an SCC the path's values fix (an AND with 0's) goes
                     // one way only, whatever the structure's condition for it says.
                     if bits
@@ -20134,7 +20360,7 @@ impl<'a> Lower<'a> {
     /// no trip round it runs again): every trip round it gives the atom the same value.
     fn made_off(&self, c: Bool, cycle: &[bool]) -> bool {
         let mut stack = vec![c];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(c) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(c) else { continue };
             if !seen.insert(c) {
@@ -20158,7 +20384,7 @@ impl<'a> Lower<'a> {
             return false;
         }
         let mut stack = vec![b];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(b) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(b) else {
                 continue;
@@ -25584,6 +25810,31 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_lds_reads_remove_only_their_middle_barrier() {
+        let mut body = vec![V_LSHLREV_V1_2_V0];
+        body.extend(DS_WRITE_V1_V0);
+        body.extend(DS_READ_V2_V1_4);
+        body.extend([0xD8D8_0000, 0x0300_0001]); // ds_read_b32 v3, v1
+        body.extend(DS_WRITE_V1_V0);
+        body.extend(DS_READ_V2_V1_4);
+        super::super::console_tests::with_body_parts(&body, 64, 512, |parts| {
+            let st = structure::structure_console(parts.p).unwrap();
+            let mut converted = parts.clone();
+            converted.st = &st;
+            let lower = |bits| super::shader_opt::BITS.with(|enabled| {
+                let previous = enabled.replace(Some(bits));
+                let result = super::lower_program(&converted, false, super::Flow::Console, None);
+                enabled.set(previous);
+                result.unwrap()
+            });
+            let before = lower(0);
+            let after = lower(super::shader_opt::ADJACENT_LDS_READS);
+            assert!(!before.synchronized && !after.synchronized);
+            assert_eq!(after.barriers + 1, before.barriers);
+        }).unwrap();
+    }
+
+    #[test]
     fn a_divergent_write_syncs_at_the_join_before_the_read() {
         // 34d88edf583f3778's shape: lanes with v0 = 0 write, all read.
         let mut w = vec![V_LSHLREV_V1_2_V0, SAVE_EXEC, CMPX_V0_EQ_0, skip(2)];
@@ -26021,7 +26272,16 @@ mod tests {
     /// read, lowered with `BAREMETAL_SHADER_OPT` bit 64 = `wide`: the raw buffer loads, as their
     /// offset and mask (after 64bitMango 759c4d6b's test).
     fn scalar_load_raw_loads(count: u32, offset: i32, wide: bool) -> Vec<(u32, u32)> {
+        let bits = if wide { super::shader_opt::WIDE_LOADS } else { 0 };
+        scalar_load_calls(count, offset, false, bits)
+            .into_iter()
+            .map(|(at, mask)| (at.unwrap(), mask))
+            .collect()
+    }
+
+    fn scalar_load_calls(count: u32, offset: i32, dynamic: bool, bits: u32) -> Vec<(Option<u32>, u32)> {
         let op = match count {
+            2 => 9,
             4 => 10,
             8 => 11,
             16 => 12,
@@ -26036,7 +26296,7 @@ mod tests {
             0xFA00_0010, // s_load_dwordx4 s[12:15], s[4:5], 0x10
             0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
             0xF400_0404 | (op << 18),
-            0xFA00_0000 | (offset as u32 & 0x1F_FFFF), // s_buffer_load_dword<x4|x8|x16> s[16:..], s[8:11], <offset>
+            (if dynamic { 0x0200_0000 } else { 0xFA00_0000 }) | (offset as u32 & 0x1F_FFFF),
             0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         ];
         for k in 0..count {
@@ -26057,10 +26317,14 @@ mod tests {
             user_data: 0,
             slot: 0,
         };
-        super::shader_opt::BITS.set(Some(if wide { super::shader_opt::WIDE_LOADS } else { 0 }));
+        let mut layout = vec![root(RootType::Table, 0, 0)];
+        if dynamic {
+            layout.push(root(RootType::Constants, 1, 1));
+        }
+        super::shader_opt::BITS.set(Some(bits));
         let l = lower_wave(
             &words,
-            vec![root(RootType::Table, 0, 0)],
+            layout,
             vec![view(ResourceType::Srv, 0), view(ResourceType::Uav, 4)],
             false,
         );
@@ -26068,7 +26332,7 @@ mod tests {
         l.unwrap()
             .raw_loads
             .iter()
-            .map(|(_, args)| (args[2].unwrap() as u32, args[4].unwrap() as u32))
+            .map(|(_, args)| (args[2].map(|value| value as u32), args[4].unwrap() as u32))
             .collect()
     }
 
@@ -26111,6 +26375,23 @@ mod tests {
         }
         // Its last dword at 0xffff_fffc, its bytes below 2^32: one call.
         assert_eq!(scalar_load_raw_loads(4, -16, true), [(0xffff_fff0, 0xF)]);
+    }
+
+    #[test]
+    fn a_dynamic_scalar_load_keeps_its_per_word_path_for_wrap() {
+        for count in [2, 4, 8, 16] {
+            let narrow = scalar_load_calls(count, 0, true, 0);
+            assert_eq!(narrow, vec![(None, 1); count as usize]);
+            let fast_mask = (1 << count.min(4)) - 1;
+            for bits in [super::shader_opt::GUARDED_SCALAR_LOADS,
+                         super::shader_opt::GUARDED_SCALAR_LOADS | super::shader_opt::WIDE_LOADS] {
+                let grouped = scalar_load_calls(count, 0, true, bits);
+                assert!(grouped.iter().all(|(offset, _)| offset.is_none()));
+                assert_eq!(grouped.iter().filter(|&&(_, mask)| mask == fast_mask).count(),
+                           count.div_ceil(4) as usize);
+                assert_eq!(grouped.iter().filter(|&&(_, mask)| mask == 1).count(), count as usize);
+            }
+        }
     }
 
     /// `BAREMETAL_SHADER_OPT`'s bits, decimal or hex; none when unset or unreadable.

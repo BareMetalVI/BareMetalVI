@@ -19,7 +19,7 @@ mod host_posix;
 pub mod modules;
 pub(crate) mod title;
 /// The arm64 host's side: threads, imports, objects and callbacks for recompiled title code.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub use title::arm64;
 /// What the native macOS run path needs of the POSIX host: the drive table.
 #[cfg(target_os = "macos")]

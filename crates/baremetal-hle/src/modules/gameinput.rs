@@ -1430,7 +1430,7 @@ extern "system" fn register_reading(
 }
 
 /// `register_reading` takes a float by value (its slot's signature is not the arm64 host's default).
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn note_methods() {
     let _ = crate::fn_addr!(register_reading);
 }
@@ -1728,6 +1728,8 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
+            #[cfg(target_os = "macos")]
+            baremetal_gpu::frame::note_input_sample();
             true
         }
         _ => false,
@@ -1738,6 +1740,8 @@ extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bo
         Value::Mouse(state) if !out.is_null() => {
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
+            #[cfg(target_os = "macos")]
+            baremetal_gpu::frame::note_input_sample();
             true
         }
         _ => false,

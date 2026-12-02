@@ -27,18 +27,7 @@ static NSString *hardware(const char *key) {
 }
 
 static NSString *architecture(void) {
-    int translated = 0;
-    size_t size = sizeof(translated);
-    if (sysctlbyname("sysctl.proc_translated", &translated, &size, NULL, 0) == 0) {
-        if (translated) return @"Rosetta 2 (x86_64)";
-    } else if (errno != ENOENT) {
-        return @"—";
-    }
-#if defined(__arm64__)
     return @"arm64";
-#else
-    return @"Native x86_64";
-#endif
 }
 
 static double cpuSeconds(void) {

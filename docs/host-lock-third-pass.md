@@ -99,7 +99,7 @@ against the previous build.
 
 ## CPU measurements
 
-Release x86_64 under Rosetta, tracing off, recording backend, median of seven samples; the
+Release x86_64 under Rosetta (the host removed in #196), tracing off, recording backend, median of seven samples; the
 machine was busy, so runs vary by about 10%. "Before" is the starting tree measured in the
 same session. The recording backend's own entry write (a hash-map insert) is about 50 ns of
 every fresh-entry number, before and after.
@@ -117,7 +117,7 @@ The device-path "before" is the second pass's 670 to 740 ns case: one kernel rea
 general path per record. The repeated-view ring regressed in the second pass (190 to 232 ns)
 because fresh slots each allocated a stamp; stamps are now stored in the slot.
 
-Run with `cargo test --release --target x86_64-apple-darwin -p baremetal-gpu --lib --
+Run with `cargo test --release -p baremetal-gpu --lib --
 benchmark --ignored --nocapture --test-threads=1`.
 
 ## Tests
@@ -153,7 +153,7 @@ benchmark --ignored --nocapture --test-threads=1`.
 ## Submission preparation besides the mirrors (#23)
 
 New `BAREMETAL_TRACE_FRAME_TIME` fields split what `execute` did outside `remirror`. A warm world
-frame on an M5 Pro (Rosetta, Series S, 70 % save, ~12,000 commands, medians of 573 frames, traced):
+frame on an M5 Pro (the Rosetta host removed in #196, Series S, 70 % save, ~12,000 commands, medians of 573 frames, traced):
 `execute` 128 ms = `prep` 96 (`remirror` 66, `typed` 10 of which `texbuf` 5 for ~2,300 Metal
 texture-buffer objects, `args` 11 of which `memory_table` 3.7, `note_written` 3.3, `more_records` 0.3)
 + `backend` 18 + `follow` 3.6 + `twin` 3.4 + `build` 2 + `refresh_spans` 1.8. Under the lock outside

@@ -5,8 +5,6 @@ dead_code
 unused_assignments
 clippy::undocumented_unsafe_blocks
 clippy::type_complexity
-clippy::not_unsafe_ptr_arg_deref
-clippy::needless_range_loop
 clippy::too_many_arguments
 clippy::never_loop
 clippy::manual_is_multiple_of
@@ -28,4 +26,3 @@ clippy::int_plus_one
 clippy::cloned_ref_to_slice_refs
 clippy::items_after_test_module
 clippy::upper_case_acronyms
-unused_unsafe

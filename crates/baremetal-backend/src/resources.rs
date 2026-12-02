@@ -657,6 +657,8 @@ pub struct StencilState {
 /// Rasterizer state beyond culling (`D3D12_RASTERIZER_DESC`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Raster {
+    /// Use fragment alpha when determining sample coverage.
+    pub alpha_to_coverage: bool,
     pub front_ccw: bool,
     pub wireframe: bool,
     pub depth_clip: bool,
@@ -667,6 +669,7 @@ pub struct Raster {
 impl Default for Raster {
     fn default() -> Self {
         Raster {
+            alpha_to_coverage: false,
             front_ccw: false,
             wireframe: false,
             depth_clip: true,
@@ -1051,6 +1054,12 @@ pub trait GraphicsBackend: ResourceBackend {
     /// unordered access views (light volumes rasterized into a buffer of light masks, say). The
     /// default says no: such a draw is dropped.
     fn render_pipeline_targetless(&self, _p: &Self::RenderPipeline) -> bool {
+        false
+    }
+    /// Whether attaching `a` and attaching `b` to a render pass write the same texels in the same
+    /// format: one texture object, or two views of one texture over the same levels and slices
+    /// (#745 C1.2). The default compares nothing and says no.
+    fn same_attachment(&self, _a: &Self::Texture, _b: &Self::Texture) -> bool {
         false
     }
 }

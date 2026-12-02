@@ -2,7 +2,7 @@
 
 These frozen notes are organized by topic. The links in this index preserve the original section addresses. Files of the old Windows host are at the tag `last-windows-host`.
 
-This is the design and status of the host that runs baremetal on macOS with no Wine: a macOS process that maps the title's x86-64 PE image itself, binds its imports to `baremetal-hle`, and runs it. Today the title's code runs as x86-64 under Rosetta in an x86-64 macOS process. The ARM64 static recompiler plugs into the same host interfaces from an arm64 process, and the Metal backend runs behind `baremetal-gpu`.
+This is the design and status of the host that runs baremetal on macOS with no Wine: a macOS process that maps the title's x86-64 PE image itself, binds its imports to `baremetal-hle`, and runs it. The title's code is lifted ahead of time and runs as recompiled arm64 code in an arm64 macOS process (Rosetta support was removed in #196). The recompiler plugs into the same host interfaces, and the Metal backend runs behind `baremetal-gpu`.
 
 See [switch documentation](switches/) for individual switch entries.
 
@@ -197,9 +197,9 @@ See [switch documentation](switches/) for individual switch entries.
 
 [The int3 at image+0x4dcbc9d (analysis, `native/perf`)](native-host-rendering.md#the-int3-at-image0x4dcbc9d-analysis-nativeperf)
 
-<a name="what-the-boot-waits-on-20-to-50-s-runs-baremetal_profile-baremetal_trace_fails"></a>
+<a name="what-the-boot-waits-on-20-to-50-s-runs-call-profile-and-failing-call-trace"></a>
 
-[What the boot waits on (20 to 50 s runs, `BAREMETAL_PROFILE`, `BAREMETAL_TRACE_FAILS`)](native-host-rendering.md#what-the-boot-waits-on-20-to-50-s-runs-baremetal_profile-baremetal_trace_fails)
+[What the boot waits on (20 to 50 s runs, call profile and failing-call trace)](native-host-rendering.md#what-the-boot-waits-on-20-to-50-s-runs-call-profile-and-failing-call-trace)
 
 <a name="extra-vertex-outputs-periodic-dumps-first-content-draws"></a>
 

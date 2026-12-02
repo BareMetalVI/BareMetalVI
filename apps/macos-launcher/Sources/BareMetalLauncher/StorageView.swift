@@ -115,7 +115,6 @@ struct StorageView: View {
         guard let build = model.selectedBuild, let game = model.settings.gameFolder else { return }
         model.storage.warm(
             build: build,
-            runtime: model.settings.data.runtime,
             gameFolder: game,
             cache: model.settings.cacheDirectory
         ) { Task { await measure() } }

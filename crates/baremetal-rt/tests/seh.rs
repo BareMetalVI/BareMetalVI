@@ -1,7 +1,7 @@
 //! Structured exception handling over lifted frames on arm64: a C fixture with `__try`/`__except`/`__finally`
 //! (built with `-fms-extensions` for the MinGW target, so its `.pdata`/`.xdata` carry C scope tables and the
 //! personality is the imported `__C_specific_handler`). Faults in lifted code arrive as signals, become
-//! `EXCEPTION_RECORD`s, and are dispatched as on the Rosetta host: vectored handlers, then the frames'
+//! `EXCEPTION_RECORD`s, and are dispatched as on Windows: vectored handlers, then the frames'
 //! language handlers over the image's unwind data (`RtlVirtualUnwind`), the filters run as guest code, and
 //! the unwinder resumes at the `__except` block of the frame that took it, dropping the host frames below.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -28,9 +28,11 @@ fn faults_and_raised_exceptions_are_handled_by_the_images_try_blocks() {
     assert!(report.missing.is_empty(), "every exception function is served: {:?}", report.missing);
     arm64::install();
 
-    // SAFETY (for every call): exports of the lifted image with the arguments they take; a null or
-    // small pointer is only ever stored to inside a `__try`.
-    let call = |name: &str, args: &[u64]| unsafe { arm64::call_win64(image.export(name).unwrap(), args) };
+    let call = |name: &str, args: &[u64]| {
+        // SAFETY (for every call): exports of the lifted image with the arguments they take; a null or
+        // small pointer is only ever stored to inside a `__try`.
+        unsafe { arm64::call_win64(image.export(name).unwrap(), args) }
+    };
     let mut ok = 0i32;
     let valid = &raw mut ok as u64;
 

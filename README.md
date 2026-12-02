@@ -25,7 +25,9 @@ Credit: the lead for the probe tracer and the structure builder came from bulbul
 
 ### Progress
 
-The percentages are our own estimates, not measurements. We update them when something lands. Last update: 1 December 2026.
+The percentages are our own estimates, not measurements. We update them when something lands. Last update: 2 December 2026.
+
+**Best frame rate so far: about 11 fps** (about 90 ms a frame) in the opening scenes, on the native arm64 build, Series X profile, Apple M5 Pro, with the CPU switches from #681 and #824. One measured session, not yet a benchmark row in [docs/status.md](docs/status.md).
 
 | Area | Progress | | What is left |
 | --- | --- | --- | --- |
@@ -37,20 +39,21 @@ The percentages are our own estimates, not measurements. We update them when som
 | Loading into the world | `███████░░░` | 70% | Minutes to the first world frame (#19); pipeline builds can starve the frame (#605) |
 | Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry (#533), objects black in some runs (#230), missing bodies and hair (#308), some draws dropped (#13) |
 | Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#11), and bounced light needs the structure builder, which crashes during loading (#54, #227) |
-| Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run out of GPU memory (#8) |
-| Frame rate in the world | `██░░░░░░░░` | 20% | Still far below playable speed, but the opening scenes can now be played on arm64 with the CPU cuts in #681. One host thread holding the title lock is the limit (#23): finding the textures each submission reads, texture sync (#128) and re-copying unchanged descriptors (#536, #537) are being cut |
-| Running without Rosetta (arm64 recompile) | `██████░░░░` | 65% | Runs the prologue and the world, and is clearly faster than Rosetta in our A/B runs (#681, #196). Needs the title recompiled with `tools/macos/lift-all.sh` first; crashes and memory limits are being hunted down (#196) |
+| Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run short of GPU memory (#8); memory pressure there was cut in #768 |
+| Frame rate in the world | `██░░░░░░░░` | 20% | Best so far about 11 fps on arm64 with the CPU switches in #681 and #824 (goal: 15). The title lock is no longer the only limit: GPU time is now about level with it. Most GPU time goes to conservative compute buffer barriers (#526, #329); keeping only the real overlaps cut GPU time from about 111 ms to 47 ms in test runs. MetalFX can now replace FidelityFX's upscaler (`BAREMETAL_UPSCALER=9`, #799, #806) |
+| Native arm64 (lifted title) | `██████░░░░` | 65% | The only way to run on a Mac: Rosetta support was removed (#196). Runs the prologue and the world, and was clearly faster than the old Rosetta host in our A/B runs (#681). Needs the title lifted with `tools/macos/lift-all.sh` first (`run-native.sh` does it on the first run); crashes and memory limits are still being hunted down (#196) |
 | **Overall, toward a playable first hour** | `███████░░░` | **~65%** | |
 
 ### What works
 
-- The title's x86-64 code runs in our own process under Rosetta. There is no Windows layer underneath.
+- The title's x86-64 code is lifted ahead of time to arm64 and runs in our own process. There is no Windows layer and no Rosetta underneath.
 - About 1,000 Windows and console system calls are reimplemented in Rust for macOS.
 - The console's Direct3D 12 command stream is executed on Metal by our own GPU host.
 - The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
 - Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
 - The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
-- An arm64 build that runs the title's code without Rosetta (recompiled ahead of time). It runs the prologue and the world and is clearly faster than Rosetta in our A/B runs (#681); making it the default is tracked in #196.
+- The console profile (Series S or X) is picked from the Mac's memory and GPU cores (#764, #769, #772).
+- The lifted arm64 build is the only way to run on a Mac (Rosetta support was removed, #196). It runs the prologue and the world and was clearly faster than the old Rosetta host in our A/B runs (#681).
 
 ### What is broken
 
@@ -69,7 +72,7 @@ The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned 
 
 | Layer | What we do | Code |
 | --- | --- | --- |
-| Title code (x86-64) | Loaded and run in our own process under Rosetta | `crates/baremetal-loader` |
+| Title code (x86-64) | Lifted ahead of time to arm64, then loaded and run in our own process | `crates/baremetal-recomp`, `crates/baremetal-rt`, `crates/baremetal-loader` |
 | System calls | Reimplemented in Rust for macOS | `crates/baremetal-hle` |
 | Graphics commands (D3D12-style) | Decoded and executed on Metal | `crates/baremetal-gpu`, `crates/baremetal-metal` |
 | Shaders (GFX10 machine code) | Translated to DXIL, then converted to Metal | `crates/baremetal-shader` |
@@ -99,7 +102,7 @@ Testers can set `BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY=1` to allow an explicit Ser
 tools/macos/native-setup.sh
 ```
 
-The script checks Rosetta, the Xcode command line tools, rustup and the Metal Shader Converter, tells you what is missing, then builds the `baremetal` binary.
+The script checks the Xcode command line tools, rustup and the Metal Shader Converter, tells you what is missing, then builds the `baremetal` binary (native arm64).
 
 **2. Run.** Point it at the folder that holds the title's main executable.
 
@@ -109,10 +112,12 @@ tools/macos/run-native.sh /path/to/your/title/folder
 
 A window opens. The script presses Enter for you to get past the start screen. The log is saved under `runs/`.
 
+The lifted arm64 build is the only way to run the title on a Mac. On the first run, `run-native.sh` lifts the title: `tools/macos/lift-all.sh` translates its x86-64 code to arm64 ahead of time. This takes about 40 minutes, once per game build. Later runs reuse the lift. The launcher's **Build** lifts into the same folder. The lift holds code made from the game, so it stays outside the repository (under `~/Library/Application Support/BareMetalVI Launcher/lift/`) and is never shared.
+
 **3. Run into the lit world.** Today's best picture needs these switches. The default command should be the best picture, so removing each one is milestone M1 work (see [docs/ROADMAP.md](docs/ROADMAP.md)):
 
 ```bash
-BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 BAREMETAL_STEP_OVER=pool tools/macos/run-native.sh --console series-s --seconds 480 /path/to/your/title/folder
+BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 tools/macos/run-native.sh --console series-s --seconds 480 /path/to/your/title/folder
 ```
 
 Expect a black or slow window for the first minutes while shaders compile.

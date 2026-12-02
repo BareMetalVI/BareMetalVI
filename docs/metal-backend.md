@@ -186,7 +186,7 @@ For this workspace's native mesh tests, the unpacked MSC 4.0 beta 3 library is u
 export BAREMETAL_MSC_DYLIB=<folder>/MetalShaderConverter.pkg/Payload/usr/local/lib/libmetalirconverter.dylib
 ```
 
-Use it for both `--target aarch64-apple-darwin` and `--target x86_64-apple-darwin`.
+Use it for the native arm64 tests.
 See [native mesh diagnostics](native-host-gpu.md#native-mesh-pipelines-known-containers-raw-0x1c8-layout-still-open) for the execution,
 rasterization, culling and amplification tests. Fixture compilation still uses the
 separate `BAREMETAL_DXC_DYLIB`; running committed fixtures does not require DXC.

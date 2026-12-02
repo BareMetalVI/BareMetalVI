@@ -4,8 +4,8 @@
 #
 # usage: tools/macos/verify.sh [quick|full]
 #
-#   quick  the test suites: hle/loader/app (x86_64 under Rosetta), shader, baremetal-rt,
-#          baremetal-metal and baremetal-gpu (both native arm64)
+#   quick  the test suites: hle/loader/app, shader, baremetal-rt, baremetal-metal and
+#          baremetal-gpu (all native arm64 on a Mac)
 #   full   quick + cargo xtask policy + the CI clippy gates: macOS target (with the allow list
 #          in tools/macos/clippy-allow.txt, which may only shrink) and Windows target (default)
 #          In full mode the metal and gpu suites run with BAREMETAL_REQUIRE_GPU=1, so a missing
@@ -40,15 +40,6 @@ run_gate() {
 
 echo "== native baremetal verification gate ($GATE) =="
 
-# The HLE suite builds for x86_64-apple-darwin on an Apple Silicon Mac (the
-# tests run x86_64 binaries under Rosetta); on any other host the hostless
-# build (#316) lets it run for the host target.
-if [ "$(uname)" = "Darwin" ]; then
-    HLE_TARGET="--target x86_64-apple-darwin"
-else
-    HLE_TARGET=""
-fi
-
 # The native baremetal-gpu tests convert DXIL through Apple's Metal Shader
 # Converter; without its dylib they fail with an indirect panic that looks
 # like a GPU bug, so fail fast on the prerequisite first on a Mac (#379).
@@ -64,7 +55,7 @@ fi
 # One test thread for suite-hle and suite-gpu: their tests share process-wide
 # memory state, and running them in parallel segfaults (#148).
 run_gate "suite-hle" sh -c \
-    "$RUNNER cargo test $HLE_TARGET -p baremetal-hle -p baremetal-loader -p baremetal --locked -- --test-threads=1"
+    "$RUNNER cargo test -p baremetal-hle -p baremetal-loader -p baremetal --locked -- --test-threads=1"
 
 # baremetal-hle is covered by suite-hle above; it is not run a second time here.
 run_gate "suite-shader" sh -c \
@@ -87,7 +78,6 @@ if [ "$GATE" = "full" ]; then
         "$RUNNER cargo xtask policy"
     # The same script and allow list as the macOS step of the CI "Clippy (Windows target)" job.
     run_gate "clippy-mac" sh -c "$RUNNER sh tools/macos/clippy-macos.sh"
-    run_gate "clippy-mac-x86" sh -c "$RUNNER sh tools/macos/clippy-macos.sh --target x86_64-apple-darwin"
     run_gate "clippy-win" sh -c \
         "$RUNNER cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings"
 fi

@@ -131,6 +131,7 @@ pub(super) fn order_before_pass(
     order: Option<&Order<'_>>,
     pass: &Pass<'_, Metal>,
     wave_has_render: &mut bool,
+    isolated: bool,
 ) {
     let (barrier, metric) = match pass {
         Pass::Compute(d) => (
@@ -145,7 +146,7 @@ pub(super) fn order_before_pass(
         }
     };
     if let Some(order) = order
-        && barrier
+        && (barrier || isolated)
     {
         let cuts_wave = order.barrier();
         *wave_has_render = false;

@@ -38,11 +38,19 @@ native_binary() {
     echo "Cargo metadata did not provide an absolute target directory." >&2
     return 1
   fi
-  printf '%s/x86_64-apple-darwin/release/baremetal\n' "$target_dir"
+  printf '%s/release/baremetal\n' "$target_dir"
 }
 
 launcher_settings_dir() {
   printf '%s/Library/Application Support/BareMetalVI\n' "$HOME"
+}
+
+# The lift folder of a checkout: the same folder the launcher keeps for it
+# (apps/macos-launcher, BuildInfo.liftDirectory), so both share one lift.
+# The lift holds game-derived code, so it stays outside every repository.
+default_lift_dir() {
+  local checkout="$1"
+  printf '%s/Library/Application Support/BareMetalVI Launcher/lift/%s\n' "$HOME" "${checkout//\//_}"
 }
 
 valid_app_name() {

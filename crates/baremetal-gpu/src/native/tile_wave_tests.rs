@@ -115,7 +115,7 @@ fn run(body: &[u32]) -> Option<Vec<[[u32; 4]; 64]>> {
     };
     let dwords = (GROUPS[0] * GROUPS[1]) as usize * 64 * 4;
     // The title's heap of one entry: a raw buffer view for unordered access over the dwords.
-    let records = vec![0u32; 8];
+    let records = [0u32; 8];
     let slot = records.as_ptr() as u64;
     let heap = t.host.heap(HeapKind::Resource, slot, 1).unwrap();
     let mut resource = [0u32; 14];
@@ -495,7 +495,7 @@ fn lds_bits_maxima_and_minima_of_each_quarter_of_a_group() {
         }
         let numbers: Vec<u32> = (0..64)
             .filter(|&l| quarter(l) == quarter(lane))
-            .map(|l| l * (11 * g + 37) & 0x3ff)
+            .map(|l| (l * (11 * g + 37)) & 0x3ff)
             .collect();
         [
             numbers.iter().fold(0, |m, n| m | 1 << (n & 31)),

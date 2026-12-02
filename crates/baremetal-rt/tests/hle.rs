@@ -1,5 +1,5 @@
 //! Lifted title code on an arm64 host calling the real `baremetal-hle`: build `hleprobe.c` into a Windows DLL
-//! whose import table names `kernel32.dll` and `xgameruntime.dll`, lift it, load it into this (arm64) test
+//! that imports `kernel32.dll`, `xgameruntime.dll` and `xaudio2_9.dll`, lift it, load it into this (arm64) test
 //! process, and bind every import through the HLE resolver and its signature strings. Nothing of the host's
 //! is mocked: the calls land in `host_posix` (events, tick count, last error, feature bits) and in the
 //! console runtime (`QueryApiImpl`, then a method through the object's method table, thunked per slot).
@@ -13,7 +13,7 @@ use std::process::Command;
 use baremetal_hle::{HleResolver, HostPolicy, arm64};
 use baremetal_loader::native::teb;
 use baremetal_recomp::{image::Image, lift_image};
-use baremetal_rt::Host;
+use baremetal_rt::{Binding, Host};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -39,7 +39,7 @@ fn build() -> (Vec<u8>, PathBuf) {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let fixtures = root.join("crates/baremetal-recomp/tests/fixtures");
-    for lib in ["kernel32", "xgameruntime"] {
+    for lib in ["kernel32", "xgameruntime", "xaudio2_9"] {
         run(Command::new("/opt/homebrew/opt/llvm/bin/llvm-dlltool")
             .args(["-m", "i386:x86-64", "-d"])
             .arg(fixtures.join(format!("{lib}.def")))
@@ -62,7 +62,7 @@ fn build() -> (Vec<u8>, PathBuf) {
         .arg(dir.join("hleprobe.dll"))
         .arg(fixtures.join("hleprobe.c"))
         .arg(format!("-L{}", dir.display()))
-        .args(["-lkernel32", "-lxgameruntime"]));
+        .args(["-lkernel32", "-lxgameruntime", "-lxaudio2_9"]));
     let pe = std::fs::read(dir.join("hleprobe.dll")).unwrap();
 
     let unit = lift_image(&Image::parse(&pe).unwrap()).unwrap();
@@ -92,12 +92,28 @@ fn build() -> (Vec<u8>, PathBuf) {
 fn lifted_code_calls_the_real_hle_on_arm64() {
     let (pe, dylib) = build();
 
-    // The imports as the Rosetta host's binder resolves them, with their derived signatures.
+    // The imports as the host's binder resolves them, with their derived signatures.
     let image = Image::parse(&pe).unwrap();
     let resolver = HleResolver::new(HostPolicy::default());
     let (imports, missing) = arm64::rt_imports(&resolver, &image.info.imports);
     assert!(missing.is_empty(), "not served: {missing:?}");
-    assert_eq!(imports.len(), 12);
+    assert_eq!(imports.len(), 13);
+
+    // Create a host audio object first so its direct table cannot mask a bad guest table.
+    let audio = imports.iter().find(|i| i.name == "XAudio2Create").unwrap();
+    let Binding::Typed(address, _) = audio.binding else {
+        panic!("expected typed audio binding");
+    };
+    type Engine = *mut *const usize;
+    let mut engine: Engine = std::ptr::null_mut();
+    // SAFETY: the resolved HLE entry and its Release slot have these signatures.
+    unsafe {
+        let create: unsafe extern "system" fn(*mut Engine, u32, u32) -> i32 = std::mem::transmute(address);
+        assert_eq!(create(&raw mut engine, 0, 0), 0);
+        assert!(!engine.is_null());
+        let release: unsafe extern "efiapi" fn(Engine) -> u32 = std::mem::transmute((*engine).add(2).read());
+        assert_eq!(release(engine), 0);
+    }
 
     let host = Host::load(&dylib, &pe, &imports).expect("load");
     // The loader's TEB (static TLS, last error) is the one `gs:` reads, from here on.
@@ -105,6 +121,7 @@ fn lifted_code_calls_the_real_hle_on_arm64() {
     arm64::attach_thread();
     let call = |name: &str, args: &[u64]| host.call(name, args).unwrap();
     assert_eq!(call("guest_teb_self", &[]), teb::current() as u64);
+    assert_eq!(call("guest_audio_refs", &[]), (2 << 32) | (1 << 16));
 
     // kernel32: GetTickCount64 returns a u64 in x0, and the clock does not go back.
     let mut ticks = [0u64; 2];

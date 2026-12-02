@@ -35,7 +35,7 @@ fn vop2(op: u32, dst: u32, src0: u32, vsrc1: u32) -> u32 {
 }
 fn smem(dst: u32, base: u32, offset: u32, eight: bool) -> [u32; 2] {
     [
-        0xf400_0000 | (if eight { 3 } else { 2 }) << 18 | dst << 6 | base / 2,
+        0xf400_0000 | (if eight { 3 } else { 2 }) << 18 | dst << 6 | (base / 2),
         0xfa00_0000 | offset,
     ]
 }
@@ -399,7 +399,7 @@ fn check_read(access: Access, format: u32, mip: u32) -> bool {
     let Some(got) = run(access, format, mip) else {
         return false;
     };
-    for (i, texel) in got.chunks_exact(4).enumerate() {
+    for (i, texel) in got.as_chunks::<4>().0.iter().enumerate() {
         let [x, y, z] = xyz(i);
         if format == 42 {
             assert_eq!(
@@ -464,13 +464,13 @@ fn a_partial_3d_uav_bounds_loads_stores_and_dimensions() {
     let (first, count) = (1, 2);
     let Some(_) = run_view(Access::Store, 42, 1, first, count) else { return };
     let got = run_view(Access::LoadUav, 42, 1, first, count).unwrap();
-    for (i, texel) in got.chunks_exact(4).enumerate() {
+    for (i, texel) in got.as_chunks::<4>().0.iter().enumerate() {
         let [x, y, z] = xyz(i);
         let want = if z < count { x | y << 8 | (z + first) << 16 } else { 0 };
         assert_eq!(texel[0], want, "load at xyz {:?}", xyz(i));
     }
     let dims = run_view(Access::Dimensions, 42, 1, first, count).unwrap();
-    for texel in dims.chunks_exact(4) {
+    for &texel in dims.as_chunks::<4>().0 {
         assert_eq!(texel, [SIZE[0], SIZE[1], count, 1]);
     }
 }

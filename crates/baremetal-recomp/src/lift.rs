@@ -124,6 +124,7 @@ pub fn table_unit(image_base: u64, starts: &[u64], pads: &[(u64, u64)]) -> Strin
         let _ = writeln!(c, "  {{ {:#x}, {n}, {pad} }},", va - image_base);
     }
     let _ = writeln!(c, "}};\nconst unsigned rt_table_n = {};", entries.len());
+    let _ = writeln!(c, "#ifdef RT_FIXED_BASE\nconst u64 rt_fixed_base = IMAGE_BASE;\n#endif");
     c
 }
 
