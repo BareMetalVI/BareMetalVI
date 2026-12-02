@@ -44,6 +44,7 @@ mod rect;
 mod fast_float;
 mod shader_opt;
 pub(in crate::emit) use shader_opt::lockstep_first;
+pub(super) use shader_opt::prefer_paired_hot;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
 
