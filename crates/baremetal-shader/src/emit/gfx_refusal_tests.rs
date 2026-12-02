@@ -3963,6 +3963,25 @@ fn emit_cs_by(
     lds: bool,
     fast: bool,
 ) -> Result<super::HostShader, ShaderError> {
+    with_cs(words, wave64, threads, lds, |c, native, p, st, io, res, options| {
+        if fast {
+            return super::emit_fast(c, native, p, st, io, res, options, None, super::MeshFit::default());
+        }
+        super::emit_with(c, native, p, st, io, res, options)
+    })
+}
+
+/// `f` of [`emit_cs`]'s program of `threads` lanes, its parts and the options of a 32-lane host.
+#[allow(clippy::type_complexity)]
+fn with_cs<R>(
+    words: &[u32],
+    wave64: bool,
+    threads: u32,
+    lds: bool,
+    f: impl FnOnce(
+        &Container, &NativeProgram, &ir::Program, &structure::Structured, &io::Io, &resource::Resources, Options,
+    ) -> Result<R, ShaderError>,
+) -> Result<R, ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64,
@@ -3983,10 +4002,94 @@ fn emit_cs_by(
     empty.extend(0u32.to_le_bytes());
     let c = Container::parse(&empty)?;
     let options = Options { wave32_host: true, ..Options::default() };
-    if fast {
-        return super::emit_fast(&c, &native, &p, &st, &io, &res, options, None, super::MeshFit::default());
+    f(&c, &native, &p, &st, &io, &res, options)
+}
+
+/// Each lane writes its id to LDS at `4 * id` and stores the word at `4 * id + 4`: in a group of
+/// one console wave on a 32-lane host, lane 31 reads what lane 32, in the other host wave, wrote.
+const NEIGHBOUR_LDS: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0xD834_0000,
+    0x0000_0001, // ds_write_b32 v1, v0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xD8D8_0004,
+    0x0200_0001, // ds_read_b32 v2, v1 offset:4
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+/// `BAREMETAL_SHADER_OPT` bit 8192 (#745, B3.3): for a wave64 group of one console wave with LDS
+/// and no atomic, the translation is lockstep's where that writes fewer group barriers, else the
+/// fast path's as before. Here lockstep's guards cost one barrier more than the fast path's
+/// exchange (2 against 1), so the fast path stays; a two-wave group, a program without LDS and
+/// one with an LDS atomic are not looked at.
+#[test]
+fn one_split_wave_with_lds_keeps_the_translation_with_fewer_barriers_with_bit_8192() {
+    let emit = |words: &[u32], threads: u32, lds: bool, bits: u32| {
+        super::lower::SHADER_OPT_BITS.set(Some(bits));
+        let shader = emit_wave64_cs(words, threads, lds);
+        super::lower::SHADER_OPT_BITS.set(None);
+        shader.unwrap_or_else(|e| panic!("{threads} lanes, bits {bits}: {e}")).dxil
+    };
+    let (fast, fast_barriers) = super::counting_barriers(|| emit_cs_by(NEIGHBOUR_LDS, true, 64, true, true));
+    let (lockstep, lockstep_barriers) = super::counting_barriers(|| {
+        with_cs(NEIGHBOUR_LDS, true, 64, true, |c, native, p, _, io, res, options| {
+            super::lockstep::retry(c, native, p, io, res, options, false)
+        })
+    });
+    assert_eq!((fast_barriers, lockstep_barriers), (Some(1), Some(2)));
+    assert_ne!(fast.as_ref().unwrap().dxil, lockstep.unwrap().dxil, "the two translations differ");
+    let fast = fast.unwrap().dxil;
+    assert_eq!(emit(NEIGHBOUR_LDS, 64, true, 0), fast, "without the bit: the fast path");
+    assert_eq!(emit(NEIGHBOUR_LDS, 64, true, 8192), fast, "with the bit: still the fast path");
+
+    // ds_add_u32 v1, v0 in place of the write: an LDS atomic is not looked at.
+    let atomic = [&NEIGHBOUR_LDS[..1], &[0xD800_0000, 0x0000_0001], &NEIGHBOUR_LDS[3..]].concat();
+    for (words, threads, lds) in [(NEIGHBOUR_LDS, 128, true), (LOCKSTEP_READLANE, 64, false), (&atomic[..], 64, true)] {
+        assert_eq!(emit(words, threads, lds, 8192), emit(words, threads, lds, 0), "{threads} lanes, lds {lds}");
     }
-    super::emit_with(&c, &native, &p, &st, &io, &res, options)
+}
+
+/// Bit 8192's choice: lockstep only with strictly fewer group barriers, both counted.
+#[test]
+fn lockstep_wins_only_with_fewer_barriers() {
+    assert!(super::lockstep_wins(Some(96), Some(152)));
+    assert!(!super::lockstep_wins(Some(2), Some(1)));
+    assert!(!super::lockstep_wins(Some(4), Some(4)));
+    assert!(!super::lockstep_wins(None, Some(4)));
+    assert!(!super::lockstep_wins(Some(0), None));
+}
+
+/// The predicate behind bit 8192 ([`super::lower::lockstep_first`]) and the count behind its choice
+/// ([`super::counting_barriers`]): a program the rule takes, with the bit, is the program of the
+/// two with fewer barriers, whichever that is.
+#[test]
+fn bit_8192_takes_the_program_with_fewer_barriers_of_the_two() {
+    let n = NEIGHBOUR_LDS.len() - 1;
+    // Four branches on lanes below 40, each storing again: lockstep tests each whole mask.
+    let branch = [
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        0xBF88_0002, // s_cbranch_execz +2
+        0xDC70_8000,
+        0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0x88FE_047E, // s_or_b64 exec, exec, s[4:5]
+    ];
+    let words = [&NEIGHBOUR_LDS[..n], &branch[..], &branch[..], &branch[..], &branch[..], &NEIGHBOUR_LDS[n..]].concat();
+    let (fast, f) = super::counting_barriers(|| emit_cs_by(&words, true, 64, true, true));
+    let (lock, l) = super::counting_barriers(|| {
+        with_cs(&words, true, 64, true, |c, native, p, _, io, res, options| {
+            super::lockstep::retry(c, native, p, io, res, options, false)
+        })
+    });
+    let want = if super::lockstep_wins(l, f) { lock.unwrap().dxil } else { fast.unwrap().dxil };
+    super::lower::SHADER_OPT_BITS.set(Some(8192));
+    let (got, barriers) = super::counting_barriers(|| emit_wave64_cs(&words, 64, true));
+    super::lower::SHADER_OPT_BITS.set(None);
+    assert_eq!(got.unwrap().dxil, want);
+    assert_eq!(barriers, f.min(l), "the count read is the returned program's");
 }
 
 /// Lanes below 40 read lane 35 and `exec_hi` as data behind an EXEC branch (`lockstep.rs`): the
@@ -5351,4 +5454,63 @@ fn scc_phi_resolves_lazy_mask_scc_only_at_uniform_joins() {
     let ucontainer = crate::dxbc::build(&[(FourCC::ACCC, &upart)]);
     let fast_ok = translate_with(&ucontainer, Options::default());
     assert!(fast_ok.is_ok(), "{:?}", fast_ok.err());
+}
+
+/// The title's mesh programs `2a3a85a9ac995a85` and `ba47036981c5c8eb` (#11): metadata records
+/// for three tables (user data 8 to 10), a root SRV (11 and 12) and b500 (13), nothing at 14, and
+/// a waterfall over the resource heap in user data 15 (s23) with the high dword the carry
+/// (`resource::tests::mesh_heap_waterfall`). Their root signature gives b500 two dwords and is
+/// flagged `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`, so the heap follows the parameters at 15
+/// (`native::graphics_heaps`) and the program translates. It stays "a descriptor outside the
+/// heaps" without a root signature, without the flag, and for a twin whose base is user data 14,
+/// which that root signature makes b500's second dword. With a one-dword b500 (the G-buffer
+/// programs' root signature, `6727d4b9c8c84c2f`), the heap is at 14, and that twin translates:
+/// the guesses that widen root constants (`expand_constants`, up to a heap) leave b500 one dword,
+/// clear of the placed heap.
+#[test]
+fn a_mesh_waterfall_over_the_heap_the_root_signature_places_translates() {
+    use crate::native::tests::rts0;
+    let rec = |kind: u8, root: u8, user_data: u8, slot: u8| {
+        let mut r = [0u8; 32];
+        r[0] = 0x41;
+        r[4] = kind;
+        r[5] = root;
+        r[20..23].copy_from_slice(&[4, user_data, slot]);
+        r
+    };
+    let mut meta = vec![0u8; 0x10];
+    meta[12] = 0x40;
+    for r in [rec(0, 3, 8, 0), rec(0, 3, 9, 1), rec(2, 3, 10, 2), rec(0, 1, 11, 3), rec(2, 0, 13, 4)] {
+        meta.extend(r);
+    }
+    let mut end = [0u8; 32];
+    end[0] = 0x43;
+    meta.extend(end);
+    let root = |b500: u32, flags: u32| {
+        let mut root = rts0(&[(0, 0), (0, 0), (0, 0), (3, 0), (1, b500)]);
+        root[20..24].copy_from_slice(&flags.to_le_bytes());
+        root
+    };
+    let translate = |base: u8, root: Option<&[u8]>| {
+        let code = bytes_of(&resource::tests::mesh_heap_waterfall(base));
+        let c = graphics::container_with_root(HwStage::Vs, &code, &meta, None, None, root).unwrap();
+        let options = Options { wave32_host: true, zero_copy_memory: true, ..Options::default() };
+        translate_with(&c, options).map_err(|e| e.to_string())
+    };
+    let shader = translate(23, Some(&root(2, 0x400))).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(shader.stage, HwStage::Ms);
+    assert!(shader.heap, "the lanes read the resource heap");
+    // Both heaps flagged: the resource heap is still the first after the parameters.
+    assert!(translate(23, Some(&root(2, 0xC00))).unwrap_or_else(|e| panic!("{e}")).heap);
+    for (base, root) in [
+        (23, None),
+        (23, Some(root(2, 0))),
+        (23, Some(root(2, 0x800))),
+        (22, Some(root(2, 0x400))),
+        (22, Some(root(2, 0xC00))),
+    ] {
+        let err = translate(base, root.as_deref()).err().unwrap_or_else(|| panic!("s{base} {root:?} translated"));
+        assert!(err.contains("a descriptor outside the heaps"), "s{base}: {err}");
+    }
+    assert!(translate(22, Some(&root(1, 0x400))).unwrap_or_else(|e| panic!("{e}")).heap);
 }

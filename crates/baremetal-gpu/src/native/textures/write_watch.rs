@@ -4,7 +4,6 @@ use super::*;
 use crate::native::content_hash::{self, Hash};
 use crate::native::list::Cmd;
 use std::collections::BTreeMap;
-use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 
 type Span = (usize, usize);

@@ -11,6 +11,9 @@ use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
 
 pub(crate) mod ambient;
+pub(crate) mod metalfx_check;
+pub mod metalfx_upscale;
+mod buffer_batch;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -347,9 +350,7 @@ impl Heap {
     }
 
     pub fn capture_descriptor(&self, index: usize) -> Descriptor {
-        assert!(index < self.count);
-        // SAFETY: the checked slot is live; the descriptor writer excludes concurrent GPU use.
-        let words = unsafe { self.buf().contents().as_ptr().cast::<[u64; 3]>().add(index).read() };
+        let words = self.argument_words(index);
         let keep = match &self.dense {
             Some(dense) => dense.borrow().get(index).map(|(_, r, view)| Rc::new((r.clone(), view.cloned()))),
             None => self.refs.borrow().get(&index).cloned(),
@@ -1106,6 +1107,31 @@ fn size(a: [usize; 3]) -> MTLSize {
     }
 }
 
+/// The texture a read-only typed view at `offset` of a buffer of `buf_len` bytes shares with
+/// the views near it (`BAREMETAL_TEXBUF_WINDOW=1`): `(start, skip, width)`, where `start` is the
+/// view's window of 256 elements (a multiple of `align`), `skip` its first element in the
+/// texture (at most 255, what the entry's metadata holds) and `width` a power of two of at least
+/// a window that holds the whole view. `None` when no such texture fits (the view starts inside
+/// an element, or the buffer ends first): the exact texture then. Ring-allocated views start
+/// somewhere new every frame, so an exact texture each is ~2,300 new Metal objects a frame.
+/// Guess (#23; docs/switches/BAREMETAL_TEXBUF_WINDOW.md): a typed load past the view's end but inside
+/// the shared texture, and a `getDimensions` the translator kept, see the wider texture.
+fn texbuf_window(offset: usize, elems: usize, elem_bytes: usize, align: usize, buf_len: usize) -> Option<(usize, usize, usize)> {
+    let window = 256 * elem_bytes / align * align;
+    if window == 0 {
+        return None;
+    }
+    let start = offset / window * window;
+    let skip_bytes = offset - start;
+    if !skip_bytes.is_multiple_of(elem_bytes) {
+        return None;
+    }
+    let skip = skip_bytes / elem_bytes;
+    let need = skip + elems;
+    let width = need.next_power_of_two().max(window / elem_bytes).min(buf_len.saturating_sub(start) / elem_bytes).min(1 << 26);
+    (skip <= 255 && width >= need).then_some((start, skip, width))
+}
+
 /// Typed buffer views that start inside their texture buffer's alignment, by format, byte past
 /// the aligned start and whether the entry took them (an element offset) or fell back to a raw
 /// entry (offset not a multiple of the element, or more than 255 elements in). Logged at the
@@ -1827,7 +1853,7 @@ impl ResourceBackend for Metal {
         let words = [gpu, 0, u64::from(size)];
         if let Some(dense) = heap.dense.as_ref().filter(|_| heap.fast_buffers) {
             assert!(index < heap.count);
-            let mut dense = dense.borrow_mut();
+            let dense = dense.borrow_mut();
             let same = dense.is_raw(index, id);
             // SAFETY: the slot is in bounds; the title excludes descriptor writes during use.
             let p = unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(index) };
@@ -1843,32 +1869,7 @@ impl ResourceBackend for Metal {
                 if heap.trace_mirrors { frame_time::count(Metric::BufferFast, 1); }
                 return;
             }
-            // A fresh or different slot: an index and an increment when the heap already holds
-            // the buffer (the pool of every view into it); the Metal object is retained only the
-            // first time. Counts still describe every slot, and commit_set reconciles from them.
-            let made = Cell::new(false);
-            let change = dense.set(index, Some(id), || { made.set(true); allocation.retain() }, None);
-            heap.typed_views.set(dense.typed());
-            let retired_views = dense.retired_views();
-            let full = dense.retired() + retired_views > RETIRED_OBJECTS;
-            drop(dense);
-            heap.note_entry(index, false, change.added || change.retired);
-            if heap.trace_mirrors && !made.get() { frame_time::count(Metric::BufferRetained, 1); }
-            if heap.set.is_some() {
-                if change.added || change.retired {
-                    heap.dirty.set(true);
-                }
-                if retired_views > 0 {
-                    heap.views_dirty.set(true);
-                }
-                if (change.retired || retired_views > 0) && full {
-                    if heap.dirty.get() {
-                        heap.commit_set(self);
-                    } else {
-                        heap.flush_retired_views(self);
-                    }
-                }
-            }
+            self.bind_dense_buffer(heap, index, allocation, id, dense);
             return;
         }
         if heap.fast_buffers {
@@ -1908,6 +1909,10 @@ impl ResourceBackend for Metal {
         } else { Rc::new((allocation.retain(), None)) };
         // IRDescriptorTableSetBuffer(entry, gpu, metadata = size & 0xffffffff).
         self.heap_entry(heap, index, words, Some(keep), kind, true);
+    }
+
+    fn write_buffer_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<Buffer>>]) {
+        self.write_raw_batch(heap, entries);
     }
 
     fn write_typed_buffer(
@@ -1961,6 +1966,10 @@ impl ResourceBackend for Metal {
             self.write_buffer(heap, index, buffer, title, size);
             return false;
         }
+        let (start, skip, width) = match self.texbuf_window && !writable {
+            true => texbuf_window(offset, elems, elem_bytes, align, buffer.buf.length()).unwrap_or((start, skip, width)),
+            false => (start, skip, width),
+        };
         // Keyed by the texture's own start: views that share a unit and a width share a texture.
         let key = (start, width, pf.0, writable);
         let mut views = buffer.views.borrow_mut();
@@ -1968,6 +1977,7 @@ impl ResourceBackend for Metal {
             frame_time::count(Metric::TexbufCached, 1);
             tex.clone()
         } else {
+            let _texbuf = Timer::new(Metric::Texbuf);
             let td = MTLTextureDescriptor::new();
             td.setTextureType(MTLTextureType::TypeTextureBuffer);
             td.setPixelFormat(pf);
@@ -2499,19 +2509,24 @@ fn render_key(d: &RenderPipelineDesc<'_>) -> [u8; 32] {
     *key.finalize().as_bytes()
 }
 
-/// What a compiler crash is remembered by: the two stages' DXIL (the crash is in compiling them,
-/// whatever the targets and state).
-fn crash_key(d: &RenderPipelineDesc<'_>) -> String {
-    match &d.mesh {
-        Some(m) => mesh_crash_key(d, m),
-        None => crate::disk::key(&[d.vs, d.ps.unwrap_or_default()]),
+/// What a compiler crash is remembered by: the stages' DXIL and the converter target their
+/// libraries were made for (#766). Without a converter target the key is the DXIL's alone, as
+/// before, so default runs keep what earlier runs remembered.
+fn crash_key(d: &RenderPipelineDesc<'_>, target: Option<&str>) -> String {
+    match (&d.mesh, target) {
+        (Some(m), _) => mesh_crash_key(d, m, target),
+        (None, Some(t)) => crate::disk::key(&[d.vs, d.ps.unwrap_or_default(), t.as_bytes()]),
+        (None, None) => crate::disk::key(&[d.vs, d.ps.unwrap_or_default()]),
     }
 }
 
 /// [`crash_key`] of one mesh stage: each pass of a split mesh program is compiled, and
 /// remembered, by itself.
-fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>) -> String {
-    crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default()])
+fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>, target: Option<&str>) -> String {
+    match target {
+        Some(t) => crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default(), t.as_bytes()]),
+        None => crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default()]),
+    }
 }
 
 impl GraphicsBackend for Metal {
@@ -2668,7 +2683,7 @@ impl GraphicsBackend for Metal {
             let barrier_before = match pass {
                 Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before),
                 Pass::Render(rp) => rp.barrier_before || wave_has_render,
-                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) => true,
+                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
             };
             if let Some(o) = order
                 && barrier_before
@@ -2680,6 +2695,10 @@ impl GraphicsBackend for Metal {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps)
+                }
+                Pass::Upscale(pass) => {
+                    self.encode_upscale(&cb, pass, order);
+                    Ok(())
                 }
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
@@ -2707,7 +2726,7 @@ impl GraphicsBackend for Metal {
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
             }
-            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_)) {
+            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_)) {
                 wave_has_render = false;
             }
             if let Err(e) = encoded {
@@ -2888,7 +2907,7 @@ impl GraphicsBackend for Metal {
         // The handler is installed before commit, but latency must start at commit, not before
         // allocating/copying the block. This shared timestamp exists only with tracing enabled.
         let committed = frame_time::enabled().then(|| {
-            std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+            std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
         });
         let completed_commit = committed.clone();
         let timed = self
@@ -2899,9 +2918,9 @@ impl GraphicsBackend for Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
-            if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
+            if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
-                    started.elapsed(),
+                    submission,
                     done.GPUStartTime(),
                     done.GPUEndTime(),
                     done.kernelStartTime(),
@@ -2963,7 +2982,7 @@ impl GraphicsBackend for Metal {
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
-            let _ = stamp.set(started);
+            let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
@@ -3185,7 +3204,7 @@ impl Metal {
             d
         });
         let committed = frame_time::enabled().then(|| {
-            std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+            std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
         });
         let completed_commit = committed.clone();
         let failed = {
@@ -3194,9 +3213,9 @@ impl Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
-            if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
+            if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
-                    started.elapsed(),
+                    submission,
                     done.GPUStartTime(),
                     done.GPUEndTime(),
                     done.kernelStartTime(),
@@ -3247,7 +3266,7 @@ impl Metal {
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
-            let _ = stamp.set(started);
+            let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
@@ -3402,11 +3421,12 @@ enum RenderStages<'a, V> {
 
 fn select_render_stages<'a, V>(
     d: &RenderPipelineDesc<'a>,
+    target: Option<&str>,
     crashed: impl Fn(&[u8]) -> bool,
     vertex_stage: impl FnOnce() -> Result<(i32, V), String>,
 ) -> Result<RenderStages<'a, V>, String> {
     let refusal = "Metal's compiler crashed on it on an earlier run";
-    if d.mesh.is_none() && crashed(crash_key(d).as_bytes()) {
+    if d.mesh.is_none() && crashed(crash_key(d, target).as_bytes()) {
         return Err(refusal.into());
     }
     // A mesh producer can also arrive in the vertex slot when its source program exports
@@ -3429,7 +3449,7 @@ fn select_render_stages<'a, V>(
     // Every pass records crashes separately. Check them all before preparing the first one.
     if std::iter::once(mesh.mesh)
         .chain(mesh.more.iter().map(Vec::as_slice))
-        .any(|pass| crashed(mesh_crash_key(d, &MeshPipelineDesc { mesh: pass, ..mesh }).as_bytes()))
+        .any(|pass| crashed(mesh_crash_key(d, &MeshPipelineDesc { mesh: pass, ..mesh }, target).as_bytes()))
     {
         return Err(refusal.into());
     }
@@ -3467,7 +3487,7 @@ impl crate::metal::Compiler {
 
     /// Both described and guessed mesh stages use the reflected mesh path on this thread.
     pub(crate) fn render(&self, d: &RenderPipelineDesc<'_>) -> Result<(RenderState, Option<MeshDispatch>), String> {
-        let stages = select_render_stages(d, crate::disk::crashed, || self.stage_function(d.vs, d.vs_layout, false))?;
+        let stages = select_render_stages(d, self.msc.target_key(), crate::disk::crashed, || self.stage_function(d.vs, d.vs_layout, false))?;
         let (pso, mesh) = match stages {
             RenderStages::Mesh(ms) => {
                 let (pso, mut dispatch) = self.mesh_pipeline(d, &ms)?;
@@ -3541,7 +3561,7 @@ impl crate::metal::Compiler {
         if d.color.is_empty() && d.depth.is_none() {
             pd.setRasterSampleCount(targetless_samples(&self.dev));
         }
-        let crash_key = crash_key(d);
+        let crash_key = crash_key(d, self.msc.target_key());
         let pso = match &self.archive {
             Some(a) => a.render(&self.dev, &pd, &crash_key),
             None => crate::archive::compile_render(&self.dev, &pd, &crash_key, None),
@@ -4281,6 +4301,15 @@ impl Metal {
         if REFUSE_BLITS.with(|r| r.replace(r.get() >> 1) & 1 != 0) {
             return Err("no blit encoder (test)".to_string());
         }
+        // Each plane's two copies run in order in this encoder. One buffer covers
+        // every plane and mip in the pass. The command buffer retains it in flight.
+        let depth_scratch = ops.iter().filter(|op| nonzero(op)).filter_map(|op| match op {
+            BlitOp::CopyDepthPlane { size, row_pitch, .. } => Some(row_pitch.saturating_mul(size[1])),
+            _ => None,
+        }).max().map(|len| {
+            self.dev.newBufferWithLength_options(len.max(256), MTLResourceOptions::StorageModePrivate)
+                .ok_or("no scratch buffer for a depth twin copy")
+        }).transpose()?;
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
             let n = ops.iter().filter(|o| nonzero(o)).count();
             s.blit(crate::pass_timing::key("blit", "ops", n, &[]))
@@ -4461,62 +4490,44 @@ impl Metal {
                         )
                     };
                 }
-                BlitOp::CopyDepthPlane { texture, mip, stencil, to_texture, buffer, size: sz, row_pitch } => {
+                BlitOp::CopyDepthPlane { texture, color, mip, stencil, to_texture, size: sz, row_pitch } => {
                     let format = texture.tex.pixelFormat();
-                    let combined = format == MTLPixelFormat::Depth32Float_Stencil8;
-                    let texel = match (format, *stencil) {
-                        (MTLPixelFormat::Depth32Float_Stencil8, true) => 1,
-                        (MTLPixelFormat::Depth32Float_Stencil8 | MTLPixelFormat::Depth32Float, false) => 4,
-                        (MTLPixelFormat::Depth16Unorm, false) => 2,
+                    let (color_format, texel, options) = match (format, *stencil) {
+                        (MTLPixelFormat::Depth32Float_Stencil8, true) =>
+                            (MTLPixelFormat::R8Uint, 1, MTLBlitOption::StencilFromDepthStencil),
+                        (MTLPixelFormat::Depth32Float_Stencil8, false) =>
+                            (MTLPixelFormat::R32Float, 4, MTLBlitOption::DepthFromDepthStencil),
+                        (MTLPixelFormat::Depth32Float, false) =>
+                            (MTLPixelFormat::R32Float, 4, MTLBlitOption::None),
+                        (MTLPixelFormat::Depth16Unorm, false) =>
+                            (MTLPixelFormat::R16Unorm, 2, MTLBlitOption::None),
                         _ => continue,
                     };
-                    let at = off(buffer.0, buffer.1);
-                    if *mip >= texture.tex.mipmapLevelCount()
-                        || sz[0] > (texture.tex.width() >> mip).max(1)
-                        || sz[1] > (texture.tex.height() >> mip).max(1)
+                    let region = [sz[0], sz[1], 1];
+                    if color.tex.pixelFormat() != color_format
+                        || !fits_region(&texture.tex, *mip, 0, [0; 3], region)
+                        || !fits_region(&color.tex, *mip, 0, [0; 3], region)
                         || *row_pitch < sz[0] * texel
                         || *row_pitch % texel != 0
-                        || at % 4 != 0
-                        || at.saturating_add(row_pitch * sz[1]) > buffer.0.buf.length()
                     {
                         continue;
                     }
-                    let options = match (combined, *stencil) {
-                        (false, _) => MTLBlitOption::None,
-                        (true, false) => MTLBlitOption::DepthFromDepthStencil,
-                        (true, true) => MTLBlitOption::StencilFromDepthStencil,
+                    let scratch = depth_scratch.as_ref().expect("scratch for non-empty depth copy");
+                    let bytes = row_pitch * sz[1];
+                    let (src, src_options, dst, dst_options) = if *to_texture {
+                        (&color.tex, MTLBlitOption::None, &texture.tex, options)
+                    } else {
+                        (&texture.tex, options, &color.tex, MTLBlitOption::None)
                     };
-                    let whole = size([sz[0], sz[1], 1]);
-                    // SAFETY: the region lies in the selected mip of the texture and the rows in the buffer
-                    // (checked above); the options name the plane of a combined format.
+                    let whole = size(region);
+                    // SAFETY: both mip regions are in bounds, and scratch holds the packed plane.
                     unsafe {
-                        if *to_texture {
-                            e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                                &buffer.0.buf,
-                                at,
-                                *row_pitch,
-                                row_pitch * sz[1],
-                                whole,
-                                &texture.tex,
-                                0,
-                                *mip,
-                                origin([0, 0, 0]),
-                                options,
-                            )
-                        } else {
-                            e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                                &texture.tex,
-                                0,
-                                *mip,
-                                origin([0, 0, 0]),
-                                whole,
-                                &buffer.0.buf,
-                                at,
-                                *row_pitch,
-                                row_pitch * sz[1],
-                                options,
-                            )
-                        }
+                        e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                            src, 0, *mip, origin([0; 3]), whole, scratch, 0, *row_pitch, bytes, src_options,
+                        );
+                        e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                            scratch, 0, *row_pitch, bytes, whole, dst, 0, *mip, origin([0; 3]), dst_options,
+                        );
                     };
                 }
                 BlitOp::CopyBufferToTexture {
@@ -6040,7 +6051,7 @@ impl crate::metal::Compiler {
         }
         // The mesh output footprint goes with a failure: it says how near Metal's limit the
         // programs are that its compiler fails on.
-        let key = mesh_crash_key(d, ms);
+        let key = mesh_crash_key(d, ms, self.msc.target_key());
         let built = match &self.archive {
             Some(a) => a.mesh(&self.dev, &pd, &key),
             None => crate::archive::compile_mesh(&self.dev, &pd, &key, None),
@@ -6200,9 +6211,9 @@ mod compile_tests {
         let d = split_mesh_desc(&passes);
         let mesh = d.mesh.as_ref().unwrap();
         let later = MeshPipelineDesc { mesh: &passes[0], more: &[], ..*mesh };
-        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, &later).as_bytes());
+        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, &later, None).as_bytes());
 
-        let stages = select_render_stages::<()>(&d, |key| crate::disk::crashed_in(dir.path(), key), || {
+        let stages = select_render_stages::<()>(&d, None, |key| crate::disk::crashed_in(dir.path(), key), || {
             panic!("an explicit mesh needs no vertex stage identification")
         });
         assert_eq!(stages.err().as_deref(), Some(CRASH_REFUSAL));
@@ -6220,7 +6231,7 @@ mod compile_tests {
             more: &[],
         };
         let identified = std::cell::Cell::new(false);
-        let key = mesh_crash_key(&d, &mesh);
+        let key = mesh_crash_key(&d, &mesh, None);
         let crashed = |candidate: &[u8]| {
             if candidate == key.as_bytes() {
                 assert!(identified.get(), "the mesh marker requires stage identification");
@@ -6232,11 +6243,11 @@ mod compile_tests {
             Ok((crate::msc::STAGE_MESH, ()))
         };
 
-        assert!(matches!(select_render_stages(&d, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&d, None, crashed, identify), Ok(RenderStages::Mesh(_))));
         assert!(identified.replace(false));
 
         crate::disk::remember_crash_in(dir.path(), key.as_bytes());
-        let stages = select_render_stages(&d, crashed, identify);
+        let stages = select_render_stages(&d, None, crashed, identify);
         assert!(identified.get());
         assert_eq!(stages.err().as_deref(), Some(CRASH_REFUSAL));
     }
@@ -6248,20 +6259,20 @@ mod compile_tests {
         let d = split_mesh_desc(&passes);
         let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
         let identify = || -> Result<(i32, ()), String> { panic!("an explicit mesh needs no vertex stage identification") };
-        assert!(matches!(select_render_stages(&d, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&d, None, crashed, identify), Ok(RenderStages::Mesh(_))));
 
         let mesh = d.mesh.as_ref().unwrap();
         let later = MeshPipelineDesc { mesh: &passes[0], more: &[], ..*mesh };
-        let later_key = mesh_crash_key(&d, &later);
+        let later_key = mesh_crash_key(&d, &later, None);
         crate::disk::remember_crash_in(dir.path(), later_key.as_bytes());
         assert!(crashed(later_key.as_bytes()));
 
         let first_only = split_mesh_desc(&[]);
-        assert!(matches!(select_render_stages(&first_only, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&first_only, None, crashed, identify), Ok(RenderStages::Mesh(_))));
 
         let other_passes = [b"different secondary mesh".to_vec()];
         let other = split_mesh_desc(&other_passes);
-        assert!(matches!(select_render_stages(&other, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&other, None, crashed, identify), Ok(RenderStages::Mesh(_))));
     }
 
     #[test]
@@ -6272,13 +6283,42 @@ mod compile_tests {
         let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
         let unexpected_stage = || -> Result<(i32, ()), String> { panic!("vertex stage identification must not run") };
 
-        assert!(matches!(select_render_stages(&d, crashed, unexpected_stage), Ok(RenderStages::Mesh(_))));
-        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, d.mesh.as_ref().unwrap()).as_bytes());
-        assert_eq!(select_render_stages(&d, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert!(matches!(select_render_stages(&d, None, crashed, unexpected_stage), Ok(RenderStages::Mesh(_))));
+        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, d.mesh.as_ref().unwrap(), None).as_bytes());
+        assert_eq!(select_render_stages(&d, None, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
 
-        assert!(matches!(select_render_stages(&vertex, crashed, || Ok((0, ()))), Ok(RenderStages::Vertex(()))));
-        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex).as_bytes());
-        assert_eq!(select_render_stages(&vertex, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert!(matches!(select_render_stages(&vertex, None, crashed, || Ok((0, ()))), Ok(RenderStages::Vertex(()))));
+        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex, None).as_bytes());
+        assert_eq!(select_render_stages(&vertex, None, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+    }
+
+    /// A crash under one converter target must not refuse the same render or mesh stages under
+    /// another, while a later run with the same target still uses the memo (#766).
+    #[test]
+    fn render_and_mesh_crash_memos_are_scoped_to_the_converter_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let apple9 = Some("min-gpu-family 1009 macos 26.0.0");
+        let apple10 = Some("min-gpu-family 1010 macos 26.0.0");
+        let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
+        let unexpected_stage = || -> Result<(i32, ()), String> { panic!("a memo refusal needs no stage identification") };
+
+        let vertex = RenderPipelineDesc { vs: b"vertex", ps: Some(b"pixel"), ..Default::default() };
+        assert_eq!(crash_key(&vertex, None), crate::disk::key(&[b"vertex", b"pixel"]));
+        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex, apple9).as_bytes());
+        assert_eq!(select_render_stages(&vertex, apple9, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert!(matches!(
+            select_render_stages(&vertex, apple10, crashed, || Ok((0, ()))),
+            Ok(RenderStages::Vertex(()))
+        ));
+
+        let mesh = split_mesh_desc(&[]);
+        assert_eq!(crash_key(&mesh, None), crate::disk::key(&[b"primary mesh", b"amplification", b"pixel"]));
+        crate::disk::remember_crash_in(dir.path(), crash_key(&mesh, apple9).as_bytes());
+        assert_eq!(select_render_stages(&mesh, apple9, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert!(matches!(
+            select_render_stages(&mesh, apple10, crashed, unexpected_stage),
+            Ok(RenderStages::Mesh(_))
+        ));
     }
 
     #[test]
@@ -6301,7 +6341,7 @@ mod compile_tests {
                 dual_source: true,
                 ..Default::default()
             };
-            (OwnedDesc::of(&d), render_key(&d), crash_key(&d))
+            (OwnedDesc::of(&d), render_key(&d), crash_key(&d, None))
         };
         let d = owned.desc();
         let m = d.mesh.as_ref().unwrap();
@@ -6312,7 +6352,7 @@ mod compile_tests {
         assert_eq!(d.ps, Some(&[7, 8, 9][..]));
         assert!(d.dual_source);
         assert_eq!(render_key(&d), key);
-        assert_eq!(crash_key(&d), crash);
+        assert_eq!(crash_key(&d, None), crash);
     }
 
     #[test]
@@ -6329,22 +6369,22 @@ mod compile_tests {
             }),
             ..Default::default()
         };
-        let (key, crash) = (render_key(&d), crash_key(&d));
+        let (key, crash) = (render_key(&d), crash_key(&d, None));
         d.mesh.as_mut().unwrap().mesh = &[2, 1];
         assert_ne!(render_key(&d), key);
-        assert_ne!(crash_key(&d), crash);
+        assert_ne!(crash_key(&d, None), crash);
         d.mesh.as_mut().unwrap().mesh = &[1, 2];
         // A further pass is part of the pipeline; each pass is compiled, and a compiler crash
         // on it remembered, by itself.
         let passes = [vec![9u8]];
         d.mesh.as_mut().unwrap().more = &passes;
         assert_ne!(render_key(&d), key);
-        assert_eq!(crash_key(&d), crash);
+        assert_eq!(crash_key(&d, None), crash);
         assert_eq!(OwnedDesc::of(&d).desc().mesh.unwrap().more, &passes[..]);
         d.mesh.as_mut().unwrap().more = &[];
         d.mesh.as_mut().unwrap().amplification = Some(&[4, 3]);
         assert_ne!(render_key(&d), key);
-        assert_ne!(crash_key(&d), crash);
+        assert_ne!(crash_key(&d, None), crash);
         d.mesh.as_mut().unwrap().amplification = Some(&[3, 4]);
         d.mesh.as_mut().unwrap().layout = Some(&changed_layout);
         assert_ne!(render_key(&d), key);
@@ -9113,6 +9153,60 @@ mod indirect_tally_tests {
 mod unaligned_typed_view_tests {
     use super::*;
     use crate::mem::{Region, page_size};
+
+    /// `BAREMETAL_TEXBUF_WINDOW`: read-only views that start in one window of 256 elements get
+    /// the same texture (start and width), each with its own element offset (at most 255) and a
+    /// width that holds all of it; a view that starts inside an element, or that the buffer's
+    /// end cuts, gets none (the exact texture).
+    #[test]
+    fn views_in_one_window_share_a_texture_that_holds_each() {
+        const MB: usize = 1 << 20;
+        // R32Float ring views of 40-412 bytes, packed: one 1 KiB window, one texture.
+        let a = texbuf_window(0xf9_9918, 204 / 4, 4, 16, 16 * MB).unwrap();
+        let b = texbuf_window(0xf9_9b1c, 412 / 4, 4, 16, 16 * MB).unwrap();
+        let c = texbuf_window(0xf9_9a28, 40 / 4, 4, 16, 16 * MB).unwrap();
+        assert_eq!((a.0, a.2), (0xf9_9800, 256));
+        assert_eq!((a.0, a.2), (c.0, c.2), "same window, same width");
+        assert_eq!((a.1, c.1), (0x118 / 4, 0x228 / 4), "own element offsets");
+        assert_eq!(b, (0xf9_9800, 0x31c / 4, 512), "a view past the window's end: a wider texture");
+        for (offset, elems, elem) in [(0x1dd2usize, 32usize, 2usize), (0x1e88, 8, 8), (0x100c, 16, 4), (0x3ff0, 1000, 16)] {
+            let (start, skip, width) = texbuf_window(offset, elems, elem, 16, 16 * MB).unwrap();
+            assert!(start.is_multiple_of(16) && skip <= 255, "{offset:#x}");
+            assert_eq!(start + skip * elem, offset, "{offset:#x}: the view's first element");
+            assert!(width >= skip + elems && width.is_power_of_two(), "{offset:#x}: holds the view");
+        }
+        // Inside an element (an RGB32 view 12 bytes past a 16-byte unit), and a view the
+        // buffer's end cuts: no shared texture.
+        assert_eq!(texbuf_window(0x100c, 4, 12, 16, 16 * MB), None);
+        assert_eq!(texbuf_window(16 * MB - 64, 32, 4, 16, 16 * MB), None);
+    }
+
+    /// With the switch, two read-only views in one window name the same texture with their
+    /// own element offsets; writable views keep a texture each. Without it, each view has its own.
+    #[test]
+    fn read_only_views_in_one_window_share_one_texture_with_the_switch() {
+        for window in [false, true] {
+            let mut m = Metal::new().unwrap();
+            m.texbuf_window = window;
+            let region = Region::new(4 * page_size(), None).unwrap();
+            let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+            let heap = m.create_heap(HeapKind::Resource, 8).unwrap();
+            // SAFETY: inside the region.
+            let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+            let words = |i: usize| -> [u64; 3] {
+                // SAFETY: `i` is inside the heap buffer; the GPU is idle.
+                unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(i).read_unaligned() }
+            };
+            for (i, (offset, writable)) in [(0x1118usize, false), (0x1228, false), (0x1118, true), (0x1228, true)].into_iter().enumerate() {
+                assert!(m.write_typed_buffer(&heap, i, &buf, at(offset), 64, Format::R32Float, writable));
+            }
+            let skip = |i: usize| words(i)[2] >> 32;
+            assert_eq!(words(0)[1] == words(1)[1], window, "read-only views share a texture only with the switch");
+            assert_ne!(words(2)[1], words(3)[1], "writable views never share");
+            assert_eq!((skip(0), skip(1)), if window { (0x118 / 4, 0x228 / 4) } else { (2, 2) });
+            assert_eq!(words(1)[0], m.gpu_address(&buf, at(0x1228)), "the view's own address");
+        }
+    }
 
     /// A typed view that starts inside a 16-byte unit gets a texture of its own (made from the
     /// multiple of the alignment below it) and its entry says how many elements in the view

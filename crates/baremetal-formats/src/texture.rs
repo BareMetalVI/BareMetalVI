@@ -30,7 +30,8 @@
 //! Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 //! EXPRESS OR IMPLIED.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "texture_xor.rs"]
 mod xor_tables;
@@ -242,11 +243,13 @@ pub struct Layout {
     pattern: &'static SwizzlePattern,
     /// The XOR modes' equations, by coordinate.
     xor: Option<Arc<Xor>>,
+    /// This surface's pipe-bank XOR, in address bits.
+    pipe_bank: u32,
 }
 
 /// The address equations of an XOR mode: each address bit of a block is the XOR of coordinate bits,
-/// so the block offset is `x[x] ^ y[y] ^ z[z]` (coordinates masked to the bits the equations read),
-/// less the bits the title's pipe-bank XOR flips.
+/// so the block offset before pipe-bank rotation is `x[x] ^ y[y] ^ z[z]` (coordinates masked
+/// to the bits the equations read).
 #[derive(Debug)]
 struct Xor {
     /// The equation of each address bit inside a block.
@@ -254,13 +257,11 @@ struct Xor {
     x: Vec<u32>,
     y: Vec<u32>,
     z: Vec<u32>,
-    /// Added to every block offset by XOR: the surface's pipe-bank XOR, in address bits.
-    pipe_bank: u32,
 }
 
 impl PartialEq for Xor {
     fn eq(&self, o: &Xor) -> bool {
-        self.bits == o.bits && self.pipe_bank == o.pipe_bank
+        self.bits == o.bits
     }
 }
 
@@ -270,7 +271,7 @@ const XOR_XY: usize = 1 << 12;
 const XOR_Z: usize = 1 << 9;
 
 impl Xor {
-    fn new(bits: Vec<xor_tables::Bit>, pipe_bank: u32) -> Xor {
+    fn new(bits: Vec<xor_tables::Bit>) -> Xor {
         let table = |axis: usize, n: usize| -> Vec<u32> {
             (0..n as u32)
                 .map(|c| {
@@ -286,7 +287,6 @@ impl Xor {
             y: table(1, XOR_XY),
             z: table(2, XOR_Z),
             bits,
-            pipe_bank,
         }
     }
 
@@ -296,7 +296,6 @@ impl Xor {
         self.x[x as usize & (XOR_XY - 1)]
             ^ self.y[y as usize & (XOR_XY - 1)]
             ^ self.z[z as usize & (XOR_Z - 1)]
-            ^ self.pipe_bank
     }
 }
 
@@ -329,6 +328,17 @@ fn xor_bits(row: [u16; 4], block_log2: u32) -> Vec<xor_tables::Bit> {
     bits.extend(xor_tables::NIBBLE4[r[3]]);
     bits.truncate(block_log2 as usize);
     bits
+}
+
+/// Keys come only from the fixed swizzle pattern rows and their block sizes.
+/// Every extent, mip chain and pipe-bank rotation using a row can share its lookup tables.
+fn shared_xor(row: [u16; 4], block_log2: u32) -> Arc<Xor> {
+    type Key = ([u16; 4], u32);
+    static TABLES: OnceLock<Mutex<HashMap<Key, Arc<Xor>>>> = OnceLock::new();
+    let mut tables = TABLES.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    tables.entry((row, block_log2))
+        .or_insert_with(|| Arc::new(Xor::new(xor_bits(row, block_log2))))
+        .clone()
 }
 
 type SwizzlePattern = [Vec<u32>; 3];
@@ -467,7 +477,7 @@ impl Layout {
         let bpe = u64::from(d.element_bytes);
         let align = 256 / d.element_bytes;
         let three_d = d.dimension == Dimension::Tex3d;
-        let mut mips = vec![];
+        let mut mips = Vec::with_capacity(d.mips as usize);
         let mut offset = 0;
         for i in (0..d.mips).rev() {
             let h = padded_dim(d.height, i, d.block);
@@ -497,6 +507,7 @@ impl Layout {
             mips,
             pattern: &EMPTY_PATTERN,
             xor: None,
+            pipe_bank: 0,
         }
     }
 
@@ -670,7 +681,7 @@ impl Layout {
             .then(|| {
                 let row = *xor_patterns(d.swizzle, thick)?
                     .get(config.row()? * 5 + element_log2 as usize)?;
-                Some(Arc::new(Xor::new(xor_bits(row, block_log2), 0)))
+                Some(shared_xor(row, block_log2))
             })
             .flatten();
         let addressable = !d.swizzle.xor() && d.samples == 1;
@@ -696,6 +707,7 @@ impl Layout {
             mips,
             pattern,
             xor,
+            pipe_bank: 0,
         }
     }
 
@@ -715,13 +727,12 @@ impl Layout {
     /// surface (in units of 256 bytes, the low bits of the descriptor's address), of which the
     /// pipe and bank bits count. Does nothing for modes without XOR.
     pub fn with_pipe_bank_xor(mut self, value: u32, config: PipeConfig) -> Layout {
-        if let Some(x) = &self.xor {
+        if self.xor.is_some() {
             let block_log2 = self.alignment.trailing_zeros();
             let pipes = config.pipes_log2;
             let bank_bits = block_log2.saturating_sub(8 + pipes + 2).min(3);
             let mask = ((1u32 << pipes) - 1) | (((1u32 << bank_bits) - 1) << (pipes + 2));
-            let flip = ((value & mask) << 8) & ((1 << block_log2) - 1);
-            self.xor = Some(Arc::new(Xor::new(x.bits.clone(), flip)));
+            self.pipe_bank = ((value & mask) << 8) & ((1 << block_log2) - 1);
         }
         self
     }
@@ -773,7 +784,7 @@ impl Layout {
         let [bw, bh, _] = self.block;
         let (x, y) = (x + m.tail.map_or(0, |t| t.x), y + m.tail.map_or(0, |t| t.y));
         let blocks = u64::from(y / bh) * u64::from(m.pitch / bw) + u64::from(x / bw);
-        (blocks << self.alignment.trailing_zeros()) + u64::from(xor.offset(x, y, z))
+        (blocks << self.alignment.trailing_zeros()) + u64::from(xor.offset(x, y, z) ^ self.pipe_bank)
     }
 
     /// The part of an address that depends on the row (and depth in a
@@ -956,7 +967,7 @@ impl Layout {
                 .bits
                 .iter()
                 .enumerate()
-                .fold(xor.pipe_bank as usize, |acc, (i, b)| {
+                .fold(self.pipe_bank as usize, |acc, (i, b)| {
                     if b[1] != 0 || b[2] != 0 {
                         acc | (1usize << i)
                     } else {
@@ -1000,7 +1011,7 @@ impl Layout {
                 let gz = first + z;
                 let (s, _) = self.split(gz);
                 let z_base = (u64::from(s) * self.slice_size + m.offset) as usize;
-                let z_xor = (xor.z[gz as usize & (XOR_Z - 1)] ^ xor.pipe_bank) as usize;
+                let z_xor = (xor.z[gz as usize & (XOR_Z - 1)] ^ self.pipe_bank) as usize;
                 for y in rows.clone() {
                     let sy = y + ty;
                     let row_base =
@@ -1248,6 +1259,24 @@ mod tests {
             block: 1,
             samples: 1,
             swizzle,
+        }
+    }
+
+    #[test]
+    fn xor_layouts_share_lookup_tables_across_extents_and_rotations() {
+        let mode = Swizzle::SW_64KB_R_X;
+        let first = Layout::new(&desc(128, 128, 1, 4, mode)).unwrap();
+        let second = Layout::new(&desc(256, 128, 2, 4, mode)).unwrap();
+        let rotated = first.clone().with_pipe_bank_xor(3, PipeConfig::SERIES_S);
+        let other_format = Layout::new(&desc(128, 128, 1, 2, mode)).unwrap();
+        let tables = first.xor.as_ref().unwrap();
+        assert!(Arc::ptr_eq(tables, second.xor.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(tables, rotated.xor.as_ref().unwrap()));
+        assert!(!Arc::ptr_eq(tables, other_format.xor.as_ref().unwrap()));
+        assert_ne!(first, rotated);
+        for (x, y) in [(0, 0), (31, 63), (127, 127)] {
+            let offset = first.offset(0, x, y, 0).unwrap();
+            assert_eq!(rotated.offset(0, x, y, 0).unwrap(), offset ^ 0x300);
         }
     }
 

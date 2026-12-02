@@ -13,7 +13,7 @@
 //! run asks for by how a shader is drawn (rectangle lists, extra parameters, thread counts) and
 //! the render pipelines, which need a run's state, are still the run's.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,7 +37,7 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
     let threads = jobs.unwrap_or_else(cores);
     let started = Instant::now();
     let ([cached_ok, translated, refused, damaged, cached_refused], _) =
-        translate(&files, threads, true, &Progress::new(), false, &[]);
+        translate(&files, threads, true, &Progress::new(), None, &[]);
     let cached = cached_ok + cached_refused;
     println!("cache        {}", cache.display());
     println!(
@@ -455,15 +455,11 @@ pub fn before_title() {
         shaders::read_kept(&files[i]).is_some_and(|container| shaders::cached(&container))
     });
     PROGRESS.start(1, files.len(), Some(eta));
-    let ([cached_ok, translated, refused, damaged, cached_refused], mut compute) =
-        translate(&files, workers, true, &PROGRESS, true, &jobs);
     // Only those a run bound: a run makes a few hundred compute pipelines of some 2,700 compute
     // shaders it registers, and the others cost about 1 s of Metal's compiler each.
-    let bound: std::collections::HashSet<&str> = first.iter().copied().collect();
-    compute.retain(|(name, _)| {
-        name.strip_prefix("compute ")
-            .is_some_and(|h| bound.contains(h))
-    });
+    let bound: HashSet<&str> = first.iter().copied().collect();
+    let ([cached_ok, translated, refused, damaged, cached_refused], compute) =
+        translate(&files, workers, true, &PROGRESS, Some(&bound), &jobs);
     tracing::info!(
         containers = files.len(),
         cached = cached_ok + cached_refused,
@@ -475,11 +471,12 @@ pub fn before_title() {
         "shaders translated before the title"
     );
     let compiling = Instant::now();
-    PROGRESS.start(2, compute.len(), None);
-    let p = baremetal_gpu::native::prepare_compute(&compute, &PROGRESS.done);
+    let shaders = compute.len();
+    PROGRESS.start(2, shaders, None);
+    let p = baremetal_gpu::native::prepare_compute(compute, &PROGRESS.done);
     *PROGRESS.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
     tracing::info!(
-        shaders = compute.len(),
+        shaders,
         made = p.made,
         failed = p.failed,
         conversions_hit = p.conversions_hit,
@@ -493,15 +490,15 @@ pub fn before_title() {
 }
 
 /// Translates the kept containers in `files` on `threads` workers, counting each in `progress`.
-/// Returns cached, newly translated, newly refused, damaged and cached refusals. With `compute`,
-/// cached refusals have their own count, and compute translations are named as a dispatch names
-/// them. The translation-only command counts all cache hits together without reading the entries.
+/// Returns cached, newly translated, newly refused, damaged and cached refusals. When given the
+/// first binds, reads cache entries and retains translations only for compute shaders a run bound.
+/// The translation-only command counts all cache hits together without reading the entries.
 fn translate(
     files: &[PathBuf],
     threads: usize,
     log: bool,
     progress: &Progress,
-    compute: bool,
+    first_binds: Option<&HashSet<&str>>,
     jobs: &[TranslationJob],
 ) -> ([usize; 5], Vec<(String, HostShader)>) {
     let counts = [const { AtomicUsize::new(0) }; 5];
@@ -522,19 +519,17 @@ fn translate(
                         let k = match shaders::read_kept(file) {
                             None => 3,
                             Some(container) => {
-                                if !compute && shaders::cached(&container) {
+                                if first_binds.is_none() && shaders::cached(&container) {
                                     0
                                 } else {
                                     let (translation, cached) =
                                         shaders::translate_with_cache_status(&container);
                                     match translation {
                                         Ok(h) => {
-                                            if compute && h.stage == HwStage::Cs {
-                                                let name = file
-                                                    .file_name()
-                                                    .map_or_else(String::new, |n| {
-                                                        n.to_string_lossy().into_owned()
-                                                    });
+                                            if h.stage == HwStage::Cs
+                                                && let Some(name) = file.file_name().and_then(|n| n.to_str())
+                                                && first_binds.is_some_and(|bound| bound.contains(name))
+                                            {
                                                 kept.lock()
                                                     .unwrap_or_else(|e| e.into_inner())
                                                     .push((format!("compute {name}"), h));
@@ -627,9 +622,10 @@ mod tests {
 
         assert!(!shaders::cached(&container));
         let progress = Progress::new();
+        let no_first_binds = HashSet::new();
         let (jobs, eta) = TranslationEta::plan(&[1024; 3], 2, |_| false);
         progress.start(1, files.len(), Some(eta));
-        let (counts, compute) = translate(&files, 2, false, &progress, true, &jobs);
+        let (counts, compute) = translate(&files, 2, false, &progress, Some(&no_first_binds), &jobs);
         assert_eq!(counts, [0, 1, 1, 1, 0]);
         assert!(compute.is_empty(), "a pixel shader");
         assert_eq!(
@@ -654,7 +650,7 @@ mod tests {
         let (jobs, eta) = TranslationEta::plan(&[1024; 3], 2, |_| true);
         progress.start(1, files.len(), Some(eta));
         assert_eq!(
-            translate(&files, 2, false, &progress, true, &jobs).0,
+            translate(&files, 2, false, &progress, Some(&no_first_binds), &jobs).0,
             [1, 0, 0, 1, 1],
             "the next startup finds both the translation and the refusal"
         );
@@ -671,7 +667,7 @@ mod tests {
             "reusing a refusal is a cache hit for the ETA"
         );
         assert_eq!(
-            translate(&files, 2, false, &progress, false, &[]).0,
+            translate(&files, 2, false, &progress, None, &[]).0,
             [2, 0, 0, 1, 0]
         );
         let entries = walkdir::WalkDir::new(build_dir.join("translated"))
@@ -685,12 +681,12 @@ mod tests {
         }
         assert!(shaders::cached(&container) && shaders::cached(unsupported));
         assert_eq!(
-            translate(&files, 2, false, &progress, true, &[]).0,
+            translate(&files, 2, false, &progress, Some(&no_first_binds), &[]).0,
             [0, 1, 1, 1, 0],
             "unreadable entries require fresh translations or refusals"
         );
         assert_eq!(
-            translate(&files, 2, false, &progress, true, &[]).0,
+            translate(&files, 2, false, &progress, Some(&no_first_binds), &[]).0,
             [1, 0, 0, 1, 1]
         );
 
@@ -710,6 +706,35 @@ mod tests {
             [1, 0, 0, 1],
             "the second warm-up finds it cached"
         );
+
+        // A minimal compute shader with a 32x1x1 group and s_endpgm.
+        let words = |values: &[u32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let packet = words(&[0, 0, 0, 32 | 1 << 16, 1 | 1 << 20, 1, 0]);
+        let code = words(&[0xbf81_0000]);
+        let meta = words(&[0x403, 4, 1, 0, 0, 0x440]);
+        let mut part = vec![0; 64];
+        for (i, (kind, data)) in [(0, packet), (6, code), (7, meta)].into_iter().enumerate() {
+            let start = part.len().next_multiple_of(16);
+            let entry = words(&[kind, start as u32, data.len() as u32, 0]);
+            part[16 * (i + 1)..16 * (i + 2)].copy_from_slice(&entry);
+            part.resize(start, 0);
+            part.extend(data);
+        }
+        let header = words(&[u32::from_le_bytes(*b"FSPX"), 1, 3, part.len() as u32]);
+        part[..16].copy_from_slice(&header);
+        let cs = baremetal_shader::dxbc::build(&[(baremetal_shader::FourCC::ACCC, &part)]);
+        shaders::keep(&cs);
+        let hash = blake3::hash(&cs).to_hex();
+        let name = &hash[..16];
+        let files = [dir.join("containers").join(name)];
+        let (counts, compute) = translate(&files, 1, false, &progress, Some(&no_first_binds), &[]);
+        assert_eq!(counts, [0, 1, 0, 0, 0], "unbound compute still warms the cache");
+        assert!(compute.is_empty(), "no DXIL retained for an unbound compute shader");
+        let first_binds = HashSet::from([name]);
+        let (counts, compute) = translate(&files, 1, false, &progress, Some(&first_binds), &[]);
+        assert_eq!(counts, [1, 0, 0, 0, 0]);
+        assert_eq!(compute.len(), 1);
+        assert_eq!(compute[0].0, format!("compute {name}"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

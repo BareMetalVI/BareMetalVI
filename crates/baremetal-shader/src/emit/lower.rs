@@ -6,7 +6,7 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::BarrierFence;
 use super::UserData;
@@ -24,6 +24,12 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source, USER_DATA};
 use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
+// The lowering's working tables hash with Fx, like `structure`'s: with SipHash, hashing was a
+// large share of the slowest translations (the demanded-lanes proofs' states and environments).
+// Nothing reads them in iteration order (SipHash's order already changed every run).
+type HashMap<K, V> = Map<K, V>;
+type HashSet<K> = Set<K>;
+
 mod bvh;
 mod lds_prefix;
 mod halves;
@@ -36,6 +42,7 @@ mod synchronized;
 mod paired;
 mod rect;
 mod shader_opt;
+pub(in crate::emit) use shader_opt::lockstep_first;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
 
@@ -136,8 +143,8 @@ pub(crate) struct Lowered {
     #[cfg(test)]
     pub wave_size: Option<u32>,
     /// Group barriers in the DXIL (the exchanges between host waves, and
-    /// those for narrow waves).
-    #[cfg(test)]
+    /// those for narrow waves). Outside tests counted only for
+    /// `BAREMETAL_SHADER_OPT` bit 512's choice (`emit_kept`), else 0.
     pub barriers: usize,
     /// The modes of the `dx.op.barrier` calls, in the order written.
     #[cfg(test)]
@@ -240,7 +247,7 @@ pub(crate) fn lower_graphics(parts: &Parts, guessed: bool) -> Result<Lowered, Sh
     lower_graphics_pruned(parts, guessed, None, super::Options::default())
 }
 
-pub(crate) type KeptOutputs = HashMap<(String, u32), u8>;
+pub(crate) type KeptOutputs = std::collections::HashMap<(String, u32), u8>;
 
 /// Link arbitrary outputs by semantic and channels; system outputs always survive.
 fn prune_signature(elements: &mut Vec<SigElement>, keep: &KeptOutputs) {
@@ -340,7 +347,7 @@ fn lower_program(parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOut
 fn lower_program_with(
     parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOutputs>, options: super::Options,
 ) -> Result<Lowered, ShaderError> {
-    let mut bad = HashMap::new();
+    let mut bad = HashMap::default();
     #[cfg(test)]
     PASSES.set(0);
     #[cfg(test)]
@@ -368,6 +375,7 @@ fn lower_program_with(
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
         }
+        lower.native_f16 = options.native_f16;
         lower.barycentrics = barycentrics;
         lower.table_words = table_words;
         match lower.run() {
@@ -416,6 +424,15 @@ thread_local! {
     /// dword with no host value: joins then take [`Lower::dead_on_edge_with`]'s demanded-lanes
     /// proof (`bits`). Off, everything translates as before it, so outputs do not change.
     pub(super) static DEAD_LANES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Set when a translation without [`DEAD_LANES`] reached a demanded-lanes question that the
+    /// proof answers yes ([`Lower::dead_on_edge_from`] with `bits`). The flag changes nothing but
+    /// those answers, so where each was no the retry runs the same code to the same refusal, and
+    /// `emit_retried` skips it.
+    pub(super) static DEAD_LANES_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// The demanded-lanes answers shared by every lowering of one program in [`share_proofs`].
+    static SHARED_PROOFS: std::cell::RefCell<Option<SharedProofs>> = const { std::cell::RefCell::new(None) };
 
     /// Set while `emit_kept` takes the fast path's per-lane reading of such a join after the
     /// lockstep retry refused the program: each lane keeps the value of the edge it took.
@@ -547,6 +564,109 @@ fn prove_descriptor_relays() -> bool {
 #[cfg(test)]
 thread_local! {
     static PROVE_DESCRIPTOR_RELAYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// What [`Lower::dead_on_edge_from`] asks: block, edge, register, `bits`, slot.
+type EdgeQuestion = (usize, usize, Reg, bool, Option<u32>);
+
+/// [`Lower::dead_on_edge_from`]'s answers by whether console control flow is on and question.
+type ProofAnswers = Map<(bool, EdgeQuestion), bool>;
+
+/// A shared scope's owner (program, structure, resources by address).
+type ProofOwner = (usize, usize, usize);
+
+/// [`Lower::dead_on_edge_from`]'s answers for one program, kept across the attempts that
+/// lower it (`emit_kept`'s: the fast path in its forms, the per-lane reading, and all of them
+/// again in the dead-lanes retry).
+/// An answer depends only on the program, its structure, its resources (the descriptors) and
+/// whether console control flow is on, so it holds for any lowering of the same three.
+struct SharedProofs {
+    /// The program, structure and resources by address. They are borrowed for the whole of
+    /// [`share_proofs`], so no other value can take their place meanwhile; a lowering of
+    /// anything else (an unrolled copy, say) keeps its own answers.
+    owner: ProofOwner,
+    answers: ProofAnswers,
+    /// The answers for programs derived from the owner's, by [`share_derived_proofs`]'s tag.
+    derived: Map<u8, ProofAnswers>,
+}
+
+fn owner_of(p: &Program, st: &Structured, res: &Resources) -> ProofOwner {
+    (std::ptr::from_ref(p) as usize, std::ptr::from_ref(st) as usize, std::ptr::from_ref(res) as usize)
+}
+
+/// Puts the enclosing scope back when a shared scope ends, also on a panic; a derived scope's
+/// answers go back to the enclosing scope under their tag.
+struct RestoreProofs {
+    outer: Option<SharedProofs>,
+    tag: Option<u8>,
+}
+
+impl Drop for RestoreProofs {
+    fn drop(&mut self) {
+        let mut outer = self.outer.take();
+        SHARED_PROOFS.with(|s| {
+            let inner = s.borrow_mut().take();
+            if let (Some(tag), Some(inner), Some(outer)) = (self.tag, inner, outer.as_mut()) {
+                outer.derived.insert(tag, inner.answers);
+            }
+            *s.borrow_mut() = outer;
+        });
+    }
+}
+
+/// Runs `f` with the demanded-lanes answers of lowerings of `p`, `st` and `res` shared between
+/// them. An enclosing scope is put back afterwards.
+pub(super) fn share_proofs<R>(p: &Program, st: &Structured, res: &Resources, f: impl FnOnce() -> R) -> R {
+    let scope = SharedProofs { owner: owner_of(p, st, res), answers: Map::default(), derived: Map::default() };
+    let _restore = RestoreProofs { outer: SHARED_PROOFS.with(|s| s.borrow_mut().replace(scope)), tag: None };
+    f()
+}
+
+/// [`share_proofs`] for `q` and `st`, made from `source` alone in the way `tag` names (lockstep's
+/// branch program and its structure, with swaps or without): every attempt in the enclosing scope
+/// of `source` builds the same pair again, so their answers are kept there under `tag`. With no
+/// enclosing scope of `source` and `res`, the answers are shared within `f` only.
+pub(super) fn share_derived_proofs<R>(
+    source: &Program, tag: u8, q: &Program, st: &Structured, res: &Resources, f: impl FnOnce() -> R,
+) -> R {
+    let mut outer = SHARED_PROOFS.with(|s| s.borrow_mut().take());
+    let source_at = (std::ptr::from_ref(source) as usize, std::ptr::from_ref(res) as usize);
+    let from_source = outer.as_ref().is_some_and(|o| (o.owner.0, o.owner.2) == source_at);
+    let answers = match outer.as_mut() {
+        Some(o) if from_source => o.derived.remove(&tag).unwrap_or_default(),
+        _ => Map::default(),
+    };
+    let scope = SharedProofs { owner: owner_of(q, st, res), answers, derived: Map::default() };
+    SHARED_PROOFS.with(|s| *s.borrow_mut() = Some(scope));
+    let _restore = RestoreProofs { outer, tag: from_source.then_some(tag) };
+    f()
+}
+
+/// The shared scope's owner, its answer count and its derived tags, for tests.
+#[cfg(test)]
+pub(super) fn proof_scope() -> Option<(ProofOwner, usize, Vec<u8>)> {
+    SHARED_PROOFS.with(|s| {
+        s.borrow().as_ref().map(|sh| {
+            let mut tags: Vec<u8> = sh.derived.keys().copied().collect();
+            tags.sort_unstable();
+            (sh.owner, sh.answers.len(), tags)
+        })
+    })
+}
+
+/// Notes one made-up answer in the shared scope, for tests.
+#[cfg(test)]
+pub(super) fn note_proof(n: usize) {
+    SHARED_PROOFS.with(|s| {
+        if let Some(sh) = s.borrow_mut().as_mut() {
+            sh.answers.insert((false, (0, n, Reg::S(0), true, None)), true);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn owner_for_test(p: &Program, st: &Structured, res: &Resources) -> ProofOwner {
+    owner_of(p, st, res)
 }
 
 /// Whether `why` says a value is a descriptor dword the host has no number for (the refusals of
@@ -684,6 +804,13 @@ struct Lower<'a> {
     users: std::cell::OnceCell<Map<Value, Users>>,
     /// Where each value an instruction writes is written (block, index), for [`Lower::def_inst`].
     defs: std::cell::OnceCell<Map<Value, (usize, usize)>>,
+    /// [`Lower::made_in_loop`]'s answers by value and loop body (the body's place in
+    /// [`Lower::lane_loops`], which lives as long as this): the walk was taken again for every
+    /// read of a mask, and took most of the time of the slowest translations.
+    made_in_loop: std::cell::RefCell<Map<(Value, usize), bool>>,
+    /// [`Lower::dead_on_edge_from`]'s answers by question (block, edge, register, `bits`, slot):
+    /// the proofs ask the same edges again for every join, and again in the dead-lanes retry.
+    dead_on_edge: std::cell::RefCell<Map<EdgeQuestion, bool>>,
     /// VGPRs read by any cross-lane instruction (`DPP`, `v_readlane`, `ds_swizzle`, etc.),
     /// computed on demand for [`Lower::dead_on_edge`].
     cross_lane_vgprs: std::cell::OnceCell<Set<Reg>>,
@@ -773,6 +900,8 @@ struct Lower<'a> {
     shadow_occlusion: bool,
     lds_bounds: bool,
     frame_seconds_at: Option<u32>,
+    /// [`Options::native_f16`](super::Options).
+    native_f16: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1055,7 +1184,7 @@ fn half_outputs(io: &StageIo) -> HashMap<u8, bool> {
     let entries = match io {
         StageIo::Vs { outputs, .. } => outputs,
         StageIo::Ms(ms) => &ms.outputs,
-        _ => return HashMap::new(),
+        _ => return HashMap::default(),
     };
     entries
         .iter()
@@ -1223,7 +1352,7 @@ impl<'a> InterpUses<'a> {
     /// guessed pixel shader whose SGPR slot is not `initialized_sgprs - 2`).
     fn is_interp_m0_only(&self, start: Value) -> bool {
         let mut work = vec![(start, None::<u32>)];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         seen.insert((start, None));
         let mut used_by_interp = false;
         while let Some((val, spilled)) = work.pop() {
@@ -1636,11 +1765,11 @@ impl<'a> Lower<'a> {
             pending_spills: Vec::new(),
             mask_numbers: Map::default(),
             pending_numbers: Vec::new(),
-            read_phis: HashSet::new(),
+            read_phis: HashSet::default(),
             kept_reads: BTreeSet::new(),
             last_guard: None,
             kept: Map::default(),
-            direct_phis: HashSet::new(),
+            direct_phis: HashSet::default(),
             kept_missing: Map::default(),
             whole_writes: Set::default(),
             reading_exec: None,
@@ -1677,6 +1806,8 @@ impl<'a> Lower<'a> {
             writes_uavs,
             users: Default::default(),
             defs: Default::default(),
+            made_in_loop: Default::default(),
+            dead_on_edge: Default::default(),
             cross_lane_vgprs: Default::default(),
             barrier_phases: Default::default(),
             guarded_const: Map::default(),
@@ -1697,7 +1828,7 @@ impl<'a> Lower<'a> {
             schedule_on: vec![None; p.blocks.len()],
             schedule_regions: Vec::new(),
             schedule_has_barriers: false,
-            opaque_open: HashSet::new(),
+            opaque_open: HashSet::default(),
             barycentrics: false,
             table_words: false,
             host32,
@@ -1721,6 +1852,7 @@ impl<'a> Lower<'a> {
             lds_bounds: false,
             shadow_occlusion: false,
             frame_seconds_at: None,
+            native_f16: false,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -1747,13 +1879,13 @@ impl<'a> Lower<'a> {
                 .collect(),
             cur_ir: 0,
             here: 0,
-            sections: HashMap::new(),
+            sections: HashMap::default(),
             section_out: Set::default(),
             section_lane_reads: Set::default(),
             section_rfl: Map::default(),
             section_lanes: Map::default(),
             code_table: None,
-            counters: HashMap::new(),
+            counters: HashMap::default(),
             abort: None,
             round16: round16(p),
             mode16: Some(0),
@@ -2353,7 +2485,7 @@ impl<'a> Lower<'a> {
             return;
         }
         let p = self.x.p;
-        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
+        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::default();
         for b in 0..p.blocks.len() {
             let found = super::wave::sections(p, b);
             for (&start, sec) in &found {
@@ -2364,7 +2496,7 @@ impl<'a> Lower<'a> {
                 }
             }
             if !found.is_empty() {
-                self.sections.insert(b, found);
+                self.sections.insert(b, found.into_iter().collect());
             }
         }
         if inside.is_empty() {
@@ -2803,8 +2935,11 @@ impl<'a> Lower<'a> {
             split_barriers: self.split_barriers.len(),
             #[cfg(test)]
             wave_size: self.s.wave_size,
-            #[cfg(test)]
-            barriers: self.s.m.written_calls("dx.op.barrier"),
+            barriers: if cfg!(test) || shader_opt::on(shader_opt::LOCKSTEP_FIRST) {
+                self.s.m.written_calls("dx.op.barrier")
+            } else {
+                0
+            },
             #[cfg(test)]
             barrier_modes: self.s.m.written_barrier_modes(),
             #[cfg(test)]
@@ -4147,6 +4282,18 @@ impl<'a> Lower<'a> {
     /// compare of a counter) are not followed: that is no loop-carried lane mask. Past many
     /// steps, taken as so.
     fn made_in_loop(&self, v: Value, body: &Set<usize>) -> bool {
+        // Every body is one of `lane_loops`, kept for this `Lower`'s life: its address names it.
+        let key = (v, std::ptr::from_ref(body) as usize);
+        if let Some(&known) = self.made_in_loop.borrow().get(&key) {
+            return known;
+        }
+        let made = self.walk_made_in_loop(v, body);
+        self.made_in_loop.borrow_mut().insert(key, made);
+        made
+    }
+
+    /// [`Self::made_in_loop`] without its memory.
+    fn walk_made_in_loop(&self, v: Value, body: &Set<usize>) -> bool {
         let p = self.x.p;
         let st = self.x.st;
         let mask = |x: Value| st.masks.contains_key(&x) || st.highs.contains_key(&x);
@@ -5623,35 +5770,32 @@ impl<'a> Lower<'a> {
         let infinity = k(self, 0x7F80_0000);
         let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
         let normal = self.s.m.select(c, is_inf, inf, normal);
-        // Denormal halves: the mantissa shifted into units of 2^-24.
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, a, k23);
-        let k126 = k(self, 126);
-        let s = self.s.m.bin(c, Bin::Sub, k126, e);
-        let far = self.s.m.cmp(c, pred::IUGT, s, k31);
-        let s = self.s.m.select(c, far, k31, s);
-        let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
-        let mant = self.s.m.bin(c, Bin::And, a, frac);
-        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
-        let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
-        let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let q = self.s.m.bin(c, Bin::LShr, mant, s);
-        let den = if rtz {
-            q
+        // Denormal halves, to nearest even (#607): one f32 add of 0.5 puts the half's mantissa in
+        // the sum's low bits in units of 2^-24, rounded by the add itself; the sum's bits less 0.5's
+        // are the half. An f32 denormal (flushed or not) gives 0.5 exactly, so 0. The same bits as
+        // rounding the shifted mantissa by hand for every f32 (`narrow16_tests`, and on Metal
+        // `native::f16_round_tests`, #675) in about half the operations.
+        let den = if !rtz {
+            let magic_bits = k(self, DENORMAL_HALF_MAGIC);
+            let magic = self.s.m.f32(DENORMAL_HALF_MAGIC);
+            let fa = self.as_float(a);
+            let sum = self.s.m.bin(c, Bin::Add, fa, magic);
+            let sum = self.as_int(sum);
+            self.s.m.bin(c, Bin::Sub, sum, magic_bits)
         } else {
-            let one = k(self, 1);
-            let s1 = self.s.m.bin(c, Bin::Sub, s, one);
-            let half = self.s.m.bin(c, Bin::LShr, mant, s1);
-            let half = self.s.m.bin(c, Bin::And, half, one);
-            let below = self.s.m.bin(c, Bin::Shl, one, s1);
-            let below = self.s.m.bin(c, Bin::Sub, below, one);
-            let rest = self.s.m.bin(c, Bin::And, mant, below);
-            let rest = self.s.m.cmp(c, pred::NE, rest, zero);
-            let rest = self.s.m.cast(c, Cast::ZExt, rest, self.s.t.i32);
-            let lsb = self.s.m.bin(c, Bin::And, q, one);
-            let tie = self.s.m.bin(c, Bin::Or, rest, lsb);
-            let up = self.s.m.bin(c, Bin::And, half, tie);
-            self.s.m.bin(c, Bin::Add, q, up)
+            // Toward zero: the mantissa shifted into units of 2^-24, truncated.
+            let k23 = k(self, 23);
+            let e = self.s.m.bin(c, Bin::LShr, a, k23);
+            let k126 = k(self, 126);
+            let s = self.s.m.bin(c, Bin::Sub, k126, e);
+            let far = self.s.m.cmp(c, pred::IUGT, s, k31);
+            let s = self.s.m.select(c, far, k31, s);
+            let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
+            let mant = self.s.m.bin(c, Bin::And, a, frac);
+            let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
+            let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
+            let mant = self.s.m.select(c, f32_denormal, zero, mant);
+            self.s.m.bin(c, Bin::LShr, mant, s)
         };
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
@@ -9020,7 +9164,7 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut rows: HashMap<u32, V> = HashMap::default();
         for k in 0..count {
             let x = match constant {
                 Some(base) => {
@@ -13411,6 +13555,67 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// `v_fma_f16`, `v_fmac_f16`, `v_mad_f16` and `v_mac_f16` as one native `half` multiply-add
+    /// ([`Options::native_f16`](super::Options), #708): each source's 16 bits as a `half` (`abs`
+    /// clears and `neg` flips the sign bit, as the console's modifiers do, so NaNs keep their
+    /// bits), `dx.op.tertiary.f16` FMad, saturated for `clamp`, and its bits written to the
+    /// destination's half. Rounded once, as the console's fused multiply-add is; the f32 path
+    /// rounds the sum to f32 and again to f16.
+    fn fma16_native(&mut self, inst: &Inst, name: &str, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.omod != 0 {
+            return Err("an output modifier on a 16-bit operation");
+        }
+        let c = self.cur;
+        let (i16t, f16t) = (self.s.m.int(16), self.s.m.half());
+        let accumulates = matches!(name, "v_fmac_f16" | "v_mac_f16");
+        let mut halves = [None; 3];
+        for (k, half) in halves.iter_mut().enumerate() {
+            let bits = if k == 2 && accumulates {
+                // The accumulator is the destination's half that is written, as in `valu16_op`.
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err("an accumulator");
+                };
+                let high = v.opsel >> 3 & 1 != 0;
+                let x = self.value_half(inst.read(Reg::V(reg)).ok_or("an accumulator")?, high)?;
+                if high {
+                    let k16 = self.s.m.i32(16);
+                    self.s.m.bin(c, Bin::LShr, x, k16)
+                } else {
+                    x
+                }
+            } else {
+                let mut x = self.half_src(inst, k)?;
+                if v.abs >> k & 1 != 0 {
+                    let magnitude = self.s.m.i32(0x7FFF);
+                    x = self.s.m.bin(c, Bin::And, x, magnitude);
+                }
+                if v.neg >> k & 1 != 0 {
+                    let sign = self.s.m.i32(0x8000);
+                    x = self.s.m.bin(c, Bin::Xor, x, sign);
+                }
+                x
+            };
+            let bits = self.s.m.cast(c, Cast::Trunc, bits, i16t);
+            *half = Some(self.s.m.cast(c, Cast::Bitcast, bits, f16t));
+        }
+        let [Some(a), Some(b), Some(acc)] = halves else {
+            unreachable!()
+        };
+        // Guess (#708): the console's MODE could flush f16 denormals; this keeps them in and out,
+        // as RDNA2's default mode does and as the f32 path already did.
+        let mut r = self.s.op(c, "tertiary.f16", Attr::ReadNone, f16t, 46, &[a, b, acc]);
+        if v.clamp {
+            r = self.s.op(c, "unary.f16", Attr::ReadNone, f16t, 7, &[r]);
+        }
+        let bits = self.s.m.cast(c, Cast::Bitcast, r, i16t);
+        let i32t = self.s.t.i32;
+        let bits = self.s.m.cast(c, Cast::ZExt, bits, i32t);
+        self.write_half(inst, bits, guard)
+    }
+
     /// 16-bit operations, computed in f32 or i32: f16 sums, differences and
     /// products are exact there and round once to f16 (f32 has the 2 x 11 +
     /// 2 bits that make double rounding harmless); `None` if `name` is none.
@@ -13521,6 +13726,9 @@ impl<'a> Lower<'a> {
                 _ => self.max_min(false, a, b),
             };
             return float_result(self, r);
+        }
+        if self.native_f16 && matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16") {
+            return self.fma16_native(inst, name, guard);
         }
         if float3.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -16860,7 +17068,7 @@ impl<'a> Lower<'a> {
             return Err("a gather of several channels");
         }
         let mip_filter = bits(w2, 26, 2) != 0;
-        if mip_filter && self.whole(lod, site, &mut HashSet::new()) != Some(true) {
+        if mip_filter && self.whole(lod, site, &mut HashSet::default()) != Some(true) {
             return Err("a gather at a level that may not be whole");
         }
         let c = self.cur;
@@ -17395,7 +17603,7 @@ impl<'a> Lower<'a> {
         // the constant) is no offset; any other makes `off` computed, which
         // the typed store below refuses.
         let so = so.filter(|_| {
-            !(typed && store && self.konst_operand(&HashMap::new(), site.0, inst, soffset) == Some(0))
+            !(typed && store && self.konst_operand(&HashMap::default(), site.0, inst, soffset) == Some(0))
         });
         let src = self
             .descriptors
@@ -19043,13 +19251,55 @@ impl<'a> Lower<'a> {
     fn dead_on_edge_from(&self, b: usize, n: usize, reg: Reg, bits: bool, slot: Option<u32>) -> bool {
         // `bits` only in the last retry (`DEAD_LANES`): what translated without it is unchanged.
         if bits && !DEAD_LANES.get() {
+            // The retry would answer otherwise only past the checks below that refuse it too:
+            // console control flow, and a spill slot without a 32-lane VGPR's bits.
+            let slot_refused = slot.is_some() && (self.x.p.wave64 || !matches!(reg, Reg::V(_)));
+            // Only a proof that holds changes what the retry does: where every answer it would
+            // give is the same no, it runs the same code to the same refusal.
+            if !self.console_cf && !slot_refused && !DEAD_LANES_ASKED.get() {
+                DEAD_LANES.set(true);
+                let dead = self.dead_on_edge_from(b, n, reg, bits, slot);
+                DEAD_LANES.set(false);
+                DEAD_LANES_ASKED.set(dead);
+            }
             return false;
         }
+        // Past here the answer depends only on the question: the program, its structure and
+        // `rpo` are fixed while lowering, and `DEAD_LANES` is read only above.
+        let key = (b, n, reg, bits, slot);
+        let owner = owner_of(self.x.p, self.x.st, self.x.res);
+        let shared = SHARED_PROOFS.with(|s| match &*s.borrow() {
+            Some(sh) if sh.owner == owner => Some(sh.answers.get(&(self.console_cf, key)).copied()),
+            _ => None,
+        });
+        let known = match shared {
+            Some(known) => known,
+            None => self.dead_on_edge.borrow().get(&key).copied(),
+        };
+        if let Some(known) = known {
+            return known;
+        }
+        let dead = self.dead_on_edge_search(b, n, reg, bits, slot);
+        let kept = SHARED_PROOFS.with(|s| match &mut *s.borrow_mut() {
+            Some(sh) if sh.owner == owner => {
+                sh.answers.insert((self.console_cf, key), dead);
+                true
+            }
+            _ => false,
+        });
+        if !kept {
+            self.dead_on_edge.borrow_mut().insert(key, dead);
+        }
+        dead
+    }
+
+    /// [`Self::dead_on_edge_from`]'s search, without its memory.
+    fn dead_on_edge_search(&self, b: usize, n: usize, reg: Reg, bits: bool, slot: Option<u32>) -> bool {
         if self.console_cf { return false; }
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
-        let mut tainted = HashSet::new();
+        let mut tainted = HashSet::default();
         // Where the stale value is, each with the guards of writes since that replaced it
         // where they were on: it is still there only where all of them were off.
         type Held = BTreeMap<Reg, Vec<Bool>>;
@@ -19137,10 +19387,10 @@ impl<'a> Lower<'a> {
         let universal = |f: &Facts, wave: &Facts| !st.lockstep || f.iter().all(|c| wave.contains(c));
         // With `bits`, the lanes of each stale value's stale bits, met over the paths followed
         // (none: every lane's), for copies: a value copied is stale where its source is.
-        let mut value_facts: HashMap<Value, Facts> = HashMap::new();
+        let mut value_facts: HashMap<Value, Facts> = HashMap::default();
         // Per block reached and registers holding tainted values on entry:
         // the phi values and path conditions agreed on over all paths so far.
-        let mut at: SeenStates = HashMap::new();
+        let mut at: SeenStates = HashMap::default();
         // Worklist ordered by `(rpo[b], b, regs)` so forward-edge joins merge before the
         // join block is processed, avoiding quadratic re-visits across diamond chains.
         let mut pending: Pending = BTreeMap::new();
@@ -19148,7 +19398,7 @@ impl<'a> Lower<'a> {
         // walk keeps one state per place (fewer facts, more lanes) where paths bring different
         // facts.
         type Met = HashMap<(usize, Held, Vec<((u8, u32), Vec<Bool>)>), Bits>;
-        let mut met: Met = HashMap::new();
+        let mut met: Met = HashMap::default();
         let enqueue = |b: usize,
                        n: usize,
                        mut env: Env,
@@ -19289,7 +19539,7 @@ impl<'a> Lower<'a> {
         enqueue(
             b,
             n,
-            HashMap::new(),
+            HashMap::default(),
             init_held,
             init_bits,
             init_path,
@@ -19430,7 +19680,7 @@ impl<'a> Lower<'a> {
                 return false;
             }
             // SGPRs a guarded write replaced earlier in the block.
-            let mut fresh: HashSet<Reg> = HashSet::new();
+            let mut fresh: HashSet<Reg> = HashSet::default();
             let mut last_clean_guard: Option<Bool> = None;
             for (i, inst) in block.insts.iter().enumerate() {
                 more.masks.retain(|r, _| regs.contains_key(r));
@@ -19955,7 +20205,7 @@ impl<'a> Lower<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let (mut no, mut yes) = self.can_be(when, &env, &mut HashMap::new());
+                    let (mut no, mut yes) = self.can_be(when, &env, &mut HashMap::default());
                     // With `bits`, a branch on an SCC the path's values fix (an AND with 0's) goes
                     // one way only, whatever the structure's condition for it says.
                     if bits
@@ -20065,7 +20315,7 @@ impl<'a> Lower<'a> {
     /// no trip round it runs again): every trip round it gives the atom the same value.
     fn made_off(&self, c: Bool, cycle: &[bool]) -> bool {
         let mut stack = vec![c];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(c) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(c) else { continue };
             if !seen.insert(c) {
@@ -20089,7 +20339,7 @@ impl<'a> Lower<'a> {
             return false;
         }
         let mut stack = vec![b];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(b) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(b) else {
                 continue;
@@ -26101,5 +26351,99 @@ mod tests {
         // xor = 4 leaves the quad; and-mask bit 2 clear leaves it too.
         assert_eq!(swizzle_pattern(0x1F | 4 << 10), None);
         assert_eq!(swizzle_pattern(0x1B), None);
+    }
+}
+
+/// The f32 0.5 (`(127 - 15 + 23 - 10 + 1) << 23`): added to an f32 below the smallest normal half,
+/// its sum's low ten mantissa bits are that half's denormal mantissa, rounded to nearest even
+/// ([`Lower::narrow16`], #607).
+pub(crate) const DENORMAL_HALF_MAGIC: u32 = 0x3F00_0000;
+
+
+#[cfg(test)]
+mod narrow16_tests {
+    use super::DENORMAL_HALF_MAGIC;
+
+    /// The f16 bits `narrow16` emitted before #607 for `x` (to nearest even), on the bits.
+    fn before(x: u32) -> u32 {
+        let sign = (x >> 16) & 0x8000;
+        let a = x & 0x7FFF_FFFF;
+        let rebased = a.wrapping_sub(0x3800_0000);
+        let lsb = (rebased >> 13) & 1;
+        let mut normal = rebased.wrapping_add(0xFFF).wrapping_add(lsb) >> 13;
+        if normal >= 0x7C00 {
+            normal = 0x7C00;
+        }
+        if a == 0x7F80_0000 {
+            normal = 0x7C00;
+        }
+        let e = a >> 23;
+        // As emitted: 126 - e, and 31 where that is past 31 (unsigned).
+        let s = match 126u32.wrapping_sub(e) {
+            s if s > 31 => 31,
+            s => s,
+        };
+        let mant = if e == 0 { 0 } else { (a & 0x7F_FFFF) | 0x80_0000 };
+        let q = mant >> s;
+        let s1 = s.wrapping_sub(1);
+        let half = mant.checked_shr(s1).unwrap_or(0) & 1;
+        let below = 1u32.checked_shl(s1).unwrap_or(0).wrapping_sub(1);
+        let rest = u32::from(mant & below != 0);
+        let tie = rest | (q & 1);
+        let den = q + (half & tie);
+        let mut r = if a < 0x3880_0000 { den } else { normal };
+        if a > 0x7F80_0000 {
+            r = ((a >> 13) & 0x3FF) | 0x7E00;
+        }
+        r | sign
+    }
+
+    /// The same after #607: the denormal halves by one f32 add (`flush`: the host flushes an f32
+    /// denormal operand to zero first).
+    fn after(x: u32, flush: bool) -> u32 {
+        let sign = (x >> 16) & 0x8000;
+        let a = x & 0x7FFF_FFFF;
+        let rebased = a.wrapping_sub(0x3800_0000);
+        let lsb = (rebased >> 13) & 1;
+        let mut normal = rebased.wrapping_add(0xFFF).wrapping_add(lsb) >> 13;
+        if normal >= 0x7C00 {
+            normal = 0x7C00;
+        }
+        if a == 0x7F80_0000 {
+            normal = 0x7C00;
+        }
+        let fa = if flush && a < 0x80_0000 { 0.0 } else { f32::from_bits(a) };
+        let den = (fa + f32::from_bits(DENORMAL_HALF_MAGIC)).to_bits().wrapping_sub(DENORMAL_HALF_MAGIC);
+        let mut r = if a < 0x3880_0000 { den } else { normal };
+        if a > 0x7F80_0000 {
+            r = ((a >> 13) & 0x3FF) | 0x7E00;
+        }
+        r | sign
+    }
+
+    fn check(step: usize) {
+        for x in (0..=u32::MAX).step_by(step) {
+            let want = before(x);
+            assert_eq!(after(x, false), want, "x = {x:#010x}");
+            assert_eq!(after(x, true), want, "x = {x:#010x} (f32 denormals flushed)");
+        }
+    }
+
+    /// Every 4,099th f32 and every f32 below the smallest normal half.
+    #[test]
+    fn denormal_halves_by_one_add_match_the_bit_rounding() {
+        check(4099);
+        for a in 0..0x3880_0000u32 {
+            for x in [a, a | 0x8000_0000] {
+                assert_eq!(after(x, false), before(x), "x = {x:#010x}");
+            }
+        }
+    }
+
+    /// All 2^32 f32 values (`cargo test --release ... -- --ignored`).
+    #[test]
+    #[ignore]
+    fn denormal_halves_by_one_add_match_the_bit_rounding_everywhere() {
+        check(1);
     }
 }

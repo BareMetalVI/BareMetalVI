@@ -31,6 +31,8 @@ pub(crate) fn pass_on() -> bool {
     PASS_ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(target_os = "macos")]
+mod ab;
 pub mod addr;
 pub mod console_state;
 pub(crate) mod content_hash;
@@ -49,6 +51,10 @@ pub(crate) mod bvh_copy_trace;
 pub(crate) mod glue;
 #[cfg(target_os = "macos")]
 pub(crate) mod rec_trace;
+#[cfg(target_os = "macos")]
+mod metalfx;
+#[cfg(target_os = "macos")]
+mod root_words;
 pub mod host;
 #[cfg(target_os = "macos")]
 pub(crate) mod ic_trace;
@@ -67,6 +73,7 @@ pub mod state;
 pub mod textures;
 #[cfg(target_os = "macos")]
 mod timer_wake;
+#[cfg(target_os = "macos")] // textures.rs only builds the write watch on macOS
 pub use textures::{note_texture_copy, note_texture_write};
 pub mod title;
 pub(crate) mod twin;
@@ -89,7 +96,7 @@ pub use glue::{
 #[cfg(target_os = "macos")]
 fn plain_reads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::switches::PLAIN_READS.on())
+    ab::Switch::PlainReads.enabled(*ON.get_or_init(|| baremetal_core::switches::PLAIN_READS.on()))
 }
 
 /// Reads `out.len()` bytes at `at` from this process, false if they cannot be read (unmapped

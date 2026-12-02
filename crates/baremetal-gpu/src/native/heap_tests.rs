@@ -222,7 +222,102 @@ fn a_texture_index_loaded_from_a_table_srv_keeps_its_source() {
     let ps = emit::emit_with(&container, &program, &ir, &structured, &raised, &resources, shaders::options()).unwrap();
     assert_eq!(
         Binding::of(&ps).texture_indices,
-        [StageTextureIndex { table: 1, entry: 86, constants: 0, dword: 0, mask: !3, byte_offset: 24 }],
+        [StageTextureIndex { base_view: None, stride: 0, wide: false, table: 1, entry: 86, constants: 0, dword: 0, mask: !3, byte_offset: 24 }],
+    );
+}
+
+/// The texture indices found in a pixel shader whose table 1 entry 7 (in `s[12:15]`) and table 2
+/// entry 20 (in `s[16:19]`) are loaded before `offset` computes `s21`, the byte offset of a heap
+/// index in entry 20 that it then samples through.
+fn texture_indices_at(offset: &[u32]) -> Vec<crate::native::list::StageTextureIndex> {
+    let mut code = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0302, 0xFA00_00E0, // s_load_dwordx4 s[12:15], s[4:5], 224 (entry 7)
+        0xF408_0403, 0xFA00_0280, // s_load_dwordx4 s[16:19], s[6:7], 640 (entry 20)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    code.extend_from_slice(offset);
+    code.extend_from_slice(&[
+        0xF420_0548, 0x2A00_0000, // s_buffer_load_dword s21, s[16:19], s21
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8F15_8515, // s_lshl_b32 s21, s21, 5
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF40C_0101, 0x2A00_0000, // s_load_dwordx8 s[4:11], s[2:3], s21
+    ]);
+    code.extend_from_slice(&PS_HEAP[3..]);
+    use baremetal_shader::native::{NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    let param = |root, user_data, slot| RootParam {
+        root, user_data, slot, sgprs: 1, table_offset_dwords: 0, base_register: 0,
+    };
+    let used = |table_offset_dwords, user_data, slot| UsedResource {
+        kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords, lower_bound: 0, stride: 0, dwords: 4,
+        user_data, slot,
+    };
+    let program = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            param(RootType::ResourceHeap, 2, 252),
+            param(RootType::Table, 4, 1),
+            param(RootType::Table, 6, 2),
+        ],
+        used: vec![used(56, 4, 1), used(160, 6, 2)],
+        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+        code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    use baremetal_shader::{Container, emit, io, ir, resource, structure};
+    let mut metadata = [0; 0x10];
+    metadata[12] = 0x40;
+    let data = emit::graphics::container(HwStage::Ps, &program.code, &metadata).unwrap();
+    let container = Container::parse(&data).unwrap();
+    let ir = ir::build(&program.code, program.wave64, program.vgprs).unwrap();
+    let structured = structure::structure(&ir).unwrap();
+    let resources = resource::track(&ir, &program.layout, program.stage, Some(&structured)).unwrap();
+    let raised = io::raise(&ir, &program).unwrap();
+    let ps = emit::emit_with(&container, &program, &ir, &structured, &raised, &resources, shaders::options()).unwrap();
+    crate::native::list::Binding::of(&ps).texture_indices
+}
+
+/// A texture index read from a raw table SRV at an offset that is a dword of another raw table
+/// view (a character's per-figure block offset, #230) keeps both views as its source.
+#[test]
+fn a_texture_index_at_an_offset_from_another_table_view_keeps_its_source() {
+    use crate::native::list::StageTextureIndex;
+    let found = texture_indices_at(&[
+        0xF420_0506, 0xFA00_001C, // s_buffer_load_dword s20, s[12:15], 28
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8714_C414, // s_and_b32 s20, s20, -4
+        0x8015_8814, // s_add_u32 s21, s20, 8
+    ]);
+    assert_eq!(
+        found,
+        [StageTextureIndex {
+            base_view: Some((1, 7)), stride: 0, wide: true, table: 2, entry: 20, constants: 0, dword: 7, mask: !3, byte_offset: 8,
+        }],
+    );
+}
+
+/// An offset that also adds a material slot times 16 bytes keeps that stride, so every slot's
+/// index can be prepared (#230).
+#[test]
+fn a_texture_index_past_a_material_slot_keeps_the_slot_stride() {
+    use crate::native::list::StageTextureIndex;
+    let found = texture_indices_at(&[
+        0xF420_0506, 0xFA00_001C, // s_buffer_load_dword s20, s[12:15], 28
+        0xF420_0586, 0xFA00_0020, // s_buffer_load_dword s22, s[12:15], 32 (the slot)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8714_C414, // s_and_b32 s20, s20, -4
+        0x8F16_8416, // s_lshl_b32 s22, s22, 4
+        0x8015_8814, // s_add_u32 s21, s20, 8
+        0x8015_1615, // s_add_u32 s21, s21, s22
+    ]);
+    assert_eq!(
+        found,
+        [StageTextureIndex {
+            base_view: Some((1, 7)), stride: 16, wide: true, table: 2, entry: 20, constants: 0, dword: 7, mask: !3, byte_offset: 8,
+        }],
     );
 }
 
@@ -2178,7 +2273,7 @@ fn a_compute_shader_reads_both_the_view_strides_and_the_view_addresses() {
 /// elements), with a 4-byte decoy at entry 1, verifies that the element size comes from the host's
 /// `VIEW_STRIDES` table at `table_base + descriptor_offset` and reads `0` past `NumElements`.
 #[test]
-fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() {
+fn batch_sync_preserves_indexed_structured_buffer_stride_and_bounds_on_the_gpu() {
     const CS_INDEXED_TABLE_SRV: &[u32] = &[
         0xBE84_0300, // s_mov_b32 s4, s0
         0xBE85_0380, // s_mov_b32 s5, 0
@@ -2213,10 +2308,11 @@ fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() 
     uav_rec[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
 
     let c = crate::pipeline::test_compute_container(CS_INDEXED_TABLE_SRV, &[srv_rec, uav_rec], 2);
-    let cs = shaders::translate(&c).expect("translates");
+    let mut cs = shaders::translate(&c).expect("translates");
     assert_eq!(cs.root_srvs, [baremetal_shader::emit::VIEW_STRIDES]);
 
     let Some(mut t) = title() else { return };
+    t.host.enable_descriptor_batch_for_test();
     let f = super::addr_tests::Fixture::new(&t);
 
     // Decoy at VA_A + 0x800 (pool 0x2_0800), 8-byte elements at VA_A + 0x1000 (pool 0x2_1000),
@@ -2228,9 +2324,11 @@ fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() 
     f.put(0x2_1000, &elem8);
     f.put(0x2_2000, &elem12);
 
-    let records = vec![0u32; 8 * 6];
-    let start = records.as_ptr() as u64;
-    let heap = t.host.heap(HeapKind::Resource, start, 6).unwrap();
+    // The wide bound span below makes the submission cross the parallel batch threshold.
+    const ENTRIES: usize = 4098;
+    let mut records = vec![0u32; 8 * ENTRIES];
+    let start = records.as_mut_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, ENTRIES).unwrap();
     let mut resource = [0u32; 14];
     resource[0] = 1;
 
@@ -2254,9 +2352,20 @@ fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() 
     ] {
         let at = start + 32 * entry;
         crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &view, at);
-        assert!(t.host.mirror(at).unwrap());
+
     }
 
+    for index in 4..ENTRIES {
+        // SAFETY: these are disjoint 32-byte records within the fixture's live storage.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (start + 2 * 32) as *const u8,
+                (start + 32 * index as u64) as *mut u8,
+                32,
+            );
+        }
+    }
+    cs.table_entries.push((0, ENTRIES as u32));
     let Pipe::Compute(pso) = t.compute_pipe(&cs, "indexed table srv without stride") else {
         panic!("{:?}", t.shaders)
     };
@@ -2273,6 +2382,9 @@ fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() 
         l.set_compute_root_table(1, &heap, 0);
         l.dispatch(1, 1, 1).unwrap();
         super::run(&t.host, &[&l]);
+        let copied = heap.heap.argument_words(2);
+        assert_ne!(copied[0], 0);
+        assert_eq!(heap.heap.argument_words(ENTRIES - 1), copied);
         let want: Vec<u32> = (0..32)
             .map(|lane| if lane < count { src[lane * words_per_elem + 1] } else { 0 })
             .collect();
@@ -4000,3 +4112,4 @@ fn own_pixel_64_bit_maxima_are_exact_without_locks() {
         assert_eq!(wrong, (0, 0), "target {target}");
     }
 }
+

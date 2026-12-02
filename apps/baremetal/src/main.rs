@@ -8,6 +8,7 @@
 #[path = "../build_git.rs"]
 mod build_git;
 mod census;
+mod console;
 mod inspect;
 #[cfg(target_os = "macos")]
 mod native_arch;
@@ -30,6 +31,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use console::{Console, ConsoleRequest};
 
 #[derive(Parser)]
 #[command(
@@ -145,9 +147,10 @@ enum Command {
         /// or stubbed, and exit without running the entry point.
         #[arg(long, conflicts_with = "execute")]
         list_imports: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
+        /// The console model the title sees.
+        /// On a Mac, Automatic selects Series X with at least 32 GB of memory and 14 Apple GPU cores.
+        #[arg(long, value_enum, default_value_t = ConsoleRequest::Automatic)]
+        console: ConsoleRequest,
         /// macOS native host: no window; frames are presented to an offscreen layer.
         #[arg(long)]
         headless: bool,
@@ -164,12 +167,6 @@ enum Command {
 enum Unimplemented {
     Trap,
     Zero,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Console {
-    SeriesX,
-    SeriesS,
 }
 
 /// Registers [`save_pipelines_before_exit`] with libc's `atexit`, for the ways this process ends
@@ -439,7 +436,7 @@ fn main() -> Result<()> {
                 strict,
                 execute,
                 list_imports,
-                console,
+                console.resolve(),
                 &title_args,
                 headless,
             )?;
@@ -558,6 +555,7 @@ mod build_git_tests {
         assert!(watched.iter().any(|p| p.ends_with("logs/HEAD")));
         assert!(watched.iter().any(|p| p.ends_with("refs/heads/feat/hud")));
         assert!(watched.iter().any(|p| p.ends_with("packed-refs")));
+        assert_eq!(build_git::branch(&worktree_checkout), "feat/hud");
         assert_eq!(
             build_git::commit_from_files(&worktree_checkout).as_deref(),
             Some("e20c939")
@@ -574,6 +572,9 @@ mod build_git_tests {
             build_git::commit_from_files(&worktree_checkout).as_deref(),
             Some("41d6563")
         );
+
+        fs::write(worktree_git.join("HEAD"), "41d6563000000000000000000000000000000000\n").unwrap();
+        assert_eq!(build_git::branch(&worktree_checkout), "detached");
 
         let _ = fs::remove_dir_all(&root);
     }

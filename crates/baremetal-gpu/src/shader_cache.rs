@@ -227,8 +227,7 @@ pub fn counts() -> (u64, u64) {
 /// the compiler), the entry's encoding (this file's text) and the
 /// translation settings: the loop limit, which a diagnostics build can
 /// change at run time, and the translator's environment switches
-/// (`baremetal_shader::emit::TRANSLATION_SWITCHES`: `BAREMETAL_DEBUG_*`,
-/// `BAREMETAL_NO_LOCKSTEP`).
+/// ([`baremetal_shader::emit::TRANSLATION_SWITCHES`]).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -372,6 +371,8 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         barrier_fence: baremetal_shader::emit::BarrierFence::Translator,
         lds_bounds: false,
         quad_sample_mask: false,
+        // Native 16-bit multiply-adds are measured on the Metal host only (#708).
+        native_f16: false,
         extra_params: 0,
         // `DispatchX` runs thread counts as group counts here (`list::dispatch_x`).
         thread_counts: false,

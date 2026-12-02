@@ -671,6 +671,14 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
+/// `f` over the view table's entries and its count of free ones, under its lock (the memory
+/// trace, `native::textures::memory_trace`).
+#[cfg(target_os = "macos")]
+pub(crate) fn with_views<R>(f: impl FnOnce(&[(View, u32)], usize) -> R) -> R {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    f(&views.list, views.free.len())
+}
+
 /// The view of entry `i` if `generation` is still its own.
 #[cfg(windows)]
 fn view_at(i: u32, generation: u32) -> Option<View> {
@@ -687,19 +695,6 @@ fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
         .iter()
         .map(|&[tag, i, generation]| {
             tag == VIEW_TAG && views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
-        })
-        .collect()
-}
-
-/// For each record (tag, index, generation): the view it names if that is current, as [`view`]
-/// would find it at the record's slot (one lock for them all).
-pub(crate) fn views_of(records: &[[u32; 3]]) -> Vec<Option<View>> {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    records
-        .iter()
-        .map(|&[tag, i, generation]| {
-            let (view, current) = views.list.get(i as usize)?;
-            (tag == VIEW_TAG && *current == generation).then(|| view.clone())
         })
         .collect()
 }

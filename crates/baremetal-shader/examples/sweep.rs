@@ -40,6 +40,7 @@ fn main() {
     options.particle_local_waves = baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on();
     options.shadow_occlusion = baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on();
     options.lds_bounds = baremetal_core::switches::LDS_BOUNDS.on();
+    options.native_f16 = baremetal_core::switches::NATIVE_F16.on();
     while let Some(a) = args.next() {
         let mut number = || args.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| usage());
         match a.as_str() {
@@ -508,7 +509,7 @@ mod tests {
         assert_eq!(key, cache_key("a", &options, env(&[])), "a variable the translator does not read");
         assert_ne!(key, cache_key("b", &options, env(&[])));
         assert_ne!(key, cache_key("a", &Options { no_if_convert: true, ..options }, env(&[])));
-        assert_ne!(key, cache_key("a", &options, env(&[("BAREMETAL_NO_LOCKSTEP", "1")])));
+        assert_ne!(key, cache_key("a", &options, env(&[("BAREMETAL_DEBUG_PS_RED", "1")])));
     }
 
     #[test]

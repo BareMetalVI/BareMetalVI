@@ -308,6 +308,14 @@ pub struct HeapAllocation {
     pub texture: bool,
 }
 
+/// One resolved raw buffer descriptor in a batch of increasing, distinct slots.
+pub struct BufferEntry<B> {
+    pub index: usize,
+    pub buffer: B,
+    pub address: *const u8,
+    pub size: u32,
+}
+
 /// Descriptor heaps, textures and samplers. Heap entries are the converter's 24-byte
 /// `IRDescriptorTableEntry`; a root descriptor table is the address of its first entry
 /// (`heap_address`), pushed into `RootArgs` like a root view. Resources a heap entry names are kept
@@ -329,6 +337,12 @@ pub trait ResourceBackend: ComputeBackend {
         title: *const u8,
         size: u32,
     );
+    /// Writes distinct raw buffer slots in increasing index order.
+    fn write_buffer_batch(&self, heap: &Self::Heap, entries: &[BufferEntry<std::rc::Rc<Self::Buffer>>]) {
+        for e in entries {
+            self.write_buffer(heap, e.index, &e.buffer, e.address, e.size);
+        }
+    }
     /// A buffer SRV or UAV that also carries a typed `texture_buffer` view (`format`) when the
     /// backend supports one, so both raw/structured accesses (`gpuVA`) and typed `bufferLoad` /
     /// `bufferStore` (`textureViewID`) work through the same heap entry. Returns whether a typed
@@ -867,16 +881,14 @@ pub enum BlitOp<'a, B: ResourceBackend + ?Sized> {
         row_pitch: usize,
         slice_pitch: usize,
     },
-    /// One mip at slice 0 of a plane of a depth texture to (`to_texture`) or from a buffer, in
-    /// rows of `row_pitch` bytes: the depth plane as the texture has it (32-bit floats, or 16-bit
-    /// normalised values), or with `stencil` the 8-bit stencil plane of a format that has one.
-    /// How the native host moves a depth texture's contents to and from its writable twin.
+    /// One mip at slice 0 between a depth texture and its writable colour twin.
+    /// The backend supplies scratch storage for the plane's packed rows.
     CopyDepthPlane {
         texture: &'a B::Texture,
+        color: &'a B::Texture,
         mip: usize,
         stencil: bool,
         to_texture: bool,
-        buffer: (&'a B::Buffer, *const u8),
         size: [usize; 2],
         row_pitch: usize,
     },
@@ -926,9 +938,25 @@ pub enum AmbientConstants {
     VolumeScale([u32; 1]),
 }
 
+/// MetalFX temporal upscaling at the title's FidelityFX upscaler (#745): the inputs FidelityFX
+/// read, its output, that frame's jitter (render pixels) and history reset, and whether MetalFX's
+/// output replaces FidelityFX's (`BAREMETAL_UPSCALER=9`) or is compared with it (`9-check`).
+pub struct UpscalePass<T> {
+    pub color: T,
+    pub depth: T,
+    pub motion: T,
+    pub output: T,
+    pub jitter: [f32; 2],
+    pub reset: bool,
+    pub replace: bool,
+    /// FidelityFX's own dispatches were left out this frame: only MetalFX writes the output.
+    pub left_out: bool,
+}
+
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Compute(&'a [Dispatch<'a, B>]),
     Ambient(&'a AmbientPass<std::rc::Rc<B::Texture>>),
+    Upscale(&'a UpscalePass<std::rc::Rc<B::Texture>>),
     Render(RenderPass<'a, B>),
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {

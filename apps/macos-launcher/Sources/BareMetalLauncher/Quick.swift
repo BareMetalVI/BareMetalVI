@@ -110,9 +110,9 @@ enum QuickHelp {
     static let memory = QuickRow(title: "Memory", symbol: "memorychip",
         explanation: "Lean caps host texture copies at 3 GiB and evicts cold ones (experimental, for 16 GB Macs; #623).",
         switchNames: ["BAREMETAL_METAL_TEXTURE_BUDGET_MB", "BAREMETAL_COLD_HEAP_EVICT"])
-    static let console = QuickRow(title: "Console profile", symbol: "cpu",
-        explanation: "Series S declares less title memory (Automatic picks it on Macs with 24 GB or less).",
-        switchNames: [])
+    static func console(label: String) -> QuickRow {
+        QuickRow(title: "Console profile", symbol: "cpu", explanation: label, switchNames: [])
+    }
     static let runtime = QuickRow(title: "Runtime", symbol: "memorychip.fill",
         explanation: "x86_64 under Rosetta, or arm64 on the recompiled title when the build has it.", switchNames: [])
     static let window = QuickRow(title: "Window", symbol: "macwindow",
@@ -163,10 +163,11 @@ struct LauncherPreset: Codable, Identifiable, Hashable {
         quick.switches(for: runtime).merging(switches) { _, own in own }
     }
 
-    /// Reads apps/macos-launcher/presets/*.json of the repository (else of the launcher's own source).
-    static func shipped(repository: URL) -> [LauncherPreset] {
-        for root in [repository, Shell.builtFromRepository] {
-            let folder = root.appendingPathComponent("apps/macos-launcher/presets", isDirectory: true)
+    /// Prefer the selected checkout's presets and fall back to the app's packaged presets.
+    static func shipped(repository: URL?) -> [LauncherPreset] {
+        let checkoutPresets = repository?.appendingPathComponent("apps/macos-launcher/presets", isDirectory: true)
+        let packagedPresets = Bundle.main.resourceURL?.appendingPathComponent("presets", isDirectory: true)
+        for folder in [checkoutPresets, packagedPresets].compactMap({ $0 }) {
             guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { continue }
             let presets = files.filter { $0.pathExtension == "json" }.compactMap { url -> LauncherPreset? in
                 guard let data = try? Data(contentsOf: url), var preset = try? JSONDecoder().decode(LauncherPreset.self, from: data) else { return nil }

@@ -6,6 +6,10 @@ use super::*;
 /// A snapshot owns everything needed to replay the entry after its original slot is overwritten.
 pub trait DescriptorBackend: GraphicsBackend {
     type Descriptor;
+    /// Raw argument words, where the backend exposes the descriptor layout used by batch check.
+    fn argument_words(&self, _heap: &Self::Heap, _index: usize) -> Option<[u64; 3]> {
+        None
+    }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
 }
@@ -13,6 +17,9 @@ pub trait DescriptorBackend: GraphicsBackend {
 #[cfg(target_os = "macos")]
 impl DescriptorBackend for baremetal_metal::metal::Metal {
     type Descriptor = baremetal_metal::gfx::Descriptor;
+    fn argument_words(&self, heap: &Self::Heap, index: usize) -> Option<[u64; 3]> {
+        Some(heap.argument_words(index))
+    }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
         heap.capture_descriptor(index)
     }
@@ -85,6 +92,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn forget_cached_resource(&self, key: usize) {
         self.mirror_cache.borrow_mut().retain(|record, c| {
             let keep = c.stamp.fixed_null || c.stamp.resources.is_some_and(|(r, _)| r != key);
+            self.note_cache_removal(*record, keep);
+            keep
+        });
+    }
+
+    pub(super) fn forget_stale_spans(&self) {
+        let spans = self.spans.borrow();
+        self.mirror_cache.borrow_mut().retain(|record, c| {
+            let keep = !c.span.is_some_and(|(key, version)| {
+                spans.get(&key).is_none_or(|s| s.version != version)
+            });
             self.note_cache_removal(*record, keep);
             keep
         });

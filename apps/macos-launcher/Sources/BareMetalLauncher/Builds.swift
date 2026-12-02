@@ -88,7 +88,8 @@ final class BuildStore {
     var builds: [BuildInfo] = []
     var branches: [RemoteBranch] = []
     var pullRequests: [PullRequest] = []
-    var loading = false
+    private var pendingLoads = 0
+    var loading: Bool { pendingLoads > 0 }
     var message: String?
 
     // The running build job.
@@ -104,8 +105,8 @@ final class BuildStore {
     var builtBuilds: [BuildInfo] { builds.filter(\.isBuilt).sorted { ($0.lastBuilt ?? .distantPast) > ($1.lastBuilt ?? .distantPast) } }
 
     func refresh(repository: URL, worktreeRoot: URL) async {
-        loading = true
-        defer { loading = false }
+        pendingLoads += 1
+        defer { pendingLoads -= 1 }
         let list = await Shell.git(["worktree", "list", "--porcelain"], in: repository)
         guard list.status == 0 else {
             builds = []
@@ -158,8 +159,8 @@ final class BuildStore {
     }
 
     func loadBranches(repository: URL) async {
-        loading = true
-        defer { loading = false }
+        pendingLoads += 1
+        defer { pendingLoads -= 1 }
         let fetch = await Shell.git(Shell.fetchArguments(["--prune", "origin"]),
                                     in: repository, environment: Shell.fetchEnvironment())
         if fetch.status == 0 {
@@ -183,8 +184,8 @@ final class BuildStore {
     }
 
     func loadPullRequests(repository: URL) async {
-        loading = true
-        defer { loading = false }
+        pendingLoads += 1
+        defer { pendingLoads -= 1 }
         let slug = await Self.githubSlug(repository) ?? "BareMetalVI/BareMetalVI"
         let result = await Shell.run("/bin/bash", ["-c", "exec gh pr list -R \"$1\" --state open --limit 100 --json number,title,headRefName,author,isDraft,updatedAt", "bash", slug])
         guard result.status == 0, let data = result.output.data(using: .utf8),
@@ -203,6 +204,14 @@ final class BuildStore {
         var slug = String(url[range.upperBound...])
         if slug.hasSuffix(".git") { slug.removeLast(4) }
         return slug
+    }
+
+    /// Parallel jobs for lift-all.sh: the Jobs setting, capped by memory. Each lift job is a clang
+    /// process that peaks at about 1.5-1.9 GB (#807), unlike a cargo job, so the cap keeps 8 GB for
+    /// macOS and the launcher and allows 2 GB a job; it never goes below one job.
+    nonisolated static func liftJobs(requested: Int, physicalMemory: UInt64) -> Int {
+        let gib = Int(physicalMemory >> 30)
+        return max(1, min(requested, (gib - 8) / 2))
     }
 
     /// Fetches the source, creates or moves its worktree, then builds it for `runtime`.
@@ -277,8 +286,13 @@ final class BuildStore {
             }
             jobStep = "Lifting the title (the first lift takes about 40 minutes)"
             try? FileManager.default.createDirectory(at: info.liftDirectory, withIntermediateDirectories: true)
-            guard await step(["/usr/bin/nice", "-n", "15", "/bin/bash", "tools/macos/lift-all.sh", gameFolder.path, info.liftDirectory.path, "3"],
-                             in: worktree, env: env) else { return false }
+            let memory = ProcessInfo.processInfo.physicalMemory
+            let liftJobs = Self.liftJobs(requested: jobs, physicalMemory: memory)
+            if liftJobs < jobs {
+                note("Lifting with \(liftJobs) of \(jobs) jobs: each lift job needs about 2 GB and this Mac has \(memory >> 30) GB.")
+            }
+            guard await step(["/usr/bin/nice", "-n", "15", "/bin/bash", "tools/macos/lift-all.sh", gameFolder.path, info.liftDirectory.path,
+                              "\(liftJobs)"], in: worktree, env: env) else { return false }
             jobStep = "Compiling (arm64)"
             return await step(["/usr/bin/nice", "-n", "15", "cargo", "build", "--release", "--locked", "-j", "\(jobs)", "-p", "baremetal"],
                               in: worktree, env: env, counting: true)

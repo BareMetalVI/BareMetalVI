@@ -22,7 +22,10 @@ pub(crate) const HELPERS: usize = super::SYNC_THREADS - 1;
 /// Whether texture reads use the kept helpers (`BAREMETAL_TEXTURE_HELPERS`).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::switches::TEXTURE_HELPERS.on())
+    let on = *ON.get_or_init(|| baremetal_core::switches::TEXTURE_HELPERS.on());
+    #[cfg(target_os = "macos")]
+    let on = super::super::ab::Switch::TextureHelpers.enabled(on);
+    on
 }
 
 /// The work of one [`run`], its lifetime erased: `run` does not return before every helper is
