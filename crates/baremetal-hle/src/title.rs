@@ -23,7 +23,9 @@
 /// slots, a table the title can call. Idempotent.
 ///
 /// # Safety
-/// `this` is a live object of ours, writable, with such a first word.
+/// `this` is a live object of ours whose first word is such a table pointer, kept in an
+/// `AtomicPtr` (or inside an `UnsafeCell`): the store goes through a shared pointer and may race
+/// other threads' reads.
 #[inline]
 pub unsafe fn expose<T>(this: *const T, len: usize, area: &'static str) -> *const T {
     // Unit tests call our methods straight through the object's table. One test maps an image
@@ -638,9 +640,9 @@ pub mod arm64 {
         if !baremetal_rt::is_loaded() {
             return;
         }
-        // SAFETY: the caller's word, an `AtomicPtr` by contract. The GPU crate's `Object` and
-        // `xgameruntime::Object` keep it so; GameInput's objects, XG's computer and the ACP do not
-        // yet (a `&'static` table: #657).
+        // SAFETY: the caller's word is an `AtomicPtr<*const ()>` by contract (all exposed objects:
+        // `baremetal_gpu::object::Object`, `xgameruntime::Object`, GameInput's `Object`/`Device`/
+        // `Reading`, `xg::Computer` and `audio::Acp`).
         let word = unsafe { &*this.cast::<AtomicPtr<*const ()>>() };
         let raw = word.load(Ordering::Acquire).cast_const();
         if is_bridged(raw) {

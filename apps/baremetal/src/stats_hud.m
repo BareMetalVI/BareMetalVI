@@ -58,7 +58,7 @@ static double footprint(void) {
 
 // Keep this layout in sync with HostStats in window.rs.
 typedef struct {
-    double ramGB, vramGB, cpuPercent, gpuPercent;
+    double footprintGB, gpuMemoryGB, cpuPercent, gpuPercent;
 } BMHostStats;
 
 static io_service_t gpuService;
@@ -99,8 +99,8 @@ void bm_stats_sample_host(CAMetalLayer *layer, BMHostStats *stats) {
     double capacity = (now - previousTime) * process.activeProcessorCount;
     id<MTLDevice> device = layer.device;
     *stats = (BMHostStats){
-        .ramGB = footprint(),
-        .vramGB = device ? device.currentAllocatedSize / 1e9 : NAN,
+        .footprintGB = footprint(),
+        .gpuMemoryGB = device ? device.currentAllocatedSize / 1e9 : NAN,
         .cpuPercent = previousTime > 0 && capacity > 0 ? 100 * (cpu - previousCPU) / capacity : NAN,
         .gpuPercent = gpuUtilization(device),
     };
@@ -240,7 +240,7 @@ typedef enum {
         return;
     }
     _load = host->cpuPercent;
-    _used = host->ramGB;
+    _used = host->footprintGB;
     [self refresh];
 }
 - (BOOL)setFrameRate:(double)fps {
@@ -345,4 +345,50 @@ void bm_stats_set_minimal(void *hud, int minimal) {
 
 void bm_stats_set_position(void *hud, int position) {
     [(__bridge BMStatsHUD *)hud setPosition:position];
+}
+
+@interface BMFrameTimeHUD : NSVisualEffectView
+@property(nonatomic, strong) NSTextField *readout;
+@end
+
+@implementation BMFrameTimeHUD
+- (NSView *)hitTest:(NSPoint)point {
+    (void)point;
+    return nil;
+}
+@end
+
+void bm_frame_time_update(BMFrameTimeHUD *overlay, double average, double worst) {
+    overlay.readout.stringValue = [NSString stringWithFormat:@"Frame time   %@ ms avg  /  %@ ms worst",
+        number(average, 1), number(worst, 1)];
+}
+
+void *bm_frame_time_attach(NSWindow *window) {
+    NSView *content = window.contentView;
+    BMFrameTimeHUD *overlay = [BMFrameTimeHUD new];
+    overlay.material = NSVisualEffectMaterialHUDWindow;
+    overlay.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    overlay.state = NSVisualEffectStateActive;
+    overlay.wantsLayer = YES;
+    overlay.layer.cornerRadius = 8;
+    overlay.layer.masksToBounds = YES;
+    overlay.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSTextField *readout = [NSTextField labelWithString:@""];
+    readout.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
+    readout.textColor = NSColor.labelColor;
+    readout.translatesAutoresizingMaskIntoConstraints = NO;
+    overlay.readout = readout;
+    bm_frame_time_update(overlay, NAN, NAN);
+    [overlay addSubview:readout];
+    [content addSubview:overlay];
+    [NSLayoutConstraint activateConstraints:@[
+        [overlay.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+        [overlay.topAnchor constraintEqualToAnchor:content.topAnchor constant:12],
+        [readout.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor constant:12],
+        [readout.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor constant:-12],
+        [readout.topAnchor constraintEqualToAnchor:overlay.topAnchor constant:8],
+        [readout.bottomAnchor constraintEqualToAnchor:overlay.bottomAnchor constant:-8],
+    ]];
+    return (__bridge void *)overlay;
 }

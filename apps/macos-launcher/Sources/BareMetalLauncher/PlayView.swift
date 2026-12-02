@@ -41,10 +41,16 @@ struct GeneralView: View {
                         }
                         GridRow {
                             Text("Console")
-                            Picker("Console", selection: $settings.data.console) {
-                                ForEach(ConsoleModel.allCases) { Text($0.title).tag($0) }
+                            VStack(alignment: .leading, spacing: 4) {
+                                ConsolePicker(selection: $settings.data.console)
+                                    .labelsHidden().frame(maxWidth: 200)
+                                Text(model.automaticConsole.label)
+                                    .font(.caption).foregroundStyle(.secondary)
+                                if model.seriesXUnavailable {
+                                    Text(ConsoleModel.seriesXUnavailableReason)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                             }
-                            .labelsHidden().frame(maxWidth: 200)
                         }
                         GridRow {
                             Text("Switches")
@@ -96,17 +102,36 @@ struct GeneralView: View {
                         }
                         .labelsHidden().pickerStyle(.segmented).frame(maxWidth: 420)
                     }
-                    PathRow(title: "Background picture", symbol: "photo",
-                            path: settings.data.backgroundImage,
-                            placeholder: "The game folder's own picture, tinted behind the scene, if it has one",
-                            choose: {
-                                let panel = NSOpenPanel()
-                                panel.allowedContentTypes = [.image]
-                                panel.message = "Choose a picture for behind the scene when the game folder has none."
-                                if panel.runModal() == .OK, let url = panel.url { settings.data.backgroundImage = url.path }
-                            })
-                    if settings.data.backgroundImage != nil {
-                        Button("Use no picture of my own") { settings.data.backgroundImage = nil }
+                    HStack {
+                        Text("Background")
+                        Picker("Background", selection: $settings.data.backgroundStyle) {
+                            ForEach(BackdropStyle.allCases) { Text($0.title).tag($0) }
+                        }
+                        .labelsHidden().pickerStyle(.segmented).fixedSize()
+                    }
+                    switch settings.data.backgroundStyle {
+                    case .gameSplash:
+                        Text("Uses xbs_splash.png from the game folder, or the theme background when unavailable.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    case .gradient:
+                        Text("Uses the active theme's drawn background.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    case .custom:
+                        PathRow(title: "Custom picture", symbol: "photo",
+                                path: settings.data.backgroundImage,
+                                placeholder: "Choose an image file for the home backdrop",
+                                choose: {
+                                    let start = settings.data.backgroundImage.map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
+                                    if let url = Panels.chooseImage(message: "Choose a custom picture for the home backdrop.", start: start) {
+                                        settings.data.backgroundImage = url.path
+                                        Task { await model.loadArt() }
+                                    }
+                                },
+                                reveal: settings.data.backgroundImage.map { path in { Panels.reveal(URL(fileURLWithPath: path)) } })
+                        if model.art.customBackgroundFailed {
+                            Label("Could not load this image file.", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
                     }
                 }
             }
@@ -214,6 +239,20 @@ struct ScreenshotStrip: View {
                     .onTapGesture(count: 2) { NSWorkspace.shared.open(url) }
                     .help("Double-click to open")
                 }
+            }
+        }
+    }
+}
+
+struct ConsolePicker: View {
+    @Environment(AppModel.self) private var model
+    @Binding var selection: ConsoleModel
+
+    var body: some View {
+        Picker("Console", selection: $selection) {
+            ForEach(ConsoleModel.allCases) { console in
+                Text(console.title).tag(console)
+                    .selectionDisabled(console == .seriesX && model.seriesXUnavailable)
             }
         }
     }

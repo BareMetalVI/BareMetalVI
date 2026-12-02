@@ -1105,6 +1105,31 @@ fn size(a: [usize; 3]) -> MTLSize {
     }
 }
 
+/// The texture a read-only typed view at `offset` of a buffer of `buf_len` bytes shares with
+/// the views near it (`BAREMETAL_TEXBUF_WINDOW=1`): `(start, skip, width)`, where `start` is the
+/// view's window of 256 elements (a multiple of `align`), `skip` its first element in the
+/// texture (at most 255, what the entry's metadata holds) and `width` a power of two of at least
+/// a window that holds the whole view. `None` when no such texture fits (the view starts inside
+/// an element, or the buffer ends first): the exact texture then. Ring-allocated views start
+/// somewhere new every frame, so an exact texture each is ~2,300 new Metal objects a frame.
+/// Guess (#23; docs/switches/BAREMETAL_TEXBUF_WINDOW.md): a typed load past the view's end but inside
+/// the shared texture, and a `getDimensions` the translator kept, see the wider texture.
+fn texbuf_window(offset: usize, elems: usize, elem_bytes: usize, align: usize, buf_len: usize) -> Option<(usize, usize, usize)> {
+    let window = 256 * elem_bytes / align * align;
+    if window == 0 {
+        return None;
+    }
+    let start = offset / window * window;
+    let skip_bytes = offset - start;
+    if !skip_bytes.is_multiple_of(elem_bytes) {
+        return None;
+    }
+    let skip = skip_bytes / elem_bytes;
+    let need = skip + elems;
+    let width = need.next_power_of_two().max(window / elem_bytes).min(buf_len.saturating_sub(start) / elem_bytes).min(1 << 26);
+    (skip <= 255 && width >= need).then_some((start, skip, width))
+}
+
 /// Typed buffer views that start inside their texture buffer's alignment, by format, byte past
 /// the aligned start and whether the entry took them (an element offset) or fell back to a raw
 /// entry (offset not a multiple of the element, or more than 255 elements in). Logged at the
@@ -1939,6 +1964,10 @@ impl ResourceBackend for Metal {
             self.write_buffer(heap, index, buffer, title, size);
             return false;
         }
+        let (start, skip, width) = match self.texbuf_window && !writable {
+            true => texbuf_window(offset, elems, elem_bytes, align, buffer.buf.length()).unwrap_or((start, skip, width)),
+            false => (start, skip, width),
+        };
         // Keyed by the texture's own start: views that share a unit and a width share a texture.
         let key = (start, width, pf.0, writable);
         let mut views = buffer.views.borrow_mut();
@@ -2852,7 +2881,7 @@ impl GraphicsBackend for Metal {
         // The handler is installed before commit, but latency must start at commit, not before
         // allocating/copying the block. This shared timestamp exists only with tracing enabled.
         let committed = frame_time::enabled().then(|| {
-            std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+            std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
         });
         let completed_commit = committed.clone();
         let timed = self
@@ -2863,9 +2892,9 @@ impl GraphicsBackend for Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
-            if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
+            if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
-                    started.elapsed(),
+                    submission,
                     done.GPUStartTime(),
                     done.GPUEndTime(),
                     done.kernelStartTime(),
@@ -2927,7 +2956,7 @@ impl GraphicsBackend for Metal {
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
-            let _ = stamp.set(started);
+            let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
@@ -3149,7 +3178,7 @@ impl Metal {
             d
         });
         let committed = frame_time::enabled().then(|| {
-            std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+            std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
         });
         let completed_commit = committed.clone();
         let failed = {
@@ -3158,9 +3187,9 @@ impl Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
-            if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
+            if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
-                    started.elapsed(),
+                    submission,
                     done.GPUStartTime(),
                     done.GPUEndTime(),
                     done.kernelStartTime(),
@@ -3211,7 +3240,7 @@ impl Metal {
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
-            let _ = stamp.set(started);
+            let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
@@ -9077,6 +9106,60 @@ mod indirect_tally_tests {
 mod unaligned_typed_view_tests {
     use super::*;
     use crate::mem::{Region, page_size};
+
+    /// `BAREMETAL_TEXBUF_WINDOW`: read-only views that start in one window of 256 elements get
+    /// the same texture (start and width), each with its own element offset (at most 255) and a
+    /// width that holds all of it; a view that starts inside an element, or that the buffer's
+    /// end cuts, gets none (the exact texture).
+    #[test]
+    fn views_in_one_window_share_a_texture_that_holds_each() {
+        const MB: usize = 1 << 20;
+        // R32Float ring views of 40-412 bytes, packed: one 1 KiB window, one texture.
+        let a = texbuf_window(0xf9_9918, 204 / 4, 4, 16, 16 * MB).unwrap();
+        let b = texbuf_window(0xf9_9b1c, 412 / 4, 4, 16, 16 * MB).unwrap();
+        let c = texbuf_window(0xf9_9a28, 40 / 4, 4, 16, 16 * MB).unwrap();
+        assert_eq!((a.0, a.2), (0xf9_9800, 256));
+        assert_eq!((a.0, a.2), (c.0, c.2), "same window, same width");
+        assert_eq!((a.1, c.1), (0x118 / 4, 0x228 / 4), "own element offsets");
+        assert_eq!(b, (0xf9_9800, 0x31c / 4, 512), "a view past the window's end: a wider texture");
+        for (offset, elems, elem) in [(0x1dd2usize, 32usize, 2usize), (0x1e88, 8, 8), (0x100c, 16, 4), (0x3ff0, 1000, 16)] {
+            let (start, skip, width) = texbuf_window(offset, elems, elem, 16, 16 * MB).unwrap();
+            assert!(start.is_multiple_of(16) && skip <= 255, "{offset:#x}");
+            assert_eq!(start + skip * elem, offset, "{offset:#x}: the view's first element");
+            assert!(width >= skip + elems && width.is_power_of_two(), "{offset:#x}: holds the view");
+        }
+        // Inside an element (an RGB32 view 12 bytes past a 16-byte unit), and a view the
+        // buffer's end cuts: no shared texture.
+        assert_eq!(texbuf_window(0x100c, 4, 12, 16, 16 * MB), None);
+        assert_eq!(texbuf_window(16 * MB - 64, 32, 4, 16, 16 * MB), None);
+    }
+
+    /// With the switch, two read-only views in one window name the same texture with their
+    /// own element offsets; writable views keep a texture each. Without it, each view has its own.
+    #[test]
+    fn read_only_views_in_one_window_share_one_texture_with_the_switch() {
+        for window in [false, true] {
+            let mut m = Metal::new().unwrap();
+            m.texbuf_window = window;
+            let region = Region::new(4 * page_size(), None).unwrap();
+            let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+            let heap = m.create_heap(HeapKind::Resource, 8).unwrap();
+            // SAFETY: inside the region.
+            let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+            let words = |i: usize| -> [u64; 3] {
+                // SAFETY: `i` is inside the heap buffer; the GPU is idle.
+                unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(i).read_unaligned() }
+            };
+            for (i, (offset, writable)) in [(0x1118usize, false), (0x1228, false), (0x1118, true), (0x1228, true)].into_iter().enumerate() {
+                assert!(m.write_typed_buffer(&heap, i, &buf, at(offset), 64, Format::R32Float, writable));
+            }
+            let skip = |i: usize| words(i)[2] >> 32;
+            assert_eq!(words(0)[1] == words(1)[1], window, "read-only views share a texture only with the switch");
+            assert_ne!(words(2)[1], words(3)[1], "writable views never share");
+            assert_eq!((skip(0), skip(1)), if window { (0x118 / 4, 0x228 / 4) } else { (2, 2) });
+            assert_eq!(words(1)[0], m.gpu_address(&buf, at(0x1228)), "the view's own address");
+        }
+    }
 
     /// A typed view that starts inside a 16-byte unit gets a texture of its own (made from the
     /// multiple of the alignment below it) and its entry says how many elements in the view
