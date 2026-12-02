@@ -438,3 +438,251 @@ fn float_shortcuts_match_the_console_on_many_inputs() {
     );
     println!("many-input DXIL {}", translated.finalize().to_hex());
 }
+
+/// `v_max_f32`/`v_min_f32` as the console computes them, NaN included (RDNA2 ISA, IEEE mode
+/// off): denormals read as zeros, -0 below +0, a NaN operand gives the other operand.
+fn console_max_min(max: bool, a: u32, b: u32) -> u32 {
+    let (a, b) = (flush(a), flush(b));
+    match (is_nan(a), is_nan(b)) {
+        (true, true) | (false, true) => a,
+        (true, false) => b,
+        _ => max_min(max, a, b),
+    }
+}
+
+/// `v_med3_f32` as the console computes it: with a NaN among the three, their minimum.
+fn console_med3(a: u32, b: u32, c: u32) -> u32 {
+    if is_nan(a) || is_nan(b) || is_nan(c) {
+        return console_max_min(false, console_max_min(false, a, b), c);
+    }
+    let lo = console_max_min(false, a, b);
+    let hi = console_max_min(true, a, b);
+    console_max_min(true, lo, console_max_min(false, hi, c))
+}
+
+type Expect = Box<dyn Fn(u32, u32) -> u32>;
+
+/// Bit 4096's forms (B2.4, #745): a maximum or minimum against ±0, in either operand order; of
+/// two operands under `abs`; and a median of three with two ±0 or normal constants, the other
+/// operand in each position. Every result is checked against the console's rules, a NaN operand
+/// included; where the rules give a NaN (the abs pair of two NaNs), only that the result is a NaN.
+/// The checks are the same under every `BAREMETAL_SHADER_OPT` arm (0, 4096, 7168).
+#[test]
+fn zero_abs_and_clamp_forms_match_the_console() {
+    let Some(m) = backend() else { return };
+    let arena = Arena::new(&m, 1);
+    let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
+    m.write_buffer(&heap, 0, &arena.buf, arena.at(0), 4);
+    let layout = RootLayout {
+        params: vec![
+            RootParam::Constants {
+                register: 0,
+                space: USER_DATA_SPACE,
+                dwords: 4,
+            },
+            RootParam::Srv {
+                register: 1,
+                space: MEMORY_SPACE,
+            },
+        ],
+        bounds_checked: true,
+        static_samplers: vec![],
+    };
+    let edges: Vec<u32> = vec![
+        0,
+        SIGN,
+        1,
+        0x0040_0000,
+        0x007f_ffff,
+        0x8000_0001,
+        0x807f_ffff,
+        0x0080_0000,
+        0x0080_0001,
+        0x8080_0000,
+        0x8080_0001,
+        0x3f00_0000,
+        0xbf00_0000,
+        0x3f80_0000,
+        0x3f7f_ffff,
+        0x3f80_0001,
+        0xbf80_0000,
+        0x477f_8000,
+        0x7f7f_ffff,
+        0xff7f_ffff,
+        EXPONENT,
+        SIGN | EXPONENT,
+        0x7f80_0001,
+        0xff80_0001,
+        0x7fc0_0000,
+        0xffc0_0000,
+        0x7fff_ffff,
+        0xffff_ffff,
+    ];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 32) as u32
+    };
+    let mut inputs = edges.clone();
+    for _ in 0..1_000 {
+        inputs.push(next());
+    }
+    for _ in 0..300 {
+        inputs.push(next() & !EXPONENT); // denormals and zeros of both signs
+    }
+    for _ in 0..100 {
+        inputs.push(next() | EXPONENT | 1); // NaNs of both signs
+    }
+    let mut pairs: Vec<[u32; 2]> = edges
+        .iter()
+        .flat_map(|&x| edges.iter().map(move |&y| [x, y]))
+        .collect();
+    for _ in 0..500 {
+        pairs.push([next(), next()]);
+    }
+    let v = |n: u32| 256 + n;
+    let op3 = |opcode: u32, abs: u32| 0xD400_0000 | opcode << 16 | abs << 8; // to v0
+    let src = |a: u32, b: u32, c: u32| a | b << 9 | c << 18;
+    let mov = |dst: u32, bits: u32| [0x7E00_02FF | dst << 17, bits]; // v_mov_b32 v<dst>, literal
+    let (max, min, med3) = (0x110, 0x10F, 0x157);
+    let (zero, half, one, minus_two) = (128, 240, 242, 245); // inline 0, 0.5, 1.0, -2.0
+    let neg_zero = mov(2, SIGN);
+    // (name, body, whether y is read from s1, the console's result for x and y)
+    let mut cases: Vec<(String, Vec<u32>, bool, Expect)> = Vec::new();
+    for (op, is_max) in [(max, true), (min, false)] {
+        let name = if is_max { "max" } else { "min" };
+        let one_op = |a: u32, b: u32| [&neg_zero[..], &[op3(op, 0), src(a, b, 0)]].concat();
+        cases.push((
+            format!("{name}(x, 0)"),
+            one_op(v(1), zero),
+            false,
+            Box::new(move |x, _| console_max_min(is_max, x, 0)),
+        ));
+        cases.push((
+            format!("{name}(0, x)"),
+            one_op(zero, v(1)),
+            false,
+            Box::new(move |x, _| console_max_min(is_max, 0, x)),
+        ));
+        cases.push((
+            format!("{name}(x, -0)"),
+            one_op(v(1), v(2)),
+            false,
+            Box::new(move |x, _| console_max_min(is_max, x, SIGN)),
+        ));
+        cases.push((
+            format!("{name}(-0, x)"),
+            one_op(v(2), v(1)),
+            false,
+            Box::new(move |x, _| console_max_min(is_max, SIGN, x)),
+        ));
+        cases.push((
+            format!("{name}(|x|, |y|)"),
+            vec![0x7E04_0201, op3(op, 3), src(v(1), v(2), 0)], // v_mov_b32 v2, s1
+            true,
+            Box::new(move |x, y| console_max_min(is_max, x & !SIGN, y & !SIGN)),
+        ));
+    }
+    let f = |x: f32| x.to_bits();
+    let med3_cases: [(&str, [u32; 3], [u32; 3]); 6] = [
+        ("med3(x, 0, 1)", [v(1), zero, one], [1, 0, f(1.0)]),
+        ("med3(1, x, 0)", [one, v(1), zero], [f(1.0), 1, 0]),
+        (
+            "med3(0.5, -2, x)",
+            [half, minus_two, v(1)],
+            [f(0.5), f(-2.0), 1],
+        ),
+        (
+            "med3(x, -0, 65280)",
+            [v(1), v(2), v(3)],
+            [1, SIGN, 0x477f_8000],
+        ),
+        ("med3(-0, x, 0)", [v(2), v(1), zero], [SIGN, 1, 0]),
+        ("med3(1, 0.5, x)", [one, half, v(1)], [f(1.0), f(0.5), 1]),
+    ];
+    for (name, [a, b, c], args) in med3_cases {
+        // `args` holds the constants, with 1 where x goes (1 is never one of them).
+        let body = [
+            &neg_zero[..],
+            &mov(3, 0x477f_8000),
+            &[op3(med3, 0), src(a, b, c)],
+        ]
+        .concat();
+        cases.push((
+            name.to_string(),
+            body,
+            false,
+            Box::new(move |x, _| {
+                let [a, b, c] = args.map(|k| if k == 1 { x } else { k });
+                console_med3(a, b, c)
+            }),
+        ));
+    }
+    let mut results = blake3::Hasher::new();
+    let mut translated = blake3::Hasher::new();
+    let mut checked = 0;
+    for (name, body, two, expect) in &cases {
+        let cs = shader(body);
+        translated.update(&cs.dxil);
+        let pso = m.create_compute_pipeline_with(&cs.dxil, &layout).unwrap();
+        let runs: Vec<[u32; 2]> = if *two {
+            pairs.clone()
+        } else {
+            inputs.iter().map(|&x| [x, 0]).collect()
+        };
+        for [x, y] in runs {
+            let mut data = [0; 4];
+            for u in &cs.user_data {
+                match (u.slot, u.dword) {
+                    (0, 0) => data[u.index as usize] = x,
+                    (0, 1) => data[u.index as usize] = y,
+                    _ => {}
+                }
+            }
+            arena.write(0, &[0xdead_beefu32]);
+            run(
+                &m,
+                &[Dispatch {
+                    pipeline: &pso,
+                    root: RootArgs::default()
+                        .constants(&data)
+                        .address(m.gpu_address(&arena.buf, arena.at(16).cast())),
+                    resources: vec![],
+                    heaps: Heaps {
+                        resource: Some(&heap),
+                        sampler: None,
+                    },
+                    heap_access: Default::default(),
+                    groups: [1, 1, 1],
+                    threads_per_group: [1, 1, 1],
+                    indirect: None,
+                    count: None,
+                    barrier_before: false,
+                }],
+            );
+            let value = arena.read::<u32>(0, 1)[0];
+            let want = expect(x, y);
+            if is_nan(want) {
+                assert!(
+                    is_nan(value),
+                    "{name}, x = {x:#010x}, y = {y:#010x}: got {value:#010x}, want a NaN"
+                );
+            } else {
+                assert_eq!(
+                    value, want,
+                    "{name}, x = {x:#010x}, y = {y:#010x}: got {value:#010x}"
+                );
+                checked += 1;
+            }
+            results.update(&value.to_le_bytes());
+        }
+    }
+    println!(
+        "{} cases, {checked} results checked against the console's rules; GPU output bits {}",
+        cases.len(),
+        results.finalize().to_hex()
+    );
+    println!("zero/abs/clamp DXIL {}", translated.finalize().to_hex());
+}

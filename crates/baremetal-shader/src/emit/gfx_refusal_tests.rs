@@ -5352,3 +5352,37 @@ fn scc_phi_resolves_lazy_mask_scc_only_at_uniform_joins() {
     let fast_ok = translate_with(&ucontainer, Options::default());
     assert!(fast_ok.is_ok(), "{:?}", fast_ok.err());
 }
+
+/// `BAREMETAL_SHADER_OPT` bit 4096 (B2.4, #745) changes only a maximum, minimum or median with a
+/// ±0 constant, two operands under `abs`, or two constants of a median. A maximum of registers
+/// translates as without the bit. That the forms compute the console's results is checked on the
+/// GPU (`baremetal-metal` test `zero_abs_and_clamp_forms_match_the_console`).
+#[test]
+fn bit_4096_changes_only_zero_abs_and_clamp_forms() {
+    let emit = |op: [u32; 2], bits: u32| {
+        // v2 = op(v0 ...); v1 = 4 * v0; global_store_dword v1, v2, s[2:3]
+        let words = [op[0], op[1], 0x3402_0082, 0xDC70_8000, 0x0002_0201, 0xBF81_0000];
+        super::lower::SHADER_OPT_BITS.set(Some(bits));
+        let dxil = emit_cs(&words, false, 32, false).map(|s| s.dxil);
+        super::lower::SHADER_OPT_BITS.set(None);
+        dxil.unwrap()
+    };
+    let changed = [
+        ("max(v0, 0)", [0xD510_0002, 256 | 128 << 9]),
+        ("min(0, v0)", [0xD50F_0002, 128 | 256 << 9]),
+        ("max(|v0|, |v0|)", [0xD510_0302, 256 | 256 << 9]),
+        ("med3(v0, 0, 1.0)", [0xD557_0002, 256 | 128 << 9 | 242 << 18]),
+    ];
+    for (name, op) in changed {
+        assert_ne!(emit(op, 4096), emit(op, 0), "{name}: bit 4096 takes its form");
+    }
+    let same = [
+        ("max(v0, v0)", [0xD510_0002, 256 | 256 << 9]),
+        ("max(v0, 1.0)", [0xD510_0002, 256 | 242 << 9]),
+        ("max(-|v0|, |v0|)", [0xD510_0302, 256 | 256 << 9 | 1 << 29]),
+        ("med3(v0, v0, 0)", [0xD557_0002, 256 | 256 << 9 | 128 << 18]),
+    ];
+    for (name, op) in same {
+        assert_eq!(emit(op, 4096), emit(op, 0), "{name}: not one of bit 4096's forms");
+    }
+}

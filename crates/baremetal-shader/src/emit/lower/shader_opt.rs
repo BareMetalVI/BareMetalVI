@@ -12,6 +12,11 @@
 //!
 //! - **1024, fast math**: omit an operation on a known operand when that cannot change the result.
 //! - **2048, fast flush**: fold constant flushes and omit flushes of values already known flushed.
+//! - **4096, zero, abs and clamp forms** (#745, B2.4): a float maximum or minimum with a ±0
+//!   constant is a range compare on the other operand's bits (no host float operation); of two
+//!   operands with the sign cleared (`|a|`, `|b|`) it is the host's, flushed to +0; a median of
+//!   three with two ±0 or normal constants is a maximum then a minimum
+//!   ([`Lower::zero_abs_max_min`], [`Lower::known_med3`]).
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
@@ -22,6 +27,8 @@ pub(super) const WIDE_LOADS: u32 = 64;
 pub(super) const QUAD_SWAP: u32 = 128;
 pub(super) const FAST_MATH: u32 = 1024;
 pub(super) const FAST_FLUSH: u32 = 2048;
+/// The bit of the ±0-constant, abs-operand and two-constant median forms.
+pub(super) const ZERO_ABS_CLAMP: u32 = 4096;
 
 /// Whether `bit` of `BAREMETAL_SHADER_OPT` is set; the variable is read once.
 pub(super) fn on(bit: u32) -> bool {

@@ -576,6 +576,8 @@ struct Lower<'a> {
     floats: Map<Value, V>,
     /// f32 values that a second denormal flush must leave unchanged.
     flushed_floats: Set<V>,
+    /// f32 values whose sign bit is clear (`|x|`), NaN included.
+    sign_clear_floats: Set<V>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
     low16: Map<Value, V>,
@@ -1623,6 +1625,7 @@ impl<'a> Lower<'a> {
             vals: Map::default(),
             floats: Map::default(),
             flushed_floats: Set::default(),
+            sign_clear_floats: Set::default(),
             low16: Map::default(),
             high16: Map::default(),
             block: vec![None; p.blocks.len()],
@@ -5188,6 +5191,9 @@ impl<'a> Lower<'a> {
         };
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
+            if v.neg >> k & 1 == 0 {
+                self.mark_sign_clear(f);
+            }
         }
         if v.neg >> k & 1 != 0 {
             let z = self.s.m.f32(0x8000_0000);
@@ -5738,6 +5744,9 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        if let Some(result) = self.known_med3(a, b, third) {
+            return result;
+        }
         let c = self.cur;
         let (a, b, third) = (self.ftz(a), self.ftz(b), self.ftz(third));
         let lo = self.max_min_flushed(false, a, b);
