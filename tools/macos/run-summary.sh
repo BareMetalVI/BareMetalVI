@@ -269,11 +269,6 @@ function ab_report(   p, i, n, key, a, median, p5, k, windows) {
     x = norm(x); drop[x]++
   }
   if (line ~ /unhandled exception/) { exc = line; excf = curframe; exct = lastt - t0 }
-  # BAREMETAL_TRACE_SPIN (#9): a title thread found spinning in a known endless loop.
-  if (line ~ /spin: thread [0-9]+ in /) {
-    if (!nspin) { spin = line; sub(/.*spin: /, "", spin); sub(/ \(title image.*/, "", spin); spinf = curframe; spint = lastt - t0 }
-    nspin++
-  }
   # The host fatal-signal line (app::log_fatal_signals, #392): written straight to stderr with no
   # timestamp, before the process dies by the fault. It names what the exit status alone cannot.
   if (line ~ /baremetal: fatal signal / && fatal == "") { fatal = line; fatalf = curframe; fatalt = lastt - t0 }
@@ -302,8 +297,6 @@ function ab_report(   p, i, n, key, a, median, p5, k, windows) {
     world = substr(line, RSTART + 6, RLENGTH - 6)
     if (ts != "") world_t = sprintf("%.1f", t - t0)
   }
-  if (line ~ /profile at [0-9.]+s:/) { np = 0; prof = line }
-  else if (line ~ /[ ]profile .* calls [0-9]+ total/) { np++; pl[np] = line }
 }
 function top(arr, n, outn, idx,   i, j, best, bi, used) { # selection sort of arr[1..n] indices by value
   for (i = 1; i <= outn && i <= n; i++) {
@@ -336,7 +329,6 @@ function metrics(   i, k, w, nw, v, r, u, kd, d, end) { # the --compare rows, on
   }
   emit("row", "first world frame", world == "" ? "-" : world)
   if (world_t != "") emit("row", "first world frame (s)", world_t)
-  emit("row", "spinning threads", nspin + 0)
   emit("row", "first binds", nbind + 0)
   emit("row", "prewarm shaders", pre_n + 0)
   emit("row", "prewarm DXIL MB", pre_mb + 0)
@@ -495,15 +487,9 @@ END {
   print "-- how it ended"
   if (exc != "") printf "  %s\n  (at +%.1fs, frame~%d)\n", substr(exc, 1, 120), exct, excf
   if (fatal != "") printf "  %s\n  (at +%.1fs, frame~%d)\n", substr(fatal, 1, 120), fatalt, fatalf
-  if (nspin) printf "  spinning thread (BAREMETAL_TRACE_SPIN): %s, first at +%.1fs, frame~%d (%d spinners)\n", spin, spint, spinf, nspin
   for (i = 1; i <= nend && i <= 3; i++) print "  " endl[i]
   if (exc == "" && fatal == "" && !nend) print "  no unhandled exception, fatal-signal or watchdog line (killed by --seconds or clean exit)"
   printf "  last frame reached: %d\n\n", curframe
-
-  if (prof != "") {
-    print "-- BAREMETAL_PROFILE (last dump: " substr(prof, index(prof, "profile at"), 40) ")"
-    for (i = 1; i <= np && i <= 10; i++) { x = pl[i]; sub(/^[^ ]+ +[A-Z]+ +[^ ]+ +/, "", x); print "  " substr(x, 1, 140) }
-  }
 }'
 }
 
@@ -596,12 +582,9 @@ metal: command buffer failed: NSError { code: 2, "Caused GPU Hang Error (0000000
 @ESC@[2m2026-01-01T00:00:03.500000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_hle::host_posix::coreaudio: no audio device: sound is mixed and dropped error=AudioQueueStart failed with OSStatus 2003329396
 @ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_hle::host_posix::wasapi::spatial: WASAPI: spatial audio stream activated static_mask=6
 @ESC@[2m2026-01-01T00:00:04.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_hle::host_posix::wasapi: WASAPI: render client released frames in the last second frames=48000
-@ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_hle::x: profile at 4.0s: 1 methods
-@ESC@[2m2026-01-01T00:00:04.000100Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_hle::x: profile k!f0x1 calls 3 total 9.0 ms max 4.00 ms
 @ESC@[2m2026-01-01T00:00:05.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::host: submit timing: lists=2 cmds=17 prep=1.5ms encode_commit=0.3ms total=1.8ms
 @ESC@[2m2026-01-01T00:00:05.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::host: submit timing: lists=1 cmds=9 prep=2.5ms encode_commit=0.5ms total=3.0ms
 @ESC@[2m2026-01-01T00:00:05.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::textures: unmapped levels: 12.0MB in 3 levels of 2 textures (f28=10.0MB f45=2.0MB)
-@ESC@[2m2026-01-01T00:00:05.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_loader::native::dump: spin: thread 42 in the object lookup (title image+0x10..0x20) for 5 samples of 1000 ms, 5.3 s into the run (1 so far): thread 42: in title code, title image+ [10]
 @ESC@[2m2026-01-01T00:00:05.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::glue: pending queue work or incomplete fence: ["queue 0x1: 2 held, head for 2.0s, waits []"]
 @ESC@[2m2026-01-01T00:00:05.400000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::silent: silent: root-view compute aa slot=2 class=unmapped n=3 uses=12 first=0x1000
 @ESC@[2m2026-01-01T00:00:05.500000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::silent: silent: null n=9 keys=2 (address 0, often set on purpose)
@@ -645,9 +628,8 @@ LOG2
   printf '%s\n' "$cmp" | grep -q 'warm-up total (s).*311.*7.*-304' || { echo "self-test FAIL: compare warm-up total"; ok=0; }
   chk '32.0 fps'; chk '12.50 ms  frame=100 stage="pixel"'; chk '2 .*indirect execution dropped'
   chk 'Hang=1'; chk 'unhandled exception 0xc0000005 at image+0x1234'; chk 'last frame reached: 128'
-  chk 'spinning thread (BAREMETAL_TRACE_SPIN): thread 42 in the object lookup, first at +5.3s, frame~128 (1 spinners)'
   chk '1 .*pending queue work or incomplete fence'
-  chk 'calls 3 total 9.0 ms'; chk '1  translation: code at H: a thing'
+  chk '1  translation: code at H: a thing'
   chk 'prewarm: 8192 shaders, 31 MB of DXIL, from t=+3.0s to t=+3.0s'
   chk 'slow translations (20 ms or more): 2, total 82.9 s; slowest 10:'
   chk '82912 ms  hash=0123456789abcdef stage=Ms size=250000'; chk '25 ms  hash=fedcba9876543210 stage=refused size=1000'

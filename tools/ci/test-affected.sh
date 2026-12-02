@@ -48,8 +48,8 @@ test "$(write_plan '[]' | sed -n 's/^mode=//p')" = skip
 test "$(write_plan null | sed -n 's/^native_args=//p')" = '-p baremetal-loader -p baremetal-platform'
 test "$(write_plan '["baremetal-loader"]' | sed -n 's/^unit_needed=//p')" = false
 test "$(write_plan '["baremetal-rt"]' | sed -n 's/^cross_needed=//p')" = true
-test "$(write_plan '["baremetal-rt"]' | sed -n 's/^rosetta_needed=//p')" = false
-test "$(write_plan '["baremetal-hle"]' | sed -n 's/^rosetta_needed=//p')" = true
+test "$(write_plan '["baremetal-hle"]' | sed -n 's/^cross_needed=//p')" = true
+test "$(write_plan null | grep -c '^rosetta_needed=')" = 0
 
 # Verify the actual Git diff includes the removed source even for a 100% rename.
 fixture=$(mktemp -d)

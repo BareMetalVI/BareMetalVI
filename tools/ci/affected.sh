@@ -66,8 +66,7 @@ write_plan() {
           "unit_needed=" + ((unit + selected(["baremetal-core", "baremetal-recomp"]) | length > 0) | tostring),
           "crates=" + ((. // []) | tojson),
           "native_args=" + (selected(["baremetal-loader", "baremetal-platform"]) | args),
-          "cross_needed=" + ((selected(["baremetal", "baremetal-hle", "baremetal-rt"]) | length > 0) | tostring),
-          "rosetta_needed=" + ((selected(["baremetal", "baremetal-hle"]) | length > 0) | tostring)
+          "cross_needed=" + ((selected(["baremetal", "baremetal-hle", "baremetal-rt"]) | length > 0) | tostring)
     ' <<< "$1"
 }
 
