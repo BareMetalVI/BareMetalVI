@@ -795,6 +795,7 @@ The synthetic shader test checks a direct branch, a branch through a jump block,
 | 2048 | Fold a constant flush and bypass a second flush on a value already known to have no denormals. | Halfwave's `fast_flush`. |
 | 32768 | Saturate float-to-i32 and float-to-u32 conversions. Check the range before casting so an exceptional input cannot make a later store disappear. | #679 |
 | 16384 | Group aligned dynamic-offset scalar raw loads in wave32 compute when the full range lies inside the bound view. Partial views and wrapping offsets keep the individual dword reads. | #745 (B3.2/B3.3, expires 2026-12-16). |
+| 65536 | Correct signed zero once after a floating-point min3 or max3 with dynamic operands. Keep the existing input denormal handling and the order of the two host min/max operations. | #745 (B3.3) |
 | 131072 | Order consecutive plain 32-bit LDS reads with one barrier in split console-flow lowering. Retain barriers at changes of block and on any write or atomic. | #745 (B3.3) |
 
 These bits preserve the ordinary lowering's inputs, outputs, and lane selection. Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
