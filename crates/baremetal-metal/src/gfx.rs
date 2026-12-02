@@ -16,6 +16,8 @@ pub mod metalfx_upscale;
 mod buffer_batch;
 mod clear_fold;
 mod compute_barriers;
+mod sealed_heap;
+pub use sealed_heap::SealedHeap;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -230,6 +232,8 @@ pub struct Heap {
     /// Committed allocations, excluding the heap buffer (which stays until Drop).
     in_set: RefCell<HashSet<usize>>,
     dirty: Cell<bool>,
+    /// A live heap that entered the legacy encoder cannot become a sealed generation.
+    published: Cell<bool>,
     /// Overwritten or cleared typed views waiting to be handed to `keep_until_done` without
     /// triggering a full residency-set reconcile when membership did not change.
     views_dirty: Cell<bool>,
@@ -272,16 +276,19 @@ pub(crate) struct RetiredHeap {
 
 impl Drop for RetiredHeap {
     fn drop(&mut self) {
-        // MTLResidencySet does not retain allocations: detach everything and commit before
-        // `_buf` and allocations are dropped.
-        let Some(_changes) = RESIDENCY.changes() else { return };
-        if self.requested {
-            crate::metal::residency_timed("end", Some(&self.set), || self.set.endResidency());
-        }
-        self.set.removeAllAllocations();
-        let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
-        crate::metal::residency_timed("heap_commit", Some(&self.set), || self.set.commit());
+        retire_residency_set(&self.set, self.requested);
     }
+}
+
+/// Metal residency sets do not retain allocations. Detach them while their owners are still live.
+fn retire_residency_set(set: &ProtocolObject<dyn MTLResidencySet>, requested: bool) {
+    let Some(_changes) = RESIDENCY.changes() else { return };
+    if requested {
+        crate::metal::residency_timed("end", Some(set), || set.endResidency());
+    }
+    set.removeAllAllocations();
+    let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
+    crate::metal::residency_timed("heap_commit", Some(set), || set.commit());
 }
 
 /// Prepared Metal descriptor words and ownership, independent of any heap slot. Sampler IDs
@@ -1298,6 +1305,7 @@ impl Metal {
             set,
             in_set: RefCell::default(),
             dirty: Cell::new(false),
+            published: Cell::new(false),
             views_dirty: Cell::new(false),
             retired: RefCell::default(),
             retired_views: RefCell::default(),
@@ -1378,6 +1386,7 @@ impl Metal {
         attach: impl FnOnce(&ProtocolObject<dyn MTLResidencySet>),
     ) {
         let _heap_sets = Timer::new(Metric::HeapSets);
+        heap.published.set(true);
         if let Some(set) = &heap.set {
             if heap.dirty.get() {
                 heap.commit_set(self);
