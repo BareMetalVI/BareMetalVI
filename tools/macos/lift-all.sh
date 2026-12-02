@@ -398,7 +398,18 @@ mkdir -p "$LIFT/rt" "$LIFT/input"
 runtime="$ROOT/crates/baremetal-recomp/src"
 prepare_inputs "$LIFT"
 stamp=$(mktemp "$LIFT/.inputs.XXXXXX")
-trap 'rm -f "$stamp"' EXIT
+compile_list=
+progress_file=
+reader=
+cleanup() {
+  if [[ -n $reader ]]; then
+    kill "$reader" 2>/dev/null || true
+    wait "$reader" 2>/dev/null || true
+    reader=
+  fi
+  rm -f "$stamp" ${compile_list:+"$compile_list"} ${progress_file:+"$progress_file"}
+}
+trap cleanup EXIT
 {
   if [[ -n ${BMVI_LIFT_KEY:-} ]]; then
     # Store mode: the stamp is the identity, so checkouts sharing this lift agree on it.
@@ -450,51 +461,177 @@ cp "$runtime/rt_host.c" "$LIFT/rt/rt_host.c"
 cp "$LIFT/${stems[0]}/rt.h" "$LIFT/rt/rt.h"
 clang "${CFLAGS[@]}" -DRT_MULTI -dynamiclib "$LIFT/rt/rt_host.c" -o "$LIFT/rt/librt.dylib"
 
-log "compile with $JOBS jobs"
 export CF="${CFLAGS[*]}" CF_HOT="${CFLAGS_HOT[*]}" L7_PGO_MODE L7_PGO_PATH
 # A changed compiler invalidates the objects, including after an interrupted
 # rebuild. Earlier lifts without a compiler stamp also need this one-time rebuild.
 reuse=false
 if [[ -f "$LIFT/.compiler" && $(cat "$LIFT/.compiler") == "$compiler_key" ]]; then reuse=true; fi
 if ! $reuse; then rm -f "$LIFT/.compiler"; fi
-{
-  for i in "${!stems[@]}"; do
-    stem=${stems[i]}
-    pe=${inputs[i]}
-    dir="$LIFT/$stem"
-    fixed_stem=0
-    if [[ $L7_FIXED_BASE == 1 && $pe == "$LIFT/input/"* ]]; then fixed_stem=1; fi
-    hot_list=""
-    if [[ -n $L7_ORDER_PATH ]]; then hot_list=$'\n'"$(l7_hot_units "$dir")"$'\n'; fi
-    for c in "$dir"/tu_*.c "$dir/table.c" "$dir/rt_unit.c"; do
-      o=${c%.c}.o
-      if ! $reuse || [[ ! -f "$o" || ! "$o" -nt "$c" || ! "$o" -nt "$dir/rt.h" ]]; then
-        base_c=$(basename "$c")
-        tag=base
-        if [[ $fixed_stem == 1 && $base_c != rt_unit.c ]]; then tag=fixed; fi
-        if [[ -n $hot_list && $hot_list == *$'\n'"$base_c"$'\n'* ]]; then tag="${tag}+hot"; fi
-        printf '%s\0%s\0' "$tag" "$c"
-      fi
-    done
+# A full title is a few hundred units and about 40 minutes of clang. Name each unit as it
+# starts and as it finishes, with a count and a time estimate, instead of one line for the pool.
+compile_list=$(mktemp "$LIFT/.compile.XXXXXX")
+pending=0
+current=0
+for i in "${!stems[@]}"; do
+  stem=${stems[i]}
+  pe=${inputs[i]}
+  dir="$LIFT/$stem"
+  fixed_stem=0
+  if [[ $L7_FIXED_BASE == 1 && $pe == "$LIFT/input/"* ]]; then fixed_stem=1; fi
+  hot_list=""
+  if [[ -n $L7_ORDER_PATH ]]; then hot_list=$'\n'"$(l7_hot_units "$dir")"$'\n'; fi
+  for c in "$dir"/tu_*.c "$dir/table.c" "$dir/rt_unit.c"; do
+    o=${c%.c}.o
+    if ! $reuse || [[ ! -f "$o" || ! "$o" -nt "$c" || ! "$o" -nt "$dir/rt.h" ]]; then
+      base_c=$(basename "$c")
+      tag=base
+      if [[ $fixed_stem == 1 && $base_c != rt_unit.c ]]; then tag=fixed; fi
+      if [[ -n $hot_list && $hot_list == *$'\n'"$base_c"$'\n'* ]]; then tag="${tag}+hot"; fi
+      printf '%s\0%s\0' "$tag" "$c" >> "$compile_list"
+      pending=$((pending + 1))
+    else
+      current=$((current + 1))
+    fi
   done
-} | xargs -0 -P "$JOBS" -n 2 sh -c '
-  [ "$#" -eq 2 ] || exit 0
-  tag=$1; src=$2
-  case "$tag" in
-    *hot*) set -- $CF_HOT ;;
-    *) set -- $CF ;;
-  esac
-  case "$tag" in
-    *fixed*) set -- "$@" -DRT_FIXED_BASE ;;
-  esac
-  if [ "$L7_PGO_MODE" = generate ]; then
-    set -- "$@" -fprofile-instr-generate
-  elif [ "$L7_PGO_MODE" = use ]; then
-    set -- "$@" "-fprofile-instr-use=$L7_PGO_PATH" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
+done
+if (( pending == 0 )); then
+  word=units
+  if (( current == 1 )); then word=unit; fi
+  log "compile: all $current $word up to date"
+else
+  unit_word=units
+  if (( pending == 1 )); then unit_word=unit; fi
+  job_word=jobs
+  if (( JOBS == 1 )); then job_word=job; fi
+  log "compile $pending $unit_word with $JOBS $job_word ($current up to date)"
+  progress_file=$(mktemp "$LIFT/.progress.XXXXXX")
+  export PROGRESS="$progress_file"
+  # External printf, not the shell builtin: its process exit flushes the line before clang runs.
+  # The reader polls the file (bash 3.2 has no coproc; a fifo deadlocks if the reader is late).
+  python3 -u - "$progress_file" "$pending" "$JOBS" "$unit_word" <<'PY' &
+import sys, time
+from datetime import datetime
+
+path, pending_s, jobs_s, unit_word = sys.argv[1:]
+pending, jobs = int(pending_s), int(jobs_s)
+HEARTBEAT = 30
+
+def span(seconds):
+    seconds = int(seconds)
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return "%dh%02dm%02ds" % (hours, minutes, secs)
+    if minutes:
+        return "%dm%02ds" % (minutes, secs)
+    return "%ds" % (secs,)
+
+def emit(message):
+    print("%s %s" % (datetime.now().strftime("%H:%M:%S"), message), flush=True)
+
+start = time.monotonic()
+done = 0
+inflight = []
+last_progress = start
+buf = b""
+ended = False
+
+def note_progress():
+    global last_progress
+    last_progress = time.monotonic()
+
+def heartbeat():
+    elapsed = int(time.monotonic() - start)
+    pct = done * 100 // pending
+    msg = "compile working %d/%d (%d%%), %d in flight, %s elapsed" % (
+        done, pending, pct, len(inflight), span(elapsed))
+    if jobs <= done < pending:
+        left = (pending - done) * elapsed // done
+        if left > 0:
+            msg += ", about %s left" % span(left)
+    if inflight:
+        shown = inflight[:6]
+        msg += ": " + ", ".join(shown)
+        if len(inflight) > len(shown):
+            msg += ", +%d" % (len(inflight) - len(shown))
+    emit(msg)
+
+def handle(line):
+    global done, ended
+    kind, tab, rel = line.partition("\t")
+    if kind == "end":
+        ended = True
+        return
+    if not tab:
+        return
+    if kind == "start":
+        inflight.append(rel)
+        emit("compile start %s" % rel)
+        note_progress()
+    elif kind == "done":
+        if rel in inflight:
+            inflight.remove(rel)
+        done += 1
+        elapsed = int(time.monotonic() - start)
+        pct = done * 100 // pending
+        msg = "compile %d/%d (%d%%) %s, %s elapsed" % (done, pending, pct, rel, span(elapsed))
+        if jobs <= done < pending:
+            left = (pending - done) * elapsed // done
+            if left > 0:
+                msg += ", about %s left" % span(left)
+        emit(msg)
+        note_progress()
+
+with open(path, "rb") as raw:
+    while not ended:
+        chunk = raw.read()
+        if chunk:
+            buf += chunk
+            while b"\n" in buf and not ended:
+                line, buf = buf.split(b"\n", 1)
+                if line:
+                    handle(line.decode("utf-8", "replace"))
+        elif time.monotonic() - last_progress >= HEARTBEAT:
+            heartbeat()
+            note_progress()
+        else:
+            time.sleep(0.05)
+if done == pending:
+    emit("compile finished %d %s in %s" % (pending, unit_word, span(time.monotonic() - start)))
+PY
+  reader=$!
+  xargs_status=0
+  xargs -0 -P "$JOBS" -n 2 sh -c '
+    [ "$#" -eq 2 ] || exit 0
+    tag=$1; src=$2
+    case "$tag" in
+      *hot*) set -- $CF_HOT ;;
+      *) set -- $CF ;;
+    esac
+    case "$tag" in
+      *fixed*) set -- "$@" -DRT_FIXED_BASE ;;
+    esac
+    if [ "$L7_PGO_MODE" = generate ]; then
+      set -- "$@" -fprofile-instr-generate
+    elif [ "$L7_PGO_MODE" = use ]; then
+      set -- "$@" "-fprofile-instr-use=$L7_PGO_PATH" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
+    fi
+    rel=$(basename "$(dirname "$src")")/$(basename "$src")
+    /usr/bin/printf "start\t%s\n" "$rel" >> "$PROGRESS" || exit 255
+    clang "$@" -I "$(dirname "$src")" -c "$src" -o "${src%.c}.o" ||
+      { rm -f "${src%.c}.o"; echo "COMPILE FAILED $src" >&2; exit 255; }
+    /usr/bin/printf "done\t%s\n" "$rel" >> "$PROGRESS" || exit 255
+  ' sh < "$compile_list" || xargs_status=$?
+  /usr/bin/printf 'end\t\n' >> "$progress_file"
+  logger_status=0
+  wait "$reader" || logger_status=$?
+  reader=
+  if (( xargs_status != 0 )); then exit "$xargs_status"; fi
+  if (( logger_status != 0 )); then
+    echo "compile progress logger failed" >&2
+    exit 1
   fi
-  clang "$@" -I "$(dirname "$src")" -c "$src" -o "${src%.c}.o" ||
-    { rm -f "${src%.c}.o"; echo "COMPILE FAILED $src" >&2; exit 255; }
-' sh
+fi
 
 link_flags=()
 if [[ $L7_PGO_MODE == generate ]]; then link_flags+=(-fprofile-instr-generate); fi

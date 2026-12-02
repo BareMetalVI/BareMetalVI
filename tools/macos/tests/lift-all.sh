@@ -50,6 +50,11 @@ if [[ $1 == -\#\#\# ]]; then
   exit
 fi
 printf '%s\n' "$*" >> "$fixture/clang.log"
+if [[ ${FAIL_COMPILE:-} == 1 ]]; then
+  for arg in "$@"; do
+    if [[ $arg == -c ]]; then echo "forced compile failure" >&2; exit 1; fi
+  done
+fi
 for arg in "$@"; do
   [[ "$arg" != */obsolete.o ]] || exit 9
   if [[ ${output:-} == next ]]; then printf 'dylib or object\n' > "$arg"; exit; fi
@@ -73,10 +78,30 @@ fi
 [[ ! -e "$dump/lift" ]]
 
 run_lift
+grep -qF 'compile 8 units with 1 job (0 up to date)' "$tmp/output"
+[[ $(grep -c 'compile start ' "$tmp/output") -eq 8 ]]
+first=$(awk '/compile start /{ print; exit }' "$tmp/output")
+[[ $first == *sample/tu_00000.c* ]]
+grep -qE 'compile 8/8 \(100%\) helper/rt_unit\.c, ([0-9]+h)?([0-9]+m)?[0-9]+s elapsed$' "$tmp/output"
+grep -qE 'compile finished 8 units in ([0-9]+h)?([0-9]+m)?[0-9]+s$' "$tmp/output"
 rm "$tmp/clang.log"
 run_lift
 grep -qF 'lift is current' "$tmp/output"
 [[ ! -f "$tmp/clang.log" ]]
+
+# One newer unit recompiles; the rest stay up to date. Deleting the stamp is what enters this path.
+# Touch in its own second: bash 3.2 -nt does not treat a same-second object as newer.
+sleep 1
+find "$lift" -name '*.o' -exec touch {} +
+sleep 1
+touch "$lift/sample/tu_00001.c"
+rm -f "$lift/.inputs" "$tmp/clang.log"
+run_lift
+grep -qF 'compile 1 unit with 1 job (7 up to date)' "$tmp/output"
+grep -qE 'compile 1/1 \(100%\) sample/tu_00001\.c, ([0-9]+h)?([0-9]+m)?[0-9]+s elapsed$' "$tmp/output"
+grep -qE 'compile finished 1 unit in ([0-9]+h)?([0-9]+m)?[0-9]+s$' "$tmp/output"
+[[ $(grep -c -- ' -c ' "$tmp/clang.log") -eq 1 ]]
+rm -f "$tmp/clang.log"
 
 # Only the relevant unit gets a seed. Do not link abandoned objects.
 touch "$lift/sample/obsolete.o"
@@ -88,9 +113,12 @@ run_lift
 [[ $(cat "$tmp/sample.seeds") == 0x128 && ! -s "$tmp/helper.seeds" ]]
 grep -F -- "-c $lift/sample/tu_00000.c" "$tmp/clang.log" >/dev/null
 
+sleep 1
+find "$lift" -name '*.o' -exec touch {} +
 rm "$tmp/clang.log" "$lift/sample/libsample.dylib"
 run_lift
 [[ -s "$lift/sample/libsample.dylib" ]]
+grep -qF 'compile: all 8 units up to date' "$tmp/output"
 
 # Fail the fixture when a negative cache assertion does not hold.
 refute() { if "$@"; then echo "unexpected: $*" >&2; exit 1; fi; }
@@ -342,5 +370,20 @@ rm -f "$tmp/clang.log"
 BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_LIB=1 run_store "$repo" "$links/hl on reuse"
 [[ $(readlink "$links/hl on reuse") == "$hl_on" && ! -f "$tmp/clang.log" ]]
 refute env BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_LIB=bogus "$repo/tools/macos/lift-all.sh" "$dump" --store "$store" --link "$links/hl bad" 1 >/dev/null 2>&1
+
+# A failing unit is named and stops the lift. The finished line belongs to a complete pool.
+fail_out="$tmp/fail.out"
+if FAIL_COMPILE=1 "$repo/tools/macos/lift-all.sh" "$dump" "$tmp/fail lift" 1 >"$fail_out" 2>&1; then
+  echo 'a failing compile was accepted' >&2
+  cat "$fail_out" >&2
+  exit 1
+fi
+grep -qF 'COMPILE FAILED' "$fail_out" || { echo 'missing COMPILE FAILED'; cat "$fail_out" >&2; exit 1; }
+grep -qF 'compile start ' "$fail_out" || { echo 'missing compile start'; cat "$fail_out" >&2; exit 1; }
+if grep -qF 'compile finished' "$fail_out"; then
+  echo 'compile finished after a failure' >&2
+  cat "$fail_out" >&2
+  exit 1
+fi
 
 echo 'lift-all fixture passed'
