@@ -19,8 +19,6 @@ use baremetal_pipeline::{Cache, CacheKey, Converter, seal, unseal};
 use baremetal_shader::emit::{Fitted, FittedMesh, HostShader, StaticSampler, UserData};
 use baremetal_shader::{HwStage, RootType};
 
-const MAGIC: &[u8; 4] = b"VLK1";
-const REFUSED: &[u8; 4] = b"VLKE";
 const LAST_USED: &str = "last-used";
 const KEEP_BUILDS: usize = 3;
 const IN_USE: Duration = Duration::from_secs(60 * 60);
@@ -29,17 +27,6 @@ const IN_USE: Duration = Duration::from_secs(60 * 60);
 const ENCODING_ID: [u8; 32] = [
     0x51, 0xf0, 0x54, 0x8f, 0x78, 0xcd, 0xd2, 0xc7, 0x96, 0xc5, 0x2b, 0xe3, 0x7b, 0x88, 0x38, 0xe3,
     0x6c, 0x9b, 0x11, 0xf7, 0x4e, 0x52, 0x74, 0xee, 0x28, 0xd5, 0x5d, 0x44, 0xec, 0x45, 0xe0, 0x08,
-];
-
-const STAGES: [HwStage; 8] = [
-    HwStage::Ls,
-    HwStage::Hs,
-    HwStage::Es,
-    HwStage::Gs,
-    HwStage::Vs,
-    HwStage::Ps,
-    HwStage::Ms,
-    HwStage::Cs,
 ];
 
 static LINKED: OnceLock<Option<Cache>> = OnceLock::new();
@@ -240,6 +227,19 @@ fn prune_at(parent: &Path, current: &Path, keep: usize, now: SystemTime) {
         let _ = std::fs::remove_dir_all(&p);
     }
 }
+
+const MAGIC: &[u8; 4] = b"VLK1";
+const REFUSED: &[u8; 4] = b"VLKE";
+const STAGES: [HwStage; 8] = [
+    HwStage::Ls,
+    HwStage::Hs,
+    HwStage::Es,
+    HwStage::Gs,
+    HwStage::Vs,
+    HwStage::Ps,
+    HwStage::Ms,
+    HwStage::Cs,
+];
 
 fn root_code(r: RootType) -> u32 {
     match r {
@@ -520,6 +520,14 @@ fn decode(bytes: &[u8]) -> Option<Result<FittedMesh, String>> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn payload_codec_matches_encoding_id() {
+        crate::shader_cache::assert_payload_codec(
+            include_str!("linked_cache.rs"),
+            "223ac471f0cdf5a1bd2113df56491925e2d8a74dcd073af6dff92ac315c4d30b",
+        );
+    }
 
     #[test]
     fn linked_cache_key_matches_the_previous_encoding() {

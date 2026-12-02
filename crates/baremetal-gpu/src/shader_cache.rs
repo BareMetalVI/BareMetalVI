@@ -458,6 +458,22 @@ fn cached(
     ((converter.translate)(container), false)
 }
 
+#[cfg(test)]
+pub(crate) fn assert_payload_codec(source: &str, expected: &str) {
+    // Both files keep the payload tags, stage numbering and codec helpers in this range.
+    let (_, codec) = source
+        .split_once("\nconst MAGIC:")
+        .expect("payload codec start");
+    let (codec, _) = codec
+        .split_once("\n#[cfg(test)]\nmod tests {")
+        .expect("payload codec end");
+    assert_eq!(
+        blake3::hash(codec.as_bytes()).to_hex().as_str(),
+        expected,
+        "Cache payload code changed. Review compatibility, bump ENCODING_ID for incompatible changes, and update this hash."
+    );
+}
+
 const MAGIC: &[u8; 4] = b"VSH2";
 /// A container that does not translate: the reason follows.
 const REFUSED: &[u8; 4] = b"VSHE";
@@ -677,6 +693,14 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_codec_matches_encoding_id() {
+        assert_payload_codec(
+            include_str!("shader_cache.rs"),
+            "b9eae5cf935c489e771787de35f4e376b4241443bea9599e6931e76ad2436b32",
+        );
+    }
 
     fn shader() -> HostShader {
         HostShader {
