@@ -198,6 +198,8 @@ metrics! {
     AllocMib => ("alloc_mib", Count),
     PrivateStage => ("private_stage", Ms),
     PrivateStages => ("private_stages", Count),
+    // #745 C5.1: compute passes encoded on a second queue (`BAREMETAL_SIDE_QUEUE`).
+    SidePasses => ("side_passes", Count),
 }
 
 impl Metric {

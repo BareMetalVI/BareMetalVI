@@ -2751,6 +2751,11 @@ impl GraphicsBackend for Metal {
         let fold_clears = self.fold_render_clears && per == 0 && !fence_on_barrier
             && order.is_none_or(|o| o.single.is_some());
         let mut first_unfolded_pass = 0;
+        // BAREMETAL_SIDE_QUEUE (#745 C5.1): not for a submission in pieces or a timed one.
+        let side_on = !self.side_programs.is_empty() && pieces.is_none() && self.samples.borrow().is_none();
+        // The second queue's `done` value the command buffer must wait for at the next barrier.
+        let mut side_wait: Option<u64> = None;
+        let mut side_moved = false;
         for (n, pass) in work.passes.iter().enumerate() {
             if n < first_unfolded_pass {
                 continue;
@@ -2763,13 +2768,39 @@ impl GraphicsBackend for Metal {
                 Pass::Render(rp) => rp.barrier_before || wave_has_render,
                 Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
             };
+            if barrier_before
+                && let Some(value) = side_wait.take()
+                && let Some(done) = self.side_done(queue)
+            {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*done), value);
+            }
             if let Some(o) = order
                 && barrier_before
             {
                 o.barrier();
                 wave_has_render = false;
             }
+            // A compute pass that the next pass does not wait for (no barrier between them, in the
+            // title's order) may run beside it, on a second queue, until the next barrier.
+            let next_in_wave = || match work.passes.get(n + 1) {
+                Some(Pass::Compute(d)) => !d.first().is_some_and(|x| x.barrier_before),
+                Some(Pass::Render(rp)) => !rp.barrier_before && !wave_has_render,
+                _ => false,
+            };
             let encoded = match pass {
+                Pass::Compute(dispatches)
+                    if side_on && next_in_wave() && self.side_program(dispatches) =>
+                {
+                    let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                    match self.encode_on_side(queue, &cb, dispatches, set_on_queue) {
+                        Some((value, encoded)) => {
+                            side_wait = Some(value);
+                            side_moved = true;
+                            encoded
+                        }
+                        None => self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps),
+                    }
+                }
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps)
@@ -2913,6 +2944,12 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
+        // A pass still on the second queue ends with the submission: before its fills and signals.
+        if let Some(value) = side_wait.take()
+            && let Some(done) = self.side_done(queue)
+        {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*done), value);
+        }
         // The refused passes' fills, in the GPU's order: after the passes that ran (the order
         // fence above orders each encoder after the one before), before the queue's order event
         // and the fence signals, which a next command buffer may wait for alone (#478). If Metal
@@ -3005,6 +3042,10 @@ impl GraphicsBackend for Metal {
             .pass_timing
             .as_ref()
             .and_then(|t| self.samples.borrow_mut().take().map(|s| (t.sink(&self.dev), s)));
+        // A failed command buffer may not have raised its second queue's `go`: the CPU does.
+        let side_go = side_moved
+            .then(|| self.sides.borrow().get(&queue_id).map(|s| (s.go.clone(), s.raised.get())))
+            .flatten();
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
@@ -3063,6 +3104,9 @@ impl GraphicsBackend for Metal {
                     }
                 }
                 owed.recover();
+                if let Some((go, value)) = &side_go {
+                    raise_at_least(go, *value);
+                }
             }
             // Fills the GPU could not take, then the events behind them, failed or not (#478).
             owed.completed.store(true, std::sync::atomic::Ordering::Release);
@@ -4028,6 +4072,113 @@ unsafe impl Send for TrackedEvents {}
 static EVENTS: std::sync::Mutex<TrackedEvents> = std::sync::Mutex::new(TrackedEvents(Vec::new()));
 
 /// Remembers `event` for [`stop_gpu`] and returns it.
+/// The second queue of one title queue (`BAREMETAL_SIDE_QUEUE`, #745 C5.1). The first queue's
+/// command buffer raises `go` where a moved compute pass would have started; the second queue's
+/// command buffer waits for it, runs the pass, and raises `done`, which the first waits for at the
+/// next barrier. One per first queue: a second queue shared by two could hold one queue's pass
+/// behind another's `go` while that queue waits for the first, through the title's fences.
+pub(crate) struct Side {
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    go: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    done: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    /// The last value given to `go` and `done` (they rise together, one per moved pass).
+    raised: Cell<u64>,
+    /// Whether the pool's residency set is on the second queue too.
+    pool: Cell<bool>,
+}
+
+/// Raises `event` to at least `value` from the CPU: the GPU will not, because the command buffer
+/// that should have failed.
+fn raise_at_least(event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+    if event.signaledValue() < value {
+        event.setSignaledValue(value);
+    }
+}
+
+impl Metal {
+    /// Whether every dispatch of `dispatches` runs a program `BAREMETAL_SIDE_QUEUE` names.
+    fn side_program(&self, dispatches: &[crate::backend::Dispatch<'_, Metal>]) -> bool {
+        if self.side_programs.is_empty() || dispatches.is_empty() {
+            return false;
+        }
+        let names = self.pipe_names.borrow();
+        dispatches.iter().all(|d| {
+            let key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+            names.get(&key).is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                self.side_programs.iter().any(|h| name.contains(h.as_str()))
+            })
+        })
+    }
+
+    /// Encodes compute pass `dispatches` on the second queue of `queue` after `cb`'s work so far,
+    /// and returns the `done` value `cb` must wait for before its next barrier; `None` (nothing
+    /// encoded or committed anywhere) when the second queue cannot take it.
+    fn encode_on_side(
+        &self,
+        queue: &Queue,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        dispatches: &[crate::backend::Dispatch<'_, Metal>],
+        set_on_queue: bool,
+    ) -> Option<(u64, Result<(), String>)> {
+        let key = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        let mut sides = self.sides.borrow_mut();
+        let side = match sides.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(Side {
+                queue: self.dev.newCommandQueue()?,
+                go: track_event(self.dev.newSharedEvent()?),
+                done: track_event(self.dev.newSharedEvent()?),
+                raised: Cell::new(0),
+                pool: Cell::new(false),
+            }),
+        };
+        // The pool's set is on the first queue (the encoders then name no title buffer): the
+        // second needs it too.
+        if set_on_queue && self.pool_sets && !side.pool.get() {
+            let pool = self.pool_set.borrow();
+            let set = pool.as_ref()?;
+            side.queue.addResidencySet(set);
+            side.pool.set(true);
+        }
+        let scb = side.queue.commandBuffer()?;
+        let value = side.raised.get() + 1;
+        cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.go), value);
+        scb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*side.go), value);
+        let mut heaps = Vec::new();
+        let encoded = self.encode_compute(&scb, dispatches, set_on_queue, None, &mut heaps);
+        // Raised even when the pass was refused: `go` is already encoded on the first queue.
+        scb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.done), value);
+        side.raised.set(value);
+        let done = side.done.clone();
+        let handler = block2::RcBlock::new(move |b: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal passes the command buffer that completed.
+            let b = unsafe { b.as_ref() };
+            if let Some(e) = b.error() {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    eprintln!("metal: second-queue command buffer failed: {e:?} ({})", e.localizedDescription());
+                }
+                // The first queue waits for `done` at its next barrier.
+                raise_at_least(&done, value);
+            }
+        });
+        // SAFETY: the block is retained by Metal until it has run.
+        unsafe { scb.addCompletedHandler(&*handler as *const _ as *mut _) };
+        scb.commit();
+        self.side_moves.set(self.side_moves.get() + 1);
+        frame_time::count(Metric::SidePasses, 1);
+        Some((value, encoded))
+    }
+
+    /// `queue`'s second queue's `done` event (`encode_on_side`).
+    fn side_done(&self, queue: &Queue) -> Option<Retained<ProtocolObject<dyn MTLSharedEvent>>> {
+        let key = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        self.sides.borrow().get(&key).map(|s| s.done.clone())
+    }
+
+}
+
 pub(crate) fn track_event(
     event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
 ) -> Retained<ProtocolObject<dyn MTLSharedEvent>> {
