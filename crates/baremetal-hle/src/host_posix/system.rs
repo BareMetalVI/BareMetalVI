@@ -2063,25 +2063,77 @@ impl PoolState {
 /// What a callback gets as its instance: nothing it can use, but not null.
 static INSTANCE: u64 = 0;
 
+type ThreadBody = Box<dyn FnOnce() -> u32 + Send + 'static>;
+
+struct WorkPoolState {
+    queue: std::collections::VecDeque<(&'static PoolObject, u64)>,
+    idle: usize,
+    workers: usize,
+}
+
 struct WorkPool {
-    state: Mutex<(std::collections::VecDeque<(&'static PoolObject, u64)>, usize)>,
+    state: Mutex<WorkPoolState>,
     ready: Condvar,
 }
 
-static WORK_POOL: WorkPool = WorkPool {
-    state: Mutex::new((std::collections::VecDeque::new(), 0)),
-    ready: Condvar::new(),
-};
+static WORK_POOL: WorkPool = WorkPool::new();
 
 impl WorkPool {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(WorkPoolState {
+                queue: std::collections::VecDeque::new(),
+                idle: 0,
+                workers: 0,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
     fn submit(&'static self, object: &'static PoolObject, ticket: u64) {
+        self.submit_with(object, ticket, |f| {
+            thread::spawn("win32-pool", super::MIN_STACK, f).map(|_| ())
+        });
+    }
+
+    fn submit_with(
+        &'static self,
+        object: &'static PoolObject,
+        ticket: u64,
+        spawn: impl FnOnce(ThreadBody) -> std::io::Result<()>,
+    ) {
         let mut state = lock(&self.state);
-        state.0.push_back((object, ticket));
-        if state.0.len() > state.1 {
-            let _ = thread::spawn("win32-pool", super::MIN_STACK, move || {
+        state.queue.push_back((object, ticket));
+        if state.queue.len() > state.idle {
+            match spawn(Box::new(move || {
                 self.work();
                 0
-            });
+            })) {
+                Ok(()) => {
+                    state.workers += 1;
+                    if state.idle > 0 {
+                        self.ready.notify_one();
+                    }
+                }
+                Err(error) => {
+                    if state.workers > 0 {
+                        if state.idle > 0 {
+                            self.ready.notify_one();
+                        }
+                        tracing::warn!(
+                            %error,
+                            "spawning an extra threadpool worker failed; reusing active workers"
+                        );
+                    } else {
+                        let dropped = state.queue.pop_back();
+                        drop(state);
+                        if let Some((dropped_obj, dropped_ticket)) = dropped {
+                            dropped_obj.unqueue_callback(dropped_ticket);
+                        }
+                        tracing::warn!(%error, "spawning a threadpool worker failed");
+                    }
+                }
+            }
         } else {
             self.ready.notify_one();
         }
@@ -2090,12 +2142,12 @@ impl WorkPool {
     fn work(&self) {
         let mut state = lock(&self.state);
         loop {
-            while state.0.is_empty() {
-                state.1 += 1;
+            while state.queue.is_empty() {
+                state.idle += 1;
                 state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                state.1 -= 1;
+                state.idle -= 1;
             }
-            let item = state.0.pop_front();
+            let item = state.queue.pop_front();
             drop(state);
             if let Some((object, ticket)) = item {
                 object.run_queued(ticket);
@@ -2142,17 +2194,36 @@ impl PoolObject {
         self.changed.notify_all();
     }
 
+    fn unqueue_callback(&self, ticket: u64) {
+        let mut state = lock(&self.state);
+        if state.take_queued(ticket) {
+            self.changed.notify_all();
+        }
+    }
+
     fn submit_work(&'static self) {
         let ticket = lock(&self.state).queue_callback();
         WORK_POOL.submit(self, ticket);
     }
 
     fn submit_timer(&'static self, state: &mut PoolState, delay: Duration, period: Duration) {
+        self.submit_timer_with(state, delay, period, |f| {
+            thread::spawn("win32-timer", super::MIN_STACK, f).map(|_| ())
+        });
+    }
+
+    fn submit_timer_with(
+        &'static self,
+        state: &mut PoolState,
+        delay: Duration,
+        period: Duration,
+        spawn: impl FnOnce(ThreadBody) -> std::io::Result<()>,
+    ) {
         let generation = state.timer_generation;
         let armed = Instant::now();
         // An immediately due callback is queued before the submitting call returns.
         let mut ticket = delay.is_zero().then(|| state.queue_callback());
-        let _ = thread::spawn("win32-timer", super::MIN_STACK, move || {
+        let spawned = spawn(Box::new(move || {
             let mut state = lock(&self.state);
             let mut delay = delay.saturating_sub(armed.elapsed());
             loop {
@@ -2185,7 +2256,15 @@ impl PoolObject {
             drop(state);
             fls_thread_exit();
             0
-        });
+        }));
+        if let Err(error) = spawned {
+            if let Some(epoch) = ticket
+                && state.take_queued(epoch)
+            {
+                self.changed.notify_all();
+            }
+            tracing::warn!(%error, "spawning a threadpool timer worker failed");
+        }
     }
 
     fn wait_idle(&self, cancel: bool) {
@@ -3771,5 +3850,98 @@ mod file_collision_tests {
         let missing = copy(Some(&fail)) as u32;
         assert_eq!(missing, 0x8007_0002, "ERROR_FILE_NOT_FOUND");
         assert_eq!(std::fs::read(&b).unwrap(), b"new");
+    }
+}
+
+#[cfg(test)]
+mod threadpool_tests {
+    use super::*;
+
+    /// A failed timer thread spawn must not leave `queued` non-zero, or
+    /// `WaitForThreadpoolTimerCallbacks(timer, FALSE)` hangs forever (#528, was #512).
+    #[test]
+    fn timer_spawn_failure_releases_queued_count() {
+        let timer: &'static PoolObject = Box::leak(Box::new(PoolObject {
+            callback: 0,
+            context: 0,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        }));
+        {
+            let mut state = lock(&timer.state);
+            timer.submit_timer_with(&mut state, Duration::ZERO, Duration::ZERO, |_| {
+                Err(std::io::Error::other("spawn failed"))
+            });
+        }
+        assert_eq!(lock(&timer.state).queued, 0);
+        timer.wait_idle(false);
+    }
+
+    /// A failed worker spawn when no pool worker exists must roll back both the
+    /// queued callback count and the queue entry (#528, was #512).
+    #[test]
+    fn work_pool_spawn_failure_without_workers_releases_queued_count() {
+        let pool: &'static WorkPool = Box::leak(Box::new(WorkPool::new()));
+        let work: &'static PoolObject = Box::leak(Box::new(PoolObject {
+            callback: 0,
+            context: 0,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        }));
+        let ticket = lock(&work.state).queue_callback();
+        pool.submit_with(work, ticket, |_| {
+            Err(std::io::Error::other("spawn failed"))
+        });
+        assert_eq!(lock(&work.state).queued, 0);
+        assert!(lock(&pool.state).queue.is_empty());
+        work.wait_idle(false);
+    }
+
+    /// When at least one worker already exists and spawning an extra worker fails,
+    /// the item stays queued for existing workers and any idle worker is woken (#528, was #512).
+    #[test]
+    fn work_pool_spawn_failure_with_existing_worker_wakes_idle_worker() {
+        let pool: &'static WorkPool = Box::leak(Box::new(WorkPool::new()));
+        let work: &'static PoolObject = Box::leak(Box::new(PoolObject {
+            callback: 0,
+            context: 0,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        }));
+
+        // First submission establishes one live worker.
+        let first_ticket = lock(&work.state).queue_callback();
+        pool.submit_with(work, first_ticket, |_body| Ok(()));
+        assert_eq!(lock(&pool.state).workers, 1);
+
+        // Simulate that worker waiting idle while one item is already in the queue,
+        // then submit a second item whose extra-worker spawn fails.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let mut state = lock(&pool.state);
+            state.idle += 1;
+            let _ = tx.send(());
+            let (mut state, timed_out) = pool
+                .ready
+                .wait_timeout_while(state, Duration::from_secs(2), |s| s.queue.len() < 2)
+                .unwrap_or_else(|e| e.into_inner());
+            state.idle -= 1;
+            assert!(!timed_out.timed_out(), "idle worker was not notified");
+            let popped = state.queue.len();
+            state.queue.clear();
+            popped
+        });
+        rx.recv().unwrap();
+        // Taking `pool.state` guarantees `waiter` has entered `wait_timeout_while`.
+        assert_eq!(lock(&pool.state).idle, 1);
+
+        let second_ticket = lock(&work.state).queue_callback();
+        pool.submit_with(work, second_ticket, |_| {
+            Err(std::io::Error::other("spawn failed"))
+        });
+
+        let popped = waiter.join().unwrap();
+        assert_eq!(popped, 2);
+        assert_eq!(lock(&work.state).queued, 2);
     }
 }
