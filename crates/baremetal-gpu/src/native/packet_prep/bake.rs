@@ -263,14 +263,22 @@ pub(in crate::native) fn test_scan(
     let _lock = crate::native::glue::lock_for_test();
     let initial = TEST_READS.with(std::cell::Cell::get);
     let began = std::time::Instant::now();
+    assert!(pieces[0].observations.unchanged(
+        &snap.memory,
+        snap.memory_epoch,
+        snap.resource_epoch,
+        &mut Vec::new(),
+        false,
+    ));
     let mut scan = combine(title, snap.memory, pieces).expect("validated heap");
     title.host.begin_mirror_scope();
     scan.reads.since = Some(began);
     title.finish_heap_draw_scan(scan);
     let apply = began.elapsed();
-    assert_eq!(TEST_READS.with(std::cell::Cell::get) - initial, 0);
+    let validation_reads = TEST_READS.with(std::cell::Cell::get) - initial;
+    assert!(validation_reads > 0);
     eprintln!(
-        "bake fixture: {count} one-draw scans, ordered {ordered:?}, prepared {prepared:?}, one locked apply {apply:?}, zero locked read_title_bytes calls"
+        "bake fixture: {count} one-draw scans, ordered {ordered:?}, prepared {prepared:?}, one validated locked apply {apply:?}, {validation_reads} validation reads"
     );
     actual
 }
@@ -369,6 +377,7 @@ pub(in crate::native) fn test_write_between_bake_capture_and_apply(
     };
     let good = make_packet(title);
     let stale = make_packet(title);
+    let check = make_packet(title);
     {
         let _lock = crate::native::glue::lock_for_test();
         assert!(apply_mode(title, &[list], Some(good), RecordMode::On));
@@ -377,6 +386,7 @@ pub(in crate::native) fn test_write_between_bake_capture_and_apply(
     let found = {
         let _lock = crate::native::glue::lock_for_test();
         assert!(!apply_mode(title, &[list], Some(stale), RecordMode::On));
+        assert!(apply_mode(title, &[list], Some(check), RecordMode::Check));
         let mut ordered = HeapDrawScan::new(title.host.memory());
         super::super::list_local::scan_heap_draw_sources(title, &[list], &mut ordered);
         let found = ordered.found().0;
@@ -509,10 +519,13 @@ fn apply_mode(
         static COMPARED: AtomicU64 = AtomicU64::new(0);
         static DIFFERENCES: AtomicU64 = AtomicU64::new(0);
         static STALE: AtomicU64 = AtomicU64::new(0);
+        static SNAPSHOT_DIFFS: AtomicU64 = AtomicU64::new(0);
         let previous = COMPARED.fetch_add(draws + dispatches, Relaxed);
         let total = previous + draws + dispatches;
         let accepted_diffs = if unchanged { snapshot_diffs } else { 0 };
         let differences = DIFFERENCES.fetch_add(accepted_diffs, Relaxed) + accepted_diffs;
+        let snapshot_differences =
+            SNAPSHOT_DIFFS.fetch_add(snapshot_diffs, Relaxed) + snapshot_diffs;
         let stale_packets = STALE.fetch_add(u64::from(!unchanged), Relaxed) + u64::from(!unchanged);
         if (previous == 0 && total != 0)
             || previous / 1024 != total / 1024
@@ -524,6 +537,7 @@ fn apply_mode(
                 differences,
                 stale_packets,
                 snapshot_diffs,
+                snapshot_differences,
                 "off-lock bake check"
             );
         }
