@@ -1978,6 +1978,17 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn prepared_compute_translation_matches_bind_time_dxil() {
+        let container = test_compute_container(&[0xBF81_0000], &[], 0);
+        let (startup, _) = crate::native::shaders::translate_with_cache_status(&container);
+        let startup = startup.expect("startup translation");
+        let cs = Shader::for_test("compute", &container);
+        let bind_time = cs.native().expect("bind-time translation");
+        assert_eq!(startup.dxil, bind_time.dxil);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn guessed_graphics_skips_vertexless_slots_and_lowers_depth_only() {
         let code = |words: &[u32]| -> Vec<u8> {
             words.iter().flat_map(|w| w.to_le_bytes()).collect()

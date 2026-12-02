@@ -154,6 +154,7 @@ pub fn keep(container: &[u8]) {
     }
 }
 
+// Process-wide static, never cleared; one title runs per process.
 #[cfg(target_os = "macos")]
 static PREPARED_COMPUTE: std::sync::Mutex<Option<std::collections::HashSet<[u8; 32]>>> =
     std::sync::Mutex::new(None);
@@ -453,6 +454,16 @@ pub type PreparedComputeShader = (String, [u8; 32], HostShader);
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// A compute pipeline already compiled before the title ran, looked up by source container
     /// digest so the title does not need to reload its DXIL from the shader cache.
+    ///
+    /// Keying by source container digest is equivalent to `compute_pipe`'s translated-DXIL key
+    /// because both startup prewarm (`shaders::translate_with_cache_status`) and bind-time
+    /// translation (`Shader::native` -> `shaders::translate`) call `translate_cached_on_miss` with
+    /// the same process-constant `options()` (including `PAIRED_WAVES`, `atomic_locks`,
+    /// `barrier_fence`, etc.) and `exposure::configure(container, ...)`. No bind-time or
+    /// per-dispatch state or layout alters compute DXIL (`Options::thread_counts` dispatches use
+    /// the separate `thread_pipe` path, and `CONSOLE_COMPUTE` only gates console pipeline
+    /// creation), refused/unsupported shaders are never recorded here, and
+    /// `BAREMETAL_DUMP_ALL_SHADERS` bypasses this fast path.
     pub fn prepared_compute_pipe(&mut self, digest: &[u8; 32]) -> Option<Pipe<B>> {
         let pipe = self.libraries.compute_by_container.get(digest)?.clone();
         self.shaders.cached += 1;
