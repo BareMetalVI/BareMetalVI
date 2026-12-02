@@ -190,7 +190,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_MIRROR_CACHE_KEEP` | bool | off | number | experimental | 1: a pool-table change keeps the cached descriptor snapshots it cannot have touched (#537, until 2026-12-15) |
 | `BAREMETAL_MIRROR_CACHE_LIMIT` | int | 8192 | value | experimental | Entries in the descriptor-content cache; unset, 0 or not a number gives 8192 |
 | `BAREMETAL_MIRROR_DEFER` | bool | on | unless 0 | kill switch | 0 takes the title lock at each device descriptor creation and copy instead of deferring it |
-| `BAREMETAL_NAMES_ONCE_A_FRAME` | enum | off | value | experimental | 1 reuses submission texture names within a frame and defers reclamation on cache hits. verify compares with a full scan (#745, expires 2026-12-17) |
+| `BAREMETAL_NAMES_ONCE_A_FRAME` | enum | off | value | experimental | 1: scan texture names once a frame, reuse them after; verify: also full scan (#912, expires 2026-12-17) |
 | `BAREMETAL_NAMES_SKIP_PROTECTED` | bool | on | unless 0 | kill switch | 0 restores the old names-path test that counts every covered copy, heap-read or not |
 | `BAREMETAL_NARROW_WAVES` | enum | auto | value | deprecated | `0` or `1` turns 32-lane runs of wave64 programs off or on; else on only under Wine (Windows host only) |
 | [`BAREMETAL_NATIVE_F16`](#baremetal_native_f16) | bool | off | number | experimental | 1: 16-bit float multiply-adds as one native half operation (#708, expires 14 days after merge); in the shader cache key |

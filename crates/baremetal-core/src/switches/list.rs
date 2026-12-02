@@ -308,7 +308,7 @@ super::switches! {
     MIRROR_DEFER: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 takes the title lock at each device descriptor creation and copy instead of deferring it";
     NAMES_ONCE_A_FRAME: Enum = "off", Gpu, Experimental, Value,
-        "1 reuses submission texture names within a frame and defers reclamation on cache hits. verify compares with a full scan (#745, expires 2026-12-17)";
+        "1: scan texture names once a frame, reuse them after; verify: also full scan (#912, expires 2026-12-17)";
     NAMES_SKIP_PROTECTED: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores the old names-path test that counts every covered copy, heap-read or not";
     NARROW_WAVES: Enum = "auto", Gpu, Deprecated, Value,
