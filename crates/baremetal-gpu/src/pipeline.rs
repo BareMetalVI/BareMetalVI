@@ -1886,7 +1886,7 @@ mod changed_descriptor_tests {
             // s_add_u32 s8, s8, 16; s_addc_u32 s9, s9, 0
             (&[0x8008_9008, 0x8209_8009], "dword 0 added to (s_add, s_sub...)"),
         ] {
-            let err = crate::native::shaders::translate(&program(change)).err().expect("refused");
+            let err = crate::native::shaders::translate(&program(change)).expect_err("refused");
             assert!(err.ends_with(&format!("{prefix}{why} is not supported")), "{err}");
         }
     }
@@ -2457,8 +2457,7 @@ mod pieces_tests {
         }
         // v_mov_b32 v2, s19 after s_load_dwordx8 s[12:19]: dword 7 of a buffer's.
         let err = crate::native::shaders::translate(&program(0x7E04_0213, 0xF40C_0302))
-            .err()
-            .expect("a dword past the descriptor is refused");
+            .expect_err("a dword past the descriptor is refused");
         assert!(
             err.ends_with(&format!("{prefix}a dword outside the descriptor is not supported")),
             "{err}"

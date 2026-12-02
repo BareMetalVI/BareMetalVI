@@ -842,7 +842,7 @@ mod tests {
 
     #[test]
     fn early_cache_hits_leave_the_remaining_misses_in_the_estimate() {
-        let (jobs, mut eta) = TranslationEta::plan(&[120 * 1024; 128], 8, |i| i < 16 || i >= 32);
+        let (jobs, mut eta) = TranslationEta::plan(&[120 * 1024; 128], 8, |i| !(16..32).contains(&i));
         let first_miss = jobs[0];
         assert!((16..32).contains(&first_miss.index));
         eta.complete(first_miss, Some(false), Duration::from_secs(30));

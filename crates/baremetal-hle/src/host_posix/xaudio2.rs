@@ -19,15 +19,16 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::thread::ThreadId;
 
+#[cfg(not(test))]
 use baremetal_loader::native;
+
+use crate::modules::xgameruntime::HRESULT;
 
 use super::coreaudio::{self, Opener, Output};
 use super::lock;
 use super::mixer::{
     self, Buffer, Event, Format, MASTER, Mixer, Notice, VoiceId,
 };
-
-type HRESULT = i32;
 
 const S_OK: HRESULT = 0;
 const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;

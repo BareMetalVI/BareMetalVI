@@ -26,14 +26,14 @@ use std::time::{Duration, Instant};
 
 use baremetal_gpu::clock;
 
+use crate::modules::xgameruntime::HRESULT;
+
 use super::coreaudio::{self, Opener, Output};
 use super::lock;
 use super::mixer::{self, Format};
 use super::xaudio2::{MethodTable, parse_format, table};
 
 mod spatial;
-
-type HRESULT = i32;
 
 const S_OK: HRESULT = 0;
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
