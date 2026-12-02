@@ -248,11 +248,23 @@ pub struct WithTitleDlls<'a> {
     pub inner: &'a dyn ImportResolver,
 }
 
+/// `BAREMETAL_DESC_SITES` (#536): when the instrument is installed — the lift's emitted notes,
+/// marked by the host ([`descriptor_sites::set_installed`]) — the bulk-copy imports resolve to
+/// wrappers that announce the writes that land in the descriptor heaps. Otherwise they bind
+/// as before.
+fn announcing(dll: &str, symbol: &ImportSymbol, found: Resolution) -> Resolution {
+    super::descriptor_sites::interposed(dll, symbol, found)
+}
+
 impl ImportResolver for WithTitleDlls<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         match self.inner.resolve(dll, symbol) {
-            Resolution::Missing => find(dll)
-                .map_or(Resolution::Missing, |d| d.resolve_export(symbol, self.inner)),
+            Resolution::Missing => {
+                let found = find(dll).map_or(Resolution::Missing, |d| {
+                    d.resolve_export(symbol, self.inner)
+                });
+                announcing(dll, symbol, found)
+            }
             found => found,
         }
     }

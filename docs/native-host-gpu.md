@@ -844,3 +844,47 @@ Tests: `baremetal-shader` `emit::export_tests::a_vertex_id_rect_list_export_make
 (64 of 64 texels) and `vertex_id_rectangle_lists_draw_half_tiles_multiple_rects_and_interpolated_params`
 (32 of 64 half-tile, multi-rectangle direct and indirect draws, and interpolated `TEXCOORD` across
 the fourth corner).
+
+## The title's descriptor writes announce themselves (#536; `BAREMETAL_DESC_SITES`)
+
+The safety net `remirror_tables` exists because the title also copies descriptor records
+with plain stores (`memcpy`/`memmove`/`memset` bulk plus inline vector-swap tails), which no
+device call reports: every submission re-reads and compares the records of every bound table
+to discover what changed. That is the measured cost #280/#536 name, and it is why clean
+tables (`table_clean.rs`) never outlive one submission: "plain title stores have no
+notification; the next submission must read the records again, even with unchanged epochs."
+
+The notification exists now (2026-12-02): behind `BAREMETAL_DESC_SITES` the loader rewrites
+the known build's record-copying stores with jumps to stubs that perform the store and bump
+the write generation of the 4 KiB heap chunk it landed in (`baremetal_core::desc_writes`; the
+site map is the static scan credited on #280, its bytes verified against the build before
+anything is patched, and a build that differs keeps the whole feature off). The three
+`VCRUNTIME140.dll` bulk imports resolve to wrappers that copy and announce the range. The
+scan itself is unchanged — the mirroring is what it always was — but a scan now takes the
+write generations of its span *before* it reads any record, and its clean mark survives
+submissions while they hold: the announce is the proof the span cannot have changed, so the
+next submission skips the rescan instead of repeating it. Writes announce bytes first and
+generation second, so a bump read too early (or a write racing the scan) is caught by the
+next submission; a false announce costs a rescan and nothing else. Device-side writes keep
+their own invalidations, which now also drop surviving marks; a mark does not outlive
+`desc_sites::RESCAN_EVERY` (256) submissions, bounding what a path the site map missed could
+delay to one scan late.
+
+Mirroring stays at submission time on purpose: every root signature's ranges are
+`DESCRIPTORS_VOLATILE` (#536's step-1 result), so a record-time snapshot would freeze
+descriptors the title may still change; what moves to record time is only the *discovery*.
+
+`BAREMETAL_DESC_SITES=check` never skips a scan and logs, per submission, the entries a scan
+found changed without an announce since the last scan (`missed`, the site map's completeness
+count, 0 is the bar), the tables whose generations held (`skipped`, the rescans `1` would not
+run), and the announced chunks. The same run set before and after, compared with
+`tools/macos/run-summary.sh --compare`, is the switch's acceptance evidence.
+
+Tests: `baremetal-core` `desc_writes` (chunk generations, registration, snapshots);
+`baremetal-gpu` `table_clean` (a mark survives submissions while its generations hold),
+`desc_sites` (spans, entry chunks, the check counts), and
+`mirror_tests::announced_writes_skip_submission_rescans_without_changing_the_mirrors` (the
+off and on hosts mirror identically; the on host skips the third submission's rescan) and
+`mirror_tests::check_counts_the_changes_no_write_announced` (a missed write path counts);
+`baremetal-loader` `descriptor_sites` (the stub bytes: the store, the embedded table, the
+range walk, the generation bump, the jump back).

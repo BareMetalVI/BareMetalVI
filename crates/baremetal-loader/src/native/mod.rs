@@ -22,6 +22,9 @@ pub mod seh;
 
 pub use image::{NativeImage, TlsTemplate};
 
+#[cfg(target_os = "macos")]
+pub mod descriptor_sites;
+
 mod run;
 pub mod guest;
 pub mod teb;

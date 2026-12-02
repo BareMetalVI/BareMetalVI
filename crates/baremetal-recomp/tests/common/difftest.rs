@@ -381,6 +381,7 @@ pub fn prepare(
             image_base: BASE,
             is_func: &is_func,
             saved_reads: baremetal_recomp::abi_spill().then_some(&reads as &(dyn Fn(u64) -> bool + Sync)),
+            desc_sites: None,
         },
         &fins,
     );
