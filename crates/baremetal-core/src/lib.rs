@@ -18,3 +18,5 @@ pub mod trace_counters;
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
 pub use switch::{env_flag, env_on};
+
+pub mod fast_hash;
