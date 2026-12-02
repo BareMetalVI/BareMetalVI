@@ -158,20 +158,40 @@ struct LauncherPreset: Codable, Identifiable, Hashable {
         quick.switches().merging(switches) { _, own in own }
     }
 
-    /// Prefer the selected checkout's presets and fall back to the app's packaged presets.
-    static func shipped(repository: URL?) -> [LauncherPreset] {
+    /// The names this preset sets that the registry lacks, sorted. Empty when the registry is empty
+    /// (its list could not be read): then nothing can be checked.
+    func unknownSwitches(in registry: [SwitchInfo]) -> [String] {
+        guard !registry.isEmpty else { return [] }
+        let known = Set(registry.map(\.name))
+        return allSwitches().keys.filter { !known.contains($0) }.sorted()
+    }
+
+    /// The reason a shipped preset is rejected, or nil when every switch it names is in the registry (#771).
+    func rejection(in registry: [SwitchInfo]) -> String? {
+        let unknown = unknownSwitches(in: registry)
+        guard !unknown.isEmpty else { return nil }
+        return "Preset \"\(name)\" is not offered: it names \(unknown.count == 1 ? "a switch" : "switches") "
+            + "the switch registry does not have (\(unknown.joined(separator: ", "))). Fix the preset file or add the registry row."
+    }
+
+    /// Prefer the selected checkout's presets and fall back to the app's packaged presets. A preset naming a
+    /// switch that the checkout's own registry lacks is left out, with the reason in `problems`.
+    static func shipped(repository: URL?) -> (presets: [LauncherPreset], problems: [String]) {
+        let registry = repository.map { SwitchCatalog.load(from: $0) } ?? []
         let checkoutPresets = repository?.appendingPathComponent("apps/macos-launcher/presets", isDirectory: true)
         let packagedPresets = Bundle.main.resourceURL?.appendingPathComponent("presets", isDirectory: true)
         for folder in [checkoutPresets, packagedPresets].compactMap({ $0 }) {
             guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { continue }
+            var problems: [String] = []
             let presets = files.filter { $0.pathExtension == "json" }.compactMap { url -> LauncherPreset? in
                 guard let data = try? Data(contentsOf: url), var preset = try? JSONDecoder().decode(LauncherPreset.self, from: data) else { return nil }
+                if let reason = preset.rejection(in: registry) { problems.append(reason); return nil }
                 preset.builtIn = true
                 return preset
             }
-            if !presets.isEmpty { return presets.sorted { $0.order < $1.order } }
+            if !presets.isEmpty { return (presets.sorted { $0.order < $1.order }, problems) }
         }
-        return [LauncherPreset(id: "play", name: "Play", symbol: "gamecontroller.fill", summary: "The build's defaults.",
-                               quick: QuickSettings(), switches: [:])]
+        return ([LauncherPreset(id: "play", name: "Play", symbol: "gamecontroller.fill", summary: "The build's defaults.",
+                                quick: QuickSettings(), switches: [:])], [])
     }
 }
