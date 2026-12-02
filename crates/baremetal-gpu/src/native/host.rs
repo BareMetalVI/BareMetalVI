@@ -4072,6 +4072,48 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(pages)
     }
 
+    /// The page table of the pool-offset contract for `heap` and the pool table as it is now:
+    /// rebuilt, into a buffer of its own, when a pool or a mapping changed since it was made.
+    pub(super) fn memory_table(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
+        self.memory_table_with_incremental(heap, baremetal_core::switches::PAGE_MAP_INCREMENTAL.on())
+    }
+
+    fn memory_table_with_incremental(
+        &self,
+        heap: &NativeHeap<B>,
+        incremental: bool,
+    ) -> Result<Rc<Pages<B>>, String> {
+        if !addr::fits(heap.count) {
+            return Err(format!(
+                "a resource heap of {} entries has no room for title memory views",
+                heap.count
+            ));
+        }
+        let mut cached = heap.table.borrow_mut();
+        if let Some(table) = &*cached
+            && table.generation == self.memory.generation()
+            && table.image.is_some() == incremental
+            && table.image.as_ref().is_none_or(|image| image.pair_epoch == self.contract.borrow().pairs.epoch)
+        {
+            return Ok(table.pages.clone());
+        }
+        #[cfg(target_os = "macos")]
+        let _table = Timer::counted(Metric::MemoryTable, Metric::MemoryTables);
+        #[cfg(target_os = "macos")]
+        let _page_map = Timer::new(Metric::PageMap);
+        if incremental {
+            return self.refresh_page_map(heap.count as u32, &mut cached);
+        }
+        let (generation, maps) = self.mapping_list();
+        let mut c = self.contract.borrow_mut();
+        let words = addr::build(&maps, &mut c.pairs, heap.count as u32);
+        let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
+        table.write(&words);
+        // The table it replaces stays with the submissions that read it ([`Pages`]).
+        *cached = Some(addr::CachedPageTable { generation, pages: table.clone(), image: None });
+        Ok(table)
+    }
+
     /// The memory of the null view (a page, shown with size 0), made at first use. Borrows the
     /// contract only for the call.
     pub(super) fn null_view(&self) -> Result<Rc<Pages<B>>, String> {

@@ -443,14 +443,22 @@ impl PoolTable {
     }
 
     /// The mapping containing title address `addr`, if any, without copying the table.
-    pub(super) fn mapping_at(&self, addr: u64) -> Option<Mapping> {
+    pub(super) fn mapping_at(&self, addr: u64) -> Option<super::addr::Mapping> {
         let addr_usize = usize::try_from(addr).ok()?;
         let g = self.lock();
         let (&at, m) = g.maps.range(..=addr_usize).next_back()?;
         if addr_usize - at >= m.len {
             return None;
         }
-        g.page_mapping(at, m)
+        let pool = g.pools.get(&m.pool)?;
+        Some(super::addr::Mapping {
+            at: at as u64,
+            len: m.len as u64,
+            pool: pool.id,
+            base: pool.base,
+            pool_len: pool.len as u64,
+            offset: m.offset as u64,
+        })
     }
 
     /// Every mapping, by title address: `(at, len, pool, offset in the pool)`.

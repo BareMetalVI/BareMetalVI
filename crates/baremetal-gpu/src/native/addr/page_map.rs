@@ -64,18 +64,26 @@ impl PageImage {
 
     fn encode(&mut self, range: Range<u64>, maps: &[Mapping], pairs: &mut Pairs, first: u32) {
         let null = pair_index(first, 0);
+        let mut last = None;
         for mapping in maps {
-            encode_pages(mapping, range.clone(), pairs, first, |page, entry| {
-                let block = self
-                    .blocks
-                    .entry((page >> BLOCK_SHIFT) as usize)
-                    .or_insert_with(|| Rc::new(Block::new(null)));
-                let block = Rc::make_mut(block);
-                let at = ((page >> 16) as usize & 0xFFF) * 2;
-                debug_assert_eq!(block.words[at], null, "pool table mappings do not overlap");
-                block.words[at..at + 2].copy_from_slice(&entry);
-                block.mapped += 1;
-            });
+            encode_pages(
+                mapping,
+                range.clone(),
+                pairs,
+                first,
+                &mut last,
+                |page, entry| {
+                    let block = self
+                        .blocks
+                        .entry((page >> BLOCK_SHIFT) as usize)
+                        .or_insert_with(|| Rc::new(Block::new(null)));
+                    let block = Rc::make_mut(block);
+                    let at = ((page >> 16) as usize & 0xFFF) * 2;
+                    debug_assert_eq!(block.words[at], null, "pool table mappings do not overlap");
+                    block.words[at..at + 2].copy_from_slice(&entry);
+                    block.mapped += 1;
+                },
+            );
         }
         self.pair_epoch = pairs.epoch;
     }

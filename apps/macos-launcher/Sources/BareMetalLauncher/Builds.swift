@@ -206,6 +206,14 @@ final class BuildStore {
         return slug
     }
 
+    /// Parallel jobs for lift-all.sh: the Jobs setting, capped by memory. Each lift job is a clang
+    /// process that peaks at about 1.5-1.9 GB (#807), unlike a cargo job, so the cap keeps 8 GB for
+    /// macOS and the launcher and allows 2 GB a job; it never goes below one job.
+    nonisolated static func liftJobs(requested: Int, physicalMemory: UInt64) -> Int {
+        let gib = Int(physicalMemory >> 30)
+        return max(1, min(requested, (gib - 8) / 2))
+    }
+
     /// Fetches the source, creates or moves its worktree, then builds it for `runtime`.
     func build(_ source: BuildSource, runtime: Runtime, repository: URL, worktreeRoot: URL,
                gameFolder: URL?, jobs: Int, done: @escaping @MainActor () -> Void) {
@@ -278,8 +286,13 @@ final class BuildStore {
             }
             jobStep = "Lifting the title (the first lift takes about 40 minutes)"
             try? FileManager.default.createDirectory(at: info.liftDirectory, withIntermediateDirectories: true)
-            guard await step(["/usr/bin/nice", "-n", "15", "/bin/bash", "tools/macos/lift-all.sh", gameFolder.path, info.liftDirectory.path, "3"],
-                             in: worktree, env: env) else { return false }
+            let memory = ProcessInfo.processInfo.physicalMemory
+            let liftJobs = Self.liftJobs(requested: jobs, physicalMemory: memory)
+            if liftJobs < jobs {
+                note("Lifting with \(liftJobs) of \(jobs) jobs: each lift job needs about 2 GB and this Mac has \(memory >> 30) GB.")
+            }
+            guard await step(["/usr/bin/nice", "-n", "15", "/bin/bash", "tools/macos/lift-all.sh", gameFolder.path, info.liftDirectory.path,
+                              "\(liftJobs)"], in: worktree, env: env) else { return false }
             jobStep = "Compiling (arm64)"
             return await step(["/usr/bin/nice", "-n", "15", "cargo", "build", "--release", "--locked", "-j", "\(jobs)", "-p", "baremetal"],
                               in: worktree, env: env, counting: true)

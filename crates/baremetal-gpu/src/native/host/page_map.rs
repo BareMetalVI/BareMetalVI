@@ -3,85 +3,42 @@
 use super::*;
 
 impl<B: DescriptorBackend> NativeHost<B> {
-    /// The page table for this heap's view indices and the current pool generation.
-    pub(in crate::native) fn memory_table(
+    pub(super) fn refresh_page_map(
         &self,
-        heap: &NativeHeap<B>,
+        first: u32,
+        cached: &mut Option<addr::CachedPageTable<B>>,
     ) -> Result<Rc<Pages<B>>, String> {
-        self.memory_table_with_incremental(
-            heap,
-            baremetal_core::switches::PAGE_MAP_INCREMENTAL.on(),
-        )
-    }
-
-    pub(super) fn memory_table_with_incremental(
-        &self,
-        heap: &NativeHeap<B>,
-        incremental: bool,
-    ) -> Result<Rc<Pages<B>>, String> {
-        if !addr::fits(heap.count) {
-            return Err(format!(
-                "a resource heap of {} entries has no room for title memory views",
-                heap.count
-            ));
-        }
-        let mut cached = heap.table.borrow_mut();
-        if let Some(table) = &*cached
-            && table.generation == self.memory.generation()
-            && table.image.is_some() == incremental
-        {
-            return Ok(table.pages.clone());
-        }
-        #[cfg(target_os = "macos")]
-        let _timer =
-            baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::PageMap);
-        let first = heap.count as u32;
         let pairs = &mut self.contract.borrow_mut().pairs;
-        let table = if incremental {
-            let delta = cached
-                .as_ref()
-                .and_then(|t| Some((t.generation, t.image.as_ref()?)))
-                .filter(|(_, image)| image.pair_epoch == pairs.epoch)
-                .and_then(|(generation, image)| {
-                    let (generation, changes) = self.memory.page_changes_since(generation)?;
-                    Some((generation, changes, image))
-                });
-            let (generation, image) = match delta {
-                Some((generation, changes, _)) if changes.is_empty() => {
-                    let table = cached.as_mut().expect("delta has a cached image");
-                    table.generation = generation;
-                    return Ok(table.pages.clone());
-                }
-                Some((generation, changes, previous)) => {
-                    let mut image = previous.clone();
-                    image.update(&changes, pairs, first);
-                    (generation, image)
-                }
-                None => {
-                    let (generation, maps) = self.memory.page_mappings();
-                    (generation, addr::PageImage::build(&maps, pairs, first))
-                }
-            };
-            let pages = Rc::new(image.upload(&self.backend, first)?);
-            addr::CachedPageTable {
-                generation,
-                pages,
-                image: Some(image),
+        let delta = cached
+            .as_ref()
+            .and_then(|t| Some((t.generation, t.image.as_ref()?)))
+            .filter(|(_, image)| image.pair_epoch == pairs.epoch)
+            .and_then(|(generation, image)| {
+                let (generation, changes) = self.memory.page_changes_since(generation)?;
+                Some((generation, changes, image))
+            });
+        let (generation, image) = match delta {
+            Some((generation, changes, _)) if changes.is_empty() => {
+                let table = cached.as_mut().expect("delta has a cached image");
+                table.generation = generation;
+                return Ok(table.pages.clone());
             }
-        } else {
-            let (generation, maps) = self.mapping_list();
-            let words = addr::build(&maps, pairs, first);
-            let pages = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
-            pages.write(&words);
-            addr::CachedPageTable {
-                generation,
-                pages,
-                image: None,
+            Some((generation, changes, previous)) => {
+                let mut image = previous.clone();
+                image.update(&changes, pairs, first);
+                (generation, image)
+            }
+            None => {
+                let (generation, maps) = self.memory.page_mappings();
+                (generation, addr::PageImage::build(&maps, pairs, first))
             }
         };
-        let pages = table.pages.clone();
-        // Existing submissions retain the Pages buffer they bound and its existing pool leases.
-        *cached = Some(table);
+        let pages = Rc::new(image.upload(&self.backend, first)?);
+        *cached = Some(addr::CachedPageTable {
+            generation,
+            pages: pages.clone(),
+            image: Some(image),
+        });
         Ok(pages)
     }
 }
@@ -273,6 +230,12 @@ mod tests {
         });
         assert_eq!(addr::lookup(compare.check().words(), last as u64), None);
         compare.apply(|memory| memory.pool_released(&pool(1)));
+        // The pool generation can be current while released pairs still await cleanup.
+        let before_cleanup = compare
+            .delta
+            .memory_table_with_incremental(&compare.delta_heap, true)
+            .unwrap();
+        assert_eq!(addr::lookup(before_cleanup.words(), last as u64), None);
         for host in [&compare.full, &compare.delta] {
             host.forget_released();
         }
