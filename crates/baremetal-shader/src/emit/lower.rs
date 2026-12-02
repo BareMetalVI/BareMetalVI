@@ -6,7 +6,7 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::BarrierFence;
 use super::UserData;
@@ -23,6 +23,12 @@ use crate::ir::{Block, EXEC, Exit, Inst, Phi, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source, USER_DATA};
 use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
+
+// The lowering's working tables hash with Fx, like `structure`'s: with SipHash, hashing was a
+// large share of the slowest translations (the demanded-lanes proofs' states and environments).
+// Nothing reads them in iteration order (SipHash's order already changed every run).
+type HashMap<K, V> = Map<K, V>;
+type HashSet<K> = Set<K>;
 
 mod bvh;
 mod lds_prefix;
@@ -240,7 +246,7 @@ pub(crate) fn lower_graphics(parts: &Parts, guessed: bool) -> Result<Lowered, Sh
     lower_graphics_pruned(parts, guessed, None, super::Options::default())
 }
 
-pub(crate) type KeptOutputs = HashMap<(String, u32), u8>;
+pub(crate) type KeptOutputs = std::collections::HashMap<(String, u32), u8>;
 
 /// Link arbitrary outputs by semantic and channels; system outputs always survive.
 fn prune_signature(elements: &mut Vec<SigElement>, keep: &KeptOutputs) {
@@ -340,7 +346,7 @@ fn lower_program(parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOut
 fn lower_program_with(
     parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOutputs>, options: super::Options,
 ) -> Result<Lowered, ShaderError> {
-    let mut bad = HashMap::new();
+    let mut bad = HashMap::default();
     #[cfg(test)]
     PASSES.set(0);
     #[cfg(test)]
@@ -1068,7 +1074,7 @@ fn half_outputs(io: &StageIo) -> HashMap<u8, bool> {
     let entries = match io {
         StageIo::Vs { outputs, .. } => outputs,
         StageIo::Ms(ms) => &ms.outputs,
-        _ => return HashMap::new(),
+        _ => return HashMap::default(),
     };
     entries
         .iter()
@@ -1236,7 +1242,7 @@ impl<'a> InterpUses<'a> {
     /// guessed pixel shader whose SGPR slot is not `initialized_sgprs - 2`).
     fn is_interp_m0_only(&self, start: Value) -> bool {
         let mut work = vec![(start, None::<u32>)];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         seen.insert((start, None));
         let mut used_by_interp = false;
         while let Some((val, spilled)) = work.pop() {
@@ -1649,11 +1655,11 @@ impl<'a> Lower<'a> {
             pending_spills: Vec::new(),
             mask_numbers: Map::default(),
             pending_numbers: Vec::new(),
-            read_phis: HashSet::new(),
+            read_phis: HashSet::default(),
             kept_reads: BTreeSet::new(),
             last_guard: None,
             kept: Map::default(),
-            direct_phis: HashSet::new(),
+            direct_phis: HashSet::default(),
             kept_missing: Map::default(),
             whole_writes: Set::default(),
             reading_exec: None,
@@ -1711,7 +1717,7 @@ impl<'a> Lower<'a> {
             schedule_on: vec![None; p.blocks.len()],
             schedule_regions: Vec::new(),
             schedule_has_barriers: false,
-            opaque_open: HashSet::new(),
+            opaque_open: HashSet::default(),
             barycentrics: false,
             table_words: false,
             host32,
@@ -1762,13 +1768,13 @@ impl<'a> Lower<'a> {
                 .collect(),
             cur_ir: 0,
             here: 0,
-            sections: HashMap::new(),
+            sections: HashMap::default(),
             section_out: Set::default(),
             section_lane_reads: Set::default(),
             section_rfl: Map::default(),
             section_lanes: Map::default(),
             code_table: None,
-            counters: HashMap::new(),
+            counters: HashMap::default(),
             abort: None,
             round16: round16(p),
             mode16: Some(0),
@@ -2368,7 +2374,7 @@ impl<'a> Lower<'a> {
             return;
         }
         let p = self.x.p;
-        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
+        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::default();
         for b in 0..p.blocks.len() {
             let found = super::wave::sections(p, b);
             for (&start, sec) in &found {
@@ -2379,7 +2385,7 @@ impl<'a> Lower<'a> {
                 }
             }
             if !found.is_empty() {
-                self.sections.insert(b, found);
+                self.sections.insert(b, found.into_iter().collect());
             }
         }
         if inside.is_empty() {
@@ -9044,7 +9050,7 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut rows: HashMap<u32, V> = HashMap::default();
         for k in 0..count {
             let x = match constant {
                 Some(base) => {
@@ -16948,7 +16954,7 @@ impl<'a> Lower<'a> {
             return Err("a gather of several channels");
         }
         let mip_filter = bits(w2, 26, 2) != 0;
-        if mip_filter && self.whole(lod, site, &mut HashSet::new()) != Some(true) {
+        if mip_filter && self.whole(lod, site, &mut HashSet::default()) != Some(true) {
             return Err("a gather at a level that may not be whole");
         }
         let c = self.cur;
@@ -17483,7 +17489,7 @@ impl<'a> Lower<'a> {
         // the constant) is no offset; any other makes `off` computed, which
         // the typed store below refuses.
         let so = so.filter(|_| {
-            !(typed && store && self.konst_operand(&HashMap::new(), site.0, inst, soffset) == Some(0))
+            !(typed && store && self.konst_operand(&HashMap::default(), site.0, inst, soffset) == Some(0))
         });
         let src = self
             .descriptors
@@ -19148,7 +19154,7 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
-        let mut tainted = HashSet::new();
+        let mut tainted = HashSet::default();
         // Where the stale value is, each with the guards of writes since that replaced it
         // where they were on: it is still there only where all of them were off.
         type Held = BTreeMap<Reg, Vec<Bool>>;
@@ -19236,10 +19242,10 @@ impl<'a> Lower<'a> {
         let universal = |f: &Facts, wave: &Facts| !st.lockstep || f.iter().all(|c| wave.contains(c));
         // With `bits`, the lanes of each stale value's stale bits, met over the paths followed
         // (none: every lane's), for copies: a value copied is stale where its source is.
-        let mut value_facts: HashMap<Value, Facts> = HashMap::new();
+        let mut value_facts: HashMap<Value, Facts> = HashMap::default();
         // Per block reached and registers holding tainted values on entry:
         // the phi values and path conditions agreed on over all paths so far.
-        let mut at: SeenStates = HashMap::new();
+        let mut at: SeenStates = HashMap::default();
         // Worklist ordered by `(rpo[b], b, regs)` so forward-edge joins merge before the
         // join block is processed, avoiding quadratic re-visits across diamond chains.
         let mut pending: Pending = BTreeMap::new();
@@ -19247,7 +19253,7 @@ impl<'a> Lower<'a> {
         // walk keeps one state per place (fewer facts, more lanes) where paths bring different
         // facts.
         type Met = HashMap<(usize, Held, Vec<((u8, u32), Vec<Bool>)>), Bits>;
-        let mut met: Met = HashMap::new();
+        let mut met: Met = HashMap::default();
         let enqueue = |b: usize,
                        n: usize,
                        mut env: Env,
@@ -19388,7 +19394,7 @@ impl<'a> Lower<'a> {
         enqueue(
             b,
             n,
-            HashMap::new(),
+            HashMap::default(),
             init_held,
             init_bits,
             init_path,
@@ -19529,7 +19535,7 @@ impl<'a> Lower<'a> {
                 return false;
             }
             // SGPRs a guarded write replaced earlier in the block.
-            let mut fresh: HashSet<Reg> = HashSet::new();
+            let mut fresh: HashSet<Reg> = HashSet::default();
             let mut last_clean_guard: Option<Bool> = None;
             for (i, inst) in block.insts.iter().enumerate() {
                 more.masks.retain(|r, _| regs.contains_key(r));
@@ -20054,7 +20060,7 @@ impl<'a> Lower<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let (mut no, mut yes) = self.can_be(when, &env, &mut HashMap::new());
+                    let (mut no, mut yes) = self.can_be(when, &env, &mut HashMap::default());
                     // With `bits`, a branch on an SCC the path's values fix (an AND with 0's) goes
                     // one way only, whatever the structure's condition for it says.
                     if bits
@@ -20164,7 +20170,7 @@ impl<'a> Lower<'a> {
     /// no trip round it runs again): every trip round it gives the atom the same value.
     fn made_off(&self, c: Bool, cycle: &[bool]) -> bool {
         let mut stack = vec![c];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(c) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(c) else { continue };
             if !seen.insert(c) {
@@ -20188,7 +20194,7 @@ impl<'a> Lower<'a> {
             return false;
         }
         let mut stack = vec![b];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(b) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(b) else {
                 continue;
