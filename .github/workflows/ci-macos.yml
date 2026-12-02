@@ -206,6 +206,11 @@ jobs:
       - name: macOS packaging script regressions (Bash 3.2)
         id: packaging
         run: /bin/bash tools/macos/tests/target-directory.sh
+      # macOS only: lift-all.sh locks with /usr/bin/lockf and clones with cp -c.
+      - name: lift-all.sh invalidation, seeds and store mode (no title data)
+        id: lift-all
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: /bin/bash tools/macos/tests/lift-all.sh
       - name: Clippy, macOS target (allow list may only shrink)
         id: clippy-native
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
@@ -231,12 +236,14 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           PACKAGING: ${{ steps.packaging.outcome }}
+          LIFT_ALL: ${{ steps.lift-all.outcome }}
           CLIPPY_NATIVE: ${{ steps.clippy-native.outcome }}
           COMPILE: ${{ steps.compile.outcome }}
           NATIVE: ${{ steps.native.outcome }}
           NATIVE_ARGS: ${{ needs.scope.outputs.native_args }}
         run: |
           test "$PACKAGING" = success
+          test "$LIFT_ALL" = success
           test "$CLIPPY_NATIVE" = success
           test "$COMPILE" = success
           if [ -n "$NATIVE_ARGS" ]; then test "$NATIVE" = success; fi
