@@ -427,8 +427,8 @@ mod keep {
     /// The title copies the records of slots `0..n` to the slots from `to`.
     pub fn copy(records: &mut [u32], n: usize, to: usize) {
         for i in 0..n {
-            let record: [u32; 3] = records[i * 8..][..3].try_into().unwrap();
-            records[(to + i) * 8..][..3].copy_from_slice(&record);
+            let record: [u32; 4] = records[i * 8..][..4].try_into().unwrap();
+            records[(to + i) * 8..][..4].copy_from_slice(&record);
         }
     }
     /// The backend entries, with host-made buffers (the null view, a span) by one name: each
@@ -556,8 +556,8 @@ fn kept_texture_snapshots_follow_twins_dropped_levels_and_eviction() {
         let at = elsewhere(&mut records, 0);
         assert_eq!(cached(), [keep, keep], "keep {keep}");
         // The first unordered view of the depth texture makes its twin.
-        let uav: [u32; 3] = records[UAV * 8..][..3].try_into().unwrap();
-        records[(at + 2) * 8..][..3].copy_from_slice(&uav);
+        let uav: [u32; 4] = records[UAV * 8..][..4].try_into().unwrap();
+        records[(at + 2) * 8..][..4].copy_from_slice(&uav);
         keep::check(&h, &heap, at);
         let plane = heap.heap.borrow()[&(at + 2)];
         assert_ne!(plane, (*depth, u32::MAX), "the unordered view shows a plane of the twin");
@@ -750,7 +750,7 @@ fn kept_snapshots_match_the_dropping_host_through_random_changes() {
     for offset in [0u64, 0x1000, 0xf000, 0x10000, 0x1ff00, 0x25000, 0x3f000] {
         views.extend([placed_typed(A + offset, 8), placed_typed(B + offset, 8), View::Constant(A + offset, 256)]);
     }
-    let mut staging = vec![[0u32; 3]; views.len()];
+    let mut staging = vec![[0u32; 4]; views.len()];
     for (i, view) in views.into_iter().enumerate() {
         crate::descriptor::record(staging.as_mut_ptr().wrapping_add(i) as u64, view);
     }
@@ -798,11 +798,11 @@ fn kept_snapshots_match_the_dropping_host_through_random_changes() {
         for k in 0..1 + next() % 12 {
             let i = if run { (first + k) % N } else { next() % N };
             let words = match next() % 12 {
-                0 => [0xdead_beef, 1, 2],
-                1 => [0; 3],
+                0 => [0xdead_beef, 1, 2, 0],
+                1 => [0; 4],
                 _ => staging[next() % staging.len()],
             };
-            records[i * 8..][..3].copy_from_slice(&words);
+            records[i * 8..][..4].copy_from_slice(&words);
         }
         // The title's world moves about one step in two.
         let (change, chunk) = (next() % 28, next() % 4 * 0x10000);
@@ -892,8 +892,8 @@ fn world_mix_mirror_benchmark() {
     let start = records.as_mut_ptr() as u64;
     let heap = h.heap(HeapKind::Resource, start, SLOTS).unwrap();
     // The records the title copies from: made once, as its own view calls would.
-    let mut staging = vec![[0u32; 3]; BUFFERS + GENERAL];
-    let at = |i: usize, staging: &mut Vec<[u32; 3]>| staging.as_mut_ptr().wrapping_add(i) as u64;
+    let mut staging = vec![[0u32; 4]; BUFFERS + GENERAL];
+    let at = |i: usize, staging: &mut Vec<[u32; 4]>| staging.as_mut_ptr().wrapping_add(i) as u64;
     for i in 0..BUFFERS {
         crate::descriptor::record(at(i, &mut staging), View::Constant(A + (i * 256) as u64, 256));
     }
@@ -933,13 +933,13 @@ fn world_mix_mirror_benchmark() {
             for k in 0..8 {
                 let words = match (k, table % 2) {
                     (0..4, _) => { buffer = (buffer + 1) % BUFFERS; staging[buffer] }
-                    (4, _) | (5, 1) => { serial += 1; [0xdead_beef, serial, 7] }
+                    (4, _) | (5, 1) => { serial += 1; [0xdead_beef, serial, 7, 0] }
                     _ => {
                         seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
                         staging[BUFFERS + seed as usize % GENERAL]
                     }
                 };
-                records[(cursor + k) * 8..][..3].copy_from_slice(&words);
+                records[(cursor + k) * 8..][..4].copy_from_slice(&words);
             }
             h.remirror_tables(black_box(&[Some(Root::Table(heap.clone(), cursor))]), None);
             cursor += 8;
@@ -1124,8 +1124,8 @@ fn dense_quick_mirrors_match_the_reference_host_through_random_writes() {
                 8 => crate::descriptor::record(handle, View::Shader(TEXTURE, None)),
                 9 => crate::descriptor::record(handle, View::Shader(0x5000_0030, None)),
                 // Bytes that are no record, an empty record, and a record of a released view.
-                10 => records[i * 8..][..3].copy_from_slice(&[0xdead_beef, 1, 2]),
-                11 => records[i * 8..][..3].fill(0),
+                10 => records[i * 8..][..4].copy_from_slice(&[0xdead_beef, 1, 2, 0]),
+                11 => records[i * 8..][..4].fill(0),
                 _ => {
                     dead += 16;
                     crate::descriptor::record(handle, View::Shader(dead, None));
@@ -2316,7 +2316,7 @@ fn covered_clear_keeps_stale_records_null_until_a_title_placement() {
     let record = f.records;
     let new = f.place(0x800, 16);
     // Both retry caches must be discarded, including a pending attempt on a shown entry.
-    heap.pending_mirror.borrow_mut().insert(0, ([7; 12], 0, 0));
+    heap.pending_mirror.borrow_mut().insert(0, ([7; 16], 0, 0));
     heap.typed_pending.borrow_mut().set(0, true, true);
     f.title.sync_dirty();
     assert!(weak.upgrade().is_none());
@@ -2347,7 +2347,7 @@ fn covered_clear_keeps_stale_records_null_until_a_title_placement() {
     let copy_at = copied.as_ptr() as u64;
     let copy_heap = f.title.host.heap(HeapKind::Resource, copy_at, 1).unwrap();
     copy_heap.typed_pending.borrow_mut().set(0, true, true);
-    copy_heap.pending_mirror.borrow_mut().insert(0, ([7; 12], 0, 0));
+    copy_heap.pending_mirror.borrow_mut().insert(0, ([7; 16], 0, 0));
     assert!(f.title.host.mirror(copy_at).unwrap());
     assert_eq!(copy_heap.heap.borrow()[&0], (0, 0));
     assert!(!copy_heap.typed_pending.borrow().has_explicit());
@@ -3215,7 +3215,7 @@ fn cache_miss_reasons_distinguish_capacity_dependency_and_disabled_paths() {
     let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
     h.memory.mapped(0x7000_0000, 65536, &pool, 0);
     let generation = h.memory.generation();
-    assert_eq!(h.cached_mirror(&heap, 0, [0x55; 12], generation, 0), Err(Miss::Cold));
+    assert_eq!(h.cached_mirror(&heap, 0, [0x55; 16], generation, 0), Err(Miss::Cold));
     assert_eq!(h.miss_counter(Miss::Cold, None, None, Nothing::Foreign).reason.get(), Miss::Uncacheable);
     assert_eq!(h.miss_counter(Miss::Stale, None, None, Nothing::Foreign).reason.get(), Miss::Stale);
     assert_eq!(h.miss_counter(Miss::Disabled, None, None, Nothing::Foreign).reason.get(), Miss::Disabled);

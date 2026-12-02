@@ -316,7 +316,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         &self,
         heap: &NativeHeap<B>,
         index: usize,
-        record: [u8; 12],
+        record: [u8; 16],
         kind: Quick,
         deps: table_clean::Dependencies,
         writes: &mut Vec<BufferEntry<Rc<B::Buffer>>>,

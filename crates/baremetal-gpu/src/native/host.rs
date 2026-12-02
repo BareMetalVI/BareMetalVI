@@ -244,7 +244,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Counts submission preparations: what a title-placed heap's readability is asked once for.
     prep_scope: Cell<u64>,
     /// Scratch of [`Self::remirror_tables`]: each record of the table being scanned and its kind.
-    quick: RefCell<Vec<(usize, [u8; 12], Quick)>>,
+    quick: RefCell<Vec<(usize, [u8; 16], Quick)>>,
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
@@ -255,10 +255,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     release_generation: Cell<u64>,
     mirror_cache_limit: usize,
     // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
-    mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
+    mirror_misses: RefCell<HashMap<[u8; 16], mirror_cache::Miss>>,
     #[cfg(target_os = "macos")]
-    cache_working: RefCell<(u64, std::collections::HashSet<[u8; 12]>)>,
-    mirror_cache: RefCell<baremetal_core::fast_hash::HashMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>,
+    cache_working: RefCell<(u64, std::collections::HashSet<[u8; 16]>)>,
+    mirror_cache: RefCell<baremetal_core::fast_hash::HashMap<[u8; 16], mirror_cache::CachedMirror<B::Descriptor>>>,
     #[cfg(target_os = "macos")]
     trace_mirrors: bool,
     memory: Arc<PoolTable>,
@@ -633,14 +633,14 @@ fn heaps<B: GraphicsBackend>(h: &HeapPair<B>) -> Heaps<'_, B> {
     }
 }
 
-/// The title's record in descriptor slot `handle` (tag, view index, generation).
-fn record_at(handle: u64) -> [u8; 12] {
+/// The title's record in descriptor slot `handle` (16 bytes).
+fn record_at(handle: u64) -> [u8; 16] {
     record_read(handle).0
 }
 
 /// [`record_at`], and whether the record could be read (zeros when not).
-fn record_read(handle: u64) -> ([u8; 12], bool) {
-    let mut r = [0u8; 12];
+fn record_read(handle: u64) -> ([u8; 16], bool) {
+    let mut r = [0u8; 16];
     let read = super::safe_read(handle as *const u8, &mut r);
     (r, read)
 }
@@ -649,27 +649,24 @@ fn record_read(handle: u64) -> ([u8; 12], bool) {
 /// ([`NativeHost::records_readable`]).
 ///
 /// # Safety
-/// `handle..handle + 12` is mapped readable. The title may store to it meanwhile, as it may
+/// `handle..handle + 16` is mapped readable. The title may store to it meanwhile, as it may
 /// between any two reads of the kernel path.
-unsafe fn record_loaded(handle: u64) -> [u8; 12] {
+unsafe fn record_loaded(handle: u64) -> [u8; 16] {
     // SAFETY: the caller's. Volatile: the bytes are the title's, never assumed unchanged.
-    unsafe { (handle as *const [u8; 12]).read_volatile() }
+    unsafe { (handle as *const [u8; 16]).read_volatile() }
 }
 
-/// Whether two records are the same bytes: two integer compares, not a call.
+/// Whether two records are the same bytes: a single 128-bit integer compare.
 #[inline(always)]
-fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
-    let words = |r: &[u8; 12]| {
-        (u64::from_ne_bytes(r[..8].try_into().expect("8 bytes")), u32::from_ne_bytes(r[8..].try_into().expect("4 bytes")))
-    };
-    words(a) == words(b)
+fn same_record(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    u128::from_ne_bytes(*a) == u128::from_ne_bytes(*b)
 }
 
 /// Descriptor bytes alone do not identify a GPU view: streaming can remap the
 /// same title address to another pool slice without changing the descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirrorStamp {
-    record: [u8; 12],
+    record: [u8; 16],
     memory: u64,
     /// An address-only buffer record naming zero cannot change without a record rewrite.
     fixed_null: bool,
@@ -2189,7 +2186,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             record_at(handle)
         };
-        if &record[..4] != b"vVIE" {
+        if !crate::descriptor::is_view_record(record) {
             return None;
         }
         match crate::descriptor::view_record(record)? {
@@ -2215,7 +2212,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.mirror(heap.start + index as u64 * Self::step(heap.kind)).is_ok_and(|done| done)
     }
 
-    /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or Past
+    /// The title's 16-byte record in entry `index` of `heap` (`[0; 16]` when unreadable or past
     /// the heap), and for `BAREMETAL_TRACE_HEAP_DRAWS` how its mirror stands against `key`.
     #[cfg(target_os = "macos")]
     pub(crate) fn entry_mirror_status(
@@ -2223,9 +2220,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap: &NativeHeap<B>,
         index: usize,
         key: Option<usize>,
-    ) -> ([u8; 12], &'static str) {
+    ) -> ([u8; 16], &'static str) {
         if index >= heap.count {
-            return ([0; 12], "out");
+            return ([0; 16], "out");
         }
         let rec = self.entry_record(heap, index);
         let status = match heap.mirrored.borrow().get(&index) {
@@ -2244,12 +2241,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         (rec, status)
     }
 
-    /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or past
+    /// The title's 16-byte record in entry `index` of `heap` (`[0; 16]` when unreadable or past
     /// the heap): what [`Self::entry_mirror_status`] reads, without looking up the mirror.
     #[cfg(target_os = "macos")]
-    pub(crate) fn entry_record(&self, heap: &NativeHeap<B>, index: usize) -> [u8; 12] {
+    pub(crate) fn entry_record(&self, heap: &NativeHeap<B>, index: usize) -> [u8; 16] {
         if index >= heap.count {
-            return [0; 12];
+            return [0; 16];
         }
         let handle = heap.start + index as u64 * Self::step(heap.kind);
         if self.records_readable(heap) {
@@ -2264,7 +2261,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(target_os = "macos")]
     pub(crate) fn entry_buffer(&self, heap: &NativeHeap<B>, index: usize) -> Option<(u64, u32)> {
         let rec = self.entry_record(heap, index);
-        if &rec[..4] != b"vVIE" {
+        if !crate::descriptor::is_view_record(rec) {
             return None;
         }
         self.view_buffer(&crate::descriptor::view_record(rec)?)
@@ -2416,7 +2413,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The record the entry at `handle` was last mirrored from, if it was.
     #[cfg(target_os = "macos")]
-    pub(crate) fn mirrored_record(&self, handle: u64) -> Option<[u8; 12]> {
+    pub(crate) fn mirrored_record(&self, handle: u64) -> Option<[u8; 16]> {
         let (heap, index) = self.heap_at(handle)?;
         heap.mirrored.borrow().get(&index).map(|stamp| stamp.record)
     }
@@ -2458,7 +2455,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Only decode dependencies when actually mirroring, never on an unchanged table scan.
-    fn stamp_of(&self, record: [u8; 12], memory: u64, epoch: u64, view: &crate::descriptor::View) -> MirrorStamp {
+    fn stamp_of(&self, record: [u8; 16], memory: u64, epoch: u64, view: &crate::descriptor::View) -> MirrorStamp {
         use crate::descriptor::View;
         let key = match view {
             View::Shader(r, _) | View::Unordered(r, 0, _) => Some(*r),
@@ -2482,7 +2479,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Fast path shared by device writes and table checks. Keep the pool generation for every
     /// kind except fixed null buffers, including placed images: glue resolves their backing
     /// memory through the pool table.
-    fn mirror_current(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> bool {
+    fn mirror_current(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 16], memory: u64, epoch: u64) -> bool {
         let mirrored = heap.mirrored.borrow();
         let Some(stamp) = mirrored.get(&index) else { return false };
         if stamp.record != record {
@@ -2856,9 +2853,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.mirror_expected(handle, None)
     }
 
-    /// [`Self::mirror`], skipping the slot if `expected` is `Some` and the slot's current 12-byte
+    /// [`Self::mirror`], skipping the slot if `expected` is `Some` and the slot's current 16-byte
     /// record no longer matches it (a deferred write superseded before drain).
-    pub(crate) fn mirror_expected(&self, handle: u64, expected: Option<[u8; 12]>) -> Result<bool, String> {
+    pub(crate) fn mirror_expected(&self, handle: u64, expected: Option<[u8; 16]>) -> Result<bool, String> {
         #[cfg(target_os = "macos")]
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
@@ -2887,7 +2884,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let resources = self.resources.borrow();
                 // The view table's lock is held for the decode alone, never across a write.
                 let views = crate::descriptor::view_records();
-                Self::classify(views.get(record), &resources)
+                Self::classify(views.get(record).as_deref().map_err(|&e| e), &resources)
             };
             if let Some(done) = self.mirror_quick(&heap, index, record, quick, memory, epoch) {
                 return done;
@@ -2897,7 +2894,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn slot_matches(&self, handle: u64, want: [u8; 12]) -> bool {
+    pub(super) fn slot_matches(&self, handle: u64, want: [u8; 16]) -> bool {
         let record = if let Some((heap, _)) = self.heap_at(handle)
             && self.records_readable(&heap)
         {
@@ -3000,8 +2997,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap: &NativeHeap<B>,
         indices: impl IntoIterator<Item = usize>,
         dependencies: table_clean::Dependencies,
-        quick: &mut Vec<(usize, [u8; 12], Quick)>,
-        record_of: impl Fn(usize) -> [u8; 12],
+        quick: &mut Vec<(usize, [u8; 16], Quick)>,
+        record_of: impl Fn(usize) -> [u8; 16],
     ) {
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
@@ -3015,14 +3012,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     same_record(&stamp.record, &record)
                         && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
                 }
-                None => same_record(&record, &[0; 12]),
+                None => same_record(&record, &[0; 16]),
             };
             if !current
                 && pending.get(&index)
                     != Some(&(record, dependencies.memory, dependencies.resources))
             {
                 let views = views.get_or_insert_with(crate::descriptor::view_records);
-                quick.push((index, record, Self::classify(views.get(record), &resources)));
+                quick.push((index, record, Self::classify(views.get(record).as_deref().map_err(|&e| e), &resources)));
             }
         }
     }
@@ -3032,7 +3029,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// holds, and a record that is no view. The same state as the general path leaves; `None`
     /// when that path must run (a buffer no single mapping holds: spans, wraps, unmapped memory;
     /// a record with a cached snapshot).
-    fn mirror_quick(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], quick: Quick, memory: u64, epoch: u64) -> Option<Result<bool, String>> {
+    fn mirror_quick(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 16], quick: Quick, memory: u64, epoch: u64) -> Option<Result<bool, String>> {
         self.mirror_quick_with(heap, index, quick, (record, memory, epoch), |entry| {
             self.backend.write_buffer(&heap.heap, entry.index, &entry.buffer, entry.address, entry.size);
         })
@@ -3043,7 +3040,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap: &NativeHeap<B>,
         index: usize,
         quick: Quick,
-        (record, memory, epoch): ([u8; 12], u64, u64),
+        (record, memory, epoch): ([u8; 16], u64, u64),
         write: impl FnOnce(BufferEntry<Rc<B::Buffer>>),
     ) -> Option<Result<bool, String>> {
         // The heap's address and stride tables, if made, as the general path writes them.
@@ -3097,7 +3094,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The decode-cache miss counters of one quick mirror, as the general path counts them.
-    fn count_quick(&self, record: [u8; 12], nothing: Option<Nothing>, constant: bool) {
+    fn count_quick(&self, record: [u8; 16], nothing: Option<Nothing>, constant: bool) {
         #[cfg(test)]
         self.quick_mirrored.set(self.quick_mirrored.get() + 1);
         #[cfg(target_os = "macos")]
@@ -3123,7 +3120,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Keeps only a compatible, still-live SRV. Nulls, writes and incompatible views follow
     /// ordinary invalidation. Leave both the descriptor and its side tables intact for the retry.
-    fn defer_placed_srv(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12]) -> bool {
+    fn defer_placed_srv(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 16]) -> bool {
         use crate::descriptor::View;
         let Some(old) = heap.shown(index) else { return false };
         let mirrored = heap.mirrored.borrow();
@@ -3132,9 +3129,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return false;
         }
         let views = crate::descriptor::view_records();
-        let (Ok(View::Placed(false, old_res, old_desc)), Ok(View::Placed(false, res, desc))) =
-            (views.get(stamp.record), views.get(record))
-        else { return false };
+        let (Ok(old_view), Ok(new_view)) = (views.get(stamp.record), views.get(record)) else {
+            return false;
+        };
+        let (View::Placed(false, old_res, old_desc), View::Placed(false, res, desc)) =
+            (old_view.as_ref(), new_view.as_ref())
+        else {
+            return false;
+        };
         // The placed key also ignores resource-description padding.
         if res[0] <= 1 || res[0] != old_res[0] || res[2..13] != old_res[2..13] || desc[..10] != old_desc[..10] {
             return false;
@@ -3149,7 +3151,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Both callers have already checked the slot's stamp; table scans also supply its bytes.
-    fn mirror_record(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> Result<bool, String> {
+    fn mirror_record(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 16], memory: u64, epoch: u64) -> Result<bool, String> {
         if self.keep_placed_srv && self.defer_placed_srv(heap, index, record) {
             return Ok(false);
         }
@@ -3158,7 +3160,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Ok(()) => return Ok(true), Err(reason) => reason,
         };
         let (view, nothing) = match crate::descriptor::view_records().get(record) {
-            Ok(view) => (Some(view.clone()), Nothing::Unknown),
+            Ok(view) => (Some(view.into_owned()), Nothing::Unknown),
             Err(e) => (None, Nothing::of(e)),
         };
         if heap.kind == HeapKind::Resource
@@ -3457,7 +3459,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let step = Self::step(h.kind);
             // Decoded in place under one lock of the view table: only the written keys are kept.
             let views = crate::descriptor::view_records();
-            let mut note = |record: [u8; 12]| match views.get(record) {
+            let mut note = |record: [u8; 16]| match views.get(record).as_deref() {
                 Ok(View::Unordered(r, ..)) => written.push(*r),
                 Ok(View::Placed(true, res, d)) if res[0] > 1 => {
                     let address = u64::from(d[10]) | u64::from(d[11]) << 32;
@@ -3488,11 +3490,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The title's records of entries `span` of `h`: the whole span in one read (a system call),
     /// entry by entry only if part of it cannot be read. Never plain loads: an unreadable record
     /// reads as zeros.
-    fn table_records(h: &NativeHeap<B>, span: std::ops::Range<usize>) -> Vec<[u8; 12]> {
+    fn table_records(h: &NativeHeap<B>, span: std::ops::Range<usize>) -> Vec<[u8; 16]> {
         let step = Self::step(h.kind) as usize;
         let mut bytes = vec![0u8; span.len() * step];
         if super::safe_read((h.start + (span.start * step) as u64) as *const u8, &mut bytes) {
-            bytes.chunks(step).map(|r| r[..12].try_into().expect("12 bytes")).collect()
+            bytes.chunks(step).map(|r| r[..16].try_into().expect("16 bytes")).collect()
         } else {
             span.map(|index| record_at(h.start + (index * step) as u64)).collect()
         }
@@ -3537,11 +3539,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if !super::safe_read((heap + (start * step) as u64) as *const u8, &mut records) {
                 return false;
             }
-            for record in records.chunks_exact(step).filter(|r| r[..12] != [0; 12]) {
-                let record: [u8; 12] = record[..12].try_into().expect("12 bytes");
+            for record in records.chunks_exact(step).filter(|r| r[..16] != [0; 16]) {
+                let record: [u8; 16] = record[..16].try_into().expect("16 bytes");
                 let views = views.get_or_insert_with(crate::descriptor::view_records);
                 if let Ok(v) = views.get(record) {
-                    match v {
+                    match &*v {
                         View::Shader(r, _) | View::Unordered(r, ..) => {
                             named.insert(*r);
                         }
@@ -3663,13 +3665,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             if loads && self.trace_mirrors { frame_time::count(Metric::RecordLoads, 1); }
             // The record, and whether it could be read (zeros when not).
-            let record_of = |index: usize| -> ([u8; 12], bool) {
+            let record_of = |index: usize| -> ([u8; 16], bool) {
                 let handle = h.start + (index * step) as u64;
                 if loads {
                     // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
                     (unsafe { record_loaded(handle) }, true)
                 } else if whole {
-                    (span[(index - *at) * step..][..12].try_into().expect("12 bytes"), true)
+                    (span[(index - *at) * step..][..16].try_into().expect("16 bytes"), true)
                 } else {
                     #[cfg(target_os = "macos")]
                     let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
@@ -3677,7 +3679,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             };
             // One entry that needs it, mirrored: the quick path if it was classified for it.
-            let mut mirror_entry = |index: usize, record: [u8; 12], read: bool, kind: Quick, res_gen: u64| {
+            let mut mirror_entry = |index: usize, record: [u8; 16], read: bool, kind: Quick, res_gen: u64| {
                 let handle = h.start + (index * step) as u64;
                 // Asked before the mirror below replaces the stamp or the pending attempt.
                 if trace {
@@ -3768,7 +3770,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 reads_failed += u64::from(!read);
                 // A preceding UAV can create a twin and invalidate later SRVs in this table.
                 let res_gen = self.resources_epoch.get();
-                if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
+                if (record == [0; 16] && !h.mirrored.borrow().contains_key(&index))
                     || self.mirror_current(h, index, record, pool_gen, res_gen)
                     || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
                 {
@@ -3794,7 +3796,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// unreadable attempt left those, then what made the stamp stale (`stamp_current`, at mappings
     /// `memory` and resource epoch `epoch`). Asked only about entries found changed, before they
     /// are mirrored.
-    fn remirror_cause(&self, h: &NativeHeap<B>, index: usize, record: Option<[u8; 12]>, memory: u64, epoch: u64) -> super::descriptor_trace::Why {
+    fn remirror_cause(&self, h: &NativeHeap<B>, index: usize, record: Option<[u8; 16]>, memory: u64, epoch: u64) -> super::descriptor_trace::Why {
         use super::descriptor_trace::{Stamp, left_unread, why};
         let after_unreadable = left_unread(&h.unread, index, Self::trace_reference(h, index));
         let pending = h.pending_mirror.borrow().get(&index).map(|p| p.0);
@@ -3837,7 +3839,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Same descriptor-write exclusion as descriptor::view: the title supplied this
             // live slot, and must not rewrite it while its command is being prepared.
             // SAFETY: this is the live heap slot the old promotion path read via view(handle).
-            let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
+            let record = unsafe { (handle as *const [u8; 16]).read_unaligned() };
             if self.cached_typed(h, index, record, memory, self.resources_epoch.get()) { return; }
             let Some(view) = crate::descriptor::view_record(record) else { return };
             let resources = self.resources.borrow();
@@ -6128,7 +6130,7 @@ fn an_entry_rewritten_after_recording_is_listed_at_submit() {
 /// `:mir=stale` when it mirrored another record than title memory holds now, nothing when they
 /// agree or title memory cannot be read.
 #[cfg(any(test, target_os = "macos"))]
-fn mirror_note(mirrored: Option<[u8; 12]>, now: Option<[u8; 12]>) -> Option<&'static str> {
+fn mirror_note(mirrored: Option<[u8; 16]>, now: Option<[u8; 16]>) -> Option<&'static str> {
     match (mirrored, now?) {
         (None, _) => Some(":mir=none"),
         (Some(m), n) if m != n => Some(":mir=stale"),
@@ -6202,7 +6204,7 @@ fn a_mirror_note_covers_only_the_entries_a_submission_mirrors() {
 #[cfg(test)]
 #[test]
 fn a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record() {
-    let (a, b) = ([1u8; 12], [2u8; 12]);
+    let (a, b) = ([1u8; 16], [2u8; 16]);
     assert_eq!(mirror_note(None, Some(a)), Some(":mir=none"));
     assert_eq!(mirror_note(Some(a), Some(b)), Some(":mir=stale"));
     assert_eq!(mirror_note(Some(a), Some(a)), None);

@@ -106,7 +106,7 @@ impl Why {
 
 /// An entry's stamp, as [`why`] reads it.
 pub(crate) struct Stamp<'a> {
-    pub record: &'a [u8; 12],
+    pub record: &'a [u8; 16],
     /// The mappings changed since it was made (never for a fixed null view, which follows none).
     pub memory_moved: bool,
     /// Whether the resource the view names changed since; `None` when it names no single one.
@@ -120,7 +120,7 @@ pub(crate) struct Stamp<'a> {
 /// one, unless those are what an unreadable attempt left (`after_unreadable`, [`left_unread`]). An
 /// entry whose stamp holds the same bytes and mappings, with its resource unchanged or no resource
 /// changed at all, is current and never asked about; it would read as [`Why::Unknown`].
-pub(crate) fn why(record: Option<&[u8; 12]>, pending: Option<&[u8; 12]>, stamp: Option<Stamp<'_>>, after_unreadable: bool) -> Why {
+pub(crate) fn why(record: Option<&[u8; 16]>, pending: Option<&[u8; 16]>, stamp: Option<Stamp<'_>>, after_unreadable: bool) -> Why {
     let Some(record) = record else { return Why::Unreadable };
     if after_unreadable {
         return Why::AfterUnreadable;
@@ -364,8 +364,8 @@ pub(crate) struct Counts {
 /// and resource epoch) and the stamp's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Reference {
-    pub pending: Option<([u8; 12], u64, u64)>,
-    pub stamp: Option<[u8; 12]>,
+    pub pending: Option<([u8; 16], u64, u64)>,
+    pub stamp: Option<[u8; 16]>,
 }
 
 /// A heap's entries last attempted from a record that could not be read, by index, with what that
@@ -739,7 +739,7 @@ mod tests {
 
     #[test]
     fn why_names_the_first_cause_that_holds() {
-        let (a, b) = ([1u8; 12], [2u8; 12]);
+        let (a, b) = ([1u8; 16], [2u8; 16]);
         let stamp = |record, memory_moved, resource_moved, epoch_moved| {
             Some(Stamp { record, memory_moved, resource_moved, epoch_moved })
         };
@@ -817,8 +817,8 @@ mod tests {
     /// entry's next attempt asks: once, and only if nothing replaced that since. Off, nothing is.
     #[test]
     fn what_an_unreadable_attempt_left_is_known_at_the_next_attempt() {
-        let zeros = Reference { pending: Some(([0; 12], 4, 7)), stamp: None };
-        let replaced = Reference { pending: None, stamp: Some([1; 12]) };
+        let zeros = Reference { pending: Some(([0; 16], 4, 7)), stamp: None };
+        let replaced = Reference { pending: None, stamp: Some([1; 16]) };
         let unread = Unread::default();
         attempted_unread(&unread, 3, zeros);
         assert_eq!(unread.borrow().is_empty(), !on(), "kept only with the trace on");
