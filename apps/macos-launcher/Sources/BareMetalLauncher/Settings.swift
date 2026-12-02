@@ -104,7 +104,10 @@ struct SettingsData: Codable {
         var values = quick.switches()
         // An omitted switch lets the runtime use its saved HUD preference.
         values["BAREMETAL_STATS_HUD"] = quick.hud ? "1" : "0"
-        return values.merging(switchValues) { _, own in own }
+        values = values.merging(switchValues) { _, own in own }
+        // The run's App Nap guard (#771): held off unless the Switches page chose a value.
+        if values["BAREMETAL_NATIVE_NO_APPNAP"] == nil { values["BAREMETAL_NATIVE_NO_APPNAP"] = "1" }
+        return values
     }
 
     // Settings files from older launcher builds lack the newer keys: take the defaults for them.
