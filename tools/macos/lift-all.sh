@@ -13,7 +13,7 @@
 # executable included, and no path. A new key starts from an APFS clone of the most recent lift in
 # <root> that no run is lifting, so only changed units recompile. <path> becomes a symlink to the lift
 # folder; a real lift folder already at <path> moves into <root> as legacy-<time>. <root> keeps the 3
-# most recently used lifts.
+# most recently used lifts, and never one used in the last minute (BMVI_LIFT_PRUNE_GRACE seconds, a test knob).
 # The lift dir holds game-derived code: keep it outside the repository, never share it.
 set -euo pipefail
 usage() {
@@ -280,7 +280,7 @@ SELECT
 # 3 most recently used lifts in the store (never one a run is lifting).
 store_finish() {
   python3 - "$BMVI_LIFT_STORE" "$LIFT" "$BMVI_LIFT_KEY" "$BMVI_LIFT_LINK" <<'FINISH'
-import fcntl, os, shutil, sys
+import fcntl, os, shutil, sys, time
 from pathlib import Path
 
 store, lift, key, link = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
@@ -289,6 +289,9 @@ store, lift, key, link = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path
 # game keeps its mapped dylibs. A full lift of the title is about 4.5 GB, so the store takes up to
 # about 13 GB, less while the clones still share unchanged files on APFS.
 KEEP = 3
+# A lift used this recently is kept even beyond KEEP: store_select touches `.used` and releases the
+# store lock before the re-exec takes the lift's own lock, so a prune in that gap must not take it (#852).
+GRACE = float(os.environ.get('BMVI_LIFT_PRUNE_GRACE', '60'))
 guard = open(store / '.store.lock', 'w')
 fcntl.flock(guard, fcntl.LOCK_EX)
 (lift / '.key').write_text(key + '\n')
@@ -315,7 +318,7 @@ def held(folder):
 
 lifts = sorted((d for d in store.iterdir() if d.is_dir() and not d.name.startswith('.')), key=used, reverse=True)
 for old in lifts[KEEP:]:
-    if old != lift and not held(old):
+    if old != lift and not held(old) and time.time() - used(old) > GRACE:
         shutil.rmtree(old)
         print(f'removed the older lift {old.name}', file=sys.stderr)
 FINISH

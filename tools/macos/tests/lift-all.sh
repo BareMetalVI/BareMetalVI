@@ -118,7 +118,7 @@ cmp -s "$tmp/default.compiler" "$lift/.compiler"
 store="$tmp/lift store"
 links="$tmp/links"
 run_store() { # <repo> <link>
-  "$1/tools/macos/lift-all.sh" "$dump" --store "$store" --link "$2" 1 > "$tmp/output" 2>&1 ||
+  BMVI_LIFT_PRUNE_GRACE=${BMVI_LIFT_PRUNE_GRACE:-0} "$1/tools/macos/lift-all.sh" "$dump" --store "$store" --link "$2" 1 > "$tmp/output" 2>&1 ||
     { cat "$tmp/output" >&2; return 1; }
 }
 lifts() { find "$store" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | sort; }
@@ -278,5 +278,18 @@ grep -F -- "-Wl,-order_file,$tmp/pgo dir a/hot order.txt" "$tmp/clang.log" >/dev
 refute grep -E -- "-disable-machine-sink.*-c .*/sample/tu_00000\.c" "$tmp/clang.log"
 grep -E -- "-disable-machine-sink.*-c .*/sample/tu_00001\.c" "$tmp/clang.log" >/dev/null
 refute env BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_ORDER_FILE="$tmp/no such.order" "$repo/tools/macos/lift-all.sh" "$dump" --store "$store" --link "$links/bad order" 1 >/dev/null 2>&1
+
+# A lift used within the grace period is not pruned, even beyond the 3 kept (#852): the selecting
+# checkout has touched it but not yet taken its lock. These checks use [ ], not [[ ]]: macOS's bash 3.2
+# does not stop a set -e script on a failed [[ ]].
+count() { lifts | wc -l | tr -d ' '; }
+before=$(count)
+BMVI_LIFT_PRUNE_GRACE=3600 BAREMETAL_OUTPUT=7680x4320 run_store "$repo" "$links/legacy checkout"
+[ "$(count)" -eq $((before + 1)) ]
+BMVI_LIFT_PRUNE_GRACE=3600 BAREMETAL_OUTPUT=7680x4321 run_store "$repo" "$links/legacy checkout"
+[ "$(count)" -eq $((before + 2)) ]
+# With no grace the next run prunes back to the 3 most recently used.
+BAREMETAL_OUTPUT=7680x4322 run_store "$repo" "$links/legacy checkout"
+[ "$(count)" -eq 3 ]
 
 echo 'lift-all fixture passed'
