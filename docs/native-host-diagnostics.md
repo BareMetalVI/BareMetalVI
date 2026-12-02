@@ -212,6 +212,37 @@ On by default when `baremetal run --execute` starts (`baremetal_gpu::native::cpu
 - **Conservative compile accounting:** `CompileSpan` integrates the compile thread's wall time, so while many pipelines compile at once other load is not reported; in-process CPU inside a Metal compile call is also in `getrusage(RUSAGE_SELF)` (subtracted twice), and a compile that never returns past the 60 s deadline keeps counting as one busy core for the rest of the run (all erring toward silence rather than false warnings).
 - Tests: `baremetal_platform::cpu::tests`, `baremetal_metal::archive::tests::compile_clock_integrates_overlapping_and_in_flight_compiles`, `baremetal_gpu::native::cpu_watch::tests`.
 
+## Memory watch (#196)
+
+`BAREMETAL_MEMWATCH=<seconds>` (10 if not a number; unset is off) logs one `memwatch:` line every
+that many seconds from a background thread (`baremetal_gpu::native::memwatch`, started beside the
+CPU watch), and one final line when the exit drain has finished. It is the sampler for the
+footprint-growth reproduction on 32 GB Macs (#835) and for what a stop still holds (#530).
+
+- **What one line holds:** the process footprint, Metal's own allocated bytes and the system's
+  wired memory; the residency sets' bytes and the command buffers in flight; the pool table's live
+  pools, bytes and mapped bytes with the cumulative bytes mapped and stopped being shown; the
+  host-memory holds pending GPU work (pushed, released, kept mapped at teardown) and the released
+  pools held for work in flight; the idle spans handed to the retirement queue; the descriptor
+  view table's appended, reused, freed and live entries, and malloc's own bytes and blocks in use.
+  The first protocol run's footprint growth sat in the last pair — the view table reached 23.2M
+  entries and host malloc 11,756 MiB in 4.75M blocks over 25 minutes standing in the world, with
+  every live GPU kind flat — so the line carries that attribution by itself (#196; the table's
+  growth is #668's).
+- **Leak or churn:** per kind, live bytes that only grow while the cumulative stopped-shown bytes
+  stay flat is a leak; live bytes that plateau while the cumulative counters grow together is
+  high-water churn. A footprint that grows with no host kind growing points past the host's
+  accounting, at Metal or the driver.
+- **Cost:** every figure is a lock-free read (an atomic counter, a Mach call, a Metal object
+  query); the sampler takes no title lock and walks nothing. The counter updates sit under the
+  locks their data already holds (`memory.rs`'s pool-table lock, `host.rs`'s `RefCell`s, the view
+  table's lock). `BAREMETAL_TRACE_MEMORY` remains the heavier, closer look: it walks and classifies
+  textures, buffers and views once per sample on the title's present path.
+- Tests: `baremetal_gpu::native::memory::tests` (pool-table counts),
+  `baremetal_gpu::native::memwatch::tests` (period and line),
+  `baremetal_gpu::descriptor::tests::view_counts_name_appends_reuses_and_frees`,
+  `baremetal_metal::gfx`'s `residency_set_bytes_names_what_the_sets_hold`.
+
 ## GPU tests run one at a time (#20)
 
 With libtest's default thread count (one per core), `cargo test -p baremetal-gpu` on a 16 GB M1 Pro hung the GPU within about a second: the kernel log showed the test binary at "a high water mark of 80 gpu command queues" after 0.5 s, WindowServer then blocked in the GPU driver for 120 s, and the kernel panicked. Run one test per process, serially, the whole crate passed (659 tests on 28 November) with the GPU healthy, so the hang needs tests in parallel.

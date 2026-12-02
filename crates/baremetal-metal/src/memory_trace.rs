@@ -88,6 +88,35 @@ impl Walk {
     }
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct Mstats {
+    bytes_total: usize,
+    chunks_used: usize,
+    bytes_used: usize,
+    chunks_free: usize,
+    bytes_free: usize,
+}
+
+unsafe extern "C" {
+    fn mstats() -> Mstats;
+}
+
+/// malloc's own counters of every zone.
+fn malloc_stats() -> Mstats {
+    // SAFETY: reads malloc's own counters of every zone.
+    unsafe { mstats() }
+}
+
+/// What malloc holds of every zone, in bytes in use and the blocks holding them, for
+/// `BAREMETAL_MEMWATCH`'s samples (#196). One call to malloc's own counters: no lock of the
+/// caller's is held. The process's first memory-protocol run grew this from 420 MiB to 11,756 MiB
+/// in 4.75M blocks over 25 minutes standing in the world (#196), so it is the line's leak signal.
+pub fn malloc_in_use() -> (u64, u64) {
+    let malloc = malloc_stats();
+    (malloc.bytes_used as u64, malloc.chunks_used as u64)
+}
+
 /// The process's memory as the kernel counts it (`TASK_VM_INFO`: its footprint, what the
 /// compressor or swap holds of it, the GPU's share) and by VM tag (`mach_vm_region_recurse`):
 /// the 8 tags with the most bytes in memory or swapped out, each `tag resident/swapped/dirty MiB`.
@@ -153,19 +182,7 @@ fn task_memory() -> Option<String> {
         .take(8)
         .map(|&(tag, (r, s, d))| format!("{tag} {}/{}/{}", mib(r * page), mib(s * page), mib(d * page)))
         .collect();
-    #[repr(C)]
-    struct Mstats {
-        bytes_total: usize,
-        chunks_used: usize,
-        bytes_used: usize,
-        chunks_free: usize,
-        bytes_free: usize,
-    }
-    unsafe extern "C" {
-        fn mstats() -> Mstats;
-    }
-    // SAFETY: reads malloc's own counters of every zone.
-    let malloc = unsafe { mstats() };
+    let malloc = malloc_stats();
     let crt = &baremetal_core::trace_counters::TITLE_CRT_HEAP;
     Some(format!(
         "footprint {} MiB, compressed or swapped {} MiB, internal {} MiB, external {} MiB, device {} MiB, page {page}; malloc in use {} MiB in {} blocks (the title's C runtime heap {} MiB in {} blocks), held {} MiB; by VM tag (resident/swapped/dirty MiB{walked}): {}",
@@ -205,7 +222,10 @@ fn host_pages() -> Option<(libc::mach_port_t, u64)> {
     })
 }
 
-fn wired_mib() -> Option<u64> {
+/// The system's wired memory in MiB, for `BAREMETAL_MEMWATCH`'s samples (#196): what the GPU
+/// driver and the kernel have pinned, the figure the 16 GB wall (#196, #302) and the exit strand
+/// (#530) are made of. `None` where the kernel statistics cannot be read.
+pub fn wired_mib() -> Option<u64> {
     let (host, page_bytes) = host_pages()?;
     let mut info = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
     let mut count = libc::HOST_VM_INFO64_COUNT;
@@ -271,4 +291,12 @@ fn the_process_memory_line_counts_this_process() {
     let line = task_memory().expect("TASK_VM_INFO of the own task");
     assert!(!line.starts_with("footprint 0 MiB"), "{line}");
     assert!(line.contains("by VM tag"), "{line}");
+}
+
+/// The memwatch line's malloc figure counts this process's zones (#196).
+#[test]
+fn malloc_in_use_counts_this_process() {
+    let (bytes, blocks) = malloc_in_use();
+    assert!(bytes > 0, "this test binary holds some malloc");
+    assert!(blocks > 0, "in some blocks");
 }

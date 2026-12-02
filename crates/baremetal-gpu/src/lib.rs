@@ -87,9 +87,17 @@ mod watch;
 pub use copystat::CountingAlloc;
 #[cfg(windows)]
 pub use host::on_failure;
-/// Wakes and drains the GPU's queued work before the process exits (`baremetal_metal::gfx::stop_gpu`).
+/// Wakes and drains the GPU's queued work before the process exits (`baremetal_metal::gfx::stop_gpu`),
+/// then stops the `BAREMETAL_MEMWATCH` sampler, whose final line lands beside the drain's own (#196).
 #[cfg(target_os = "macos")]
-pub use baremetal_metal::gfx::stop_gpu;
+pub fn stop_gpu(
+    wait: std::time::Duration,
+    longest: std::time::Duration,
+) -> (usize, usize) {
+    let drained = baremetal_metal::gfx::stop_gpu(wait, longest);
+    native::memwatch::stop();
+    drained
+}
 /// Writes the pipelines still queued for the archives before the process exits
 /// (`baremetal_metal::save_pipeline_archives`, #217).
 #[cfg(target_os = "macos")]
