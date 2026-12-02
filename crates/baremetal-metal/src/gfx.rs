@@ -236,6 +236,19 @@ impl<'a> Order<'a> {
 
 type Ordering<'a> = Option<&'a Order<'a>>;
 
+/// A clear or copy reaches attachments outside the dispatch's shader bindings.
+fn isolates_clear_blit_wave(pass: &Pass<'_, Metal>) -> bool {
+    match pass {
+        Pass::Blit(_) | Pass::ClearColorRects { .. } => true,
+        Pass::Render(rp) => rp.draws.is_empty()
+            && (rp.color.iter().any(|target| target.clear.is_some())
+                || rp.depth.as_ref().is_some_and(|target| {
+                    target.clear.is_some() || target.clear_stencil.is_some()
+                })),
+        Pass::Compute(_) | Pass::Ambient(_) | Pass::Upscale(_) => false,
+    }
+}
+
 /// `IRDescriptorTableEntry`: `{ gpuVA, textureViewID, metadata }`.
 const ENTRY: usize = 24;
 
@@ -2649,6 +2662,8 @@ impl GraphicsBackend for Metal {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let order = order.as_ref();
+        let isolate_clear_blit = set_on_queue && fence_on_barrier
+            && baremetal_core::switch_on!(baremetal_core::switches::FENCE_CLEAR_BLIT_WAVES);
         // A pass that cannot be encoded must not take the submission's fence signals and
         // bottom-of-pipe value writes with it: the title's compute queues wait for those writes,
         // and a lost one is `Unsignaled CrossQueueBarrier` (the title then dies). The failing pass
@@ -2704,7 +2719,8 @@ impl GraphicsBackend for Metal {
             }
             // D3D12 keeps draws to the same render target in order without a barrier, so
             // consecutive render passes never share an unchained wave under FENCE_ON_BARRIER=1.
-            let barrier_before = match pass {
+            let isolated = isolate_clear_blit && isolates_clear_blit_wave(pass);
+            let barrier_before = isolated || match pass {
                 Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before),
                 Pass::Render(rp) => rp.barrier_before || wave_has_render,
                 Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
@@ -2758,6 +2774,10 @@ impl GraphicsBackend for Metal {
             };
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
+            }
+            if isolated && let Some(order) = order {
+                order.barrier();
+                wave_has_render = false;
             }
             if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_)) {
                 wave_has_render = false;
@@ -6767,6 +6787,28 @@ mod owed_tests {
     use super::*;
     use crate::backend::ComputeBackend;
     use crate::mem::{Region, page_size};
+
+    #[test]
+    fn isolated_clears_publish_their_fences_to_the_next_wave() {
+        let m = Metal::new().unwrap();
+        let target = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
+        let clear = Pass::Render(RenderPass {
+            color: vec![ColorTarget { texture: &target, clear: Some([0.0; 4]) }],
+            depth: None,
+            draws: vec![],
+            barrier_before: false,
+        });
+        assert!(isolates_clear_blit_wave(&clear));
+        assert!(isolates_clear_blit_wave(&Pass::Blit(vec![])));
+        assert!(!isolates_clear_blit_wave(&Pass::Compute(&[])));
+        let order = Order::new(&m.dev, true);
+        let fence = m.dev.newFence().unwrap();
+        let ptr = Retained::as_ptr(&fence);
+        order.curr_wave.borrow_mut().push(fence);
+        order.barrier();
+        assert!(order.prev_wave.borrow().iter().any(|f| Retained::as_ptr(f) == ptr));
+        assert!(order.curr_wave.borrow().is_empty());
+    }
 
     /// `BAREMETAL_PASS_TIMING`: each pass of a submission is timed on the GPU and kept under its key;
     /// a pass that writes 64 MiB takes longer than ones of a few bytes.
