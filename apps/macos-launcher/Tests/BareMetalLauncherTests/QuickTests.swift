@@ -44,6 +44,9 @@ final class QuickTests: XCTestCase {
     func testPinnedSwitchesPersistAndDoNotChangePreset() throws {
         let older = try JSONDecoder().decode(SettingsData.self, from: Data(#"{"presetID":"play"}"#.utf8))
         XCTAssertEqual(older.pinnedSwitches, [])
+        let doubled = try JSONDecoder().decode(SettingsData.self, from: Data(
+            #"{"pinnedSwitches":["BAREMETAL_B","BAREMETAL_A","BAREMETAL_B"]}"#.utf8))
+        XCTAssertEqual(doubled.pinnedSwitches, ["BAREMETAL_B", "BAREMETAL_A"])
 
         let store = SettingsStore(persisting: false)
         XCTAssertEqual(store.data.presetID, "play")

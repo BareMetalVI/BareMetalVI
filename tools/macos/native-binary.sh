@@ -108,14 +108,22 @@ launcher_resolve_icon() (
 )
 
 launcher_compile_default_icon() (
-  local bin="$1" root icon_src cache stamp fingerprint scratch
+  local bin="$1" root icon_src cache stamp fingerprint scratch actool failed attempt
   root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd) || return 1
   icon_src="$root/apps/macos-launcher/baremetal.icon"
   [[ -d "$icon_src" ]] || return 1
-  xcrun --find actool >/dev/null 2>&1 || return 1
+  actool=$(xcrun --find actool 2>/dev/null) || return 1
   cache="${bin}.default-icon"
   stamp="$cache/sha256"
-  fingerprint=$(find "$icon_src" -type f | LC_ALL=C sort | xargs /usr/bin/shasum -a 256 | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}') || return 1
+  failed="$cache/failed"
+  # NUL-separated and relative, so spaces in the checkout path neither split names nor
+  # change the fingerprint.
+  fingerprint=$(cd "$icon_src" && find . -type f -print0 | LC_ALL=C sort -z |
+    xargs -0 /usr/bin/shasum -a 256 | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}') || return 1
+  [[ -n "$fingerprint" ]] || return 1
+  # An actool that cannot compile this icon is not asked again until the icon or actool changes.
+  attempt="$fingerprint $(/usr/bin/stat -f %m "$actool" 2>/dev/null)"
+  [[ -f "$failed" && "$(cat "$failed" 2>/dev/null)" == "$attempt" ]] && return 1
   if [[ ! -f "$cache/Assets.car" || ! -f "$cache/baremetal.icns" || ! -f "$stamp" || "$(cat "$stamp" 2>/dev/null)" != "$fingerprint" ]]; then
     scratch=$(mktemp -d "$(dirname "$bin")/.default-icon.XXXXXX") || return 1
     trap 'rm -rf "$scratch"' EXIT
@@ -131,7 +139,11 @@ launcher_compile_default_icon() (
       mkdir -p "$cache" &&
       mv -f "$scratch/Assets.car" "$cache/Assets.car" &&
       mv -f "$scratch/baremetal.icns" "$cache/baremetal.icns" &&
-      printf '%s\n' "$fingerprint" > "$stamp" || return 1
+      printf '%s\n' "$fingerprint" > "$stamp" &&
+      rm -f "$failed" || {
+      mkdir -p "$cache" && printf '%s\n' "$attempt" > "$failed"
+      return 1
+    }
   fi
   printf '%s\n' "$cache"
 )

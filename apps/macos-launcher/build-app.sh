@@ -30,17 +30,27 @@ cp "$bin" "$app/Contents/MacOS/BareMetalLauncher"
 # Remove SwiftPM's debug map, which records absolute paths to intermediate object files.
 /usr/bin/strip -S "$app/Contents/MacOS/BareMetalLauncher"
 cp -R "$here/presets" "$app/Contents/Resources/presets"
+# The app icon is best effort: an actool too old for Icon Composer's .icon format leaves the
+# launcher without it rather than failing the build.
+icon_ok=0
 if [[ -d "$here/baremetal.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
+  icon_log=$(mktemp "${TMPDIR:-/tmp}/baremetal-icon-log.XXXXXX")
   partial_plist=$(mktemp "${TMPDIR:-/tmp}/baremetal-icon-plist.XXXXXX")
-  xcrun actool "$here/baremetal.icon" \
+  if xcrun actool "$here/baremetal.icon" \
     --compile "$app/Contents/Resources" \
     --output-format human-readable-text --errors \
     --output-partial-info-plist "$partial_plist" \
     --app-icon baremetal --include-all-app-icons \
     --enable-on-demand-resources NO \
     --development-region en --target-device mac \
-    --minimum-deployment-target 14.0 --platform macosx >/dev/null
-  rm -f "$partial_plist"
+    --minimum-deployment-target 14.0 --platform macosx >"$icon_log" 2>&1 &&
+    [[ -f "$app/Contents/Resources/Assets.car" ]]; then
+    icon_ok=1
+  else
+    echo "Could not compile the app icon; building without it. actool said:" >&2
+    sed 's/^/  /' "$icon_log" >&2
+  fi
+  rm -f "$partial_plist" "$icon_log"
 fi
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -53,10 +63,6 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <string>BareMetalVI Launcher</string>
   <key>CFBundleExecutable</key>
   <string>BareMetalLauncher</string>
-  <key>CFBundleIconFile</key>
-  <string>baremetal</string>
-  <key>CFBundleIconName</key>
-  <string>baremetal</string>
   <key>CFBundleIdentifier</key>
   <string>dev.baremetal.launcher</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -76,5 +82,9 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+if (( icon_ok )); then
+  /usr/bin/plutil -insert CFBundleIconFile -string baremetal "$app/Contents/Info.plist"
+  /usr/bin/plutil -insert CFBundleIconName -string baremetal "$app/Contents/Info.plist"
+fi
 /usr/bin/codesign --force --sign - "$app" >/dev/null 2>&1
 echo "Built $app"

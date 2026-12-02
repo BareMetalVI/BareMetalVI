@@ -9,8 +9,13 @@ struct HomeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var drawerOpen = false
     @State private var drawerTab = DrawerTab.live
+    /// The user's show/hide choice; nil follows the preset and the pinned switches.
+    @State private var quickChoice: Bool?
 
-    private var quickOpen: Bool { model.activePreset == nil || model.activePreset?.id == "debug" }
+    private var quickOpen: Bool {
+        quickChoice ?? (model.activePreset == nil || model.activePreset?.id == "debug"
+            || !model.settings.data.pinnedSwitches.isEmpty)
+    }
 
     init(drawerOpen: Bool = false, drawerTab: DrawerTab = .live) {
         _drawerOpen = State(initialValue: drawerOpen)
@@ -77,6 +82,13 @@ struct HomeView: View {
             }
             StageToolbarButton(title: "Settings", symbol: "gearshape") {
                 model.settingsPage = .general
+            }
+            StageToolbarToggle(
+                symbol: "sidebar.right",
+                help: quickOpen ? "Hide quick settings" : "Show quick settings",
+                active: quickOpen
+            ) {
+                quickChoice = !quickOpen
             }
         }
         .disabled(model.needsGameFolder)
@@ -337,7 +349,7 @@ struct PresetDropdown: View {
         let active = model.activePreset
         let activeSymbol = active?.symbol ?? "slider.horizontal.below.square.and.square.filled"
         let activeTitle = active?.name ?? "Custom"
-        let activeHelp = active.map(presetHelp) ?? "Your own settings and switches."
+        let activeHelp = active.map(presetHelp) ?? "Your own switches: Custom opens the full switch list."
 
         HStack(spacing: 8) {
             Image(systemName: activeSymbol)
@@ -368,6 +380,7 @@ struct PresetDropdown: View {
                     set: { id in
                         if id == "custom" {
                             settings.markCustom()
+                            model.settingsPage = .switches
                         } else if let preset = model.availablePresets.first(where: { $0.id == id }) {
                             settings.apply(preset)
                         }

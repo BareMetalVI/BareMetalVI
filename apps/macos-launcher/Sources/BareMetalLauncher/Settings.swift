@@ -129,7 +129,9 @@ struct SettingsData: Codable {
         cacheDirectory = try c.decodeIfPresent(String.self, forKey: .cacheDirectory)
         presetID = try c.decodeIfPresent(String.self, forKey: .presetID) ?? d.presetID
         switchValues = try c.decodeIfPresent([String: String].self, forKey: .switchValues) ?? [:]
-        pinnedSwitches = try c.decodeIfPresent([String].self, forKey: .pinnedSwitches) ?? []
+        var seenPins = Set<String>()
+        pinnedSwitches = (try c.decodeIfPresent([String].self, forKey: .pinnedSwitches) ?? [])
+            .filter { seenPins.insert($0).inserted }
         userPresets = (try? c.decodeIfPresent([LauncherPreset].self, forKey: .userPresets)) ?? []
         quick = (try? c.decodeIfPresent(QuickSettings.self, forKey: .quick)) ?? d.quick
         theme = try c.decodeIfPresent(String.self, forKey: .theme) ?? d.theme

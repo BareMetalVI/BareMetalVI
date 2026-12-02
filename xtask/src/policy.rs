@@ -73,7 +73,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("tools/swizzle/gen_xor_tables.py", "script that generates the swizzle tables"),
     ("tools/swizzle/xor_reference.py", "reference model for the swizzle tests"),
     (
-        "apps/macos-launcher/baremetal.icon/Assets/Unknown.png",
+        "apps/macos-launcher/baremetal.icon/Assets/baremetal.png",
         "original BareMetalVI app icon artwork (anvil + hammer + VI)",
     ),
 ];

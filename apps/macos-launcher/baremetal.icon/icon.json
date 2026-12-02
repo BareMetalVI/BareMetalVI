@@ -8,8 +8,8 @@
         {
           "fill" : "none",
           "glass" : true,
-          "image-name" : "Unknown.png",
-          "name" : "Unknown",
+          "image-name" : "baremetal.png",
+          "name" : "baremetal",
           "position" : {
             "scale" : 1.15,
             "translation-in-points" : [
