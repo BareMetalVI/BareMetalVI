@@ -31,6 +31,8 @@ workspace = true
 # The Metal implementation of the backend traits; the native host is generic over them.
 [target.'cfg(target_os = "macos")'.dependencies]
 baremetal-metal = { path = "../baremetal-metal" }
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
 baremetal-platform.workspace = true
 
 [target.'cfg(windows)'.dependencies]
