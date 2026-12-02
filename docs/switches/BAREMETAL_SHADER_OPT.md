@@ -9,6 +9,7 @@
 | 8192 | A wave64 compute group of one console wave (33 to 64 threads) that uses LDS and no atomic is translated both in lockstep and as before, and the lockstep program is kept where it writes strictly fewer group barriers. On a 32-lane host the fast path runs the wave as two host waves that meet at group barriers with UAV fences; lockstep, already the translation of such programs when the fast path refuses them, needs fewer for some programs and more for others. On a 21,571-program corpus it is kept for 47 programs: group barriers 2,769 → 1,794, fences 1,571 → 586, branches +1.5%. Where lockstep refuses or has as many barriers or more, the output is as before. | #745 (B3.3). |
 | 1024 | Simplify min/max and legacy multiply using known operands. Keep the ordinary behavior for signed-zero ties and values whose treatment depends on the host's denormal mode. | Halfwave's `fast_math`, restricted to the semantics of this lowering. |
 | 2048 | Fold a constant flush and bypass a second flush on a value already known to have no denormals. | Halfwave's `fast_flush`. |
+| 32768 | Saturate float-to-i32 and float-to-u32 conversions. Check the range before casting so an exceptional input cannot make a later store disappear. | #679 |
 
 These bits preserve the ordinary lowering's inputs, outputs, and lane selection. Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
 

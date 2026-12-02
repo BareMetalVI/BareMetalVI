@@ -12656,7 +12656,11 @@ impl<'a> Lower<'a> {
                 } else {
                     Cast::FpToSi
                 };
-                let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
+                let mut r = if shader_opt::on(shader_opt::SATURATING_CASTS) {
+                    self.saturating_float_cast(op, a)
+                } else {
+                    self.s.m.cast(c, op, a, self.s.t.i32)
+                };
                 if floor {
                     // These saturate a NaN by its sign (measured on RDNA2).
                     let xi = self.as_int(x);

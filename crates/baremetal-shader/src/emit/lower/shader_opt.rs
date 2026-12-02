@@ -27,7 +27,7 @@
 //! program.
 
 use super::{Lower, Tail};
-use crate::emit::bitcode::{Attr, Bin, V};
+use crate::emit::bitcode::{Attr, Bin, Cast, V, pred};
 use crate::ir::Program;
 use crate::native::{NativeProgram, StageIo};
 
@@ -37,6 +37,8 @@ pub(super) const WIDE_LOADS: u32 = 64;
 pub(super) const QUAD_SWAP: u32 = 128;
 /// The bit of one wave in lockstep first.
 pub(super) const LOCKSTEP_FIRST: u32 = 8192;
+/// Keep out-of-range floats away from LLVM integer casts.
+pub(super) const SATURATING_CASTS: u32 = 32768;
 
 /// Whether `emit_kept` also translates `p` in lockstep, to keep the one of fewer group barriers
 /// (bit 8192): wave64 compute
@@ -132,6 +134,36 @@ pub(super) fn swizzle_pattern(offset: u32) -> Option<u8> {
 }
 
 impl Lower<'_> {
+    /// Convert only floats in the representable interval. Ordered comparisons make
+    /// a NaN take the zero path. The caller handles the sign rule for rounded casts.
+    pub(super) fn saturating_float_cast(&mut self, op: Cast, value: V) -> V {
+        let (lo, hi, signed) = match op {
+            Cast::FpToSi => (-2_147_483_648.0f32, 2_147_483_648.0f32, true),
+            Cast::FpToUi => (0.0, 4_294_967_296.0, false),
+            _ => unreachable!(),
+        };
+        let m = &mut self.s.m;
+        let c = self.cur;
+        let lower = m.f32(lo.to_bits());
+        let upper = m.f32(hi.to_bits());
+        let above_low = m.cmp(c, pred::OGE, value, lower);
+        let below_high = m.cmp(c, pred::OLT, value, upper);
+        let valid = m.bin(c, Bin::And, above_low, below_high);
+        let zero = m.f32(0);
+        let safe = m.select(c, valid, value, zero);
+        let converted = m.cast(c, op, safe, self.s.t.i32);
+        let too_high = m.cmp(c, pred::OGE, value, upper);
+        let max = m.i32(if signed { i32::MAX as u32 } else { u32::MAX });
+        let result = m.select(c, too_high, max, converted);
+        if signed {
+            let too_low = m.cmp(c, pred::OLT, value, lower);
+            let min = m.i32(i32::MIN as u32);
+            m.select(c, too_low, min, result)
+        } else {
+            result
+        }
+    }
+
     /// `x` of the quad lane `pattern` names for this lane, as one quad operation or none, where
     /// bit 128 is set and the pattern has a [`QuadForm`]; else `None`, and the caller reads as
     /// before. Exact: quad lane `n XOR 1` is across X from `n`, `n XOR 2` across Y (D3D's quad:
