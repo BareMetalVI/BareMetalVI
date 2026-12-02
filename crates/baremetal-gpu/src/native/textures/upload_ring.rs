@@ -8,18 +8,16 @@ impl Title<Metal> {
             return;
         }
         self.sync_apply_with(prepared, |metal, t, levels| {
-            if t.last.is_none()
-                && t.uploads == 0
-                && !t.gpu_written
+            if !t.gpu_written
                 && !t.info.render_target()
                 && t.info.flags & UNORDERED_ACCESS == 0
-                && levels.iter().all(|level| level.rows.is_none())
             {
                 let uploads: Vec<_> = levels
                     .iter()
                     .map(|level| TextureUpload {
                         mip: level.mip,
                         slice: level.slice,
+                        rows: level.rows.clone(),
                         bytes: &level.texels,
                         row_pitch: level.row,
                         slice_pitch: level.slice_pitch,

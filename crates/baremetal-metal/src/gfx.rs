@@ -587,7 +587,7 @@ impl Drop for Heap {
 }
 
 pub struct Texture {
-    pub(crate) upload_birth: Option<u64>,
+    pub(crate) staged_upload: bool,
     pub(crate) tex: Retained<ProtocolObject<dyn MTLTexture>>,
     /// What the pixels are as Metal reads them: sizes the CPU transfers' bounds check.
     pub(crate) format: Format,
@@ -1827,10 +1827,6 @@ fn emit_scoped_ranges(
 }
 
 impl ResourceBackend for Metal {
-    fn texture_uploads_ready(&self) -> bool {
-        self.poll_texture_uploads()
-    }
-
     type Texture = Texture;
     type Sampler = Sampler;
 
@@ -2144,8 +2140,8 @@ impl ResourceBackend for Metal {
             .dev
             .newTextureWithDescriptor(&td)
             .ok_or("newTextureWithDescriptor failed")?;
-        let upload_birth = self.upload_birth(!d.render_target && !d.unordered_access && !d.format.is_depth());
-        Ok(Texture { tex, upload_birth, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        let staged_upload = !d.render_target && !d.unordered_access && !d.format.is_depth();
+        Ok(Texture { tex, staged_upload, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
@@ -2308,7 +2304,7 @@ impl ResourceBackend for Metal {
             views.insert(key, tex.clone());
             tex
         };
-        Ok(Texture { tex, upload_birth: None, format: title_format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, staged_upload: false, format: title_format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn is_texture_view_of(&self, view: &Texture, texture: &Texture) -> bool {
@@ -2351,7 +2347,7 @@ impl ResourceBackend for Metal {
             .buf
             .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
             .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
-        Ok(Texture { tex, upload_birth: None, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, staged_upload: false, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn linear_alignment(&self, f: Format) -> usize {
@@ -2373,7 +2369,7 @@ impl ResourceBackend for Metal {
             (t.tex.height() >> mip).max(1),
             (t.tex.depth() >> mip).max(1),
         );
-        self.wait_texture_uploads(Some(t));
+        self.wait_texture_uploads(t);
         if !transfer_fits("upload_texture", t, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
             return;
         }
@@ -2405,7 +2401,7 @@ impl ResourceBackend for Metal {
         &self, t: &Texture, (mip, slice): (usize, usize),
         rows: std::ops::Range<usize>, data: &[u8], row_pitch: usize,
     ) {
-        self.wait_texture_uploads(Some(t));
+        self.wait_texture_uploads(t);
         let width = (t.tex.width() >> mip).max(1);
         let height = (t.tex.height() >> mip).max(1);
         let block = t.format.block().0;
@@ -2442,7 +2438,7 @@ impl ResourceBackend for Metal {
             (t.tex.height() >> mip).max(1),
             (t.tex.depth() >> mip).max(1),
         );
-        self.wait_texture_uploads(Some(t));
+        self.wait_texture_uploads(t);
         if !transfer_fits("read_texture", t, mip, [w, h, d], row_pitch, slice_pitch, out.len()) {
             return;
         }
@@ -2565,10 +2561,6 @@ impl GraphicsBackend for Metal {
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
-        if !work.passes.is_empty() {
-            self.wait_texture_uploads(None);
-            self.note_texture_use();
-        }
         self.let_go_of_done();
         self.log_gate_stats();
         if self.trace_fails {
@@ -2632,6 +2624,9 @@ impl GraphicsBackend for Metal {
         // its next command buffer must follow (#478); until then the count is 0, no wait.
         if !set_on_queue && queue.3.get() > 0 {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+        }
+        if !work.passes.is_empty() {
+            self.encode_texture_upload_prefix(&cb, queue, set_on_queue, !work.waits.is_empty());
         }
         let order = order.as_ref();
         // A pass that cannot be encoded must not take the submission's fence signals and
@@ -2771,7 +2766,7 @@ impl GraphicsBackend for Metal {
                     let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
                     (format!("{label} piece {piece} | {enc}"), std::mem::take(&mut *self.trace_args.borrow_mut()))
                 });
-                let piece_owed = self.commit_piece(queue, &cb, owed, piece, tinfo);
+                let piece_owed = self.commit_piece(queue, &cb, owed, piece, tinfo, !work.waits.is_empty());
                 first = n + 1;
                 cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
                     Ok(cb) => {
@@ -2876,7 +2871,7 @@ impl GraphicsBackend for Metal {
             Owed::of(events, &work.passes[first..], work.signals.len())
         };
         let owed = std::sync::Arc::new(owed);
-        flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+        flights().push_back(Flight { serial, explicit_wait: !work.waits.is_empty(), queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
         // Diagnostics (`BAREMETAL_TRACE_INDIRECT_GPU`): the group counts of indirect dispatches as
         // the GPU left them, read when the command buffer completes, by pipeline name.
         let indirect_dispatches: Vec<(String, usize)> = match indirect_trace() {
@@ -3179,6 +3174,7 @@ impl Metal {
         owed: Owed,
         piece: u64,
         tinfo: Option<(String, Vec<(String, usize, usize)>)>,
+        explicit_wait: bool,
     ) -> std::sync::Arc<Owed> {
         let owed = std::sync::Arc::new(owed);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3198,7 +3194,7 @@ impl Metal {
         } else {
             cb
         };
-        flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+        flights().push_back(Flight { serial, explicit_wait, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
         self.trace_commit(serial, queue_id, &format!("piece {piece}"));
         let trace = self.trace_fails;
         let tinfo = tinfo.map(|(d, args)| {
@@ -3758,6 +3754,7 @@ unsafe impl Sync for Owed {}
 /// A command buffer committed and not yet reported on by Metal: its queue, when, what it owes.
 struct Flight {
     serial: u64,
+    explicit_wait: bool,
     queue: usize,
     since: std::time::Instant,
     owed: std::sync::Arc<Owed>,
@@ -3775,6 +3772,14 @@ pub(crate) static FLIGHTS_IN_TESTS: std::sync::RwLock<()> = std::sync::RwLock::n
 static FLIGHTS: std::sync::Mutex<std::collections::VecDeque<Flight>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static FAILURES: std::sync::Mutex<Vec<(usize, u64, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+static LOST_TEXTURE_READERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn can_prefix_texture_upload(ordered_queue: Option<usize>) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    let active = flights();
+    !LOST_TEXTURE_READERS.load(Acquire) && active.iter().all(|flight| Some(flight.queue) == ordered_queue && !flight.explicit_wait)
+}
 
 fn flights() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Flight>> {
     FLIGHTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -3902,6 +3907,9 @@ fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: std::time::
                 || failures.iter().any(|(q, s, at)| *q == f.queue && f.serial < *s && at.elapsed() >= behind_a_failure)
         };
         let (lost, kept): (Vec<Flight>, Vec<Flight>) = flying.drain(..).partition(is_lost);
+        if !lost.is_empty() {
+            LOST_TEXTURE_READERS.store(true, std::sync::atomic::Ordering::Release);
+        }
         *flying = kept.into();
         lost
     };
@@ -5302,7 +5310,7 @@ impl Metal {
             td.setHeight(max_height);
         }
         let scratch = Texture {
-            upload_birth: None,
+            staged_upload: false,
             tex: self.dev.newTextureWithDescriptor(&td).ok_or("no rectangular clear texture")?,
             format: target.format,
             target_layers: 1,
@@ -7462,7 +7470,7 @@ mod owed_tests {
         unsafe { std::ptr::write_bytes(region.ptr, 0xEE, 16) };
         let q = m.create_queue().unwrap();
         let cb = m.new_command_buffer(&q).unwrap();
-        let owed = m.commit_piece(&q, &cb, Owed::of(vec![], &[], 0), 1, None);
+        let owed = m.commit_piece(&q, &cb, Owed::of(vec![], &[], 0), 1, None, false);
         owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }], Vec::new());
         cb.waitUntilCompleted();
         // The handler raises the flag before it pays: wait for the bytes.
@@ -7807,7 +7815,7 @@ mod heap_set_tests {
         // A command buffer that may read the entry is committed and not yet done.
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
-        flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed });
+        flights().push_back(Flight { serial, explicit_wait: false, queue: 0, since: std::time::Instant::now(), owed });
         drop(texture);
         m.clear_entry(&heap, 0);
         m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
@@ -8322,7 +8330,7 @@ mod heap_set_tests {
         m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
-        flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed });
+        flights().push_back(Flight { serial, explicit_wait: false, queue: 0, since: std::time::Instant::now(), owed });
         drop(buf);
         m.clear_entry(&heap, 0);
         m.flush_heap(&heap);
@@ -8530,7 +8538,7 @@ mod heap_set_tests {
             let requests_before = m.residency_counts().requests;
             let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
-            flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed });
+            flights().push_back(Flight { serial, explicit_wait: false, queue: 0, since: std::time::Instant::now(), owed });
 
             // Overwrite slot 0 with a raw buffer entry while `buf` remains in slot 1: membership
             // does not change (`!dirty`), only `views_dirty` is set.
@@ -8569,7 +8577,7 @@ mod heap_set_tests {
 
             let serial2 = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let owed2 = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
-            flights().push_back(Flight { serial: serial2, queue: 0, since: std::time::Instant::now(), owed: owed2 });
+            flights().push_back(Flight { serial: serial2, explicit_wait: false, queue: 0, since: std::time::Instant::now(), owed: owed2 });
 
             let requests_before2 = m.residency_counts().requests;
             assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 48, Format::Rgba32Uint, true));
@@ -8617,7 +8625,7 @@ mod heap_set_tests {
         if let Some((ev, raw)) = gate.encode_wait(1) {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
         }
-        let _owed = m.commit_piece(&q, &cb, Owed::of(Vec::new(), &[], 0), 1, None);
+        let _owed = m.commit_piece(&q, &cb, Owed::of(Vec::new(), &[], 0), 1, None, false);
         assert_eq!(set.allocationCount(), 3);
 
         drop(heap);
@@ -8657,7 +8665,7 @@ mod heap_set_tests {
 
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
-        flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed });
+        flights().push_back(Flight { serial, explicit_wait: false, queue: 0, since: std::time::Instant::now(), owed });
         drop(heap1);
         assert_eq!(set1.allocationCount(), 2);
         drop(m1);

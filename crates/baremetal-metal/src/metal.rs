@@ -95,8 +95,8 @@ pub struct Metal {
     /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
     /// elements share one texture buffer (`write_typed_buffer`).
     pub(crate) texbuf_window: bool,
-    pub(crate) texture_use_generation: std::cell::Cell<u64>,
     pub(crate) texture_upload_ring: std::cell::RefCell<Option<crate::texture_upload::Ring>>,
+    pub(crate) texture_present_reads: std::cell::RefCell<Vec<crate::texture_upload::PresentRead>>,
 }
 
 /// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
@@ -612,8 +612,8 @@ impl Metal {
             samplers: Default::default(),
             default_depth,
             texbuf_window,
-            texture_use_generation: Default::default(),
             texture_upload_ring: Default::default(),
+            texture_present_reads: Default::default(),
         })
     }
 
