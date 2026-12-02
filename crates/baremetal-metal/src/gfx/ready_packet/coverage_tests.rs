@@ -740,24 +740,28 @@ fn staged_uploads_match_ordered_and_worker_consumers() {
         return;
     }
     let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+    const WIDTH: usize = 512;
+    const ROW: usize = WIDTH * 4;
+    const ROWS: usize = 66;
+    const IMAGE: usize = ROW * ROWS;
     let mut results = Vec::new();
     for worker in [false, true] {
         let queue = metal.create_queue().unwrap();
         let source = metal
-            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 64, 4))
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, WIDTH as u32, ROWS as u32))
             .unwrap();
-        let (output, at) = metal.host_buffer(1024).unwrap();
+        let (output, at) = metal.host_buffer(IMAGE).unwrap();
         let done = metal.create_fence(0).unwrap();
-        let initial = vec![23; 1024];
-        metal.upload_texture(&source, 0, 0, &initial, 256, 0);
+        let initial = vec![23; IMAGE];
+        metal.upload_texture(&source, 0, 0, &initial, ROW, 0);
         assert!(metal.stage_texture_upload(
             &source,
             &[TextureUpload {
                 mip: 0,
                 slice: 0,
-                rows: Some(1..3),
-                bytes: &[174; 512],
-                row_pitch: 256,
+                rows: Some(1..ROWS - 1),
+                bytes: &vec![174; (ROWS - 2) * ROW],
+                row_pitch: ROW,
                 slice_pitch: 0,
             }]
         ));
@@ -772,11 +776,11 @@ fn staged_uploads_match_ordered_and_worker_consumers() {
             src_mip: 0,
             src_slice: 0,
             src_origin: [0; 3],
-            size: [64, 4, 1],
+            size: [WIDTH, ROWS, 1],
             dst: (&output, at),
-            len: 1024,
-            row_pitch: 256,
-            slice_pitch: 1024,
+            len: IMAGE,
+            row_pitch: ROW,
+            slice_pitch: IMAGE,
         }])];
         let work = PassSubmission {
             passes: &passes,
@@ -821,10 +825,10 @@ fn staged_uploads_match_ordered_and_worker_consumers() {
             std::thread::yield_now();
         }
         // SAFETY: the shared output is initialized and its writing command buffer has completed.
-        results.push(unsafe { std::slice::from_raw_parts(at, 1024) }.to_vec());
+        results.push(unsafe { std::slice::from_raw_parts(at, IMAGE) }.to_vec());
     }
     assert_eq!(results[0], results[1]);
-    let mut expected = vec![23; 1024];
-    expected[256..768].fill(174);
+    let mut expected = vec![23; IMAGE];
+    expected[ROW..IMAGE - ROW].fill(174);
     assert_eq!(results[0], expected);
 }

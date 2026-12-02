@@ -747,9 +747,9 @@ mod tests {
             row_pitch: 256,
             slice_pitch: 0,
         };
-        assert!(metal.stage_texture_upload(&old, std::slice::from_ref(&upload)));
+        assert!(metal.stage_texture_upload_with(&old, std::slice::from_ref(&upload), Mode::On, 0));
         let first = metal.capture_upload_prefix().unwrap();
-        assert!(metal.stage_texture_upload(&new, std::slice::from_ref(&upload)));
+        assert!(metal.stage_texture_upload_with(&new, std::slice::from_ref(&upload), Mode::On, 0));
         let queue = metal.create_queue().unwrap();
         let cb = queue.0.commandBuffer().unwrap();
         first.encode(&cb, &queue, false, false);
@@ -811,12 +811,12 @@ mod tests {
         let uploads = std::slice::from_ref(&upload);
         for mode in [Mode::On, Mode::Check] {
             assert!(!metal.stage_texture_upload_with(&texture, uploads, mode, 65));
-            assert!(metal.texture_upload_ring.borrow().is_none());
+            assert!(metal.texture_upload_ring.lock().unwrap().is_none());
         }
 
         assert!(!metal.stage_texture_upload_with(&texture, uploads, Mode::Check, 64));
         {
-            let mut state = metal.texture_upload_ring.borrow_mut();
+            let mut state = metal.texture_upload_ring.lock().unwrap();
             let ring = state.as_mut().expect("check staged at the cutoff");
             assert!(ring.has_pending());
             ring.check_pending();
@@ -930,7 +930,7 @@ mod tests {
                         let cb = queue.0.commandBuffer().unwrap();
                         let previous = metal
                             .texture_upload_ring
-                            .borrow()
+                            .lock().unwrap()
                             .as_ref()
                             .map_or(0, |r| r.last);
                         let started = std::time::Instant::now();
@@ -950,7 +950,9 @@ mod tests {
                                 metal.upload_texture_rows(texture, (0, 0), rows, bytes, ROW);
                             }
                         }
-                        metal.encode_texture_upload_prefix(&cb, &queue, queue.1.get(), false);
+                        if let Some(prefix) = metal.capture_upload_prefix() {
+                            prefix.encode(&cb, &queue, queue.1.get(), false);
+                        }
                         let elapsed = started.elapsed().as_nanos();
                         cb.commit();
                         cb.waitUntilCompleted();
@@ -961,7 +963,7 @@ mod tests {
                             cb.error()
                         );
                         if staged {
-                            let mut ring = metal.texture_upload_ring.borrow_mut();
+                            let mut ring = metal.texture_upload_ring.lock().unwrap();
                             let ring = ring.as_mut().unwrap();
                             ring.retire(true, Mode::On);
                             assert_eq!(ring.last, previous + 1, "the prefix was encoded");
