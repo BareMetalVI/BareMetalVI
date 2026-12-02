@@ -18,7 +18,7 @@ super::switches! {
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
-        "Promotes title threads to user-interactive QoS: frame = main and present threads; all or 1 = also workers";
+        "Interactive QoS: frame = main, present threads; all or 1 = also workers; submit = submit thread (#50, until 2026-12-16)";
 
     // App
     ALLOW_SERIES_X_LOW_MEMORY: Bool = "off", App, Stable, OnlyOne,

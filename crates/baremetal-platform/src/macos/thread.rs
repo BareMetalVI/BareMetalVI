@@ -152,6 +152,31 @@ pub fn promote_worker_thread() {
     apply_worker_thread_qos_for(super::TitleQos::configured());
 }
 
+/// Applies `mode` to the host's "baremetal submit" thread: only `submit` promotes it (#50).
+pub fn apply_submit_thread_qos_for(mode: super::TitleQos) -> bool {
+    let promote = mode == super::TitleQos::Submit;
+    if promote {
+        set_user_interactive();
+    }
+    promote
+}
+
+/// Promotes the calling submit thread once when `BAREMETAL_TITLE_QOS=submit` (#50), and says so
+/// in the log with the class the thread reads back.
+pub fn promote_submit_thread() {
+    thread_local! {
+        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    DONE.with(|done| {
+        if !done.replace(true) && apply_submit_thread_qos_for(super::TitleQos::configured()) {
+            eprintln!(
+                "baremetal: submit thread QoS {:#x} (BAREMETAL_TITLE_QOS=submit, #50)",
+                current_qos_class()
+            );
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

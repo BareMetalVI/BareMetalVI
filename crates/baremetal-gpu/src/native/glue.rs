@@ -1718,6 +1718,7 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
             let capacity = if lookahead_frame() { 1024 } else { SUBMIT_QUEUE };
             Fifo::spawn("baremetal submit", capacity, |Queued(job)| {
                 ON_SUBMIT_THREAD.with(|on| on.set(true));
+                baremetal_platform::thread::promote_submit_thread();
                 let _busy = Timer::new(Metric::SubmitBusy);
                 let kind = job.kind();
                 // A dead thread would leave its queued fence signals unrun (the title hangs in a

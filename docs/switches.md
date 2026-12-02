@@ -30,7 +30,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_GAME_DIR` | string | unset | value | stable | Folder of the user's dump of the title |
 | `BAREMETAL_LOG` | string | default level | value | stable | Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG |
 | `BAREMETAL_TEST_TITLES` | list | config, else none | value | stable | Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator) |
-| `BAREMETAL_TITLE_QOS` | enum | off | value | experimental | Promotes title threads to user-interactive QoS: frame = main and present threads; all or 1 = also workers |
+| `BAREMETAL_TITLE_QOS` | enum | off | value | experimental | Interactive QoS: frame = main, present threads; all or 1 = also workers; submit = submit thread (#50, until 2026-12-16) |
 
 ## Command-line front end (`apps/baremetal`) (21)
 

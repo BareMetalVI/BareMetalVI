@@ -16,6 +16,9 @@ pub enum TitleQos {
     Frame,
     /// `all` / `1`: also promote every `CreateThread` worker.
     All,
+    /// `submit`: promote only the host's "baremetal submit" thread; title threads stay at the
+    /// default class (experiment, #50).
+    Submit,
 }
 
 impl TitleQos {
@@ -23,6 +26,7 @@ impl TitleQos {
         match value.map(str::trim) {
             Some(v) if v.eq_ignore_ascii_case("frame") => Self::Frame,
             Some(v) if v.eq_ignore_ascii_case("all") || v == "1" => Self::All,
+            Some(v) if v.eq_ignore_ascii_case("submit") => Self::Submit,
             _ => Self::Off,
         }
     }
