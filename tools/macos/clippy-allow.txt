@@ -18,11 +18,7 @@ unused_variables
 unused_imports
 dropping_copy_types
 clippy::let_unit_value
-clippy::err_expect
 clippy::empty_line_after_doc_comments
 clippy::bool_assert_comparison
-clippy::manual_range_contains
 clippy::int_plus_one
-clippy::cloned_ref_to_slice_refs
 clippy::items_after_test_module
-clippy::upper_case_acronyms
