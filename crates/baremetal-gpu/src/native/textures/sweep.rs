@@ -59,6 +59,10 @@ fn texture_write_flags_follow_command_list_segments() {
     assert!(!list.writes_texture_memory);
     list.copy_buffer_region(0x1000, 0x2000, 16);
     assert!(list.snapshot().writes_texture_memory);
+    list.may_bake = true;
+    let packet = list.snapshot_using(Clone::clone);
+    assert!(packet.may_bake);
+    assert!(packet.writes_texture_memory);
     assert!(list.cut().writes_texture_memory);
     assert!(!list.writes_texture_memory);
     list.fill(0x1000, 8, 1);
