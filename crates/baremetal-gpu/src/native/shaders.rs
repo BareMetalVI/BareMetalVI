@@ -446,6 +446,10 @@ impl<B: GraphicsBackend> Default for Libraries<B> {
     }
 }
 
+/// A compute shader prepared before the title runs: dispatch name, source container digest, and
+/// translated host shader.
+pub type PreparedComputeShader = (String, [u8; 32], HostShader);
+
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// A compute pipeline already compiled before the title ran, looked up by source container
     /// digest so the title does not need to reload its DXIL from the shader cache.
@@ -513,8 +517,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// refuses is left for the title's use to refuse (and count) as before.
     pub fn prepare_compute_round<'a>(
         &mut self,
-        shaders: Vec<&'a (String, [u8; 32], HostShader)>,
-    ) -> (Vec<&'a (String, [u8; 32], HostShader)>, usize, usize) {
+        shaders: Vec<&'a PreparedComputeShader>,
+    ) -> (Vec<&'a PreparedComputeShader>, usize, usize) {
         let (mut made, mut failed) = (0, 0);
         let left = shaders
             .into_iter()

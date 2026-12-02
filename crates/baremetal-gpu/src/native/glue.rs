@@ -3680,7 +3680,7 @@ pub struct PreparedCompute {
 /// finished. Returns how many were made, how many failed (the title's own use refuses those), and
 /// how many Metal conversion and pipeline-archive lookups hit or missed during this pass.
 pub fn prepare_compute(
-    shaders: &[(String, [u8; 32], baremetal_shader::emit::HostShader)],
+    shaders: &[super::shaders::PreparedComputeShader],
     done: &std::sync::atomic::AtomicUsize,
 ) -> PreparedCompute {
     let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
