@@ -36,6 +36,7 @@ mod synchronized;
 mod paired;
 mod rect;
 mod shader_opt;
+pub(in crate::emit) use shader_opt::lockstep_first;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
 
@@ -136,8 +137,8 @@ pub(crate) struct Lowered {
     #[cfg(test)]
     pub wave_size: Option<u32>,
     /// Group barriers in the DXIL (the exchanges between host waves, and
-    /// those for narrow waves).
-    #[cfg(test)]
+    /// those for narrow waves). Outside tests counted only for
+    /// `BAREMETAL_SHADER_OPT` bit 512's choice (`emit_kept`), else 0.
     pub barriers: usize,
     /// The modes of the `dx.op.barrier` calls, in the order written.
     #[cfg(test)]
@@ -2807,8 +2808,11 @@ impl<'a> Lower<'a> {
             split_barriers: self.split_barriers.len(),
             #[cfg(test)]
             wave_size: self.s.wave_size,
-            #[cfg(test)]
-            barriers: self.s.m.written_calls("dx.op.barrier"),
+            barriers: if cfg!(test) || shader_opt::on(shader_opt::LOCKSTEP_FIRST) {
+                self.s.m.written_calls("dx.op.barrier")
+            } else {
+                0
+            },
             #[cfg(test)]
             barrier_modes: self.s.m.written_barrier_modes(),
             #[cfg(test)]

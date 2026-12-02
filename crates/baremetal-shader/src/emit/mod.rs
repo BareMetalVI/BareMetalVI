@@ -882,6 +882,22 @@ fn emit_kept(
             return Ok(shader);
         }
     }
+    // `BAREMETAL_SHADER_OPT` bit 512 (`lower::lockstep_first`): one split console wave with LDS
+    // in lockstep where that writes fewer group barriers than the chain below (`paired_first`
+    // takes only groups of several waves, so the chain is `emit_retried`). Lockstep's guards and
+    // exchanges cost barriers of their own: of the 63 corpus programs whose output the rule
+    // changed, 15 had more in lockstep (#745). Equal or uncounted: the chain's, as before.
+    if lower::lockstep_first(native, p) && lockstep::fits(native, st, &options) {
+        let (lock, lock_barriers) = counting_barriers(|| lockstep::retry(c, native, p, io, res, options, false));
+        if let Ok(lock) = lock {
+            let (chain, chain_barriers) =
+                counting_barriers(|| emit_retried(c, native, p, st, io, res, options, keep, fit));
+            let wins = chain.is_ok() && lockstep_wins(lock_barriers, chain_barriers);
+            // The count of the program returned, for a caller counting around this one.
+            MADE_BARRIERS.set(if wins { lock_barriers } else { chain_barriers });
+            return if wins { Ok(lock) } else { chain };
+        }
+    }
     if paired_first(native, p, st, &options) {
         // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
         // Only the fast translation or the paired form itself is taken here, never the rest of
@@ -899,6 +915,27 @@ fn emit_kept(
         }
     }
     emit_retried(c, native, p, st, io, res, options, keep, fit)
+}
+
+thread_local! {
+    /// The group barriers (`dx.op.barrier` calls) written in the last program [`emit_fast`] made on
+    /// this thread; read through [`counting_barriers`].
+    static MADE_BARRIERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `emit`'s result and the group barriers of the program it returns: those of the last program
+/// [`emit_fast`] made during it (each way of the chain ends in `emit_fast`, and none makes a
+/// program it then drops), or `None` when it made none.
+fn counting_barriers<T, E>(emit: impl FnOnce() -> Result<T, E>) -> (Result<T, E>, Option<usize>) {
+    MADE_BARRIERS.set(None);
+    let r = emit();
+    (r, MADE_BARRIERS.take())
+}
+
+/// Bit 512's choice: lockstep's translation where both were counted and it writes strictly fewer
+/// group barriers than the chain's. Pure, for testing.
+fn lockstep_wins(lockstep: Option<usize>, chain: Option<usize>) -> bool {
+    matches!((lockstep, chain), (Some(l), Some(c)) if l < c)
 }
 
 /// Whether a program the communicating schedule may take (round 3: LDS, title barriers or
@@ -1207,6 +1244,7 @@ fn emit_fast(
         }
         l => l?,
     };
+    MADE_BARRIERS.set(Some(l.barriers));
     Ok(HostShader {
         stage: native.stage,
         dxil: l.dxil,

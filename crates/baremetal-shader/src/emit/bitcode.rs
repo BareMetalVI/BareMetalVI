@@ -621,7 +621,6 @@ impl Module {
     }
 
     /// Calls of functions named `name` that [`Module::write_with_plan`] writes.
-    #[cfg(test)]
     pub fn written_calls(&self, name: &str) -> usize {
         let plan = self.plan();
         let calls = plan.layout.iter().flat_map(|&b| &self.blocks[b].body);

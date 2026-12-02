@@ -140,7 +140,7 @@ pub(super) fn order_before_pass(
         // Consecutive render passes already order draws to the same target.
         Pass::Render(_) if *wave_has_render => (true, None),
         Pass::Render(rp) => (rp.barrier_before, Some(Metric::RenderBarrierPassBoundaries)),
-        Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) => (true, None),
+        Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => (true, None),
     };
     if let Some(order) = order
         && barrier

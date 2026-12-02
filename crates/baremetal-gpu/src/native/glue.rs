@@ -688,7 +688,7 @@ pub(super) fn fast_recording_allowed() -> bool {
         && skipping().is_none()
         && !super::rec_trace::is_enabled()
         && !super::ic_trace::is_enabled()
-        && (!super::ambient::on() || super::ambient::fast())
+        && (!super::ambient::on() || super::ambient::fast()) && !super::metalfx::on()
         && !tracing_record_writers()
         && record_writers_of().is_none()
         && !crate::list::trace_dispatch_flags()
@@ -4332,6 +4332,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
     let how = format!("groups [{x}, {y}, {z}]");
     with_compute_dispatch(this, 1, &how, ComputeDispatch::Groups, ComputeDispatch::translate, |t, l, pso, _| {
         match pso {
+            Pipe::Compute(_) if super::metalfx::skip(l) => super::metalfx::after(l, true),
             Pipe::Compute(pso) => {
                 let previous_len = l.list.cmds_len();
                 trace_record_dispatch(t, l, "ran");
@@ -4349,6 +4350,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 }
                 super::ic_trace::after(t, l, &pso);
                 super::ambient::after(l, previous_len, Some(&pso), [x, y, z].contains(&0));
+                super::metalfx::after(l, false);
             }
             p => {
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });

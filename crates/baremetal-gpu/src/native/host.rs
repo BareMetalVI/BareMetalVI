@@ -262,6 +262,8 @@ mod mirror_cache;
 mod note_written;
 #[path = "quick_run.rs"]
 mod quick_run;
+#[path = "span_pruning.rs"]
+pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
 mod table_clean;
 pub use mirror_cache::DescriptorBackend;
@@ -272,6 +274,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     pub backend: B,
     cache_mirrors: bool,
     keep_placed_srv: bool,
+    span_prune: bool,
     fast_buffers: bool,
     /// Heap buffer views one pool run holds are followed when the title's pages under them
     /// change ([`Self::follow_title_pages`]), unless `BAREMETAL_FOLLOW_POOL_VIEWS=0`.
@@ -464,6 +467,7 @@ struct Span<B: GraphicsBackend> {
     /// Which buffer this is of those made for the range: a heap entry written for another one
     /// shows a buffer since replaced.
     version: u64,
+    used: u64,
 }
 
 /// How many submissions a replaced span buffer outlives the rewrite of the heap entries that
@@ -524,6 +528,7 @@ pub(super) type SpanRef = ((usize, usize), u64);
 
 /// The longest title range one span buffer covers.
 const SPAN_LIMIT: usize = 1 << 30;
+const IDLE_SPANS: usize = 64;
 
 struct Contract<B: GraphicsBackend> {
     pairs: Pairs,
@@ -690,6 +695,8 @@ fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
 enum Group {
     #[cfg(target_os = "macos")]
     Ambient(usize),
+    #[cfg(target_os = "macos")]
+    Upscale(usize),
     Compute(usize, usize),
     Blit(usize, usize),
     Render(usize, usize),
@@ -801,6 +808,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         NativeHost {
             backend,
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
+            span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
             mirror_cache: RefCell::default(),
             mirror_cache_limit: std::env::var("BAREMETAL_MIRROR_CACHE_LIMIT").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(mirror_cache::CACHE_LIMIT),
@@ -1373,6 +1381,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let generation = self.memory.generation();
         let since = self.span_generation.replace(generation);
         if since == generation {
+            if self.prune_idle_spans(now) > 0 {
+                self.forget_stale_spans();
+            }
             return;
         }
         self.mirror_cache.borrow_mut().retain(|record, c| {
@@ -1479,6 +1490,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 );
             }
         }
+        drop(spans);
+        let pruned = self.prune_idle_spans(now);
+        if dropped > 0 || pruned > 0 {
+            self.forget_stale_spans();
+        }
     }
 
     /// The buffer and address of `[addr, addr + len)` where no single run of one pool shows it:
@@ -1512,9 +1528,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if size > SPAN_LIMIT {
             return Err(unmapped());
         }
-        if let Some(s) = spans.get(&(start, size))
+        if let Some(s) = spans.get_mut(&(start, size))
             && s.generation == generation
         {
+            s.used = self.submissions.get();
             return Ok((s.buf.clone(), s.base.wrapping_add(a - start).cast_const(), ((start, size), s.version)));
         }
         let layout = self.memory.covering(start, start + size);
@@ -1532,6 +1549,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && s.layout == layout
         {
             s.generation = generation;
+            s.used = self.submissions.get();
             return Ok((s.buf.clone(), s.base.wrapping_add(a - start).cast_const(), ((start, size), s.version)));
         }
         let pieces: Vec<(usize, *mut u8, usize)> =
@@ -1560,7 +1578,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 "a title range over several pool runs is shown through a buffer of its own"
             );
         }
-        if let Some(old) = spans.insert((start, size), Span { buf: buf.clone(), base, layout, generation, version: made }) {
+        if let Some(old) = spans.insert((start, size), Span { buf: buf.clone(), base, layout, generation, version: made, used: self.submissions.get() }) {
             self.retired_spans.borrow_mut().push_back((self.submissions.get(), self.backend.work_mark(), old.buf));
         }
         Ok((buf, base.wrapping_add(a - start).cast_const(), ((start, size), made)))
@@ -5168,7 +5186,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
-                Cmd::Ambient { .. } => (None, None, None),
+                Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
                 Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
@@ -5481,7 +5499,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 p.blit.push(self.resolve_or_alias(*dst, *len as u64)?);
             }
             #[cfg(target_os = "macos")]
-            Cmd::Ambient { .. } => {}
+            Cmd::Ambient { .. } | Cmd::Upscale { .. } => {}
             Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier => {}
         }
         Ok(p)
@@ -5723,6 +5741,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::Clear { .. } => "clear",
                             #[cfg(target_os = "macos")]
                             Cmd::Ambient { .. } => "ambient",
+                            #[cfg(target_os = "macos")]
+                            Cmd::Upscale { .. } => "upscale",
                             Cmd::Barrier => "barrier",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
@@ -5785,6 +5805,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } => Group::Ambient(i),
+                #[cfg(target_os = "macos")]
+                Cmd::Upscale { .. } => Group::Upscale(i),
                 Cmd::Barrier => unreachable!(),
             });
             i = j;
@@ -5875,11 +5897,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let depth = request.depth.and_then(|at| self.ambient_image(root, at, false));
             Some(AmbientPass { stage: request.stage, image, depth, constants: request.constants, gather: true })
         }).collect();
+        #[cfg(target_os = "macos")]
+        let upscale: Vec<_> = groups.iter().filter(|_| super::metalfx::on()).map(|group| {
+            let Group::Upscale(k) = group else { return None };
+            let Cmd::Upscale { constants, inputs, root } = cmds[*k] else { unreachable!() };
+            super::metalfx::pass(*constants, inputs, root, |root, at, write| self.ambient_image(root, at, write))
+        }).collect();
         let mut passes: Vec<Pass<'_, B>> = vec![];
         for (n, g) in groups.iter().enumerate() {
             let first = match g {
                 #[cfg(target_os = "macos")]
-                Group::Ambient(a) => *a,
+                Group::Ambient(a) | Group::Upscale(a) => *a,
                 Group::Compute(a, _) | Group::Blit(a, _) | Group::Render(a, _) | Group::Clear(a) => *a,
             };
             if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
@@ -5890,6 +5918,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Group::Ambient(_) => {
                     let Some(pass) = ambient[n].as_ref() else { continue };
                     Pass::Ambient(pass)
+                }
+                #[cfg(target_os = "macos")]
+                Group::Upscale(_) => {
+                    let Some(Some(pass)) = upscale.get(n) else { continue };
+                    Pass::Upscale(pass)
                 }
                 Group::Compute(..) => Pass::Compute(&compute[n]),
                 Group::Blit(a, b) => Pass::Blit(
