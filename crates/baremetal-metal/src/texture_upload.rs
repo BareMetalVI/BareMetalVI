@@ -951,7 +951,7 @@ mod tests {
                             }
                         }
                         if let Some(prefix) = metal.capture_upload_prefix() {
-                            prefix.encode(&cb, &queue, queue.1.get(), false);
+                            prefix.encode(&cb, &queue, queue.1.load(Ordering::Acquire), false);
                         }
                         let elapsed = started.elapsed().as_nanos();
                         cb.commit();
