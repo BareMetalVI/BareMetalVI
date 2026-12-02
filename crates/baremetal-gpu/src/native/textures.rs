@@ -3596,7 +3596,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .split_off(self.trimmed_queue.len().saturating_sub(TRIMMED_CHECKS));
         for key in keys {
             let Some((new_dropped, floor, new_desc)) = self.textures.get(&key).and_then(|t| {
-                if t.info.dimension == Dimension::Tex3d && t.gpu_written {
+                // A fresh host texture would drop the levels the GPU wrote (#528); like a volume
+                // ([`Self::full_levels`] keeps it whole before a copy), it stays as it is.
+                if t.gpu_written {
                     return None;
                 }
                 let d = if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&t.info, &pools) };
@@ -6551,6 +6553,28 @@ mod barrier_ownership_tests {
 
     #[test]
     fn unmapped_leading_mips_trims_and_upgrades_when_mapped() {
+        let (t, serial) = trimmed_2d_upgrade(false);
+        assert_ne!(t.textures[&1].serial, serial);
+        assert_eq!(t.textures[&1].dropped, 0);
+        assert!(!t.trimmed.contains(&1));
+        assert_eq!(t.host.dropped_count(1), 0);
+    }
+
+    /// A GPU-written texture keeps its host texture on upgrade: a fresh one would lose what the
+    /// GPU wrote (#528).
+    #[test]
+    fn upgrade_of_a_gpu_written_trimmed_texture_keeps_its_host_texture() {
+        let (t, serial) = trimmed_2d_upgrade(true);
+        assert_eq!(t.textures[&1].serial, serial);
+        assert_eq!(t.textures[&1].dropped, 2);
+        assert!(t.textures[&1].gpu_written);
+        assert!(t.trimmed.contains(&1));
+        assert_eq!(t.host.dropped_count(1), 2);
+    }
+
+    /// Trims a 2D texture, maps its leading mips, and runs the upgrade; returns the title and the
+    /// texture's serial before it.
+    fn trimmed_2d_upgrade(gpu_written: bool) -> (Title<Recording>, u64) {
         use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
         use baremetal_formats::texture::{Desc, Swizzle};
 
@@ -6601,13 +6625,16 @@ mod barrier_ownership_tests {
         assert_eq!(t.textures[&1].dropped, 2);
         assert!(t.trimmed.contains(&1));
         assert_eq!(t.host.dropped_count(1), 2);
+        if gpu_written {
+            t.gpu_written(1);
+        }
+        let serial = t.textures[&1].serial;
 
-        // Map mips 0..2 as well; upgrade_trimmed_textures should recreate with 0 dropped mips.
+        // Map mips 0..2 as well; upgrade_trimmed_textures recreates it with 0 dropped mips,
+        // unless the GPU wrote it.
         pools.mapped(va + mip1_off, size - mip1_off, &pool, mip1_off);
         t.upgrade_trimmed_textures();
-        assert_eq!(t.textures[&1].dropped, 0);
-        assert!(!t.trimmed.contains(&1));
-        assert_eq!(t.host.dropped_count(1), 0);
+        (t, serial)
     }
 
     #[test]
