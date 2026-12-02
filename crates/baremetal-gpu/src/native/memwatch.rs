@@ -47,6 +47,12 @@ pub(crate) struct Sample {
     pub pool_holds: [u64; 3],
     /// Idle span buffers handed to the retirement queue in all, and their bytes (`span_pruning`).
     pub retired_spans: (u64, u64),
+    /// The view table's counts (`descriptor::view_counts`): entries appended, reused from the
+    /// free list, freed. The first protocol run's footprint growth sat here, as malloc (#196, #668).
+    pub views: [u64; 3],
+    /// What malloc holds of every zone: bytes in use and the blocks holding them
+    /// (`baremetal_metal::memory_trace::malloc_in_use`).
+    pub malloc: (u64, u64),
 }
 
 impl Sample {
@@ -66,6 +72,8 @@ impl Sample {
             held: super::host::held_counts(),
             pool_holds: super::host::held_pool_counts(),
             retired_spans: super::host::span_pruning::retired_totals(),
+            views: crate::descriptor::view_counts(),
+            malloc: baremetal_metal::memory_trace::malloc_in_use(),
         }
     }
 
@@ -88,12 +96,14 @@ impl std::fmt::Display for Sample {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mib = |b: u64| b >> 20;
         let (held_own, held_own_mb) = self.held_own();
+        let views_live = self.views[0] - self.views[2] + self.views[1];
         write!(
             f,
             "memwatch: footprint {} MiB, metal {} MiB, wired {} MiB, heap sets {} MiB, in flight {}; \
              pools {} ({} MiB), mapped {} MiB (mapped in all {} MiB, stopped being shown {} MiB, pools released {}); \
              held for GPU work {} ({} MiB; pushed {} in all, released {} MiB in all, kept mapped at teardown {}); \
-             released pools held {} ({} of {} ids); retired spans {} ({} MiB)",
+             released pools held {} ({} of {} ids); retired spans {} ({} MiB); \
+             views {} appended ({} reused, {} freed, {} live); malloc in use {} MiB in {} blocks",
             mib(self.footprint),
             mib(self.metal),
             self.wired.map_or("?".to_string(), |m| m.to_string()),
@@ -115,6 +125,12 @@ impl std::fmt::Display for Sample {
             self.pool_holds[1],
             self.retired_spans.0,
             mib(self.retired_spans.1),
+            self.views[0],
+            self.views[1],
+            self.views[2],
+            views_live,
+            mib(self.malloc.0),
+            self.malloc.1,
         )
     }
 }
@@ -194,6 +210,8 @@ mod tests {
             held: [10, 6, 0, 100 << 20, 60 << 20, 0],
             pool_holds: [2, 3, 1],
             retired_spans: (4, 5 << 20),
+            views: [23, 3, 19],
+            malloc: (11 << 20, 47),
         }
     }
 
@@ -205,6 +223,8 @@ mod tests {
         assert!(line.contains("held for GPU work 4 (40 MiB; pushed 10 in all"), "{line}");
         assert!(line.contains("released pools held 2 (2 of 3 ids)"), "{line}");
         assert!(line.contains("retired spans 4 (5 MiB)"), "{line}");
+        assert!(line.contains("views 23 appended (3 reused, 19 freed, 7 live)"), "{line}");
+        assert!(line.contains("malloc in use 11 MiB in 47 blocks"), "{line}");
     }
 
     #[test]

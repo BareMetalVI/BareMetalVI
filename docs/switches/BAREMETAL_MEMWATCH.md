@@ -37,6 +37,11 @@ One `memwatch:` line per sample, and one final line when the process stops its G
   holding until their submitted work finishes, and their ids let go.
 - `retired spans` (cumulative, with bytes): idle stitched span buffers handed to the retirement
   queue.
+- `views` (appended, reused, freed, live) and `malloc in use` (bytes and blocks): the descriptor
+  view table's own accounting and malloc's own counters. The first memory-protocol run's footprint
+  growth sat here — the view table reached 23.2M entries and host malloc 11,756 MiB in 4.75M blocks
+  over 25 minutes standing in the world, with every live GPU kind flat (#196; the table's growth is
+  #668's) — so these two fields carry the attribution without `BAREMETAL_TRACE_MEMORY`'s walks.
 
 ## How to read it
 

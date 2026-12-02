@@ -554,6 +554,19 @@ struct Views {
     free: Vec<u32>,
 }
 
+impl Views {
+    /// Frees entry `i` for reuse under a new generation: the one place an entry dies, so the
+    /// memwatch counts stay right wherever a free comes from — the release of the entry's
+    /// resource ([`forget`]), or a future sweep of another kind (#668) walking its own pass.
+    fn free_entry(&mut self, i: u32) {
+        let entry = &mut self.list[i as usize];
+        entry.1 = entry.1.wrapping_add(1).max(1);
+        #[cfg(target_os = "macos")]
+        watch_view(2);
+        self.free.push(i);
+    }
+}
+
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
@@ -561,6 +574,29 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     free: Vec::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+
+/// The view table's counts for `BAREMETAL_MEMWATCH` (#196, #668): entries appended to the list,
+/// entries reused from the free list, and entries freed. The table only grows: its length is
+/// `appended`, the free list holds `freed - reused`, and `appended - freed + reused` entries are
+/// live. A table that only appends while `freed` stays flat never recycles; one that appends while
+/// freed entries pile up unreused recycles too slowly (#668).
+#[cfg(target_os = "macos")]
+static VIEW_WATCH: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Adds one to [`VIEW_WATCH`]'s counter `i`, under the `VIEWS` lock the caller already holds.
+#[cfg(target_os = "macos")]
+fn watch_view(i: usize) {
+    VIEW_WATCH[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What [`VIEW_WATCH`] holds: entries appended, reused from the free list, freed.
+#[cfg(target_os = "macos")]
+pub(crate) fn view_counts() -> [u64; 3] {
+    VIEW_WATCH
+        .each_ref()
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 impl View {
     /// The resource objects the view names.
@@ -610,10 +646,14 @@ pub(crate) fn record(handle: u64, view: View) {
         None => {
             let i = match views.free.pop() {
                 Some(i) => {
+                    #[cfg(target_os = "macos")]
+                    watch_view(1);
                     views.list[i as usize].0 = view.clone();
                     i
                 }
                 None => {
+                    #[cfg(target_os = "macos")]
+                    watch_view(0);
                     views.list.push((view.clone(), 1));
                     views.list.len() as u32 - 1
                 }
@@ -657,17 +697,14 @@ pub(crate) fn forget(resource: usize) {
         return;
     };
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let view = views.list[i as usize].0.clone();
         // Entries freed through a view's other resource may hold another
         // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
             continue;
         }
         views.index.remove(&view);
-        views.list[i as usize].1 = generation.wrapping_add(1).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
+        views.free_entry(i);
     }
 }
 
@@ -1442,5 +1479,47 @@ pub(crate) mod tests {
         (uav3d[0], uav3d[1], uav3d[2], uav3d[4]) = (28, 8, 1, u32::MAX);
         let w3d = super::image_words(&res3d, Some(&uav3d), true, 0);
         assert_eq!(((w3d[3] >> 12) & 0xF, (w3d[3] >> 16) & 0xF), (1, 1));
+    }
+
+    /// The memwatch counts follow the table (#196, #668): a first view appends, the same view
+    /// finds its entry, forgetting a resource frees its entry, and the next new view reuses that
+    /// freed entry instead of appending. A free counted at the one place an entry dies also counts
+    /// frees from paths other than `forget` — a future sweep of another kind (#668) — so the test
+    /// frees one entry through `Views::free_entry` itself. The counters are process-wide, so the
+    /// test reads them as deltas around what it does itself.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn view_counts_name_appends_reuses_and_frees() {
+        use super::{View, VIEWS, forget, record, view_counts};
+        // Addresses no other test names, so the table's process-wide state cannot answer for
+        // one of them.
+        let (constant, gone, next) = (0x6C6C_1000u64, 0x6C6C_2000usize, 0x6C6C_2001usize);
+        let before = view_counts();
+        let mut slot = [0u32; 4];
+        let handle = slot.as_mut_ptr() as u64;
+        record(handle, View::Constant(constant, 0x40));
+        record(handle, View::Constant(constant, 0x40));
+        let once = view_counts();
+        assert_eq!(once[0] - before[0], 1, "one entry appended");
+        assert_eq!(once[1] - before[1], 0, "the same view found its entry: no reuse");
+
+        // A free from a path other than `forget`: the entry the last record made, freed the way
+        // a sweep of another kind would, which must count the same.
+        let i = slot[1];
+        VIEWS.lock().unwrap_or_else(|e| e.into_inner()).free_entry(i);
+        let swept = view_counts();
+        assert_eq!(swept[2] - before[2], 1, "a free outside forget counted");
+
+        // `forget` frees through the same place.
+        record(handle, View::Shader(gone, None));
+        forget(gone);
+        let freed = view_counts();
+        assert_eq!(freed[2] - before[2], 2, "the resource's entry was freed too");
+
+        // The free list is used: the next new view reuses a freed entry instead of appending.
+        record(handle, View::Shader(next, None));
+        let after = view_counts();
+        assert_eq!(after[0] - before[0], 1, "only the constant appended");
+        assert_eq!(after[1] - before[1], 2, "both freed entries were reused, none appended");
     }
 }
