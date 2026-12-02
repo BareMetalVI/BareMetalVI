@@ -129,19 +129,54 @@ if BAREMETAL_LIFT_FPCR_AH=yes run_lift; then echo "unexpected: a bad BAREMETAL_L
 BAREMETAL_LIFT_FPCR_AH=off run_lift
 cmp -s "$tmp/default.compiler" "$lift/.compiler"
 
-# BAREMETAL_LIFT_NEON_HELPERS=1 compiles with -DRT_NEON_HELPERS under its own key; 0 goes back to the default.
+# BAREMETAL_LIFT_NEON_HELPERS is on by default (-DRT_NEON_HELPERS); =1 matches the default and =0 compiles without it under its own key.
 rm -f "$tmp/clang.log"
-BAREMETAL_LIFT_NEON_HELPERS=1 run_lift
-grep -F -- '-DRT_NEON_HELPERS' "$tmp/clang.log" >/dev/null
-refute cmp -s "$tmp/default.inputs" "$lift/.inputs"
-refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
-rm "$tmp/clang.log"
 BAREMETAL_LIFT_NEON_HELPERS=1 run_lift
 grep -qF 'lift is current' "$tmp/output"
 [[ ! -e "$tmp/clang.log" ]]
 BAREMETAL_LIFT_NEON_HELPERS=0 run_lift
 refute grep -qF -- '-DRT_NEON_HELPERS' "$tmp/clang.log"
+refute cmp -s "$tmp/default.inputs" "$lift/.inputs"
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+rm "$tmp/clang.log"
+BAREMETAL_LIFT_NEON_HELPERS=0 run_lift
+grep -qF 'lift is current' "$tmp/output"
+[[ ! -e "$tmp/clang.log" ]]
+BAREMETAL_LIFT_NEON_HELPERS=1 run_lift
+grep -F -- '-DRT_NEON_HELPERS' "$tmp/clang.log" >/dev/null
 cmp -s "$tmp/default.inputs" "$lift/.inputs"
+cmp -s "$tmp/default.compiler" "$lift/.compiler"
+# BAREMETAL_LIFT_ABI_SPILL: a separate compiler key (the recompiler reads the switch itself); a bad value is refused.
+BAREMETAL_LIFT_ABI_SPILL=1 run_lift
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+if BAREMETAL_LIFT_ABI_SPILL=yes run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_ABI_SPILL was accepted" >&2; exit 1; fi
+BAREMETAL_LIFT_ABI_SPILL=0 run_lift
+cmp -s "$tmp/default.compiler" "$lift/.compiler"
+# BAREMETAL_LIFT_TSO=strict: -DRT_TSO_ALL instead of -DRT_TSO, its own compiler key; a bad value is refused.
+rm -f "$tmp/clang.log"
+BAREMETAL_LIFT_TSO=strict run_lift
+grep -F -- '-DRT_TSO_ALL' "$tmp/clang.log" >/dev/null
+refute grep -F -- '-DRT_TSO ' "$tmp/clang.log"
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+cp "$lift/.compiler" "$tmp/strict.compiler"
+if BAREMETAL_LIFT_TSO=loose run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_TSO was accepted" >&2; exit 1; fi
+# BAREMETAL_LIFT_TSO=relaxed: the default's -DRT_TSO, but its own compiler key (the recompiler reads the switch).
+rm -f "$tmp/clang.log"
+BAREMETAL_LIFT_TSO=relaxed run_lift
+grep -F -- '-DRT_TSO ' "$tmp/clang.log" >/dev/null
+refute grep -F -- '-DRT_TSO_ALL' "$tmp/clang.log"
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+refute cmp -s "$tmp/strict.compiler" "$lift/.compiler"
+BAREMETAL_LIFT_TSO=default run_lift
+cmp -s "$tmp/default.compiler" "$lift/.compiler"
+# BAREMETAL_LIFT_WRITE_SPILL: 1 and check are two more compiler keys; a bad value is refused.
+BAREMETAL_LIFT_WRITE_SPILL=1 run_lift
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+cp "$lift/.compiler" "$tmp/write-spill.compiler"
+BAREMETAL_LIFT_WRITE_SPILL=check run_lift
+refute cmp -s "$tmp/write-spill.compiler" "$lift/.compiler"
+if BAREMETAL_LIFT_WRITE_SPILL=yes run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_WRITE_SPILL was accepted" >&2; exit 1; fi
+BAREMETAL_LIFT_WRITE_SPILL=0 run_lift
 cmp -s "$tmp/default.compiler" "$lift/.compiler"
 
 # Store mode (#816): the lift is keyed by its inputs, not by the checkout or lift path.
@@ -337,5 +372,19 @@ rm -f "$tmp/clang.log"
 BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_LIB=1 run_store "$repo" "$links/hl on reuse"
 [[ $(readlink "$links/hl on reuse") == "$hl_on" && ! -f "$tmp/clang.log" ]]
 refute env BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_LIB=bogus "$repo/tools/macos/lift-all.sh" "$dump" --store "$store" --link "$links/hl bad" 1 >/dev/null 2>&1
+
+# BAREMETAL_LIFT_NEON_HELPERS is on by default in store mode; =1 shares the default key and =0 gets its own.
+rm -f "$tmp/clang.log"
+BAREMETAL_OUTPUT=6400x3600 run_store "$repo" "$links/neon default"
+neon_default=$(readlink "$links/neon default")
+grep -F -- '-DRT_NEON_HELPERS' "$tmp/clang.log" >/dev/null
+rm -f "$tmp/clang.log"
+BAREMETAL_OUTPUT=6400x3600 BAREMETAL_LIFT_NEON_HELPERS=1 run_store "$repo" "$links/neon on"
+[[ $(readlink "$links/neon on") == "$neon_default" && ! -f "$tmp/clang.log" ]]
+rm -f "$tmp/clang.log"
+BAREMETAL_OUTPUT=6400x3600 BAREMETAL_LIFT_NEON_HELPERS=0 run_store "$repo" "$links/neon off"
+neon_off=$(readlink "$links/neon off")
+[[ $neon_off != "$neon_default" ]]
+refute grep -qF -- '-DRT_NEON_HELPERS' "$tmp/clang.log"
 
 echo 'lift-all fixture passed'
