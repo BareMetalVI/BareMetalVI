@@ -321,6 +321,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_NO_PIPELINE_ARCHIVE` | bool | off | number | kill switch | Turns off the on-disk Metal binary pipeline archive; the plain library cache still works |
 | `BAREMETAL_PASSES_PER_BUFFER` | int | 0 | value | experimental | Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0 |
 | `BAREMETAL_PASS_TIMING` | bool | off | set, not empty, not 0 | diagnostic | Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds |
+| `BAREMETAL_PRIVATE_TARGETS` | int | 0 | value | experimental | N: colour render targets N+ pixels wide use private GPU-only storage (#745 C4.1, review by 2026-12-16) |
 | `BAREMETAL_REQUIRE_GPU` | bool | off | set, not empty, not 0 | diagnostic | Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead |
 | [`BAREMETAL_TEXBUF_WINDOW`](#baremetal_texbuf_window) | bool | off | number | experimental | Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23) |
 | `BAREMETAL_TRACE_ARCHIVE` | bool | off | number | diagnostic | Logs one line per pipeline archive writer round with what was added and what is left |
