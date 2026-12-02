@@ -42,7 +42,7 @@ super::switches! {
     LIFT_HOST_CPU: Bool = "off", App, Experimental, OnlyOne,
         "1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16)";
     LIFT_HOST_LIB: Enum = "off", App, Experimental, Value,
-        "Native host replacements for signature-matched guest library routines in arm64 lifts: 1 or on enables them, check runs both and traps on any mismatch (#745, expires 2026-12-16)";
+        "1/on uses signature-matched native code. check traps on host/guest mismatches (#745, expires 2026-12-16)";
     LIFT_ORDER_FILE: String = "unset", App, Experimental, Value,
         "Set the arm64 linker symbol order file and retune hot units (#745, expires 2026-12-16)";
     LIFT_PGO: String = "unset", App, Experimental, Value,
