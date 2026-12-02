@@ -733,7 +733,9 @@ mod tests {
         let queue = metal.create_queue().unwrap();
 
         for batch in [1, 4] {
-            for kib in [4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096] {
+            for kib in [
+                4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384,
+            ] {
                 let bytes = kib * 1024;
                 let updated_rows = bytes / ROW;
                 let height = updated_rows + 2;
@@ -761,15 +763,14 @@ mod tests {
                         for (texture, bytes) in textures.iter().zip(&data) {
                             let rows = 1..updated_rows + 1;
                             if staged {
-                                let mut uploads = Vec::new();
-                                uploads.push(TextureUpload {
+                                let uploads = vec![TextureUpload {
                                     mip: 0,
                                     slice: 0,
                                     rows: Some(rows),
                                     bytes,
                                     row_pitch: ROW,
                                     slice_pitch: bytes.len(),
-                                });
+                                }];
                                 assert!(metal.stage_texture_upload(texture, &uploads));
                             } else {
                                 metal.upload_texture_rows(texture, (0, 0), rows, bytes, ROW);
